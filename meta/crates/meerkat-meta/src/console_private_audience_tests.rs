@@ -384,6 +384,12 @@ fn every_console_method_is_in_the_member_field_table() {
     ] {
         literals(source, &mut methods);
     }
+    methods.extend(
+        crate::approval_operations::ALL
+            .iter()
+            .filter(|op| op.console().is_some())
+            .map(|op| op.method().to_owned()),
+    );
     // The console's own methods its dispatch names by constant.
     methods.extend(
         [
@@ -4839,6 +4845,7 @@ async fn runtime_administration_reads_name_no_member_hidden_from_their_caller() 
             rate_limit_per_minute: None,
         })?;
         owner.record_delivery_for_test(crate::runtime::DeliveryRecord {
+            receipt_contract: crate::runtime::DeliveryReceiptContract::AdapterReceiptV1,
             delivery_id: "delivery-1".to_string(),
             route_id: "route-1".to_string(),
             mob_id: None,
@@ -4846,8 +4853,12 @@ async fn runtime_administration_reads_name_no_member_hidden_from_their_caller() 
             sink: "mob_member".to_string(),
             target_module: "delivery".to_string(),
             payload: json!({ "text": "The salary review is due." }),
-            status: "delivered".to_string(),
-            attempts: Vec::new(),
+            status: crate::runtime::DeliveryStatus::Sent,
+            attempts: vec![crate::runtime::DeliveryAttempt {
+                attempt: 1,
+                status: crate::runtime::DeliveryStatus::Sent,
+                backoff_ms: 0,
+            }],
             first_attempt_ms: 1,
             final_attempt_ms: 1,
             idempotency_key: None,
@@ -4924,24 +4935,11 @@ async fn the_consoles_delivery_history_lists_the_default_mobs_deliveries_alone()
     {
         let mut owner = owner.lock().await;
         for (delivery_id, mob_id) in [("delivery-1", None), ("delivery-2", Some("second"))] {
-            let mut record = json!({
-                "delivery_id": delivery_id,
-                "route_id": "route-1",
-                "recipient": "desk",
-                "sink": "webhook",
-                "target_module": "delivery",
-                "payload": { "text": "hello" },
-                "status": "delivered",
-                "attempts": [],
-                "first_attempt_ms": 1,
-                "final_attempt_ms": 1,
-                "idempotency_key": null,
-                "sink_adapter": null,
-            });
-            if let Some(mob_id) = mob_id {
-                record["mob_id"] = json!(mob_id);
-            }
-            owner.record_delivery_for_test(serde_json::from_value(record)?);
+            owner.record_delivery_for_test(crate::runtime::DeliveryRecord::sent_for_test(
+                delivery_id,
+                mob_id,
+                "desk",
+            ));
         }
     }
 
@@ -4962,6 +4960,13 @@ async fn the_consoles_delivery_history_lists_the_default_mobs_deliveries_alone()
         })
         .unwrap_or_default();
     assert_eq!(ids, ["delivery-1"], "{listed:#}");
+    let row = &listed["result"]["deliveries"][0];
+    assert!(row.get("mob_id").is_none(), "{row:#}");
+    assert_eq!(row["receipt_contract"], "adapter_receipt_v1");
+    assert_eq!(
+        row["attempts"],
+        json!([{ "attempt": 1, "status": "sent", "backoff_ms": 0 }])
+    );
     Ok(())
 }
 
@@ -8015,6 +8020,132 @@ async fn a_workgraph_read_answers_a_console_caller_without_what_names_a_member_t
     Ok(())
 }
 
+/// What the WorkGraph door says of a caller whose audience membership the
+/// host could not read is said last, after the caller's access view was
+/// applied. The refusal the access view makes, for the status of a binding
+/// whose target is a member hidden from the caller, carries it as the
+/// refusal of a binding id that names nothing does: the two stay one
+/// refusal to that caller. A refusal that carried it only where the
+/// WorkGraph itself refused would tell the two apart.
+#[tokio::test]
+async fn a_refusal_the_access_view_makes_says_of_its_caller_what_every_refusal_says() -> TestResult
+{
+    use crate::rpc::workgraph_methods::{WorkgraphSurface, handle_workgraph_method};
+    const MOB: &str = "private-workgraph-unreadable";
+
+    /// A host's membership source at a time it cannot be read.
+    struct CannotBeRead;
+
+    #[async_trait::async_trait]
+    impl meerkat::WorkGraphAudienceMembership for CannotBeRead {
+        async fn grant_for(
+            &self,
+            _caller: &meerkat::WorkOwnerKey,
+        ) -> Result<meerkat::WorkGraphAudienceGrant, meerkat::WorkGraphError> {
+            Err(meerkat::WorkGraphError::Store(
+                "the host's membership source is not reachable".to_string(),
+            ))
+        }
+    }
+
+    let (_state, runtime, app) = signed_in_unified_runtime(MOB).await?;
+    let alice = bearer(alice_claims());
+    let forked = fork_on_console(&app, Some(&alice), "alpha", "alpha-side").await;
+    assert!(forked["error"].is_null(), "{forked:#}");
+    let side = AgentIdentity::from("alpha-side");
+    runtime.mob_handle().ensure_member_live(&side).await?;
+    let service = runtime
+        .workgraph_service()
+        .ok_or("the runtime has a WorkGraph service")?;
+    let admission = runtime.mob_runtime().workgraph_admission();
+
+    // A binding onto the private member, written past the host's methods,
+    // and a binding id no binding holds: the first one's, with its last
+    // character changed.
+    let goal = serde_json::to_value(
+        service
+            .create_goal(serde_json::from_value(json!({
+                "title": "A goal bound past the host's methods",
+                "target": { "kind": "owner", "owner_key": agent_owner_key(MOB, "alpha-side") },
+            }))?)
+            .await?,
+    )?;
+    let binding = goal["attention"]["binding_id"]
+        .as_str()
+        .ok_or("a stored goal has a binding id")?
+        .to_string();
+    let mut unknown_binding = binding.clone();
+    let last = unknown_binding.pop();
+    unknown_binding.push(if last == Some('0') { '1' } else { '0' });
+
+    // The launch's value with a membership source that answers nobody, and
+    // another person than the member's owner: the member is hidden from
+    // that person's view.
+    let unreadable = service.with_audience_membership(Arc::new(CannotBeRead));
+    let view = AccessController::audience_only().view_for_caller(Some(BOB), Some("bob-key"));
+    let surface = WorkgraphSurface::Console {
+        authenticated_principal: Some(BOB),
+        person: None,
+        access: Some(&view),
+    };
+    let status = async |binding: &str| {
+        handle_workgraph_method(
+            Some(&unreadable),
+            &admission,
+            surface,
+            "meta/workgraph/goal/status",
+            &json!({ "binding_id": binding }),
+        )
+        .await
+    };
+    let hidden = status(&binding)
+        .await
+        .expect_err("the status of a binding onto a member hidden from the caller is refused");
+    let unknown = status(&unknown_binding)
+        .await
+        .expect_err("the status of a binding id no binding holds is refused");
+    for (which, refusal) in [("hidden", &hidden), ("unknown", &unknown)] {
+        assert_eq!(
+            refusal
+                .data
+                .as_ref()
+                .and_then(|data| data.get("audience_membership")),
+            Some(&json!("unreadable")),
+            "the refusal of the {which} binding says that the caller's membership could not \
+             be read: {refusal:?}"
+        );
+    }
+    assert_eq!(
+        format!("{hidden:?}").replace(binding.as_str(), "<binding>"),
+        format!("{unknown:?}").replace(unknown_binding.as_str(), "<binding>"),
+        "the two are one refusal to the caller"
+    );
+
+    // The control: the same caller on the launch's own value, which says
+    // nothing of audiences, is refused the same binding with no word of its
+    // membership.
+    let service = runtime
+        .workgraph_service()
+        .ok_or("the runtime has a WorkGraph service")?;
+    let plain = handle_workgraph_method(
+        Some(&service),
+        &admission,
+        surface,
+        "meta/workgraph/goal/status",
+        &json!({ "binding_id": binding }),
+    )
+    .await
+    .expect_err("the status of a binding onto a member hidden from the caller is refused");
+    assert!(
+        plain
+            .data
+            .as_ref()
+            .is_none_or(|data| data.get("audience_membership").is_none()),
+        "a caller whose membership the host never asked for is told nothing of it: {plain:?}"
+    );
+    Ok(())
+}
+
 /// On the console, a member private to a person that is built under a name
 /// a binding already names is named by no WorkGraph read of a caller it is
 /// hidden from: the lists are read without the binding and its events, and
@@ -8779,6 +8910,11 @@ async fn a_workgraph_write_naming_an_item_the_callers_reads_withhold_is_answered
             (
                 "a block",
                 "meta/workgraph/block",
+                json!({ "id": id, "expected_revision": revision }),
+            ),
+            (
+                "an unblock",
+                "meta/workgraph/unblock",
                 json!({ "id": id, "expected_revision": revision }),
             ),
             (
@@ -10243,7 +10379,10 @@ fn input_facts_is_gated_by_the_agent_view_grant_on_its_identity() {
     });
     assert_eq!(
         console_rpc_access_requirements("meta/input_facts", &params),
-        Some(vec![(ACTION_AGENT_VIEW, Some(identity.to_string()))]),
+        Some(vec![(
+            ACTION_AGENT_VIEW,
+            ConsoleRequirementTarget::from(identity)
+        )]),
     );
     assert_eq!(
         console_rpc_access_requirements("meta/input_facts", &params),

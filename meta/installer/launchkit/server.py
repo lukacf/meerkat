@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import logging
 import platform
-import shutil
 import subprocess
 import os
 import re
@@ -50,10 +49,10 @@ from .remote_deployment import RemoteDeploymentService, RemoteProductActionNotSe
 from .gcp_preflight import GcpPreflightService
 from .gcp_provisioning import GcpProvisioningService
 from .gcp_access import GcpAccessService
-from .gcp_transport import GcpIapTransport
+from .gcp_transport import GcpIapTransport, IapPathError, checked_iap_path
 from .ssh_profiles import configured_ssh_transport
 from .rehearsal import RehearsalService, StartNotAdmitted, start_request_fingerprint
-from .provider_settings import ProviderSettings, ProviderSettingsUnavailable, canonical_setup_provider
+from .provider_settings import GuideProviderSettings, ProviderSettingsUnavailable, canonical_setup_provider
 from .checker_setup import CheckerSetupService
 from .toolkit_saved_requests import ToolkitSavedRequests, ToolkitSavedRequestsError, MAX_MANIFEST_BYTES
 from .service_callback import MCP_CALLBACK_PATH, callback_landing, callback_unavailable
@@ -117,12 +116,19 @@ def setup_home():
     return saved_state_root(APP_ROOT / ".studio")
 
 
+def local_colony_available():
+    return (getattr(app.state, "local_team_terminal", None) is not None
+            or getattr(app.state, "browser_colony", None) is not None)
+
+
 STUDIO_ROOT = setup_home()
-provider_settings = ProviderSettings(STUDIO_ROOT)
-architect = ArchitectService(STUDIO_ROOT)
+provider_settings = GuideProviderSettings(STUDIO_ROOT)
+architect = ArchitectService(STUDIO_ROOT, local_colony_available=local_colony_available)
 architect.provider_settings = provider_settings
 projects = ProjectStore(STUDIO_ROOT)
-guide = GuideService(GuideStore(STUDIO_ROOT), architect, organization=load_organization_plugin())
+guide = GuideService(GuideStore(STUDIO_ROOT), architect, organization=load_organization_plugin(),
+                     local_colony_available=local_colony_available,
+                     local_colony_browser=lambda: getattr(app.state, "browser_colony", None) is not None)
 toolkit_saved_requests = ToolkitSavedRequests(STUDIO_ROOT / 'toolkit-saved-requests')
 
 
@@ -230,14 +236,14 @@ def select_local_application_runtime(selected, *, remote_control_selection=None,
     Fresh Builds select it once; continuations retain their original source.
     """
     global application_host
-    from .runtime_selection import MetaToolkitRuntimeTarget
-    if type(selected) is not MetaToolkitRuntimeTarget:
-        raise TypeError("Select the original trusted Meta Toolkit runtime target.")
+    from .runtime_selection import MetaRuntimeTarget, PRODUCT_TARGET_TYPES
+    if type(selected) not in PRODUCT_TARGET_TYPES:
+        raise TypeError("Select the original trusted Meta or Meta Toolkit runtime target.")
     if remote_control_selection is not None:
         from .remote_product_control import ProductControlSelection
         if type(remote_control_selection) is not ProductControlSelection:
             raise TypeError("Select the original private Linux product control owner.")
-    from .connect_application_startup import _ModelConfiguration
+    from .meta_host_startup import _ModelConfiguration
     if model_configuration is not None and type(model_configuration) is not _ModelConfiguration:
         raise TypeError("Select the original application model configuration owner.")
     if model_configuration is not None:
@@ -257,7 +263,8 @@ def select_local_application_runtime(selected, *, remote_control_selection=None,
                 or application_host.replacement_selection is not replacement_selection
                 or application_host.application_configuration_selection is not application_configuration_selection
                 or application_host.retained_ordinary_applications is not retained_ordinary_applications
-                or application_host.ordinary_meta_gateway is not ordinary_meta_gateway):
+                or application_host.ordinary_meta_gateway is not ordinary_meta_gateway and not (
+                    type(selected) is MetaRuntimeTarget and ordinary_meta_gateway is None)):
             raise DraftConflict("Preserve the original selected application runtime owner.")
         application_host._require_registry()
         if application_host._selected_model_configuration() != selected_models:
@@ -334,8 +341,16 @@ cloud_transport = None
 if gcp_preflight.command.available:
     cloud_home = gcp_preflight.command.environment.get("HOME", str(Path.home()))
     cloud_config = gcp_preflight.command.environment.get("CLOUDSDK_CONFIG", str(Path(cloud_home) / ".config/gcloud"))
-    cloud_transport = GcpIapTransport(gcp_provisioning.verify, gcp_access.host_keys, gcp_access.identity_file,
-        gcloud_executable=gcp_preflight.command.executable, cli_home=cloud_home, cli_config_directory=cloud_config)
+    try:
+        # Any future operation's identity file will be under this root.
+        checked_iap_path(gcp_access.root)
+        cloud_transport = GcpIapTransport(gcp_provisioning.verify, gcp_access.host_keys, gcp_access.identity_file,
+            gcloud_executable=gcp_preflight.command.executable, cli_home=cloud_home, cli_config_directory=cloud_config)
+    except IapPathError:
+        # Keep local setup usable. Block cloud preflight before it can offer a
+        # deployment without a transport. Never substitute another CLI context.
+        gcp_preflight.command.unavailable_reason = (
+            "Google Cloud deployment requires absolute paths without percent signs or tildes.")
 remote_deployment = RemoteDeploymentService(STUDIO_ROOT, guide, implementation, deployment,
     transport=configured_ssh_transport(), cloud_transport=cloud_transport)
 remote_deployment.cloud_removal_status = gcp_provisioning.lifecycle
@@ -486,6 +501,12 @@ async def request_validation_error(request: Request, error: RequestValidationErr
 
 @app.middleware("http")
 async def local_requests(request: Request, call_next):
+    browser = getattr(app.state, "colony_browser", None)
+    if browser is not None:
+        from .colony_browser_session import guard_colony_request
+        denied = guard_colony_request(request)
+        if denied is not None:
+            return denied
     if request.url.path == '/api/provider-setup' or request.url.path.startswith('/api/provider-setup/'):
         # This protected route authenticates the original host context and its
         # exact origin before consuming a bounded private body. A public host
@@ -528,16 +549,23 @@ async def local_requests(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
+    if browser is not None and response.headers.get("content-type", "").startswith("text/html"):
+        # A one-shot Console handoff verifies the exact Forge Origin on a
+        # cross-port form POST. Never forward the Guide path or parameters.
+        response.headers["Referrer-Policy"] = "strict-origin"
+        response.headers["X-Frame-Options"] = "DENY"
     response.headers["Cache-Control"] = "no-store" if request.url.path.startswith("/api/") or request.url.path == MCP_CALLBACK_PATH else "no-cache"
     return response
 
 
 def cloud_capability() -> dict:
-    binary = shutil.which("gcloud")
-    if not binary:
-        return {"available": False, "project": None, "reason": "The package includes Google Cloud CLI setup instructions."}
+    command = gcp_preflight.command
+    if not command.available:
+        return {"available": False, "project": None, "reason": command.unavailable_reason
+                or "The package includes Google Cloud CLI setup instructions."}
     try:
-        result = subprocess.run([binary, "config", "get-value", "project"], capture_output=True, text=True, timeout=5, check=False)
+        result = subprocess.run([command.executable, "config", "get-value", "project"], env=command.environment,
+                                capture_output=True, text=True, timeout=5, check=False)
         value = result.stdout.strip()
         project = value if result.returncode == 0 and value and value != "(unset)" else None
     except (OSError, subprocess.TimeoutExpired):
@@ -569,10 +597,18 @@ def agent_team_runtime():
             "release": public_meta_runtime.RELEASE_URL}
 
 
+def guide_runtime():
+    """The Meta runtime the trusted launcher selected for Forge's own agents (the guide, the builder and
+    the visual critic); None without such a selection, as in the developer entry."""
+    from .bootstrap import public_guide_runtime
+    return public_guide_runtime()
+
+
 @app.get("/api/capabilities")
 async def capabilities():
     return {"planner": planner_capability(), "platform": "mac" if platform.system() == "Darwin" else "linux", "gcp": await asyncio.to_thread(cloud_capability),
             "version": forge_release(), "ordinary_runtime": ordinary_runtime(), "agent_team_runtime": agent_team_runtime(),
+            "guide_runtime": guide_runtime(),
             "rehearsal": {"start_request_replay": True}, "agent_team": deployment.agent_team_availability()}
 
 
@@ -815,7 +851,7 @@ class ManualIntent(BaseModel):
 class GuideResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: int = Field(ge=1, strict=True)
-    action: str = Field(default="answer", pattern="^(answer|chat|back|manual|organization)$")
+    action: str = Field(default="answer", pattern="^(answer|chat|back|manual|organization|game_studio)$")
     organization_fingerprint: str | None = Field(default=None, strict=True, pattern=r"^[0-9a-f]{64}$")
     selected: list[str] = Field(default_factory=list, max_length=6)
     text: str = Field(default="", max_length=6000)
@@ -827,6 +863,9 @@ class GuideResponse(BaseModel):
 
     @model_validator(mode="after")
     def combined_answer(self):
+        if self.action == "game_studio" and (self.text or self.selected or self.blueprint is not None
+                                             or self.stage is not None):
+            raise ValueError("Select the game studio starter separately from a Guide answer.")
         if self.action == "organization":
             if (self.organization_fingerprint is None or self.selected or self.text or self.attachments
                     or self.stage is not None or self.blueprint is not None
@@ -1816,8 +1855,8 @@ async def build_implementation(identity: str, value: ImplementationRequest):
                 raise DraftConflict("Runtime refresh needs the exact current independently accepted application. Reload its status before continuing.")
             target = await asyncio.to_thread(implementation.selected_runtime_target, identity,
                 build_id=value.previous_build_id, source_digest=checked.get("source_digest"))
-            from .runtime_selection import MetaToolkitRuntimeTarget
-            if type(target) is MetaToolkitRuntimeTarget and application_host is not None:
+            from .runtime_selection import PRODUCT_TARGET_TYPES
+            if type(target) in PRODUCT_TARGET_TYPES and application_host is not None:
                 if type(application_host) is LocalApplicationRegistry:
                     selected = application_host.initial_build_options(identity, value.version)
                 elif type(application_host) is ForgeApplicationHost:
@@ -1825,8 +1864,7 @@ async def build_implementation(identity: str, value: ImplementationRequest):
                 else:
                     raise DraftConflict("Runtime refresh needs the original trusted application source owner.")
                 current_target = selected.get("runtime_target")
-                if (type(current_target) is not MetaToolkitRuntimeTarget
-                        or current_target.target != target.target):
+                if type(current_target) is not type(target) or current_target.target != target.target:
                     raise DraftConflict("Runtime refresh must retain the accepted SDK family and deployment platform.")
                 target = current_target
             options = {"preserve_design": True, "runtime_target": target}
@@ -1910,7 +1948,9 @@ def blueprint_or_error(value):
 @app.get("/api/workbench")
 async def workbench():
     from .blueprint import starter_blueprint
-    return {"blueprint": starter_blueprint().model_dump(mode="json"), "capabilities": await capabilities(),
+    return {**({"local_team_browser": True} if getattr(app.state, "browser_colony", None) is not None else {}),
+            **({"local_team_terminal": True} if getattr(app.state, "local_team_terminal", None) is not None else {}),
+            "blueprint": starter_blueprint().model_dump(mode="json"), "capabilities": await capabilities(),
             "architect": architect.status(), "presets": [], "projects": await asyncio.to_thread(projects.list)}
 
 
@@ -1920,12 +1960,90 @@ async def blueprint_schema():
     return Blueprint.model_json_schema()
 
 
+@app.post("/api/guide/{identity}/local-team", status_code=202)
+async def open_local_team(identity: str, request: Request):
+    from .local_team import send_to_terminal
+    return await send_to_terminal(request, identity, guide.store)
+
+
+@app.post("/api/colony/session/quit")
+async def quit_local_forge(request: Request):
+    body = await request.body()
+    browser_host(request)
+    if (request.scope.get("query_string") or request.headers.getlist("content-type") != ["application/json"]
+            or not re.fullmatch(rb"[ \r\n\t]*\{[ \r\n\t]*\}[ \r\n\t]*", body)):
+        raise HTTPException(422, "Quit Forge expects an empty JSON object.")
+    app.state.colony_browser.request_quit()
+    return {"quitting": True}
+
+
+@app.get("/api/guide/{identity}/colony")
+@app.post("/api/guide/{identity}/colony")
+async def local_browser_colony(identity: str, request: Request):
+    from .browser_colony import handle
+    return await handle(request, identity, guide.store, browser_host(request), app.state.colony_browser.origin)
+
+
+@app.get("/api/colony/saved-providers")
+@app.post("/api/colony/saved-providers")
+async def saved_colony_providers(request: Request):
+    return await browser_host(request).saved_providers(STUDIO_ROOT, request)
+
+
+@app.get("/api/guide/{identity}/colony/providers")
+@app.post("/api/guide/{identity}/colony/providers")
+async def local_colony_providers(identity: str, request: Request):
+    from .browser_colony import providers
+    return await providers(request, identity, guide.store, browser_host(request))
+
+
+def browser_host(request: Request):
+    from .colony_browser_session import guard_colony_request
+    host = getattr(app.state, "browser_colony", None)
+    if host is None or getattr(app.state, "colony_browser", None) is None:
+        raise HTTPException(404, "No local browser host is running.")
+    # Body reads may suspend. Check that the tab still owns this session.
+    if guard_colony_request(request) is not None:
+        raise HTTPException(403, "Reopen this colony from the installed Forge.")
+    return host
+
+
 @app.post("/api/blueprint/validate")
 async def validate_blueprint(value: dict):
     from .compiler import package_preview
+    from .portable_team import UnsupportedTeam, export_team
     spec = blueprint_or_error(value)
     try:
-        return await asyncio.to_thread(package_preview, spec)
+        preview = await asyncio.to_thread(package_preview, spec)
+        # The portable definition and the installer have independent eligibility.
+        # Keep the additional bytes in this review, outside the ZIP and Guide.
+        terminal = getattr(app.state, "local_team_terminal", None)
+        browser = getattr(app.state, "browser_colony", None) is not None
+        local = terminal is not None or browser
+        try:
+            team = await asyncio.to_thread(export_team, spec)
+        except UnsupportedTeam as error:
+            if local:
+                preview["local_team_unavailable"] = str(error)
+            return preview
+        except ValueError:
+            return preview
+        preview["portable_team"] = team.decode("utf-8")
+        preview["portable_team_sha256"] = hashlib.sha256(team).hexdigest()
+        if local:
+            from .local_team import check_size
+            try:
+                check_size(team)
+            except UnsupportedTeam as error:
+                preview["local_team_unavailable"] = str(error)
+            else:
+                if browser:
+                    preview["local_team_browser"] = True
+                    return preview
+                preview["local_team_terminal"] = True
+                if terminal.finder is not None:
+                    preview["local_team_finder"] = terminal.finder.search
+        return preview
     except ValueError as error:
         raise HTTPException(422, str(error)) from None
 
@@ -1950,8 +2068,13 @@ async def blueprint_package(value: dict):
 
 
 @app.post("/api/blueprint/import")
-async def import_blueprint(value: dict):
-    from .blueprint import from_v1
+async def import_blueprint(request: Request, value: dict):
+    from .blueprint import from_v1, parse_blueprint_json
+    # FastAPI validates the object shape but its JSON decoder collapses duplicate keys.
+    try:
+        value = parse_blueprint_json(await request.body())
+    except (ValueError, RecursionError):
+        raise HTTPException(422, "Blueprint must be a JSON object with unique fields.") from None
     warnings = []
     if value.get("schema_version") == 1:
         try:
@@ -2068,8 +2191,16 @@ def provider_public_status():
         public['effective_model'] = route['model']
     settings_root = setup_settings_root(STUDIO_ROOT)
     lent = settings_root != setup_runtime_root(STUDIO_ROOT)
+    choices = getattr(architect, 'guide_model_choices', None)
+    browser = choices is not None and route is None
+    saved = None
     try:
-        locked = canonical_setup_provider(settings_root)
+        if browser:
+            from .provider_settings import canonical_setup_settings, GuideModelUnavailable
+            saved = canonical_setup_settings(settings_root, include_models=not lent)
+            locked = saved['provider'] if saved is not None else None
+        else:
+            locked = canonical_setup_provider(settings_root)
         binding_error = None
     except ProviderSettingsUnavailable as error:
         # A previous generation only lends its settings; it never binds a fresh one.
@@ -2084,6 +2215,37 @@ def provider_public_status():
         if locked is not None and locked != route['provider']:
             binding_error = 'The saved setup provider differs from this selected model host. Preserve its native state.'
         locked = route['provider']
+    if browser and not binding_error and not public['load_error']:
+        for row in public['providers']:
+            name = row['provider']
+            if locked and name != locked:
+                continue
+            offered = choices.get(name, [])
+            editable = (not locked or lent) and row['editable'] and 'MOBKIT_ARCHITECT_MODEL' not in os.environ
+            if editable and offered:
+                row['model_choices'] = offered
+                if lent:
+                    row['inherited_provider'] = True
+            try:
+                if editable and offered and not row['configured']:
+                    # Preselect Core's default only for a new key. Existing key-only
+                    # setups keep their historical model until explicitly changed.
+                    model = offered[0]
+                else:
+                    model, _ = architect.guide_models_for(name, None, saved)
+            except GuideModelUnavailable:
+                row['guide_model_unavailable'] = True
+                if name == public['effective_provider']:
+                    public['effective_provider'] = None
+                    public['model_repair_provider'] = name
+                continue
+            except ProviderSettingsUnavailable as error:
+                binding_error = str(error)
+                break
+            if model in offered:
+                row['guide_model'] = model
+                if name == public['effective_provider']:
+                    public['effective_model'] = model
     return {**public, 'locked_provider': locked, 'provider_binding_error': binding_error,
             'work_active': bool(provider_owned_work() or architect.provider_stop_failed),
             'runtime_status': architect.state}
@@ -2093,6 +2255,7 @@ class ProviderSettingsBody(BaseModel):
     model_config = ConfigDict(extra='forbid')
     provider: str = Field(pattern='^(openai|anthropic|gemini)$', strict=True)
     api_key: str = Field(min_length=1, max_length=4096, strict=True, repr=False)
+    guide_model: str | None = Field(default=None, min_length=1, max_length=100, strict=True, repr=False)
 
 
 @app.get('/api/provider-settings')
@@ -2132,7 +2295,15 @@ async def save_provider_settings(value: ProviderSettingsBody):
                 for row in public['providers']):
             raise HTTPException(409, 'This provider uses the selected native model host. Its credentials cannot be replaced here.')
         try:
-            provider_settings.save(value.provider, value.api_key)
+            row = next(item for item in public['providers'] if item['provider'] == value.provider)
+            if row.get('guide_model_unavailable') and value.guide_model is None:
+                raise HTTPException(409, 'Select a replacement Guide model before saving.')
+            if value.guide_model is not None:
+                if value.guide_model not in row.get('model_choices', ()):
+                    raise HTTPException(409, 'Choose an available Guide model before starting a new setup team.')
+                provider_settings.save(value.provider, value.api_key, guide_model=value.guide_model)
+            else:
+                provider_settings.save(value.provider, value.api_key)
         except ProviderSettingsUnavailable as error:
             raise HTTPException(409, str(error)) from None
         except ValueError:

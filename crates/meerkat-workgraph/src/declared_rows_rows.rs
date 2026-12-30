@@ -383,6 +383,97 @@ fn a_refusal_is_an_answer_and_a_fault_is_not() {
 }
 
 #[test]
+fn only_finite_agent_terms_can_restrict_a_member_grant() {
+    use crate::{
+        WorkDecisionAuthority, WorkDecisionDuration, WorkDecisionIdentity, WorkDecisionSubject,
+        WorkDecisionTerms,
+    };
+    use meerkat_core::{PrincipalKind, PrincipalRef, TrustDomainId};
+
+    let seat = WorkMemberSeat::new(MobIncarnationId::mint(), 1);
+    let kim = party("ops", "kim", seat);
+    let terms = WorkDecisionTerms {
+        authority: WorkDecisionAuthority::AgentConvention,
+        subject: WorkDecisionSubject::Topic(WorkDecisionTopic::new("pricing").unwrap()),
+        duration: WorkDecisionDuration::Standing,
+        expires_at: None,
+        review_at: Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+    };
+    let person = PrincipalRef::in_domain(
+        PrincipalKind::Human,
+        "editor",
+        TrustDomainId::new("ops").unwrap(),
+    )
+    .unwrap();
+    for authority in [
+        WorkDecisionAuthority::Person {
+            identity: WorkDecisionIdentity::from_authenticated(&person).unwrap(),
+        },
+        WorkDecisionAuthority::HostDeclaration,
+        WorkDecisionAuthority::NonDecidingSource,
+    ] {
+        let invalid = WorkDecisionTerms {
+            authority,
+            ..terms.clone()
+        };
+        assert!(pricing().with_terms(invalid.clone()).is_err());
+        let WorkDeclaredContent::Grant(grant) = pricing_row(seat, 1).content else {
+            panic!("a grant row");
+        };
+        assert!(grant.with_terms(invalid).is_err());
+    }
+    assert!(
+        pricing()
+            .with_terms(WorkDecisionTerms {
+                review_at: None,
+                ..terms.clone()
+            })
+            .is_err()
+    );
+    assert!(
+        pricing()
+            .with_terms(WorkDecisionTerms {
+                duration: WorkDecisionDuration::Unspecified,
+                ..terms.clone()
+            })
+            .is_err()
+    );
+    assert!(handover(&kim).with_terms(terms.clone()).is_err());
+
+    let (mut rows, _) = run_over(WorkDeclaredRecordRead::NoDocument);
+    let seated = WorkRegisterSeatAnswer::Seated(seat);
+    let restricted = pricing().with_terms(terms.clone()).unwrap();
+    let made = write_of_declare(
+        rows.declare(&restricted, seated, false, NO_BASIS)
+            .unwrap()
+            .unwrap(),
+    )
+    .made
+    .unwrap();
+    let WorkDeclaredContent::Grant(grant) = &made.content else {
+        panic!("a grant row");
+    };
+    assert_eq!(grant.terms(), Some(&terms));
+    let (mut restored, _) = run_over(document(1, vec![made.clone()]));
+    assert_eq!(
+        restored.declare(&restricted, seated, false, NO_BASIS),
+        Ok(Ok(WorkDeclaredDeclareAnswer::Unchanged { row: made }))
+    );
+    let once = pricing()
+        .with_terms(WorkDecisionTerms {
+            duration: WorkDecisionDuration::Once,
+            ..terms
+        })
+        .unwrap();
+    for different in [pricing(), once] {
+        assert_eq!(
+            restored.declare(&different, seated, false, NO_BASIS),
+            Ok(Err(WorkDeclaredRowsRefusal::NameInUse))
+        );
+    }
+}
+
+#[test]
 fn a_row_whose_seat_ended_is_replaced_and_one_whose_seat_stands_is_not() {
     let incarnation = MobIncarnationId::mint();
     let first = WorkMemberSeat::new(incarnation, 1);

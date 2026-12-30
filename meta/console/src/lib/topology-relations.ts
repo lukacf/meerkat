@@ -16,7 +16,7 @@ import type {
   ConsoleTopologyStore,
 } from "../../../packages/console-components/src/topology/types";
 import type { ConsoleAgent, ConsoleAgentListConfig, ConsoleFrame, ProfileCapabilities } from "../types";
-import { AGENT_BUCKET_ORDER, bucketOf } from "./agent-buckets";
+import { agentSectionRuleFor } from "./agent-buckets";
 import { agentHealth, isAgentWorking } from "./agent-status";
 import { CONSOLE_COMMAND_NAMES, type ConsoleCommandName } from "./headless";
 
@@ -45,6 +45,37 @@ function list(value: unknown, key: string): unknown[] {
   return isRecord(value) && Array.isArray(value[key]) ? value[key] as unknown[] : [];
 }
 
+function deliveriesByRecipient(historyResponse: unknown) {
+  // Many routes share a recipient. Sum each distinct destination once
+  // so matching routes never have to scan the entire delivery history.
+  type Destination = { sink: string; module: string; sent: number; failed: number; lastAtMs: number | null };
+  const byRecipient = new Map<string, Map<string, Destination>>();
+  for (const delivery of list(historyResponse, "deliveries")) {
+    if (!isRecord(delivery)) continue;
+    const recipient = text(delivery.recipient);
+    if (!recipient) continue;
+    const sink = text(delivery.sink);
+    const module = text(delivery.target_module);
+    let destinations = byRecipient.get(recipient);
+    if (!destinations) {
+      destinations = new Map();
+      byRecipient.set(recipient, destinations);
+    }
+    const key = JSON.stringify([sink, module]);
+    let counts = destinations.get(key);
+    if (!counts) {
+      counts = { sink, module, sent: 0, failed: 0, lastAtMs: null };
+      destinations.set(key, counts);
+    }
+    const status = text(delivery.status);
+    if (status === "sent" || status === "delivered") counts.sent++;
+    else if (status === "failed" || status === "dead_letter" || status === "delivery_failed") counts.failed++;
+    const at = finite(delivery.final_attempt_ms) ?? finite(delivery.first_attempt_ms);
+    if (at !== null && (counts.lastAtMs === null || at > counts.lastAtMs)) counts.lastAtMs = at;
+  }
+  return byRecipient;
+}
+
 /**
  * Routes from `meta/routing/routes/list`, with the deliveries of
  * `meta/delivery/history` counted onto the route they match. Deliveries name
@@ -56,9 +87,11 @@ export function normalizeTopologyRoutes(
   routesResponse: unknown,
   historyResponse?: unknown,
 ): ConsoleTopologyRoute[] {
-  const deliveries = list(historyResponse, "deliveries").filter(isRecord);
+  const entries = list(routesResponse, "routes");
+  if (!entries.length) return [];
+  const byRecipient = deliveriesByRecipient(historyResponse);
   const routes: ConsoleTopologyRoute[] = [];
-  for (const raw of list(routesResponse, "routes")) {
+  for (const raw of entries) {
     if (!isRecord(raw)) continue;
     const key = text(raw.route_key);
     const recipient = text(raw.recipient);
@@ -69,15 +102,13 @@ export function normalizeTopologyRoutes(
     let sent = 0;
     let failed = 0;
     let lastAtMs: number | null = null;
-    for (const delivery of deliveries) {
-      if (text(delivery.recipient) !== recipient) continue;
-      if (sink && text(delivery.sink) && text(delivery.sink) !== sink) continue;
-      if (module && text(delivery.target_module) && text(delivery.target_module) !== module) continue;
-      const status = text(delivery.status);
-      if (status === "sent" || status === "delivered") sent += 1;
-      else if (status === "failed" || status === "dead_letter" || status === "delivery_failed") failed += 1;
-      const at = finite(delivery.final_attempt_ms) ?? finite(delivery.first_attempt_ms);
-      if (at !== null && (lastAtMs === null || at > lastAtMs)) lastAtMs = at;
+    // A missing sink or module on either side matches any value.
+    for (const target of byRecipient.get(recipient)?.values() ?? []) {
+      if (sink && target.sink && target.sink !== sink) continue;
+      if (module && target.module && target.module !== module) continue;
+      sent += target.sent;
+      failed += target.failed;
+      if (target.lastAtMs !== null && (lastAtMs === null || target.lastAtMs > lastAtMs)) lastAtMs = target.lastAtMs;
     }
     routes.push({
       key,
@@ -186,27 +217,10 @@ export function normalizeTopologyMemoryStore(overview: unknown): ConsoleTopology
   return { id: "team", label: "Team memory", records };
 }
 
-function configuredValue(agent: ConsoleAgent, selector: string): string | null {
-  const name = selector.trim();
-  if (!name) return null;
-  if (name.startsWith("labels.")) return text(agent.labels?.[name.slice("labels.".length)]) || null;
-  if (name.startsWith("label:")) return text(agent.labels?.[name.slice("label:".length)]) || null;
-  switch (name) {
-    case "group": return text(agent.group) || null;
-    case "subgroup": return text(agent.subgroup) || null;
-    case "role": return text(agent.role) || null;
-    case "kind": return text(agent.kind) || null;
-    case "identity": return text(agent.identity) || null;
-    case "member_id": return text(agent.member_id) || null;
-    case "agent_id": return text(agent.agent_id) || null;
-    default: return text(agent.labels?.[name]) || null;
-  }
-}
-
 /**
- * The map's lanes in the sidebar's words: the configured grouping
- * (`agent_list.group_by`, then its fallback group) when the console names
- * one, else the sidebar's buckets; the configured section order first.
+ * The map's lanes in the sidebar's words: the one section rule the sidebar
+ * and the roster panel use (`agentSectionRuleFor`), the configured section
+ * order first. A helper is drawn in its host's lane by the map itself.
  */
 export function topologyGrouping(config: ConsoleAgentListConfig | null | undefined): ConsoleTopologyGrouping {
   if (!config) return BUCKET_GROUPING;
@@ -222,25 +236,8 @@ export function topologyGrouping(config: ConsoleAgentListConfig | null | undefin
 const groupingByConfig = new WeakMap<ConsoleAgentListConfig, ConsoleTopologyGrouping>();
 
 function buildTopologyGrouping(config: ConsoleAgentListConfig | null | undefined): ConsoleTopologyGrouping {
-  const selectors = (config?.group_by || []).map((value) => value.trim()).filter(Boolean);
-  const configuredOrder = (config?.section_order || []).map((value) => value.trim()).filter(Boolean);
-  if (selectors.length > 0) {
-    const fallback = text(config?.fallback_group) || "Agents";
-    return {
-      sectionOf: (agent) => {
-        for (const selector of selectors) {
-          const value = configuredValue(agent, selector);
-          if (value) return value;
-        }
-        return fallback;
-      },
-      order: configuredOrder,
-    };
-  }
-  return {
-    sectionOf: (agent) => bucketOf(agent),
-    order: configuredOrder.length > 0 ? [...configuredOrder, ...AGENT_BUCKET_ORDER] : AGENT_BUCKET_ORDER,
-  };
+  const rule = agentSectionRuleFor(config);
+  return { sectionOf: (agent) => rule.sectionOf([agent]), order: rule.order };
 }
 
 /**

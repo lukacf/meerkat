@@ -21,7 +21,7 @@ fn sha256_hex(text: &str) -> String {
 /// The embedded bundle in its three parts: its title (what stands before
 /// the maintainer comment), the comment with the blank line below it, and
 /// the body (the instructions and the three sections).
-fn bundle_parts() -> (&'static str, &'static str, &'static str) {
+pub(super) fn bundle_parts() -> (&'static str, &'static str, &'static str) {
     let comment_start = EMBEDDED_PROMPT_V0
         .find("<!--")
         .expect("the bundle has a maintainer comment");
@@ -42,7 +42,12 @@ fn bundle_parts() -> (&'static str, &'static str, &'static str) {
 
 /// `text` with each placeholder name replaced by its text, one name after
 /// another: how the last release filled the bundle.
-fn filled_as_released(text: &str, manifest: &str, tombstones: &str, transcript: &str) -> String {
+pub(super) fn filled_as_released(
+    text: &str,
+    manifest: &str,
+    tombstones: &str,
+    transcript: &str,
+) -> String {
     text.replace(MANIFEST_PLACEHOLDER, manifest)
         .replace(TOMBSTONES_PLACEHOLDER, tombstones)
         .replace(TRANSCRIPT_PLACEHOLDER, transcript)

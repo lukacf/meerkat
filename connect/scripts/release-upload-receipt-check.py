@@ -7,6 +7,10 @@
 FILE... are the files about to be uploaded, as they are now, all of one target: every file of the
 receipt, and no other. Nothing may be uploaded unless this tool exits 0.
 
+For the Connect and Forge companion, pass --companion with one platform. Its
+receipt names colony-TARGET, its pins live in release/colony/upload-receipt-pins.json,
+and a complete archive, index and checksum set is required.
+
 The receipt (schema release-upload-receipt/4) is written by release-upload-receipt-write.py, where
 the scans ran, from the two full scan reports: the private-text report of
 release-payload-privacy-scan.py and the credential report of release-payload-credential-scan.py.
@@ -138,6 +142,8 @@ MAX_AGE_HOURS = 24.0
 TOOL = Path(__file__).resolve()
 RELEASE = TOOL.parent.parent / "release"
 PINS_FILE = RELEASE / "upload-receipt-pins.json"
+COMPANION_TARGETS = ("linux-x86_64", "macos-arm64")
+COMPANION_SUFFIXES = (".tar.gz", "-index.json", ".tar.gz.sha256")
 EXCEPTIONS_FILE = RELEASE / "payload-scan-coverage-exceptions.json"
 PINS_SCHEMA = "release-upload-receipt-check/pins/3"
 PINS = ("name_list_sha256", "rules_sha256", "non_published_list_sha256", "detector_pinned_sha256",
@@ -258,10 +264,17 @@ class Names:
         return found
 
 
+def receipt_target(target: str, companion: bool) -> str:
+    return f"colony-{target}" if companion else target
+
+
 class Checkout:
     """The commit of the checkout this tool runs from, and the files it holds there."""
 
-    def __init__(self):
+    def __init__(self, *, companion=False):
+        self.companion = companion
+        self.pins_file = RELEASE / "colony" / PINS_FILE.name if companion else PINS_FILE
+        self.pins_label = self.pins_file.relative_to(RELEASE.parent).as_posix()
         top, head = git("rev-parse", "--show-toplevel"), git("rev-parse", "--verify", "HEAD^{commit}")
         commit = (head or b"").decode("ascii", "replace").strip()
         if top is None or not COMMIT.match(commit):
@@ -274,7 +287,7 @@ class Checkout:
         """The bytes of a file of this checkout that are, byte for byte, what its commit holds at that
         path. A link, a file below a linked directory and a file the commit does not track never are:
         the commit holds no such bytes there."""
-        name = "release/" + path.name if path.parent == RELEASE else "this tool"
+        name = path.relative_to(RELEASE.parent).as_posix() if path.is_relative_to(RELEASE) else "this tool"
         problem = Refused(f"pins: {name} is not a regular file that this tool's checkout tracks, "
                           "byte for byte as its commit holds it")
         try:
@@ -300,8 +313,8 @@ class Checkout:
     def sections(self) -> tuple[dict, str]:
         """({target: its name rule and pins}, the sha256 of the pins file). The file is refused as a whole
         when it is not of its schema or when its name rules could give one file name two targets."""
-        raw = self.committed(PINS_FILE)
-        problem = Refused(f"pins: release/{PINS_FILE.name} is not a {PINS_SCHEMA} document: "
+        raw = self.committed(self.pins_file)
+        problem = Refused(f"pins: {self.pins_label} is not a {PINS_SCHEMA} document: "
                           '{"schema", "targets": {TARGET: {names, ' + ", ".join(PINS) + "}}}, names "
                           f'"{HOLDS_TARGET}" or a list of exact file names, each pin 64 lower-case hex digits or null')
         try:
@@ -325,20 +338,27 @@ class Checkout:
             patterns += rule
         holders = [target for target, section in value["targets"].items() if not isinstance(section["names"], list)]
         if len(set(patterns)) != len(patterns):
-            raise Refused(f"pins: release/{PINS_FILE.name} states an exact file name twice: no file name is a name of two targets")
+            raise Refused(f"pins: {self.pins_label} states an exact file name twice: no file name is a name of two targets")
         if any(target in pattern for target in holders for pattern in patterns):
-            raise Refused(f"pins: release/{PINS_FILE.name} states an exact file name that holds a platform target's name: "
+            raise Refused(f"pins: {self.pins_label} states an exact file name that holds a platform target's name: "
                           "no file name is a name of two targets")
+        if self.companion:
+            if set(value["targets"]) != set(COMPANION_TARGETS):
+                raise problem
+            for target, section in value["targets"].items():
+                base = f"meerkat-connect-forge-{VERSION_PLACE}-{target}"
+                if set(section["names"]) != {base + suffix for suffix in COMPANION_SUFFIXES}:
+                    raise Refused(f"pins: expected the three exact companion names for {target}")
         return value["targets"], hashlib.sha256(raw).hexdigest()
 
     def pins(self, target: str) -> tuple[dict, str, Names]:
         """(the pins of target, the sha256 of the pins file, the name rules of every target)."""
         sections, digest = self.sections()
         if target not in sections:
-            raise Refused(f"pins: release/{PINS_FILE.name} has no pins for the target {target}")
+            raise Refused(f"pins: {self.pins_label} has no pins for the target {target}")
         unset = [name for name in PINS if sections[target][name] is None]
         if unset:
-            raise Refused(f"pins: {', '.join(unset)} of the target {target} not set (null) in release/{PINS_FILE.name}: "
+            raise Refused(f"pins: {', '.join(unset)} of the target {target} not set (null) in {self.pins_label}: "
                           "no upload of this target passes until a commit sets every pin")
         return sections[target], digest, Names({name: section["names"] for name, section in sections.items()})
 
@@ -414,7 +434,7 @@ def receipt_rows(receipt: Path) -> tuple:
 
 
 def check(target: str, receipt: Path, release_commit: str, files, *, version: str | None = None,
-          max_age_hours: float = MAX_AGE_HOURS) -> Passed:
+          max_age_hours: float = MAX_AGE_HOURS, companion: bool = False) -> Passed:
     """The check, for a caller in Python: the same judgement as the command line. Returns Passed, or
     raises Refused with every reason (nothing may be uploaded) or Usage for an argument that cannot
     be used. Prints nothing and reads only; the files are read as they are at the call."""
@@ -439,8 +459,10 @@ def check(target: str, receipt: Path, release_commit: str, files, *, version: st
     # What the receipt is held to: this checkout's commit, never the caller.
     pins = pins_sha256 = pins_commit = exceptions_sha256 = names = None
     try:
-        checkout = Checkout()
+        checkout = Checkout(companion=companion)
         pins_commit = checkout.commit
+        if companion and pins_commit != release_commit:
+            problems.append("pins: companion checkout must be the release commit")
         try:
             exceptions_sha256 = hashlib.sha256(checkout.committed(EXCEPTIONS_FILE)).hexdigest()
         except Refused as error:
@@ -460,11 +482,15 @@ def check(target: str, receipt: Path, release_commit: str, files, *, version: st
                                 + (f" (it is one of the target {', '.join(other for other in others if other != target)})"
                                    if others != [target] else ""))
 
+    # Distinct names plus the committed exact patterns above require the entire set.
+    if companion and len(files) != len(COMPANION_SUFFIXES):
+        problems.append("files: companion requires exactly three files for one platform")
+    expected_target = receipt_target(target, companion)
     document, raw, rows = read_receipt(Path(receipt), problems)
     privacy = credential = None
     if document is not None:
-        if document["target"] != target:
-            problems.append(f"receipt: target is not {target}")
+        if document["target"] != expected_target:
+            problems.append(f"receipt: target is not {expected_target}")
         if rows is not None:
             for name, size, digest in files:
                 if (name, size, digest) not in rows:
@@ -525,13 +551,14 @@ def check(target: str, receipt: Path, release_commit: str, files, *, version: st
     line = ("UPLOAD-CHECK PASS files=%d %s release_commit=%s receipt=%s privacy_report=%s credential_report=%s "
             "target=%s pins=%s pins_commit=%s" % (
                 len(files), " ".join("%s=%s:%d" % (name, digest, size) for name, size, digest in files), release_commit,
-                receipt_sha256, privacy["report_sha256"], credential["report_sha256"], target, pins_sha256, pins_commit))
-    return Passed(line, target, release_commit, tuple(files), receipt_sha256, pins_sha256, pins_commit)
+                receipt_sha256, privacy["report_sha256"], credential["report_sha256"], expected_target, pins_sha256, pins_commit))
+    return Passed(line, expected_target, release_commit, tuple(files), receipt_sha256, pins_sha256, pins_commit)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                      allow_abbrev=False)
+    parser.add_argument("--companion", action="store_true", help="use the committed Connect and Forge companion policy")
     parser.add_argument("--target", required=True, help="the target of the files; its pins are read from the checkout")
     parser.add_argument("--receipt", type=Path, required=True, help="the upload receipt of the files")
     parser.add_argument("--release-commit", required=True, help="the full id of the commit being released")
@@ -541,7 +568,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         passed = check(args.target, args.receipt, args.release_commit, args.files, version=args.version,
-                       max_age_hours=args.max_age_hours)
+                       max_age_hours=args.max_age_hours, companion=args.companion)
     except Usage as error:
         print(f"release-upload-receipt-check: usage error: {error}", file=sys.stderr)
         return 2

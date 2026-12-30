@@ -155,6 +155,7 @@ impl PrivateOriginals {
                 }
                 GovernedInputError::EntryRefused(_) => "GovernedInput::EntryRefused",
             },
+            IdentityRuntimeError::ImageCapabilityUnavailable => "ImageCapabilityUnavailable",
             IdentityRuntimeError::ToolArtifactRefused(..) => "ToolArtifactRefused",
             IdentityRuntimeError::UnknownIdentity(..) => "UnknownIdentity",
             IdentityRuntimeError::NotAddressable(..) => "NotAddressable",

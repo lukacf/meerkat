@@ -376,7 +376,7 @@ AAuthorize ==
 AOpen(inc) ==
     BeginSpawnExecFresh(Id1, inc[1], inc[2], inc[3], AuditDigest, FALSE, AuditMode, Some(inc[4]), None, None,
                         FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
-                        None, None, None, None, FALSE, FALSE, TRUE, FALSE)
+                        None, None, None, None, FALSE, FALSE, TRUE, FALSE, FALSE)
 ASeatAs(inc, archived, unborn, fresh) ==
     CommitDormantSeatRunning(Id1, inc[1], inc[2], inc[3], FALSE, AuditMode, inc[4], None, archived, FALSE, unborn, fresh, FALSE)
 ASeat(inc) == \E archived \in BOOLEAN, unborn \in BOOLEAN, fresh \in BOOLEAN : ASeatAs(inc, archived, unborn, fresh)
@@ -1076,7 +1076,7 @@ H2Authorize ==
 H2Open(custody) ==
     BeginSpawnExecFresh(Id2, Rid2, 2, 0, AuditDigest, FALSE, AuditMode, Some(Sess2), None, None,
                         FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
-                        None, None, None, None, FALSE, FALSE, custody, FALSE)
+                        None, None, None, None, FALSE, FALSE, custody, FALSE, FALSE)
 H2Spawn ==
     CommitSpawnMembershipFresh(Id2, Rid2, 2, 0, AuditDigest, FALSE, AuditMode, Some(Sess2), None,
                                None, None, None, None, None, FALSE)
@@ -1198,7 +1198,7 @@ POwner == BindOwnerBridgeSessionRunning(Sess3, FALSE, FALSE)
 PBeginHost == BeginHostBindFreshUnplaced(Host1, "peeraddress_1", 1)
 PCommitHost ==
     CommitHostBind(Host1, "peersigningkey_1", "peeraddress_1", 1, 1, 1, 4, AuditEngine,
-                   TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, {}, TRUE, None)
+                   TRUE, TRUE, TRUE, TRUE, TRUE, TRUE, {}, TRUE, None, FALSE)
 PAuthorize(id) ==
     AuthorizeSpawnProfileRunning(id, AuditProfile, AuditModel, AuditDigest, AuditDigest, AuditDigest, None, None, FALSE, Some(AuditDigest))
 \* The placed spawn ladder of member id (runtime rid, fence f), with or
@@ -1206,7 +1206,7 @@ PAuthorize(id) ==
 POpen(id, rid, f, custody) ==
     BeginSpawnExecRemote(id, rid, f, 0, AuditDigest, FALSE, AuditMode, None, None, Some(Host1),
                          FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
-                         None, Some(PlacedSpawn1), Some(AuditOperation), Some(Sess3), FALSE, FALSE, custody, FALSE)
+                         None, Some(PlacedSpawn1), Some(AuditOperation), Some(Sess3), FALSE, FALSE, custody, FALSE, FALSE)
 PAbort(id) == AbortSpawnExecMaterializePendingRunning(id)
 \* The placed member's commit (member 2, on the session its host created,
 \* endpoint 2), its retirement (releasing its binding) and the placed end.

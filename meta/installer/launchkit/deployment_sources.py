@@ -9,8 +9,6 @@ import uuid
 import zipfile
 
 from .artifact_binding import proposal_hash, report_brief_hash
-from .blueprint import Blueprint
-from .guide_models import review_readiness
 from .projects import DraftConflict, fingerprint
 
 NATIVE_SOURCE = "native-team-source.json"
@@ -21,7 +19,7 @@ _NATIVE_PATHS = frozenset({
     "app.py", "mcp_connections.py", "setup.py", "application_configuration.py", "console_configuration.py",
     "console_auth.py", "remote_operations.py", "connectors.py", "storage_setup.py", "install_gateway.py",
     "native_definition_continuity.py",
-    "launchkit/__init__.py", "launchkit/connect_application_finalizer.py",
+    "launchkit/__init__.py", "launchkit/meta_host_startup.py", "launchkit/connect_application_finalizer.py",
     "launchkit/connect_application_policy.py", "launchkit/connect_installer_caller.py",
     "launchkit/connect_policy_input.py", "launchkit/connect_application_startup.py",
     "launchkit/connect_application_callbacks.py", "launchkit/connect_member_class_requests.py",
@@ -70,6 +68,8 @@ def _inventory(files):
 
 
 def compile_native_source(state, version):
+    from .blueprint import Blueprint
+    from .guide_models import review_readiness
     if (type(version) is not int or state.get("version") != version or state.get("status") != "ready"
             or not state.get("blueprint") or state.get("proposal") is not None or state.get("question") is not None
             or (state.get("operation") or {}).get("status") == "running"):

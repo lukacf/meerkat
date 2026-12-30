@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Pack one release binary into the archive the SDKs install from:
+#
+#   scripts/release-pack-archive ARCHIVE DIRECTORY NAME
+#
+# writes ARCHIVE (a .tar.gz) with DIRECTORY/NAME as its one member, named
+# NAME: one plain ustar header for a regular file, its data, the end of the
+# archive, and nothing else. That is the one shape the Python and TypeScript
+# SDKs read (scripts/check-release-archive-shape reads it back in the same
+# job, before anything is published).
+#
+# Why not a plain `tar -czf`: on a macOS runner the system tar writes an
+# AppleDouble member (`._NAME`) beside a file that carries an extended
+# attribute, and may write a pax extended header; the SDKs refuse both, and a
+# published archive is never replaced. Here:
+#   --format=ustar       leaves no room for a pax or GNU extension header;
+#   COPYFILE_DISABLE=1   keeps the macOS tar from adding AppleDouble members.
+# GNU tar and the macOS tar both take this command; GNU tar ignores the
+# variable.
+set -euo pipefail
+
+if [[ $# -ne 3 ]]; then
+  echo "usage: release-pack-archive ARCHIVE DIRECTORY NAME" >&2
+  exit 2
+fi
+archive="$1"
+directory="$2"
+name="$3"
+
+if [[ "${archive}" != *.tar.gz ]]; then
+  echo "release-pack-archive: ${archive} is not a .tar.gz" >&2
+  exit 2
+fi
+if [[ -z "${name}" || "${name}" == */* || "${name}" == .* ]]; then
+  echo "release-pack-archive: the member name must be a plain file name, not '${name}'" >&2
+  exit 2
+fi
+if [[ ! -f "${directory}/${name}" || -L "${directory}/${name}" ]]; then
+  echo "release-pack-archive: ${directory}/${name} is not a regular file" >&2
+  exit 2
+fi
+
+COPYFILE_DISABLE=1 tar --format=ustar -czf "${archive}" -C "${directory}" "${name}"

@@ -9,6 +9,7 @@ ready, and stops it with SIGINT, as a terminal Control-C would.
 A second package adds ordinary application code (application/__init__.py: one
 scoped host callback for the lead and one schedule runnable) and runs on the
 same verified gateways, which install.sh reuses without a new download.
+It reports startup steps to Forge before the host attests readiness.
 
 The provider key is a placeholder and no agent turn is sent, so no provider
 request is made.
@@ -19,7 +20,9 @@ Logs are written into the work folder. Any failed check exits non-zero.
 import json
 import os
 from pathlib import Path
+import platform
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -34,7 +37,10 @@ from launchkit.blueprint import starter_blueprint  # noqa: E402
 from launchkit.compiler import generate_package  # noqa: E402
 
 VERSION = public_meta_runtime.VERSION
-TARGET = "x86_64-unknown-linux-gnu"
+TARGETS = {
+    ("Linux", "x86_64"): ("linux", "x86_64-unknown-linux-gnu"),
+    ("Darwin", "arm64"): ("mac", "aarch64-apple-darwin"),
+}
 PLACEHOLDER_KEY = "forge-ci-placeholder-not-a-provider-key"
 PROVIDER_KEYS = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY")
 
@@ -63,9 +69,9 @@ def run(team, work, name, arguments, timeout):
     return text
 
 
-def export(team):
+def export(team, target="linux"):
     plan = starter_blueprint().model_dump(mode="json")
-    plan["target"] = "linux"
+    plan["target"] = target
     team.mkdir(parents=True)
     for item in generate_package(plan, public_runtime=True):
         path = team / item.path
@@ -73,6 +79,7 @@ def export(team):
         path.write_bytes(item.as_bytes())
         os.chmod(path, item.mode)
     definition = json.loads((team / "deployment.json").read_text())
+    check(definition["target"] == target, f"the exported team targets {target}")
     check(definition["mobkitVersion"] == VERSION, f"the exported team pins Meta {VERSION}")
     return definition
 
@@ -122,21 +129,68 @@ def identities(port):
         return None, []
 
 
-def start_until_ready_then_interrupt(team, work, name, definition):
+def check_application_progress(reader, process, definition, deadline):
+    """Read the generated host's private pipe with the same deadline as the Console."""
+    from launchkit import deployment_worker as worker
+
+    pending = bytearray()
+    steps, agents = [], []
+    while time.monotonic() < deadline:
+        if not select.select([reader], [], [], max(0, deadline - time.monotonic()))[0]:
+            break
+        block = os.read(reader.fileno(), 65536)
+        if not block:
+            break
+        pending.extend(block)
+        while b"\n" in pending:
+            line, _, pending = pending.partition(b"\n")
+            if len(line) > worker.MAX_READY_BYTES:
+                raise SystemExit("FAILED: oversized application startup record")
+            payload = json.loads(line)
+            if not isinstance(payload, dict) or "progress" not in payload:
+                worker.readiness(payload, definition, process.pid, definition["port"])
+                check("runtime_starting" in steps and "runtime_ready" in steps
+                    and "gateway_phase" in steps[steps.index("runtime_starting"):steps.index("runtime_ready")],
+                    "application-start: Forge received runtime progress before verified native readiness")
+                return
+            if len(payload) != 1 or len(line) + 1 > worker.MAX_STARTUP_STEP_BYTES or len(steps) >= worker.MAX_STARTUP_STEPS:
+                raise SystemExit("FAILED: the generated application emitted an invalid startup step")
+            record = payload["progress"]
+            sentence = worker.startup_step(record, definition, agents)
+            if not sentence:
+                raise SystemExit("FAILED: Forge could not display the application's startup step")
+            steps.append(record["step"])
+            print("application-start:", sentence, flush=True)
+        if len(pending) > worker.MAX_READY_BYTES:
+            break
+    raise SystemExit("FAILED: the generated application did not report native readiness")
+
+
+def start_until_ready_then_interrupt(team, work, name, definition, *, startup=None):
     port, expected = definition["port"], len(definition["agents"])
     log = work / f"{name}.log"
+    env, descriptors = environment(), ()
+    if startup is not None:
+        from launchkit.deployment_deadlines import STARTUP_STEPS_VARIABLE
+
+        reader, writer = startup
+        descriptors = (writer.fileno(),)
+        env.update({"MOBKIT_LAUNCH_READY_FD": str(writer.fileno()), STARTUP_STEPS_VARIABLE: "1"})
     with log.open("wb") as output:
-        process = subprocess.Popen(["bash", "start.sh"], cwd=team, env=environment(), stdin=subprocess.DEVNULL,
+        process = subprocess.Popen(["bash", "start.sh"], cwd=team, env=env, pass_fds=descriptors, stdin=subprocess.DEVNULL,
             stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
     try:
-        deadline, ready = time.monotonic() + 300, []
+        deadline, ready = time.monotonic() + 300, False
+        if startup is not None:
+            writer.close()
+            check_application_progress(reader, process, definition, deadline)
         while time.monotonic() < deadline and process.poll() is None:
             code, rows = identities(port)
-            ready = [row for row in rows if row.get("health") == "ready"]
-            if code == 200 and len(rows) == expected and len(ready) == expected:
+            ready = code == 200 and len(rows) == expected and all(row.get("health") == "ready" for row in rows)
+            if ready:
                 break
             time.sleep(3)
-        check(process.poll() is None and len(ready) == expected,
+        check(process.poll() is None and ready,
             f"{name}: the Console reports {expected} ready identities on the real gateway")
         os.killpg(process.pid, signal.SIGINT)
         process.wait(timeout=180)
@@ -167,10 +221,10 @@ def interrupt_stopped(fields):
     return fields.get("reason") == "sdk_shutdown_handshake" and "signal" not in fields
 
 
-def application_leg(work, team):
+def application_leg(work, team, target):
     """Ordinary application code on the same verified gateways, with no new download."""
     application_team = work / "application-team"
-    definition = export(application_team)
+    definition = export(application_team, target)
     (application_team / "application").mkdir(exist_ok=True)
     (application_team / "application/__init__.py").write_text(APPLICATION)
     binaries = application_team / ".bin"
@@ -190,22 +244,28 @@ def application_leg(work, team):
         ["bash", "start.sh", "--application-check"], 300)
     check("1 scoped callbacks, 1 schedule runnables" in contract,
         "--application-check loads 1 scoped callback and 1 schedule runnable")
-    start_until_ready_then_interrupt(application_team, work, "application-start", definition)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+        start_until_ready_then_interrupt(application_team, work, "application-start", definition,
+            startup=(reader, writer))
 
 
 def main():
+    host = platform.system(), platform.machine()
+    check(host in TARGETS, f"supported native runner {host}")
+    target, triple = TARGETS[host]
     work = Path(sys.argv[1]).resolve()
     work.mkdir(parents=True, exist_ok=False)
     os.umask(0o022)
     team = work / "team"
-    definition = export(team)
+    definition = export(team, target)
     team.chmod(0o755)
 
     installed = run(team, work, "install", ["bash", "install.sh", "--non-interactive"], 1200)
     check(f"Successfully installed meerkat-meta-{VERSION}" in installed, f"install.sh installed meerkat-meta {VERSION}")
     for archive in ("meta-rpc-gateway", "meta-gateway"):
-        check(f"Verified SHA-256 for {archive}-{VERSION}-{TARGET}.tar.gz." in installed,
-            f"install.sh verified {archive} against the release checksums")
+        check(f"Verified SHA-256 for {archive}-{VERSION}-{triple}.tar.gz." in installed,
+            f"install.sh verified {archive} for {triple} against the release checksums")
     probe = subprocess.run([str(team / ".venv/bin/python"), "-c",
         "import importlib.metadata as m, importlib.util as u; print(m.version('meerkat-meta'), u.find_spec('meerkat_mobkit') is None)"],
         capture_output=True, text=True, timeout=60)
@@ -227,7 +287,7 @@ def main():
     check('"definition_revision": 1' in revision, "--definition-revision reads revision 1 from the native ledger")
 
     start_until_ready_then_interrupt(team, work, "start", definition)
-    application_leg(work, team)
+    application_leg(work, team, target)
     print(f"PASS: the agent team and its application package ran on the published Meta {VERSION} release.",
         flush=True)
 

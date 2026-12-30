@@ -49,6 +49,7 @@ fn two_seated_members() -> (MobMachineAuthority, AgentIdentity, AgentIdentity) {
             mcp: true,
             resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
             approval_forwarding: false,
+            member_work_orders: false,
             live_endpoint: None,
         })
         .expect("recover host");
@@ -74,6 +75,7 @@ fn two_seated_members() -> (MobMachineAuthority, AgentIdentity, AgentIdentity) {
                 external_addressable: true,
                 provision_operation_id: format!("operation-{name}"),
                 operation_owner_session_id: owner.clone(),
+                member_work_orders: false,
             })
             .expect("a placed member with its own peer id recovers");
     }
@@ -178,6 +180,7 @@ fn authority_with_placed_members(members: usize) -> MobMachineAuthority {
             mcp: true,
             resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
             approval_forwarding: false,
+            member_work_orders: false,
             live_endpoint: None,
         })
         .expect("recover host");
@@ -208,6 +211,7 @@ fn authority_with_placed_members(members: usize) -> MobMachineAuthority {
                 external_addressable: true,
                 provision_operation_id: format!("operation-{name}"),
                 operation_owner_session_id: owner.clone(),
+                member_work_orders: false,
             })
             .expect("a placed member with its own peer id recovers");
     }

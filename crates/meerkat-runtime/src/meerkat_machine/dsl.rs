@@ -5156,3 +5156,87 @@ pub type MobToolCallerProvenance = meerkat_core::service::MobToolCallerProvenanc
 pub type OpaquePrincipalToken = meerkat_core::service::OpaquePrincipalToken;
 
 // =====================================================================
+
+#[cfg(test)]
+mod tool_name_filter_parity_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use meerkat_machine_kernels::test_oracle::{GeneratedMachineKernel, KernelValue};
+    use meerkat_machine_schema::identity::{FieldId, NamedTypeId};
+
+    // This child module can call the actual generated private helpers. No test
+    // bridge or replacement predicate stands in for production's comparison.
+    #[test]
+    fn runtime_parity_tool_name_filter_helpers_match_production_for_nonempty_image_sets() {
+        let kernel = GeneratedMachineKernel::new_typed(
+            meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine(),
+        );
+        let state = kernel.initial_state().expect("canonical initial state");
+        for (variant, name, expected_only, expected_allows) in [
+            ("Allow", "view_image", false, true),
+            ("Allow", "other", false, false),
+            ("Deny", "view_image", true, false),
+            ("Deny", "other", false, true),
+        ] {
+            let names = BTreeSet::from([super::ToolName::new(name)]);
+            let production_filter = match variant {
+                "Allow" => super::ToolFilter::Allow(names),
+                "Deny" => super::ToolFilter::Deny(names),
+                _ => unreachable!("fixed filter cases"),
+            };
+            let production_only =
+                super::MeerkatMachineAuthority::meerkat_session_llm_filter_has_view_image_only(
+                    &production_filter,
+                );
+            let production_allows =
+                super::MeerkatMachineAuthority::meerkat_session_llm_filter_allows_view_image(
+                    &production_filter,
+                );
+            let wrapped_name = KernelValue::Named {
+                type_name: NamedTypeId::parse("ToolName").expect("ToolName id"),
+                value: Box::new(KernelValue::String(name.to_owned())),
+            };
+            let filter = KernelValue::Named {
+                type_name: NamedTypeId::parse("ToolFilter").expect("ToolFilter id"),
+                value: Box::new(KernelValue::Map(BTreeMap::from([
+                    (
+                        KernelValue::String("tag".into()),
+                        KernelValue::String(variant.into()),
+                    ),
+                    (
+                        KernelValue::String("names".into()),
+                        KernelValue::Set(BTreeSet::from([wrapped_name])),
+                    ),
+                ]))),
+            };
+            let args = BTreeMap::from([(FieldId::parse("filter").expect("filter field"), filter)]);
+            for (helper, production, expected) in [
+                (
+                    "meerkat_session_llm_filter_has_view_image_only",
+                    production_only,
+                    expected_only,
+                ),
+                (
+                    "meerkat_session_llm_filter_allows_view_image",
+                    production_allows,
+                    expected_allows,
+                ),
+            ] {
+                assert_eq!(
+                    production, expected,
+                    "production {helper}: {variant} {name}"
+                );
+                // The public evaluator checks the full named argument and
+                // return types before these behavioral assertions.
+                let modeled = kernel
+                    .evaluate_helper(&state, helper, &args)
+                    .expect("nonempty typed ToolFilter helper input");
+                assert_eq!(
+                    modeled,
+                    KernelValue::Bool(production),
+                    "oracle/production {helper}: {variant} {name}",
+                );
+            }
+        }
+    }
+}

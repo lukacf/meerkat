@@ -228,16 +228,16 @@ mod tests {
         }
 
         assert!(
-            models.iter().any(|model| model == "gpt-6.2-astra"),
-            "the OpenAI role mix should include gpt-6.2-astra: {models:?}"
+            models.iter().any(|model| model == "gpt-6.3-astra"),
+            "the OpenAI role mix should include gpt-6.3-astra: {models:?}"
         );
         assert!(
-            models.iter().any(|model| model == "claude-opus-5-5"),
-            "the Anthropic role mix should include claude-opus-5-5: {models:?}"
+            models.iter().any(|model| model == "claude-opus-5-6"),
+            "the Anthropic role mix should include claude-opus-5-6: {models:?}"
         );
         assert!(
-            models.iter().any(|model| model == "gemini-4-argon"),
-            "the Google role mix should include gemini-4-argon: {models:?}"
+            models.iter().any(|model| model == "gemini-4-carbon"),
+            "the Google role mix should include gemini-4-carbon: {models:?}"
         );
         for older in ["gpt-5.", "claude-opus-4", "claude-sonnet-4", "gemini-3.1"] {
             assert!(

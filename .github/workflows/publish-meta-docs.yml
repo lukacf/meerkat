@@ -13,7 +13,9 @@ name: Publish Meta docs
 # No nightly catch-up: a push in the same repository cannot be lost the way a
 # cross-repository dispatch could, and the nightly lag check
 # (scripts/check-meta-docs-lag.py) fails while a docs-changing main commit
-# is not mirrored.
+# is not mirrored. While this workflow is disabled no push starts it, and the
+# nightly check reports the lag as a notice instead (nightly.yml's
+# meta-docs-lag job reads this workflow's state).
 #
 # Landing the regenerated snapshot on main. The "Protect MAIN" ruleset
 # requires the CI gate status check, and bot-authored pull requests used to

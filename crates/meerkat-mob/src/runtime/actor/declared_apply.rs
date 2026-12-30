@@ -22,6 +22,118 @@ use crate::runtime::identity_change::{
 };
 
 impl MobActor {
+    /// One declaration step ([`Self::declare_identity_entries`]), and then
+    /// the labels each roster declaration of the step names, set on the
+    /// roster entry of every identity whose member the step leaves on its
+    /// seat ([`Self::follow_declared_labels`]).
+    pub(super) async fn declare_and_follow_identity_entries(
+        &mut self,
+        mut declarations: Vec<IdentityDeclaration>,
+        change: Option<Box<DeclaredChangeWrite>>,
+        release_authority: &CommandAuthority,
+    ) -> Result<DeclarationStep, MobError> {
+        // The labels the step's declarations name, taken out of the
+        // declarations: the step's verdicts say which of their identities
+        // keep their member's seat. A declaration under created custody
+        // carries none: the apply dropped them where it collected its
+        // entries, since a store-owned identity's labels are its row's.
+        let declared_labels: Vec<(AgentIdentity, BTreeMap<String, String>)> = declarations
+            .iter_mut()
+            .filter_map(|declaration| {
+                declaration
+                    .declared_labels
+                    .take()
+                    .map(|labels| (declaration.agent_identity.clone(), labels))
+            })
+            .collect();
+        let step = self
+            .declare_identity_entries(declarations, change, release_authority)
+            .await?;
+        self.follow_declared_labels(&declared_labels, &step.verdicts)
+            .await;
+        Ok(step)
+    }
+
+    /// Set, on the roster entry of each identity of `declared` whose member
+    /// holds its seat through the step, the labels its host's declaration
+    /// names ([`crate::roster::Roster::follow_declared_labels`]): an entry
+    /// the step answered `Kept`, `RuntimeModeRestamp`, `RoleMigrate`,
+    /// `RoleRotate` or `RoleMigrationHeld`. Only the roster entry changes
+    /// here: no row is written, no member step is taken, and nothing is
+    /// built, woken or released, so a member that holds work is left as it
+    /// is. The machine-state watchers are told when an entry changed, as
+    /// they are after a store-owned relabel, since what lists a member's
+    /// labels reads the roster.
+    ///
+    /// A restamp's successor is seated with its member's labels as the
+    /// roster reads them, so its seat row carries the labels set here: a
+    /// declaration that moves a member's runtime mode or role and names
+    /// other labels is carried out in one apply. A label is no part of a
+    /// step that waits or is held: a restamp or a rotation that waits (its
+    /// member holds work) and a role move the step holds (no migration is
+    /// declared for it) leave the entry reading the declared labels. A
+    /// rotation that goes ahead builds its next incarnation from the
+    /// declaration's spec, which carries them.
+    ///
+    /// Every other verdict is left alone. A seat and a fresh life build
+    /// their member from the declaration's spec, which carries the labels
+    /// the declaration names
+    /// ([`crate::runtime::declared_apply::DeclaredEntry::declared_labels`]);
+    /// a held or pending identity has no member; a member step in flight
+    /// is the next apply's, and the member's next wake declares it again;
+    /// a roster's listing of a store-owned name is noted and changes
+    /// nothing, since that identity's labels are its row's; and a candidate
+    /// composition's refusal declares nothing: a candidate follows no
+    /// label. No machine state is read for this: each followed arm of the
+    /// declaration step carries the machine's own custody guard
+    /// (`entry_of_the_declared_custody`), so none of them answers a
+    /// store-owned name's listing or a candidate.
+    async fn follow_declared_labels(
+        &mut self,
+        declared: &[(AgentIdentity, BTreeMap<String, String>)],
+        verdicts: &[DeclarationVerdict],
+    ) {
+        if declared.is_empty() {
+            return;
+        }
+        // The identities to follow, read off the step's verdicts before the
+        // roster is taken.
+        let seated: std::collections::BTreeSet<&AgentIdentity> = verdicts
+            .iter()
+            .filter(|verdict| {
+                matches!(
+                    &verdict.verdict,
+                    Ok(decided) if matches!(
+                        decided.verdict,
+                        mob_dsl::IdentityEntryVerdict::Kept
+                            | mob_dsl::IdentityEntryVerdict::RuntimeModeRestamp
+                            | mob_dsl::IdentityEntryVerdict::RoleMigrate
+                            | mob_dsl::IdentityEntryVerdict::RoleRotate
+                            | mob_dsl::IdentityEntryVerdict::RoleMigrationHeld
+                    )
+                )
+            })
+            .map(|verdict| &verdict.agent_identity)
+            .collect();
+        let followed: Vec<&(AgentIdentity, BTreeMap<String, String>)> = declared
+            .iter()
+            .filter(|(identity, _)| seated.contains(identity))
+            .collect();
+        if followed.is_empty() {
+            return;
+        }
+        let mut relabelled = false;
+        {
+            let mut roster = self.roster.write().await;
+            for (identity, labels) in followed {
+                relabelled |= roster.follow_declared_labels(identity, labels);
+            }
+        }
+        if relabelled {
+            self.publish_machine_state_projection();
+        }
+    }
+
     /// Decide one chunk of declarations in one MobMachine step: each
     /// identity's verdict (`DeclareIdentityEntry`), all applied on one
     /// prepared authority and committed once. A declaration no arm takes,
@@ -50,6 +162,7 @@ impl MobActor {
         &mut self,
         declarations: Vec<IdentityDeclaration>,
         change: Option<Box<DeclaredChangeWrite>>,
+        release_authority: &CommandAuthority,
     ) -> Result<DeclarationStep, MobError> {
         // A spec that names no runtime mode declares its role's: each role
         // is resolved once per chunk.
@@ -73,6 +186,9 @@ impl MobActor {
         // decided makes the change stale, which MobMachine's admission
         // answers after a replay; and what the update asks of an agent's
         // grant is the new spec and the row's profile.
+        let mut model_move = Ok(None);
+        let mut model_changed = false;
+        let mut build_changed = false;
         let (update_row, stale, grant_request) = match change.as_deref() {
             Some(DeclaredChangeWrite {
                 kind:
@@ -110,11 +226,42 @@ impl MobActor {
                 let grant_request = row_profile
                     .as_ref()
                     .map(|current| IdentityGrantRequest::for_update(current, spec));
-                let from = seated_role.or(row_profile);
+                let old_pending = match &current {
+                    Some(crate::identity::CreatedIdentityObservation::Created(row)) => {
+                        if let Some(before) = row
+                            .spec
+                            .as_ref()
+                            .filter(|before| before.profile == spec.profile)
+                        {
+                            model_changed = before.model_override() != spec.model_override();
+                            build_changed =
+                                model_changed || before.tool_overrides != spec.tool_overrides;
+                        }
+                        model_move = super::super::identity_change::ModelMove::read(
+                            state,
+                            row,
+                            &spec.profile,
+                        );
+                        row.pending_role_migration
+                            .as_ref()
+                            .filter(|pending| pending.model_reset.is_some())
+                    }
+                    _ => None,
+                };
+                // An archived member has no seat, and its spec already names
+                // the destination. A descriptive edit must not lose its
+                // sealed predecessor before the revival journals it.
+                let from = seated_role
+                    .or_else(|| old_pending.map(|pending| pending.from.clone()))
+                    .or(row_profile);
                 let pending = from
                     .clone()
                     .filter(|from| *from != spec.profile)
-                    .map(crate::identity::PendingRoleMigration::new);
+                    .map(|from| {
+                        let mut pending = crate::identity::PendingRoleMigration::new(from);
+                        pending.model_reset = old_pending.and_then(|old| old.model_reset.clone());
+                        pending
+                    });
                 // Whether the seat trails this update: a member holds the
                 // identity on this authority, and its last seat row carries
                 // other labels than the update's. The roster entry is no
@@ -173,11 +320,134 @@ impl MobActor {
                 ChangeAdmission::Admitted => {}
             }
         }
-        let update_row = update_row.transpose()?;
+        let mut update_row = update_row.transpose()?;
         if let Some(change) = change.as_deref()
             && change.is_store_owned_update()
         {
             grant_covers_the_commit(change.grant.as_ref(), grant_request.as_ref())?;
+            // The spawn grant has no authority to edit an existing
+            // member's model. Only a host or human can request this.
+            if model_changed && change.grant.is_some() {
+                return Err(refused(IdentityChangeRefusal::Unsupported {
+                    feature: "an agent grant cannot change an existing member's model".into(),
+                }));
+            }
+        }
+        // The generated release verdict protects pinned and placed members.
+        // Admission checks the same session a release would close, after
+        // replay and grant verification and before writing the new row.
+        let mut release_registration = None;
+        #[cfg(feature = "runtime-adapter")]
+        let mut release_owner = None;
+        if build_changed
+            && let Some((identity, _, write)) = &update_row
+            && let Some(spec) = write.record.spec.as_ref()
+        {
+            let session =
+                super::super::identity_change::retained_model_session(authority.state(), identity)?;
+            if model_changed {
+                super::super::identity_change::check_model_update(
+                    &self.definition,
+                    self.session_service.as_ref(),
+                    spec,
+                    session.as_ref(),
+                )
+                .await?;
+            }
+            if let Some(session) = session
+                && super::super::identity_entry::machine_seats(authority.state(), identity)
+            {
+                if self.build_held_by_live_mcp(&session).await {
+                    return Err(refused(IdentityChangeRefusal::Unsupported {
+                        feature: "wait for the current release or retire live MCP attachments before editing a member's model or tools".into(),
+                    }));
+                }
+                let has_dependents = self.build_has_dependents(&session).await?;
+                let verdict = self.classify_member_release(identity, None, has_dependents)?;
+                // A registration observed before its routed binding has
+                // landed cannot be released yet. There may be no work
+                // whose settlement would prompt another close attempt.
+                if verdict == mob_dsl::MemberReleaseVerdict::NotYetReleasable {
+                    return Err(MobError::LifecycleOperationPending {
+                        intent: format!("runtime binding of member '{identity}'"),
+                    });
+                }
+                // A recovery wake defers takeover while its predecessor
+                // drains. The seat is dormant between attempts, but the
+                // old registration still owns the row's release.
+                #[cfg(feature = "runtime-adapter")]
+                if verdict == mob_dsl::MemberReleaseVerdict::NothingMaterialized
+                    && let Some(expected) = write.record.build_release_registration
+                    && let Some(adapter) = &self.runtime_adapter
+                    && adapter
+                        .current_session_registration_witness(&session)
+                        .await
+                        .is_some_and(|registration| registration.incarnation_id() == expected)
+                {
+                    return Err(MobError::LifecycleOperationPending {
+                        intent: format!(
+                            "the previous registration of '{identity}' is draining a build edit"
+                        ),
+                    });
+                }
+                if verdict == mob_dsl::MemberReleaseVerdict::Release {
+                    #[cfg(feature = "runtime-adapter")]
+                    if let Some(adapter) = &self.runtime_adapter
+                        && let Some(registration) =
+                            adapter.current_session_registration_witness(&session).await
+                    {
+                        release_registration = Some(registration.incarnation_id());
+                        release_owner = Some((Arc::clone(adapter), registration));
+                    }
+                    if release_registration.is_none() {
+                        return Err(MobError::LifecycleOperationPending {
+                            intent: format!("runtime registration of member '{identity}'"),
+                        });
+                    }
+                }
+                if matches!(
+                    verdict,
+                    mob_dsl::MemberReleaseVerdict::HostOwned
+                        | mob_dsl::MemberReleaseVerdict::PinnedByPlacedPeer
+                        | mob_dsl::MemberReleaseVerdict::OperationOwnerInUse
+                ) || !self.session_service.supports_persistent_sessions()
+                {
+                    return Err(refused(IdentityChangeRefusal::Unsupported {
+                        feature: "a build edit requires a releasable durable member with no dependent operations".into(),
+                    }));
+                }
+            }
+        }
+        if let Some(movement) = model_move?
+            && let Some((identity, _, write)) = update_row.as_mut()
+            && let Some(spec) = write.record.spec.as_ref()
+        {
+            let reset = movement
+                .check(
+                    &self.definition,
+                    &self.roster,
+                    self.session_service.as_ref(),
+                    identity,
+                    &spec.profile,
+                )
+                .await?;
+            let mut pending = write.record.pending_role_migration.clone();
+            if let Some(migration) = &mut pending {
+                if migration.model_reset != reset {
+                    migration.model_reset = reset;
+                    write.record = write
+                        .record
+                        .clone()
+                        .with_pending_role_migration(pending)
+                        .map_err(|err| {
+                            MobError::Internal(format!("an update's model migration: {err}"))
+                        })?;
+                }
+            } else if reset.is_some() {
+                return Err(refused(IdentityChangeRefusal::Unsupported {
+                    feature: "a selected model needs a declared role migration".into(),
+                }));
+            }
         }
         let mut effects = Vec::new();
         let mut verdicts = Vec::with_capacity(resolved.len());
@@ -249,6 +519,7 @@ impl MobActor {
             verdicts.push(DeclarationVerdict {
                 agent_identity,
                 verdict: Ok(DecidedDeclaration {
+                    build_release: None,
                     verdict,
                     runtime_mode,
                     archived_session,
@@ -350,7 +621,17 @@ impl MobActor {
         let at_ms = now_ms();
         let mut entries = Vec::new();
         let (kind, row) = match update_row {
-            Some((identity, _, row)) => {
+            Some((identity, _, mut row)) => {
+                // A retained executor can outlive this actor. Persist its
+                // comparison key with the edit. An executor built after a
+                // cold restart has its own key even on the same epoch.
+                if build_changed {
+                    row.record.build_release_registration = release_registration;
+                    row.record.build_release_owed = release_registration.is_some();
+                    row.record = row.record.resealed().map_err(|error| {
+                        MobError::Internal(format!("a build edit's registration: {error}"))
+                    })?;
+                }
                 let outcome = verdicts
                     .iter()
                     .find_map(|verdict| match &verdict.verdict {
@@ -426,6 +707,21 @@ impl MobActor {
             )),
             DeclaredChangeKind::Roster => None,
         };
+        // A direct submit or peer can reach the old registration without
+        // a member wake. Serialize those admissions with the edit of the
+        // exact registration selected by the release verdict above.
+        #[cfg(feature = "runtime-adapter")]
+        let ingress = match release_owner {
+            Some((adapter, registration)) => Some(
+                adapter
+                    .try_hold_build_release_ingress(&registration)
+                    .await
+                    .ok_or_else(|| MobError::LifecycleOperationPending {
+                        intent: format!("build update of session '{}'", registration.session_id()),
+                    })?,
+            ),
+            None => None,
+        };
         self.commit_prepared_dsl_input_after(prepared, move || async move {
             let commit = store
                 .commit_identity_change(&crate::store::IdentityChangeWrite {
@@ -436,7 +732,12 @@ impl MobActor {
                 .await
                 .map_err(MobError::from)?;
             if update {
-                store_owned_update_commit(commit)
+                store_owned_update_commit(commit)?;
+                #[cfg(feature = "runtime-adapter")]
+                if let Some(ingress) = ingress {
+                    ingress.commit();
+                }
+                Ok(())
             } else {
                 crate::runtime::identity_change::committed_change_events(commit).map(|_| ())
             }
@@ -471,6 +772,22 @@ impl MobActor {
                     context,
                     instructions,
                 );
+            }
+            // A kept, live member keeps serving the run in progress. Hand
+            // the release to the actor at commit, even if the editor has
+            // gone away. Unseated, archived and dormant members take the
+            // row directly when they next build.
+            #[cfg(feature = "runtime-adapter")]
+            if let Some(expected) = release_registration
+                && let Some(decided) = verdicts
+                    .iter_mut()
+                    .find(|entry| entry.agent_identity == identity)
+                    .and_then(|entry| entry.verdict.as_mut().ok())
+                && decided.verdict == mob_dsl::IdentityEntryVerdict::Kept
+            {
+                decided.build_release = self
+                    .start_build_release(&identity, release_authority, expected)
+                    .await;
             }
         }
         Ok(DeclarationStep {

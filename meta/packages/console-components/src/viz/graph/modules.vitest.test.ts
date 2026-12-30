@@ -4,15 +4,15 @@ import { bowAroundMarks, layoutLanes, sameRowArcs } from "../layout/lanes";
 import type { LayoutNode } from "../layout/types";
 import { VIZ_TOKEN_FALLBACKS } from "../tokens";
 import { drawCanvasScene, nodeAtPoint } from "./canvas-renderer";
-import { angleAt, edgeLength, edgePath, edgeShape, pointAt, trafficWidth } from "./edge-geometry";
+import { angleAt, edgeInWindow, edgeLength, edgePath, edgeShape, pointAt, trafficWidth } from "./edge-geometry";
 import { layoutGoalHeader } from "./goal-header";
-import { nodeToward, readingOrder } from "./keyboard";
-import { fitText, outwardSides, placeLabels } from "./labels";
+import { nodeToward, readingOrder, visibleTabStop } from "./keyboard";
+import { cardTitleLines, fitGroupLabel, fitText, outwardSides, placeLabels } from "./labels";
 import { buildGraphModel, edgeIsDirected, highlightFor } from "./model";
 import { PARTICLES, admitMessages, easeTravel, travelMs, trimSeen } from "./particles";
 import { POSITION_CACHE_PREFIX, readMinimapHidden, readPositionCache, writeMinimapHidden, writePositionCache } from "./position-cache";
 import type { VizEdge, VizNode, VizNodeBox } from "./types";
-import { fitViewport, needsMinimap, revealViewport, zoomAt, zoomTo } from "./zoom-pan";
+import { fitViewport, followCardScroll, needsMinimap, revealViewport, zoomAt, zoomTo } from "./zoom-pan";
 
 const node = (id: string, extra: Partial<VizNode> = {}): VizNode => ({ id, kind: "agent", label: id, ...extra });
 const edge = (from: string, to: string, relation: VizEdge["relation"], extra: Partial<VizEdge> = {}): VizEdge => ({ id: `${from}-${to}-${relation}`, from, to, relation, ...extra });
@@ -86,6 +86,28 @@ describe("labels", () => {
     expect(moved.get("a")?.side).toBe("right");
   });
 
+  it("keeps labels in the fitted frame when there is room on another side", () => {
+    const frame = { x0: 0, y0: 0, x1: 120, y1: 100 };
+    const node = { id: "a", x: 110, y: 80, r: 5, width: 60, priority: 1, force: false };
+    expect(placeLabels([node], [], frame).get("a")?.side).toBe("left");
+    const obstacle = { id: "b", x: 62, y: 82, r: 6 };
+    expect(placeLabels([node], [obstacle], frame).has("a")).toBe(false);
+    expect(placeLabels([{ ...node, force: true }], [obstacle], frame).get("a")?.side).toBe("left");
+  });
+
+  it("wraps titles without orphaning an item number or cutting a surrogate pair", () => {
+    const measure = (text: string) => text.length;
+    expect(cardTitleLines("Verify final report · #021", 22, measure)).toEqual(["Verify final", "report · #021"]);
+    expect(cardTitleLines("Collect\n  receipts", 18, measure)).toEqual(["Collect receipts", ""]);
+    const title = "tracking" + "z".repeat(50) + "-045";
+    const [first, second] = cardTitleLines(title, 14, measure);
+    expect(first).toHaveLength(14);
+    expect(second).toContain("…-045");
+    expect(measure(second)).toBeLessThanOrEqual(14);
+    expect(fitText("Ship 📨 packages", 7, measure)).toBe("Ship…");
+    expect(cardTitleLines("12345📬789", 6, measure)).toEqual(["12345", "📬789"]);
+  });
+
   it("tries outward first around a radial centre and fits text with an ellipsis", () => {
     expect(outwardSides(0)[0]).toBe("right");
     expect(outwardSides(Math.PI)[0]).toBe("left");
@@ -93,6 +115,8 @@ describe("labels", () => {
     expect(outwardSides(Math.PI / 2)[0]).toBe("below");
     const measure = (text: string) => text.length * 10;
     expect(fitText("Billing", 100, measure)).toBe("Billing");
+    expect(fitGroupLabel("Operations 029", 90, measure)).toBe("Oper… 029");
+    expect(fitGroupLabel("Operations 032", 30, measure)).toBe("032");
     const fitted = fitText("Publish the release", 100, measure);
     expect(fitted.endsWith("…")).toBe(true);
     expect(fitted.startsWith("Publish")).toBe(true);
@@ -109,6 +133,31 @@ describe("zoom and pan", () => {
     expect(zoomAt(view, 100, 0, 0).scale).toBe(3);
     expect(zoomAt(view, 0.001, 0, 0).scale).toBe(0.25);
     expect(zoomTo(view, 1, 50, 50)).toBe(view);
+  });
+
+  it("keeps the scrolled axis and follows the nearest occupied row or column only in an empty area", () => {
+    const far = { x: 2_500, y: 1_900, w: 200, h: 48 };
+    const close = { ...far, y: 960 };
+    const view = { tx: -4_600, ty: 0, scale: 2 };
+    const followed = followCardScroll(view, [far, close], 800, 600, "x");
+    expect(followed).toEqual({ tx: view.tx, ty: -1_620, scale: 2 });
+    expect(followCardScroll(followed, [close], 800, 600, "x")).toBe(followed);
+    expect(followCardScroll(view, [far, close], 800, 600, "y")).toBe(view);
+    const below = { ...followed, tx: 0 };
+    expect(followCardScroll(below, [far, close], 800, 600, "y")).toEqual(followed);
+  });
+
+  it("keeps a nearby task visible when zooming over a wide gap", () => {
+    const view = { tx: -610, ty: -800, scale: 2 };
+    const close = { x: 700, y: 380, w: 200, h: 48 };
+    const far = { ...close, x: 2500, y: 1900 };
+    const followed = followCardScroll(view, [far, close], 800, 600, "zoom");
+    expect(followed).toEqual({ tx: -824, ty: -688, scale: 2 });
+    expect(followCardScroll(followed, [close], 800, 600, "zoom")).toBe(followed);
+    expect(followCardScroll(view, [], 800, 600, "zoom")).toBe(view);
+    // Keep the pivot when reading part of a card at high magnification.
+    const magnified = { ...view, scale: 3 };
+    expect(followCardScroll(magnified, [{ ...close, x: 270, y: 314 }], 128, 112, "zoom")).toBe(magnified);
   });
 
   it("fits inside the padding, centres what fits, pins what does not, and never exceeds the limits", () => {
@@ -213,6 +262,16 @@ describe("keyboard movement", () => {
     ["c", { id: "c", x: 100, y: 100, w: 12, h: 12 }],
     ["d", { id: "d", x: 40, y: 100, w: 12, h: 12 }],
   ]);
+  it("prefers the previous stop on screen and a whole card over a clipped one on another page", () => {
+    const order = readingOrder(boxes.values(), false);
+    const view = { x: 0, y: 80, w: 130, h: 40 };
+    expect(visibleTabStop(order, "c", view)).toBe("c");
+    expect(visibleTabStop(order, "a", view)).toBe("d");
+    expect(visibleTabStop(order, "a", { ...view, x: 42 })).toBe("c");
+    expect(visibleTabStop(order, "a", { ...view, x: 42, w: 4 })).toBe("d");
+    expect(visibleTabStop(order, "a", { ...view, x: 300 })).toBe("a");
+  });
+
   it("goes to the nearest node that way, keeping to the row or column", () => {
     expect(nodeToward(boxes, "a", "ArrowRight")).toBe("b");
     expect(nodeToward(boxes, "a", "ArrowDown")).toBe("d");
@@ -226,6 +285,21 @@ describe("keyboard movement", () => {
 });
 
 describe("edge geometry", () => {
+  it("keeps crossing and bowed links without either endpoint on screen", () => {
+    const a = { id: "a", x: -300, y: 0, w: 12, h: 12 };
+    const b = { id: "b", x: 300, y: 0, w: 12, h: 12 };
+    const middle = { x: -5, y: -5, w: 10, h: 10 };
+    expect(edgeInWindow(edgeShape(a, b), middle)).toBe(true);
+    const arch = edgeShape(a, b, [a, { x: -100, y: -400 }, { x: 100, y: -400 }, b]);
+    expect(edgeInWindow(arch, middle)).toBe(false);
+    expect(edgeInWindow(arch, { ...middle, y: -305 })).toBe(true);
+    const loop = edgeShape(a, a, [a, { x: 1200, y: 5000 }, { x: -600, y: -5000 }, a]);
+    for (let i = 0; i <= 200; i++) {
+      const p = pointAt(loop, i / 200);
+      expect(edgeInWindow(loop, { x: p.x - 1, y: p.y - 1, w: 2, h: 2 })).toBe(true);
+    }
+  });
+
   it("runs straight between marks and along the route otherwise", () => {
     const a = { id: "a", x: 0, y: 0, w: 12, h: 12 };
     const b = { id: "b", x: 100, y: 0, w: 12, h: 12 };
@@ -299,7 +373,7 @@ describe("the canvas renderer", () => {
         return true;
       },
     }) as unknown as CanvasRenderingContext2D;
-    const model = buildGraphModel({ nodes: [node("a", { live: true }), node("b"), node("c", { kind: "helper" })], edges: [edge("a", "b", "wired")] });
+    const model = buildGraphModel({ nodes: [node("a", { live: true }), node("b"), node("c", { kind: "helper" })], edges: [edge("a", "b", "wired"), edge("a", "c", "wired")] });
     const boxes = new Map([
       ["a", { id: "a", x: 10, y: 10, w: 12, h: 12 }],
       ["b", { id: "b", x: 60, y: 10, w: 12, h: 12 }],
@@ -313,6 +387,7 @@ describe("the canvas renderer", () => {
     expect(drawn).toBe(3);
     expect(calls).toContain(`fillStyle=${VIZ_TOKEN_FALLBACKS.live}`);
     expect(calls).toContain(`strokeStyle=${VIZ_TOKEN_FALLBACKS.edge}`);
+    expect(calls).toContain(`strokeStyle=${VIZ_TOKEN_FALLBACKS.edgeStrong}`);
     expect(calls.filter((call) => call === "arc").length).toBeGreaterThanOrEqual(4);
     expect(nodeAtPoint(boxes, { tx: 0, ty: 0, scale: 1 }, 61, 11, 8, new Map())).toBe("b");
     expect(nodeAtPoint(boxes, { tx: 0, ty: 0, scale: 1 }, 160, 60, 8, new Map())).toBeNull();

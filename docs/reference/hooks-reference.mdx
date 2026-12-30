@@ -62,7 +62,10 @@ honors a foreground `Deny` even when the hook's capability is `Observe`.
 Use `Guardrail` to declare intended `Allow` / typed
 `Deny { hook_id, reason_code, message, payload }` behavior. Foreground hooks run by
 ascending priority and then registration order. The first denial short-circuits
-remaining foreground and background hooks.
+remaining foreground and background hooks. A denial's `payload` with an
+object key that begins with `$serde_json::private::`, or nested more than 96
+deep, is not carried; the denial stands (see
+[Hooks](/guides/hooks)).
 
 Background hooks are observational. Every background hook must have `Observe`
 capability or configuration validation rejects it, regardless of hook point.

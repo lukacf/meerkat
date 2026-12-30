@@ -59,6 +59,31 @@ impl IdentityRuntime {
             .forget_authored(scope, memory_id, author)
             .await
     }
+
+    /// The promotions into shared memory that wait on a gating decision in
+    /// `realm`, each with its source, as the configured provider's steward
+    /// surface holds them. No identity is named, so none needs to be
+    /// registered. Unsupported by a provider that keeps no such promotions.
+    pub(crate) async fn waiting_memory_promotions(
+        &self,
+        realm: &str,
+    ) -> Result<crate::memory::promotion_read::WaitingPromotions, AgentMemoryError> {
+        let store = self
+            .scoped_agent_memory()
+            .await?
+            .as_steward_store()
+            .ok_or_else(|| {
+                AgentMemoryError::Unsupported(
+                    "provider keeps no promotions that wait on a gate".to_string(),
+                )
+            })?;
+        crate::memory::promotion_read::waiting_promotions(
+            store.as_ref(),
+            realm,
+            crate::memory::steward::MAX_PROPOSALS_PER_DREAM,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]

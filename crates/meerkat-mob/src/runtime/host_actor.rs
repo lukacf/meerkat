@@ -366,11 +366,24 @@ pub struct HostCapabilityFacts {
 pub struct HostCapabilitiesComposer {
     probe: Arc<dyn ProviderPresenceProbe>,
     facts: HostCapabilityFacts,
+    member_work_orders: bool,
 }
 
 impl HostCapabilitiesComposer {
     pub fn new(probe: Arc<dyn ProviderPresenceProbe>, facts: HostCapabilityFacts) -> Self {
-        Self { probe, facts }
+        Self {
+            probe,
+            facts,
+            member_work_orders: false,
+        }
+    }
+
+    /// Declare that members placed on this host may act on work orders
+    /// offered to them. Off unless the host's operator turned it on.
+    #[must_use]
+    pub fn with_member_work_orders(mut self, declared: bool) -> Self {
+        self.member_work_orders = declared;
+        self
     }
 
     pub async fn compose(&self) -> Result<BridgeCapabilities, ProviderPresenceProbeError> {
@@ -398,6 +411,8 @@ impl HostCapabilitiesComposer {
             // Approval forwarding lands with member-originated upcalls
             // (phase 3+).
             approval_forwarding: false,
+            // Declared only when the host's operator turned it on.
+            member_work_orders: self.member_work_orders,
             resolvable_providers,
             ..BridgeCapabilities::default()
         })
@@ -5942,6 +5957,36 @@ pub fn build_host_comms_runtime(
 // The actor
 // ---------------------------------------------------------------------------
 
+/// Options of a member host beyond its composition material.
+///
+/// Every option is off unless stated: a host spawned with the defaults is
+/// the host [`spawn_mob_host_actor`] spawns.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct MobHostActorOptions {
+    member_work_orders: bool,
+}
+
+impl MobHostActorOptions {
+    /// Declare that members placed on this host may act on work orders
+    /// offered to them. The host then states the capability in its bind,
+    /// rebind and status answers, and it builds the members whose spec gives
+    /// them the work order tools with those tools. A bind or rebind the
+    /// host has already taken is answered again from the record it stored
+    /// then. A host that does not declare it refuses to build or revive
+    /// such a member.
+    #[must_use]
+    pub fn with_member_work_orders(mut self, declared: bool) -> Self {
+        self.member_work_orders = declared;
+        self
+    }
+
+    /// Whether the host declares member work orders.
+    pub(crate) fn member_work_orders(&self) -> bool {
+        self.member_work_orders
+    }
+}
+
 /// Composition material for [`spawn_mob_host_actor`].
 pub struct MobHostActorConfig {
     /// Host-identity comms runtime (from [`build_host_comms_runtime`]).
@@ -6004,7 +6049,9 @@ impl MobHostActorHandle {
     }
 
     /// Wait until the actor has completed its initial recovered-member revival
-    /// walk and published the first observation projection.
+    /// walk, published the first observation projection, completed its initial
+    /// maintenance pass, and successfully opened its responder drain. Ingress
+    /// may begin listening after this.
     ///
     /// This is a process-readiness barrier, not a claim that every durable
     /// member revived successfully. Per-member environmental failures remain
@@ -6160,6 +6207,15 @@ pub struct MobHostActor {
 pub async fn spawn_mob_host_actor(
     config: MobHostActorConfig,
 ) -> Result<MobHostActorHandle, MobHostActorError> {
+    spawn_mob_host_actor_with_options(config, MobHostActorOptions::default()).await
+}
+
+/// [`spawn_mob_host_actor`] with the host's options stated. Everything that
+/// function documents about preparation and the startup commit holds here.
+pub async fn spawn_mob_host_actor_with_options(
+    config: MobHostActorConfig,
+    options: MobHostActorOptions,
+) -> Result<MobHostActorHandle, MobHostActorError> {
     let MobHostActorConfig {
         host_runtime,
         host_dsl,
@@ -6266,7 +6322,9 @@ pub async fn spawn_mob_host_actor(
     );
     let prepared_descriptor = descriptor.prepare(bootstrap_token.current())?;
 
-    let capabilities = HostCapabilitiesComposer::new(probe, capability_facts);
+    let member_work_orders = options.member_work_orders();
+    let capabilities = HostCapabilitiesComposer::new(probe, capability_facts)
+        .with_member_work_orders(member_work_orders);
 
     // Observation plumbing (DEC-P6E-2): the projection watch + the journal
     // record channel exist for the actor's whole life; the daemon reads
@@ -6309,7 +6367,13 @@ pub async fn spawn_mob_host_actor(
         advertised_address,
         registry,
         registry_owner,
-        materializer: member_host.map(HostMemberMaterializer::new),
+        // One switch: the host that states member work orders on the wire
+        // is the host whose materializer serves the work order tools. A
+        // host that does not state it refuses to build or revive a member
+        // whose spec gives it the tools.
+        materializer: member_host.map(|member_host| {
+            HostMemberMaterializer::new(member_host).with_member_work_orders(member_work_orders)
+        }),
         forked_participant_service,
         unrevived: BTreeSet::new(),
         forked_participant_debts: BTreeSet::new(),
@@ -6344,8 +6408,9 @@ pub async fn spawn_mob_host_actor(
     // half-start boundary. Revival itself is deliberately not selected
     // against shutdown: it owns async side effects and must reach its normal
     // rollback/commit boundary before the responder observes a closed handle.
-    // The readiness watch publishes only after revival and the first
-    // projection sync; waiting on it never owns those actor-side effects.
+    // The readiness watch publishes only after revival, the first
+    // projection sync, initial maintenance and a successful responder drain.
+    // Waiting on it never owns those actor-side effects.
     let sweep_interval =
         forked_participant_sweep_interval.unwrap_or(FORKED_PARTICIPANT_SWEEP_INTERVAL);
     let join = tokio::spawn(async move {
@@ -6362,10 +6427,10 @@ pub async fn spawn_mob_host_actor(
         // First projection publish + journal registrations for the revived
         // residency set (materialize/release re-sync per served command).
         actor.sync_member_observation().await;
-        initial_revival_tx.send_replace(true);
         run_host_responder(
             actor,
             shutdown_rx,
+            initial_revival_tx,
             observation_pending_rx,
             observation_record_rx,
             observation_ack_rx,
@@ -6416,6 +6481,7 @@ pub async fn run_final_forked_participant_sweep(
 async fn run_host_responder(
     mut actor: MobHostActor,
     mut shutdown_rx: oneshot::Receiver<()>,
+    initial_revival_tx: watch::Sender<bool>,
     mut observation_pending_rx: mpsc::Receiver<HostTurnOutcomePendingRequest>,
     mut observation_record_rx: mpsc::Receiver<HostTurnOutcomeRecordRequest>,
     mut observation_ack_rx: mpsc::Receiver<HostTurnOutcomeAckRequest>,
@@ -6425,7 +6491,15 @@ async fn run_host_responder(
     use futures::StreamExt as _;
 
     let notify = actor.host_runtime.inbox_notify();
-    let mut forked_participant_tick = tokio::time::interval(forked_participant_sweep_interval);
+    let mut initial_revival_tx = Some(initial_revival_tx);
+    // Complete the existing initial maintenance pass before publishing
+    // readiness. Relying on the interval's immediate first tick would open
+    // ingress while this pass is blocked in the capability store.
+    actor.sweep_forked_participants().await;
+    let mut forked_participant_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + forked_participant_sweep_interval,
+        forked_participant_sweep_interval,
+    );
     forked_participant_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // A placed member's operator-instruction writes, served off the
     // responder turn: each answers its request when it finishes, and the
@@ -6462,6 +6536,12 @@ async fn run_host_responder(
                     break 'responder;
                 }
             }
+        }
+        // Publish only after arming the wakeup and successfully opening the
+        // drain. A first-drain failure drops the watch without claiming the
+        // actor is ready, so startup cannot expose an unserved listener.
+        if let Some(ready) = initial_revival_tx.take() {
+            ready.send_replace(true);
         }
         if candidates.is_empty() {
             let descriptor_refresh_retry_at = actor
@@ -8775,7 +8855,8 @@ impl MobHostActor {
                                 .await
                         {
                             let detail = format!(
-                                "forked participant branch could not be seated as a member:                                  {error}"
+                                "forked participant branch could not be seated as a member: \
+                                 {error}"
                             );
                             if let Err(failure) =
                                 release_forked_participant_association(Some(service), &association)
@@ -8784,7 +8865,10 @@ impl MobHostActor {
                                 self.send_failure(
                                     candidate,
                                     BridgeRejectionCause::ForkedParticipantCleanupDebt,
-                                    format!("{detail}; the admitted attachment could not be                                              released either ({failure})"),
+                                    format!(
+                                        "{detail}; the admitted attachment could not be \
+                                         released either ({failure})"
+                                    ),
                                     Some(reply_address.as_str()),
                                 )
                                 .await;

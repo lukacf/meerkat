@@ -746,6 +746,7 @@ fn a_streams_caller_is_handed_back_seeing_the_mob_of_its_request() {
     let caller = crate::http_sse::SseCaller {
         access_view: Some(view.clone()),
         audience: view,
+        principal: Some(OF_THE_SECOND_MOB.to_string()),
         authentication: None,
     };
     let sees = |caller: &crate::http_sse::SseCaller| {
@@ -762,7 +763,14 @@ fn a_streams_caller_is_handed_back_seeing_the_mob_of_its_request() {
         [false; 2],
         "the rule selects the second mob only"
     );
-    assert_eq!(sees(&caller.seeing_mob(&second)), [true; 2]);
+    let handed_back = caller.seeing_mob(&second);
+    assert_eq!(sees(&handed_back), [true; 2]);
+    assert_eq!(
+        handed_back.principal.as_deref(),
+        Some(OF_THE_SECOND_MOB),
+        "the caller is handed back as the person its token identified: a stream of the mob \
+         binds its caller by that principal"
+    );
 }
 
 /// A stream of a mob other than the launch mob that the caller may not

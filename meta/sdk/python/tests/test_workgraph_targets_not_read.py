@@ -11,6 +11,7 @@ ITEM_WRITES = {
     "release": lambda handle: handle.workgraph_release("work_test", 1),
     "close": lambda handle: handle.workgraph_close("work_test", 1),
     "block": lambda handle: handle.workgraph_block("work_test", 1),
+    "unblock": lambda handle: handle.workgraph_unblock("work_test", 1),
     "evidence/add": lambda handle: handle.workgraph_add_evidence("work_test", 1, {"kind": "finding", "id": "e1"}),
     "policy/escalate": lambda handle: handle.workgraph_escalate_policy("binding_1", "work_test", 1, {"kind": "host_confirmed"}),
 }

@@ -111,19 +111,17 @@ pub(crate) fn default_member_mob_operator_authority(
 ///
 /// A member's build stamps each of these from the member's own typed
 /// [`meerkat_core::MobMemberBinding`], over any application label of the same
-/// key, so on a build they only ever name the member being built. This is the
-/// one owner of the set: [`stamp_standard_mob_member_labels`] writes exactly
-/// these keys, and a fork-derived member inherits every source label except
-/// these (see `ForkBuildInheritance`), because they name a member: `mob_id`,
-/// `role`, `profile_name`, and `meerkat_id` / `agent_identity`, which an
-/// embedder may also use as the member's durable identity (Meta does).
-pub(crate) const STANDARD_MOB_MEMBER_LABEL_KEYS: [&str; 5] = [
-    "mob_id",
-    "role",
-    "profile_name",
-    "meerkat_id",
-    "agent_identity",
-];
+/// key, so on a build they only ever name the member being built. The set has
+/// one list, Core's [`meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS`], and this
+/// is that list: [`stamp_standard_mob_member_labels`] writes exactly these
+/// keys, each paired with its value by its place in the list
+/// ([`standard_mob_member_labels`]), and a fork-derived member inherits every
+/// source label except these (see `ForkBuildInheritance`), because they name
+/// a member: `mob_id`, `role`, `profile_name`, and `meerkat_id` /
+/// `agent_identity`, which an embedder may also use as the member's durable
+/// identity (Meta does).
+pub(crate) const STANDARD_MOB_MEMBER_LABEL_KEYS: [&str; 5] =
+    meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS;
 
 /// Whether `key` is one of the [`STANDARD_MOB_MEMBER_LABEL_KEYS`].
 pub(crate) fn is_standard_mob_member_label(key: &str) -> bool {
@@ -264,6 +262,36 @@ pub struct BuildResumedAgentConfigParams<'a> {
 pub async fn build_agent_config(
     params: BuildAgentConfigParams<'_>,
 ) -> Result<AgentBuildConfig, MobError> {
+    build_agent_config_reading(params, None).await
+}
+
+/// [`build_agent_config`] for a member whose local tool sources were
+/// composed first: the build carries the tool discovery choice that
+/// composition was handed ([`member_tool_discovery`]) and converts no second
+/// read of the role for it. The composition and the build then hold one
+/// choice, whatever is written to the role's realm profile between the two.
+/// The role's current profile is still read here for the mob author's tool
+/// restriction, which is the newest the build can see.
+///
+/// A plain function that returns the build's own future: a handed build is
+/// polled at the depth [`build_agent_config`] had before the handing, with
+/// no future of its own around it on its site's worker stack.
+pub(crate) fn build_agent_config_under<'a>(
+    params: BuildAgentConfigParams<'a>,
+    tool_discovery: &'a MemberToolDiscovery,
+) -> impl Future<Output = Result<AgentBuildConfig, MobError>> + 'a {
+    build_agent_config_reading(params, Some(tool_discovery))
+}
+
+/// The build of [`build_agent_config`] (`handed` is `None`: the role's
+/// current profile states the tool discovery choice) and of
+/// [`build_agent_config_under`] (the build carries `handed`). A site inside
+/// this crate that builds with no composition before it calls this with
+/// `None`, for the same depth.
+pub(crate) async fn build_agent_config_reading(
+    params: BuildAgentConfigParams<'_>,
+    handed: Option<&MemberToolDiscovery>,
+) -> Result<AgentBuildConfig, MobError> {
     let BuildAgentConfigParams {
         mob_id,
         profile_name,
@@ -363,18 +391,8 @@ pub async fn build_agent_config(
         None => {}
     }
 
-    // Mob comms and task/work coordination instructions are delivered as
-    // embedded skills via preload_skills. The `skills` feature is required on
-    // the meerkat dependency (enforced in Cargo.toml) so the skill engine is
-    // always available. Skills are appended as extra_sections in prompt
-    // assembly, which survives per-request system_prompt overrides.
-    let mut preload_skills = vec![builtin_skill_key("mob-communication")];
-    if profile.tools.workgraph {
-        preload_skills.push(builtin_skill_key("workgraph-workflow"));
-    } else if profile.tools.builtins {
-        preload_skills.push(builtin_skill_key("task-workflow"));
-    }
-    config.preload_skills = Some(preload_skills);
+    // The member's preloaded skills are chosen at the end of this build, from
+    // the tools it holds (see `MemberToolHolding`).
 
     // Mob lifecycle notifications are typed at peer ingress. Do not rely on
     // silent_comms_intents string matching for canonical routing.
@@ -426,6 +444,25 @@ pub async fn build_agent_config(
     // Declarative MCP servers ride the durable profile, so revival
     // recomposes them without the lossy in-process spawn overlay.
     config.mcp_servers = profile.tools.mcp_servers.clone();
+
+    // The tool discovery choice is the role's CURRENT definition profile's,
+    // whatever profile this build runs on, like the mob author's tool
+    // restriction: a member built on a recorded profile, or on the portable
+    // form an adopted identity is sealed in, follows its role's table as it
+    // stands at every build. Only when the role no longer resolves (not in
+    // the definition, or a realm profile that is gone, or a realm-ref
+    // binding with no store to read it) does the profile the build runs on
+    // state the choice. This build only carries it: what it does is decided
+    // where the build's tools are composed. The site that composes the
+    // member's local tool sources before this build resolves the choice by
+    // the same conversion ([`member_tool_discovery`]) and hands it to this
+    // build, which then carries that value: one read of the role serves
+    // both, so they hold one choice whatever is written to the role's realm
+    // profile between them.
+    config.tool_discovery = match handed {
+        Some(handed) => handed.as_build().clone(),
+        None => MemberToolDiscovery::of(role_profile.as_ref(), profile).0,
+    };
 
     // The member's tool grant gate: its own gate (from the profile this
     // build runs on) joined with its role's current gate, at every build. A
@@ -581,7 +618,158 @@ pub async fn build_agent_config(
     };
     config.declared_tool_restriction = (!restriction.is_unrestricted()).then_some(restriction);
 
+    // Mob comms and task/work coordination instructions are delivered as
+    // embedded skills via preload_skills. The `skills` feature is required on
+    // the meerkat dependency (enforced in Cargo.toml) so the skill engine is
+    // always available. Skills are appended as extra_sections in prompt
+    // assembly, which survives per-request system_prompt overrides.
+    //
+    // What a member is preloaded follows the tools it holds after its
+    // profile's switches and the allow and deny lists the factory gates on
+    // (read below, once the restriction above and the launch policy are
+    // set): a member that holds a WorkGraph tool is given the full mob
+    // communication text and the WorkGraph workflow; any other member the
+    // text without its WorkGraph passages and, when it holds a task tool,
+    // the task workflow.
+    let (holds_workgraph, holds_tasks) = {
+        let holds = MemberToolHolding::of(&config);
+        (
+            holds.family(profile.tools.workgraph, "workgraph"),
+            holds.family(profile.tools.builtins, "tasks"),
+        )
+    };
+    let mut preload_skills = vec![builtin_skill_key(if holds_workgraph {
+        "mob-communication"
+    } else {
+        "mob-communication-core"
+    })];
+    if holds_workgraph {
+        preload_skills.push(builtin_skill_key("workgraph-workflow"));
+    } else if holds_tasks {
+        preload_skills.push(builtin_skill_key("task-workflow"));
+    }
+    config.preload_skills = Some(preload_skills);
+
     Ok(config)
+}
+
+/// Which tools of a built-in tool family a member holds, as its build sees
+/// them: the names that the access policy the factory gates on (the profile's
+/// declared restriction conjoined with the launch policy) and the inherited
+/// tool filter, composed as the tool scope composes them
+/// ([`meerkat_core::ToolScope::compose`]), leave visible.
+///
+/// Read-only intent decides per call on each dispatcher's declaration, so it
+/// leaves every name visible here. A tool grant gate is not read: a family
+/// whose switch is off counts as not held even where the gate mounts it
+/// closed for a later grant, and a family whose switch is on counts as held
+/// although the gate keeps it closed. Whether the host serves a family at all
+/// is decided later, in the factory, and is not seen here.
+struct MemberToolHolding {
+    visible: meerkat_core::ComposedToolFilter,
+}
+
+impl MemberToolHolding {
+    fn of(config: &AgentBuildConfig) -> Self {
+        let launch = config.tool_access_policy.clone();
+        let effective = match &config.declared_tool_restriction {
+            Some(restriction) => restriction.conjoin_with_launch_policy(launch),
+            None => Ok(launch),
+        };
+        // A policy that does not compose or resolve fails the member's build
+        // in the factory with its own typed error; the preload choice then
+        // reads the switches and the inherited filter alone.
+        let policy = effective
+            .ok()
+            .flatten()
+            .and_then(|policy| meerkat_core::ToolExecutionPolicy::resolve(policy).ok())
+            .map(|policy| policy.static_visibility_filter())
+            .unwrap_or_default();
+        let inherited = config
+            .initial_tool_visibility_state
+            .as_ref()
+            .map(|authority| authority.filter().clone())
+            .unwrap_or_default();
+        Self {
+            visible: meerkat_core::ToolScope::compose(&[policy, inherited]),
+        }
+    }
+
+    /// Whether the family's switch is on and at least one name of the
+    /// family's own typed name list ([`meerkat::tool_family_switch_names`])
+    /// is visible to the member.
+    fn family(&self, switch_on: bool, family: &str) -> bool {
+        switch_on
+            && meerkat::tool_family_switch_names(family)
+                .unwrap_or_default()
+                .into_iter()
+                .any(|name| self.visible.allows(name))
+    }
+}
+
+/// A member's tool discovery choice as its build takes it: the role's
+/// current definition profile's where the role resolves, the choice of the
+/// profile the build runs on where it does not (see
+/// [`current_role_profile`]).
+///
+/// Only this module makes one, by the one conversion in
+/// [`MemberToolDiscovery::of`]. A site that composes a member's local tool
+/// sources resolves it once ([`member_tool_discovery`]), hands it to that
+/// composition and then to the member's build
+/// ([`build_agent_config_under`]), which carries it: the two hold one
+/// choice from one read of the role, and neither can read a profile's
+/// sub-table in its place. A build that no composition precedes resolves it
+/// itself ([`build_agent_config`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MemberToolDiscovery(meerkat_core::ToolDiscovery);
+
+impl MemberToolDiscovery {
+    /// The one conversion: `role_profile` is the role's current definition
+    /// profile, or `None` when the role no longer resolves; `profile` is the
+    /// profile the build runs on.
+    fn of(role_profile: Option<&Profile>, profile: &Profile) -> Self {
+        Self(
+            role_profile
+                .map_or(&profile.tools.discovery, |role| &role.tools.discovery)
+                .to_build(),
+        )
+    }
+
+    /// The choice as a build carries it.
+    pub(crate) fn as_build(&self) -> &meerkat_core::ToolDiscovery {
+        &self.0
+    }
+
+    /// The choice of a build on `profile` whose role no longer resolves, for
+    /// a test that calls the composition of a member's local tool sources
+    /// directly: the test writes the choice it wants into the profile it
+    /// passes.
+    #[cfg(test)]
+    pub(crate) fn of_profile_alone(profile: &Profile) -> Self {
+        Self::of(None, profile)
+    }
+}
+
+/// The tool discovery choice the build of a member of `role` carries when it
+/// runs on `profile`, for the site that composes the member's local tool
+/// sources before that build. It resolves the role as
+/// [`build_agent_config`] does and converts as it does: a role whose current
+/// profile asks for the deferred catalog over a recorded profile that
+/// states nothing answers deferred, and the reverse answers nothing. The
+/// site hands the answer to the composition and then to the build
+/// ([`build_agent_config_under`]), so the role is read once for both.
+///
+/// # Errors
+/// As [`current_role_profile`]: a failure to read the role's realm profile
+/// fails closed.
+pub(crate) async fn member_tool_discovery(
+    definition: &MobDefinition,
+    role: &ProfileName,
+    profile: &Profile,
+    realm_profile_store: Option<&Arc<dyn crate::store::RealmProfileStore>>,
+) -> Result<MemberToolDiscovery, MobError> {
+    let role_profile = current_role_profile(definition, role, realm_profile_store).await?;
+    Ok(MemberToolDiscovery::of(role_profile.as_ref(), profile))
 }
 
 /// The role's current definition profile, for the mob author's tool
@@ -699,6 +887,45 @@ fn enabled_tool_families(tools: &crate::profile::ToolConfig) -> Vec<String> {
 pub async fn build_resumed_agent_config(
     params: BuildResumedAgentConfigParams<'_>,
 ) -> Result<AgentBuildConfig, MobError> {
+    build_resumed_agent_config_reading(params, None).await
+}
+
+/// [`build_resumed_agent_config`] for a member whose local tool sources
+/// were composed first: the build carries the tool discovery choice that
+/// composition was handed, as [`build_agent_config_under`] does, and like it
+/// returns the build's own future.
+pub(crate) fn build_resumed_agent_config_under<'a>(
+    params: BuildResumedAgentConfigParams<'a>,
+    tool_discovery: &'a MemberToolDiscovery,
+) -> impl Future<Output = Result<AgentBuildConfig, MobError>> + 'a {
+    build_resumed_agent_config_reading(params, Some(tool_discovery))
+}
+
+/// The build of [`build_resumed_agent_config`] (`handed` is `None`) and of
+/// [`build_resumed_agent_config_under`] (the build carries `handed`).
+pub(crate) async fn build_resumed_agent_config_reading(
+    params: BuildResumedAgentConfigParams<'_>,
+    handed: Option<&MemberToolDiscovery>,
+) -> Result<AgentBuildConfig, MobError> {
+    build_resumed_agent_config_for_seat(params, handed, ResumeSeat::default()).await
+}
+
+/// The inputs the seat adds to the profile of this particular build. Keep
+/// the journal's full reset until the provision has selected its actual
+/// session (which can be a persisted successor of the original one).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ResumeSeat<'a> {
+    pub(crate) model_reset: Option<&'a crate::identity::SelectedModelReset>,
+    pub(crate) model_updated: bool,
+    pub(crate) auth_binding: Option<&'a meerkat_core::AuthBindingRef>,
+}
+
+/// This does not itself declare or admit a migration.
+pub(crate) async fn build_resumed_agent_config_for_seat(
+    params: BuildResumedAgentConfigParams<'_>,
+    handed: Option<&MemberToolDiscovery>,
+    seat: ResumeSeat<'_>,
+) -> Result<AgentBuildConfig, MobError> {
     let BuildResumedAgentConfigParams {
         base,
         expected_session_id,
@@ -713,7 +940,7 @@ pub async fn build_resumed_agent_config(
             resumed_session.id()
         )));
     }
-    let mut config = build_agent_config(base).await?;
+    let mut config = build_agent_config_reading(base, handed).await?;
     // A rebuild that supplies no application context keeps the context the
     // session's current build ran with. The factory persists every build's
     // context in the session's durable build state, so rebuilding with `None`
@@ -740,11 +967,12 @@ pub async fn build_resumed_agent_config(
     let metadata = resumed_session
         .session_metadata()
         .ok_or_else(|| MobError::Internal("missing durable session metadata".to_string()))?;
-    apply_resumed_session_metadata_with_role_migration(
+    apply_resumed_session_metadata_for_seat(
         &mut config,
         &metadata,
         resume_from_role,
         expected_session_id,
+        seat,
     )?;
     // Rematerialization authors nothing. Prompt configuration can be needed
     // to rebuild the disposable executor, but it is never new durable input.
@@ -780,6 +1008,42 @@ fn apply_resumed_session_metadata_with_role_migration(
     resume_from_role: Option<&ProfileName>,
     session_id: &meerkat_core::SessionId,
 ) -> Result<(), MobError> {
+    apply_resumed_session_metadata_for_seat(
+        config,
+        metadata,
+        resume_from_role,
+        session_id,
+        ResumeSeat::default(),
+    )
+}
+
+/// A selected-model reset may replace the model, not the route. Check an
+/// exact model on the *retained* provider. A name, a fallback chain or an
+/// unresolvable host-only alias is no proof of compatibility. Both the
+/// update and the actual build (after host composition) use this check.
+pub(crate) fn selected_model_route_matches(
+    metadata: &SessionMetadata,
+    model: &str,
+    provider: Option<meerkat_core::Provider>,
+    server: Option<&str>,
+    binding: Option<&meerkat_core::AuthBindingRef>,
+) -> bool {
+    provider.is_none_or(|declared| declared == metadata.provider)
+        && server == metadata.self_hosted_server_id.as_deref()
+        && server.is_none()
+        && binding == metadata.auth_binding.as_ref()
+        && meerkat_models::canonical()
+            .capabilities_for(metadata.provider, model)
+            .is_some()
+}
+
+fn apply_resumed_session_metadata_for_seat(
+    config: &mut AgentBuildConfig,
+    metadata: &SessionMetadata,
+    resume_from_role: Option<&ProfileName>,
+    session_id: &meerkat_core::SessionId,
+    seat: ResumeSeat<'_>,
+) -> Result<(), MobError> {
     let Some(current_comms_name) = config.comms_name.clone() else {
         return Err(MobError::Internal(
             "missing current comms_name for resumed mob member".to_string(),
@@ -805,7 +1069,64 @@ fn apply_resumed_session_metadata_with_role_migration(
         metadata.mob_member_binding.as_ref(),
         resume_from_role,
     )?;
+    // A member's explicit binding takes precedence on all these rebuilds.
+    // Compose it here, not as a second assignment after the route check.
+    if let Some(binding) = seat.auth_binding {
+        config.auth_binding = Some(binding.clone());
+    }
+    // Composition can have changed since admission. Only the model may
+    // differ, and the final binding must still prove this exact member.
+    if seat.model_updated {
+        if role_migrated
+            || metadata.mob_member_binding.is_none()
+            || !selected_model_route_matches(
+                metadata,
+                &config.model,
+                config.provider,
+                config.self_hosted_server_id.as_deref(),
+                config.auth_binding.as_ref(),
+            )
+        {
+            return Err(MobError::IdentityChangeRefused {
+                refusal: crate::runtime::IdentityChangeRefusal::Unsupported {
+                    feature: "a model edit cannot change the member's route".into(),
+                },
+            });
+        }
+        config.resume_override_mask.model = true;
+    }
     if role_migrated {
+        // An admitted migration of a *different* persisted session is still
+        // a migration, but keeps its own ordinary resume mask. Once the
+        // original session has been restamped the same-role build above
+        // also no longer needs this input.
+        if let Some(reset) = seat
+            .model_reset
+            .filter(|reset| &reset.session_id == session_id)
+        {
+            if resume_from_role != Some(&reset.from)
+                || metadata
+                    .mob_member_binding
+                    .as_ref()
+                    .is_none_or(|binding| binding.role != reset.from.as_str())
+                || !selected_model_route_matches(
+                    metadata,
+                    &config.model,
+                    config.provider,
+                    config.self_hosted_server_id.as_deref(),
+                    config.auth_binding.as_ref(),
+                )
+            {
+                return Err(MobError::IdentityChangeRefused {
+                    refusal: crate::runtime::IdentityChangeRefusal::Unsupported {
+                        feature:
+                            "a selected model cannot migrate to a different or unresolved route"
+                                .into(),
+                    },
+                });
+            }
+            config.resume_override_mask.model = true;
+        }
         if let (Some(declared_predecessor_role), Some((_, requested_role, current_member))) = (
             resume_from_role,
             split_member_comms_name(&current_comms_name),
@@ -1427,11 +1748,13 @@ pub(crate) mod tests {
                     web_search: None,
                     read_only: false,
                     deny: Vec::new(),
+                    discovery: Default::default(),
                     mcp: vec![],
                     mcp_servers: vec![],
                     rust_bundles: vec![],
                     bundles: Vec::new(),
                     grant_gated: Default::default(),
+                    placed_work_orders: false,
                 },
                 peer_description: "Orchestrates the mob".into(),
                 external_addressable: true,
@@ -1467,11 +1790,13 @@ pub(crate) mod tests {
                     web_search: None,
                     read_only: false,
                     deny: Vec::new(),
+                    discovery: Default::default(),
                     mcp: vec![],
                     mcp_servers: vec![],
                     rust_bundles: vec![],
                     bundles: Vec::new(),
                     grant_gated: Default::default(),
+                    placed_work_orders: false,
                 },
                 peer_description: "Does work".into(),
                 external_addressable: false,
@@ -1855,6 +2180,428 @@ pub(crate) mod tests {
 
         assert_eq!(config.mcp_servers.len(), 1);
         assert_eq!(config.mcp_servers[0].name, "planner");
+    }
+
+    /// `sample_definition` whose role `lead` states `discovery`, and that
+    /// role's profile.
+    fn definition_with_lead_discovery(
+        discovery: crate::profile::ToolDiscoveryConfig,
+    ) -> (MobDefinition, Profile) {
+        let mut def = sample_definition();
+        let lead = def
+            .profiles
+            .get_mut(&ProfileName::from("lead"))
+            .and_then(|binding| binding.as_inline_mut())
+            .expect("lead profile is inline");
+        lead.tools.discovery = discovery;
+        let lead = lead.clone();
+        (def, lead)
+    }
+
+    fn deferred_with_a_pin() -> crate::profile::ToolDiscoveryConfig {
+        crate::profile::ToolDiscoveryConfig {
+            mode: Some(meerkat_core::ToolDiscoveryMode::Deferred),
+            inline: vec!["orders_lookup".to_string()],
+        }
+    }
+
+    fn no_choice() -> crate::profile::ToolDiscoveryConfig {
+        crate::profile::ToolDiscoveryConfig::default()
+    }
+
+    /// The build config of a member of role `lead` of `def` whose build runs
+    /// on `profile`.
+    async fn lead_build_on(def: &MobDefinition, profile: &Profile) -> AgentBuildConfig {
+        lead_build_reading(def, profile, None).await
+    }
+
+    /// As [`lead_build_on`], with the realm profile store the build reads.
+    async fn lead_build_reading(
+        def: &MobDefinition,
+        profile: &Profile,
+        realm_profile_store: Option<&Arc<dyn crate::store::RealmProfileStore>>,
+    ) -> AgentBuildConfig {
+        build_agent_config(BuildAgentConfigParams {
+            mob_id: &def.id,
+            profile_name: &ProfileName::from("lead"),
+            agent_identity: &AgentIdentity::from("lead-1"),
+            profile,
+            definition: def,
+            realm_profile_store,
+            external_tools: None,
+            compaction_curator_override: None,
+            context: None,
+            labels: None,
+            additional_instructions: None,
+            shell_env: None,
+            mob_tool_authority_context: None,
+            mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+            tool_access_policy: None,
+            inherited_tool_filter: None,
+            system_prompt_override: None,
+        })
+        .await
+        .expect("build_agent_config")
+    }
+
+    /// A role's `tools.discovery` choice is carried by the build of its
+    /// member as `tool_discovery`, a resume included, and reaches the build
+    /// options the session service is handed. A role without the sub-table
+    /// builds its members with the default, which states nothing.
+    #[tokio::test]
+    async fn the_member_build_carries_its_roles_tool_discovery_choice() {
+        let (def, lead) = definition_with_lead_discovery(deferred_with_a_pin());
+        let fresh = lead_build_on(&def, &lead).await;
+        assert_eq!(fresh.tool_discovery, deferred_with_a_pin().to_build());
+        assert!(fresh.tool_discovery.asks_for_deferral());
+        assert!(fresh.tool_discovery.inline.contains("orders_lookup"));
+        let request = to_create_session_request(&fresh, "Hello mob".to_string().into());
+        assert_eq!(
+            request.build.expect("build options").tool_discovery,
+            fresh.tool_discovery,
+            "the choice reaches the session build options"
+        );
+
+        let session_id = SessionId::new();
+        let resumed = build_resumed_agent_config(BuildResumedAgentConfigParams {
+            base: BuildAgentConfigParams {
+                mob_id: &def.id,
+                profile_name: &ProfileName::from("lead"),
+                agent_identity: &AgentIdentity::from("lead-1"),
+                profile: &lead,
+                definition: &def,
+                realm_profile_store: None,
+                external_tools: None,
+                compaction_curator_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                shell_env: None,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                tool_access_policy: None,
+                inherited_tool_filter: None,
+                system_prompt_override: None,
+            },
+            expected_session_id: &session_id,
+            resume_from_role: None,
+            resumed_session: resumed_session_with_metadata(session_id.clone()),
+        })
+        .await
+        .expect("build_resumed_agent_config");
+        assert_eq!(
+            resumed.tool_discovery, fresh.tool_discovery,
+            "a resume reads the role's table again"
+        );
+
+        let (def, lead) = definition_with_lead_discovery(no_choice());
+        let unstated = lead_build_on(&def, &lead).await;
+        assert!(unstated.tool_discovery.is_unset());
+        assert_eq!(
+            unstated.tool_discovery,
+            meerkat_core::ToolDiscovery::default()
+        );
+    }
+
+    /// The choice is the role's, as it stands in the definition when the
+    /// build runs, whatever profile the build runs on. A member whose record
+    /// holds a profile (its spawn carried a profile of its own, or a tool
+    /// category override) is built on that record at every later build, and
+    /// an adopted identity's member is built on the portable form of its
+    /// profile, which carries no choice: both follow their role's current
+    /// table. This row: a profile without the sub-table under a role that
+    /// states a choice (a record taken before the role stated it, or the
+    /// rehydrated portable form of the role's profile).
+    #[tokio::test]
+    async fn a_build_on_a_profile_that_holds_no_discovery_choice_carries_the_one_its_role_states() {
+        let (stating, _) = definition_with_lead_discovery(deferred_with_a_pin());
+        let (_, without_choice) = definition_with_lead_discovery(no_choice());
+        assert_eq!(
+            lead_build_on(&stating, &without_choice)
+                .await
+                .tool_discovery,
+            deferred_with_a_pin().to_build(),
+            "a choice the role states reaches a member built on a profile that holds none"
+        );
+    }
+
+    /// The other direction: a record that holds a choice the role has since
+    /// dropped. The member is built with none, which is what makes the key
+    /// safe to switch off for a role.
+    #[tokio::test]
+    async fn a_build_on_a_profile_that_holds_a_discovery_choice_its_role_dropped_carries_none() {
+        let (_, with_choice) = definition_with_lead_discovery(deferred_with_a_pin());
+        let (unstating, _) = definition_with_lead_discovery(no_choice());
+        assert!(
+            lead_build_on(&unstating, &with_choice)
+                .await
+                .tool_discovery
+                .is_unset(),
+            "a choice the role dropped does not stay with a member built on an older record"
+        );
+    }
+
+    /// CONTROL. A build whose role no longer resolves (the role is gone from
+    /// the definition) takes the choice of the profile it runs on: a member
+    /// whose role is gone keeps what its recorded profile says.
+    #[tokio::test]
+    async fn a_build_whose_role_is_gone_keeps_the_discovery_choice_of_the_profile_it_runs_on() {
+        let (mut gone, _) = definition_with_lead_discovery(no_choice());
+        gone.profiles.remove(&ProfileName::from("lead"));
+        let (_, with_choice) = definition_with_lead_discovery(deferred_with_a_pin());
+        let (_, without_choice) = definition_with_lead_discovery(no_choice());
+        assert_eq!(
+            lead_build_on(&gone, &with_choice).await.tool_discovery,
+            deferred_with_a_pin().to_build(),
+            "without a role to read, the profile the build runs on states the choice"
+        );
+        assert!(
+            lead_build_on(&gone, &without_choice)
+                .await
+                .tool_discovery
+                .is_unset()
+        );
+    }
+
+    /// A role bound by reference to a realm profile states its choice in
+    /// that realm profile, which the build reads from the realm profile
+    /// store. Three cases, each in both directions (a recorded profile that
+    /// states nothing under a realm profile that states a choice, and a
+    /// recorded profile that states a choice under a realm profile that
+    /// states none):
+    /// - CONTROL. The realm profile is gone: the build keeps the choice of
+    ///   the profile it runs on.
+    /// - The realm profile is stored: the build carries the realm profile's
+    ///   choice, whatever the profile it runs on holds.
+    /// - CONTROL. No store is there to read: the build keeps the choice of
+    ///   the profile it runs on.
+    ///
+    /// The two controls hold for a build that read the profile it runs on
+    /// alone; the stored case does not.
+    #[tokio::test]
+    async fn a_realm_ref_roles_discovery_choice_comes_from_the_realm_profile() {
+        let (_, stating) = definition_with_lead_discovery(deferred_with_a_pin());
+        let (mut def, unstating) = definition_with_lead_discovery(no_choice());
+        def.profiles.insert(
+            ProfileName::from("lead"),
+            ProfileBinding::RealmRef {
+                realm_profile: "team-lead".to_string(),
+            },
+        );
+        // (the realm profile, the profile the build runs on)
+        for (realm, recorded) in [(&stating, &unstating), (&unstating, &stating)] {
+            let store: Arc<dyn crate::store::RealmProfileStore> =
+                Arc::new(crate::store::InMemoryRealmProfileStore::new());
+            assert_eq!(
+                lead_build_reading(&def, recorded, Some(&store))
+                    .await
+                    .tool_discovery,
+                recorded.tools.discovery.to_build(),
+                "a realm profile that is gone leaves the choice of the profile the build runs on"
+            );
+            store
+                .create("team-lead", realm)
+                .await
+                .expect("store the realm profile");
+            assert_eq!(
+                lead_build_reading(&def, recorded, Some(&store))
+                    .await
+                    .tool_discovery,
+                realm.tools.discovery.to_build(),
+                "the stored realm profile states the choice"
+            );
+            assert_eq!(
+                lead_build_reading(&def, recorded, None)
+                    .await
+                    .tool_discovery,
+                recorded.tools.discovery.to_build(),
+                "without a store the profile the build runs on states the choice"
+            );
+        }
+    }
+
+    /// The site that composes a member's local tool sources runs before the
+    /// member's build, and is handed the tool discovery choice that build
+    /// carries ([`member_tool_discovery`]), never the sub-table of the
+    /// profile it composes for. For every pairing of what the role's current
+    /// profile states and what the profile the build runs on states, for a
+    /// role that is gone, and for a role bound to a stored realm profile:
+    /// the choice handed to the composition is the one the build made from
+    /// the same inputs carries.
+    #[tokio::test]
+    async fn the_discovery_choice_handed_to_the_local_composition_is_the_member_builds() {
+        let lead = ProfileName::from("lead");
+        let (stating, with_choice) = definition_with_lead_discovery(deferred_with_a_pin());
+        let (unstating, without_choice) = definition_with_lead_discovery(no_choice());
+
+        // A role whose current profile asks for the deferred catalog, over a
+        // recorded profile that states nothing: the local sources are
+        // composed under the role's choice.
+        let handed = member_tool_discovery(&stating, &lead, &without_choice, None)
+            .await
+            .expect("the role resolves");
+        assert!(handed.as_build().asks_for_deferral());
+        assert_eq!(handed.as_build(), &deferred_with_a_pin().to_build());
+        assert_eq!(
+            handed.as_build(),
+            &lead_build_on(&stating, &without_choice)
+                .await
+                .tool_discovery,
+            "the composition and the build hold one choice"
+        );
+
+        // The reverse: a recorded profile that holds a choice its role has
+        // since dropped. The local sources are composed under none.
+        let handed = member_tool_discovery(&unstating, &lead, &with_choice, None)
+            .await
+            .expect("the role resolves");
+        assert!(handed.as_build().is_unset());
+        assert_eq!(
+            handed.as_build(),
+            &lead_build_on(&unstating, &with_choice).await.tool_discovery,
+            "the composition and the build hold one choice"
+        );
+
+        // A role that is gone: the profile the build runs on states it.
+        let (mut gone, _) = definition_with_lead_discovery(no_choice());
+        gone.profiles.remove(&lead);
+        for profile in [&with_choice, &without_choice] {
+            let handed = member_tool_discovery(&gone, &lead, profile, None)
+                .await
+                .expect("a role that is gone is no failure");
+            assert_eq!(handed.as_build(), &profile.tools.discovery.to_build());
+            assert_eq!(
+                handed.as_build(),
+                &lead_build_on(&gone, profile).await.tool_discovery,
+                "the composition and the build hold one choice"
+            );
+        }
+
+        // A role bound to a stored realm profile: the realm profile's.
+        let (mut by_reference, _) = definition_with_lead_discovery(no_choice());
+        by_reference.profiles.insert(
+            lead.clone(),
+            ProfileBinding::RealmRef {
+                realm_profile: "team-lead".to_string(),
+            },
+        );
+        let store: Arc<dyn crate::store::RealmProfileStore> =
+            Arc::new(crate::store::InMemoryRealmProfileStore::new());
+        store
+            .create("team-lead", &with_choice)
+            .await
+            .expect("store the realm profile");
+        let handed = member_tool_discovery(&by_reference, &lead, &without_choice, Some(&store))
+            .await
+            .expect("the realm profile is read");
+        assert_eq!(handed.as_build(), &deferred_with_a_pin().to_build());
+        assert_eq!(
+            handed.as_build(),
+            &lead_build_reading(&by_reference, &without_choice, Some(&store))
+                .await
+                .tool_discovery,
+            "the composition and the build hold one choice"
+        );
+
+        // What a test of the composition writes into the profile it passes
+        // is the choice of a build whose role is gone.
+        assert_eq!(
+            MemberToolDiscovery::of_profile_alone(&with_choice).as_build(),
+            &deferred_with_a_pin().to_build()
+        );
+    }
+
+    /// One read of the role serves the composition of a member's local tool
+    /// sources and the member's build. The site resolves the choice, hands
+    /// it to the composition and then to the build
+    /// ([`build_agent_config_under`]). When the role's realm profile is
+    /// rewritten between the two, the build still carries the choice the
+    /// composition was made under, in both directions (a choice the rewrite
+    /// drops, and a choice it adds). A build that no composition precedes
+    /// reads the rewritten profile, and so does the handed build for the
+    /// role's deny list, which is read at the build.
+    #[tokio::test]
+    async fn a_build_carries_the_discovery_choice_its_composition_was_handed_across_a_rewrite() {
+        let lead = ProfileName::from("lead");
+        let (_, stating) = definition_with_lead_discovery(deferred_with_a_pin());
+        let (mut def, unstating) = definition_with_lead_discovery(no_choice());
+        def.profiles.insert(
+            lead.clone(),
+            ProfileBinding::RealmRef {
+                realm_profile: "team-lead".to_string(),
+            },
+        );
+        // The profile the build runs on: a record that states nothing.
+        let recorded = unstating.clone();
+        for (before, after) in [(&stating, &unstating), (&unstating, &stating)] {
+            // The rewrite also denies a tool, to show what the build reads.
+            let mut after = after.clone();
+            after.tools.deny = vec!["task_create".to_string()];
+            let store: Arc<dyn crate::store::RealmProfileStore> =
+                Arc::new(crate::store::InMemoryRealmProfileStore::new());
+            let stored = store
+                .create("team-lead", before)
+                .await
+                .expect("store the realm profile");
+
+            let handed = member_tool_discovery(&def, &lead, &recorded, Some(&store))
+                .await
+                .expect("the realm profile is read");
+            assert_eq!(handed.as_build(), &before.tools.discovery.to_build());
+
+            store
+                .update("team-lead", &after, stored.revision)
+                .await
+                .expect("rewrite the realm profile");
+
+            let built = build_agent_config_under(
+                BuildAgentConfigParams {
+                    mob_id: &def.id,
+                    profile_name: &lead,
+                    agent_identity: &AgentIdentity::from("lead-1"),
+                    profile: &recorded,
+                    definition: &def,
+                    realm_profile_store: Some(&store),
+                    external_tools: None,
+                    compaction_curator_override: None,
+                    context: None,
+                    labels: None,
+                    additional_instructions: None,
+                    shell_env: None,
+                    mob_tool_authority_context: None,
+                    mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                    tool_access_policy: None,
+                    inherited_tool_filter: None,
+                    system_prompt_override: None,
+                },
+                &handed,
+            )
+            .await
+            .expect("build_agent_config_under");
+            assert_eq!(
+                &built.tool_discovery,
+                handed.as_build(),
+                "the build carries the choice its composition was handed"
+            );
+            assert!(
+                built
+                    .declared_tool_restriction
+                    .as_ref()
+                    .is_some_and(|restriction| denied(restriction).contains("task_create")),
+                "the deny list is the rewritten profile's: {:?}",
+                built.declared_tool_restriction
+            );
+
+            // CONTROL. A build that no composition precedes reads the role
+            // itself, and so carries the rewritten profile's choice.
+            assert_eq!(
+                lead_build_reading(&def, &recorded, Some(&store))
+                    .await
+                    .tool_discovery,
+                after.tools.discovery.to_build(),
+                "a build that is handed nothing reads the rewritten profile"
+            );
+        }
     }
 
     /// A profile that names an auth binding builds its member through it; a
@@ -2649,6 +3396,44 @@ pub(crate) mod tests {
             assert!(is_standard_mob_member_label(key));
         }
         assert!(!is_standard_mob_member_label("domain"));
+        // Each key is paired with its value by its place in Core's list:
+        // this is the value each key carries.
+        let expected: BTreeMap<String, String> = [
+            ("mob_id", "team"),
+            ("role", "worker"),
+            ("profile_name", "worker"),
+            ("meerkat_id", "w-1"),
+            ("agent_identity", "w-1"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+        assert_eq!(
+            stamped.labels, expected,
+            "each standard key carries its own value of the binding"
+        );
+    }
+
+    /// The keys this crate stamps on a member's build are the keys Core
+    /// names as a mob's to state
+    /// ([`meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS`]): a door that takes
+    /// none of a mob's keys asks Core's list, so a key stamped here and not
+    /// listed there would be taken at that door.
+    #[test]
+    fn the_stamped_keys_are_the_keys_core_names_as_a_mobs_to_state() {
+        use std::collections::BTreeSet;
+
+        assert_eq!(
+            STANDARD_MOB_MEMBER_LABEL_KEYS
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+        );
+        for key in STANDARD_MOB_MEMBER_LABEL_KEYS {
+            assert!(meerkat_core::is_stamped_mob_member_label_key(key), "{key}");
+        }
     }
 
     #[tokio::test]
@@ -3810,6 +4595,470 @@ pub(crate) mod tests {
                 .iter()
                 .any(|id| id.skill_name.as_str() == "workgraph-workflow"),
             "WorkGraph-capable profiles should preload WorkGraph operating rules"
+        );
+    }
+
+    fn preloaded_skill_names(config: &AgentBuildConfig) -> Vec<String> {
+        config
+            .preload_skills
+            .as_ref()
+            .expect("preload_skills should be set")
+            .iter()
+            .map(|key| key.skill_name.as_str().to_string())
+            .collect()
+    }
+
+    /// The skills preloaded for a member of `profile` (role "lead") spawned
+    /// with `launch` as its tool access policy.
+    async fn preloads_for(
+        profile: &Profile,
+        launch: Option<meerkat_core::ops::ToolAccessPolicy>,
+    ) -> Vec<String> {
+        let def = sample_definition();
+        let config = build_agent_config(BuildAgentConfigParams {
+            mob_id: &def.id,
+            profile_name: &ProfileName::from("lead"),
+            agent_identity: &AgentIdentity::from("lead-1"),
+            profile,
+            definition: &def,
+            realm_profile_store: None,
+            external_tools: None,
+            compaction_curator_override: None,
+            context: None,
+            labels: None,
+            additional_instructions: None,
+            shell_env: None,
+            mob_tool_authority_context: None,
+            mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+            tool_access_policy: launch,
+            inherited_tool_filter: None,
+            system_prompt_override: None,
+        })
+        .await
+        .expect("build_agent_config");
+        preloaded_skill_names(&config)
+    }
+
+    fn family_names(family: &str) -> Vec<String> {
+        meerkat::tool_family_switch_names(family)
+            .expect("a built-in tool family")
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn lead_profile_with(workgraph: bool, builtins: bool, deny: Vec<String>) -> Profile {
+        let def = sample_definition();
+        let mut profile = def.profiles[&ProfileName::from("lead")]
+            .as_inline()
+            .unwrap()
+            .clone();
+        profile.tools.workgraph = workgraph;
+        profile.tools.builtins = builtins;
+        profile.tools.deny = deny;
+        profile
+    }
+
+    /// R5: a member whose built-in tools are on but whose every task tool is
+    /// denied by name holds no task tool: it is given no task workflow text.
+    #[tokio::test]
+    async fn test_every_task_tool_denied_preloads_no_task_workflow() {
+        let profile = lead_profile_with(false, true, family_names("tasks"));
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec!["mob-communication-core".to_string()],
+        );
+    }
+
+    /// R6: a member whose WorkGraph switch is on but whose every WorkGraph
+    /// tool is denied, by its profile or by its spawn's policy, holds no
+    /// WorkGraph tool: the core text, and no WorkGraph workflow text.
+    #[tokio::test]
+    async fn test_every_workgraph_tool_denied_preloads_the_core_text() {
+        let denied_by_profile = lead_profile_with(true, false, family_names("workgraph"));
+        assert_eq!(
+            preloads_for(&denied_by_profile, None).await,
+            vec!["mob-communication-core".to_string()],
+            "denied by the profile"
+        );
+
+        let open = lead_profile_with(true, false, Vec::new());
+        let deny_launch = meerkat_core::ops::ToolAccessPolicy::DenyList(
+            family_names("workgraph")
+                .into_iter()
+                .map(meerkat_core::ToolName::new)
+                .collect(),
+        );
+        assert_eq!(
+            preloads_for(&open, Some(deny_launch)).await,
+            vec!["mob-communication-core".to_string()],
+            "denied by the spawn's deny list"
+        );
+
+        let allow_launch = meerkat_core::ops::ToolAccessPolicy::AllowList(
+            family_names("comms")
+                .into_iter()
+                .map(meerkat_core::ToolName::new)
+                .collect(),
+        );
+        assert_eq!(
+            preloads_for(&open, Some(allow_launch)).await,
+            vec!["mob-communication-core".to_string()],
+            "left out of the spawn's allow list"
+        );
+
+        let with_task_tools = lead_profile_with(true, true, family_names("workgraph"));
+        assert_eq!(
+            preloads_for(&with_task_tools, None).await,
+            vec![
+                "mob-communication-core".to_string(),
+                "task-workflow".to_string()
+            ],
+            "WorkGraph denied, task tools held"
+        );
+    }
+
+    /// A read-only member counts as a holder: read-only intent is decided per
+    /// call on each dispatcher's declaration, so a member whose WorkGraph
+    /// switch is on and whose profile is read-only is given the WorkGraph
+    /// texts, although every WorkGraph call it makes is refused: the
+    /// WorkGraph tools declare none of their calls read-only. This
+    /// pins what such a member is given; it is a stated limit, not a cure.
+    #[tokio::test]
+    async fn test_a_read_only_member_is_given_the_workgraph_texts() {
+        let mut profile = lead_profile_with(true, false, Vec::new());
+        profile.tools.read_only = true;
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec![
+                "mob-communication".to_string(),
+                "workgraph-workflow".to_string()
+            ],
+        );
+    }
+
+    /// The launch form of the row above: a member whose WorkGraph switch is
+    /// on and whose spawn carries a read-only tool access policy is given the
+    /// WorkGraph texts too.
+    #[tokio::test]
+    async fn test_a_read_only_launch_policy_member_is_given_the_workgraph_texts() {
+        let profile = lead_profile_with(true, false, Vec::new());
+        assert_eq!(
+            preloads_for(
+                &profile,
+                Some(meerkat_core::ops::ToolAccessPolicy::ReadOnly)
+            )
+            .await,
+            vec![
+                "mob-communication".to_string(),
+                "workgraph-workflow".to_string()
+            ],
+        );
+    }
+
+    /// The limit above, by a run: under a read-only policy a WorkGraph READ
+    /// is refused with the access refusal, because the WorkGraph tools
+    /// declare none of their calls read-only; without the policy the same
+    /// call is taken.
+    #[tokio::test]
+    async fn test_a_read_only_policy_refuses_a_workgraph_read() {
+        let grant = meerkat::WorkGraphNamespaceGrant::new("mob.test-mob", "default")
+            .expect("test WorkGraph grant must match the mob realm");
+        let tools = test_workgraph_tools(grant);
+        let args =
+            serde_json::value::RawValue::from_string("{}".to_string()).expect("empty arguments");
+        let call = || meerkat_core::ToolCallView {
+            id: "call-1",
+            name: "workgraph_list",
+            args: &args,
+        };
+
+        let taken = tools
+            .dispatch(call())
+            .await
+            .expect("without a policy the read is taken");
+        assert!(
+            !taken.result.is_error,
+            "without a policy the read answers without a tool error: {taken:?}"
+        );
+
+        let gated = meerkat_core::ExecutionPolicyGatedDispatcher::new(
+            Arc::clone(&tools),
+            meerkat_core::ToolExecutionPolicy::resolve(
+                meerkat_core::ops::ToolAccessPolicy::ReadOnly,
+            )
+            .expect("read-only resolves"),
+        );
+        let err = meerkat_core::AgentToolDispatcher::dispatch(&gated, call())
+            .await
+            .expect_err("a read-only policy refuses the WorkGraph read");
+        assert_eq!(
+            err,
+            meerkat_core::ToolError::access_denied("workgraph_list")
+        );
+    }
+
+    /// R7: an inherited tool filter is read too: an inherited allow list
+    /// without a WorkGraph name gives the core text; with one WorkGraph name
+    /// the full text and the WorkGraph workflow.
+    #[tokio::test]
+    async fn test_an_inherited_filter_decides_what_a_member_holds() {
+        let def = sample_definition();
+        // A spawn that inherits its parent's tools opens every category
+        // first; the inherited filter then decides alone.
+        let mut profile = lead_profile_with(true, true, Vec::new());
+        open_profile_tool_categories_for_inherited_filter(&mut profile);
+        let workgraph = family_names("workgraph");
+        let kept = workgraph.first().expect("a WorkGraph tool").clone();
+        let task_tool = family_names("tasks").first().expect("a task tool").clone();
+        let comms = family_names("comms");
+        let comms_tool = comms.first().expect("a comms tool").clone();
+        for (allowed, expected) in [
+            (
+                vec![comms_tool.clone()],
+                vec!["mob-communication-core".to_string()],
+            ),
+            (
+                vec![comms_tool.clone(), kept.clone()],
+                vec![
+                    "mob-communication".to_string(),
+                    "workgraph-workflow".to_string(),
+                ],
+            ),
+            (
+                vec![comms_tool.clone(), task_tool.clone()],
+                vec![
+                    "mob-communication-core".to_string(),
+                    "task-workflow".to_string(),
+                ],
+            ),
+        ] {
+            let names: Vec<&str> = allowed.iter().map(String::as_str).collect();
+            let inherited = witnessed_filter(
+                meerkat_core::tool_scope::ToolFilter::Allow(allowed.iter().cloned().collect()),
+                &names,
+            )
+            .await;
+            let config = build_agent_config(BuildAgentConfigParams {
+                mob_id: &def.id,
+                profile_name: &ProfileName::from("lead"),
+                agent_identity: &AgentIdentity::from("lead-1"),
+                profile: &profile,
+                definition: &def,
+                realm_profile_store: None,
+                external_tools: None,
+                compaction_curator_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                shell_env: None,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                tool_access_policy: None,
+                inherited_tool_filter: Some(inherited),
+                system_prompt_override: None,
+            })
+            .await
+            .expect("build_agent_config");
+            assert_eq!(
+                preloaded_skill_names(&config),
+                expected,
+                "an inherited allow list of {allowed:?}"
+            );
+        }
+    }
+
+    /// Controls: a member that still holds one tool of the family keeps the
+    /// texts it is given today.
+    #[tokio::test]
+    async fn test_a_member_holding_one_tool_of_the_family_keeps_its_texts() {
+        let mut workgraph = family_names("workgraph");
+        let kept = workgraph.pop().expect("a WorkGraph tool");
+        let profile = lead_profile_with(true, true, workgraph);
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec![
+                "mob-communication".to_string(),
+                "workgraph-workflow".to_string()
+            ],
+            "holding {kept}"
+        );
+
+        let mut tasks = family_names("tasks");
+        let kept = tasks.pop().expect("a task tool");
+        let profile = lead_profile_with(false, true, tasks);
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec![
+                "mob-communication-core".to_string(),
+                "task-workflow".to_string()
+            ],
+            "holding {kept}"
+        );
+
+        let profile = lead_profile_with(true, true, vec!["task_create".to_string()]);
+        assert_eq!(
+            preloads_for(&profile, None).await,
+            vec![
+                "mob-communication".to_string(),
+                "workgraph-workflow".to_string()
+            ],
+            "a deny outside the family changes nothing"
+        );
+    }
+
+    /// R1: a member without WorkGraph tools is given the mob communication
+    /// text without its WorkGraph passages, and not the full text.
+    #[tokio::test]
+    async fn test_build_agent_config_without_workgraph_preloads_mob_communication_core() {
+        let def = sample_definition();
+        for profile_name in ["lead", "worker"] {
+            let mut profile = def.profiles[&ProfileName::from(profile_name)]
+                .as_inline()
+                .unwrap()
+                .clone();
+            profile.tools.workgraph = false;
+            for builtins in [false, true] {
+                profile.tools.builtins = builtins;
+                let config = build_agent_config(BuildAgentConfigParams {
+                    mob_id: &def.id,
+                    profile_name: &ProfileName::from(profile_name),
+                    agent_identity: &AgentIdentity::from("member-1"),
+                    profile: &profile,
+                    definition: &def,
+                    realm_profile_store: None,
+                    external_tools: None,
+                    compaction_curator_override: None,
+                    context: None,
+                    labels: None,
+                    additional_instructions: None,
+                    shell_env: None,
+                    mob_tool_authority_context: None,
+                    mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                    tool_access_policy: None,
+                    inherited_tool_filter: None,
+                    system_prompt_override: None,
+                })
+                .await
+                .expect("build_agent_config");
+
+                let names = preloaded_skill_names(&config);
+                assert_eq!(
+                    names.first().map(String::as_str),
+                    Some("mob-communication-core"),
+                    "{profile_name} (builtins {builtins}) without WorkGraph must be \
+                     given the core mob communication text first: {names:?}"
+                );
+                assert!(
+                    !names.iter().any(|name| name == "mob-communication"),
+                    "{profile_name} (builtins {builtins}) without WorkGraph must not be \
+                     given the WorkGraph-naming mob communication text: {names:?}"
+                );
+            }
+        }
+    }
+
+    /// R2: a member with WorkGraph tools is given exactly the skill keys it
+    /// was given before the core text existed (the full text's file is not
+    /// changed, so its rendered section is byte-equal).
+    #[tokio::test]
+    async fn test_build_agent_config_with_workgraph_keeps_the_full_mob_communication_text() {
+        let def = sample_definition();
+        let mut lead = def.profiles[&ProfileName::from("lead")]
+            .as_inline()
+            .unwrap()
+            .clone();
+        lead.tools.workgraph = true;
+        for builtins in [false, true] {
+            lead.tools.builtins = builtins;
+            let config = build_agent_config(BuildAgentConfigParams {
+                mob_id: &def.id,
+                profile_name: &ProfileName::from("lead"),
+                agent_identity: &AgentIdentity::from("lead-1"),
+                profile: &lead,
+                definition: &def,
+                realm_profile_store: None,
+                external_tools: None,
+                compaction_curator_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                shell_env: None,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                tool_access_policy: None,
+                inherited_tool_filter: None,
+                system_prompt_override: None,
+            })
+            .await
+            .expect("build_agent_config");
+
+            assert_eq!(
+                preloaded_skill_names(&config),
+                vec![
+                    "mob-communication".to_string(),
+                    "workgraph-workflow".to_string()
+                ],
+                "a WorkGraph member's preloaded skills must be unchanged (builtins {builtins})"
+            );
+        }
+    }
+
+    /// R3: a resumed member keeps the skill keys it was built with: a member
+    /// built before the core text existed keeps the full text's key.
+    #[tokio::test]
+    async fn test_build_resumed_agent_config_keeps_the_recorded_mob_communication_key() {
+        let def = sample_definition();
+        let mut lead = def.profiles[&ProfileName::from("lead")]
+            .as_inline()
+            .unwrap()
+            .clone();
+        lead.tools.workgraph = false;
+        let session_id = SessionId::new();
+        let mut resumed_session = resumed_session_with_metadata(session_id.clone());
+        let mut metadata = resumed_session
+            .session_metadata()
+            .expect("fixture session metadata");
+        let recorded = vec![
+            builtin_skill_key("mob-communication"),
+            builtin_skill_key("task-workflow"),
+        ];
+        metadata.tooling.active_skills = Some(recorded.clone());
+        resumed_session
+            .set_session_metadata(metadata)
+            .expect("session metadata");
+
+        let config = build_resumed_agent_config(BuildResumedAgentConfigParams {
+            base: BuildAgentConfigParams {
+                mob_id: &def.id,
+                profile_name: &ProfileName::from("lead"),
+                agent_identity: &AgentIdentity::from("lead-1"),
+                profile: &lead,
+                definition: &def,
+                realm_profile_store: None,
+                external_tools: None,
+                compaction_curator_override: None,
+                context: None,
+                labels: None,
+                additional_instructions: None,
+                shell_env: None,
+                mob_tool_authority_context: None,
+                mob_incarnation: Some(crate::tests::fresh_live_incarnation()),
+                tool_access_policy: None,
+                inherited_tool_filter: None,
+                system_prompt_override: None,
+            },
+            expected_session_id: &session_id,
+            resume_from_role: None,
+            resumed_session,
+        })
+        .await
+        .expect("build_resumed_agent_config");
+
+        assert_eq!(
+            config.preload_skills,
+            Some(recorded),
+            "a resumed member keeps the skill keys recorded at its build"
         );
     }
 

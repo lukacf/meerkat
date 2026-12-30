@@ -170,7 +170,7 @@ async function waitForStartupLineage({ timeline, durableHistory, expectedInterac
   }
 }
 
-async function observeStartupPhase(phase, { result, timeline, durableHistory, readRendered, timeoutMs, pollIntervalMs }) {
+async function observeStartupPhase(phase, { result, timeline, durableHistory, readRendered, timeoutMs, pollIntervalMs, expiry }) {
   assert(["initial", "repeated", "reconnected", "reloaded"].includes(phase), "known startup observation phase");
   assert.equal(typeof readRendered, "function", "every startup phase observes its actual rendered sources");
   const accepted = phase === "initial" ? result.startupAccepted : phase === "repeated" ? result.accepted : undefined;
@@ -181,7 +181,7 @@ async function observeStartupPhase(phase, { result, timeline, durableHistory, re
   // retries the timeline, history and DOM together under the existing deadline.
   const observation = await waitForStartupLineage({
     timeline, durableHistory, readRendered, expectedInteractionId: accepted?.interaction_id,
-    expectedOwners, timeoutMs, pollIntervalMs,
+    expectedOwners, timeoutMs, pollIntervalMs, expiry,
     onObservation: ({ frames, history, rendered }) => {
       result[`${phase}Frames`] = frames;
       if (history) result[`${phase}History`] = history;

@@ -424,6 +424,27 @@ async def report_host_readiness(runtime, console_url=None, *, stop=None):
         channel.flush()
 
 
+def report_startup_step(step, **detail):
+    """Tell a local launcher that follows startup steps which one was reached.
+
+    One short line on the launcher's private pipe, before readiness only. A
+    step can start the launcher's wait again and nothing else: readiness is
+    report_host_readiness alone. A launcher that does not follow steps, a
+    start without a launcher and a line that cannot be written get nothing.
+    """
+    supplied = os.environ.get("MOBKIT_LAUNCH_READY_FD")
+    if supplied is None or os.environ.get("MOBKIT_LAUNCH_READY_STEPS") != "1":
+        return
+    line = (json.dumps({"progress": {"step": step, **detail}}) + "\n").encode()
+    # One write of a short line reaches a pipe whole or not at all.
+    if len(line) > 1024:
+        return
+    try:
+        os.write(int(supplied), line)
+    except (OSError, ValueError):
+        pass
+
+
 async def await_service_shutdown(stop, console_front):
     if console_front is None:
         await stop.wait()
@@ -648,10 +669,20 @@ class Application:
             self.integration = await await_value(factory(self.context))
             if self.integration is None:
                 raise ValueError("application.build(context) must return an integration object.")
+            # The standalone Meta package has a fixed roster and no controller
+            # review assets. Reject incompatible hooks in --application-check
+            # as well as startup, before consulting any roster or review hook.
+            selection = self.deployment.get("runtimeCandidate")
+            ordinary_meta = isinstance(selection, dict) and selection.get("source") == "meta-product"
             for name in ("tools_for_agent", "select_host_tools", "schedule_runnables", "start", "stop", "on_console_input", "desired_roster", "admission_roster", "desired_edges", "retain_member_mcp", "lookup_member_mcp", "observe_member_mcp_requirement", "frontend_management", "controller_review_factory", "console_login_factory"):
                 hook = getattr(self.integration, name, None)
                 if hook is not None and not callable(hook):
                     raise ValueError(f"Application {name} must be callable.")
+                if ordinary_meta and hook is not None:
+                    if name == "controller_review_factory":
+                        raise ValueError("The ordinary Meta package does not support controller_review_factory.")
+                    if name in {"desired_roster", "desired_edges", "admission_roster"}:
+                        raise ValueError(f"The ordinary Meta package requires a fixed roster. Remove the {name} hook.")
             fields = application_fields(self.context.root)
             authenticated_console = console_configuration(self.context.root, fields)
             if getattr(self.integration, "on_console_input", None) and not authenticated_console:
@@ -1283,11 +1314,13 @@ def doctor(spec, *, application_startup=None):
         checks = [("Python 3.11+", sys.version_info >= (3, 11)),
                   ("Meta SDK", sdk_available((("meerkat_meta.builder", ("MetaBuilderConfig",)),
                                              ("meerkat_meta.runtime", ("MetaRuntime",))))),
-                  ("Toolkit SDK", sdk_available((("meerkat_toolkit.application_runtime", ("ToolkitApplicationRuntime",)),
-                                                ("meerkat_toolkit.host_control", ("ToolkitMobKitRuntime", "HostBootstrapSelection",
-                                                                                "SelectedHostArtifact", "ApplicationPreparation"))))),
                   ("Official MCP SDK", importlib.util.find_spec("mcp") is not None),
                   ("Selected application gateway", gateway_verified)]
+        if getattr(application_startup, "requires_toolkit", True):
+            checks.append(("Toolkit SDK", sdk_available((
+                ("meerkat_toolkit.application_runtime", ("ToolkitApplicationRuntime",)),
+                ("meerkat_toolkit.host_control", ("ToolkitMobKitRuntime", "HostBootstrapSelection",
+                                                "SelectedHostArtifact", "ApplicationPreparation"))))))
     fields = [*spec["environment"], *application_fields(ROOT, (field["key"] for field in spec["environment"]))]
     authenticated_console = console_configuration(ROOT, fields)
     authentication = console_authentication_choice(ROOT, fields) if authenticated_console else None
@@ -1645,6 +1678,7 @@ async def run(spec, args, *, application_startup=None):
             agent = agent if agent is not None else by_profile.get(draft.profile_name)
             if agent is None and (not application.dynamic or draft.profile_name not in spec.get("applicationProfiles", {}).values()):
                 raise ValueError("An unknown profile requested host tools.")
+            report_startup_step("agent", **({} if agent is None else {"identity": agent["identity"]}))
             if agent is not None:
                 # The published gateway builds fixed seeds before attaching its
                 # identity customizer. Their unique profiles identify one seed;
@@ -1698,6 +1732,11 @@ async def run(spec, args, *, application_startup=None):
         access = console_access_file(ROOT)
         if access is not None:
             config.access_config_path = str(access)
+        if not preparing and hasattr(config, "init_progress_handler"):
+            # An SDK that names the gateway's startup phases to its host. An
+            # earlier one has no such field, and the launcher sees no phase.
+            config.init_progress_handler = lambda progress: report_startup_step(
+                "gateway_phase", phase=progress.phase)
         if shell_meta:
             return await connect_application_runtime(config, application, meta=True)
         return await connect_application_runtime(config, application, application_startup=application_startup)
@@ -1707,6 +1746,7 @@ async def run(spec, args, *, application_startup=None):
         await application.load(console_setup_sources=console_setup_sources)
         if stop.is_set():
             return
+        report_startup_step("application_loaded")
         if application_startup is not None:
             if args.activate_revision is not None:
                 raise ValueError("Fresh application preparation is separate from retained definition updates.")
@@ -1721,6 +1761,10 @@ async def run(spec, args, *, application_startup=None):
                 console_front.frontend_management = application.frontend_management
                 console_front.frontend_host = application.frontend_host
                 console_front.frontend_private_fields = application.frontend_private_fields()
+        # The pool connects one tool server after another, each within its own
+        # connect timeout; each one that is ready is a startup step.
+        pool.connected = lambda index, total, connection_id: report_startup_step(
+            "tool_connection", index=index, total=total, id=connection_id)
         await pool.start()
         if stop.is_set():
             return
@@ -1757,6 +1801,7 @@ async def run(spec, args, *, application_startup=None):
             await application.require_tool_policy_current()
         if stop.is_set():
             return
+        report_startup_step("runtime_starting")
         runtime = await build()
         await application.require_tool_policy_current()
         application.context.runtime = runtime
@@ -1768,6 +1813,7 @@ async def run(spec, args, *, application_startup=None):
             raise RuntimeError(f"Some identities did not start: {detail}")
         if stop.is_set():
             return
+        report_startup_step("runtime_ready")
         population = (f"{len(application._snapshot[0])} desired durable agents" if application.dynamic
                       else f"{len(spec['agents'])} durable agents")
         print(f"\n{spec['name']}: {len(spec['classes'])} classes, {population}\n", flush=True)
@@ -1798,6 +1844,7 @@ async def run(spec, args, *, application_startup=None):
             await application.start(runtime)
             if stop.is_set():
                 return
+            report_startup_step("application_started")
             if console_front:
                 # The default factory enrolls only through a selected native Toolkit
                 # runtime. A startup without one keeps the configured password login.
@@ -1816,7 +1863,8 @@ async def run(spec, args, *, application_startup=None):
                 # Optional, explicitly selected private setup component. Its
                 # installation owner supplies the qualified canonical prefix;
                 # application support/source and login authority remain theirs.
-                connect_binary = os.environ.get("MOBKIT_CONNECT_BIN")
+                connect_binary = (os.environ.get("MOBKIT_CONNECT_BIN")
+                    if getattr(application_startup, "requires_toolkit", True) else None)
                 if connect_binary:
                     from console_binding import application_console_options
                     presentation = application_console_options(application, connect_binary,

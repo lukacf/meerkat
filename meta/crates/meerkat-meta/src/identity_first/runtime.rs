@@ -8,7 +8,7 @@
 //! - Lifecycle: the wake door, `retire()`, `respawn()`, `reset()` and
 //!   `delete_identity()`, each through Core's verbs
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -137,12 +137,14 @@ pub(crate) struct ForgottenAgentMemory {
 }
 
 mod build_preparation;
+mod compaction_floor_record;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod core_views_tests;
 mod created;
 mod declare;
 mod identity_family;
+pub(crate) use compaction_floor_record::FloorRecordKeeping;
 pub(crate) use identity_family::UNSEATED_RECORD_MAX_AGE;
 mod instruction_append;
 mod launch_preview;
@@ -163,6 +165,8 @@ mod seat_tests;
 mod tool_grant_seat;
 use build_preparation::{admission_door_refusal_of, door_refusal_of};
 pub(crate) use declare::HostedIdentities;
+pub(crate) use instruction_append::console::console_instruction_status;
+pub use instruction_append::instruction_origin;
 pub use instruction_append::{
     INSTRUCTIONS_NAMESPACE, RESERVED_INSTRUCTION_NAMESPACE_PREFIX,
     is_reserved_instruction_namespace,
@@ -269,6 +273,32 @@ pub(crate) struct CapturedIncarnation {
     fencing_token: Option<FencingToken>,
 }
 
+/// Why a maintenance rebuild ([`IdentityRuntime::rebuild_compaction_owner`])
+/// failed.
+#[derive(Debug)]
+pub(crate) struct CompactionRebuildError {
+    /// What failed the rebuild: a refusal before the member's successor was
+    /// seated, a failure of the step that seats it, the failure of the
+    /// successor's wake, or a wake that did not keep the captured session.
+    pub(crate) error: IdentityRuntimeError,
+    /// Why the floor the rebuild named may still be on the member's seat,
+    /// when it may: the rebuild could not take it off again (the step that
+    /// does was refused, or the member could not be read), or the step
+    /// that seats the member with the floor failed after it started. The
+    /// call's registry entry is kept then, with the removal owed
+    /// ([`super::bridge::CompactionFloorRegistry::owe_removal`]).
+    pub(crate) floor_left_on_seat: Option<String>,
+}
+
+impl From<IdentityRuntimeError> for CompactionRebuildError {
+    fn from(error: IdentityRuntimeError) -> Self {
+        Self {
+            error,
+            floor_left_on_seat: None,
+        }
+    }
+}
+
 /// Which bridge verb the shared send core delivers through.
 ///
 /// A typed mode rather than a bool, and one shared body rather than two, for
@@ -307,6 +337,18 @@ enum DeliveryStep {
     AwaitCommit,
     /// Admitted on the tracked lane; the receipt carries the admitted turn.
     Tracked(super::bridge::BridgeTurnReceipt),
+}
+
+/// Which bind of one delivery asks the delivery door for the member's seat
+/// (`IdentityRuntime::seat_for_admission`). Every door asks once, as the
+/// delivery's first bind. The governed door asks again each time its binder
+/// answered "not now" and the bind is made once more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryBind {
+    /// The delivery's first bind.
+    First,
+    /// A later bind of the same delivery.
+    Again,
 }
 
 /// Why a tracked delivery's turn cannot be tracked, or `None` to attempt the
@@ -558,6 +600,62 @@ enum PeerTopologyAttempt {
     Stale,
 }
 
+/// Outcome of one plan / wire / revalidate pass of the managed-edge
+/// reconcile.
+enum PeerReconcileAttempt {
+    /// The pass committed, with the unwires Core refused in it.
+    Committed(Vec<RefusedPeerUnwire>),
+    /// An involved endpoint's binding changed during the wiring; nothing was
+    /// committed and the plan must be remade.
+    Stale,
+}
+
+/// An unwire Core refused in a managed-edge reconcile: an edge the desired
+/// topology no longer holds that stays wired. The edge is left as it was,
+/// managed if this process wired it, so the next pass asks Core again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefusedPeerUnwire {
+    pub(crate) a: AgentIdentity,
+    pub(crate) b: AgentIdentity,
+    /// Core's refusal, as the bridge answered it.
+    pub(crate) error: String,
+}
+
+impl RefusedPeerUnwire {
+    /// The refusal as an edge reconcile reports a failed operation: on its
+    /// own edge, with the operation `unwire`. `None` for a pair that is no
+    /// reportable edge.
+    pub(crate) fn as_reconcile_failure(
+        &self,
+    ) -> Option<crate::unified_runtime::edge_types::EdgeReconcileFailure> {
+        let edge = crate::unified_runtime::edge_types::DesiredPeerEdge::new(
+            self.a.to_string(),
+            self.b.to_string(),
+        )
+        .ok()?;
+        Some(crate::unified_runtime::edge_types::EdgeReconcileFailure {
+            edge,
+            operation: "unwire".to_string(),
+            error: self.error.clone(),
+        })
+    }
+}
+
+/// The first unwire Core refused, as the error a managed-edge reconcile
+/// returned for it before refusals were listed. A pass that names no refusal
+/// is `Ok`.
+pub(crate) fn first_refused_unwire_as_error(
+    refused: Vec<RefusedPeerUnwire>,
+) -> Result<(), IdentityRuntimeError> {
+    match refused.into_iter().next() {
+        Some(first) => Err(IdentityRuntimeError::Internal(format!(
+            "bridge unwire_peer: {}",
+            first.error
+        ))),
+        None => Ok(()),
+    }
+}
+
 struct ConsoleHumanSend<'a> {
     delivery_identity: &'a meerkat_mob::MobDeliveryIdentity,
     expected_session: Option<&'a str>,
@@ -612,6 +710,9 @@ fn admission_phase_error(
 ) -> IdentityRuntimeError {
     let identity = identity.clone();
     match err {
+        BridgeAdmissionError::ImageCapabilityUnavailable => {
+            IdentityRuntimeError::ImageCapabilityUnavailable
+        }
         BridgeAdmissionError::HostHumanInput(error) => IdentityRuntimeError::HostHumanInput(error),
         BridgeAdmissionError::GovernedInput(error) => IdentityRuntimeError::GovernedInput(error),
         BridgeAdmissionError::CompletionUnsupported(reason) => {
@@ -766,6 +867,7 @@ fn release_error(
 fn ingress_phase_error(identity: &AgentIdentity, err: BridgeError) -> IdentityRuntimeError {
     let identity = identity.clone();
     match err {
+        BridgeError::ImageCapabilityUnavailable => IdentityRuntimeError::ImageCapabilityUnavailable,
         BridgeError::HostHumanInput(error) => IdentityRuntimeError::HostHumanInput(error),
         BridgeError::ActorAdmissionTimeout {
             operation,
@@ -1035,6 +1137,8 @@ impl WakeHold {
 /// Errors from identity-first runtime operations.
 #[derive(Debug)]
 pub enum IdentityRuntimeError {
+    /// Image preflight could not read a stable active model. No submission.
+    ImageCapabilityUnavailable,
     HostHumanInput(super::bridge::HostHumanInputError),
     /// A governed delivery failed. A definite pre-admission refusal means
     /// the input was not admitted; [`GovernedInputError::AdmissionUnresolved`]
@@ -1438,6 +1542,11 @@ pub enum IdentityRuntimeError {
 impl std::fmt::Display for IdentityRuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ImageCapabilityUnavailable => write!(
+                f,
+                "{}",
+                crate::mob_handle_runtime::MobRuntimeError::ImageCapabilityUnavailable
+            ),
             Self::HostHumanInput(error) => write!(f, "{error}"),
             Self::GovernedInput(error) => write!(f, "{error}"),
             Self::ToolArtifactRefused(refusal) => write!(f, "{refusal}"),
@@ -2170,7 +2279,8 @@ impl IdentityRuntimeError {
     pub(crate) fn clears_on_its_own(&self) -> bool {
         matches!(
             self,
-            Self::IdentityHistoryUnavailable { .. }
+            Self::ImageCapabilityUnavailable
+                | Self::IdentityHistoryUnavailable { .. }
                 | Self::MemberHistoryUnavailable { .. }
                 | Self::IdentityWakeRetryable { .. }
                 | Self::IdentitySessionAbsent { .. }
@@ -2188,6 +2298,9 @@ impl IdentityRuntimeError {
     /// Omitted execution/retry flags are not a nonexecution verdict.
     pub fn structured_data(&self) -> Option<serde_json::Value> {
         match self {
+            Self::ImageCapabilityUnavailable => {
+                Some(crate::mob_handle_runtime::image_capability_unavailable_data())
+            }
             Self::HostHumanInput(error) => Some(error.structured_data()),
             Self::ToolArtifactRefused(refusal) => {
                 let mut data = serde_json::to_value(refusal.as_ref()).ok()?;
@@ -2615,14 +2728,15 @@ impl IdentityFirstRuntimeContext {
         &self,
     ) -> Result<(Vec<DurableAgentSpec>, Vec<ManagedPeerEdge>), IdentityRuntimeError> {
         let previous_identities = self.runtime.registered_identities().await;
-        let roster = self
-            .roster_provider
-            .roster(&RosterContext {
+        let roster = super::contracts::taken_roster(
+            self.roster_provider.as_ref(),
+            &RosterContext {
                 mob_definition: self.mob_definition.clone(),
                 previous_identities,
-            })
-            .await
-            .map_err(|error| IdentityRuntimeError::Internal(format!("roster provider: {error}")))?;
+            },
+        )
+        .await
+        .map_err(|error| IdentityRuntimeError::Internal(format!("roster provider: {error}")))?;
         // Every identity the runtime serves: the roster's, and the ones
         // registered from their rows in the mob's identity store, each once
         // (a row is its identity's one owner, also while the roster still
@@ -2823,9 +2937,9 @@ impl IdentityFirstRuntimeContext {
     {
         let context = Arc::clone(self);
         let roster = roster.to_vec();
-        self.start_held_setup(terminal, prelude, move |terminal, abandonment| async move {
+        self.start_held_setup(terminal, prelude, move |terminal| async move {
             context
-                .bootstrap_roster_held_owned(&roster, terminal, complete, abandonment)
+                .bootstrap_roster_held_owned(&roster, terminal, complete)
                 .await
         })
         .await
@@ -2905,9 +3019,9 @@ impl IdentityFirstRuntimeContext {
         self.start_held_setup(
             Arc::new(super::held_bootstrap::HeldTerminal::new(deadline)),
             None,
-            move |terminal, abandonment| async move {
+            move |terminal| async move {
                 context
-                    .add_member_held_owned(spec, terminal, complete, abandonment)
+                    .add_member_held_owned(spec, terminal, complete)
                     .await
             },
         )
@@ -2924,12 +3038,7 @@ impl IdentityFirstRuntimeContext {
         setup: S,
     ) -> Result<super::held_bootstrap::HeldBootstrapStart, IdentityRuntimeError>
     where
-        S: FnOnce(
-                Arc<super::held_bootstrap::HeldTerminal>,
-                super::held_bootstrap::HeldAbandonment,
-            ) -> SFut
-            + Send
-            + 'static,
+        S: FnOnce(Arc<super::held_bootstrap::HeldTerminal>) -> SFut + Send + 'static,
         SFut: std::future::Future<
                 Output = Result<super::orchestrator::RestoreFlowResult, IdentityRuntimeError>,
             > + Send
@@ -2942,14 +3051,11 @@ impl IdentityFirstRuntimeContext {
         // the pass and settles the bootstrap generation. Once `Activate` has
         // been recorded, abandonment changes nothing and nothing is rolled
         // back retroactively.
-        use super::held_bootstrap::{
-            AbandonOnDrop, HeldAbandonment, HeldBootstrapSettlement, HeldBootstrapStart,
-        };
-        let abandonment = HeldAbandonment::new();
+        use super::held_bootstrap::{AbandonOnDrop, HeldBootstrapSettlement, HeldBootstrapStart};
         // The caller's loss before the start returns is the setup's terminal
         // `Abort`: whatever setup step is entered then runs to its end, and
         // no later one starts.
-        let guard = AbandonOnDrop::new(abandonment.clone(), Arc::clone(&terminal));
+        let guard = AbandonOnDrop::new(Arc::clone(&terminal));
         let owned_terminal = Arc::clone(&terminal);
         // Admission into the tracked owner is bounded by the same terminal
         // decision (deadline first) and by the runtime's closure: the start
@@ -2963,12 +3069,9 @@ impl IdentityFirstRuntimeContext {
                     if let Some(prelude) = prelude {
                         prelude.await?;
                     }
-                    setup(owned_terminal, abandonment).await
+                    setup(owned_terminal).await
                 },
-                async {
-                    terminal.aborted().await;
-                    IdentityRuntimeError::HeldBootstrapRefused(terminal.abort_refusal())
-                },
+                terminal.aborted(),
             )
             .await?;
         // The caller waits for the pass's terminal decision (deadline first),
@@ -2976,7 +3079,7 @@ impl IdentityFirstRuntimeContext {
         // tracked operation, observed through the returned settlement.
         let settled = tokio::select! {
             biased;
-            () = terminal.aborted() => None,
+            _ = terminal.aborted() => None,
             settled = &mut result => Some(settled),
         };
         guard.settled();
@@ -2997,7 +3100,6 @@ impl IdentityFirstRuntimeContext {
         roster: &[DurableAgentSpec],
         terminal: Arc<super::held_bootstrap::HeldTerminal>,
         complete: F,
-        abandonment: super::held_bootstrap::HeldAbandonment,
     ) -> Result<super::orchestrator::RestoreFlowResult, IdentityRuntimeError>
     where
         F: FnOnce(
@@ -3007,7 +3109,7 @@ impl IdentityFirstRuntimeContext {
         Fut: std::future::Future<Output = Result<(), String>>,
     {
         let result = self
-            .bootstrap_roster_held_controlled(roster, terminal, complete, abandonment)
+            .bootstrap_roster_held_controlled(roster, terminal, complete)
             .await;
         // The side effects of the pass's steps run in the lifecycle
         // projection, with the bootstrap controller released, whatever the
@@ -3021,7 +3123,6 @@ impl IdentityFirstRuntimeContext {
         roster: &[DurableAgentSpec],
         terminal: Arc<super::held_bootstrap::HeldTerminal>,
         complete: F,
-        abandonment: super::held_bootstrap::HeldAbandonment,
     ) -> Result<super::orchestrator::RestoreFlowResult, IdentityRuntimeError>
     where
         F: FnOnce(
@@ -3031,7 +3132,7 @@ impl IdentityFirstRuntimeContext {
         Fut: std::future::Future<Output = Result<(), String>>,
     {
         use super::held_bootstrap::HeldBootstrapRefusal as Refusal;
-        use super::held_bootstrap::{HeldCreatePass, HeldDecision};
+        use super::held_bootstrap::HeldCreatePass;
         let refused = |refusal: Refusal| IdentityRuntimeError::HeldBootstrapRefused(refusal);
         if self.bootstrap_mode.is_lazy() {
             return Err(refused(Refusal::LazyMode));
@@ -3044,9 +3145,7 @@ impl IdentityFirstRuntimeContext {
         // A setup whose terminal decision is already `Abort` (its deadline
         // passed, or its caller went away, while the setup before this pass
         // ran) starts no bootstrap generation and no member.
-        if terminal.current() == Some(HeldDecision::Abort) {
-            return Err(refused(terminal.abort_refusal()));
-        }
+        terminal.check_pending()?;
         // The freshness decision is made under the runtime's one bootstrap
         // controller, as part of the controlled pass itself, so no other
         // controlled bootstrap can embody a roster member in between. A
@@ -3095,8 +3194,7 @@ impl IdentityFirstRuntimeContext {
         // A setup whose terminal decision is already `Abort` (its deadline
         // passed, or its caller went away, while the controller and the
         // roster's continuity were read) starts no member.
-        if terminal.current() == Some(HeldDecision::Abort) {
-            let error = refused(terminal.abort_refusal());
+        if let Err(error) = terminal.check_pending() {
             self.runtime.fail_identity_bootstrap(generation, &error);
             return Err(error);
         }
@@ -3125,7 +3223,6 @@ impl IdentityFirstRuntimeContext {
         }
         self.join_held_pass(
             &pass,
-            abandonment,
             complete,
             self.apply_roster_controlled(generation, roster),
         )
@@ -3137,7 +3234,6 @@ impl IdentityFirstRuntimeContext {
         spec: DurableAgentSpec,
         terminal: Arc<super::held_bootstrap::HeldTerminal>,
         complete: F,
-        abandonment: super::held_bootstrap::HeldAbandonment,
     ) -> Result<super::orchestrator::RestoreFlowResult, IdentityRuntimeError>
     where
         F: FnOnce(
@@ -3147,14 +3243,12 @@ impl IdentityFirstRuntimeContext {
         Fut: std::future::Future<Output = Result<(), String>>,
     {
         use super::held_bootstrap::HeldBootstrapRefusal as Refusal;
-        use super::held_bootstrap::{HeldCreatePass, HeldDecision};
+        use super::held_bootstrap::HeldCreatePass;
         let refused = |refusal: Refusal| IdentityRuntimeError::HeldBootstrapRefused(refusal);
         if let Some(refusal) = held_spec_refusal(&spec) {
             return Err(refused(refusal));
         }
-        if terminal.current() == Some(HeldDecision::Abort) {
-            return Err(refused(terminal.abort_refusal()));
-        }
+        terminal.check_pending()?;
         // The freshness decision is made under the runtime's one bootstrap
         // controller, so no roster pass and no other held setup runs between
         // it and the member's held creation. A member embodied outside the
@@ -3196,9 +3290,7 @@ impl IdentityFirstRuntimeContext {
         self.run_held_after_freshness_hook().await;
         // A terminal `Abort` recorded while the controller and the
         // continuity were read starts no member.
-        if terminal.current() == Some(HeldDecision::Abort) {
-            return Err(refused(terminal.abort_refusal()));
-        }
+        terminal.check_pending()?;
         let pass = Arc::new(HeldCreatePass::new(terminal, [identity.clone()], 1));
         self.install_held_create_pass(&pass)?;
         // The added member owes its host this add's completion until the
@@ -3214,7 +3306,6 @@ impl IdentityFirstRuntimeContext {
         }
         self.join_held_pass(
             &pass,
-            abandonment,
             complete,
             super::orchestrator::add_member_flow(&self.runtime, &spec, self.customizer.as_deref()),
         )
@@ -3266,7 +3357,6 @@ impl IdentityFirstRuntimeContext {
     async fn join_held_pass<F, Fut, B>(
         &self,
         pass: &super::held_bootstrap::HeldCreatePass,
-        abandonment: super::held_bootstrap::HeldAbandonment,
         complete: F,
         body: B,
     ) -> Result<super::orchestrator::RestoreFlowResult, IdentityRuntimeError>
@@ -3280,65 +3370,12 @@ impl IdentityFirstRuntimeContext {
                 Output = Result<super::orchestrator::RestoreFlowResult, IdentityRuntimeError>,
             >,
     {
-        use super::held_bootstrap::HeldBootstrapRefusal as Refusal;
-        use super::held_bootstrap::{HeldCompletion, HeldCompletionOutcome, deadline_reached};
-        let refused = |refusal: Refusal| IdentityRuntimeError::HeldBootstrapRefused(refusal);
         let bootstrap = async {
             let result = body.await;
             pass.end();
             result
         };
-        let producer = async {
-            // Every member held, deadline first (also when all are already
-            // held), or the caller's loss.
-            let held = tokio::select! {
-                biased;
-                held = pass.wait_held() => held,
-                () = abandonment.abandoned() => Err(Refusal::CallerAbandoned),
-            };
-            let members = match held {
-                // A caller lost meanwhile already recorded the terminal
-                // `Abort`: the host is not asked.
-                Ok(_) if pass.terminal().is_aborted() => {
-                    return Err((
-                        pass.terminal().abort_refusal(),
-                        HeldCompletionOutcome::NotAsked,
-                    ));
-                }
-                Ok(members) => members,
-                Err(refusal) => {
-                    return Err((
-                        pass.terminal().abort_with(refusal),
-                        HeldCompletionOutcome::NotAsked,
-                    ));
-                }
-            };
-            let mut completion =
-                std::pin::pin!(complete(members, HeldCompletion::new(pass.terminal())));
-            // The host's answer, deadline first by the clock, then the
-            // caller's loss. Recording `Activate` before the deadline
-            // linearizes the pass's choice, not each member's native
-            // activation (Core accepts or expires that per member): an `Ok`
-            // recorded at or after it is an `Abort`, and the callback's
-            // settlement is kept apart.
-            let ended = tokio::select! {
-                biased;
-                () = deadline_reached(pass.deadline()) => Refusal::DeadlineElapsed,
-                () = abandonment.abandoned() => Refusal::CallerAbandoned,
-                answered = &mut completion => return pass.terminal().settle_answer(answered),
-            };
-            // The pass ended before the host answered: its terminal decision
-            // is `Abort` (the members abort meanwhile), under the cause that
-            // recorded it first, and the host's still running callback is
-            // joined here, never dropped, so its actual settlement is what
-            // gets recorded.
-            let ended = pass.terminal().abort_with(ended);
-            let settled = match completion.await {
-                Ok(()) => HeldCompletionOutcome::Completed,
-                Err(reason) => HeldCompletionOutcome::Refused(reason),
-            };
-            Err((ended, settled))
-        };
+        let producer = pass.complete(complete);
         let (result, produced) = futures::join!(bootstrap, producer);
         *self
             .runtime
@@ -3347,20 +3384,14 @@ impl IdentityFirstRuntimeContext {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         match produced {
             Ok(()) => result,
-            Err((refusal, completion)) => {
-                if let Err(error) = &result {
+            Err(error) => {
+                if let Err(body_error) = &result {
                     tracing::warn!(
-                        %error,
+                        %body_error,
                         "the held identity bootstrap pass also failed after its refusal"
                     );
                 }
-                Err(match completion {
-                    HeldCompletionOutcome::NotAsked => refused(refusal),
-                    completion => IdentityRuntimeError::HeldBootstrapAborted {
-                        refusal,
-                        completion,
-                    },
-                })
+                Err(error)
             }
         }
     }
@@ -3594,13 +3625,14 @@ impl IdentityFirstRuntimeContext {
             self.runtime.fail_identity_bootstrap(generation, &error);
             return Err(error);
         }
-        let roster = match self
-            .roster_provider
-            .roster(&RosterContext {
+        let roster = match super::contracts::taken_roster(
+            self.roster_provider.as_ref(),
+            &RosterContext {
                 mob_definition: self.mob_definition.clone(),
                 previous_identities: Vec::new(),
-            })
-            .await
+            },
+        )
+        .await
         {
             Ok(roster) => roster,
             Err(err) => {
@@ -3911,6 +3943,21 @@ pub struct IdentityRuntime {
     runtime_instance_id: String,
     has_runtime_store: bool,
     bridge: Option<Arc<dyn SessionBridge>>,
+    /// The floor registry of the `meta/compact_member` verb, when the
+    /// composition shares it with this runtime
+    /// ([`Self::with_compaction_floors`]).
+    compaction_floors: Option<Arc<super::bridge::CompactionFloorRegistry>>,
+    /// Whether this process read the compaction floor records a stopped
+    /// process left ([`Self::owe_recorded_compaction_floors`]): true once
+    /// the removals they owe stand in the verb's registry.
+    compaction_floor_records_read: AtomicBool,
+    /// Held across that read, so that the doors that arrive meanwhile wait
+    /// for it and find the removals owed.
+    compaction_floor_records_reading: tokio::sync::Mutex<()>,
+    /// What the identity records' store answered when this process last
+    /// wrote a compaction floor record: how long it keeps one, or that it
+    /// keeps none.
+    compaction_floor_retention: StdMutex<compaction_floor_record::FloorRecordKeeping>,
     reset_roster_source: StdRwLock<Option<ResetRosterSource>>,
     /// The mob's instruction records as this process first read them
     /// ([`instruction_append::InstructionRecordsAtStart`]).
@@ -4049,6 +4096,17 @@ pub struct IdentityRuntime {
     /// The records of [`Self::identity_records`] for a runtime without a
     /// durable store, and the rotation intents this process is driving.
     process_identity_records: Arc<crate::runtime::InMemoryMetadataStore>,
+    /// What this runtime remembers of the tool records it wrote for each
+    /// identity while a build preparer was bound to it, kept in this process
+    /// only: the record a warm answers at once for a member inside a run,
+    /// when it is of the member's session (`tool_record_of_session`), and
+    /// how often it was dropped because the member was built again or its
+    /// customizer tools were published (`forget_written_tools`). The store
+    /// is not read for that answer. Other processes over the same state
+    /// directory write it too (the launch before this one, a candidate
+    /// launch), and a record of theirs describes a member this process did
+    /// not build.
+    written_tools: StdMutex<BTreeMap<AgentIdentity, records::WrittenTools>>,
     /// Test seam: runs in a held bootstrap right after its freshness read.
     #[cfg(test)]
     held_after_freshness_hook: StdMutex<Option<HeldFreshnessHook>>,
@@ -4140,6 +4198,11 @@ struct TurnOutcomes {
     /// incarnation's session runtime ledger) plus the dispatch's idempotency
     /// key, so a re-dispatch of one key names the original admission's ticket.
     by_delivery: HashMap<DeliveryKey, TurnTicket>,
+    /// Eviction indexes. Under the registry lock each ticket moves from
+    /// admission order to settlement order at most once. Even equal clock
+    /// readings preserve settlement order.
+    pending: BTreeMap<u64, TurnTicket>,
+    settled: VecDeque<TurnTicket>,
     admitted: u64,
 }
 
@@ -4154,24 +4217,30 @@ type DeliveryKey = (AgentRuntimeId, SessionId, String);
 struct TrackedTurn {
     identity: AgentIdentity,
     delivery_key: Option<DeliveryKey>,
-    /// Admission order: evicts the oldest pending turn when the cap is full
-    /// of pending turns.
-    admitted: u64,
     state: TrackedTurnState,
 }
 
 enum TrackedTurnState {
-    Pending,
+    Pending {
+        admission: u64,
+    },
     Settled {
-        at: Instant,
+        at: tokio::time::Instant,
         outcome: Result<TurnOutput, String>,
     },
+}
+
+impl TrackedTurn {
+    fn expired(&self) -> bool {
+        matches!(&self.state, TrackedTurnState::Settled { at, .. }
+            if at.elapsed() >= SETTLED_TURN_RETENTION)
+    }
 }
 
 impl TurnOutcomes {
     /// Record a newly admitted turn as pending under a freshly minted ticket.
     fn admit(&mut self, identity: &AgentIdentity, delivery_key: Option<DeliveryKey>) -> TurnTicket {
-        self.prune();
+        self.make_room_for_admission();
         let ticket = loop {
             let ticket = TurnTicket::mint();
             if !self.turns.contains_key(&ticket) {
@@ -4179,6 +4248,7 @@ impl TurnOutcomes {
             }
         };
         self.admitted += 1;
+        self.pending.insert(self.admitted, ticket);
         if let Some(key) = &delivery_key {
             // A later admission under the same key (the earlier one failed)
             // takes over the index; the earlier record stays readable under
@@ -4190,11 +4260,20 @@ impl TurnOutcomes {
             TrackedTurn {
                 identity: identity.clone(),
                 delivery_key,
-                admitted: self.admitted,
-                state: TrackedTurnState::Pending,
+                state: TrackedTurnState::Pending {
+                    admission: self.admitted,
+                },
             },
         );
         ticket
+    }
+
+    /// Reads enforce retention even in an idle registry. Only a genuine
+    /// admission can displace a live ticket (and wake its waiter).
+    fn readable(&self, identity: &AgentIdentity, ticket: TurnTicket) -> Option<&TrackedTurn> {
+        self.turns
+            .get(&ticket)
+            .filter(|turn| &turn.identity == identity && !turn.expired())
     }
 
     /// The ticket of the tracked admission a re-dispatch under `key` is
@@ -4203,19 +4282,17 @@ impl TurnOutcomes {
     /// key is its decision, so the retry is tracked as an admission of its own
     /// (and reads [`TurnOutput::NoOwnResult`] if it is deduplicated after all).
     fn reusable_delivery_ticket(
-        &mut self,
+        &self,
         identity: &AgentIdentity,
         key: &DeliveryKey,
     ) -> Option<TurnTicket> {
-        self.prune();
         let ticket = *self.by_delivery.get(key)?;
-        let turn = self.turns.get(&ticket)?;
-        let reusable = &turn.identity == identity
-            && matches!(
-                turn.state,
-                TrackedTurnState::Pending | TrackedTurnState::Settled { outcome: Ok(_), .. }
-            );
-        reusable.then_some(ticket)
+        let turn = self.readable(identity, ticket)?;
+        matches!(
+            turn.state,
+            TrackedTurnState::Pending { .. } | TrackedTurnState::Settled { outcome: Ok(_), .. }
+        )
+        .then_some(ticket)
     }
 
     /// Settle the pending record `ticket` names for `identity`. Called once,
@@ -4229,19 +4306,21 @@ impl TurnOutcomes {
     ) {
         if let Some(turn) = self.turns.get_mut(&ticket)
             && &turn.identity == identity
-            && matches!(turn.state, TrackedTurnState::Pending)
+            && let TrackedTurnState::Pending { admission } = turn.state
         {
+            self.pending.remove(&admission);
+            self.settled.push_back(ticket);
             turn.state = TrackedTurnState::Settled {
-                at: Instant::now(),
+                at: tokio::time::Instant::now(),
                 outcome,
             };
         }
     }
 
     fn outcome(&self, identity: &AgentIdentity, ticket: TurnTicket) -> TurnOutcome {
-        match self.turns.get(&ticket) {
-            Some(turn) if &turn.identity == identity => match &turn.state {
-                TrackedTurnState::Pending => TurnOutcome::Pending,
+        match self.readable(identity, ticket) {
+            Some(turn) => match &turn.state {
+                TrackedTurnState::Pending { .. } => TurnOutcome::Pending,
                 TrackedTurnState::Settled {
                     outcome: Ok(output),
                     ..
@@ -4273,42 +4352,23 @@ impl TurnOutcomes {
     /// long turn that just settled keeps its full retention). Only a cap full
     /// of pending turns evicts a pending one, the oldest admitted; its waiter
     /// then reads `Unknown`, never a wrong output.
-    fn prune(&mut self) {
-        let turns = &mut self.turns;
-        turns.retain(|_, turn| match turn.state {
-            TrackedTurnState::Pending => true,
-            TrackedTurnState::Settled { at, .. } => at.elapsed() < SETTLED_TURN_RETENTION,
-        });
-        let turns = &self.turns;
-        self.by_delivery
-            .retain(|_, ticket| turns.contains_key(ticket));
-        while self.turns.len() >= TRACKED_TURNS_CAP {
-            let settled_longest_ago = self
-                .turns
-                .iter()
-                .filter_map(|(ticket, turn)| match turn.state {
-                    TrackedTurnState::Settled { at, .. } => Some((at, *ticket)),
-                    TrackedTurnState::Pending => None,
-                })
-                .min_by_key(|(at, _)| *at)
-                .map(|(_, ticket)| ticket);
-            let evicted = settled_longest_ago.or_else(|| {
-                self.turns
-                    .iter()
-                    .min_by_key(|(_, turn)| turn.admitted)
-                    .map(|(ticket, _)| *ticket)
-            });
-            let Some(evicted) = evicted else {
-                break;
-            };
-            if settled_longest_ago.is_none() {
-                tracing::warn!(
-                    ticket = %evicted,
-                    cap = TRACKED_TURNS_CAP,
-                    "ticketed turns at capacity with every one still pending; the oldest is \
-                     forgotten and reads as unknown"
-                );
-            }
+    fn make_room_for_admission(&mut self) {
+        while let Some(&ticket) = self.settled.front()
+            && (self.turns.len() >= TRACKED_TURNS_CAP
+                || self.turns.get(&ticket).is_some_and(TrackedTurn::expired))
+        {
+            self.settled.pop_front();
+            self.remove(ticket);
+        }
+        if self.turns.len() >= TRACKED_TURNS_CAP
+            && let Some((_, evicted)) = self.pending.pop_first()
+        {
+            tracing::warn!(
+                ticket = %evicted,
+                cap = TRACKED_TURNS_CAP,
+                "ticketed turns at capacity with every one still pending; the oldest is \
+                 forgotten and reads as unknown"
+            );
             self.remove(evicted);
         }
     }
@@ -4413,6 +4473,36 @@ pub(crate) struct DispatchOutcome {
     pub(crate) incarnation: CapturedIncarnation,
     /// `Some` exactly when the dispatch asked to track its turn.
     turn: Option<TurnTracking>,
+}
+
+/// A reader of one delivery to an identity's member, asked before the
+/// delivery is prepared or admitted
+/// ([`IdentityRuntime::dispatch_member_alias_read_before_admission`]).
+///
+/// The reader is asked under the identity's lifecycle lock, once Core's
+/// member for the delivery is known: the member the delivery is then made
+/// to, by its runtime id. So what the reader says of that member holds for
+/// the member the delivery reaches, or Core refuses the delivery.
+#[async_trait::async_trait]
+pub(crate) trait DeliveryReader: Send + Sync {
+    /// Whether the delivery goes on to the member seated at `generation`.
+    /// `None`: Core binds the member to no session scope, so its
+    /// generation is not told here. A reader that answers `false` keeps
+    /// why itself: nothing is prepared or admitted for the delivery.
+    async fn lets_through(&self, generation: Option<meerkat_mob::Generation>) -> bool;
+}
+
+/// What became of a delivery a [`DeliveryReader`] was asked about.
+pub(crate) enum ReadDelivery<T> {
+    /// The reader let it through and it was made.
+    Made(T),
+    /// The reader stopped it: nothing was prepared or admitted.
+    Stopped,
+    /// Core's member for the delivery changed while it was read (the scope
+    /// Core answered is another member's than the member the delivery is
+    /// bound to): the reader was not asked, and nothing was prepared or
+    /// admitted.
+    MemberChanged,
 }
 
 /// Exact result of the one wake door shared by eager boot, lazy foreground
@@ -4995,6 +5085,12 @@ impl IdentityRuntime {
             runtime_instance_id: config.runtime_instance_id,
             has_runtime_store: config.has_runtime_store,
             bridge: config.bridge,
+            compaction_floors: None,
+            compaction_floor_records_read: AtomicBool::new(false),
+            compaction_floor_records_reading: tokio::sync::Mutex::new(()),
+            compaction_floor_retention: StdMutex::new(
+                compaction_floor_record::FloorRecordKeeping::NotAsked,
+            ),
             reset_roster_source: StdRwLock::new(None),
             instruction_records_at_start: Default::default(),
             runtime_services: AgentRuntimeServices::empty(),
@@ -5039,6 +5135,7 @@ impl IdentityRuntime {
             first_boot_status: StdMutex::new(Vec::new()),
             identity_records: StdRwLock::new(None),
             process_identity_records: Arc::new(crate::runtime::InMemoryMetadataStore::new()),
+            written_tools: StdMutex::new(BTreeMap::new()),
             #[cfg(test)]
             held_after_freshness_hook: StdMutex::new(None),
             #[cfg(test)]
@@ -5068,6 +5165,19 @@ impl IdentityRuntime {
 
     pub fn with_runtime_services(mut self, runtime_services: AgentRuntimeServices) -> Self {
         self.runtime_services = runtime_services;
+        self
+    }
+
+    /// Share the floor registry of the `meta/compact_member` verb with this
+    /// runtime: the registry of its session bridge
+    /// (`MobSessionBridge::compaction_floors`), which the verb's request
+    /// context holds too. A runtime that holds none never reads one.
+    #[must_use]
+    pub fn with_compaction_floors(
+        mut self,
+        floors: Arc<super::bridge::CompactionFloorRegistry>,
+    ) -> Self {
+        self.compaction_floors = Some(floors);
         self
     }
 
@@ -6042,12 +6152,38 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         draft: &mut AgentBuildDraft,
     ) {
+        // A release Core refused because it holds the member Broken is
+        // Core's fact: every view of the identity reads it from Core.
+        let _: Option<BridgeError> = self
+            .publish_customizer_tools_recording(identity, draft, None)
+            .await;
+    }
+
+    /// [`Self::publish_customizer_tools`] for a member Core built on
+    /// `held_session`: when Core holds the member for unpublished tools, what
+    /// the member offers now that they are published is written to its tool
+    /// record before the hold is released (the build preparer's
+    /// `record_live_tools`). A held member starts no run, so its session
+    /// takes that read; once released, its session takes no read until the
+    /// run the release let start has ended, so a read made after the release
+    /// could wait for that whole run.
+    ///
+    /// Answers Core's refusal when Core refused the release because it holds
+    /// the member Broken (its own grant gate was refused at this release, or
+    /// at an earlier one): the tools are published, the member stays held,
+    /// and it waits for no publication. `None` otherwise.
+    async fn publish_customizer_tools_recording(
+        &self,
+        identity: &AgentIdentity,
+        draft: &mut AgentBuildDraft,
+        held_session: Option<&SessionId>,
+    ) -> Option<BridgeError> {
         self.publish_customizer_tools_unreleased(identity, draft)
             .await;
         // A candidate launch releases nothing: its members' runs belong to
         // the authoritative launch.
         if self.is_candidate_launch() {
-            return;
+            return None;
         }
         let held = match self.core_holds_unpublished_tools(identity) {
             Ok(held) => held,
@@ -6072,35 +6208,76 @@ impl IdentityRuntime {
                         artifact_refusal: None,
                     },
                 );
-                return;
+                return None;
             }
         };
         if held && let Some(bridge) = self.bridge.as_ref() {
+            // Before the release: the member is held, so its session is not
+            // inside a run and answers the read.
+            if let Some(session_id) = held_session
+                && let Some(preparer) = self.member_build_preparer()
+            {
+                preparer
+                    .record_live_tools(self, identity, session_id.clone())
+                    .await;
+            }
             let member_id = crate::member_comms_id::mob_member_id(identity.as_str());
-            if let Err(error) = bridge
+            match bridge
                 .release_member_run_starts_for_published_tools(&member_id)
                 .await
             {
-                let reason = format!("customizer tools published, but {error}");
-                tracing::error!(
-                    %identity,
-                    %reason,
-                    "the member stays held: it starts no run until the hold is released"
-                );
-                self.record_customizer_failure(
-                    identity,
-                    CustomizerToolsPending {
-                        reason,
-                        artifact_refusal: None,
+                Ok(()) => {}
+                // Core judges the member's own grant gate at this release:
+                // the build it held came before these tools, so the gate's
+                // tool names were left to it. A name that nothing provides
+                // now, or one the member's tool policy refuses, breaks the
+                // member with the gate's refusal, and
+                // its run starts stay held; a member Core already holds
+                // Broken is answered that failure again. The tools are
+                // published: no customizer failure stands for the identity,
+                // and it waits for no publication. Its status, the start's
+                // result and the answer to its wake or delivery name it
+                // broken with Core's reason.
+                Err(
+                    refused @ BridgeError::ResumeRejected {
+                        kind: ResumeRejectionKind::MemberRestoreFailed,
+                        ..
                     },
-                );
+                ) => {
+                    tracing::warn!(
+                        %identity,
+                        reason = %refused,
+                        "customizer tools published, and Core refused to release the member's \
+                         run starts because it holds the member Broken: the member stays held"
+                    );
+                    return Some(refused);
+                }
+                Err(error) => {
+                    let reason = format!("customizer tools published, but {error}");
+                    tracing::error!(
+                        %identity,
+                        %reason,
+                        "the member stays held: it starts no run until the hold is released"
+                    );
+                    self.record_customizer_failure(
+                        identity,
+                        CustomizerToolsPending {
+                            reason,
+                            artifact_refusal: None,
+                        },
+                    );
+                }
             }
         }
+        None
     }
 
     /// [`Self::publish_customizer_tools`] without the release: for a build
     /// Core is about to perform, which starts with no hold. The publication
-    /// clears the identity's last customizer failure.
+    /// clears the identity's last customizer failure, and drops the tool
+    /// record this runtime remembered writing for the identity
+    /// ([`Self::forget_written_tools`]): what the member offers changed with
+    /// the publication.
     async fn publish_customizer_tools_unreleased(
         &self,
         identity: &AgentIdentity,
@@ -6110,6 +6287,7 @@ impl IdentityRuntime {
             return;
         };
         let entry = registry.publish(identity, draft.local_external_tools.dispatcher());
+        self.forget_written_tools(identity);
         draft.local_external_tools = super::types::LocalExternalToolOverlay::new(entry);
         self.customizer_failures
             .write()
@@ -6221,18 +6399,56 @@ impl IdentityRuntime {
         Ok(self.customizer_tools_pending_given(identity, core_holds))
     }
 
+    /// Core's refusal of `identity`'s member while Core holds it for
+    /// unpublished tools and holds it Broken, as the release of its run
+    /// starts answers it: Core refused the member's own grant gate at that
+    /// release and keeps the hold. Read from Core's entry of the identity,
+    /// which wakes nothing. `None` for a member Core does not hold Broken,
+    /// for one whose Broken verdict names a durable resume hold or a host's
+    /// refusal code (another refusal, which Core answers itself), for a
+    /// verdict that names no session while `held_session` names none
+    /// either, and when Core's entry did not read: the publication then
+    /// goes on, and Core's release answers.
+    async fn broken_held_member_refusal(
+        &self,
+        identity: &AgentIdentity,
+        held_session: Option<&SessionId>,
+    ) -> Option<BridgeError> {
+        let bridge = self.bridge.as_ref()?;
+        let broken = bridge.identity_entry(identity).await.ok()?.member?.broken?;
+        if broken.hold.is_some() || broken.code.is_some() {
+            return None;
+        }
+        let session_id = broken.session_id.or_else(|| held_session.cloned())?;
+        Some(BridgeError::ResumeRejected {
+            kind: ResumeRejectionKind::MemberRestoreFailed,
+            session_id,
+            detail: broken.reason,
+        })
+    }
+
     /// Publish the customizer tools of a member Core holds for unpublished
     /// tools ([`Self::core_holds_unpublished_tools`]): Core built it held
     /// before the runtime was composed, and no publication has released it
     /// yet. Core holds its run starts until they are published, and nothing
     /// rebuilds a live member, so no build preparation reaches it: the next
     /// composition, its build's report, or its wake or delivery here,
-    /// publishes them. The publication releases the hold.
+    /// publishes them. The publication writes what the member then offers to
+    /// its tool record, when `session_id` names the member's session, and
+    /// releases the hold after that
+    /// ([`Self::publish_customizer_tools_recording`]).
     ///
     /// While they cannot be published the wake or delivery is refused, so
     /// nothing is admitted behind the hold: a refused build answers
     /// `ToolArtifactRefused` or `IdentityWakeRetryable` and records the new
-    /// reason. The host's build is bounded by the runtime's shutdown, like
+    /// reason. A release Core refuses because it holds the member Broken
+    /// (its own grant gate was refused where its run starts were released)
+    /// is not retryable: the tools are published, and the wake or delivery
+    /// is refused with Core's reason, as every wake of a member Core holds
+    /// Broken is. A later delivery to that member is answered the same
+    /// refusal before the customizer is asked
+    /// ([`Self::broken_held_member_refusal`]): nothing is published for it
+    /// again. The host's build is bounded by the runtime's shutdown, like
     /// the other wake builds. A member whose build preparation was refused is
     /// not built, so Core holds none of its run starts and nothing is
     /// published for it here: its next wake's preparation publishes.
@@ -6258,6 +6474,16 @@ impl IdentityRuntime {
             .map_err(unread)?
         {
             return Ok(());
+        }
+        // A member Core holds Broken waits for no publication: Core refused
+        // its own grant gate where its run starts were released, keeps them
+        // held, and answers every later release that failure. Core refuses
+        // its wake before the wake comes here; a delivery comes here, since
+        // Core's roster still holds the member. It is answered Core's
+        // refusal as that release answers it, final, and the customizer is
+        // not asked and nothing is published for it.
+        if let Some(refused) = self.broken_held_member_refusal(identity, session_id).await {
+            return Err(self.wake_error(identity, session_id, refused));
         }
         // A candidate launch releases no hold, so Core keeps holding a member
         // whose tools it published: once published in this process, they are
@@ -6319,7 +6545,16 @@ impl IdentityRuntime {
         };
         match customize_result {
             Ok(()) => {
-                self.publish_customizer_tools(identity, &mut draft).await;
+                // Core refused the release because it holds the member
+                // Broken: the member waits for no publication, and its wake
+                // or delivery is answered as Core answers every wake of a
+                // member it holds Broken, final and with Core's reason.
+                if let Some(refused) = self
+                    .publish_customizer_tools_recording(identity, &mut draft, session_id)
+                    .await
+                {
+                    return Err(self.wake_error(identity, session_id, refused));
+                }
                 // A release that failed keeps the identity pending (and the
                 // member held): nothing is admitted behind it.
                 match self.customizer_tools_pending_for(identity) {
@@ -6973,12 +7208,13 @@ impl IdentityRuntime {
         // recall does; telemetry never fails the read.
         if let Err(err) = provider
             .mark_usage(
+                realm,
                 std::slice::from_ref(&whole.record.id),
                 UsageEvent::ExplicitRecall,
             )
             .await
         {
-            tracing::debug!(error = %err, "agent memory explicit-recall usage marking skipped");
+            tracing::debug!(error = %err, "agent memory explicit-recall usage marking incomplete");
         }
         let record = whole.record;
         Ok(Some(AgentMemoryRecord {
@@ -7017,6 +7253,50 @@ impl IdentityRuntime {
         provider.manifest(&[scope], tier).await
     }
 
+    /// Set, move or clear (`None`) the review-by time of the record
+    /// `memory_id` names in `identity`'s own memory, recorded as done by
+    /// `author`. Any revision's id names its record.
+    pub(crate) async fn set_agent_memory_review_by(
+        &self,
+        realm: &str,
+        identity: &AgentIdentity,
+        memory_id: &str,
+        review_by_ms: Option<u64>,
+        author: MemoryAuthor,
+    ) -> Result<crate::identity_first::ReviewByOutcome, AgentMemoryError> {
+        let scope = MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: identity.as_str().to_string(),
+        };
+        self.agent_memory_for_write(identity)
+            .await?
+            .set_review_by(&scope, memory_id, review_by_ms, author)
+            .await
+    }
+
+    /// The review-by times of the records of `identity`'s own memory that
+    /// hold one. A runtime without agent memory answers none.
+    pub(crate) async fn agent_memory_review_by(
+        &self,
+        realm: &str,
+        identity: &AgentIdentity,
+    ) -> Result<Vec<crate::identity_first::RecordReviewBy>, AgentMemoryError> {
+        let Some(provider) = self
+            .agent_memory
+            .read()
+            .await
+            .as_ref()
+            .map(AgentMemoryRuntimeInjector::provider)
+        else {
+            return Ok(Vec::new());
+        };
+        let scope = MemoryScope::Identity {
+            realm: realm.to_string(),
+            identity: identity.as_str().to_string(),
+        };
+        provider.review_by_of(&scope).await
+    }
+
     pub async fn recall_agent_memory(
         &self,
         request: AgentMemoryRecallRequest,
@@ -7033,6 +7313,7 @@ impl IdentityRuntime {
             .ok_or_else(|| {
                 AgentMemoryError::InvalidConfig("agent memory is not configured".to_string())
             })?;
+        let realm = request.realm.clone();
         let records = provider.recall(request).await?;
         // §9.2: explicit recall reads mark usage mechanically. Telemetry
         // never fails the read — providers without usage support
@@ -7042,8 +7323,11 @@ impl IdentityRuntime {
                 .iter()
                 .map(|record| record.memory_id.clone())
                 .collect();
-            if let Err(err) = provider.mark_usage(&ids, UsageEvent::ExplicitRecall).await {
-                tracing::debug!(error = %err, "agent memory explicit-recall usage marking skipped");
+            if let Err(err) = provider
+                .mark_usage(&realm, &ids, UsageEvent::ExplicitRecall)
+                .await
+            {
+                tracing::debug!(error = %err, "agent memory explicit-recall usage marking incomplete");
             }
         }
         Ok(records)
@@ -7754,6 +8038,22 @@ impl IdentityRuntime {
         &self,
         desired_edges: &[ManagedPeerEdge],
     ) -> Result<(), IdentityRuntimeError> {
+        first_refused_unwire_as_error(
+            self.reconcile_managed_peer_edges_listing_refused(desired_edges)
+                .await?,
+        )
+    }
+
+    /// [`Self::reconcile_managed_peer_edges`], answering the unwires Core
+    /// refused instead of failing on the first of them. An edge the desired
+    /// topology no longer holds that Core would not take away stays wired,
+    /// the rest of the pass is carried out, and the caller decides what a
+    /// refused unwire means to it. Every other failure of the pass is the
+    /// error it was.
+    pub(crate) async fn reconcile_managed_peer_edges_listing_refused(
+        &self,
+        desired_edges: &[ManagedPeerEdge],
+    ) -> Result<Vec<RefusedPeerUnwire>, IdentityRuntimeError> {
         if self.is_candidate_launch() {
             let desired = desired_edges
                 .iter()
@@ -7762,7 +8062,7 @@ impl IdentityRuntime {
             self.census_managed_peer_edges(&desired, None)
                 .await
                 .log("managed peer-edge reconcile");
-            return Ok(());
+            return Ok(Vec::new());
         }
         let topology_controller = self.topology_controller();
         let _topology_guard = match topology_controller.as_ref() {
@@ -7806,9 +8106,12 @@ impl IdentityRuntime {
         let result = self
             .reconcile_managed_peer_edges_admitted(desired_edges)
             .await;
+        // A pass in which Core refused an unwire settles no pending
+        // recovery, as when it was the pass's error.
+        let settled = matches!(&result, Ok(refused) if refused.is_empty());
         let mut recovery_inspection_error = None;
         if let Some(controller) = topology_controller.as_ref() {
-            let recovery_complete = if result.is_ok() && !pending_recovery_edges.is_empty() {
+            let recovery_complete = if settled && !pending_recovery_edges.is_empty() {
                 match self
                     .pending_recovery_is_physically_complete(desired_edges, &pending_recovery_edges)
                     .await
@@ -7823,17 +8126,42 @@ impl IdentityRuntime {
                 false
             };
             controller
-                .finalize_recovered_pending(result.is_ok() && recovery_complete)
+                .finalize_recovered_pending(settled && recovery_complete)
                 .await
                 .map_err(|error| {
                     IdentityRuntimeError::Internal(format!("topology recovery receipt: {error}"))
                 })?;
         }
-        result?;
+        let refused = result?;
         if let Some(error) = recovery_inspection_error {
             return Err(error);
         }
-        Ok(())
+        Ok(refused)
+    }
+
+    /// Report the unwires Core refused in a pass that goes on past them, as
+    /// an incomplete edge reconcile is reported: one `ReconcileIncomplete`
+    /// event on the error hook, naming the first failed operations, and a
+    /// log line for each of those. Nothing is reported for a pass with no
+    /// refusal.
+    pub(crate) fn report_refused_peer_unwires(&self, refused: &[RefusedPeerUnwire]) {
+        let failures = refused
+            .iter()
+            .filter_map(RefusedPeerUnwire::as_reconcile_failure)
+            .collect::<Vec<_>>();
+        if failures.is_empty() {
+            return;
+        }
+        let report = crate::unified_runtime::types::UnifiedRuntimeReconcileEdgesReport {
+            failures,
+            ..Default::default()
+        };
+        if let Some(alert) =
+            crate::unified_runtime::edge_reconcile::reconcile_incomplete_alert(&report)
+        {
+            self.emit_error(alert);
+        }
+        crate::unified_runtime::edge_reconcile::log_reconcile_failures(&report.failures);
     }
 
     pub(crate) async fn pending_recovery_is_physically_complete(
@@ -7896,10 +8224,10 @@ impl IdentityRuntime {
     pub(crate) async fn reconcile_managed_peer_edges_admitted(
         &self,
         desired_edges: &[ManagedPeerEdge],
-    ) -> Result<(), IdentityRuntimeError> {
+    ) -> Result<Vec<RefusedPeerUnwire>, IdentityRuntimeError> {
         let _guard = self.managed_peer_reconcile_lock.lock().await;
         let Some(bridge) = self.bridge.clone() else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let desired: BTreeSet<(AgentIdentity, AgentIdentity)> = desired_edges
             .iter()
@@ -7912,28 +8240,29 @@ impl IdentityRuntime {
     /// The replan loop shared by the full reconcile and the wake path's
     /// target-scoped reconcile. The caller holds the managed-peer reconcile
     /// lock (and the topology admission guard when a controller exists).
+    /// Answers the unwires Core refused in the pass that committed.
     async fn reconcile_managed_peer_edges_planned(
         &self,
         bridge: &Arc<dyn SessionBridge>,
         desired: &BTreeSet<(AgentIdentity, AgentIdentity)>,
         scope: Option<&AgentIdentity>,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<(), IdentityRuntimeError> {
+    ) -> Result<Vec<RefusedPeerUnwire>, IdentityRuntimeError> {
         // A candidate launch rewires no member, here either (the topology
         // controller's reconcile and the wake path's scoped reconcile).
         if self.is_candidate_launch() {
             self.census_managed_peer_edges(desired, scope)
                 .await
                 .log("managed peer-edge reconcile");
-            return Ok(());
+            return Ok(Vec::new());
         }
         for _attempt in 0..PEER_TOPOLOGY_MAX_PLAN_ATTEMPTS {
             match self
                 .reconcile_managed_peer_edges_attempt(bridge, desired, scope, deadline)
                 .await?
             {
-                PeerTopologyAttempt::Committed => return Ok(()),
-                PeerTopologyAttempt::Stale => {
+                PeerReconcileAttempt::Committed(refused) => return Ok(refused),
+                PeerReconcileAttempt::Stale => {
                     tracing::debug!(
                         "identity-first topology plan went stale during wiring; replanning"
                     );
@@ -7949,13 +8278,18 @@ impl IdentityRuntime {
     /// [`Self::reconcile_managed_peer_edges_planned`]. With a `scope`, only
     /// edges touching that identity are planned, wired or cleaned up (the
     /// wake path's target-only reconcile); every other edge is left alone.
+    ///
+    /// An unwire Core refuses does not end the pass: the edge stays wired,
+    /// and managed if it was, everything else is committed, and the refusal
+    /// is answered with the commit. An unwire that does not answer within
+    /// its bound ends the pass as before (its edge is recorded unsettled).
     async fn reconcile_managed_peer_edges_attempt(
         &self,
         bridge: &Arc<dyn SessionBridge>,
         desired: &BTreeSet<(AgentIdentity, AgentIdentity)>,
         scope: Option<&AgentIdentity>,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<PeerTopologyAttempt, IdentityRuntimeError> {
+    ) -> Result<PeerReconcileAttempt, IdentityRuntimeError> {
         let in_scope = |edge: &(AgentIdentity, AgentIdentity)| {
             scope.is_none_or(|target| &edge.0 == target || &edge.1 == target)
         };
@@ -8215,7 +8549,7 @@ impl IdentityRuntime {
                     // A refusal from an endpoint that was retired or respawned
                     // under the plan is the plan going stale, not a failure.
                     if self.peer_bindings_moved(&epoch, &involved).await {
-                        return Ok(PeerTopologyAttempt::Stale);
+                        return Ok(PeerReconcileAttempt::Stale);
                     }
                     return Err(IdentityRuntimeError::Internal(format!(
                         "bridge wire_peers_batch: {error}"
@@ -8296,11 +8630,28 @@ impl IdentityRuntime {
                 for edge in &handed_to_rows {
                     managed.remove(edge);
                 }
+                // An unwire that did not answer within its bound ends the
+                // pass, as before. One Core refused does not: its edge stays
+                // wired, and managed if it was, and the refusal is answered
+                // with the commit, so every other unwire of the pass is
+                // settled.
+                let mut refused = Vec::new();
+                let mut timed_out = None;
                 for (a, b, result) in unwire_results {
-                    result?.map_err(|e| {
-                        IdentityRuntimeError::Internal(format!("bridge unwire_peer: {e}"))
-                    })?;
-                    managed.remove(&(a, b));
+                    match result {
+                        Ok(Ok(())) => {
+                            managed.remove(&(a, b));
+                        }
+                        Ok(Err(error)) => refused.push(RefusedPeerUnwire { a, b, error }),
+                        Err(error) => {
+                            if timed_out.is_none() {
+                                timed_out = Some(error);
+                            }
+                        }
+                    }
+                }
+                if let Some(error) = timed_out {
+                    return Err(error);
                 }
                 // A row that did not read is this pass's error: every edge
                 // whose owner it left unknown stayed wired and managed.
@@ -8315,12 +8666,12 @@ impl IdentityRuntime {
                         ),
                     });
                 }
-                Ok::<(), IdentityRuntimeError>(())
+                Ok::<Vec<RefusedPeerUnwire>, IdentityRuntimeError>(refused)
             })
             .await;
         match committed {
-            Some(result) => result.map(|()| PeerTopologyAttempt::Committed),
-            None => Ok(PeerTopologyAttempt::Stale),
+            Some(result) => result.map(PeerReconcileAttempt::Committed),
+            None => Ok(PeerReconcileAttempt::Stale),
         }
     }
 
@@ -9120,8 +9471,32 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         expected_alias: Option<&str>,
         expected_spec_digest: Option<&str>,
+        bind: DeliveryBind,
     ) -> Result<(), IdentityRuntimeError> {
         self.ensure_registered(identity).await?;
+        // What a stopped process left: the compaction floor records are
+        // read once per process, before the first delivery reads the verb's
+        // registry, and the removal of each floor that may still be on a
+        // seat is owed there.
+        if bind == DeliveryBind::First
+            && !self.compaction_floor_records_were_read()
+            && let Some(floors) = self.compaction_floors.as_ref()
+        {
+            Box::pin(self.owe_recorded_compaction_floors(floors)).await;
+        }
+        // A compaction floor that a maintenance call left on the member's
+        // seat, and whose removal the verb's registry still owes, is taken
+        // off first when the member holds no work. The delivery goes on
+        // whatever becomes of that. One delivery tries once, at its first
+        // bind: a later bind of it asks the host for nothing more.
+        if bind == DeliveryBind::First && self.owes_floor_removal_at_delivery(identity) {
+            Box::pin(self.try_owed_floor_removal_at_delivery(
+                identity,
+                expected_alias,
+                expected_spec_digest,
+            ))
+            .await;
+        }
         if self.core_live_member(identity).await?.is_some()
             && !self.has_pending_first_boot_row(identity)
             && !self.first_boot_unread()
@@ -9318,8 +9693,17 @@ impl IdentityRuntime {
             .filter(|edge| touches(edge.a(), edge.b()))
             .map(|edge| (edge.a().clone(), edge.b().clone()))
             .collect();
-        self.reconcile_managed_peer_edges_planned(&bridge, &desired, Some(target), Some(deadline))
-            .await
+        // A wake does not go on past an unwire Core refused: the refusal is
+        // the wake's error, as it was.
+        first_refused_unwire_as_error(
+            self.reconcile_managed_peer_edges_planned(
+                &bridge,
+                &desired,
+                Some(target),
+                Some(deadline),
+            )
+            .await?,
+        )
     }
 
     /// Complete a foreground materialization with an internal seam after the
@@ -11415,12 +11799,14 @@ impl IdentityRuntime {
         identity: &AgentIdentity,
         mob_definition: Option<meerkat_mob::MobDefinition>,
     ) -> Result<(), IdentityRuntimeError> {
-        match roster_provider
-            .roster(&RosterContext {
+        match super::contracts::taken_roster(
+            roster_provider.as_ref(),
+            &RosterContext {
                 mob_definition,
                 previous_identities: Vec::new(),
-            })
-            .await
+            },
+        )
+        .await
         {
             Ok(specs) => {
                 if let Some(spec) = specs.into_iter().find(|s| &s.identity == identity)
@@ -11434,8 +11820,9 @@ impl IdentityRuntime {
                 }
             }
             // An authoritative refusal (a prepared application's projection
-            // failed) must not rebuild on the stored spec: that could
-            // revive a member the application removed.
+            // failed, or the answer holds a row that is not taken) must not
+            // rebuild on the stored spec: that could revive a member the
+            // application removed.
             Err(super::types::RosterError::Refused(detail)) => {
                 return Err(IdentityRuntimeError::Internal(format!(
                     "roster provider refused the reset of {identity}: {detail}"
@@ -11859,7 +12246,7 @@ impl IdentityRuntime {
         };
         // A target Core does not hold yet (or whose first-boot row is still
         // to carry out) is seated first; Core's dispatch materializes it.
-        self.seat_for_admission(identity, expected_alias, None)
+        self.seat_for_admission(identity, expected_alias, None, DeliveryBind::First)
             .await?;
         let lifecycle_lock = self.lifecycle_lock_for(identity).await;
         let _lifecycle_guard = lifecycle_lock.lock().await;
@@ -12365,8 +12752,14 @@ impl IdentityRuntime {
             }
             // A target Core does not hold yet (or whose first-boot row is
             // still to carry out) is seated first, and woken below before its
-            // binding is read.
-            self.seat_for_admission(identity, expected_alias, None)
+            // binding is read. The door is asked again at every bind; an owed
+            // floor removal is tried at the first alone.
+            let bind = if binds == 0 {
+                DeliveryBind::First
+            } else {
+                DeliveryBind::Again
+            };
+            self.seat_for_admission(identity, expected_alias, None, bind)
                 .await?;
             let lifecycle_guard = self.lifecycle_lock_for(identity).await.lock_owned().await;
             if let Some(expected_alias) = expected_alias {
@@ -13317,8 +13710,13 @@ impl IdentityRuntime {
             .await;
         // A target Core does not hold yet (or whose first-boot row is still
         // to carry out) is seated first; Core's dispatch materializes it.
-        self.seat_for_admission(identity, expected_alias, expected_spec_digest)
-            .await?;
+        self.seat_for_admission(
+            identity,
+            expected_alias,
+            expected_spec_digest,
+            DeliveryBind::First,
+        )
+        .await?;
 
         let lifecycle_lock = self.lifecycle_lock_for(identity).await;
         let _lifecycle_guard = lifecycle_lock.lock().await;
@@ -14672,19 +15070,39 @@ impl IdentityRuntime {
         track_turn: bool,
         wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
     ) -> Result<DispatchOutcome, IdentityRuntimeError> {
-        self.dispatch_core_admit(
-            identity,
-            expected_alias,
-            expected,
-            input,
-            track_turn,
-            wake_context,
-        )
-        .await
+        match self
+            .dispatch_core_admit(
+                identity,
+                expected_alias,
+                expected,
+                input,
+                track_turn,
+                wake_context,
+                None,
+            )
+            .await?
+        {
+            ReadDelivery::Made(outcome) => Ok(outcome),
+            // Only a reader stops a delivery before its admission, and this
+            // door hands none in.
+            ReadDelivery::Stopped | ReadDelivery::MemberChanged => {
+                Err(IdentityRuntimeError::Internal(
+                    "a dispatch with no reader was stopped before its admission".to_string(),
+                ))
+            }
+        }
     }
 
     /// Admission for [`Self::dispatch_core`]; the same admission-first
     /// contract as [`Self::send_core_admit`].
+    ///
+    /// With `reader`, the delivery is read before anything is prepared or
+    /// admitted for it ([`DeliveryReader`]): once Core's member for the
+    /// delivery is known, under the identity's lifecycle lock. The delivery
+    /// is made to that member by its runtime id, so a member seated under
+    /// the identity's name since is not reached by a delivery the reader
+    /// let through for another.
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_core_admit(
         &self,
         identity: &AgentIdentity,
@@ -14693,7 +15111,8 @@ impl IdentityRuntime {
         input: &DispatchInput,
         track_turn: bool,
         wake_context: Option<&meerkat_core::lifecycle::TurnRequestContext>,
-    ) -> Result<DispatchOutcome, IdentityRuntimeError> {
+        reader: Option<&dyn DeliveryReader>,
+    ) -> Result<ReadDelivery<DispatchOutcome>, IdentityRuntimeError> {
         // An identity created at runtime that this runtime has not registered
         // yet is registered from its row, and one it registered is read again
         // from its row; any other name it has not registered is answered with
@@ -14708,7 +15127,7 @@ impl IdentityRuntime {
         // to carry out) is seated first; Core's dispatch materializes it. A
         // maintenance dispatch bound to a captured incarnation seats nothing.
         if expected.is_none() {
-            self.seat_for_admission(identity, expected_alias, None)
+            self.seat_for_admission(identity, expected_alias, None, DeliveryBind::First)
                 .await?;
         }
 
@@ -14727,6 +15146,23 @@ impl IdentityRuntime {
                 .await?;
         }
         let (live, scope) = self.live_delivery_target(identity, "dispatch").await?;
+        // The delivery is bound to `live` from here on: it is made to that
+        // member by its runtime id. A reader of the delivery is asked about
+        // that member now, before anything is prepared or admitted for it.
+        if let Some(reader) = reader {
+            let generation = match scope.as_ref() {
+                Some(scope) if meta_runtime_id(scope.runtime_id())? == live.agent_runtime_id => {
+                    Some(scope.generation())
+                }
+                // The scope Core answered is another member's: Core's member
+                // changed between its two reads.
+                Some(_) => return Ok(ReadDelivery::MemberChanged),
+                None => None,
+            };
+            if !reader.lets_through(generation).await {
+                return Ok(ReadDelivery::Stopped);
+            }
+        }
         let mut token = Self::scope_fence(scope.as_ref());
         // Same pre-delivery baseline contract as the send path - see
         // `send_with_mode_and_interaction_with_expected_member_alias`.
@@ -14977,7 +15413,7 @@ impl IdentityRuntime {
                                 .unwrap_or("no session was resolved"),
                         )
                         .await;
-                        return Ok(DispatchOutcome {
+                        return Ok(ReadDelivery::Made(DispatchOutcome {
                             admission: DispatchAdmission {
                                 fencing_token: token,
                                 durable: is_durable,
@@ -14986,7 +15422,7 @@ impl IdentityRuntime {
                             session_id: None,
                             incarnation: self.capture_incarnation(identity).await?,
                             turn,
-                        });
+                        }));
                     }
                 }
             } else {
@@ -15070,7 +15506,7 @@ impl IdentityRuntime {
             }
         }
 
-        Ok(DispatchOutcome {
+        Ok(ReadDelivery::Made(DispatchOutcome {
             admission: DispatchAdmission {
                 fencing_token: token,
                 durable: is_durable,
@@ -15079,7 +15515,7 @@ impl IdentityRuntime {
             session_id: dispatched_session_id,
             incarnation: self.capture_incarnation(identity).await?,
             turn,
-        })
+        }))
     }
 
     /// Cancellation-safe dispatch for RPC/host request boundaries.
@@ -15210,6 +15646,46 @@ impl IdentityRuntime {
         .await
     }
 
+    /// [`Self::dispatch_member_alias_with_session_tracked_and_wake`] with a
+    /// reader of the delivery ([`DeliveryReader`]): the reader is asked
+    /// about the member the delivery is bound to, under the identity's
+    /// lifecycle lock, before anything is prepared or admitted for it.
+    /// `Made` carries the bridge session that accepted the work.
+    pub(crate) async fn dispatch_member_alias_read_before_admission(
+        self: &Arc<Self>,
+        identity: &AgentIdentity,
+        expected_alias: &str,
+        input: &DispatchInput,
+        wake_context: Option<meerkat_core::lifecycle::TurnRequestContext>,
+        reader: Arc<dyn DeliveryReader>,
+    ) -> Result<ReadDelivery<Option<SessionId>>, IdentityRuntimeError> {
+        let runtime = Arc::clone(self);
+        let identity = identity.clone();
+        let expected_alias = expected_alias.to_string();
+        let input = input.clone();
+        self.run_tracked_foreground(async move {
+            Ok(
+                match runtime
+                    .dispatch_core_admit(
+                        &identity,
+                        Some(&expected_alias),
+                        None,
+                        &input,
+                        false,
+                        wake_context.as_ref(),
+                        Some(reader.as_ref()),
+                    )
+                    .await?
+                {
+                    ReadDelivery::Made(outcome) => ReadDelivery::Made(outcome.session_id),
+                    ReadDelivery::Stopped => ReadDelivery::Stopped,
+                    ReadDelivery::MemberChanged => ReadDelivery::MemberChanged,
+                },
+            )
+        })
+        .await
+    }
+
     // -----------------------------------------------------------------------
     // Status: status() - REQ-07
     // -----------------------------------------------------------------------
@@ -15300,6 +15776,10 @@ impl IdentityRuntime {
         };
         let wake_refusal = facts.wake_refusal(identity);
         let session_repair_required = self.session_repair_hold(wake_refusal.as_ref());
+        // A member Core holds Broken waits for no publication, whatever hold
+        // Core keeps on its run starts: its state says Broken, and only a
+        // customizer failure is named beside it.
+        let waits_for_publication = tools_held && facts.broken.is_none();
         Ok(IdentityStatus {
             identity: identity.clone(),
             state: facts.state(),
@@ -15317,7 +15797,8 @@ impl IdentityRuntime {
             wake_refusal,
             replaced_session: None,
             session_repair_required,
-            customizer_tools_pending: self.customizer_tools_pending_given(identity, tools_held),
+            customizer_tools_pending: self
+                .customizer_tools_pending_given(identity, waits_for_publication),
             roster_listing_superseded: self.roster_listing_superseded(identity).await,
             record: facts.record,
         })
@@ -15522,20 +16003,29 @@ impl IdentityRuntime {
     /// The step that ends the incarnation for its successor and the
     /// embodiment door share one lifecycle lock. The rebuild wires the
     /// identity's managed edges again once the wake answers.
+    ///
+    /// A rebuild that names a floor and fails once that step was asked
+    /// leaves no floor behind without saying so: it takes the floor off the
+    /// member's seat again, or answers that the floor may still be on it
+    /// and keeps the call's registry entry with the removal owed
+    /// ([`Self::settle_failed_floor_step_locked`] for a failure of the step
+    /// itself, [`Self::settle_failed_floor_wake_locked`] for every failure
+    /// after it).
     pub(crate) async fn rebuild_compaction_owner(
         &self,
         identity: &AgentIdentity,
         expected: &CapturedIncarnation,
         expected_alias: Option<&str>,
         change: super::bridge::CompactionFloorChange<'_>,
-    ) -> Result<(SessionId, CapturedIncarnation), IdentityRuntimeError> {
+    ) -> Result<(SessionId, CapturedIncarnation), CompactionRebuildError> {
         let lock = self.lifecycle_lock_for(identity).await;
         let _guard = lock.lock().await;
         if self.capture_incarnation(identity).await? != *expected {
             return Err(IdentityRuntimeError::PostAdmissionSuperseded {
                 identity: identity.clone(),
                 detail: "maintenance owner changed before profile rebuild".to_string(),
-            });
+            }
+            .into());
         }
         if let Some(alias) = expected_alias {
             self.ensure_expected_member_alias_current(identity, alias)
@@ -15544,19 +16034,47 @@ impl IdentityRuntime {
         let (before, _) = self
             .live_delivery_target(identity, "compact_member")
             .await?;
+        // A floor is recorded before the step that seats the member with
+        // it asks Core for anything, so that a process that stops before
+        // the floor is off again leaves its removal owed to the next one.
+        // A record that cannot be written refuses the step here, and so do
+        // the records of a stopped process while they cannot be read.
+        if let Some(floor) = change.floor {
+            self.record_compaction_floor_locked(
+                identity,
+                expected,
+                before.session_id.as_ref(),
+                change.registry,
+                change.operation_id,
+                floor,
+            )
+            .await?;
+        }
         // The floor reaches the member through its next seat: Core's
         // same-session successor is seated with it. Where no such successor
         // serves a roster identity's member, the roster's declaration lowers
         // the floor into the build that seats the identity again at the wake
         // below.
-        let ended = self
+        let ended = match self
             .retire_locked_with_intent(
                 identity,
                 LifecycleRetireIntent::Reload(created::SuccessorCause::CompactionFloor(
                     change.floor,
                 )),
             )
-            .await?;
+            .await
+        {
+            Ok(ended) => ended,
+            Err(error) => {
+                let failure = self
+                    .settle_failed_floor_step_locked(identity, expected, &change, error)
+                    .await;
+                self.settle_compaction_floor_record(change.registry, identity)
+                    .await;
+                return Err(failure);
+            }
+        };
+        let successor_seated = ended.successor_seated;
         match change.floor {
             Some(floor) => {
                 change
@@ -15565,6 +16083,8 @@ impl IdentityRuntime {
             }
             None => {
                 change.registry.clear_owned(identity, change.operation_id);
+                self.settle_compaction_floor_record(change.registry, identity)
+                    .await;
             }
         }
         let mut trace = EmbodimentTrace::default();
@@ -15576,7 +16096,7 @@ impl IdentityRuntime {
                 None,
                 &mut trace,
                 EmbodimentOverrides {
-                    successor_seated: ended.successor_seated,
+                    successor_seated,
                     composed_seat: ended.composed_seat,
                     ..EmbodimentOverrides::default()
                 },
@@ -15592,10 +16112,14 @@ impl IdentityRuntime {
         change
             .registry
             .finish_owned_build(identity, change.operation_id);
-        if result.is_err() && change.floor.is_some() {
-            change.registry.clear_owned(identity, change.operation_id);
-        }
-        let binding = result?;
+        let binding = match result {
+            Ok(binding) => binding,
+            Err(error) => {
+                return Err(self
+                    .settle_failed_floor_wake_locked(identity, &change, error)
+                    .await);
+            }
+        };
         // Core's retirement ended the member's wiring: its managed edges are
         // wired again now, bounded, as a respawn wires them. The reconcile
         // takes no lifecycle lock. A failed reconcile is logged; the next
@@ -15612,30 +16136,524 @@ impl IdentityRuntime {
             .session_id
             .filter(|session_id| before.session_id.as_ref() == Some(session_id))
         else {
-            if change.floor.is_some() {
-                change.registry.clear_owned(identity, change.operation_id);
-            }
-            return Err(IdentityRuntimeError::PostAdmissionSuperseded {
+            // The wake answered on another session than the one captured:
+            // the member it left awake carries the floor.
+            let superseded = IdentityRuntimeError::PostAdmissionSuperseded {
                 identity: identity.clone(),
                 detail: "maintenance rebuild did not retain the captured durable session"
                     .to_string(),
-            });
+            };
+            return Err(self
+                .settle_failed_floor_wake_locked(identity, &change, superseded)
+                .await);
         };
-        Ok((session_id, self.capture_incarnation(identity).await?))
+        match self.capture_incarnation(identity).await {
+            Ok(incarnation) => Ok((session_id, incarnation)),
+            // The member is awake with the floor, and the call cannot name
+            // the incarnation it would send its turn to.
+            Err(error) => Err(self
+                .settle_failed_floor_wake_locked(identity, &change, error)
+                .await),
+        }
     }
 
-    pub(crate) async fn invalidate_superseded_compaction_floor(
+    /// The step that ends the member's incarnation for the successor a
+    /// maintenance rebuild seats answered `error`, while the caller holds
+    /// the identity's lifecycle lock. A rebuild that named no floor owes
+    /// nothing more.
+    ///
+    /// A rebuild that named one reads how Core holds the member now:
+    ///
+    /// - seated at the generation `expected` captured: a typed refusal came
+    ///   before the step started, and so did a build the host refused.
+    ///   Core holds the member as it was, and no seat carries the floor;
+    /// - no member: no seat carries a floor;
+    /// - seated at another generation: the step committed and answered an
+    ///   error all the same. The successor holds the seat, with the floor,
+    ///   as after a failed wake of it, and nothing of Core's stands in the
+    ///   way: the floor comes off as it does there
+    ///   ([`Self::settle_failed_floor_wake_locked`]);
+    /// - retiring: Core started the retirement that seats the successor
+    ///   and recorded its rotation, which a later re-drive finishes. The
+    ///   floor will be on the member's seat. This rebuild asks for no
+    ///   second step, which would meet that rotation; it answers that the
+    ///   floor may be on the seat and keeps the call's registry entry with
+    ///   the removal owed, for the verb's next call for the identity. A
+    ///   standing that cannot be read is answered the same way.
+    async fn settle_failed_floor_step_locked(
         &self,
         identity: &AgentIdentity,
         expected: &CapturedIncarnation,
-        floors: &super::bridge::CompactionFloorRegistry,
-        operation_id: &str,
+        change: &super::bridge::CompactionFloorChange<'_>,
+        error: IdentityRuntimeError,
+    ) -> CompactionRebuildError {
+        let Some(floor) = change.floor else {
+            return error.into();
+        };
+        let standing = match self.core_bridge(identity) {
+            Ok(bridge) => bridge
+                .member_standing(identity)
+                .await
+                .map_err(|read| read.to_string()),
+            Err(read) => Err(read.to_string()),
+        };
+        let reason = match standing {
+            Ok(super::bridge::MemberStanding::Unseated) => None,
+            Ok(super::bridge::MemberStanding::Seated { generation })
+                if Some(generation) == expected.generation =>
+            {
+                None
+            }
+            Ok(super::bridge::MemberStanding::Seated { .. }) => {
+                return self
+                    .settle_failed_floor_wake_locked(identity, change, error)
+                    .await;
+            }
+            Ok(standing) => Some(format!(
+                "the step that seats the member with the temporary threshold failed after it \
+                 started (Core holds the member {standing:?})"
+            )),
+            Err(read) => Some(format!(
+                "the step that seats the member with the temporary threshold failed, and how \
+                 Core holds the member could not be read ({read})"
+            )),
+        };
+        let Some(reason) = reason else {
+            return error.into();
+        };
+        change
+            .registry
+            .owe_removal(identity, change.operation_id, floor);
+        tracing::warn!(
+            %identity,
+            step_error = %error,
+            reason = reason.as_str(),
+            "the maintenance rebuild's first step failed, and its compaction floor may be on the \
+             member's seat: the removal is owed to the next compaction call for the identity"
+        );
+        CompactionRebuildError {
+            error,
+            floor_left_on_seat: Some(reason),
+        }
+    }
+
+    /// A maintenance rebuild failed with `error` after the step that ends
+    /// the member's incarnation for its successor answered, while the
+    /// caller holds the identity's lifecycle lock: its wake failed, its
+    /// wake answered on another session than the one captured, or the
+    /// member it woke could not be read. A rebuild that named no floor
+    /// owes nothing more.
+    ///
+    /// A rebuild that named one has a seat to settle when Core holds a
+    /// member for the identity now. Core journals a seat's floor with the
+    /// seat, so the member would build with it at its next wake, after a
+    /// restart too, and compact at the floor long after the call that
+    /// answered a failure. The floor comes off as every seat is asked for:
+    /// the step that ends the member's incarnation for a successor, with
+    /// no floor, as the restoring rebuild's step. Its order is the same for
+    /// every member: the seat's build first, then Core, then the seat.
+    ///
+    /// - For an identity the host's roster declares, the host composes the
+    ///   seat's build before Core is asked, and a build it refuses refuses
+    ///   the step: nothing is retired, the member keeps its seat with the
+    ///   floor, and the answer says so.
+    /// - Core seats the member's next successor without the floor, on the
+    ///   same session. The step ends a run the member has in flight, as a
+    ///   respawn does. The successor is not woken; its next delivery wakes
+    ///   it.
+    /// - A member no one-step successor serves (the one the wake's
+    ///   declaration seated, after the rebuild's first step retired its
+    ///   predecessor) is retired by the step instead, and holds no seat
+    ///   then. It is seated again at once, with the call's entry gone and
+    ///   so without the floor ([`Self::seat_again_after_floor_removal_locked`]),
+    ///   with the build the host composed for the step. Four kinds of
+    ///   member are retired with no build composed for a successor (one
+    ///   placed on another host, one that holds no session, one whose
+    ///   session is kept in memory only, one whose bridge cannot say
+    ///   whether the session outlives it): the seat after the retire
+    ///   composes their build, and a host that refuses it leaves the
+    ///   identity without a member until its next delivery.
+    ///
+    /// When Core holds no member, the step retired it and the wake seated
+    /// nothing: only the entry goes.
+    ///
+    /// Answers the rebuild's failure: `error`, and, when the floor could
+    /// not be taken off (the host refused the seat's build, the step or
+    /// the retire was refused, or Core's member could not be read), why it
+    /// may still be on the seat. The call's registry entry goes, unless the
+    /// floor may still be on the seat: the entry is kept then with the
+    /// removal owed, for the verb's next call for the identity.
+    async fn settle_failed_floor_wake_locked(
+        &self,
+        identity: &AgentIdentity,
+        change: &super::bridge::CompactionFloorChange<'_>,
+        error: IdentityRuntimeError,
+    ) -> CompactionRebuildError {
+        let Some(floor) = change.floor else {
+            return error.into();
+        };
+        let removal = match self.core_live_member(identity).await {
+            Ok(None) => Ok(()),
+            Ok(Some(_)) => match self
+                .retire_locked_with_intent(
+                    identity,
+                    LifecycleRetireIntent::Reload(created::SuccessorCause::CompactionFloor(None)),
+                )
+                .await
+            {
+                Ok(ended) => {
+                    // A member no one-step successor serves was retired by
+                    // the step, and holds no seat: it is seated again at
+                    // once, with the build composed for the step where the
+                    // step composed one.
+                    if !ended.successor_seated {
+                        change.registry.clear_owned(identity, change.operation_id);
+                        Box::pin(
+                            self.seat_again_after_floor_removal_locked(
+                                identity,
+                                ended.composed_seat,
+                            ),
+                        )
+                        .await;
+                    }
+                    Ok(())
+                }
+                Err(removal) => Err(format!(
+                    "the member could not be seated without the temporary threshold again \
+                     ({removal})"
+                )),
+            },
+            Err(read) => Err(format!(
+                "whether Core holds a member for the identity could not be read ({read})"
+            )),
+        };
+        match removal {
+            Ok(()) => {
+                change.registry.clear_owned(identity, change.operation_id);
+                self.settle_compaction_floor_record(change.registry, identity)
+                    .await;
+                tracing::info!(
+                    %identity,
+                    rebuild_error = %error,
+                    "the maintenance rebuild failed; no seat of the member carries its compaction \
+                     floor"
+                );
+                error.into()
+            }
+            Err(reason) => {
+                change
+                    .registry
+                    .owe_removal(identity, change.operation_id, floor);
+                tracing::warn!(
+                    %identity,
+                    rebuild_error = %error,
+                    reason = reason.as_str(),
+                    "the maintenance rebuild failed, and its compaction floor may still be on the \
+                     member's seat: the removal is owed to the next compaction call for the \
+                     identity"
+                );
+                CompactionRebuildError {
+                    error,
+                    floor_left_on_seat: Some(reason),
+                }
+            }
+        }
+    }
+
+    /// Seat `identity` again after a maintenance rebuild's floor removal
+    /// retired its member, while the caller holds the identity's lifecycle
+    /// lock. A retired member holds no seat, and a session kept in a store
+    /// reads archived while it holds none: a restart in between ends the
+    /// mobs the session owns. So the identity goes at once through the door
+    /// its wake uses. The declaration seats it, with no floor (the call's
+    /// registry entry lends none), and the wake is tried: a wake that fails
+    /// again leaves the member seated, as the removal of a served member's
+    /// floor leaves its successor. `composed_seat` is the build the host
+    /// composed for the step that then did not serve the member; the seat
+    /// uses it, and the host is asked for no other. It is `None` for a
+    /// member that is retired with no build composed for a successor (see
+    /// [`Self::settle_failed_floor_wake_locked`]): the door composes that
+    /// seat's build.
+    ///
+    /// A seat that cannot be made (the host refuses the build the door
+    /// composes, or Core refuses the seat) leaves the identity without a
+    /// member until its next delivery. The floor is off all the same, so
+    /// the caller's answer does not change; the state is logged.
+    async fn seat_again_after_floor_removal_locked(
+        &self,
+        identity: &AgentIdentity,
+        composed_seat: Option<Box<AgentBuildDraft>>,
     ) {
+        let mut trace = EmbodimentTrace::default();
+        let result = self
+            .embody_identity_locked(
+                identity,
+                None,
+                None,
+                None,
+                &mut trace,
+                EmbodimentOverrides {
+                    composed_seat,
+                    ..EmbodimentOverrides::default()
+                },
+            )
+            .await
+            .map(|outcome| outcome.binding);
+        self.mark_bootstrap_materialization_finished(
+            identity,
+            result.as_ref().err(),
+            trace.bootstrap_generation,
+        )
+        .await;
+        let Err(error) = result else {
+            return;
+        };
+        match self.core_live_member(identity).await {
+            Ok(Some(_)) => tracing::info!(
+                %identity,
+                wake_error = %error,
+                "the member a maintenance rebuild retired to take its compaction floor off is \
+                 seated again without the floor; its wake failed, and its next delivery wakes it"
+            ),
+            _ => tracing::warn!(
+                %identity,
+                seat_error = %error,
+                "the member a maintenance rebuild retired to take its compaction floor off could \
+                 not be seated again: the identity holds no member until its next delivery, and \
+                 a session kept in a store reads archived until then"
+            ),
+        }
+    }
+
+    /// Whether the verb's registry, where the composition shared it, owes
+    /// the removal of a compaction floor from `identity`'s seat that a
+    /// delivery door may still try
+    /// ([`super::bridge::CompactionFloorRegistry::owed_removal_at_delivery`]).
+    /// One registry read; a runtime that holds no registry owes none.
+    fn owes_floor_removal_at_delivery(&self, identity: &AgentIdentity) -> bool {
+        self.compaction_floors
+            .as_ref()
+            .is_some_and(|floors| floors.owed_removal_at_delivery(identity).is_some())
+    }
+
+    /// Whether the two checks every delivery door makes of a delivery under
+    /// the identity's lifecycle lock pass now: the alias the delivery
+    /// expects is the member's current one, and the identity's registered
+    /// row carries the spec digest the delivery expects. The caller holds
+    /// that lock. The door makes both again for the delivery itself, and
+    /// answers what they refuse.
+    async fn delivery_passes_its_doors_checks(
+        &self,
+        identity: &AgentIdentity,
+        expected_alias: Option<&str>,
+        expected_spec_digest: Option<&str>,
+    ) -> bool {
+        if let Some(expected_alias) = expected_alias
+            && self
+                .ensure_expected_member_alias_current(identity, expected_alias)
+                .await
+                .is_err()
+        {
+            return false;
+        }
+        let entries = self.entries.read().await;
+        entries.get(identity).is_some_and(|entry| {
+            refuse_unless_registered_row(identity, &entry.spec, expected_spec_digest).is_ok()
+        })
+    }
+
+    /// At a delivery door ([`Self::seat_for_admission`]): take the
+    /// compaction floor an earlier maintenance call left on `identity`'s
+    /// seat off again, when the verb's registry still owes that removal
+    /// and the member holds no work. The delivery goes on whatever becomes
+    /// of the try, to the seat Core holds then.
+    ///
+    /// The try is made under the identity's lifecycle lock, so the
+    /// deliveries that arrive through this runtime's doors while it runs
+    /// wait for it and find the removal settled. It is not made while a
+    /// maintenance call for the identity is in flight (that call's first
+    /// step is this removal), and a maintenance call that starts while the
+    /// try runs is refused as busy.
+    ///
+    /// A maintenance removal never ends a run that nobody chose to end:
+    /// the runtime that hosts the member's session is asked whether it
+    /// holds work for it before the host is asked for a build, and again
+    /// once the build is composed, right before Core is asked. A member
+    /// that holds work is left as it is, and the removal waits for a later
+    /// delivery. Work that reaches the member without passing these doors
+    /// (a peer's message, which Core delivers) and starts a run between
+    /// that last read and Core's step is ended by the step, as any respawn
+    /// ends a run in flight.
+    ///
+    /// The door asks only for Core's one-step successor, where the member
+    /// holds a seat throughout. A removal that would retire the member
+    /// before its next seat is made is not made here, since a seat that is
+    /// then refused would refuse this very delivery: it is left to the
+    /// verb's next call, and so is the removal of a member whose work
+    /// cannot be read. No later delivery tries either again. A try the
+    /// host or Core refuses changes nothing, is logged once, and is made
+    /// again at the next delivery.
+    ///
+    /// A delivery that its door refuses changes nothing, so it makes no
+    /// removal: the two checks every door makes of a delivery under this
+    /// lock (the expected alias is the member's current one, and the
+    /// identity's registered row with the spec digest the delivery
+    /// expects) are made here first, and a delivery either of them refuses
+    /// tries nothing. What can still refuse or stop a delivery after the
+    /// try needs the member the try may have replaced: its wake, a governed
+    /// binder's answer, Core's admission.
+    async fn try_owed_floor_removal_at_delivery(
+        &self,
+        identity: &AgentIdentity,
+        expected_alias: Option<&str>,
+        expected_spec_digest: Option<&str>,
+    ) {
+        let Some(floors) = self.compaction_floors.as_ref() else {
+            return;
+        };
         let lock = self.lifecycle_lock_for(identity).await;
         let _guard = lock.lock().await;
-        if !matches!(self.capture_incarnation(identity).await, Ok(current) if current == *expected)
+        if !self
+            .delivery_passes_its_doors_checks(identity, expected_alias, expected_spec_digest)
+            .await
         {
-            floors.clear_owned(identity, operation_id);
+            return;
+        }
+        // Another delivery's try, or the verb's next call, may have settled
+        // the removal while this delivery waited for the lock.
+        if floors.owed_removal_at_delivery(identity).is_none() {
+            return;
+        }
+        let Ok(_operation) = floors.operation_lock(identity).try_lock_owned() else {
+            return;
+        };
+        match self.take_floor_off_at_delivery_locked(identity).await {
+            Ok(None) => {
+                floors.settle_owed_removal(identity);
+                self.settle_compaction_floor_record(floors, identity).await;
+                tracing::info!(
+                    %identity,
+                    "the removal of the compaction floor an earlier maintenance call left on the \
+                     member's seat is settled at a delivery: it was taken off, or Core holds no \
+                     member for the identity; no seat of the member carries it"
+                );
+            }
+            Ok(Some(created::LeftAtDelivery::HoldsWork)) => tracing::debug!(
+                %identity,
+                "the member holds work, so the compaction floor an earlier maintenance call \
+                 left on its seat stays for now; a later delivery tries the removal"
+            ),
+            Ok(Some(left)) => {
+                floors.leave_to_the_verb(identity);
+                tracing::warn!(
+                    %identity,
+                    cause = %left,
+                    "the compaction floor an earlier maintenance call left on the member's seat \
+                     is not taken off at a delivery: the member compacts at it until the next \
+                     compaction call for the identity takes it off"
+                );
+            }
+            Err(error) => tracing::warn!(
+                %identity,
+                %error,
+                "the compaction floor an earlier maintenance call left on the member's seat \
+                 could not be taken off at this delivery: the member keeps its seat with the \
+                 floor, and the next delivery tries again"
+            ),
+        }
+    }
+
+    /// The try of [`Self::try_owed_floor_removal_at_delivery`], while the
+    /// caller holds the identity's lifecycle lock: `Ok(None)` when no seat
+    /// of the member carries the floor any more (Core seated the member's
+    /// successor without it, or holds no member), and why the member was
+    /// left as it was otherwise.
+    async fn take_floor_off_at_delivery_locked(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<Option<created::LeftAtDelivery>, IdentityRuntimeError> {
+        let Some(live) = self.core_live_member(identity).await? else {
+            return Ok(None);
+        };
+        // Before the host is asked for a build it would compose for
+        // nothing.
+        if let Some(left) = self.work_holding_a_floor_removal(identity, &live).await {
+            return Ok(Some(left));
+        }
+        let ended = self
+            .retire_locked_with_intent(
+                identity,
+                LifecycleRetireIntent::Reload(created::SuccessorCause::FloorOffAtDelivery),
+            )
+            .await?;
+        Ok(ended.left)
+    }
+
+    /// Take the compaction floor an earlier maintenance call left on
+    /// `identity`'s seat off again, for the call that finds the removal
+    /// owed ([`super::bridge::CompactionFloorRegistry::owed_removal`]).
+    /// When Core holds a member for the identity, the step that ends its
+    /// incarnation for a successor is asked with no floor, under the
+    /// identity's lifecycle lock, as the restoring rebuild's is and as a
+    /// failed first rebuild's removal is
+    /// ([`Self::settle_failed_floor_wake_locked`]): for a roster identity
+    /// the host composes that seat's build first, and a build it refuses
+    /// refuses the step before anything is retired; Core seats the
+    /// member's successor without the floor, and the successor is not
+    /// woken. A member no one-step successor serves is retired by that
+    /// step, and is seated again at once without the floor, with the build
+    /// the host composed for the step where it composed one
+    /// ([`Self::seat_again_after_floor_removal_locked`]). Either way no
+    /// seat carries the floor then. When Core holds no member, none does
+    /// already. A refused step changes nothing.
+    pub(crate) async fn take_off_owed_compaction_floor(
+        &self,
+        identity: &AgentIdentity,
+    ) -> Result<(), IdentityRuntimeError> {
+        let lock = self.lifecycle_lock_for(identity).await;
+        let _guard = lock.lock().await;
+        if self.core_live_member(identity).await?.is_none() {
+            return Ok(());
+        }
+        let ended = self
+            .retire_locked_with_intent(
+                identity,
+                LifecycleRetireIntent::Reload(created::SuccessorCause::CompactionFloor(None)),
+            )
+            .await?;
+        if !ended.successor_seated {
+            Box::pin(self.seat_again_after_floor_removal_locked(identity, ended.composed_seat))
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Whether the compaction floor a maintenance call seated may still be
+    /// on a seat of `identity`, once the call has ended without taking it
+    /// off: Core holds a member for the identity on `session_id`, the
+    /// session the call captured, or cannot say (the read fails, or Core
+    /// projects no session for the member it holds at this moment). A
+    /// successor on the same session can keep its predecessor's seat,
+    /// floor included (an agent created at run time does), and a member
+    /// whose retirement stands unfinished is still Core's member on that
+    /// session. A member on another session is a fresh life, seated
+    /// without the floor, and with no member no seat carries it. Read
+    /// under the identity's lifecycle lock, so that a lifecycle verb in
+    /// flight has seated what it seats.
+    pub(crate) async fn compaction_floor_may_remain(
+        &self,
+        identity: &AgentIdentity,
+        session_id: &SessionId,
+    ) -> bool {
+        let lock = self.lifecycle_lock_for(identity).await;
+        let _guard = lock.lock().await;
+        match self.core_live_member(identity).await {
+            Ok(None) => false,
+            Ok(Some(member)) => member
+                .session_id
+                .as_ref()
+                .is_none_or(|held| held == session_id),
+            Err(_) => true,
         }
     }
 
@@ -15645,7 +16663,13 @@ impl IdentityRuntime {
     /// on its session at its generation, and runs no memory hook. `Reload`
     /// is the first half of a non-destructive reload and owes no side
     /// effect, because the same session is seated and woken right after
-    /// (nothing rotates, no exit). Nothing changes for a step Core refuses.
+    /// (nothing rotates, no exit). That holds for a floor removal that
+    /// retires a member no one-step successor serves too: its caller seats
+    /// the identity again right after the retire, and where that seat
+    /// cannot be made the identity holds no member until its next delivery,
+    /// while this step has already told its subscribers that it is dormant.
+    /// Nothing changes for a step Core refuses, or for one whose build the
+    /// host refuses.
     async fn retire_locked_with_intent(
         &self,
         identity: &AgentIdentity,
@@ -15689,6 +16713,11 @@ impl IdentityRuntime {
         let ended = self
             .end_incarnation_for_successor_locked(identity, &live, cause, "retire")
             .await?;
+        // A delivery door's removal that left the member as it was changed
+        // nothing: no incarnation ended, and nothing is announced.
+        if ended.left.is_some() {
+            return Ok(ended);
+        }
         self.clear_wake_notes_of_live_member(identity).await;
         self.entries.notify_binding_changed();
         self.mark_bootstrap_from_lifecycle(identity, IdentityLifecycleState::Dormant, None);
@@ -20361,6 +21390,81 @@ mod turn_ticket_tests {
     }
 
     #[test]
+    fn a_lookup_at_capacity_never_spends_an_admission() {
+        let mut outcomes = TurnOutcomes::default();
+        let owner = keeper();
+        let key = delivery_key("first");
+        let first = outcomes.admit(&owner, Some(key.clone()));
+        for _ in 1..TRACKED_TURNS_CAP {
+            outcomes.admit(&owner, None);
+        }
+        assert_eq!(outcomes.reusable_delivery_ticket(&owner, &key), Some(first));
+        assert_eq!(
+            outcomes.reusable_delivery_ticket(&owner, &delivery_key("missing")),
+            None
+        );
+        assert_eq!(outcomes.outcome(&owner, first), TurnOutcome::Pending);
+        outcomes.settle(&owner, first, text("original"));
+        assert_eq!(outcomes.reusable_delivery_ticket(&owner, &key), Some(first));
+        assert!(matches!(
+            outcomes.outcome(&owner, first),
+            TurnOutcome::Completed { .. }
+        ));
+        outcomes.admit(&owner, None);
+        assert_eq!(outcomes.outcome(&owner, first), TurnOutcome::Unknown);
+        assert_eq!(outcomes.reusable_delivery_ticket(&owner, &key), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_tickets_expire_on_both_read_paths_without_displacing_a_retry() {
+        let mut outcomes = TurnOutcomes::default();
+        let owner = keeper();
+        let key = delivery_key("retry");
+        let failed = outcomes.admit(&owner, Some(key.clone()));
+        outcomes.settle(&owner, failed, Err("boom".to_string()));
+        let retry = outcomes.admit(&owner, Some(key.clone()));
+        let other_key = delivery_key("done");
+        let done = outcomes.admit(&owner, Some(other_key.clone()));
+        outcomes.settle(&owner, done, text("answer"));
+        tokio::time::advance(
+            SETTLED_TURN_RETENTION
+                .checked_sub(Duration::from_secs(1))
+                .expect("retention covers the final second"),
+        )
+        .await;
+        assert_eq!(
+            outcomes.reusable_delivery_ticket(&owner, &other_key),
+            Some(done)
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(outcomes.outcome(&owner, failed), TurnOutcome::Unknown);
+        assert_eq!(outcomes.outcome(&owner, done), TurnOutcome::Unknown);
+        assert_eq!(outcomes.reusable_delivery_ticket(&owner, &other_key), None);
+        outcomes.admit(&owner, None);
+        assert_eq!(outcomes.reusable_delivery_ticket(&owner, &key), Some(retry));
+        assert_eq!(outcomes.outcome(&owner, retry), TurnOutcome::Pending);
+        assert_eq!(outcomes.turns.len(), 2);
+        assert_eq!(outcomes.by_delivery.len(), 1);
+    }
+
+    #[test]
+    fn a_late_settlement_cannot_reinsert_an_evicted_ticket() {
+        let mut outcomes = TurnOutcomes::default();
+        let owner = keeper();
+        let key = delivery_key("oldest");
+        let first = outcomes.admit(&owner, Some(key.clone()));
+        for _ in 1..TRACKED_TURNS_CAP {
+            outcomes.admit(&owner, None);
+        }
+        let fresh = outcomes.admit(&owner, Some(key.clone()));
+        outcomes.settle(&owner, first, text("late"));
+        assert_eq!(outcomes.outcome(&owner, first), TurnOutcome::Unknown);
+        assert_eq!(outcomes.reusable_delivery_ticket(&owner, &key), Some(fresh));
+        assert_eq!(outcomes.pending.len(), TRACKED_TURNS_CAP);
+        assert!(outcomes.settled.is_empty());
+    }
+
+    #[test]
     fn a_full_registry_forgets_settled_turns_before_pending_ones() {
         let mut outcomes = TurnOutcomes::default();
         let pending = outcomes.admit(&keeper(), None);
@@ -20382,8 +21486,8 @@ mod turn_ticket_tests {
         assert_eq!(forgotten, 1);
     }
 
-    #[test]
-    fn a_long_turn_that_just_settled_is_not_the_next_eviction() {
+    #[tokio::test(start_paused = true)]
+    async fn a_long_turn_that_just_settled_is_not_the_next_eviction() {
         let mut outcomes = TurnOutcomes::default();
         // Admitted first, settles last.
         let long = outcomes.admit(&keeper(), Some(delivery_key("long")));
@@ -20393,7 +21497,7 @@ mod turn_ticket_tests {
             outcomes.settle(&keeper(), ticket, Ok(TurnOutput::Empty));
             short.push(ticket);
         }
-        std::thread::sleep(Duration::from_millis(2));
+        // All settlements share one timestamp. Their order still matters.
         outcomes.settle(&keeper(), long, text("long answer"));
         // Fill to the cap, then one more admission evicts one record: the one
         // settled longest ago, not the one admitted first.
@@ -20652,6 +21756,94 @@ mod retire_held_name_tests {
             bridge.releases(),
             vec![held],
             "the retire of an identity the runtime holds releases its member"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod candidate_tool_record_tests {
+    use super::*;
+    use crate::identity_first::{LocalContinuityStore, LocalLeaseProvider};
+    use crate::runtime::{InMemoryMetadataStore, PersistentMetadataStore};
+
+    const MOB: &str = "tool-record-mob";
+
+    /// An identity runtime that keeps its identity records in `store`, as
+    /// every launch of one state directory does.
+    fn runtime_over(
+        store: &Arc<dyn PersistentMetadataStore>,
+        instance: &str,
+    ) -> Result<IdentityRuntime, Box<dyn std::error::Error>> {
+        let runtime = IdentityRuntime::new(IdentityRuntimeConfig {
+            continuity_store: Arc::new(LocalContinuityStore::in_memory()?),
+            lease_provider: Arc::new(LocalLeaseProvider::new()),
+            runtime_instance_id: instance.to_string(),
+            has_runtime_store: true,
+            durability_policy: DurabilityPolicy::SyncWriteThrough,
+            bridge: None,
+            default_timeout: None,
+        });
+        runtime.set_identity_records(Arc::clone(store), MOB.to_string());
+        Ok(runtime)
+    }
+
+    /// A candidate launch records no build of a member, and no tools read
+    /// from one: the tool record is kept in the metadata store it shares
+    /// with the authoritative launch, and it stays as that launch's last
+    /// build wrote it, with its revision and its time. The launch that
+    /// speaks for the composition records the build.
+    #[tokio::test]
+    async fn a_candidate_launch_records_no_build_of_a_member()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let store: Arc<dyn PersistentMetadataStore> = Arc::new(InMemoryMetadataStore::new());
+        let identity = AgentIdentity::parse("agent:desk")?;
+        let session = SessionId::new();
+
+        let speaks = runtime_over(&store, "tool-record-speaks")?;
+        speaks
+            .record_built_tools(&identity, &session, vec!["lookup".to_string()], true)
+            .await;
+        let written = store
+            .identity_tool_record(MOB, identity.as_str())
+            .await?
+            .ok_or("control: the launch that speaks records the build")?;
+        assert_eq!(written.tools, vec!["lookup".to_string()]);
+
+        let candidate = runtime_over(&store, "tool-record-candidate")?;
+        candidate.mark_candidate_launch();
+        // The report of a build, and the tools read from a member once its
+        // customizer tools are published: the two doors a record is written
+        // through without an answer.
+        candidate
+            .record_built_tools(&identity, &session, vec!["lookup_other".to_string()], true)
+            .await;
+        let read_at = candidate.tools_read_mark(&identity);
+        candidate
+            .record_tools_read_at(
+                &identity,
+                &session,
+                vec!["lookup_other".to_string()],
+                read_at,
+            )
+            .await;
+        // What a warm calls with the tools it read from a live member: the
+        // answer is the record as it would be written.
+        let read_at = candidate.tools_read_mark(&identity);
+        let answered = candidate
+            .write_tools_read_at(
+                &identity,
+                &session,
+                vec!["lookup_other".to_string()],
+                read_at,
+            )
+            .await?;
+        assert_eq!(answered.tools, vec!["lookup_other".to_string()]);
+        assert_eq!(
+            store.identity_tool_record(MOB, identity.as_str()).await?,
+            Some(written),
+            "a candidate launch wrote a member's tool record"
         );
         Ok(())
     }
@@ -21001,6 +22193,18 @@ mod admission_first_topology_tests {
         admissions: StdTestMutex<Vec<(String, HandlingMode)>>,
         wire_calls: StdTestMutex<Vec<Vec<(AgentRuntimeId, AgentRuntimeId)>>>,
         unwire_calls: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
+        /// The wires Core refuses to take away ([`Self::refuse_unwire`]).
+        refused_unwires: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
+        /// The wires whose unwire never answers ([`Self::wedge_unwire`]).
+        wedged_unwires: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
+        /// Whether a complete roster unlists the identities it does not
+        /// list ([`Self::unlist_with_complete_rosters`]).
+        unlists: std::sync::atomic::AtomicBool,
+        /// The identities Core holds declared, for a bridge that unlists.
+        declared: crate::identity_first::core_test_bridge::DeclaredSet,
+        /// The identities whose member Core does not retire
+        /// ([`Self::refuse_retirement_of`]).
+        refused_retirements: StdTestMutex<BTreeSet<AgentIdentity>>,
         /// The physical wires the inspection reports (a late-landing wire is
         /// simulated by adding to it).
         live_wires: StdTestMutex<Vec<(AgentRuntimeId, AgentRuntimeId)>>,
@@ -21036,6 +22240,11 @@ mod admission_first_topology_tests {
                 admissions: StdTestMutex::new(Vec::new()),
                 wire_calls: StdTestMutex::new(Vec::new()),
                 unwire_calls: StdTestMutex::new(Vec::new()),
+                refused_unwires: StdTestMutex::new(Vec::new()),
+                wedged_unwires: StdTestMutex::new(Vec::new()),
+                unlists: std::sync::atomic::AtomicBool::new(false),
+                declared: crate::identity_first::core_test_bridge::DeclaredSet::default(),
+                refused_retirements: StdTestMutex::new(BTreeSet::new()),
                 live_wires: StdTestMutex::new(Vec::new()),
                 events: StdTestMutex::new(Vec::new()),
                 inspection_entered: Notify::new(),
@@ -21087,6 +22296,38 @@ mod admission_first_topology_tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             live.push((a.clone(), b.clone()));
             live.push((b.clone(), a.clone()));
+        }
+
+        /// From now on, Core refuses to take the wire between `a` and `b`
+        /// away.
+        fn refuse_unwire(&self, a: &AgentRuntimeId, b: &AgentRuntimeId) {
+            self.refused_unwires
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((a.clone(), b.clone()));
+        }
+
+        /// From now on, the unwire of the wire between `a` and `b` never
+        /// answers.
+        fn wedge_unwire(&self, a: &AgentRuntimeId, b: &AgentRuntimeId) {
+            self.wedged_unwires
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((a.clone(), b.clone()));
+        }
+
+        /// From now on, a complete roster unlists each identity Core holds
+        /// declared that it does not list, as Core's declared apply does.
+        fn unlist_with_complete_rosters(&self) {
+            self.unlists.store(true, Ordering::SeqCst);
+        }
+
+        /// From now on, Core does not retire `identity`'s member.
+        fn refuse_retirement_of(&self, identity: &AgentIdentity) {
+            self.refused_retirements
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(identity.clone());
         }
 
         fn bind_session(&self, runtime_id: &AgentRuntimeId, session_id: &SessionId) {
@@ -21287,6 +22528,25 @@ mod admission_first_topology_tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push((a.clone(), b.clone()));
+            if self
+                .refused_unwires
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(x, y)| (x == a && y == b) || (x == b && y == a))
+            {
+                return Err(BridgeError::Mob("the unwire is refused".to_string()));
+            }
+            let wedged = self
+                .wedged_unwires
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|(x, y)| (x == a && y == b) || (x == b && y == a));
+            if wedged {
+                // The command never answers: its caller's bound ends it.
+                std::future::pending::<()>().await;
+            }
             self.live_wires
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -21304,7 +22564,24 @@ mod admission_first_topology_tests {
             ))
         }
 
+        /// Core retires the member, unless it is the live member of an
+        /// identity [`Self::refuse_retirement_of`] names: that retirement
+        /// fails and changes nothing.
         async fn retire_member(&self, runtime_id: &AgentRuntimeId) -> Result<(), BridgeError> {
+            let refused = self
+                .refused_retirements
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            for identity in &refused {
+                if self
+                    .core
+                    .live_member(identity)?
+                    .is_some_and(|live| live.agent_runtime_id == *runtime_id)
+                {
+                    return Err(BridgeError::Mob("the retirement is refused".to_string()));
+                }
+            }
             self.core.retire(runtime_id);
             Ok(())
         }
@@ -21363,8 +22640,14 @@ mod admission_first_topology_tests {
             roster: crate::identity_first::DeclaredRosterRequest,
         ) -> Result<crate::identity_first::DeclaredRosterAnswer, crate::identity_first::BridgeError>
         {
-            crate::identity_first::core_test_bridge::apply_through_seats(self, &roster, None, None)
-                .await
+            let mut answer = crate::identity_first::core_test_bridge::apply_through_seats(
+                self, &roster, None, None,
+            )
+            .await?;
+            if self.unlists.load(Ordering::SeqCst) {
+                answer.unlisted = self.declared.apply(self, &roster).await?;
+            }
+            Ok(answer)
         }
     }
 
@@ -21931,6 +23214,756 @@ mod admission_first_topology_tests {
             "the desired edge stays wired: {live:?}"
         );
         assert!(!live.contains(&stale), "the stale edge is gone: {live:?}");
+        Ok(())
+    }
+
+    /// A host's topology that names the edges it holds.
+    struct NamedEdges(Vec<ManagedPeerEdge>);
+
+    #[async_trait::async_trait]
+    impl crate::identity_first::contracts::TopologyProvider for NamedEdges {
+        async fn compute_edges(
+            &self,
+            _target_identities: &[AgentIdentity],
+            _context: &crate::identity_first::TopologyContext,
+        ) -> Result<Vec<ManagedPeerEdge>, crate::identity_first::TopologyError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    /// An error hook that keeps every event it is handed.
+    fn keeping_reported(
+        reported: &Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>>,
+    ) -> crate::unified_runtime::ErrorHook {
+        let reported = Arc::clone(reported);
+        Arc::new(move |event| {
+            reported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event);
+            Box::pin(async {})
+        })
+    }
+
+    /// A roster row placed on a member host.
+    fn placed(identity: &AgentIdentity) -> DurableAgentSpec {
+        DurableAgentSpec {
+            placement: Some(meerkat_contracts::WireHostRef("member-host-1".to_string())),
+            ..spec(identity)
+        }
+    }
+
+    /// A restore pass goes on when Core refuses the unwire of an edge the
+    /// topology no longer names, between two identities of the roster one
+    /// of which is placed on a member host: the pass answers, the edge the
+    /// topology names is wired, the refused edge stays wired, and the
+    /// refusal is reported on the runtime's error hook as that edge's failed
+    /// unwire.
+    #[tokio::test]
+    async fn a_restore_pass_goes_on_past_the_refused_unwire_of_a_withdrawn_edge_to_a_placed_agent()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        let runtime = runtime_with(bridge.clone(), "restore-past-a-refused-unwire")?;
+        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let member_rt = register_active_as(&runtime, &bridge, placed(&member), 0).await?;
+        register_active(&runtime, &bridge, &peer_member, 0).await?;
+        // A previous process wired this edge and the mob replayed it; Core
+        // refuses to take it away.
+        bridge.land_wire(&lead_rt, &member_rt);
+        bridge.refuse_unwire(&lead_rt, &member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        // The topology keeps the members together and away from the lead.
+        let kept = ManagedPeerEdge::new(member.clone(), peer_member.clone())?;
+        let stale = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let topology = NamedEdges(vec![kept.clone()]);
+        let roster = [spec(&lead), placed(&member), spec(&peer_member)];
+        let restored =
+            super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None)
+                .await?;
+        assert_eq!(restored.managed_edges, vec![kept.clone()]);
+
+        // The bridge of these rows lands no wire it is asked to make: the
+        // named edge is read from the edges the runtime manages, the refused
+        // one from the wires Core holds.
+        let managed = runtime.managed_peer_edges_snapshot().await;
+        assert!(
+            managed.contains(&(kept.a().clone(), kept.b().clone())),
+            "the named edge is wired: {managed:?}"
+        );
+        let live = runtime.logical_peer_edges().await?;
+        assert!(
+            live.contains(&stale),
+            "the refused edge stays wired: {live:?}"
+        );
+        assert_eq!(bridge.unwire_calls().len(), 1, "Core was asked once");
+
+        // The refusal reaches the host as that edge's failed unwire.
+        let stale_edge = crate::unified_runtime::edge_types::DesiredPeerEdge::new(
+            lead.to_string(),
+            member.to_string(),
+        )?;
+        let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
+        let failed = loop {
+            let failed = reported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find_map(|event| match event {
+                    crate::unified_runtime::types::ErrorEvent::ReconcileIncomplete {
+                        failed,
+                        ..
+                    } => Some(failed.clone()),
+                    _ => None,
+                });
+            if let Some(failed) = failed {
+                break failed;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the refused unwire was not reported on the error hook".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].edge, stale_edge, "{failed:?}");
+        assert_eq!(failed[0].operation, "unwire", "{failed:?}");
+        assert!(
+            failed[0].error.contains("the unwire is refused"),
+            "{failed:?}"
+        );
+
+        // The next pass asks Core again, and takes the edge away once Core
+        // takes the unwire.
+        bridge
+            .refused_unwires
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None).await?;
+        let managed = runtime.managed_peer_edges_snapshot().await;
+        assert!(
+            managed.contains(&(kept.a().clone(), kept.b().clone())),
+            "the named edge stays wired: {managed:?}"
+        );
+        let live = runtime.logical_peer_edges().await?;
+        assert!(
+            !live.contains(&stale),
+            "the withdrawn edge is gone: {live:?}"
+        );
+        assert_eq!(bridge.unwire_calls().len(), 2, "Core was asked again");
+        Ok(())
+    }
+
+    /// A refused unwire between two local agents still ends the restore
+    /// pass, as it did: that wire still delivers, and the pass does not go
+    /// on with a path the topology took away. The refused edge stays wired
+    /// and nothing is reported as an incomplete edge reconcile.
+    #[tokio::test]
+    async fn a_restore_pass_ends_on_the_refused_unwire_of_a_withdrawn_edge_between_local_agents()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        let runtime = runtime_with(bridge.clone(), "restore-ends-on-a-local-wire")?;
+        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let member_rt = register_active(&runtime, &bridge, &member, 0).await?;
+        register_active(&runtime, &bridge, &peer_member, 0).await?;
+        bridge.land_wire(&lead_rt, &member_rt);
+        bridge.refuse_unwire(&lead_rt, &member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        let kept = ManagedPeerEdge::new(member.clone(), peer_member.clone())?;
+        let stale = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let topology = NamedEdges(vec![kept]);
+        let roster = [spec(&lead), spec(&member), spec(&peer_member)];
+        let ended =
+            super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None)
+                .await;
+        let error = match ended {
+            Ok(answered) => {
+                return Err(format!(
+                    "the pass answered, with these edges managed: {:?}",
+                    answered.managed_edges
+                )
+                .into());
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("bridge unwire_peer: ") && error.contains("the unwire is refused"),
+            "the pass ends with the unwire's error: {error}"
+        );
+        assert_eq!(bridge.unwire_calls().len(), 1, "Core was asked once");
+        let live = runtime.logical_peer_edges().await?;
+        assert!(
+            live.contains(&stale),
+            "the refused edge stays wired: {live:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let incomplete = reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::unified_runtime::types::ErrorEvent::ReconcileIncomplete { .. }
+                )
+            })
+            .count();
+        assert_eq!(incomplete, 0, "no incomplete edge reconcile is reported");
+        Ok(())
+    }
+
+    /// An edge with an end the roster stopped listing is not an edge the
+    /// topology withdrew: the pass was to take that member away. When Core
+    /// keeps the member and refuses the unwire, the whole roster's pass ends
+    /// with the unwire's error, as it did, though the edge's other end is
+    /// placed on a member host: the edge stays wired, and nothing is
+    /// reported as an incomplete edge reconcile.
+    #[tokio::test]
+    async fn a_whole_roster_pass_ends_on_the_refused_unwire_of_an_identity_it_dropped()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        bridge.unlist_with_complete_rosters();
+        let runtime = runtime_with(bridge.clone(), "restore-ends-on-a-dropped-identity")?;
+        let lead_rt = register_active_as(&runtime, &bridge, placed(&lead), 0).await?;
+        let member_rt = register_active(&runtime, &bridge, &member, 0).await?;
+        register_active(&runtime, &bridge, &peer_member, 0).await?;
+        bridge.land_wire(&lead_rt, &member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        // The whole roster lists all three, and the topology names the wire.
+        let wire = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let whole = [placed(&lead), spec(&member), spec(&peer_member)];
+        let named = NamedEdges(vec![wire.clone()]);
+        super::super::orchestrator::restore_roster(&runtime, &whole, &[], Some(&named), None, true)
+            .await?;
+        assert_eq!(bridge.unwire_calls().len(), 0, "the named wire stays");
+
+        // The roster stops listing the member. Core keeps its member, and
+        // refuses to take its wire away.
+        bridge.refuse_retirement_of(&member);
+        bridge.refuse_unwire(&lead_rt, &member_rt);
+        let reduced = [placed(&lead), spec(&peer_member)];
+        let none_named = NamedEdges(Vec::new());
+        let ended = super::super::orchestrator::restore_roster(
+            &runtime,
+            &reduced,
+            &[],
+            Some(&none_named),
+            None,
+            true,
+        )
+        .await;
+        let error = match ended {
+            Ok(answered) => {
+                return Err(format!(
+                    "the pass answered, with these identities unlisted: {:?}",
+                    answered.unlisted.keys().collect::<Vec<_>>()
+                )
+                .into());
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("bridge unwire_peer: ") && error.contains("the unwire is refused"),
+            "the pass ends with the unwire's error: {error}"
+        );
+        assert_eq!(bridge.unwire_calls().len(), 1, "Core was asked once");
+        let live = runtime.logical_peer_edges().await?;
+        assert!(live.contains(&wire), "the wire stays: {live:?}");
+
+        // No incomplete edge reconcile is reported for it.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let incomplete = reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::unified_runtime::types::ErrorEvent::ReconcileIncomplete { .. }
+                )
+            })
+            .count();
+        assert_eq!(incomplete, 0, "no incomplete edge reconcile is reported");
+        Ok(())
+    }
+
+    /// How many incomplete edge reconciles the hook was handed.
+    fn incomplete_reports(
+        reported: &Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>>,
+    ) -> usize {
+        reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::unified_runtime::types::ErrorEvent::ReconcileIncomplete { .. }
+                )
+            })
+            .count()
+    }
+
+    /// A restore pass in which Core refuses two unwires, one of an edge to a
+    /// placed agent and one of an edge between two local agents, ends, as it
+    /// did: one refused unwire of the first kind does not carry the pass past
+    /// one of the second. Both edges stay wired, and nothing is reported as
+    /// an incomplete edge reconcile.
+    #[tokio::test]
+    async fn a_restore_pass_ends_when_one_of_two_refused_unwires_is_between_local_agents()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        let runtime = runtime_with(bridge.clone(), "restore-ends-on-a-mixed-pass")?;
+        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let member_rt = register_active_as(&runtime, &bridge, placed(&member), 0).await?;
+        let peer_member_rt = register_active(&runtime, &bridge, &peer_member, 0).await?;
+        // Two wires the topology no longer names: one to the placed agent,
+        // one between the two local agents. Core refuses to take either
+        // away.
+        bridge.land_wire(&lead_rt, &member_rt);
+        bridge.land_wire(&lead_rt, &peer_member_rt);
+        bridge.refuse_unwire(&lead_rt, &member_rt);
+        bridge.refuse_unwire(&lead_rt, &peer_member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        let kept = ManagedPeerEdge::new(member.clone(), peer_member.clone())?;
+        let to_placed = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let between_local = ManagedPeerEdge::new(lead.clone(), peer_member.clone())?;
+        let topology = NamedEdges(vec![kept]);
+        let roster = [spec(&lead), placed(&member), spec(&peer_member)];
+        let ended =
+            super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None)
+                .await;
+        let error = match ended {
+            Ok(answered) => {
+                return Err(format!(
+                    "the pass answered, with these edges managed: {:?}",
+                    answered.managed_edges
+                )
+                .into());
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("bridge unwire_peer: ") && error.contains("the unwire is refused"),
+            "the pass ends with an unwire's error: {error}"
+        );
+        assert_eq!(bridge.unwire_calls().len(), 2, "Core was asked for both");
+        let live = runtime.logical_peer_edges().await?;
+        assert!(
+            live.contains(&to_placed),
+            "the refused edge to the placed agent stays wired: {live:?}"
+        );
+        assert!(
+            live.contains(&between_local),
+            "the refused edge between the local agents stays wired: {live:?}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            incomplete_reports(&reported),
+            0,
+            "no incomplete edge reconcile is reported"
+        );
+        Ok(())
+    }
+
+    /// The body of the two rows below: the roster lists two of three agents,
+    /// the third is served from its own row, and Core refuses the unwire of
+    /// an edge the topology no longer names between a local agent and a
+    /// placed one, one of them the agent served from its row. The pass goes
+    /// on: the edge stays wired, and the refusal is reported as that edge's
+    /// failed unwire.
+    async fn restore_goes_on_with_an_end_served_from_its_row(
+        instance: &str,
+        placed_end_from_its_row: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        let runtime = runtime_with(bridge.clone(), instance)?;
+        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let member_rt = register_active_as(&runtime, &bridge, placed(&member), 0).await?;
+        register_active(&runtime, &bridge, &peer_member, 0).await?;
+        bridge.land_wire(&lead_rt, &member_rt);
+        bridge.refuse_unwire(&lead_rt, &member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        // The withdrawn edge runs between the local lead and the placed
+        // member. One of the two is served from its row; the roster lists
+        // the other, and a third agent.
+        let (roster, from_rows) = if placed_end_from_its_row {
+            (vec![spec(&lead), spec(&peer_member)], vec![placed(&member)])
+        } else {
+            (vec![placed(&member), spec(&peer_member)], vec![spec(&lead)])
+        };
+        let kept = ManagedPeerEdge::new(lead.clone(), peer_member.clone())?;
+        let stale = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let topology = NamedEdges(vec![kept.clone()]);
+        let restored = super::super::orchestrator::restore_roster(
+            &runtime,
+            &roster,
+            &from_rows,
+            Some(&topology),
+            None,
+            false,
+        )
+        .await?;
+        assert_eq!(restored.managed_edges, vec![kept.clone()]);
+
+        let managed = runtime.managed_peer_edges_snapshot().await;
+        assert!(
+            managed.contains(&(kept.a().clone(), kept.b().clone())),
+            "the named edge is wired: {managed:?}"
+        );
+        let live = runtime.logical_peer_edges().await?;
+        assert!(
+            live.contains(&stale),
+            "the refused edge stays wired: {live:?}"
+        );
+        assert_eq!(bridge.unwire_calls().len(), 1, "Core was asked once");
+
+        // The refusal reaches the host as that edge's failed unwire.
+        let stale_edge = crate::unified_runtime::edge_types::DesiredPeerEdge::new(
+            lead.to_string(),
+            member.to_string(),
+        )?;
+        let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
+        let failed = loop {
+            let failed = reported
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find_map(|event| match event {
+                    crate::unified_runtime::types::ErrorEvent::ReconcileIncomplete {
+                        failed,
+                        ..
+                    } => Some(failed.clone()),
+                    _ => None,
+                });
+            if let Some(failed) = failed {
+                break failed;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("the refused unwire was not reported on the error hook".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].edge, stale_edge, "{failed:?}");
+        assert_eq!(failed[0].operation, "unwire", "{failed:?}");
+        Ok(())
+    }
+
+    /// An agent the runtime serves from its own row, which the roster does
+    /// not list, is an end the pass serves. Here it is the local end of the
+    /// withdrawn edge, and the placed end is the roster's: the pass goes on.
+    #[tokio::test]
+    async fn a_restore_pass_goes_on_when_the_local_end_of_a_refused_unwire_is_served_from_its_row()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        restore_goes_on_with_an_end_served_from_its_row("restore-past-a-local-row-end", false).await
+    }
+
+    /// The placement of an agent served from its own row counts as a roster
+    /// row's does. Here the placed end of the withdrawn edge is served from
+    /// its row, and the local end is the roster's: the pass goes on.
+    #[tokio::test]
+    async fn a_restore_pass_goes_on_when_the_placed_end_of_a_refused_unwire_is_served_from_its_row()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        restore_goes_on_with_an_end_served_from_its_row("restore-past-a-placed-row-end", true).await
+    }
+
+    /// What the other end of the refused edge is, beside the placed agent.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum OtherEnd {
+        Local,
+        Placed,
+        ExternallyBound,
+    }
+
+    /// `identity`'s roster row as the other end of the refused edge.
+    fn other_end_row(identity: &AgentIdentity, other_end: OtherEnd) -> DurableAgentSpec {
+        match other_end {
+            OtherEnd::Local => spec(identity),
+            OtherEnd::Placed => placed(identity),
+            OtherEnd::ExternallyBound => DurableAgentSpec {
+                backend: Some(meerkat_mob::MobBackendKind::External),
+                ..spec(identity)
+            },
+        }
+    }
+
+    /// The body of the four rows below: Core refuses the unwire of an edge
+    /// the topology no longer names, from a placed agent to a second agent
+    /// of the roster that is local, placed too, or bound to an external
+    /// runtime. Only the edge with a local end is passed over, whichever of
+    /// its two ends sorts first: a wire between two placed agents delivers
+    /// from host to host, an externally bound agent is no agent of the
+    /// gateway's own process, and the pass does not go on with a path the
+    /// topology took away.
+    async fn restore_with_a_refused_unwire_from_a_placed_agent(
+        instance: &str,
+        other_end: OtherEnd,
+        placed_end_sorts_first: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        let runtime = runtime_with(bridge.clone(), instance)?;
+        // The refused edge runs between the lead and the member, and the
+        // lead's name sorts first. One of the two is the placed agent; the
+        // other is the end the row varies.
+        let (lead_row, member_row) = if placed_end_sorts_first {
+            (placed(&lead), other_end_row(&member, other_end))
+        } else {
+            (other_end_row(&lead, other_end), placed(&member))
+        };
+        let lead_rt = register_active_as(&runtime, &bridge, lead_row.clone(), 0).await?;
+        let member_rt = register_active_as(&runtime, &bridge, member_row.clone(), 0).await?;
+        register_active(&runtime, &bridge, &peer_member, 0).await?;
+        bridge.land_wire(&lead_rt, &member_rt);
+        bridge.refuse_unwire(&lead_rt, &member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        let kept = ManagedPeerEdge::new(member.clone(), peer_member.clone())?;
+        let stale = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let topology = NamedEdges(vec![kept]);
+        let roster = [lead_row, member_row, spec(&peer_member)];
+        let ended =
+            super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None)
+                .await;
+        assert_eq!(bridge.unwire_calls().len(), 1, "Core was asked once");
+        let live = runtime.logical_peer_edges().await?;
+        assert!(
+            live.contains(&stale),
+            "the refused edge stays wired: {live:?}"
+        );
+
+        if matches!(other_end, OtherEnd::Placed | OtherEnd::ExternallyBound) {
+            let error = match ended {
+                Ok(answered) => {
+                    return Err(format!(
+                        "the pass answered, with these edges managed: {:?}",
+                        answered.managed_edges
+                    )
+                    .into());
+                }
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                error.contains("bridge unwire_peer: ") && error.contains("the unwire is refused"),
+                "the pass ends with the unwire's error: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                incomplete_reports(&reported),
+                0,
+                "no incomplete edge reconcile is reported"
+            );
+        } else {
+            ended?;
+            let deadline = tokio::time::Instant::now() + ADMISSION_WAIT;
+            while incomplete_reports(&reported) == 0 {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("the refused unwire was not reported on the error hook".into());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(incomplete_reports(&reported), 1);
+        }
+        Ok(())
+    }
+
+    /// A refused unwire of a withdrawn edge between two placed agents ends
+    /// the restore pass, as it did.
+    #[tokio::test]
+    async fn a_restore_pass_ends_on_the_refused_unwire_of_a_withdrawn_edge_between_two_placed_agents()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        restore_with_a_refused_unwire_from_a_placed_agent(
+            "restore-ends-on-two-placed-ends",
+            OtherEnd::Placed,
+            false,
+        )
+        .await
+    }
+
+    /// A refused unwire of a withdrawn edge between a placed agent and one
+    /// bound to an external runtime ends the restore pass, as it did: the
+    /// externally bound agent is no local agent of the gateway.
+    #[tokio::test]
+    async fn a_restore_pass_ends_on_the_refused_unwire_of_a_withdrawn_edge_to_an_externally_bound_agent()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        restore_with_a_refused_unwire_from_a_placed_agent(
+            "restore-ends-on-an-external-end",
+            OtherEnd::ExternallyBound,
+            false,
+        )
+        .await
+    }
+
+    /// The control of the two rows above: the same pass goes on when the
+    /// other end of the refused edge is a local agent.
+    #[tokio::test]
+    async fn a_restore_pass_goes_on_when_the_other_end_of_that_refused_unwire_is_local()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        restore_with_a_refused_unwire_from_a_placed_agent(
+            "restore-past-one-placed-end",
+            OtherEnd::Local,
+            false,
+        )
+        .await
+    }
+
+    /// The pass goes on in the other order of the edge's ends too: here the
+    /// placed agent's name sorts first and the local agent's second.
+    #[tokio::test]
+    async fn a_restore_pass_goes_on_when_the_placed_end_of_that_refused_unwire_sorts_first()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        restore_with_a_refused_unwire_from_a_placed_agent(
+            "restore-past-a-placed-end-first",
+            OtherEnd::Local,
+            true,
+        )
+        .await
+    }
+
+    /// The managed-edge reconcile itself still fails on an unwire Core
+    /// refuses, with the unwire's error, whatever the edge: only a roster's
+    /// pass goes on past one.
+    #[tokio::test]
+    async fn a_managed_edge_reconcile_still_fails_on_a_refused_unwire()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        let runtime = runtime_with(bridge.clone(), "reconcile-fails-on-a-refused-unwire")?;
+        runtime.set_identity_edge_ownership(IdentityEdgeOwnership::TopologyProvider);
+        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let member_rt = register_active_as(&runtime, &bridge, placed(&member), 0).await?;
+        register_active(&runtime, &bridge, &peer_member, 0).await?;
+        bridge.land_wire(&lead_rt, &member_rt);
+        bridge.refuse_unwire(&lead_rt, &member_rt);
+
+        let kept = ManagedPeerEdge::new(member.clone(), peer_member.clone())?;
+        let stale = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        match runtime
+            .reconcile_managed_peer_edges(std::slice::from_ref(&kept))
+            .await
+        {
+            Err(IdentityRuntimeError::Internal(error)) => assert!(
+                error.contains("bridge unwire_peer: ") && error.contains("the unwire is refused"),
+                "the reconcile fails with the unwire's error: {error}"
+            ),
+            other => return Err(format!("expected the unwire's error, got {other:?}").into()),
+        }
+        assert_eq!(bridge.unwire_calls().len(), 1, "Core was asked once");
+        let live = runtime.logical_peer_edges().await?;
+        assert!(
+            live.contains(&stale),
+            "the refused edge stays wired: {live:?}"
+        );
+        Ok(())
+    }
+
+    /// An unwire that does not answer within its bound still ends the
+    /// restore pass, as it did, though its edge is one the topology no
+    /// longer names between a local agent and a placed agent of the roster:
+    /// only an unwire Core refuses is passed over. The pass ends with the
+    /// typed time-out, the edge stays wired and is recorded unsettled, and
+    /// nothing is reported as an incomplete edge reconcile.
+    #[tokio::test(start_paused = true)]
+    async fn a_restore_pass_ends_on_the_timed_out_unwire_of_a_withdrawn_edge_to_a_placed_agent()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let lead = AgentIdentity::parse("identity:lead-1")?;
+        let member = AgentIdentity::parse("identity:member-1")?;
+        let peer_member = AgentIdentity::parse("identity:member-2")?;
+        let (_open_gate, gate) = watch::channel(false);
+        let bridge = Arc::new(WedgeableTopologyBridge::new(gate));
+        let runtime = runtime_with(bridge.clone(), "restore-ends-on-a-timed-out-unwire")?;
+        let lead_rt = register_active(&runtime, &bridge, &lead, 0).await?;
+        let member_rt = register_active_as(&runtime, &bridge, placed(&member), 0).await?;
+        register_active(&runtime, &bridge, &peer_member, 0).await?;
+        // The unwire of the withdrawn edge never answers.
+        bridge.land_wire(&lead_rt, &member_rt);
+        bridge.wedge_unwire(&lead_rt, &member_rt);
+        let reported: Arc<StdTestMutex<Vec<crate::unified_runtime::types::ErrorEvent>>> =
+            Arc::new(StdTestMutex::new(Vec::new()));
+        runtime.set_error_hook(Some(keeping_reported(&reported)));
+
+        let kept = ManagedPeerEdge::new(member.clone(), peer_member.clone())?;
+        let stale = ManagedPeerEdge::new(lead.clone(), member.clone())?;
+        let topology = NamedEdges(vec![kept]);
+        let roster = [spec(&lead), placed(&member), spec(&peer_member)];
+        match super::super::orchestrator::restore_flow(&runtime, &roster, Some(&topology), None)
+            .await
+        {
+            Err(IdentityRuntimeError::PeerWiringTimedOut { operation, waited }) => {
+                assert_eq!(operation, "unwire_peer");
+                assert_eq!(waited, PEER_WIRING_CALL_BUDGET);
+            }
+            Err(other) => return Err(format!("expected a timed-out unwire, got {other}").into()),
+            Ok(answered) => {
+                return Err(format!(
+                    "the pass answered, with these edges managed: {:?}",
+                    answered.managed_edges
+                )
+                .into());
+            }
+        }
+        assert_eq!(bridge.unwire_calls().len(), 1, "Core was asked once");
+        let live = runtime.logical_peer_edges().await?;
+        assert!(live.contains(&stale), "the edge stays wired: {live:?}");
+        assert!(
+            runtime
+                .unsettled_peer_wiring_snapshot()
+                .await
+                .contains(&(stale.a().clone(), stale.b().clone())),
+            "the timed-out edge's fate is recorded as unknown"
+        );
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            incomplete_reports(&reported),
+            0,
+            "no incomplete edge reconcile is reported"
+        );
         Ok(())
     }
 
@@ -22735,6 +24768,32 @@ mod wake_refusal_classifier_tests {
 
     fn keeper() -> Result<AgentIdentity, Box<dyn std::error::Error>> {
         Ok(AgentIdentity::parse("keeper")?)
+    }
+
+    #[test]
+    fn unavailable_model_is_a_preflight_refusal_on_both_admission_paths() {
+        let member = keeper().expect("identity");
+        let ingress = BridgeError::from(BridgeAdmissionError::ImageCapabilityUnavailable);
+        let receipt = BridgeAdmissionError::from(BridgeError::ImageCapabilityUnavailable);
+        for error in [
+            ingress_phase_error(&member, ingress),
+            admission_phase_error(&member, receipt),
+        ] {
+            assert!(error.clears_on_its_own());
+            let response = crate::rpc::identity_json_rpc_error(&error);
+            assert_eq!(response.code, -32000);
+            assert_eq!(
+                response.data,
+                Some(serde_json::json!({
+                    "kind":"image_capability_unavailable", "retryable":true, "submitted":false
+                }))
+            );
+        }
+        // A diagnostic that resembles this error carries no such evidence.
+        let message = BridgeAdmissionError::ImageCapabilityUnavailable.to_string();
+        let unknown = admission_phase_error(&member, BridgeAdmissionError::Mob(message));
+        assert!(!unknown.clears_on_its_own());
+        assert!(unknown.structured_data().is_none());
     }
 
     fn rejected(kind: ResumeRejectionKind) -> BridgeError {

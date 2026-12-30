@@ -1,4 +1,5 @@
 import {
+  type IdentityStatusRow,
   normalizeIdentityStatusRow,
   normalizeResponsePhase,
   normalizeSidebarWatchFields,
@@ -132,6 +133,12 @@ function sideChatAudienceField(value: unknown): Pick<ConsoleAgent, "side_chat_au
     : {};
 }
 
+// A parked session is dormant on the wire. Carry its typed hold to every
+// roster surface, keeping the operator commands on the inspection record.
+function rosterState(row: IdentityStatusRow): string {
+  return row.session_repair ? "needs_repair" : row.state;
+}
+
 export function normalizeAgents(
   experience: ConsoleExperience | null,
   modules: unknown[]
@@ -198,7 +205,7 @@ export function normalizeAgents(
             ? { role: String(entry.role) }
             : {}),
         ...(statusRow?.state !== undefined
-          ? { state: statusRow.state }
+          ? { state: rosterState(statusRow) }
           : entry.state !== undefined
             ? { state: String(entry.state) }
             : {}),
@@ -212,6 +219,8 @@ export function normalizeAgents(
           : entry.labels !== undefined
             ? { labels: entry.labels as Record<string, string> }
             : {}),
+        ...(typeof entry.presentation_group === "string" && entry.presentation_group.trim()
+          ? { presentation_group: entry.presentation_group } : {}),
         ...(entry.group !== undefined && { group: String(entry.group) }),
         ...(entry.subgroup !== undefined && { subgroup: String(entry.subgroup) }),
         ...(entry.addressable !== undefined
@@ -249,7 +258,7 @@ export function normalizeAgents(
         label: String(statusRow.display_name || statusRow.identity),
         kind: String(statusRow.role || "identity"),
         ...(statusRow.role !== undefined ? { role: statusRow.role } : {}),
-        state: statusRow.state,
+        state: rosterState(statusRow),
         addressability: statusRow.addressability,
         ...(statusRow.generation !== undefined ? { generation: statusRow.generation } : {}),
         ...(statusRow.progress !== undefined ? { progress: statusRow.progress } : {}),
@@ -285,7 +294,7 @@ export function normalizeAgents(
         label: String(statusRow?.display_name || identity || "unknown"),
         kind: String(statusRow?.role || "identity"),
         ...(statusRow?.role !== undefined ? { role: statusRow.role } : {}),
-        ...(statusRow?.state !== undefined ? { state: statusRow.state } : {}),
+        ...(statusRow?.state !== undefined ? { state: rosterState(statusRow) } : {}),
         ...(statusRow?.addressability ? { addressability: statusRow.addressability } : {}),
         ...(statusRow?.generation !== undefined ? { generation: statusRow.generation } : {}),
         ...(statusRow?.progress !== undefined ? { progress: statusRow.progress } : {}),

@@ -1,5 +1,8 @@
 import { useId, type ChangeEvent, type ComponentPropsWithRef, type ReactNode } from "react";
 
+import { useOverflowStrip } from "./overflow-strip";
+import { StripSteps } from "./strip-steps";
+import { Count } from "./chip";
 import { cx } from "./cx";
 import { KitGlyph, type KitGlyphName } from "./glyphs";
 
@@ -80,6 +83,19 @@ export interface SelectOption {
   disabled?: boolean;
 }
 
+// Keep a short final word or identifier visible when several names
+// begin alike. The native control and its menu keep the complete text.
+function selectionWithSuffix(value: string) {
+  const characters = Array.from(value);
+  if (characters.length <= 12) return null;
+  const end = value.match(/[\s/._-]\S.{0,7}$/u)?.[0] ?? characters.slice(-6).join("");
+  return (
+    <span className="cc-select__text" aria-hidden="true">
+      <span>{value.slice(0, -end.length)}</span><span>{end}</span>
+    </span>
+  );
+}
+
 /** A styled native select with a visible (or visually hidden) label and the
  * kit chevron. The native element keeps keyboard and assistive behaviour.
  * `variant="chip"` is the quiet scope chip next to a panel title (A3.1):
@@ -93,6 +109,7 @@ export function SelectField({
   variant = "field",
   className,
   selectClassName,
+  preserveSuffix,
   testId,
   ariaLabel,
   ...rest
@@ -104,11 +121,14 @@ export function SelectField({
   onChange: (value: string, event: ChangeEvent<HTMLSelectElement>) => void;
   variant?: "field" | "chip";
   selectClassName?: string;
+  /** Truncate long names in the middle when the field is too narrow. */
+  preserveSuffix?: boolean;
   testId?: string;
   /** Accessible name when it must differ from the visible label. */
   ariaLabel?: string;
 }) {
   const id = useId();
+  const selected = preserveSuffix ? options.find(option => option.value === value)?.label : undefined;
   return (
     <div className={cx("cc-field", variant === "chip" && "cc-field--chip", className)}>
       <label htmlFor={id} className={showLabel ? "cc-field__label" : "cc-visually-hidden"}>
@@ -122,6 +142,7 @@ export function SelectField({
           onChange={(event) => onChange(event.target.value, event)}
           data-testid={testId}
           aria-label={ariaLabel}
+          title={selected}
           {...rest}
         >
           {options.map((option) => (
@@ -130,6 +151,7 @@ export function SelectField({
             </option>
           ))}
         </select>
+        {selected ? selectionWithSuffix(selected) : null}
         <KitGlyph name="chevron" className="cc-select__chevron" />
       </span>
     </div>
@@ -154,10 +176,13 @@ export function SegmentedControl<Id extends string>({
   value,
   onChange,
   ariaLabel,
+  scrollable,
   className,
   testId,
 }: {
   options: ReadonlyArray<SegmentOption<Id>>;
+  /** Keep full labels and allow a long set of segments to scroll horizontally. */
+  scrollable?: boolean;
   value: Id;
   // NoInfer: the id type comes from value and options, so a state setter
   // (which also accepts an updater function) can be passed directly.
@@ -166,8 +191,9 @@ export function SegmentedControl<Id extends string>({
   className?: string;
   testId?: string;
 }) {
-  return (
-    <div className={cx("cc-seg", className)} role="group" aria-label={ariaLabel} data-testid={testId}>
+  const strip = useOverflowStrip<HTMLDivElement>(scrollable ? options.length : 0, value, '[aria-pressed="true"]');
+  const control = (
+    <div className={cx("cc-seg", scrollable && "cc-seg--scroll", className)} {...(scrollable ? strip : {})} role="group" aria-label={ariaLabel} data-testid={testId}>
       {options.map((option) => {
         const pressed = option.id === value;
         return (
@@ -195,7 +221,7 @@ export function SegmentedControl<Id extends string>({
             {option.count !== null && option.count !== undefined && option.count !== "" ? (
               <>
                 {" "}
-                <span className="cc-count">{option.count}</span>
+                <Count value={option.count} />
               </>
             ) : null}
           </button>
@@ -203,4 +229,10 @@ export function SegmentedControl<Id extends string>({
       })}
     </div>
   );
+  return scrollable ? (
+    <div className="cc-strip cc-strip--segments">
+      {control}
+      <StripSteps strip={strip} kind="filters" />
+    </div>
+  ) : control;
 }

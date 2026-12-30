@@ -26,11 +26,11 @@ Mob lifecycle events are displayed only as diagnostics, never as response proof.
 
 ## Mob Architecture
 ```
-User prompt -> lead-1 (claude-opus-5-5)
+User prompt -> lead-1 (claude-opus-5-6)
                    |
                    | explicit wire
                    v
-              worker-1 (claude-sonnet-5-5)
+              worker-1 (claude-sonnet-5-6)
 ```
 
 ## Run

@@ -235,6 +235,84 @@ struct PersistedCompletionFeedRetention {
     dropped_count: u64,
 }
 
+/// Why a reload cannot keep the operation it was asked to keep
+/// ([`crate::RuntimeDriverError::ReloadOperationNotKept`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReloadOperationRefusal {
+    /// The operation has ended: the stored row, or the record the replaced
+    /// registration handed over, holds it past its running state.
+    Ended,
+    /// What stands under the operation's id is of another kind or source
+    /// than the reload was asked to keep.
+    AnotherKindOrSource,
+    /// The operation's spec belongs to a different owner session.
+    AnotherOwner,
+    /// The stored row carries another epoch than the registration the
+    /// reload replaces: another registration began it.
+    AnotherEpoch,
+}
+
+impl std::fmt::Display for ReloadOperationRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Ended => "the operation has ended",
+            Self::AnotherKindOrSource => "what stands under its id is of another kind or source",
+            Self::AnotherOwner => "the operation belongs to another owner session",
+            Self::AnotherEpoch => {
+                "the stored row is of another epoch than the registration the reload replaces"
+            }
+        })
+    }
+}
+
+impl ReloadOperationRefusal {
+    /// The refusal's token for structured data: `ended`,
+    /// `another_kind_or_source`, `another_owner` or `another_epoch`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ended => "ended",
+            Self::AnotherKindOrSource => "another_kind_or_source",
+            Self::AnotherOwner => "another_owner",
+            Self::AnotherEpoch => "another_epoch",
+        }
+    }
+}
+
+/// Why a registry was not recovered with the operation a reload was asked
+/// to keep.
+#[derive(Debug)]
+pub(crate) enum OperationRetentionError {
+    /// The reload cannot keep the operation. Nothing was recovered.
+    Refused {
+        operation_id: OperationId,
+        refusal: ReloadOperationRefusal,
+    },
+    /// The recovery itself failed.
+    Lifecycle(OpsLifecycleError),
+}
+
+impl std::fmt::Display for OperationRetentionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused {
+                operation_id,
+                refusal,
+            } => write!(f, "cannot keep operation {operation_id}: {refusal}"),
+            Self::Lifecycle(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// What a recovery answers when the operation it was asked to keep is not
+/// held where it must be: by the stored row, or by the sealed snapshot the
+/// replaced registration handed over.
+fn preservation_request_matched_nothing(operation_id: &OperationId) -> OpsLifecycleError {
+    OpsLifecycleError::Internal(format!(
+        "ReloadRequired preservation request did not match exact durable operation {operation_id}"
+    ))
+}
+
 /// Which operations a stored snapshot holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoredForm {
@@ -689,7 +767,10 @@ struct ShellState {
     feed_buffer: Arc<FeedBuffer>,
     /// Persistence channel for durable snapshot writes (set via `set_persistence_channel`).
     persist_tx: Option<crate::tokio::sync::mpsc::UnboundedSender<OpsLifecyclePersistenceRequest>>,
-    /// Terminal unregister permanently fences any later channel replacement.
+    /// The registration that owned this registry is no longer the session's:
+    /// an unregister retired it, or a discard or an exact removal sealed it.
+    /// Final. No persistence channel is wired afterwards, and no holder's
+    /// change of an operation is admitted ([`ShellState::admit_change`]).
     persistence_sealed: bool,
     /// Epoch ID for persistence snapshots.
     persist_epoch_id: Option<meerkat_core::RuntimeEpochId>,
@@ -701,6 +782,11 @@ struct ShellState {
     /// the shell admission door so detached callbacks that retained an Arc to
     /// the registry cannot create or mutate operations after unregister.
     owner_retired: bool,
+    /// An exact, idle member registration is being closed for a build
+    /// edit. The unregister worker owns the strong reference. Dropping
+    /// an uncommitted close reopens holder admission without an await.
+    build_close: std::sync::Weak<()>,
+    operation_ends: crate::tokio::sync::watch::Sender<()>,
     /// Quiescence counter of the session entry that owns this registry (a
     /// private one until [`RuntimeOpsLifecycleRegistry::bind_session_quiescence_counter`]
     /// hands the entry's over, and for a registry no session owns).
@@ -708,6 +794,19 @@ struct ShellState {
     /// authority's, so a change of this registry's authority bumps it twice,
     /// before and after.
     quiescence: crate::session_quiescence::SessionQuiescenceCounter,
+}
+
+/// Who asks the registry for a change of an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangeBy {
+    /// A caller that holds the registry: a tool, a delivery, a callback of
+    /// work the session started. Admitted only while the owner's admission
+    /// is open.
+    Holder,
+    /// The owner's own teardown, which ends what the registry still holds
+    /// live. Admitted until the owner is retired: the registration of a
+    /// sealed registry can still be unregistered.
+    OwnerTeardown,
 }
 
 /// Wrapper around the DSL authority that provides `Debug` output.
@@ -775,12 +874,46 @@ impl ShellState {
             persist_epoch_id: None,
             persist_cursor_state: None,
             owner_retired: false,
+            build_close: std::sync::Weak::new(),
+            operation_ends: crate::tokio::sync::watch::channel(()).0,
             quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
         }
     }
 
     fn ensure_owner_active(&self) -> Result<(), OpsLifecycleError> {
         if self.owner_retired {
+            Err(OpsLifecycleError::OwnerRetired)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// The door of every change of an operation: a registration, a
+    /// transition, a rollback.
+    ///
+    /// A holder's change is admitted only while the owner's admission is
+    /// open. A registry whose owner is retired refuses it, and so does a
+    /// sealed one: its registration left the session without an unregister,
+    /// the stored row is the authority, and a change applied here would be
+    /// answered `Ok` to a caller while nobody reads it and nothing stores
+    /// it. Both answer [`OpsLifecycleError::OwnerRetired`];
+    /// [`OpsLifecycleRegistry::owner_admission`] tells the two apart.
+    ///
+    /// What is not a change of an operation keeps
+    /// [`Self::ensure_owner_active`]: reads, a wait for ends, the collection
+    /// of ended operations, the completion cursors and the starter-job
+    /// facts, none of which a sealed registry stores.
+    fn admit_change(&self, by: ChangeBy) -> Result<(), OpsLifecycleError> {
+        if by == ChangeBy::Holder && self.build_close.strong_count() > 0 {
+            return Err(OpsLifecycleError::Unsupported(
+                "this registration is closing for a member build update".to_owned(),
+            ));
+        }
+        let closed = match by {
+            ChangeBy::Holder => self.owner_retired || self.persistence_sealed,
+            ChangeBy::OwnerTeardown => self.owner_retired,
+        };
+        if closed {
             Err(OpsLifecycleError::OwnerRetired)
         } else {
             Ok(())
@@ -1273,6 +1406,8 @@ impl ShellState {
         })?;
         let kind = self.require_kind(id)?;
 
+        // The end is durable. The watch only prompts another gated check.
+        self.operation_ends.send_replace(());
         // Notify watchers and mark completion timestamp.
         if let Some(shell) = self.records.get_mut(id) {
             shell.notify_watchers(&outcome);
@@ -1771,6 +1906,21 @@ impl ShellState {
             return Ok(WaitAllAuthorityPlan::AlreadySatisfied(satisfied));
         }
         Ok(WaitAllAuthorityPlan::ActivateBarrier)
+    }
+
+    /// Exactly what owner teardown could terminalize, except the running
+    /// member's own seat. A provisioning or retiring seat is still work.
+    fn holds_member_operations(&self, session: &SessionId) -> Result<bool, OpsLifecycleError> {
+        let own = OperationSource::session_child(session.clone());
+        for (id, status) in self.owner_termination_targets()? {
+            if status != OperationStatus::Running
+                || self.require_kind(&id)? != OperationKind::MobMemberChild
+                || self.operation_source(&id)?.as_ref() != Some(&own)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn owner_termination_targets(
@@ -2684,6 +2834,36 @@ impl std::ops::DerefMut for StateWrite<'_> {
     }
 }
 
+/// Holds the sealed registry's write lock until the replacement is published.
+/// An aborted start or a rejected transition restores the entire prior set
+/// before a holder can read any of the staged records.
+#[must_use]
+pub(crate) struct PendingOwnerReloadRecords<'a> {
+    state: StateWrite<'a>,
+    previous: Option<mm_dsl::MeerkatMachineAuthoritySnapshot>,
+    left: Vec<OperationId>,
+}
+
+impl PendingOwnerReloadRecords<'_> {
+    pub(crate) fn commit(mut self) {
+        self.previous = None;
+        if !self.left.is_empty() {
+            tracing::info!(
+                operations = ?self.left,
+                "a reload left operations behind: the registration it put in place does not hold them"
+            );
+        }
+    }
+}
+
+impl Drop for PendingOwnerReloadRecords<'_> {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            self.state.restore_authority(previous);
+        }
+    }
+}
+
 /// The ledgers of job end delivery installed on a registry, one per record
 /// scope, in the order their scopes were first installed: handles to the
 /// owners of the durable job records, not facts of this registry. The facts
@@ -2854,6 +3034,8 @@ impl RuntimeOpsLifecycleRegistry {
                 persist_epoch_id: None,
                 persist_cursor_state: None,
                 owner_retired: false,
+                build_close: std::sync::Weak::new(),
+                operation_ends: crate::tokio::sync::watch::channel(()).0,
                 quiescence: crate::session_quiescence::SessionQuiescenceCounter::new(),
             })),
             writer_turn: std::sync::Mutex::new(()),
@@ -2941,6 +3123,41 @@ impl RuntimeOpsLifecycleRegistry {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.quiescence = counter;
+    }
+
+    /// Read the generated operation authorities without changing this
+    /// registration. The actual close repeats the check under the fence.
+    pub fn holds_member_operations(&self, session: &SessionId) -> Result<bool, OpsLifecycleError> {
+        self.read_state()?.holds_member_operations(session)
+    }
+
+    /// A durable end, including that of a detached wait, can unblock an
+    /// edit after the last run has already settled.
+    pub fn subscribe_operation_ends(
+        &self,
+    ) -> Result<crate::tokio::sync::watch::Receiver<()>, OpsLifecycleError> {
+        Ok(self.read_state()?.operation_ends.subscribe())
+    }
+
+    /// Called under the registration and session mutation gates, after the
+    /// last run and every admitted input have settled. Hold the same lock
+    /// that admits RegisterOp. Only the mechanical admission fence changes,
+    /// so this never waits for a writer's store acknowledgement. An end
+    /// pending persistence is still visible as open until its commit.
+    pub(crate) fn fence_member_operations(
+        &self,
+        session: &SessionId,
+    ) -> Result<Option<Arc<()>>, OpsLifecycleError> {
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| OpsLifecycleError::Internal("ops lifecycle registry poisoned".into()))?;
+        if state.build_close.strong_count() > 0 || state.holds_member_operations(session)? {
+            return Ok(None);
+        }
+        let fence = Arc::new(());
+        state.build_close = Arc::downgrade(&fence);
+        Ok(Some(fence))
     }
 
     /// The open operations and the standing member operations of this
@@ -3103,9 +3320,39 @@ impl RuntimeOpsLifecycleRegistry {
     /// producer lets the machine join the exact persistence worker before a
     /// replacement registration is admitted. `owner_retired` stays false:
     /// callbacks that retained the old Arc may still read its operation
-    /// identity, while persistence sealing prevents them from publishing that
-    /// uncertain image. The recovered successor owns canonical terminalization.
+    /// identity, while the seal refuses every change they would make of an
+    /// operation ([`ShellState::admit_change`]) and prevents them from
+    /// publishing that uncertain image. The recovered successor owns
+    /// canonical terminalization.
     pub(crate) fn seal_owner_for_reload_required_discard(&self) -> Result<(), OpsLifecycleError> {
+        self.seal_owner()
+    }
+
+    /// Seal the registry of a registration that is removed from its session
+    /// without an unregister: the one a predecessor settlement published for
+    /// its drain, and the one an archive recovered.
+    ///
+    /// The removal writes nothing and ends no operation, so the stored row
+    /// stays the authority and whichever registration the session has next
+    /// recovers from it. A caller that was handed this registry before the
+    /// removal (a job's delivery is, when it is routed) keeps it afterwards.
+    /// From the seal on it reads the operations as the registration left
+    /// them, is refused every change, and can store nothing: the producer
+    /// is taken here, so the machine can join the registration's persistence
+    /// worker before a successor registers.
+    pub(crate) fn seal_owner_for_registration_removal(&self) -> Result<(), OpsLifecycleError> {
+        self.seal_owner()
+    }
+
+    /// Close the persistence producer and the door of every holder's change.
+    ///
+    /// The seal takes the writers' turn, so it waits for a write in flight:
+    /// a change that reached the registry before the seal is a change of the
+    /// session's own registration and stands as written. No snapshot is
+    /// queued behind it, because each writer waits for its own store answer
+    /// inside its turn. Dropping the producer therefore ends the persistence
+    /// worker's loop with nothing left to write.
+    fn seal_owner(&self) -> Result<(), OpsLifecycleError> {
         let closed_sender = {
             let mut state = self.write_state()?;
             state.persistence_sealed = true;
@@ -3125,9 +3372,69 @@ impl RuntimeOpsLifecycleRegistry {
         self.seal_owner_for_reload_required_discard()
     }
 
-    /// Reopen persistence only for a registry reconstructed from durable
-    /// authority during an exact ReloadRequired cold replacement. No ordinary
-    /// sealed or retired registry can cross this boundary.
+    /// Stage, on this registry, the operations that the reload of its
+    /// owner's registration leaves behind: each operation that has not ended
+    /// here and that `successor`, the registry of the registration the
+    /// reload puts in this one's place, does not hold.
+    ///
+    /// The reload's worker calls this where it publishes the successor,
+    /// under the same hold of the sessions, so whoever can read the
+    /// successor's registration can read the record
+    /// ([`OpsLifecycleRegistry::operation_left_at_owner_reload`]). This
+    /// registry is sealed by then. The record is no change of an operation:
+    /// it ends none, and nothing stores it. Which operations have not ended
+    /// is the machine's word (`ClassifyOperationTerminality`), and the
+    /// machine takes the record only for an operation it holds not ended
+    /// and keeps the set (`op_left_at_owner_reload`).
+    ///
+    /// An operation the successor holds, running or ended, is not recorded:
+    /// it stands there, and its holder follows the successor.
+    pub(crate) fn prepare_operations_left_at_owner_reload(
+        &self,
+        successor: &RuntimeOpsLifecycleRegistry,
+    ) -> Result<PendingOwnerReloadRecords<'_>, OpsLifecycleError> {
+        let held_by_successor = successor.read_state()?.operation_ids()?;
+        let state = self.write_state()?;
+        let left: Vec<OperationId> = state
+            .owner_termination_targets()?
+            .into_iter()
+            .map(|(id, _status)| id)
+            .filter(|id| !held_by_successor.contains(id))
+            .collect();
+        let mut pending = PendingOwnerReloadRecords {
+            previous: (!left.is_empty()).then(|| state.dsl.0.snapshot()),
+            state,
+            left,
+        };
+        for id in &pending.left {
+            pending.state.dsl_apply(
+                mm_dsl::MeerkatMachineInput::RecordOperationLeftAtOwnerReload {
+                    operation_id: mm_dsl::OperationId::from_domain(id).0,
+                },
+                "RecordOperationLeftAtOwnerReload",
+            )?;
+        }
+        Ok(pending)
+    }
+
+    /// Test-support entry to the record a reload leaves on the registry of
+    /// the registration it replaces, for consumers that must observe a
+    /// registry whose operation was left without driving a full reload.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_operations_left_at_owner_reload_for_test(
+        &self,
+        successor: &RuntimeOpsLifecycleRegistry,
+    ) -> Result<(), OpsLifecycleError> {
+        self.prepare_operations_left_at_owner_reload(successor)?
+            .commit();
+        Ok(())
+    }
+
+    /// Open persistence for a registry reconstructed from durable authority
+    /// by a mechanical registration: an exact ReloadRequired cold
+    /// replacement, an archive's recovery, a predecessor settlement. No
+    /// sealed or retired registry can cross this boundary: a seal is final,
+    /// and what follows it is a registry recovered anew from the stored row.
     pub(crate) fn install_recovered_persistence_channel(
         &self,
         tx: crate::tokio::sync::mpsc::UnboundedSender<OpsLifecyclePersistenceRequest>,
@@ -3135,13 +3442,13 @@ impl RuntimeOpsLifecycleRegistry {
         cursor_state: Arc<meerkat_core::EpochCursorState>,
     ) -> Result<(), OpsLifecycleError> {
         let mut state = self.write_state()?;
-        if state.owner_retired || state.persist_tx.is_some() {
+        if state.owner_retired || state.persistence_sealed || state.persist_tx.is_some() {
             return Err(OpsLifecycleError::Internal(
-                "recovered operation registry is already retired or has a persistence owner"
+                "recovered operation registry is already retired, sealed, or has a persistence \
+                 owner"
                     .to_string(),
             ));
         }
-        state.persistence_sealed = false;
         state.persist_tx = Some(tx);
         state.persist_epoch_id = Some(epoch_id);
         state.persist_cursor_state = Some(cursor_state);
@@ -3164,11 +3471,106 @@ impl RuntimeOpsLifecycleRegistry {
     /// replacement. Ordinary cold startup continues to apply the generated
     /// discard classification. The explicit expectation must match the exact
     /// persisted identity, kind, and source before the record is retained.
+    ///
+    /// `snapshot` is the stored operations row. Without `handed` it is the
+    /// sealed snapshot of the registration the reload replaces, which that
+    /// registration wrote, and the operation is kept as the row holds it.
+    ///
+    /// `handed` is that sealed snapshot when it was not stored: the store
+    /// refuses the replaced registration's handle, so nothing of it is
+    /// written. The kept operation then crosses as the replaced registration
+    /// held it: its record there is taken onto the stored row, in place of
+    /// the row's own when the row holds the operation too (a row written
+    /// while the operation was provisioning does not take a started
+    /// operation back). Nothing else of the handed snapshot is recovered.
+    /// What the store holds stands against it: the record is taken only onto
+    /// a row of the replaced registration's own epoch, never over an end the
+    /// row holds, and never over another operation under its id.
+    ///
+    /// Check the owner session, kind, source and live status in both
+    /// records before replacing either. A mismatch or a different stored
+    /// epoch yields a typed [`ReloadOperationRefusal`]. An operation the
+    /// replaced registration does not hold matches nothing, whether its
+    /// snapshot was stored or handed over.
     pub(crate) fn from_recovered_preserving_operation(
-        snapshot: PersistedOpsSnapshot,
+        mut snapshot: PersistedOpsSnapshot,
+        owner_session_id: &SessionId,
         preservation: &meerkat_core::OperationRetentionRequest,
-    ) -> Result<Self, OpsLifecycleError> {
+        handed: Option<&PersistedOpsSnapshot>,
+    ) -> Result<Self, OperationRetentionError> {
+        let operation_id = preservation.operation_id();
+        let refused = |refusal| OperationRetentionError::Refused {
+            operation_id: operation_id.clone(),
+            refusal,
+        };
+        // Whether the reload can keep `record`: it is the operation asked
+        // for, and it has not ended.
+        // Check both copies before the handoff overwrites the durable
+        // spec. The canonical operation carries kind and source, but only
+        // the spec identifies the session that owns it.
+        let keepable = |record: &OperationCanonicalState, spec: &OperationSpec| {
+            if &spec.owner_session_id != owner_session_id {
+                return Err(refused(ReloadOperationRefusal::AnotherOwner));
+            }
+            if &spec.id != operation_id {
+                return Err(OperationRetentionError::Lifecycle(
+                    preservation_request_matched_nothing(operation_id),
+                ));
+            }
+            if spec.kind != record.kind
+                || spec.operation_source != record.operation_source
+                || record.kind != preservation.expected_kind()
+                || record.operation_source.as_ref() != Some(preservation.expected_source())
+            {
+                return Err(refused(ReloadOperationRefusal::AnotherKindOrSource));
+            }
+            if !matches!(
+                record.status,
+                OperationStatus::Provisioning | OperationStatus::Running
+            ) || record.terminal_outcome.is_some()
+                || record.completion_sequence.is_some()
+            {
+                return Err(refused(ReloadOperationRefusal::Ended));
+            }
+            Ok(())
+        };
+        if let Some(handed) = handed
+            && snapshot.epoch_id != handed.epoch_id
+        {
+            return Err(refused(ReloadOperationRefusal::AnotherEpoch));
+        }
+        match (
+            snapshot.authority_state.operations.get(operation_id),
+            snapshot.operation_specs.get(operation_id),
+        ) {
+            (Some(stored), Some(spec)) => keepable(stored, spec)?,
+            (None, None) => {}
+            _ => {
+                return Err(OperationRetentionError::Lifecycle(
+                    preservation_request_matched_nothing(operation_id),
+                ));
+            }
+        }
+        if let Some(handed) = handed {
+            let (Some(state), Some(spec)) = (
+                handed.authority_state.operations.get(operation_id),
+                handed.operation_specs.get(operation_id),
+            ) else {
+                return Err(OperationRetentionError::Lifecycle(
+                    preservation_request_matched_nothing(operation_id),
+                ));
+            };
+            keepable(state, spec)?;
+            snapshot
+                .authority_state
+                .operations
+                .insert(operation_id.clone(), state.clone());
+            snapshot
+                .operation_specs
+                .insert(operation_id.clone(), spec.clone());
+        }
         Self::from_recovered_with_preservation(snapshot, Some(preservation))
+            .map_err(OperationRetentionError::Lifecycle)
     }
 
     fn from_recovered_with_preservation(
@@ -3202,10 +3604,9 @@ impl RuntimeOpsLifecycleRegistry {
                         && op.completion_sequence.is_none()
                 });
             if !exact_match {
-                return Err(OpsLifecycleError::Internal(format!(
-                    "ReloadRequired preservation request did not match exact durable operation {}",
-                    expected.operation_id()
-                )));
+                return Err(preservation_request_matched_nothing(
+                    expected.operation_id(),
+                ));
             }
         }
         let mut shell = ShellState::new(max_completed, max_concurrent);
@@ -3286,6 +3687,7 @@ impl RuntimeOpsLifecycleRegistry {
                 if op_state.status == OperationStatus::Running {
                     apply_op_transition(
                         &mut shell,
+                        ChangeBy::Holder,
                         &op_id,
                         mm_dsl::MeerkatMachineInput::StartOp {
                             operation_id: mm_dsl::OperationId::from_domain(&op_id).0,
@@ -3843,11 +4245,12 @@ impl RuntimeOpsLifecycleRegistry {
     fn apply_terminal_op_transition_durably<'a>(
         &'a self,
         mut state: StateWrite<'a>,
+        by: ChangeBy,
         id: &OperationId,
         input: mm_dsl::MeerkatMachineInput,
         action: mm_dsl::OpLifecycleActionKind,
     ) -> Result<StateWrite<'a>, OpsLifecycleError> {
-        let Some(staged) = stage_terminal_op_transition(&mut state, id, input, action)? else {
+        let Some(staged) = stage_terminal_op_transition(&mut state, by, id, input, action)? else {
             return Ok(state);
         };
         let turn = state.into_turn();
@@ -3867,7 +4270,8 @@ impl RuntimeOpsLifecycleRegistry {
         action: mm_dsl::OpLifecycleActionKind,
     ) -> Result<(), OpsLifecycleError> {
         let state = self.write_state()?;
-        let mut state = self.apply_terminal_op_transition_durably(state, id, input, action)?;
+        let mut state =
+            self.apply_terminal_op_transition_durably(state, ChangeBy::Holder, id, input, action)?;
         let completion_entry = state.finalize_terminal(id)?;
         state.publish_completion_entry(completion_entry);
         Ok(())
@@ -3875,12 +4279,16 @@ impl RuntimeOpsLifecycleRegistry {
 
     /// End every live operation of the owner, each in its own durable
     /// write, inside the turn the caller holds.
+    ///
+    /// This is the owner's teardown and not a holder's change
+    /// ([`ChangeBy::OwnerTeardown`]): it runs on a sealed registry too, in
+    /// memory, since a sealed registry writes nothing.
     fn terminate_owner_in_turn<'a>(
         &'a self,
         mut state: StateWrite<'a>,
         reason: &str,
     ) -> Result<StateWrite<'a>, OpsLifecycleError> {
-        state.ensure_owner_active()?;
+        state.admit_change(ChangeBy::OwnerTeardown)?;
         let to_terminate = state.owner_termination_targets()?;
 
         for (op_id, _status) in &to_terminate {
@@ -3891,6 +4299,7 @@ impl RuntimeOpsLifecycleRegistry {
 
             state = self.apply_terminal_op_transition_durably(
                 state,
+                ChangeBy::OwnerTeardown,
                 op_id,
                 mm_dsl::MeerkatMachineInput::TerminateOp {
                     operation_id: mm_dsl::OperationId::from_domain(op_id).0,
@@ -4140,11 +4549,12 @@ fn classify_generated_op_rejection(
 
 fn apply_op_transition(
     state: &mut ShellState,
+    by: ChangeBy,
     id: &OperationId,
     input: mm_dsl::MeerkatMachineInput,
     action: mm_dsl::OpLifecycleActionKind,
 ) -> Result<(), OpsLifecycleError> {
-    state.ensure_owner_active()?;
+    state.admit_change(by)?;
     state
         .dsl_apply_raw(input)
         .map_err(|err| classify_generated_op_rejection(state, err, id, action))
@@ -4163,12 +4573,13 @@ fn apply_op_transition(
 /// hand-over leaves the registry as it was and is the error.
 fn stage_terminal_op_transition(
     state: &mut ShellState,
+    by: ChangeBy,
     id: &OperationId,
     input: mm_dsl::MeerkatMachineInput,
     action: mm_dsl::OpLifecycleActionKind,
 ) -> Result<Option<StagedTerminalTransition>, OpsLifecycleError> {
     let previous = state.dsl.0.snapshot();
-    apply_op_transition(state, id, input, action)?;
+    apply_op_transition(state, by, id, input, action)?;
     match state.begin_persist(StoredForm::Whole) {
         Ok(None) => Ok(None),
         Ok(Some(pending)) => {
@@ -4264,7 +4675,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         max_concurrent: Option<usize>,
     ) -> Result<(), OpsLifecycleError> {
         let mut state = self.write_state()?;
-        state.ensure_owner_active()?;
+        state.admit_change(ChangeBy::Holder)?;
         let operation_id = spec.id.clone();
         let kind = spec.kind;
         let max_concurrent = max_concurrent
@@ -4303,6 +4714,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
 
         apply_op_transition(
             &mut state,
+            ChangeBy::Holder,
             id,
             mm_dsl::MeerkatMachineInput::StartOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -4345,6 +4757,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
 
         apply_op_transition(
             &mut state,
+            ChangeBy::Holder,
             id,
             mm_dsl::MeerkatMachineInput::PeerReadyOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -4391,6 +4804,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
 
         apply_op_transition(
             &mut state,
+            ChangeBy::Holder,
             id,
             mm_dsl::MeerkatMachineInput::ProgressReportedOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -4455,7 +4869,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
 
     fn rollback_unreturned_operation(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
         let mut state = self.write_state()?;
-        state.ensure_owner_active()?;
+        state.admit_change(ChangeBy::Holder)?;
         let expected_id = mm_dsl::OperationId::from_domain(id).0;
         let effects = state.dsl_apply_with_effects(
             mm_dsl::MeerkatMachineInput::RollbackUnreturnedOp {
@@ -4492,6 +4906,16 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         })
     }
 
+    fn operation_left_at_owner_reload(&self, id: &OperationId) -> Result<bool, OpsLifecycleError> {
+        let state = self.read_state()?;
+        Ok(state
+            .dsl
+            .0
+            .state()
+            .op_left_at_owner_reload
+            .contains(&mm_dsl::OperationId::from_domain(id).0))
+    }
+
     fn cancel_operation(
         &self,
         id: &OperationId,
@@ -4516,6 +4940,7 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
 
         apply_op_transition(
             &mut state,
+            ChangeBy::Holder,
             id,
             mm_dsl::MeerkatMachineInput::RetireRequestedOp {
                 operation_id: mm_dsl::OperationId::from_domain(id).0,
@@ -9927,6 +10352,49 @@ mod tests {
     }
 
     #[test]
+    fn member_build_close_protects_late_operations_and_waits_except_the_running_own_seat() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let session = SessionId::new();
+        let mut seat = member_spec("owner").0;
+        seat.operation_source = Some(OperationSource::session_child(session.clone()));
+        seat.child_session_id = Some(session.clone());
+        let seat_id = seat.id.clone();
+        registry.register_operation(seat).unwrap();
+        assert!(registry.holds_member_operations(&session).unwrap());
+        registry.provisioning_succeeded(&seat_id).unwrap();
+        assert!(!registry.holds_member_operations(&session).unwrap());
+        assert!(registry.holds_member_operations(&SessionId::new()).unwrap());
+        let mut ends = registry.subscribe_operation_ends().unwrap();
+        let operation = running(&registry, "late background tool");
+        let wait = waiting_on_a_job(&registry, "late job");
+        for id in [operation, wait] {
+            assert!(registry.holds_member_operations(&session).unwrap());
+            assert!(
+                registry
+                    .fence_member_operations(&session)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                registry.snapshot(&id).unwrap().unwrap().status,
+                OperationStatus::Running
+            );
+            registry.complete_operation(&id, done(&id)).unwrap();
+            assert!(ends.has_changed().unwrap());
+            ends.borrow_and_update();
+        }
+        let guard = registry.fence_member_operations(&session).unwrap().unwrap();
+        assert!(matches!(
+            registry.register_operation(background_spec("racing")),
+            Err(OpsLifecycleError::Unsupported(_))
+        ));
+        drop(guard);
+        registry
+            .register_operation(background_spec("after cancelled close"))
+            .unwrap();
+    }
+
+    #[test]
     fn terminate_owner_only_targets_non_terminal_operations() {
         let registry = RuntimeOpsLifecycleRegistry::new();
 
@@ -10031,6 +10499,220 @@ mod tests {
             ),
             Err(OpsLifecycleError::OwnerRetired)
         );
+    }
+
+    /// A sealed registry is no longer its session's: the registration that
+    /// owned it left the session without a teardown, the stored row is the
+    /// authority, and a successor owns what the registry left running. Its
+    /// operations stay readable as they were. Every change of an operation
+    /// is refused, as it is for a retired owner: a caller that kept the
+    /// registry is never answered `Ok` for a change that nobody reads.
+    #[test]
+    fn a_sealed_registry_refuses_every_change_of_an_operation() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let running_id = running(&registry, "sealed-running");
+        let provisioning_spec = background_spec("sealed-provisioning");
+        let provisioning_id = provisioning_spec.id.clone();
+        registry.register_operation(provisioning_spec).unwrap();
+
+        registry.seal_owner_for_reload_required_discard().unwrap();
+
+        let late_progress = || OperationProgressUpdate {
+            message: "late progress".into(),
+            percent: None,
+        };
+        let answers: Vec<(&str, Result<(), OpsLifecycleError>)> = vec![
+            (
+                "progress",
+                registry.report_progress(&running_id, late_progress()),
+            ),
+            (
+                "complete",
+                registry.complete_operation(&running_id, done(&running_id)),
+            ),
+            (
+                "fail",
+                registry.fail_operation(&running_id, "late failure".into()),
+            ),
+            (
+                "cancel",
+                registry.cancel_operation(&running_id, Some("late cancel".into())),
+            ),
+            ("request retire", registry.request_retire(&running_id)),
+            (
+                "provisioning succeeded",
+                registry.provisioning_succeeded(&provisioning_id),
+            ),
+            (
+                "provisioning failed",
+                registry.provisioning_failed(&provisioning_id, "late failure".into()),
+            ),
+            (
+                "abort provisioning",
+                registry.abort_provisioning(&provisioning_id, Some("late abort".into())),
+            ),
+            (
+                "rollback",
+                registry.rollback_unreturned_operation(&provisioning_id),
+            ),
+            (
+                "register",
+                registry.register_operation(background_spec("late-new-operation")),
+            ),
+        ];
+        let not_refused: Vec<_> = answers
+            .iter()
+            .filter(|(_, answer)| *answer != Err(OpsLifecycleError::OwnerRetired))
+            .collect();
+        let status = |id: &OperationId| {
+            registry
+                .snapshot(id)
+                .expect("a sealed registry is read")
+                .map(|operation| operation.status)
+        };
+
+        assert!(
+            not_refused.is_empty(),
+            "a sealed registry answered these changes otherwise than as refused for a retired \
+             owner: {not_refused:?}. It now holds the running operation as {:?}, the \
+             provisioning one as {:?}, and {} operations in all",
+            status(&running_id),
+            status(&provisioning_id),
+            registry.list_operations().unwrap().len(),
+        );
+        assert_eq!(
+            registry.owner_admission().unwrap(),
+            OpsOwnerAdmission::Sealed
+        );
+        assert_eq!(status(&running_id), Some(OperationStatus::Running));
+        assert_eq!(
+            status(&provisioning_id),
+            Some(OperationStatus::Provisioning)
+        );
+        assert_eq!(
+            registry.list_operations().unwrap().len(),
+            2,
+            "a sealed registry takes no new operation"
+        );
+    }
+
+    /// A change whose durable write is in flight when its registry is sealed
+    /// was made while the registry was still the session's. The seal waits
+    /// for the store's answer to it: the change stands, and it is in the
+    /// snapshot the store was handed, which is what a successor recovers.
+    #[test]
+    fn a_seal_waits_for_the_write_in_flight_and_leaves_it_standing() {
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let held = HeldPersistence::wire(&registry);
+        let id = running(&registry, "ends-while-the-registry-is-sealed");
+
+        let (ending, handed) = waiting_for_its_durable_write(&held, {
+            let registry = Arc::clone(&registry);
+            let id = id.clone();
+            move || registry.complete_operation(&id, done(&id))
+        });
+        let sealing = waiting_for_its_turn({
+            let registry = Arc::clone(&registry);
+            move || registry.seal_owner_for_reload_required_discard()
+        });
+        assert!(
+            !sealing.is_finished(),
+            "the seal answered while the durable write of a change made before it was in flight"
+        );
+
+        held.answer(Ok(()));
+        ending
+            .join()
+            .expect("the ending thread ends")
+            .expect("the end whose write was in flight stands");
+        sealing
+            .join()
+            .expect("the sealing thread ends")
+            .expect("the seal answers once the write in flight is answered");
+
+        assert!(
+            handed
+                .completion_entries
+                .iter()
+                .any(|entry| entry.operation_id == id),
+            "the snapshot the store was handed holds the end"
+        );
+        assert_eq!(
+            registry.snapshot(&id).unwrap().map(|ended| ended.status),
+            Some(OperationStatus::Completed)
+        );
+        assert_eq!(
+            registry.owner_admission().unwrap(),
+            OpsOwnerAdmission::Sealed
+        );
+    }
+
+    /// The registration of a sealed registry can still be unregistered: a
+    /// discard that seals and then fails leaves it in the session. The
+    /// owner's teardown is not a holder's change, so it passes the seal: it
+    /// ends what the registry still holds live, in memory, and retires the
+    /// owner. A sealed registry writes nothing, so the stored row stays as
+    /// the registration left it.
+    #[test]
+    fn the_owners_teardown_ends_the_operations_of_a_sealed_registry_and_stores_nothing() {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let held = HeldPersistence::wire(&registry);
+        let id = running(&registry, "live-when-the-registry-was-sealed");
+        registry
+            .seal_owner_for_registration_removal()
+            .expect("the registry is sealed");
+
+        registry
+            .retire_owner_for_unregister("the registration ends".into())
+            .expect("the owner of a sealed registry is retired");
+
+        assert_eq!(
+            registry.snapshot(&id).unwrap().map(|ended| ended.status),
+            Some(OperationStatus::Terminated),
+            "the teardown ends what the sealed registry still held live"
+        );
+        assert_eq!(
+            registry.owner_admission().unwrap(),
+            OpsOwnerAdmission::Retired
+        );
+        assert!(
+            held.took
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "a sealed registry handed a snapshot to its persistence worker"
+        );
+    }
+
+    /// A seal is final. A persistence channel is opened only for a registry
+    /// recovered anew from the stored row, never for one that was sealed:
+    /// its image is not the session's any more.
+    #[test]
+    fn a_sealed_registry_takes_no_persistence_channel_again() {
+        let wire = |registry: &RuntimeOpsLifecycleRegistry| {
+            let (tx, rx) =
+                crate::tokio::sync::mpsc::unbounded_channel::<OpsLifecyclePersistenceRequest>();
+            let installed = registry.install_recovered_persistence_channel(
+                tx,
+                meerkat_core::RuntimeEpochId::new(),
+                Arc::new(meerkat_core::EpochCursorState::new()),
+            );
+            (installed, rx)
+        };
+
+        let recovered = RuntimeOpsLifecycleRegistry::new();
+        let (installed, _open) = wire(&recovered);
+        installed.expect("a registry recovered anew takes its persistence channel");
+
+        let sealed = RuntimeOpsLifecycleRegistry::new();
+        sealed
+            .seal_owner_for_registration_removal()
+            .expect("the registry is sealed");
+        let (installed, _closed) = wire(&sealed);
+        assert!(
+            matches!(installed, Err(OpsLifecycleError::Internal(_))),
+            "a sealed registry answered a new persistence channel {installed:?}"
+        );
+        assert_eq!(sealed.owner_admission().unwrap(), OpsOwnerAdmission::Sealed);
     }
 
     #[test]
@@ -10201,7 +10883,7 @@ mod tests {
             .register_operation(OperationSpec {
                 id: operation_id.clone(),
                 kind: OperationKind::BackgroundToolOp,
-                owner_session_id,
+                owner_session_id: owner_session_id.clone(),
                 display_name: "reload-required exact operation".into(),
                 source_label: "reload_required_exact".into(),
                 operation_source: Some(source.clone()),
@@ -10224,7 +10906,9 @@ mod tests {
         );
         let recovered = RuntimeOpsLifecycleRegistry::from_recovered_preserving_operation(
             snapshot.clone(),
+            &owner_session_id,
             &exact,
+            None,
         )
         .expect("exact operation preservation reconstructs generated authority");
         assert_eq!(
@@ -10236,12 +10920,43 @@ mod tests {
             OperationStatus::Running
         );
 
+        // An operation the row does not hold, with no record handed over.
+        let mut foreign = snapshot.clone();
+        foreign
+            .operation_specs
+            .get_mut(&operation_id)
+            .unwrap()
+            .owner_session_id = SessionId::new();
+        for (stored, handed) in [(&foreign, &snapshot), (&snapshot, &foreign)] {
+            let error = RuntimeOpsLifecycleRegistry::from_recovered_preserving_operation(
+                stored.clone(),
+                &owner_session_id,
+                &exact,
+                Some(handed),
+            )
+            .expect_err("the operation owner must agree before the handoff");
+            assert!(
+                matches!(error, OperationRetentionError::Refused { refusal, .. }
+                if refusal.as_str() == "another_owner")
+            );
+        }
+
+        let not_held = meerkat_core::OperationRetentionRequest::new(
+            OperationId::new(),
+            OperationKind::BackgroundToolOp,
+            source.clone(),
+        );
+        let error = RuntimeOpsLifecycleRegistry::from_recovered_preserving_operation(
+            snapshot.clone(),
+            &owner_session_id,
+            &not_held,
+            None,
+        )
+        .expect_err("an operation the row does not hold must fail closed");
+        assert!(error.to_string().contains("did not match"));
+
+        // The row holds the id under another kind, or another source: typed.
         for mismatch in [
-            meerkat_core::OperationRetentionRequest::new(
-                OperationId::new(),
-                OperationKind::BackgroundToolOp,
-                source.clone(),
-            ),
             meerkat_core::OperationRetentionRequest::new(
                 operation_id.clone(),
                 OperationKind::DetachedJobWait,
@@ -10255,10 +10970,21 @@ mod tests {
         ] {
             let error = RuntimeOpsLifecycleRegistry::from_recovered_preserving_operation(
                 snapshot.clone(),
+                &owner_session_id,
                 &mismatch,
+                None,
             )
             .expect_err("mismatched preservation authority must fail closed");
-            assert!(error.to_string().contains("did not match"));
+            assert!(
+                matches!(
+                    error,
+                    OperationRetentionError::Refused {
+                        refusal: ReloadOperationRefusal::AnotherKindOrSource,
+                        ..
+                    }
+                ),
+                "a kept operation under another kind or source is refused, typed: {error}"
+            );
         }
     }
 

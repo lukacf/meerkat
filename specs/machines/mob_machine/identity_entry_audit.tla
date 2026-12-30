@@ -160,7 +160,7 @@ L2Authorize ==
 L2Open(custody) ==
     BeginSpawnExecFresh(Id2, Rid2, 2, 0, AuditDigest, FALSE, AuditMode, Some(Sess2), None, None,
                         FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
-                        None, None, None, None, FALSE, FALSE, custody, FALSE)
+                        None, None, None, None, FALSE, FALSE, custody, FALSE, FALSE)
 L2Commit ==
     CommitSpawnMembershipFresh(Id2, Rid2, 2, 0, AuditDigest, FALSE, AuditMode, Some(Sess2), None,
                                None, None, None, None, None, FALSE)
@@ -220,10 +220,9 @@ LaneArm(id) ==
     \/ ResolveAgentLaneMemberAdmissionAdmittedStopped(id)
     \/ ResolveAgentLaneMemberAdmissionIdentityMemberStopped(id)
 
-\* The worker reconcile and ensure.
+\* The worker reconcile (admitted only while the mob runs) and ensure.
 ReconcileArm(desired, stale) ==
     \/ ReconcileRunning(desired, stale)
-    \/ ReconcileStopped(desired, stale)
 EnsureArm(id) ==
     \/ EnsureMemberRunningExisting(id)
     \/ EnsureMemberRunningMissing(id)

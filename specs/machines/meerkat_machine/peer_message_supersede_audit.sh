@@ -48,7 +48,9 @@
 #     the later message of a key while the earlier one still waits in a
 #     lane, for each pair of lanes;
 #   - with --mutants, on a copy of the generated model, each seeded defect
-#     must make its configuration fail. In the arms: the plan without its
+#     must make its configuration fail. A removed runtime/phase guard must
+#     still violate the receipt invariant with the safety view. In the arms:
+#     the plan without its
 #     kind test (a request is planned), without its lane test (an input a
 #     run has taken is planned), without its lane and tracked tests (an id
 #     the machine never admitted is planned), without its lane and
@@ -119,14 +121,18 @@ base_properties="
   AuditNoPlanWrittenForTracked
   AuditNeverDropped"
 base_invariants="
+  AuditAdmissionRuntimeMatchesPhase
   AuditSupersededEndsWhole
   AuditNoPlanForTracked"
 
-# usage: write_cfg <file> <configuration> <extra invariant lines> [<properties>]
+# usage: write_cfg <file> <configuration> <extra invariant lines> [<properties>] [<view>]
 #   a configuration is eight words: phase, the earlier input's lane, its key,
 #   the later input's key, its kind, the arms, the offers, the chain
+#   safety and mutant searches retain the receipt's phase check in their view;
+#   witnesses pass an empty view to keep their complete admission receipts
 write_cfg() {
   local cfg="$1" configuration="$2" extra="$3" properties="${4-${base_properties}}"
+  local view="${5-AuditSafetyView}"
   local phase early_lane early_key late_key late_kind arm offer chain
   read -r phase early_lane early_key late_key late_kind arm offer chain <<<"${configuration}"
   if [[ -z "${chain}" ]]; then
@@ -157,6 +163,9 @@ INVARIANTS${base_invariants}${extra}" "${cfg}"
   fi
   replace_exact_line "  CiStateConstraint" "  AuditStateConstraint" "${cfg}"
   printf 'CHECK_DEADLOCK FALSE\n' >> "${cfg}"
+  if [[ -n "${view}" ]]; then
+    printf 'VIEW %s\n' "${view}" >> "${cfg}"
+  fi
 }
 
 # The generated model's initial predicate needs a deep JVM stack on both the
@@ -233,7 +242,7 @@ witness() {
   shift 3
   local cfg="${work_dir}/${name}.cfg"
   write_cfg "${cfg}" "${configuration}" "
-  ${goal}" ""
+  ${goal}" "" ""
   local status=0
   run_tlc "${name}" "${cfg}" "$@" || status=$?
   if ! grep -q "Error: Invariant ${goal} is violated" "${work_dir}/${name}.log"; then
@@ -241,6 +250,9 @@ witness() {
     echo "error: peer message supersede audit witness ${name} is not reachable at bound ${max_steps} (tlc exit ${status})" >&2
     exit 1
   fi
+  python3 "${spec_dir}/audit_admission_trace.py" "${work_dir}/${name}.log" \
+    --output-dir "${MACHINE_AUDIT_TRACE_DIR:-${work_dir}}/peer_message_supersede" \
+    --audit-source "${spec_dir}/peer_message_supersede_audit.tla"
   local depth
   depth="$(grep -cE '^State [0-9]+:' "${work_dir}/${name}.log" || true)"
   echo "witness ${name} reached in ${depth} states"
@@ -356,6 +368,23 @@ if [[ "${run_mutants}" == "true" ]]; then
     fi
     echo "mutant ${name} refused"
   }
+
+  # A receipt with a runtime observation the source phase refuses must remain
+  # visible with VIEW enabled, even when its generated machine successor is
+  # also reachable with a valid observation. This cuts only the Running
+  # queue arm's runtime/phase guard; the invariant must name that defect.
+  mutate admission-runtime-phase-guard-removed "${same_key_queue}" "" \
+    'AuditAdmissionRuntimeMatchesPhase' '
+    /^ResolveAdmissionPlanRequestedQueueRunning\(/ { in_arm = 1; arms++ }
+    in_arm && /^$/ { in_arm = 0 }
+    in_arm && $0 == "    /\\ (runtime_running = TRUE)" {
+      edits++
+      print "    /\\ TRUE"
+      next
+    }
+    { print }
+    END { exit (arms == 1 && edits == 1) ? 0 : 1 }
+  ' "$@"
 
   # Cuts the tests named by CUT_A and CUT_B (the second may be empty) from
   # the plan's two condition lines in each of the nine arm forms.

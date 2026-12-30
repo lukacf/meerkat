@@ -24,6 +24,25 @@ name: Live gate
 #           began, the log shows only its transcript, the provider's input
 #           clock and reflected output, and nowhere a hold, duck or channel
 #           end). Not green: re-run the gate in a healthy provider window.
+#
+# Catalog rows. A PR that adds or changes an OpenAI row of the model catalog
+# (crates/meerkat-models/src/capabilities/, read by
+# scripts/catalog-rows-changed) gets two more jobs. "Catalog rows changed"
+# holds no secret: it names the rows the change touches and hands the ones a
+# live request can answer for to "Catalog row live requests". That job builds
+# the per-model lane (tests/integration/tests/e2e_models_lane.rs) with Cargo
+# on its own runner and sends each of those rows one request, once, with no
+# retry. It is skipped when the change touches no such row.
+#
+# Verdicts of the row requests (scripts/catalog-rows-verdict):
+#   GREEN - every row the job answers for was sent once and passed.
+#   RED   - a row failed or could not be sent, the build failed, or a timeout
+#           cut the run: not proven. Never green with nothing sent.
+#
+# A row of another provider, a row that states `realtime: true` (the lane
+# never sends one: it is reached over its bidirectional transport) and a
+# removed row get no request, and the summary of "Catalog rows changed" names
+# them as rows without hosted proof.
 
 on:
   pull_request:
@@ -146,5 +165,169 @@ jobs:
         with:
           name: live-gate-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/live-gate/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # The rows of the model catalog the change touches, and the ones a live
+  # request can answer for. This job is given no secret.
+  catalog-rows:
+    name: Catalog rows changed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      rows: ${{ steps.rows.outputs.rows }}
+    steps:
+      - name: Checkout pull request head
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+
+      - name: Name the catalog rows the change touches
+        id: rows
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          out="${RUNNER_TEMP}/live-gate-rows"
+          mkdir -p "$out"
+          set +e
+          scripts/catalog-rows-changed --plan openai "$BASE_SHA" "$HEAD_SHA" > "$out/plan.txt"
+          status=$?
+          set -e
+          if [[ "$status" != 0 ]]; then
+            echo "::error::catalog-rows-changed failed (exit $status); refusing to say that the change touches no row of the model catalog."
+            exit 1
+          fi
+          rows="$(scripts/catalog-rows-changed --to-send openai "$BASE_SHA" "$HEAD_SHA")"
+          echo "rows=${rows}" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Live gate: catalog rows"
+            if [[ -s "$out/plan.txt" ]]; then
+              echo "Rows of the model catalog the change touches. \`send\`: the row job sends the row one live request. \`no-proof\`: the row gets no request and has no hosted proof from this run (a row of another provider, a row that states \`realtime: true\`, a removed row)."
+              echo '```'
+              cat "$out/plan.txt"
+              echo '```'
+            else
+              echo "The change touches no row of the model catalog."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$out/plan.txt"
+
+  # One live request to each catalog row the job above hands over. Started
+  # only when that list is not empty, and skipped otherwise.
+  catalog-row-requests:
+    name: Catalog row live requests
+    needs: catalog-rows
+    if: ${{ needs.catalog-rows.outputs.rows != '' }}
+    runs-on: ubuntu-24.04
+    # The first build of the integration tests package on a hosted runner
+    # without an object cache is not measured yet. The nearest figure is
+    # ci.yml's gpt-live-replay row, one test target of the same package built
+    # with the object cache: 29 to 40 minutes after a change of a core crate.
+    # The requests have 30 minutes of their own (the step below).
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - name: Checkout pull request head
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      # The fork guard of the scenarios job, for the one secret this job
+      # uses, before anything is built. The step is told only whether the
+      # secret is set, never its value.
+      - name: Require credentialed inputs
+        shell: bash
+        env:
+          HAS_OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY != '' }}
+        run: |
+          if [[ "$HAS_OPENAI_API_KEY" != "true" ]]; then
+            echo "::error::The live gate needs repository secret OPENAI_API_KEY; a pull request from a fork has no secrets, so a maintainer must run the gate from a branch of this repository."
+            exit 1
+          fi
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust-ci
+
+      - name: Install nextest
+        uses: ./.github/actions/setup-cargo-tool-ci
+        with:
+          tool: nextest
+        env:
+          HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
+
+      - name: Build the per-model lane
+        shell: bash
+        run: |
+          ./scripts/repo-cargo nextest run -p meerkat-integration-tests --test e2e_models_lane \
+            --run-ignored ignored-only --no-run
+
+      # The lane's own rows on its row list, its lines and its verdict: no
+      # request is made and no key is read.
+      - name: Check the row selection without a key
+        shell: bash
+        run: |
+          ./scripts/repo-cargo nextest run -p meerkat-integration-tests --test e2e_models_lane \
+            --run-ignored ignored-only -E 'test(/^named_rows_/)' --no-tests=fail --retries 0
+
+      # The one step that is given the provider key. One request per row and
+      # no retry: a row that would pass only on a second request is red.
+      - name: Send each row one live request
+        timeout-minutes: 30
+        shell: bash
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          MEERKAT_E2E_MODELS_ROWS: ${{ needs.catalog-rows.outputs.rows }}
+        run: |
+          out="${RUNNER_TEMP}/live-gate-rows"
+          mkdir -p "$out"
+          set +e
+          # The log is uploaded as an artifact, which GitHub does not mask:
+          # drop any line that could carry a credential, whole or masked,
+          # before it is written.
+          ./scripts/repo-cargo nextest run -p meerkat-integration-tests --test e2e_models_lane \
+            --run-ignored ignored-only -E 'test(=chat_roundtrip_all_models)' --no-tests=fail --retries 0 \
+            --no-capture 2>&1 \
+            | grep --line-buffered -v -E 'API_KEY|sk-|Bearer|secret-env|[*][*][*]' | tee "$out/rows.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          echo "$status" > "$out/exit.txt"
+          exit "$status"
+
+      # Green only on the lane's own lines: every row of the list sent once
+      # and passed. A run that was cut leaves no exit status and is red.
+      - name: Say what the requests proved
+        if: ${{ always() }}
+        shell: bash
+        env:
+          ROWS: ${{ needs.catalog-rows.outputs.rows }}
+        run: |
+          out="${RUNNER_TEMP}/live-gate-rows"
+          mkdir -p "$out"
+          status="not recorded"
+          if [[ -s "$out/exit.txt" ]]; then
+            status="$(cat "$out/exit.txt")"
+          fi
+          set +e
+          scripts/catalog-rows-verdict "$ROWS" "$out/rows.log" "$status" | tee "$out/verdict.txt"
+          verdict_exit=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "## Live gate: catalog row requests"
+            echo '```'
+            cat "$out/verdict.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$verdict_exit"
+
+      - name: Upload the row request log
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: live-gate-rows-${{ github.event.pull_request.number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/live-gate-rows/
           if-no-files-found: ignore
           retention-days: 14

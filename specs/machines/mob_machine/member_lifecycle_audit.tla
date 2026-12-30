@@ -614,6 +614,9 @@ AuditScopeNext ==
     \/ AuditDestroy
     \/ AuditRetireAbsentCompleted
     \/ AuditRetireAbsentDestroyed
+    \/ ClassifyMemberBuildDeliveryInactiveStopped(AuditIdentity, TRUE, TRUE)
+    \/ ClassifyMemberBuildDeliveryInactiveCompleted(AuditIdentity, TRUE, TRUE)
+    \/ ClassifyMemberBuildDeliveryInactiveDestroyed(AuditIdentity, TRUE, TRUE)
     \/ AuditRetireAtScopeCurrentRunning
     \/ AuditRetireAtScopeCurrentStopped
     \/ AuditRetireAtScopeNoCurrentIncarnationRunning
@@ -763,6 +766,14 @@ AuditRetireAtScopeCoherent ==
             /\ \/ AuditRetireEnabledFor(rid)
                \/ AuditRetiring(rid)
                \/ rid \notin live_runtime_ids
+
+\* A delayed delivery can race stop, completion or destruction. The
+\* matching inactive verdict must answer even when a release is owed.
+AuditInactiveBuildDelivery ==
+    \A owed, registered \in BOOLEAN :
+        /\ (ENABLED ClassifyMemberBuildDeliveryInactiveStopped(AuditIdentity, owed, registered)) = (phase = "Stopped")
+        /\ (ENABLED ClassifyMemberBuildDeliveryInactiveCompleted(AuditIdentity, owed, registered)) = (phase = "Completed")
+        /\ (ENABLED ClassifyMemberBuildDeliveryInactiveDestroyed(AuditIdentity, owed, registered)) = (phase = "Destroyed")
 
 \* One RetireAbsent arm per phase answers the retire of the audit identity.
 AuditRetireAbsentEnabled ==

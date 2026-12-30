@@ -301,7 +301,7 @@ test("canonical runtime direct-session contracts execute in Chromium", { timeout
     await scenario("embedded owner registrations survive optimized WASM and repeated bootstraps", async ({ page, requests }) => {
       const names = [
         "task-workflow", "builtin-utilities-workflow", "skill-discovery-workflow", "multi-agent-comms", "mob-communication",
-        "meerkat-platform", "meerkat-cli-reference", "hook-authoring",
+        "mob-communication-core", "meerkat-platform", "meerkat-cli-reference", "hook-authoring",
       ];
       const result = await page.evaluate(async (names) => {
         const runs = [];

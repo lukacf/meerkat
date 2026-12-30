@@ -2520,6 +2520,16 @@ async fn a_configured_agents_move_into_a_prepared_profile_is_its_owners_to_make(
         .await;
     assert_eq!(refused["kind"], json!("owner_read_only"), "{refused:#}");
     assert_eq!(refused["field"], json!("name"), "{refused:#}");
+    let plan = rig
+        .refused(
+            "meta/identity/plan",
+            json!({"request_id": "plan-move-configured", "change": "update", "name": HOST_A,
+                   "expected_spec_digest": configured["spec_digest"],
+                   "set": {"profile": "plain"}}),
+        )
+        .await;
+    assert_eq!(plan["kind"], json!("owner_read_only"), "{plan:#}");
+    assert_eq!(plan["field"], json!("name"), "{plan:#}");
     assert_eq!(rig.get(HOST_A).await["profile"], json!("worker"));
     rig.shutdown().await;
 }

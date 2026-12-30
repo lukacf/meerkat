@@ -84,6 +84,16 @@ on:
         required: false
         default: ""
         type: string
+      trailing_candidate_run:
+        description: "Promotion only, optional: the trailing candidate's run id; the promotion then adds that tier itself once that run's attempt is green"
+        required: false
+        default: ""
+        type: string
+      trailing_candidate_attempt:
+        description: "With trailing_candidate_run: the one attempt of that run to read (1 when empty); a later re-run is never read"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   actions: read
@@ -109,6 +119,8 @@ jobs:
       dry_run: ${{ steps.resolve.outputs.dry_run }}
       ci_bypass: ${{ steps.resolve.outputs.ci_bypass }}
       tier: ${{ steps.resolve.outputs.tier }}
+      trailing_candidate_run: ${{ steps.resolve.outputs.trailing_candidate_run }}
+      trailing_candidate_attempt: ${{ steps.resolve.outputs.trailing_candidate_attempt }}
       build_matrix: ${{ steps.resolve.outputs.build_matrix }}
       source_date_epoch: ${{ steps.resolve.outputs.source_date_epoch }}
     steps:
@@ -116,7 +128,9 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.workflow_sha }}
-          fetch-depth: 0
+          # A candidate reads only its dispatch commit. Other modes may resolve
+          # a tag from the workflow checkout.
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && inputs.release_mode == 'candidate' && 1 || 0 }}
 
       - name: Resolve release mode and source
         id: resolve
@@ -129,6 +143,8 @@ jobs:
           PUBLISH_RELEASE_PACKAGES: ${{ inputs.publish_release_packages }}
           REGISTRY_DRY_RUN: ${{ inputs.registry_dry_run }}
           RELEASE_TIER: ${{ inputs.candidate_tier }}
+          TRAILING_CANDIDATE_RUN: ${{ inputs.trailing_candidate_run }}
+          TRAILING_CANDIDATE_ATTEMPT: ${{ inputs.trailing_candidate_attempt }}
         run: python3 meta/scripts/release-candidate.py resolve
 
   # Waits (bounded) rather than refuses: the release commit's exact-main CI
@@ -295,6 +311,38 @@ jobs:
                 throw new ReadTimedOut("its read was abandoned at its bound");
               }
             }
+            // github-script v7's request client replaces a fetch rejection
+            // with its own 500, retaining the request but dropping the cause.
+            // Wrap the method's configured transport (including its proxy).
+            // Keep only a known code, and only for that same unanswered call.
+            async function callAction(target, method, params, signal) {
+              startRequest(signal);
+              const request = { ...params?.request, signal };
+              const transport = request.fetch ?? method.endpoint?.DEFAULTS?.request?.fetch;
+              let lostCode;
+              if (typeof transport === "function") {
+                request.fetch = async (...args) => {
+                  try {
+                    return await transport(...args);
+                  } catch (error) {
+                    if (error?.name !== "AbortError" && !error?.response && error?.status == null) {
+                      const code = transientClass(error);
+                      if (TRANSIENT_CODES.has(code)) lostCode = code;
+                    }
+                    throw error;
+                  }
+                };
+              }
+              try {
+                return await method.call(target, { ...params, request });
+              } catch (error) {
+                if (lostCode && error?.status === 500 && !error.response && !error.cause &&
+                    error.request?.request?.fetch === request.fetch) {
+                  throw new Error("fetch failed before a response", { cause: { code: lostCode } });
+                }
+                throw error;
+              }
+            }
             // `trace`, where given, notes what the artifact download of this
             // read came to: `downloaded` and the answer's `data` once it
             // answered, `gone` with the error when the answer was a 404 or a 410 for
@@ -307,8 +355,7 @@ jobs:
                     return method;
                   }
                   return (params) => {
-                    startRequest(signal);
-                    const sent = method.call(target, { ...params, request: { ...(params && params.request), signal } });
+                    const sent = callAction(target, method, params, signal);
                     if (!trace || name !== "downloadArtifact") {
                       return sent;
                     }
@@ -399,8 +446,7 @@ jobs:
             }
 
             async function exactMainRuns(signal) {
-              startRequest(signal);
-              const { data } = await github.rest.actions.listWorkflowRuns({
+              const { data } = await guardedClient(signal).rest.actions.listWorkflowRuns({
                 owner,
                 repo,
                 workflow_id: "ci.yml",
@@ -408,7 +454,6 @@ jobs:
                 event: "push",
                 head_sha: ref,
                 per_page: 100,
-                request: { signal },
               });
               return listOf(data && data.workflow_runs, "the ci.yml run list").filter(
                 (run) => run.head_sha === ref && run.head_branch === "main" && run.event === "push"
@@ -424,15 +469,13 @@ jobs:
             async function jobsOfAttempt(run, signal) {
               const jobs = [];
               for (let page = 1; ; page += 1) {
-                startRequest(signal);
-                const { data } = await github.rest.actions.listJobsForWorkflowRunAttempt({
+                const { data } = await guardedClient(signal).rest.actions.listJobsForWorkflowRunAttempt({
                   owner,
                   repo,
                   run_id: run.id,
                   attempt_number: run.run_attempt,
                   per_page: jobsPageSize,
                   page,
-                  request: { signal },
                 });
                 const batch = listOf(data && data.jobs, "a page of the job list of a Meta CI run");
                 jobs.push(...batch);
@@ -451,8 +494,7 @@ jobs:
             async function metaEvidence(signal) {
               const metaRuns = [];
               for (const event of ["push", "workflow_dispatch"]) {
-                startRequest(signal);
-                const { data: listing } = await github.rest.actions.listWorkflowRuns({
+                const { data: listing } = await guardedClient(signal).rest.actions.listWorkflowRuns({
                   owner,
                   repo,
                   workflow_id: "meta-ci.yml",
@@ -460,7 +502,6 @@ jobs:
                   event,
                   head_sha: ref,
                   per_page: 100,
-                  request: { signal },
                 });
                 metaRuns.push(...listOf(listing && listing.workflow_runs, "the meta-ci.yml run list")
                   .filter((run) => run.head_sha === ref && run.head_branch === "main"));
@@ -706,10 +747,19 @@ jobs:
                     // limit is cancelled (no matrix of ci.yml cancels its
                     // other rows, each sets fail-fast: false), and so is a
                     // row of a cancelled attempt whose gate ran in a later
-                    // one.
+                    // one. A matrix job listed without its rows is no row:
+                    // GitHub lists it under its name with the matrix
+                    // expression still in it (a dollar sign and two braces,
+                    // put together here so that this workflow does not hold
+                    // such an expression itself). It ran nothing and reached
+                    // no limit, and the record names the rows it stood for
+                    // one by one as rows that did not run.
+                    const unexpanded = "$" + "{{";
                     const jobs = attestation.product_evidence && attestation.product_evidence.jobs;
                     cancelled = Array.isArray(jobs)
-                      ? jobs.filter((job) => job.conclusion === "cancelled").map((job) => job.name)
+                      ? jobs
+                          .filter((job) => job.conclusion === "cancelled" && !String(job.name).includes(unexpanded))
+                          .map((job) => job.name)
                       : [];
                   }
                 }
@@ -882,8 +932,9 @@ jobs:
   # unpacked into a scratch workspace whose [patch.crates-io] covers only
   # Meta's own crates, resolve every Core crate from crates.io at the declared
   # version and build. In a lockstep release Core publishes first: this job
-  # waits (bounded) until every Core crate is in the sparse index at the
-  # declared version, so no separate orchestration orders the two releases.
+  # waits (bounded) until the Core crates Meta depends on are in the sparse
+  # index at the declared version, so no separate orchestration orders the
+  # two releases and a promotion can be dispatched while Core still publishes.
   # A candidate may build at the release merge, before Core's crates exist:
   # its core tier reads the index once, with no wait, and builds and binds a
   # floor record (release-candidate.py floor-bind) only when every Core crate
@@ -929,6 +980,15 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
+          # Only the immutable helpers are read from this second checkout.
+          # The full release tree above still supplies the packages and lock.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /meta/scripts/release-candidate.py
+            /meta/scripts/verify-release-assets.py
+            /scripts/published_crates_standalone.py
+            /scripts/run-memory-limited
+            /scripts/sample-build-memory
 
       - uses: ./.github/actions/setup-rust-ci
 
@@ -1009,12 +1069,23 @@ jobs:
           --meta-crate-sha256 "meerkat-meta=${META_SHA256}"
 
       # Core publishes its crates by dependency level, meerkat-core early;
-      # the floor check resolves every Core crate Meta needs, so one that
-      # started while Core was mid-publication would fail at resolution. It
-      # waits until every crate scripts/release-rust-crates.sh lists is in
-      # the sparse index at the declared version. (A candidate never waits,
-      # and a reused record needs no build.)
-      - name: Wait until every Core crate is on crates.io at the declared version
+      # the floor check resolves every Core crate Meta's own crates depend
+      # on, so one that started while Core was mid-publication would fail at
+      # resolution. It waits until each of those crates is in the sparse
+      # index at the declared version, and not for the rest of
+      # scripts/release-rust-crates.sh: the crates Meta does not depend on
+      # include the last ones Core publishes (its servers and its CLI), and
+      # at 0.9.22 the last crate Meta needs was in the index six minutes
+      # before the last of the list. The crates are the ones cargo's
+      # dependency tree of this checkout names for Meta's crates
+      # (published_crates_standalone.py floor-needs, the workflow's own
+      # copy), in the order of that list. A tree that cannot be read, or that
+      # names no crate of the list, waits for the whole list, as every
+      # release before this step read the tree did. A tree that left out a
+      # crate Meta needs could publish nothing: the resolution after the wait
+      # fails on a crate crates.io lacks. (A candidate never waits, and a
+      # reused record needs no build.)
+      - name: Wait until the Core crates Meta depends on are on crates.io at the declared version
         if: >-
           needs.resolve_release.outputs.mode != 'candidate' &&
           steps.reuse.outputs.reuse != 'true'
@@ -1023,10 +1094,24 @@ jobs:
           CORE_VERSION: ${{ steps.declared.outputs.core_version }}
         run: |
           set -euo pipefail
-          mapfile -t crates < <(scripts/release-rust-crates.sh)
-          if [[ ${#crates[@]} -eq 0 ]]; then
+          mapfile -t listed < <(scripts/release-rust-crates.sh)
+          if [[ ${#listed[@]} -eq 0 ]]; then
             echo "::error::scripts/release-rust-crates.sh lists no crate" >&2
             exit 1
+          fi
+          crates=()
+          if needed="$(python3 .release-tools/scripts/published_crates_standalone.py floor-needs --product meta --root "${PWD}")"; then
+            for crate in "${listed[@]}"; do
+              if grep -qxF -- "${crate}" <<<"${needed}"; then
+                crates+=("${crate}")
+              fi
+            done
+          fi
+          if [[ ${#crates[@]} -eq 0 ]]; then
+            echo "::warning title=Floor wait::the Core crates Meta depends on could not be read from the dependency tree of this checkout; waiting for every crate scripts/release-rust-crates.sh lists"
+            crates=("${listed[@]}")
+          else
+            echo "Meta's crates depend on ${#crates[@]} of the ${#listed[@]} crates Core publishes: ${crates[*]}"
           fi
           # The sparse index path of a crate name (lowercase).
           index_path() {
@@ -1040,6 +1125,8 @@ jobs:
           }
           deadline=$(( $(date +%s) + 3600 ))
           pending=("${crates[@]}")
+          quick_polls=0
+          previous_missing=0
           while :; do
             missing=()
             for crate in "${pending[@]}"; do
@@ -1053,14 +1140,27 @@ jobs:
               break
             fi
             if (( $(date +%s) >= deadline )); then
-              echo "::error::${#missing[@]} of ${#crates[@]} Core crates are not on crates.io at ${CORE_VERSION} after 60 minutes (${missing[*]}); release Core first (lockstep: tag v${CORE_VERSION} before meta-v)" >&2
+              echo "::error::${#missing[@]} of the ${#crates[@]} awaited Core crates are not on crates.io at ${CORE_VERSION} after 60 minutes (${missing[*]}); release Core first (lockstep: tag v${CORE_VERSION} before meta-v)" >&2
               exit 1
             fi
-            echo "waiting for ${#missing[@]} of ${#crates[@]} Core crates at ${CORE_VERSION} in the crates.io index: ${missing[*]}"
+            echo "waiting for ${#missing[@]} of the ${#crates[@]} awaited Core crates at ${CORE_VERSION} in the crates.io index: ${missing[*]}"
+            # In .33 through .35 the last crate arrived after several
+            # polls on its own. After a drop to one missing crate, check
+            # that one every ten seconds for three minutes at most (up to
+            # 12 extra reads). A stalled index goes back to normal cadence.
+            if (( previous_missing > 1 && ${#missing[@]} == 1 )); then
+              quick_polls=18
+            fi
+            previous_missing=${#missing[@]}
             pending=("${missing[@]}")
-            sleep 30
+            if (( quick_polls > 0 )); then
+              quick_polls=$((quick_polls - 1))
+              sleep 10
+            else
+              sleep 30
+            fi
           done
-          echo "every Core crate (${#crates[@]}) is on crates.io at ${CORE_VERSION}"
+          echo "every awaited Core crate (${#crates[@]} of ${#listed[@]}) is on crates.io at ${CORE_VERSION}"
 
       # The floor build compiles Core's whole chain from crates.io and then
       # meerkat-meta, on a 16 GB hosted runner. At 0.9.21 the first attempt
@@ -1092,6 +1192,44 @@ jobs:
           bash .release-tools/scripts/run-memory-limited "Meta floor check"
           python3 scripts/published_crates_standalone.py floor --product meta --mode release --out "${RUNNER_TEMP}/meta-floor"
 
+      # The wait above reads its crates from the dependency tree of the
+      # checkout; the build just resolved against crates.io and its report
+      # lists what that resolution took. At a released commit the two are one
+      # list (at 0.9.22, 38 of Core's 47 crates). This step says so, or says
+      # which crates only one of them names. A crate only the tree names is
+      # no defect and is only printed: the report lists the resolution of
+      # the default features, which leaves out a Meta crate's own optional
+      # dependency that no default feature enables, while the lock holds it.
+      # A crate the resolution took and the tree does not name is the
+      # defect, since the wait did not read it (a dependency's optional
+      # dependency that only a weak dependency feature refers to is such a
+      # crate). Even that fails nothing: the build has resolved and compiled
+      # by now, so it costs this release nothing, and it is a warning to
+      # correct the wait's list before the next one (a tree that names too
+      # few would wait too briefly then).
+      - name: Compare the wait's crates with the crates the floor check resolved
+        if: >-
+          (needs.resolve_release.outputs.mode == 'candidate' &&
+           steps.published.outputs.core_published == 'true') ||
+          (needs.resolve_release.outputs.mode != 'candidate' &&
+           steps.reuse.outputs.reuse != 'true')
+        shell: bash
+        run: |
+          set -euo pipefail
+          if verdict="$(python3 .release-tools/scripts/published_crates_standalone.py floor-needs --product meta --root "${PWD}" --covers-report "${RUNNER_TEMP}/meta-floor/floor.json" 2>&1)"; then
+            echo "${verdict}"
+          else
+            echo "${verdict}"
+            echo "::warning title=Floor wait::the dependency tree the wait step reads was not shown to name the crates this floor check resolved; see this step's log and correct the list before the next release"
+            {
+              echo "### The floor wait's crates were not shown to be the resolution's"
+              echo
+              echo '```'
+              echo "${verdict}"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
       # The candidate's record of what that build proved; collection adds the
       # Meta crate checksums verify_crate_packages records and binds it.
       - name: Bind the floor record
@@ -1121,7 +1259,9 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.resolve_release.outputs.sha }}
-          fetch-depth: 0
+          # Only the resolved commit is built. The resolver supplies its timestamp
+          # and promotion compares its Core tree with the release tag.
+          fetch-depth: 1
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@f08ac54821369508305fcb9e0121ec6e30ae9ada # 1.97.0
@@ -1161,6 +1301,37 @@ jobs:
           tar --extract --gzip --file "/tmp/${cmake_tarball}" --directory /opt/cmake --strip-components=1
           echo "/opt/cmake/bin" >> "${GITHUB_PATH}"
 
+      # What the build holds in memory, read beside the build step and
+      # printed by the step after it. These legs are the long ones of a
+      # candidate (at 0.9.22: 75 to 111 minutes for the Meta crate and its
+      # three binaries, and the two macOS legs 147 and 178 minutes in all,
+      # on a runner of 3 CPUs and 7 GB), and until now they printed nothing
+      # about memory: the Linux legs build in a container, where
+      # scripts/run-memory-limited can set no limit, and the macOS legs have
+      # no /proc for scripts/sample-build-memory to read. The readings are
+      # for the next sizing of these legs. The build step is as it was, and
+      # neither step around it can fail the leg or hold it: both continue on
+      # error and end at their own limit. The Windows leg is not read.
+      - name: Start the build memory readings
+        if: runner.os != 'Windows'
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -u
+          sampler=scripts/sample-build-memory
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            sampler=scripts/sample-build-memory-macos
+          fi
+          # Detached from this step: it keeps no stream of the step open and
+          # runs on when the step has ended.
+          nohup bash "${sampler}" run "Gateway build ${TARGET}" "${RUNNER_TEMP}/gateway-memory.samples" 60 \
+            >"${RUNNER_TEMP}/gateway-memory.log" 2>&1 </dev/null &
+          echo "$!" >"${RUNNER_TEMP}/gateway-memory.pid"
+          echo "${sampler} reads the memory every 60 seconds; the step after the build prints the readings"
+
       # The named profile carries Meta's former [profile.release] (opt-level 1;
       # opt-level 0 for meerkat-core, meerkat-runtime, meerkat-mob,
       # meerkat-live and meerkat-machine-schema). Core's own release profile
@@ -1183,7 +1354,74 @@ jobs:
             cargo_cmd=(cargo)
           fi
           "${cargo_cmd[@]}" build -p meerkat-meta --bin meta_gateway --bin rpc_gateway --bin meta_repair \
-            --features openai-live --locked --profile release-meta --target "${{ matrix.target }}"
+            --features openai-live --locked --profile release-meta --timings --target "${{ matrix.target }}"
+
+      # Also after a build that failed or was cancelled: that is the build
+      # whose readings are wanted most.
+      - name: Report the build memory readings
+        if: always() && runner.os != 'Windows'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -u
+          sampler=scripts/sample-build-memory
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            sampler=scripts/sample-build-memory-macos
+          fi
+          samples="${RUNNER_TEMP}/gateway-memory.samples"
+          readings="${RUNNER_TEMP}/gateway-memory.log"
+          # Only the sampler is stopped. Its number was written an hour or
+          # more ago and may be another process's by now, so the process
+          # behind it is ended only when its command line is the one the
+          # start step ran.
+          pid="$(cat "${RUNNER_TEMP}/gateway-memory.pid" 2>/dev/null || true)"
+          running=""
+          if [[ "${pid}" =~ ^[0-9]+$ ]]; then
+            running="$(ps -ww -p "${pid}" -o args= 2>/dev/null || true)"
+          fi
+          if [[ "${running}" == "bash ${sampler} run Gateway build ${TARGET} ${samples} 60"* ]]; then
+            kill -KILL "${pid}" 2>/dev/null || true
+          fi
+          # The reading for the moment the build ended.
+          bash "${sampler}" once "Gateway build ${TARGET}" "${samples}" >>"${readings}" 2>&1 || true
+          cat "${readings}" 2>/dev/null || echo "no memory reading was taken"
+          bash "${sampler}" summary "Gateway build ${TARGET}" "${samples}" >>"${GITHUB_STEP_SUMMARY}" 2>/dev/null || true
+
+      # Cargo's package line covers the library and all three binaries. Read
+      # their individual times on the same build, including Windows. The units
+      # can overlap. Only the packaged archives are attested and uploaded.
+      - name: Report gateway compile times
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          python=python3
+          if [[ "$RUNNER_OS" == Windows ]]; then python=python; fi
+          "$python" -I - <<'PY'
+          import json
+          import re
+          from pathlib import Path
+
+          report = Path("target/cargo-timings/cargo-timing.html")
+          try:
+              match = re.search(rb"UNIT_DATA\s*=\s*(\[.*?\]);\s*\n", report.read_bytes(), re.S)
+              units = json.loads(match[1]) if match else []
+          except (OSError, ValueError):
+              units = []
+          packages = {"meerkat-meta", "meerkat-mob", "meerkat-mob-mcp", "meerkat-runtime", "meerkat-core"}
+          reported = 0
+          for unit in units:
+              if unit["name"] in packages:
+                  target = re.sub(r'[^a-zA-Z0-9_ ."-]', "", unit["target"]) or "lib"
+                  print(f'{unit["name"]} {target.strip()} start={unit["start"]:.1f}s duration={unit["duration"]:.1f}s')
+                  reported += 1
+          if not reported:
+              print("No gateway compile times available")
+          PY
 
       - name: Check Linux binary portability
         if: runner.os == 'Linux'
@@ -1364,7 +1602,9 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ needs.resolve_release.outputs.sha }}
-          fetch-depth: 0
+          # Collection rechecks CI evidence with the first parent's reader and
+          # compares the candidate against that parent.
+          fetch-depth: 2
 
       - name: Collect verified original artifacts
         env:
@@ -1449,6 +1689,11 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
+          # Keep the full release source above. Only the workflow helpers live here.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /meta/scripts/release-candidate.py
+            /meta/scripts/verify-release-assets.py
       # stage also fetches Core's tag of the declared version and refuses a
       # candidate whose bound crates/ tree differs from that tag's.
       - name: Verify selected candidate
@@ -1499,6 +1744,10 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /meta/scripts/release-candidate.py
+            /meta/scripts/verify-release-assets.py
       # The release is created as a draft and published with --latest=false
       # (meta-release-candidate patch): Core's release stays latest.
       - name: Reverify original candidate before publication
@@ -1510,6 +1759,74 @@ jobs:
       - name: Recover explicitly selected missing original assets
         if: needs.resolve_release.outputs.mode == 'assets'
         run: python3 .release-tools/meta/scripts/release-candidate.py recover
+
+  # A promotion told its trailing candidate's run (trailing_candidate_run,
+  # and which attempt of it: the first unless trailing_candidate_attempt says
+  # otherwise) adds the trailing tier itself once the core tier is public: it
+  # waits a bounded time for that attempt, forms the selection the attempt
+  # printed (its manifest artifact's id, ZIP digest and manifest hash, read
+  # from the run) and adds the tier by the add-only recovery an assets-mode
+  # dispatch runs, which verifies it the same way. Only the named attempt is
+  # read: a re-run of the run after the dispatch adds nothing. No job needs
+  # this one and it never fails the run: a candidate that is late, red or not
+  # this release's trailing candidate leaves the tier to assets-mode recovery,
+  # unchanged, and the job's warning and summary name the run and attempt it
+  # read, the time it gave up, why, and that recovery's command.
+  add_trailing_tier:
+    name: Add the trailing tier once its candidate is green
+    needs: [resolve_release, publish_github_release]
+    if: >-
+      !cancelled() &&
+      github.event_name == 'workflow_dispatch' &&
+      needs.resolve_release.result == 'success' &&
+      needs.resolve_release.outputs.mode == 'promote' &&
+      needs.resolve_release.outputs.dry_run == 'false' &&
+      needs.resolve_release.outputs.trailing_candidate_run != '' &&
+      needs.publish_github_release.result == 'success'
+    runs-on: ubuntu-24.04
+    # The wait is at most 20 minutes (release-candidate.py
+    # TRAILING_WAIT_MINUTES), and the selection is read again for at most 10
+    # more when GitHub fails transiently while it is formed
+    # (RUN_REREAD_ATTEMPTS reads, RUN_REREAD_DELAY apart); the rest is the
+    # addition itself.
+    timeout-minutes: 45
+    continue-on-error: true
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_MODE: ${{ needs.resolve_release.outputs.mode }}
+      RELEASE_SHA: ${{ needs.resolve_release.outputs.sha }}
+      RELEASE_VERSION: ${{ needs.resolve_release.outputs.version }}
+      RELEASE_TAG: ${{ needs.resolve_release.outputs.tag }}
+      REGISTRY_DRY_RUN: ${{ needs.resolve_release.outputs.dry_run }}
+      TRAILING_CANDIDATE_RUN: ${{ needs.resolve_release.outputs.trailing_candidate_run }}
+      TRAILING_CANDIDATE_ATTEMPT: ${{ needs.resolve_release.outputs.trailing_candidate_attempt }}
+    steps:
+      - name: Checkout immutable source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve_release.outputs.sha }}
+          fetch-depth: 0
+      - name: Checkout immutable workflow tools
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .release-tools
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /meta/scripts/release-candidate.py
+            /meta/scripts/verify-release-assets.py
+      # A limit of the step's own, under the job's. A step cut at its limit
+      # is a failed step, and a failed step is what the job's
+      # `continue-on-error` covers; a job that reaches its own limit is
+      # cancelled, and the run would then conclude cancelled although every
+      # publication succeeded. The waits above are counted, so only a call
+      # that hangs reaches either limit.
+      - name: Wait for the trailing candidate and add its tier
+        timeout-minutes: 40
+        run: python3 .release-tools/meta/scripts/release-candidate.py add-trailing
 
   publish_sdk_packages:
     name: Publish Meta SDK packages
@@ -1607,6 +1924,9 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /meta/scripts/verify-published-registries.py
       # A registry accepts an upload before it serves the version (npm has
       # taken from one to more than six minutes). This job ends only when
       # PyPI and npm serve the exact packages, so the crate job's readback of
@@ -1751,6 +2071,9 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           path: .release-tools
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /meta/scripts/verify-published-registries.py
       - name: Verify exact packages are public on every registry
         if: needs.resolve_release.outputs.dry_run == 'false'
         run: |

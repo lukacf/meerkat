@@ -172,6 +172,8 @@ pub mod labels {
     pub const TEXT_OF_IDENTITY: &str = "Text of identity";
     /// The display name.
     pub const DISPLAY_NAME: &str = "Display name";
+    /// The agent’s optional display section in Console.
+    pub const PRESENTATION_GROUP: &str = "Presentation group";
     /// How many additional instructions there are.
     pub const ADDITIONAL_INSTRUCTIONS: &str = "Additional instructions";
     /// One additional instruction, before its ordinal.
@@ -206,6 +208,13 @@ pub mod labels {
     pub const READ_ONLY: &str = "Read only";
     /// The tools a profile denies.
     pub const DENIED_TOOLS: &str = "Denied tools";
+    /// A profile's tool discovery mode (`deferred` or `inline`), shown only
+    /// when the profile states one: how its agents' tools are offered,
+    /// never who may use them.
+    pub const TOOL_DISCOVERY: &str = "Tool discovery";
+    /// The tools a profile pins inline, shown only when the profile pins
+    /// one.
+    pub const INLINE_TOOLS: &str = "Inline tools";
     /// The MCP servers of the host a profile's agents reach: the ones it
     /// names, or every one the host offers.
     pub const HOST_MCP_SERVERS: &str = "Host MCP servers";
@@ -217,6 +226,9 @@ pub mod labels {
     pub const OPTED_TOOL_BUNDLES: &str = "Opted tool bundles";
     /// What a profile mounts closed until a tool grant opens it.
     pub const GRANT_GATED: &str = "Grant gated";
+    /// Whether a profile gives its agents placed on another host the work
+    /// order tools, shown only when the profile says so: `yes`.
+    pub const PLACED_WORK_ORDERS: &str = "Work orders on another host";
     /// The word of an absent value.
     pub const NONE: &str = "none";
     /// The word of an update field that does not change.
@@ -390,7 +402,7 @@ fn render(
             consequence_blocks(&mut text, &request.consequences, &host_lines, tools);
             for (position, created) in identities.iter().enumerate() {
                 text.block();
-                created_text(&mut text, position + 1, count, &created.spec)?;
+                created_text(&mut text, position + 1, count, created)?;
             }
         }
         RequestAction::Update(update) => {
@@ -607,8 +619,9 @@ fn created_text(
     text: &mut Text,
     position: usize,
     count: usize,
-    spec: &DurableAgentSpec,
+    created: &CreatedSpec,
 ) -> Result<(), IdentityRefusal> {
+    let spec = &created.spec;
     let DurableAgentSpec {
         identity,
         profile: _,
@@ -632,6 +645,9 @@ fn created_text(
         display_name.as_ref().map(DisplayName::as_str),
         labels::NONE,
     );
+    if let Some(group) = &created.presentation_group {
+        text.text(labels::PRESENTATION_GROUP, group);
+    }
     text.instructions(additional_instructions);
     match initial_message {
         None => text.field(labels::INITIAL_MESSAGE, labels::NONE),
@@ -670,6 +686,7 @@ fn update_fields(text: &mut Text, update: &UpdatedSpec) {
         identity,
         expected_spec_digest: _,
         profile,
+        model,
         addressability,
         runtime_mode_override,
         display_name: _,
@@ -680,6 +697,8 @@ fn update_fields(text: &mut Text, update: &UpdatedSpec) {
         peers_add,
         peers_remove,
         tool_overrides,
+        presentation_group: _,
+        clear_presentation_group: _,
     } = update;
     text.field(labels::UPDATE_OF, &quoted(identity));
     match profile {
@@ -692,6 +711,15 @@ fn update_fields(text: &mut Text, update: &UpdatedSpec) {
             ),
         ),
         None => text.field(labels::PROFILE, labels::UNCHANGED),
+    }
+    if let Some(change) = model {
+        let choice = match change {
+            super::AgentModelChange::Select { model } => quoted(model.as_str()),
+            super::AgentModelChange::ProfileDefault => {
+                "profile default (remove override)".to_owned()
+            }
+        };
+        text.field(labels::MODEL, &choice);
     }
     text.field(
         labels::ADDRESSABILITY,
@@ -748,6 +776,7 @@ fn update_text(text: &mut Text, update: &UpdatedSpec) {
         identity,
         expected_spec_digest: _,
         profile: _,
+        model: _,
         addressability: _,
         runtime_mode_override: _,
         display_name,
@@ -758,6 +787,8 @@ fn update_text(text: &mut Text, update: &UpdatedSpec) {
         peers_add: _,
         peers_remove: _,
         tool_overrides: _,
+        presentation_group,
+        clear_presentation_group,
     } = update;
     text.field(labels::TEXT_OF, &quoted(identity));
     text.optional_text(
@@ -765,6 +796,11 @@ fn update_text(text: &mut Text, update: &UpdatedSpec) {
         display_name.as_ref().map(DisplayName::as_str),
         labels::UNCHANGED,
     );
+    if *clear_presentation_group {
+        text.field(labels::PRESENTATION_GROUP, labels::NONE);
+    } else if let Some(group) = presentation_group {
+        text.text(labels::PRESENTATION_GROUP, group);
+    }
     match additional_instructions {
         Some(instructions) => text.instructions(instructions),
         None => text.field(labels::ADDITIONAL_INSTRUCTIONS, labels::UNCHANGED),
@@ -809,6 +845,10 @@ fn consequence_item(consequence: &Consequence) -> String {
             }
             item
         }
+        ConsequenceEffect::ModelSelection { model, .. } => format!(
+            "{identity} uses model {} instead of following the profile model",
+            quoted(model.as_str())
+        ),
         ConsequenceEffect::AuthorityField { key, value } => format!(
             "{identity} authority field {} = {} becomes authority",
             quoted(key),
@@ -845,11 +885,14 @@ pub struct ProfileTools {
     web_search: Option<bool>,
     read_only: bool,
     denied: Vec<String>,
+    discovery_mode: Option<&'static str>,
+    inline_pinned: Vec<String>,
     host_mcp_servers: Vec<String>,
     profile_mcp_servers: Vec<String>,
     bundles: Vec<String>,
     opted_bundles: Vec<String>,
     grant_gated: Vec<String>,
+    placed_work_orders: bool,
 }
 
 fn sorted(mut names: Vec<String>) -> Vec<String> {
@@ -943,11 +986,13 @@ impl ProfileTools {
             web_search,
             read_only,
             deny,
+            discovery,
             mcp,
             mcp_servers,
             rust_bundles,
             bundles,
             grant_gated,
+            placed_work_orders,
         } = &profile.tools;
         let families = [
             (*builtins, "builtins"),
@@ -993,6 +1038,8 @@ impl ProfileTools {
             web_search: *web_search,
             read_only: *read_only,
             denied: sorted(deny.clone()),
+            discovery_mode: discovery.mode.map(meerkat_core::ToolDiscoveryMode::as_str),
+            inline_pinned: sorted(discovery.inline.clone()),
             host_mcp_servers: sorted(mcp.clone()),
             profile_mcp_servers: sorted(
                 mcp_servers
@@ -1003,6 +1050,7 @@ impl ProfileTools {
             bundles: sorted(rust_bundles.clone()),
             opted_bundles: sorted(bundles.clone()),
             grant_gated: sorted(gated),
+            placed_work_orders: *placed_work_orders,
         })
     }
 
@@ -1170,6 +1218,14 @@ fn profile_blocks(text: &mut Text, tools: Option<&ToolConfigurations>) {
             if profile.read_only { "yes" } else { "no" },
         );
         text.list(labels::DENIED_TOOLS, &quoted_names(&profile.denied));
+        // Shown only when the profile states them: a profile without a
+        // discovery choice keeps the rendering it had.
+        if let Some(mode) = profile.discovery_mode {
+            text.field(labels::TOOL_DISCOVERY, mode);
+        }
+        if !profile.inline_pinned.is_empty() {
+            text.list(labels::INLINE_TOOLS, &quoted_names(&profile.inline_pinned));
+        }
         // A profile that names no server of the host narrows nothing: its
         // agents reach every MCP server the host offers.
         if profile.host_mcp_servers.is_empty() {
@@ -1190,6 +1246,11 @@ fn profile_blocks(text: &mut Text, tools: Option<&ToolConfigurations>) {
             &quoted_names(&profile.opted_bundles),
         );
         text.list(labels::GRANT_GATED, &profile.grant_gated);
+        // Shown only when the profile says so: a profile without the key
+        // keeps the rendering it had.
+        if profile.placed_work_orders {
+            text.field(labels::PLACED_WORK_ORDERS, "yes");
+        }
     }
 }
 

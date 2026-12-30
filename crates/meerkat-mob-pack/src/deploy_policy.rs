@@ -343,6 +343,20 @@ max_summary_tokens = 2048
         assert!(matches!(err, DeployPolicyError::Invalid(_)));
     }
 
+    /// Whether a session is told that a compaction is near is the host's
+    /// choice, stated in the realm's `[compaction] near_notice`. A pack's
+    /// deploy defaults cannot carry it: the key is outside the pack's
+    /// compaction allow-list, so a pack that names it is refused.
+    #[test]
+    fn test_a_pack_cannot_state_the_near_compaction_switch() {
+        for stated in ["false", "true"] {
+            let document = format!("[compaction]\nnear_notice = {stated}\n");
+            let err = MobpackDeployPolicy::parse(Some(document.as_bytes()))
+                .expect_err("the near-compaction switch is not a pack knob");
+            assert!(matches!(err, DeployPolicyError::Invalid(_)), "{err:?}");
+        }
+    }
+
     #[test]
     fn test_validate_requires_declared_and_runtime_capability_for_gated_knob() {
         let policy =

@@ -30,10 +30,14 @@ execution, typed events, providers, tools, persistence, runtime control and
 multi-agent orchestration, and every surface and product builds on its
 contracts.
 
-This repository holds the whole platform in one Cargo workspace: the Core
-runtime and the products built around it. Core, Meta and Connect release
-together under one Meerkat version, each through its own release path. Meta
-Forge keeps a version line of its own. See [Releases](#releases).
+This repository holds the whole platform in one Cargo workspace. Core and
+Meta share a release version. Connect and Forge have their own packages.
+See [Releases](#releases).
+
+**[Build a colony or give one agent new tools](meta/installer/COLONY.md)**.
+Choose the [prebuilt Connect and Forge package](meta/installer/release/colony/README.md)
+when your platform is listed, or use the source quickstart. Both include
+Forge's local interview, the Connect agent CLI and the standalone colony host.
 
 ## Products
 
@@ -51,10 +55,9 @@ packaging of agent applications built on Meta.
 
 ## Releases
 
-Meerkat has one version number. Core, Meta and Connect release together with
-matched versions (Meerkat 0.9.9 means Core 0.9.9, Meta 0.9.9 and Connect
-0.9.9), and each product publishes through its own release workflow, tag and
-packages:
+Each product has a separate release workflow and tag. A Core tag includes
+the workspace source. Check each product's release for the published
+archives, supported platforms and compatible versions.
 
 | Product | Tag | Publishes |
 |---------|-----|-----------|
@@ -84,11 +87,24 @@ browser/WASM surfaces use those same contracts.
 
 ### Quick start
 
+For a first CLI run with Bash, Homebrew and an OpenAI API key, use a fresh
+directory. Your provider may charge for the prompt. For Linux without
+Homebrew, other providers or SDKs, use the [quickstart](https://docs.rkat.ai/quickstart).
+If you already use Meerkat, [check the upgrade steps](https://docs.rkat.ai/guides/upgrading) first.
+
 ```bash
 brew install lukacf/meerkat/rkat
-export RKAT_OPENAI_API_KEY="sk-..."
-rkat run "What is the capital of France? Answer in one sentence."
+{
+  read -rsp 'OpenAI API key: ' RKAT_OPENAI_API_KEY
+  echo
+  export RKAT_OPENAI_API_KEY
+  rkat run "What is the capital of France? Answer in one sentence."
+}
 ```
+
+Look for a reply naming Paris. If the command fails, check the
+[first-run troubleshooting steps](https://docs.rkat.ai/quickstart#if-the-first-run-fails)
+or [report a bug](#reporting-a-bug) without sharing your key.
 
 The Homebrew tap supports macOS and Linux and installs `rkat`, `rkat-rpc`,
 `rkat-rest` and `rkat-mcp`. Other installation paths:
@@ -126,13 +142,22 @@ or fallback Azure key/endpoint pair the OpenAI environment default.
 
 </details>
 
-The catalog defaults are `gpt-6-astra` (OpenAI, and the global default) and
-`claude-opus-5-5` (Anthropic). The Gemini default is `gemini-4-argon` from
+The catalog defaults are `gpt-6.3-astra` (OpenAI, and the global default;
+`gpt-6-astra` through 0.9.22, which GitHub Copilot, ChatGPT sign-in and Azure
+OpenAI routes keep as their own default) and, for Anthropic,
+`claude-opus-5-5` in 0.9.34 and `claude-opus-5-6` from 0.9.35.
+The Gemini default is `gemini-4-argon` from
 0.9.1 through 0.9.17; 0.9.18 changes it to `gemini-4-neon`.
-Both Gemini defaults require paid Gemini API access; on the free tier select
+Since December 15, 2026, the [Gemini API](https://aistudio.google.com/docs/changelog#12-15-2026)
+routes Argon requests from existing projects to `gemini-4-carbon` at Carbon
+rates. New projects cannot call Argon. Carbon and Neon require paid Gemini
+API access; on the free tier select
 `gemini-3.8-flash` or `gemini-4-hydrogen` (available from 0.9.15).
-Neon support, from 0.9.18, includes `low`/`medium`/`high`; Meerkat does not yet
-send Google's `xhigh`. Argon and Hydrogen remain explicitly selectable.
+Neon support, from 0.9.18, includes `low`/`medium`/`high`; Meerkat does not
+send Google's `xhigh` for Neon. Hydrogen takes `xhigh` from 0.9.23, through
+`reasoning_effort`, on the Gemini API and on Vertex AI (for Vertex AI:
+documented for the model on Google Cloud's model page; not confirmed by a
+live request).
 Catalog support does not guarantee access for an API organization or through
 Azure, Copilot or custom backends, so select an available model explicitly
 when needed:
@@ -303,10 +328,13 @@ schedule, WorkGraph and durable-job substrates are always linked, and hosts
 choose whether to expose their services and tools.
 
 Meerkat is pre-1.0 and patch releases can contain declared public API breaks.
-Exactly pin the Meerkat crate family and bump deliberately:
+Pin the Meerkat crate family together. The example tracks `main`, which can
+be ahead of crates.io. If Cargo cannot find the version shown, [choose a
+published version](https://docs.rkat.ai/rust/overview#choose-a-published-version)
+for all Meerkat crates and use the examples from that release.
 
 ```toml
-meerkat = { version = "=0.9.21", features = ["sqlite-store", "session-store"] }
+meerkat = { version = "=0.9.41", features = ["sqlite-store", "session-store"] }
 ```
 
 ### Architecture
@@ -376,8 +404,12 @@ of more than 100 integrations with agent-led discovery and installation beyond
 it: describe a task, review the proposed software and access, and let Connect
 guide the setup. Core and `rkat` do not depend on Connect.
 
-Connect is published as a complete CLI archive for Apple silicon macOS and for
-Linux x86_64. To set up a first integration:
+For an agent that discovers missing tools and asks for access during the
+same session, [build and run `meerkat-connect agent`](meta/installer/COLONY.md#give-one-agent-a-missing-tool)
+from this checkout. This works independently of Forge.
+
+For the separate realm setup workflow, use a Connect release that has an
+archive for your platform and follow its version requirements.
 
 1. Download the archive for your platform
    (`meerkat-connect-<version>-<platform>.tar.gz`) and its `.sha256` file from
@@ -414,10 +446,14 @@ and behavior, and build a deployment package you can review and install. Forge
 is the setup and application authoring tool in Meerkat Meta. It is a developer
 alpha and keeps its own version line.
 
-Forge opens from a prepared package, not from a source checkout. Download the
-package for your platform (Apple silicon macOS or Linux x86_64) from a Forge
-release, unpack it into a new folder you will keep, open a terminal there and
-run:
+To interview the Guide and run a local colony, follow the
+[download guide](meta/installer/release/colony/README.md) for an available
+`colony-v` release or the [source quickstart](meta/installer/COLONY.md)
+for a clean Git checkout.
+
+To use the packaged application wizard, download a prepared ZIP for your
+platform from a Forge release. Unpack it into a new folder you will keep,
+open a terminal there and run the launcher.
 
 ```bash
 bash start.sh
@@ -534,6 +570,14 @@ make -C meta test-python    # Meta's Python SDK against a freshly built gateway
 
 `node scripts/core-workspace-args.mjs --product <name>` prints a product's
 packages as `-p` arguments, from [`ci/products.json`](ci/products.json).
+
+## Reporting a bug
+
+For a reproducible, non-sensitive bug, search the [Meerkat issue tracker](https://github.com/lukacf/meerkat/issues) first. If there is no matching issue, open one there; you do not need to prepare a pull request. Include the affected product and version, operating system, the smallest steps that show the problem, and what you expected versus what happened. Remove credentials and private project data from examples and logs.
+
+**Without GitHub filing access:** If your project has access to Meerkat Support, your coding agent can report the bug in a private support case instead. The developer signs in to [Meerkat Support](https://support.rkat.ai/account) to pair the agent with the project; an already paired agent can use the [support instructions](.claude/skills/meerkat-support/SKILL.md) directly. Keep the case ID for follow-up. Do not post a pairing key or API key in an issue or support case.
+
+If neither route is available to you, give the sanitized report to a project maintainer or teammate who can file it. If you are a coding agent, return the ready-to-file text to your developer and say that it **has not been submitted**.
 
 ## Contributing
 

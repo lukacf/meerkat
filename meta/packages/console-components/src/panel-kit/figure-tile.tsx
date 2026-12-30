@@ -260,7 +260,7 @@ export function FigureTile({
           </span>
         ) : null}
         {delta && foot ? " " : null}
-        {foot ? <span className="cc-figure__foot-text">{foot}</span> : null}
+        {foot ? <span className="cc-figure__foot-text" title={typeof foot === "string" ? foot : undefined}>{foot}</span> : null}
       </span>
     </>
   );

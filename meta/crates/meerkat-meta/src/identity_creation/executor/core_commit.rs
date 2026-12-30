@@ -396,6 +396,8 @@ fn create_request(
         })
         .with_labels(spec.labels.clone())
         .with_additional_instructions(spec.additional_instructions.clone());
+    core.presentation_group
+        .clone_from(&created.presentation_group);
     if let Some(display_name) = &spec.display_name {
         core = core.with_display_name(display_name.as_str());
     }
@@ -464,16 +466,32 @@ pub(super) async fn create(
     identities: &[CreatedSpec],
 ) -> Result<ChangeCommitted, ExecutorError> {
     let mut requests = Vec::with_capacity(identities.len());
+    let mut models: std::collections::BTreeMap<_, _> = commit.request.selected_models().collect();
+    if models.len() != commit.request.selected_models().count() {
+        return Ok(ChangeCommitted::refused(
+            super::super::model_choice::malformed(0),
+        ));
+    }
     for (index, created) in identities.iter().enumerate() {
         let memory_bound = executor.specs.as_ref().is_some_and(|specs| {
             specs.memory_bound(commit.mob.definition(), created.spec.profile.as_str())
         });
         match create_request(created, index, commit.mob.definition(), memory_bound) {
-            Ok(request) => requests.push(
-                request.with_preparation(preparation_of(commit, created.spec.profile.as_str())),
-            ),
+            Ok(mut request) => {
+                if let Some(model) = models.remove(created.spec.identity.as_str()) {
+                    request.spec = request.spec.with_model_override(model.as_str());
+                }
+                requests.push(
+                    request.with_preparation(preparation_of(commit, created.spec.profile.as_str())),
+                );
+            }
             Err(refusal) => return Ok(ChangeCommitted::refused(refusal)),
         }
+    }
+    if !models.is_empty() {
+        return Ok(ChangeCommitted::refused(
+            super::super::model_choice::malformed(0),
+        ));
     }
     let grant = matches!(commit.requester, ChangeRequester::Agent { .. })
         .then(|| IdentityGrantRequest::for_specs(requests.iter().map(|request| &request.spec)));
@@ -660,6 +678,7 @@ mod tool_overrides_row_tests {
     /// overrides `tool_overrides`.
     fn desk(tool_overrides: AgentToolOverrides) -> CreatedSpec {
         CreatedSpec {
+            presentation_group: None,
             spec: DurableAgentSpec {
                 identity: AgentIdentity::parse("desk").expect("an identity"),
                 profile: ProfileName::from("worker"),

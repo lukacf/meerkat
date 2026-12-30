@@ -1,4 +1,5 @@
 import React from "react";
+import { useRecordPages } from "./record-pages";
 
 import { AUTOMATIC, isConsoleMobNotLoaded, type ConsoleRequestBy } from "../../../packages/console-core/src/mob-door";
 import {
@@ -26,6 +27,7 @@ import {
   type ConsoleSchedule,
   type ConsoleScheduleCommand,
   type ConsoleScheduleDraft,
+  type ScheduleDraftIssue,
   type ConsoleScheduleEditing,
   type ConsoleScheduleIntervalUnit,
   type ConsoleScheduleTakeover,
@@ -36,10 +38,13 @@ import {
   formatRunTime,
   nextPlannedRun,
   planScheduleRuns,
+  scheduleRunBars,
   type ScheduleKind,
   type ScheduleRunPlan,
 } from "../lib/schedule-runs";
 import {
+  ActivityBars,
+  Button,
   Chip,
   Countdown,
   DotStrip,
@@ -47,10 +52,56 @@ import {
   KitGlyph,
   LoadingState,
   Notice,
+  plural,
   useAgentDirectory,
   type DotShape,
   type DotStripItem,
 } from "../../../packages/console-components/src/panel-kit";
+
+/** Keep the same button focused while a deletion is pending. A repeated
+ * keystroke or click on Delete then keeps the schedule. */
+export function ScheduleDelete({ id, name, confirming, onChange, onDelete, busy, inline = false }: {
+  id: string;
+  name: string;
+  confirming: boolean;
+  onChange: (confirming: boolean) => void;
+  onDelete: () => void;
+  busy: boolean;
+  inline?: boolean;
+}) {
+  const prefix = inline ? "schedule-delete" : "schedules-delete";
+  const toggle = React.useRef<HTMLButtonElement>(null);
+  const escape = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (!confirming || event.key !== "Escape" || event.nativeEvent.isComposing || busy) return;
+    event.preventDefault();
+    event.stopPropagation();
+    toggle.current?.focus();
+    onChange(false);
+  };
+  return (
+    <>
+      {confirming && (
+        <Button
+          size="sm" variant="danger" aria-label={`Confirm deleting ${name}`}
+          data-testid={`${prefix}-confirm:${id}`} disabled={busy}
+          onClick={onDelete} onKeyDown={escape}
+        >
+          Confirm delete
+        </Button>
+      )}
+      <Button
+        ref={toggle} size="sm" variant={inline && !confirming ? "danger" : "ghost"}
+        className={!inline && !confirming ? "schedules__delete" : undefined}
+        aria-label={confirming ? `Keep ${name}` : `Delete ${name}`}
+        data-testid={`${prefix}${confirming ? "-cancel" : ""}:${id}`}
+        disabled={busy} onKeyDown={escape}
+        onClick={() => { toggle.current?.focus(); onChange(!confirming); }}
+      >
+        {confirming ? "Keep" : "Delete"}
+      </Button>
+    </>
+  );
+}
 
 /// The least time between two list reads the pane's refreshes cause: the
 /// list reads the whole schedule store, and the pane refreshes on activity.
@@ -91,7 +142,7 @@ export interface ScheduleFormProps {
   /** The schedule being edited; null for a new one. */
   schedule: ConsoleSchedule | null;
   draft: ConsoleScheduleDraft;
-  error: string | null;
+  error: string | ScheduleDraftIssue | null;
   /** A write is running: the save button waits. */
   busy: boolean;
   /** This form's save is the running write. */
@@ -101,6 +152,8 @@ export interface ScheduleFormProps {
   onSubmit: (event: React.FormEvent) => void;
   onCancel: () => void;
   formatTime?: (iso: string) => string;
+  /** A form in agent details takes focus and handles its own Escape. */
+  inline?: boolean;
   /** Fields before the message (the Schedules panel's agent choice). */
   lead?: React.ReactNode;
   /** A question for the viewer above the form's buttons (a takeover to confirm). */
@@ -126,155 +179,211 @@ export function ScheduleForm({
   onToggleWeekday,
   onSubmit,
   onCancel,
+  inline = false,
   formatTime = formatScheduleTime,
   lead,
   notice,
   className,
 }: ScheduleFormProps): React.JSX.Element {
+  const formRef = React.useRef<HTMLFormElement>(null);
+  const errorId = React.useId();
+  const issue = typeof error === "string" ? null : error;
+  const localZone = React.useMemo(viewerTimeZone, []);
+  React.useLayoutEffect(() => {
+    if (!issue) return;
+    const form = formRef.current;
+    const field = form?.querySelector<HTMLElement>(`[name="${issue.field}"]`);
+    // The drawer may have a pinned header. Reveal the label as well as
+    // the input and its message, including on a second submit.
+    field?.focus({ preventScroll: true });
+    field?.closest("label")?.scrollIntoView?.({ block: "nearest" });
+    form?.querySelector(".console-schedules__issue")?.scrollIntoView?.({ block: "nearest" });
+  }, [issue]);
+
+  function fieldProps(name: ScheduleDraftIssue["field"]) {
+    return issue?.field === name
+      ? { name, "aria-invalid": true, "aria-describedby": errorId }
+      : { name };
+  }
+
+  function fieldError(name: ScheduleDraftIssue["field"]) {
+    return issue?.field === name ? (
+      <p className="console-schedules__issue" id={errorId} role="alert" data-testid="schedule-form-error">
+        {issue.error}
+      </p>
+    ) : null;
+  }
+
   return (
     <form
+      ref={formRef}
       className={["console-schedules__form", className].filter(Boolean).join(" ")}
       data-testid={`schedule-form:${identity}`}
       aria-label={schedule ? "Edit schedule" : "New schedule"}
+      aria-busy={saving || undefined}
       onSubmit={onSubmit}
+      onKeyDown={inline ? event => {
+        if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing || saving) return;
+        event.preventDefault();
+        event.stopPropagation();
+        onCancel();
+      } : undefined}
     >
-      {lead}
-      <label className="console-schedules__field">
-        Name (optional)
-        <input
-          className="cc-input"
-          data-testid="schedule-form-name"
-          value={draft.name}
-          onChange={(event) => change({ name: event.target.value })}
-        />
-      </label>
-      <label className="console-schedules__field">
-        Message
-        <textarea
-          className="cc-input"
-          data-testid="schedule-form-content"
-          rows={3}
-          value={draft.content}
-          onChange={(event) => change({ content: event.target.value })}
-        />
-      </label>
-      <label className="console-schedules__field">
-        When
-        <span className="cc-select">
-          <select
-            className="cc-select__control"
-            data-testid="schedule-form-timing"
-            value={draft.timing}
-            onChange={(event) => change({ timing: event.target.value as ConsoleScheduleTimingKind })}
-          >
-            {schedule ? (
-              <option value="keep">{`Keep: ${describeScheduleTrigger(schedule.trigger, formatTime)}`}</option>
-            ) : null}
-            <option value="once">Once</option>
-            <option value="interval">Repeating</option>
-            <option value="daily">Daily</option>
-          </select>
-          <KitGlyph name="chevron" className="cc-select__chevron" />
-        </span>
-      </label>
-      {draft.timing === "once" ? (
+      <fieldset className="console-schedules__inputs" aria-label="Schedule details" disabled={saving}>
+        {lead}
         <label className="console-schedules__field">
-          At
+          Name (optional)
           <input
             className="cc-input"
-            type="datetime-local"
-            data-testid="schedule-form-at"
-            value={draft.at}
-            onChange={(event) => change({ at: event.target.value })}
+            autoFocus={inline}
+            data-testid="schedule-form-name"
+            value={draft.name}
+            onChange={(event) => change({ name: event.target.value })}
           />
         </label>
-      ) : null}
-      {draft.timing === "interval" ? (
-        <>
-          <div className="console-schedules__inline">
-            <label className="console-schedules__field">
-              Every
-              <input
-                className="cc-input"
-                type="number"
-                min={1}
-                step={1}
-                data-testid="schedule-form-every"
-                value={draft.every}
-                onChange={(event) => change({ every: event.target.value })}
-              />
-            </label>
-            <label className="console-schedules__field">
-              Unit
-              <span className="cc-select">
-                <select
-                  className="cc-select__control"
-                  data-testid="schedule-form-unit"
-                  value={draft.unit}
-                  onChange={(event) => change({ unit: event.target.value as ConsoleScheduleIntervalUnit })}
-                >
-                  <option value="minutes">minutes</option>
-                  <option value="hours">hours</option>
-                  <option value="days">days</option>
-                </select>
-                <KitGlyph name="chevron" className="cc-select__chevron" />
-              </span>
-            </label>
-          </div>
+        <label className="console-schedules__field">
+          Message
+          <textarea
+            className="cc-input"
+            data-testid="schedule-form-content"
+            {...fieldProps("content")}
+            rows={3}
+            value={draft.content}
+            onChange={(event) => change({ content: event.target.value })}
+          />
+        </label>
+        {fieldError("content")}
+        <label className="console-schedules__field">
+          When
+          <span className="cc-select">
+            <select
+              className="cc-select__control"
+              data-testid="schedule-form-timing"
+              {...fieldProps("timing")}
+              value={draft.timing}
+              onChange={(event) => change({ timing: event.target.value as ConsoleScheduleTimingKind })}
+            >
+              {schedule ? (
+                <option value="keep">{`Keep: ${describeScheduleTrigger(schedule.trigger, formatTime)}`}</option>
+              ) : null}
+              <option value="once">Once</option>
+              <option value="interval">Repeating</option>
+              <option value="daily">Daily</option>
+            </select>
+            <KitGlyph name="chevron" className="cc-select__chevron" />
+          </span>
+        </label>
+        {fieldError("timing")}
+        {draft.timing === "once" ? (
           <label className="console-schedules__field">
-            First send (optional; one interval from now when blank)
+            At ({localZone})
             <input
               className="cc-input"
               type="datetime-local"
-              data-testid="schedule-form-start"
-              value={draft.start}
-              onChange={(event) => change({ start: event.target.value })}
+              data-testid="schedule-form-at"
+              {...fieldProps("at")}
+              value={draft.at}
+              onChange={(event) => change({ at: event.target.value })}
             />
           </label>
-        </>
-      ) : null}
-      {draft.timing === "daily" ? (
-        <>
-          <label className="console-schedules__field">
-            At
-            <input
-              className="cc-input"
-              type="time"
-              data-testid="schedule-form-time"
-              value={draft.time}
-              onChange={(event) => change({ time: event.target.value })}
-            />
-          </label>
-          <fieldset className="console-schedules__days">
-            <legend>On (every day when none is picked)</legend>
-            {WEEKDAYS.map(({ day, label }) => (
-              <label key={day}>
+        ) : null}
+        {fieldError("at")}
+        {draft.timing === "interval" ? (
+          <>
+            <div className="console-schedules__inline">
+              <label className="console-schedules__field">
+                Every
                 <input
-                  type="checkbox"
-                  data-testid={`schedule-form-day:${day}`}
-                  checked={draft.weekdays.includes(day)}
-                  onChange={() => onToggleWeekday(day)}
+                  className="cc-input"
+                  type="number"
+                  min={1}
+                  step={1}
+                  data-testid="schedule-form-every"
+                  {...fieldProps("every")}
+                  value={draft.every}
+                  onChange={(event) => change({ every: event.target.value })}
                 />
-                {label}
               </label>
-            ))}
-          </fieldset>
-          <label className="console-schedules__field">
-            Time zone
-            <input
-              className="cc-input"
-              data-testid="schedule-form-timezone"
-              value={draft.timezone}
-              onChange={(event) => change({ timezone: event.target.value })}
-            />
-          </label>
-        </>
-      ) : null}
+              <label className="console-schedules__field">
+                Unit
+                <span className="cc-select">
+                  <select
+                    className="cc-select__control"
+                    data-testid="schedule-form-unit"
+                    value={draft.unit}
+                    onChange={(event) => change({ unit: event.target.value as ConsoleScheduleIntervalUnit })}
+                  >
+                    <option value="minutes">minutes</option>
+                    <option value="hours">hours</option>
+                    <option value="days">days</option>
+                  </select>
+                  <KitGlyph name="chevron" className="cc-select__chevron" />
+                </span>
+              </label>
+            </div>
+            {fieldError("every")}
+            <label className="console-schedules__field">
+              First send ({localZone}, optional)
+              <span>Leave blank to start one interval from now.</span>
+              <input
+                className="cc-input"
+                type="datetime-local"
+                data-testid="schedule-form-start"
+                {...fieldProps("start")}
+                value={draft.start}
+                onChange={(event) => change({ start: event.target.value })}
+              />
+            </label>
+          </>
+        ) : null}
+        {fieldError("start")}
+        {draft.timing === "daily" ? (
+          <>
+            <label className="console-schedules__field">
+              At
+              <input
+                className="cc-input"
+                type="time"
+                data-testid="schedule-form-time"
+                {...fieldProps("time")}
+                value={draft.time}
+                onChange={(event) => change({ time: event.target.value })}
+              />
+            </label>
+            {fieldError("time")}
+            <fieldset className="console-schedules__days">
+              <legend>Days (every day if left blank)</legend>
+              {WEEKDAYS.map(({ day, label }) => (
+                <label key={day}>
+                  <input
+                    type="checkbox"
+                    data-testid={`schedule-form-day:${day}`}
+                    checked={draft.weekdays.includes(day)}
+                    onChange={() => onToggleWeekday(day)}
+                  />
+                  {label}
+                </label>
+              ))}
+            </fieldset>
+            <label className="console-schedules__field">
+              Time zone
+              <input
+                className="cc-input"
+                data-testid="schedule-form-timezone"
+                {...fieldProps("timezone")}
+                value={draft.timezone}
+                onChange={(event) => change({ timezone: event.target.value })}
+              />
+            </label>
+          </>
+        ) : null}
+        {fieldError("timezone")}
+      </fieldset>
       <p className="console-schedules__hint">
         Each send goes to {agentName || identity} as you, through the same checks as a message you send now.
       </p>
       {notice}
-      {error ? (
+      {typeof error === "string" && error ? (
         <Notice tone="crit" role="alert" className="console-schedules__error" testId="schedule-form-error">
           {error}
         </Notice>
@@ -289,7 +398,7 @@ export function ScheduleForm({
           data-testid="schedule-form-cancel"
           onClick={onCancel}
         >
-          Cancel
+          {saving ? "Close" : "Cancel"}
         </button>
       </div>
     </form>
@@ -408,6 +517,37 @@ export function scheduleStripItems(plans: readonly ScheduleRunPlan[]): DotStripI
   return items;
 }
 
+/** Draw distinct runs when they fit. Crowded schedules need the actual
+ * volume per time window, including runs beyond the individual mark cap. */
+function forecast(plans: readonly ScheduleRunPlan[], now: number, width: number) {
+  const capacity = Math.max(1, Math.floor(width / 7));
+  const times: number[] = [];
+  let dense = false;
+  for (const plan of plans) {
+    if (plan.truncated || times.length + plan.runs.length > capacity) {
+      dense = true;
+      break;
+    }
+    times.push(...plan.runs);
+  }
+  if (!dense) {
+    times.sort((a, b) => a - b);
+    const spacing = SCHEDULE_RUN_WINDOW_MS / capacity;
+    dense = times.some((t, i) => i > 0 && t - times[i - 1] < spacing);
+  }
+  if (dense) {
+    const bars = scheduleRunBars(plans, now);
+    return { bars, total: bars.reduce((sum, value) => sum + value, 0) };
+  }
+  const marks = scheduleStripItems(plans);
+  return { marks, total: marks.filter(mark => !mark.faint).length };
+}
+
+function scheduleWords(schedule: ConsoleSchedule) {
+  return [schedule.name || "Untitled schedule", schedule.scheduleId,
+    schedule.content, describeSchedulePhase(schedule.phase)].join(" ");
+}
+
 export interface SchedulesSectionProps {
   /** The agent whose schedules the section lists. */
   identity: string;
@@ -440,7 +580,7 @@ interface ScheduleFormState {
   /** The schedule being edited; null for a new one. */
   schedule: ConsoleSchedule | null;
   draft: ConsoleScheduleDraft;
-  error: string | null;
+  error: ScheduleDraftIssue | null;
 }
 
 /**
@@ -450,7 +590,12 @@ interface ScheduleFormState {
  * anyone else sees the list read-only. The gateway judges every change.
  * Above the list, the next run and a strip of the next seven days.
  */
-export function SchedulesSection({
+export function SchedulesSection(props: SchedulesSectionProps): React.JSX.Element {
+  // A reused details pane must not carry a pending edit to a new owner.
+  return <AgentSchedules key={props.identity} {...props} />;
+}
+
+function AgentSchedules({
   identity,
   editing,
   run,
@@ -467,16 +612,28 @@ export function SchedulesSection({
   // The section's own read was not made: the agent's mob is not loaded.
   const [notLoaded, setNotLoaded] = React.useState(false);
   const [actionError, setActionError] = React.useState<string | null>(null);
-  const [busy, setBusy] = React.useState<string | null>(null);
+  const [busy, setBusy] = React.useState<string | ScheduleFormState | null>(null);
   // A sender that is an agent reads by its display name, a console identity
   // in words; other senders (the console's own principals) read as they are.
   const directory = useAgentDirectory();
   const senderLabel = (sender: string) => directory.lookup(sender)?.label;
   const [confirmingDelete, setConfirmingDelete] = React.useState<string | null>(null);
   const [form, setForm] = React.useState<ScheduleFormState | null>(null);
+  const activeForm = React.useRef(form);
+  React.useLayoutEffect(() => { activeForm.current = form; }, [form]);
   // A change held back until the viewer confirms taking the schedule over.
   const [takeover, setTakeover] = React.useState<PendingScheduleTakeover | null>(null);
   const [stripRef, stripWidth] = useMeasuredWidth<HTMLDivElement>(480);
+  const pages = useRecordPages(schedules, scheduleWords, { size: 12, label: "schedules", testId: "agent-schedules-search" });
+  React.useEffect(() => { setConfirmingDelete(null); }, [pages.range.index, pages.matches]);
+  const opener = React.useRef<HTMLButtonElement | null>(null);
+  const create = React.useRef<HTMLButtonElement>(null);
+  React.useLayoutEffect(() => {
+    if (form || !opener.current) return;
+    const target = opener.current.isConnected ? opener.current : create.current;
+    opener.current = null;
+    target?.focus();
+  }, [form]);
   const runRef = React.useRef(run);
   runRef.current = run;
   const nowRef = React.useRef(now);
@@ -557,14 +714,16 @@ export function SchedulesSection({
     [schedules, nowMinute],
   );
   const next = nextPlannedRun(plans);
-  const stripItems = React.useMemo(() => scheduleStripItems(plans), [plans]);
+  const strip = React.useMemo(() => forecast(plans, nowMinute, stripWidth), [plans, nowMinute, stripWidth]);
+  const planned = plural(strip.total, "planned run");
+  const stripLabel = `Next 7 days, ${planned}`;
 
   async function write(
     command: ConsoleScheduleCommand,
     params: Record<string, unknown>,
     key: string,
   ): Promise<boolean> {
-    setBusy(key);
+    setBusy(key === "form" && form ? form : key);
     setActionError(null);
     setTakeover(null);
     let done = false;
@@ -573,22 +732,24 @@ export function SchedulesSection({
       done = true;
     } catch (error) {
       if (alive.current) {
-        // A change that would take the schedule over waits for the viewer;
-        // nothing was changed.
+        const stale = key === "form" && activeForm.current !== form;
         const asked = scheduleTakeover(error);
         if (asked) {
-          setTakeover({ identity, command, params, key, takeover: asked });
-        } else {
-          setActionError(scheduleErrorMessage(error, command));
+          // No write occurred. Enable the prompt immediately, without
+          // waiting for a refresh. Confirmation retains the original revision.
+          if (!stale) setTakeover({ identity, command, params, key, takeover: asked });
+          setBusy(null);
+          return false;
         }
+        if (!stale || !activeForm.current) setActionError(scheduleErrorMessage(error, command));
         if (scheduleIsGone(error)) {
-          setForm(null);
+          setForm(current => current === form && current?.schedule?.scheduleId === params.schedule_id ? null : current);
           setConfirmingDelete(null);
         }
       }
     }
+    if (alive.current) await load();
     if (alive.current) setBusy(null);
-    await load();
     return done;
   }
 
@@ -598,18 +759,22 @@ export function SchedulesSection({
     if (!takeover || busy) return;
     const { command, params, key } = takeover;
     void write(command, scheduleTakeoverParams(params), key).then((done) => {
-      if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) setForm(null);
+      if (done && alive.current && command === CONSOLE_SCHEDULE_COMMANDS.update) {
+        setForm(current => current === form ? null : current);
+      }
     });
   }
 
-  function openNew() {
+  function openNew(event: React.MouseEvent<HTMLButtonElement>) {
+    opener.current = event.currentTarget;
     setActionError(null);
     setConfirmingDelete(null);
     setTakeover(null);
     setForm({ schedule: null, draft: emptyScheduleDraft(now(), timezone ?? viewerTimeZone()), error: null });
   }
 
-  function openEdit(schedule: ConsoleSchedule) {
+  function openEdit(schedule: ConsoleSchedule, button: HTMLButtonElement) {
+    opener.current = button;
     setActionError(null);
     setConfirmingDelete(null);
     setTakeover(null);
@@ -639,12 +804,12 @@ export function SchedulesSection({
       ? scheduleUpdateParams(form.schedule, form.draft, now())
       : scheduleCreateParams(form.draft, now());
     if ("error" in request) {
-      setForm({ ...form, error: request.error });
+      setForm({ ...form, error: request });
       return;
     }
     const command = form.schedule ? CONSOLE_SCHEDULE_COMMANDS.update : CONSOLE_SCHEDULE_COMMANDS.create;
     void write(command, request.params, "form").then((done) => {
-      if (done && alive.current) setForm(null);
+      if (done && alive.current) setForm(current => current === form ? null : current);
     });
   }
 
@@ -699,6 +864,8 @@ export function SchedulesSection({
               type="button"
               className="cc-btn cc-btn--sm"
               data-testid={`schedules-new:${identity}`}
+              ref={create}
+              disabled={busy !== null}
               onClick={openNew}
             >
               New schedule
@@ -743,30 +910,44 @@ export function SchedulesSection({
             )}
           </p>
           <div className="console-schedules__strip">
-            <span className="console-schedules__strip-label" aria-hidden="true">Next 7 days</span>
-            <DotStrip
-              items={stripItems}
-              start={nowMinute}
-              end={nowMinute + SCHEDULE_RUN_WINDOW_MS}
-              width={Math.max(160, stripWidth)}
-              height={18}
-              axis
-              label={`Next 7 days: ${stripItems.filter((item) => !item.faint).length} planned runs`}
-              testIdPrefix={`schedule-run:${identity}`}
-              testId={`schedules-strip:${identity}`}
-            />
+            <span className="console-schedules__strip-label" aria-hidden="true">
+              Next 7 days · {planned}
+            </span>
+            {strip.bars ? (
+              <ActivityBars
+                values={strip.bars}
+                span={SCHEDULE_RUN_WINDOW_MS}
+                end={nowMinute + SCHEDULE_RUN_WINDOW_MS}
+                width={stripWidth} height={48}
+                label={stripLabel} upcoming unit="runs"
+                testId={`schedules-strip:${identity}`}
+              />
+            ) : (
+              <DotStrip
+                items={strip.marks}
+                start={nowMinute}
+                end={nowMinute + SCHEDULE_RUN_WINDOW_MS}
+                width={stripWidth}
+                height={18}
+                axis
+                label={stripLabel}
+                testIdPrefix={`schedule-run:${identity}`}
+                testId={`schedules-strip:${identity}`}
+              />
+            )}
           </div>
         </div>
       ) : null}
       {form && editing.canChange ? (
         <ScheduleForm
-          identity={identity}
+          key={form.schedule?.scheduleId ?? null}
+          inline identity={identity}
           agentName={agentName}
           schedule={form.schedule}
           draft={form.draft}
           error={form.error}
           busy={busy !== null}
-          saving={busy === "form"}
+          saving={busy === form}
           onChange={change}
           onToggleWeekday={toggleWeekday}
           onSubmit={submit}
@@ -783,9 +964,14 @@ export function SchedulesSection({
         <EmptyState inline title="No schedules for this agent." testId={`schedules-empty:${identity}`} />
       ) : null}
       {schedules.length > 0 ? (
-        <ul className="console-schedules__list">
-          {schedules.map(renderSchedule)}
-        </ul>
+        <div className="record-pages" ref={pages.section}>
+          {pages.filters}
+          {pages.visible.length ? (
+            <ul className="console-schedules__list">
+              {pages.visible.map(renderSchedule)}
+            </ul>
+          ) : <EmptyState inline kind="filtered" title="No matching schedules" />}
+        </div>
       ) : null}
     </section>
   );
@@ -848,7 +1034,7 @@ export function SchedulesSection({
               aria-label={`Edit ${label}`}
               data-testid={`schedule-edit:${id}`}
               disabled={working}
-              onClick={() => openEdit(schedule)}
+              onClick={event => openEdit(schedule, event.currentTarget)}
             >
               Edit
             </button>
@@ -877,39 +1063,11 @@ export function SchedulesSection({
                 Resume
               </button>
             ) : null}
-            {confirmingDelete === id ? (
-              <>
-                <button
-                  type="button"
-                  className="cc-btn cc-btn--sm cc-btn--danger"
-                  aria-label={`Confirm deleting ${label}`}
-                  data-testid={`schedule-delete-confirm:${id}`}
-                  disabled={working}
-                  onClick={() => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.delete)}
-                >
-                  Confirm delete
-                </button>
-                <button
-                  type="button"
-                  className="cc-btn cc-btn--sm cc-btn--ghost"
-                  data-testid={`schedule-delete-cancel:${id}`}
-                  onClick={() => setConfirmingDelete(null)}
-                >
-                  Keep
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                className="cc-btn cc-btn--sm cc-btn--danger"
-                aria-label={`Delete ${label}`}
-                data-testid={`schedule-delete:${id}`}
-                disabled={working}
-                onClick={() => setConfirmingDelete(id)}
-              >
-                Delete
-              </button>
-            )}
+            <ScheduleDelete
+              inline id={id} name={label} busy={working} confirming={confirmingDelete === id}
+              onChange={confirming => setConfirmingDelete(confirming ? id : null)}
+              onDelete={() => runAction(schedule, CONSOLE_SCHEDULE_COMMANDS.delete)}
+            />
           </div>
         ) : null}
       </li>

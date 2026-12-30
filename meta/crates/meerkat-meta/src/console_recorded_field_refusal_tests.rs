@@ -1097,6 +1097,7 @@ async fn a_console_with_no_runtime_answers_a_hidden_name_in_a_recorded_field_by_
             },
             true,
             false,
+            None,
             Some(controller),
             Some(&view),
             &crate::console_aggregator::ConsoleSendScope::Anonymous,
@@ -1242,6 +1243,7 @@ fn every_caller_of_the_member_resolution_gives_the_recorded_refusal_or_names_no_
         ]);
     let voice_verbs = [
         crate::console_voice::VOICE_OPEN_METHOD,
+        crate::console_voice::VOICE_PREPARE_METHOD,
         crate::console_voice::VOICE_READINESS_METHOD,
         crate::console_voice::VOICE_CLOSE_METHOD,
         crate::console_voice::VOICE_ANSWER_RECEIVED_METHOD,
@@ -1751,6 +1753,7 @@ async fn the_door_of_a_console_with_no_runtime_asks_the_rules_about_the_name_as_
                 },
                 true,
                 false,
+                None,
                 Some(&controller),
                 Some(&view),
                 &crate::console_aggregator::ConsoleSendScope::Anonymous,

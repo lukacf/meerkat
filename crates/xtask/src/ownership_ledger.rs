@@ -2697,8 +2697,8 @@ fn state_cells() -> Vec<StateCellEntry> {
             StateClass::DerivedProjection,
             "RosterAuthority + spawn/retire/wire event projection contract",
             Some(contract(
-                "MeerkatSpawned/Retired + PeersWired/PeersUnwired event lineage + session-bridge assignment updates",
-                "spawn finalization, disposal retirement, wire/unwire mutation, resume replay",
+                "MeerkatSpawned/Retired + PeersWired/PeersUnwired event lineage + session-bridge assignment updates + the labels a roster declaration names, set on its member's entry at each declared apply",
+                "spawn finalization, disposal retirement, wire/unwire mutation, resume replay, the declared apply's label follow",
                 StalenessPolicy::Forbidden,
             )),
             EntryStatus::Closed,

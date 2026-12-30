@@ -109,10 +109,18 @@ pub enum InputAbandonReason {
     /// with no input bound to it: nothing refused that run, there was nothing
     /// to resume, and no input carries this reason for it.
     ResumeRefused,
-    /// The input was bound to a run that resumed from its committed rounds
-    /// after a restart, and the resumed run then failed in a way an ordinary
-    /// run's failure replays (its dispatch refused before it ran, an
-    /// ordinary apply failure, a request refused with nothing applied).
+    /// The input was bound to a run that is never run again, and that run
+    /// failed in a way the runtime would answer for a fresh run by queueing
+    /// its inputs for another attempt. Two kinds of run end their inputs
+    /// this way, and both store this one value:
+    ///
+    /// - a run that resumed from its committed rounds after a restart (its
+    ///   dispatch refused before it ran, an ordinary apply failure, a
+    ///   request refused with nothing applied);
+    /// - a run that had committed work of its own before it failed: a tool
+    ///   round, whose call may have run, or a re-base, which put the run's
+    ///   inputs into the committed body. The reason keeps its name for such
+    ///   a run although the run never resumed.
     ///
     /// The reason is about the input, not the run. The run ended as a failed
     /// run, and the input's receipt is that run's own, with the run's typed

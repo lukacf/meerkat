@@ -250,8 +250,8 @@ def test_export_includes_native_operations_adapter():
     assert "launchkit/connect_native_operations.py" not in files
     from launchkit.deployment_sources import _NATIVE_PATHS
     assert set(files) <= _NATIVE_PATHS
-    from launchkit.deployment_updates import _RUNTIME_FRAMEWORK_V6_PATHS
-    assert set(files) <= _RUNTIME_FRAMEWORK_V6_PATHS
+    from launchkit.deployment_updates import _RUNTIME_FRAMEWORK_V8_PATHS
+    assert set(files) <= _RUNTIME_FRAMEWORK_V8_PATHS
 
 
 @pytest.mark.asyncio
@@ -303,3 +303,25 @@ async def test_sdk_nonobject_result_refuses_before_retention_or_native_preparati
     with pytest.raises(CustodyError, match="validated request object"):
         await f.adapter.prepare(f.submission, f.request, retain_request=f.retain)
     assert not f.retained and not f.calls and not f.adapter._pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore", [False, True])
+async def test_selected_host_closes_native_operations_once_before_sdk_shutdown(tmp_path, monkeypatch, restore):
+    from test_application_startup import Fixture
+    from test_application_restart import RestartFixture
+
+    f = (RestartFixture if restore else Fixture)(tmp_path, monkeypatch)
+    await f.owner.prepare(f.app)
+    runtime = await f.owner.connect(f.config(), f.app)
+    participant = f.app.context._native_original_operations
+    close = participant.close
+
+    async def record_close():
+        await close()
+        f.events.append("native operations joined")
+
+    monkeypatch.setattr(participant, "close", record_close)
+    await asyncio.gather(f.owner.shutdown(runtime), f.owner.shutdown(runtime))
+    assert f.events[-2:] == ["native operations joined", "shutdown"]
+    assert f.events.count("native operations joined") == f.events.count("shutdown") == 1

@@ -6,6 +6,15 @@ import {
   type LivePlaybackOwnerReadiness,
   type PendingLiveChannelHandle,
 } from "../../../sdk/typescript/src/live";
+import {
+  prepareGptLiveCamera, waitForLiveWebrtcIce, type GptLiveVideo,
+} from "../../../../sdks/typescript/src/live_webrtc";
+import {
+  NO_AUDIO_DEVICES, watchAudioDevices, type AudioDevices, type AudioDeviceSnapshot,
+} from "./voice-audio-devices";
+import {
+  createInstantConnect, type InstantConnectCapability, type PreparedVoicePeer,
+} from "./voice-instant-connect";
 import type { MemberDoor } from "../../../packages/console-core/src/mob-door";
 import { callConsoleRpc, callerScopeParam, mobIdParam } from "./network";
 import { errorMessage, httpStatusCode, jsonRpcErrorCode } from "./errors";
@@ -62,8 +71,37 @@ export interface VoiceTarget {
 
 /** Upper bound on provisional live-speech rows kept per call. */
 export const LIVE_SPEECH_MAX_ITEMS = 400;
+const INPUT_CAPTION_MAX_CHARS = 256;
+const INPUT_CAPTION_DISPLAY_MS = 6_000;
 
-export interface VoiceSessionSnapshot {
+type Facing = "user" | "environment";
+type VideoSelection =
+  | { source: "camera"; video: true | MediaTrackConstraints }
+  | { source: "screen" };
+
+interface VideoSnapshot {
+  /** The existing camera sender carries at most one selected video source. */
+  readonly camera?: "off" | "requesting" | "sharing";
+  readonly cameraError?: string | null;
+  readonly videoSource?: VideoSelection["source"];
+  /** Local view of the exact attached track. The sender owns its lifetime. */
+  readonly videoPreview?: MediaStream;
+  readonly screenAvailable?: boolean;
+  readonly cameraDevices?: readonly { deviceId: string; label: string }[];
+  readonly cameraDeviceId?: string;
+  readonly cameraFacing?: Facing;
+  readonly canFlipCamera?: boolean;
+}
+
+// Snapshots merge incremental updates. Erase all preview and device references
+// together on every stop, cancellation, channel switch and permission loss.
+const NO_VIDEO: VideoSnapshot = {
+  camera: undefined, cameraError: null, videoSource: undefined, videoPreview: undefined,
+  screenAvailable: false, cameraDevices: undefined, cameraDeviceId: undefined,
+  cameraFacing: undefined, canFlipCamera: false,
+};
+
+export interface VoiceSessionSnapshot extends VideoSnapshot, AudioDeviceSnapshot {
   readonly phase: "idle" | "requesting" | "connecting" | "active" | "closing" | "error";
   readonly target: VoiceTarget | null;
   readonly microphoneMuted: boolean;
@@ -88,6 +126,8 @@ export interface VoiceSessionSnapshot {
    * clears any remaining provisional rows.
    */
   readonly liveSpeech: readonly LiveSpeechItem[];
+  /** Short-lived display text without an item identity. Never part of the transcript. */
+  readonly inputCaption?: string;
   /** Channel id of the active call, when one is active. */
   readonly activeChannelId?: string | null;
 }
@@ -114,6 +154,7 @@ export type VoiceAvailability = "available" | "unavailable" | "unknown";
  */
 export interface VoiceReadinessDetail {
   readonly availability: VoiceAvailability;
+  readonly instantConnect?: InstantConnectCapability;
   readonly reason?: "external_live_active";
   readonly holder?: { readonly identity: string; readonly channelId?: string };
 }
@@ -122,11 +163,18 @@ export interface VoiceReadinessDetail {
 export interface VoiceSessionEnvironment {
   voiceAvailable(identity: string): Promise<VoiceAvailability>;
   createAudioContext(): AudioContext;
-  getUserMedia(): Promise<MediaStream>;
+  getUserMedia(deviceId?: string): Promise<MediaStream>;
+  audioDevices?: AudioDevices;
+  camera?: {
+    codecs(): readonly { mimeType: string }[];
+    getUserMedia(constraints: { audio: false; video: true | MediaTrackConstraints }): Promise<MediaStream>;
+    getDisplayMedia?(constraints: { audio: false; video: true }): Promise<MediaStream>;
+    enumerateDevices?(): Promise<readonly Pick<MediaDeviceInfo, "kind" | "deviceId" | "label">[]>;
+  };
   createPeerConnection(): RTCPeerConnection;
   createMediaStream(tracks?: MediaStreamTrack[]): MediaStream;
   createAudioElement(): HTMLAudioElement;
-  rpc(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown>;
+  rpc(method: string, params: Record<string, unknown>, timeoutMs: number, signal?: AbortSignal): Promise<unknown>;
   pagehideClose(params: Record<string, unknown>): void;
   onPagehide(listener: () => void): () => void;
   /** Fires on `pageshow` or when the document becomes visible again (bfcache restore). */
@@ -179,6 +227,8 @@ function isReadinessTimedOut(error: unknown): boolean {
 type ReadinessWire = {
   identity?: unknown;
   available?: unknown;
+  instant_connect?: unknown;
+  webrtc_camera?: unknown;
   reason?: unknown;
   holder?: { identity?: unknown; channel_id?: unknown } | null;
 } | null;
@@ -205,7 +255,11 @@ export async function queryVoiceReadiness(
     };
   }
   if (readiness?.identity !== identity) return { availability: "unavailable" };
-  if (readiness.available === true) return { availability: "available" };
+  if (readiness.available === true) {
+    return readiness.instant_connect === true
+      ? { availability: "available", instantConnect: { webrtcCamera: readiness.webrtc_camera === true } }
+      : { availability: "available" };
+  }
   if (readiness.reason !== "external_live_active") return { availability: "unavailable" };
   const holderIdentity = readiness.holder?.identity;
   const channelId = readiness.holder?.channel_id;
@@ -268,12 +322,13 @@ export function createVoiceRpc(
   memberDoor?: VoiceMemberDoor,
 ): VoiceSessionEnvironment["rpc"] {
   let named: { scope: string | undefined } | undefined;
-  return async (method, params, timeoutMs) => {
+  return async (method, params, timeoutMs, signal) => {
     named ??= { scope: await callerScope?.() };
+    signal?.throwIfAborted();
     try {
-      return await callConsoleRpc(baseUrl, method, { ...voiceParamsByDoor(params, memberDoor), ...callerScopeParam(named.scope) }, timeoutMs);
+      return await callConsoleRpc(baseUrl, method, { ...voiceParamsByDoor(params, memberDoor), ...callerScopeParam(named.scope) }, timeoutMs, signal);
     } catch (error) {
-      reportFailure?.(error);
+      if (!signal?.aborted) reportFailure?.(error);
       throw error;
     }
   };
@@ -293,14 +348,24 @@ function browserEnvironment(
       }
       return new AudioContext();
     },
-    getUserMedia: () => {
+    audioDevices: globalThis.navigator?.mediaDevices,
+    getUserMedia: (deviceId) => {
       if (!globalThis.navigator?.mediaDevices?.getUserMedia) {
         throw new VoiceError("Microphone access requires HTTPS or localhost and a supported browser.");
       }
       return navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        audio: {
+          echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+          ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+        },
         video: false,
       });
+    },
+    camera: {
+      codecs: () => globalThis.RTCRtpSender?.getCapabilities?.("video")?.codecs ?? [],
+      getUserMedia: (constraints) => navigator.mediaDevices.getUserMedia(constraints),
+      getDisplayMedia: globalThis.navigator?.mediaDevices?.getDisplayMedia?.bind(navigator.mediaDevices),
+      enumerateDevices: globalThis.navigator?.mediaDevices?.enumerateDevices?.bind(navigator.mediaDevices),
     },
     createPeerConnection: () => new RTCPeerConnection(),
     createMediaStream: (tracks) => new MediaStream(tracks ?? []),
@@ -358,7 +423,19 @@ interface FailureWindow {
   timer: ReturnType<typeof setTimeout>;
 }
 
-function parseReplacement(raw: unknown): PendingLiveChannelHandle | null {
+type ConsolePending = PendingLiveChannelHandle & { readonly webrtcCamera: boolean };
+
+// Only the Console host can select the WebRTC camera path for this pending
+// channel. Keep the underlying SDK handle (and video_in frame input) unchanged.
+function parseConsolePending(raw: unknown): ConsolePending {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new VoiceError("The gateway returned an invalid voice channel.");
+  }
+  const { webrtc_camera, ...handle } = raw as Record<string, unknown>;
+  return { ...parsePendingLiveChannelHandle(handle), webrtcCamera: Object.hasOwn(raw, "webrtc_camera") && webrtc_camera === true };
+}
+
+function parseReplacement(raw: unknown): ConsolePending | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new VoiceError("The gateway returned an invalid voice recovery response.");
   }
@@ -377,7 +454,7 @@ function parseReplacement(raw: unknown): PendingLiveChannelHandle | null {
     !Number.isSafeInteger(result.canonical_seed_cursor) ||
     result.canonical_seed_cursor < 0
   ) throw new VoiceError("The gateway returned an invalid voice recovery response.");
-  return parsePendingLiveChannelHandle(result.replacement);
+  return parseConsolePending(result.replacement);
 }
 
 function voiceError(error: unknown, stage?: VoiceSessionSnapshot["connectionStage"]): string {
@@ -418,12 +495,17 @@ interface Attempt {
   channel?: RTCDataChannel;
   audio?: HTMLAudioElement;
   microphone?: AnalyserNode;
+  microphoneSource?: MediaStreamAudioSourceNode;
+  audioDevices?: ReturnType<typeof watchAudioDevices>;
   speaker?: AnalyserNode;
   gain?: GainNode;
   /** Barge-in gate between the speaker analyser and `gain` (duck/restore hints). */
   playbackGate?: GainNode;
   nodes: AudioNode[];
-  pending?: PendingLiveChannelHandle;
+  pending?: ConsolePending;
+  camera?: GptLiveVideo;
+  cameraRequest?: symbol;
+  video?: { source: VideoSelection["source"]; preview: MediaStream; track: MediaStreamTrack };
   readiness?: LivePlaybackOwnerReadiness;
   active?: ActiveLiveChannelHandle;
   openSent: boolean;
@@ -447,6 +529,7 @@ interface Attempt {
   activityFailure?: FailureWindow;
   contextObservation?: { abort: AbortController; timer?: ReturnType<typeof setTimeout> };
   captionObservation?: { abort: AbortController; timer?: ReturnType<typeof setTimeout> };
+  inputCaptionTimer?: ReturnType<typeof setTimeout>;
   /** Wakes the activation transport wait on peer or data channel state changes. */
   onTransportChange?: () => void;
   lastActivity: number;
@@ -455,8 +538,17 @@ interface Attempt {
 export interface VoiceSession {
   subscribe(listener: () => void): () => void;
   getSnapshot(): VoiceSessionSnapshot;
+  /** Opportunistic only. Preparing is never an admission or a media grant. */
+  prepare(identity: string, capability: InstantConnectCapability): Promise<void>;
+  discardPreparation(): void;
   start(target: VoiceTarget): Promise<void>;
   close(): Promise<void>;
+  startCamera(channelId: string | null | undefined, deviceId?: string): Promise<void>;
+  startScreen(channelId: string | null | undefined): Promise<void>;
+  flipCamera(channelId: string | null | undefined): Promise<void>;
+  stopCamera(): void;
+  selectMicrophone?(channelId: string, deviceId: string): Promise<void>;
+  selectSpeaker?(channelId: string, deviceId: string): Promise<void>;
   toggleMicrophone(): void;
   toggleSpeaker(): void;
   dispose(): void;
@@ -496,12 +588,21 @@ export function createVoiceSession(
 
   const publish = (patch: Partial<VoiceSessionSnapshot>) => {
     snapshot = { ...snapshot, ...patch };
+    if (patch.phase && patch.phase !== "active") {
+      snapshot = { ...snapshot, ...NO_VIDEO, ...NO_AUDIO_DEVICES, inputCaption: undefined };
+    }
     for (const listener of listeners) listener();
   };
   const owns = (attempt: Attempt) => current === attempt && !attempt.abort.signal.aborted && !disposed;
   const assertOwns = (attempt: Attempt) => {
     if (!owns(attempt)) throw new Cancelled();
   };
+  const instant = createInstantConnect(env, (peer) => {
+    const attempt = current;
+    if (attempt && owns(attempt) && attempt.peer === peer && attempt.camera && snapshot.phase === "active") {
+      publish(cameraState(attempt));
+    }
+  });
   const enqueue = (operation: () => Promise<void>): Promise<void> => {
     const next = serial.then(operation, operation);
     serial = next.catch(() => {});
@@ -577,7 +678,126 @@ export function createVoiceSession(
     }
   }
 
+  function cameraState(attempt: Attempt): VideoSnapshot {
+    if (!attempt.camera?.available) {
+      return {
+        ...NO_VIDEO,
+        cameraError: attempt.pending?.webrtcCamera
+          ? "Video sharing is unavailable on this connection. Voice is still available."
+          : null,
+      };
+    }
+    const screenAvailable = !!env.camera?.getDisplayMedia;
+    const video = attempt.video;
+    if (!attempt.camera.sharing || !video) return { ...NO_VIDEO, screenAvailable, camera: "off" };
+    const settings = video.source === "camera" ? video.track.getSettings?.() : undefined;
+    const facing = settings?.facingMode;
+    return {
+      ...NO_VIDEO, screenAvailable, camera: "sharing",
+      videoSource: video.source, videoPreview: video.preview,
+      cameraDeviceId: settings?.deviceId,
+      cameraFacing: facing === "user" || facing === "environment" ? facing : undefined,
+    };
+  }
+
+  async function listCameras(attempt: Attempt) {
+    const video = attempt.video;
+    if (!env.camera?.enumerateDevices || video?.source !== "camera") return;
+    try {
+      // Only enumerate after the user's camera grant. A slow response must not
+      // populate a subsequent call or a different source's device picker.
+      const devices = await env.camera.enumerateDevices();
+      if (!owns(attempt) || attempt.video !== video || !attempt.camera?.sharing) return;
+      const cameraDevices = devices
+        .filter(device => device.kind === "videoinput" && device.deviceId)
+        .map(({ deviceId, label }) => ({ deviceId, label }));
+      publish({ cameraDevices, canFlipCamera: !!snapshot.cameraFacing && cameraDevices.length > 1 });
+    } catch {
+      // A browser can grant capture without permitting device discovery.
+    }
+  }
+
+  async function selectVideo(channelId: string | null | undefined, selection: VideoSelection) {
+    const attempt = current;
+    const camera = attempt?.camera;
+    const devices = env.camera;
+    if (!attempt || !camera?.available || !channelId || !devices ||
+      attempt.active?.channelId !== channelId || !owns(attempt) || snapshot.phase !== "active" ||
+      snapshot.camera === "requesting" || attempt.reconnectTimer !== undefined ||
+      attempt.context?.state !== "running" || !transportReady(attempt)) return;
+    if (selection.source === "screen" && !devices.getDisplayMedia) return;
+
+    // Release before switching, including on phones with a single camera
+    // resource. The SDK serializes detachment and attachment on this sender.
+    // Never await detachment before opening the browser's display picker:
+    // getDisplayMedia must run in the initiating user gesture.
+    if (camera.sharing) {
+      if (snapshot.videoSource === selection.source && (selection.source === "screen" || selection.video === true)) return;
+      stopCamera(attempt);
+      if (!owns(attempt) || attempt.camera !== camera || attempt.cameraRequest) return;
+    }
+    const request = Symbol();
+    attempt.cameraRequest = request;
+    publish({ ...NO_VIDEO, screenAvailable: !!devices.getDisplayMedia, camera: "requesting", videoSource: selection.source });
+    if (!owns(attempt) || attempt.cameraRequest !== request) return;
+    try {
+      await camera.startVideo(async signal => {
+        const stream = selection.source === "screen"
+          ? await devices.getDisplayMedia!({ audio: false, video: true })
+          : await devices.getUserMedia({ audio: false, video: selection.video });
+        const tracks = stream.getTracks();
+        const track = tracks.find(t => t.kind === "video" && t.readyState === "live");
+        for (const other of tracks) if (other !== track) other.stop();
+        if (!track) throw new Error("No live video track");
+        try {
+          signal.throwIfAborted();
+          // Do not clone the capture or include any display audio in preview.
+          const preview = env.createMediaStream([track]);
+          attempt.video = { source: selection.source, preview, track };
+          signal.addEventListener("abort", () => {
+            if (attempt.video?.track === track) attempt.video = undefined;
+          }, { once: true });
+          return track;
+        } catch (error) {
+          track.stop();
+          throw error;
+        }
+      });
+      if (owns(attempt) && attempt.cameraRequest === request) void listCameras(attempt);
+    } catch (error) {
+      if (!owns(attempt) || attempt.cameraRequest !== request) return;
+      const denied = error instanceof Error && error.name === "NotAllowedError";
+      publish({
+        ...cameraState(attempt),
+        cameraError: selection.source === "screen"
+          ? denied ? "Screen sharing was cancelled or blocked. Choose a screen to try again."
+            : "Could not share your screen. Check your browser permissions and try again."
+          : denied ? "Camera access was denied. Allow camera access in your browser and try again."
+            : "Could not share your camera. Check the camera and try again.",
+      });
+    } finally {
+      if (attempt.cameraRequest === request) attempt.cameraRequest = undefined;
+    }
+  }
+
+  function stopCamera(attempt: Attempt) {
+    if (!attempt.camera) return;
+    attempt.cameraRequest = undefined;
+    void attempt.camera.stopCamera();
+    // A subscriber can cancel upon seeing "requesting", before the SDK
+    // receives a request. Otherwise its onChange callback updates the UI.
+    if (owns(attempt) && snapshot.camera === "requesting") publish(cameraState(attempt));
+  }
+
   function cleanupPeer(attempt: Attempt) {
+    attempt.audioDevices?.close();
+    attempt.audioDevices = undefined;
+    attempt.microphoneSource?.disconnect();
+    attempt.microphoneSource = undefined;
+    const camera = attempt.camera;
+    attempt.camera = undefined;
+    attempt.cameraRequest = undefined;
+    void camera?.close();
     stopContextObservation(attempt);
     stopCaptionObservation(attempt);
     clearReconnectGrace(attempt);
@@ -621,6 +841,8 @@ export function createVoiceSession(
 
   function quiesceLocal(attempt: Attempt) {
     attempt.abort.abort();
+    attempt.audioDevices?.close();
+    attempt.audioDevices = undefined;
     stopContextObservation(attempt);
     stopCaptionObservation(attempt);
     if (attempt.sampleTimer !== undefined) env.clearTimeout(attempt.sampleTimer);
@@ -791,7 +1013,10 @@ export function createVoiceSession(
       attempt.reconnectTimer = undefined;
       transportLost(attempt, peer, message);
     }, VOICE_TRANSPORT_RECONNECT_GRACE_MS);
-    if (snapshot.phase === "active") publish({ reconnecting: true });
+    if (snapshot.phase === "active") {
+      stopCamera(attempt);
+      publish({ reconnecting: true });
+    }
   }
 
   function transportRestored(attempt: Attempt, peer: RTCPeerConnection) {
@@ -926,6 +1151,33 @@ export function createVoiceSession(
     if (attempt.gain) attempt.gain.gain.value = active && !snapshot.speakerMuted ? 1 : 0;
   }
 
+  function watchActiveAudio(attempt: Attempt) {
+    const { peer, active, context, microphone } = attempt;
+    if (!env.audioDevices?.enumerateDevices || !peer || !active || !context || !microphone) return;
+    attempt.audioDevices = watchAudioDevices({
+      devices: env.audioDevices, peer, context, microphone, channelId: active.channelId, publish,
+      current: () => owns(attempt) && attempt.peer === peer && attempt.active === active && snapshot.phase === "active",
+      capture: deviceId => env.getUserMedia(deviceId),
+      stream: () => attempt.stream!,
+      microphoneLost: () => fail(attempt, "Microphone access was lost. Check browser permissions and start voice again."),
+      adopt(stream, source) {
+        const previous = attempt.stream!;
+        const [track] = stream.getAudioTracks();
+        track.onended = previous.getAudioTracks()[0].onended;
+        attempt.stream = stream;
+        attempt.microphoneSource?.disconnect();
+        attempt.microphoneSource = source;
+        for (const old of previous.getTracks()) {
+          old.onended = null;
+          old.enabled = false;
+          old.stop();
+        }
+        // Honour any mute changes made while the browser was opening the device.
+        gates(attempt);
+      },
+    });
+  }
+
   function stopContextObservation(attempt: Attempt) {
     const observation = attempt.contextObservation;
     attempt.contextObservation = undefined;
@@ -978,7 +1230,7 @@ export function createVoiceSession(
     void read();
   }
 
-  function consumeMessage(attempt: Attempt, data: unknown) {
+  function consumeMessage(attempt: Attempt, data: unknown, onStarted?: (session: unknown) => void) {
     if (!owns(attempt) || typeof data !== "string") return;
     let event: Record<string, unknown>;
     try {
@@ -986,6 +1238,10 @@ export function createVoiceSession(
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
       event = parsed as Record<string, unknown>;
     } catch {
+      return;
+    }
+    if (event.type === "session.started") {
+      onStarted?.(event.session);
       return;
     }
     if (event.type === "error") {
@@ -1008,12 +1264,33 @@ export function createVoiceSession(
       const delta = typeof event.delta === "string" ? event.delta
         : typeof event.text === "string" ? event.text : null;
       if (itemId && delta !== null) accumulateLiveSpeech(itemId, "user", delta);
+      else if (event.item_id === undefined && !snapshot.microphoneMuted) {
+        displayInputCaption(attempt, event);
+      }
       return;
     }
     if (type === "session.input_transcript.done") {
       const itemId = typeof event.item_id === "string" ? event.item_id : null;
       if (itemId) finalizeLiveSpeech(itemId, "user", typeof event.text === "string" ? event.text : null);
     }
+  }
+
+  // GPT Live can stream timed input deltas without item IDs or a done
+  // event. Show a rolling tail only. Neither timing nor speaker changes
+  // identify a turn, and an event ID cannot reconcile a transcript row.
+  function displayInputCaption(attempt: Attempt, event: Record<string, unknown>) {
+    const { event_id, delta, start_ms, end_ms } = event;
+    if (typeof event_id !== "string" || !event_id || typeof delta !== "string" || !delta ||
+      typeof start_ms !== "number" || !Number.isFinite(start_ms) ||
+      typeof end_ms !== "number" || !Number.isFinite(end_ms) || end_ms < start_ms) return;
+    const tail = (snapshot.inputCaption ?? "") + delta.slice(-2 * INPUT_CAPTION_MAX_CHARS);
+    const inputCaption = Array.from(tail).slice(-INPUT_CAPTION_MAX_CHARS).join("");
+    if (attempt.inputCaptionTimer !== undefined) env.clearTimeout(attempt.inputCaptionTimer);
+    attempt.inputCaptionTimer = env.setTimeout(() => {
+      attempt.inputCaptionTimer = undefined;
+      if (owns(attempt)) publish({ inputCaption: undefined });
+    }, INPUT_CAPTION_DISPLAY_MS);
+    publish({ inputCaption });
   }
 
   /**
@@ -1101,6 +1378,8 @@ export function createVoiceSession(
   }
 
   function stopCaptionObservation(attempt: Attempt) {
+    if (attempt.inputCaptionTimer !== undefined) env.clearTimeout(attempt.inputCaptionTimer);
+    attempt.inputCaptionTimer = undefined;
     const observation = attempt.captionObservation;
     attempt.captionObservation = undefined;
     observation?.abort.abort();
@@ -1159,11 +1438,21 @@ export function createVoiceSession(
     void read();
   }
 
-  function preparePeer(attempt: Attempt) {
+  type ApplyingPeer = PreparedVoicePeer & (
+    | { readonly applied: Promise<void> }
+    | { readonly started: Promise<string> }
+  );
+
+  function preparePeer(attempt: Attempt, prepared?: PreparedVoicePeer) {
     const context = attempt.context!;
-    const stream = attempt.stream!;
-    const peer = env.createPeerConnection();
+    const peer = prepared?.peer ?? env.createPeerConnection();
     attempt.peer = peer;
+    if (prepared) {
+      attempt.camera = prepared.camera;
+      attempt.channel = prepared.channel;
+      const lifetime = prepared.abort;
+      attempt.abort.signal.addEventListener("abort", () => lifetime.abort(), { once: true });
+    }
     attempt.remote = env.createMediaStream();
     attempt.audio = env.createAudioElement();
     attempt.audio.autoplay = true;
@@ -1179,12 +1468,6 @@ export function createVoiceSession(
     playbackGate.connect(gain);
     attempt.playbackGate = playbackGate;
     attempt.nodes.push(playbackGate);
-    const microphone = context.createAnalyser();
-    microphone.fftSize = 2048;
-    const source = context.createMediaStreamSource(stream);
-    source.connect(microphone);
-    attempt.microphone = microphone;
-    attempt.nodes.push(source, microphone);
     peer.ontrack = (event) => {
       if (!owns(attempt) || attempt.peer !== peer) {
         event.track.stop();
@@ -1230,10 +1513,28 @@ export function createVoiceSession(
     };
     peer.onconnectionstatechange = connectionChanged;
     peer.oniceconnectionstatechange = connectionChanged;
-    const channel = peer.createDataChannel("oai-events");
+    const channel = prepared?.channel ?? peer.createDataChannel("oai-events");
     attempt.channel = channel;
+    // Arm on click before applying the answer. The data channel may beat
+    // the authenticated open. Its first start is only a hint
+    // for gateway sideband verification, never an activation receipt.
+    let onStarted: ((session: unknown) => void) | undefined;
+    const started = prepared?.startup === "automatic" ? new Promise<string>(resolve => {
+      onStarted = session => {
+        onStarted = undefined;
+        const id = session && typeof session === "object" && !Array.isArray(session)
+          ? (session as Record<string, unknown>).id : undefined;
+        if (typeof id !== "string" || !/^live_[A-Za-z0-9_-]{1,128}$/.test(id)) {
+          fail(attempt, "The prepared voice connection returned an invalid start event. Start voice again.");
+          return;
+        }
+        resolve(id);
+      };
+    }) : undefined;
     channel.onmessage = (event) => {
-      if (attempt.peer === peer) consumeMessage(attempt, event.data);
+      if (attempt.peer === peer && attempt.channel === channel) {
+        consumeMessage(attempt, event.data, event.isTrusted ? onStarted : undefined);
+      }
     };
     channel.onopen = () => {
       if (attempt.peer === peer) attempt.onTransportChange?.();
@@ -1244,6 +1545,20 @@ export function createVoiceSession(
     channel.onerror = () => {
       transportLost(attempt, peer, "The voice data connection failed. Start voice again.");
     };
+    return started;
+  }
+
+  function wireMicrophone(attempt: Attempt, sender?: RTCRtpSender): Promise<void> | undefined {
+    const context = attempt.context!;
+    const stream = attempt.stream!;
+    const peer = attempt.peer!;
+    const microphone = context.createAnalyser();
+    microphone.fftSize = 2048;
+    const source = context.createMediaStreamSource(stream);
+    source.connect(microphone);
+    attempt.microphone = microphone;
+    attempt.microphoneSource = source;
+    attempt.nodes.push(microphone);
     for (const track of stream.getAudioTracks()) {
       track.enabled = false;
       track.onended = () => {
@@ -1251,15 +1566,32 @@ export function createVoiceSession(
           fail(attempt, "Microphone access was lost. Check browser permissions and start voice again.");
         }
       };
+      if (sender) return sender.replaceTrack(track);
       peer.addTrack(track, stream);
     }
+  }
+
+  function attachPreparedMicrophone(attempt: Attempt, sender: RTCRtpSender) {
+    const attached = wireMicrophone(attempt, sender);
+    if (!attached) throw new VoiceError("The microphone is unavailable. Start voice again.");
+    return connecting(attempt, attached);
+  }
+
+  // Automatic startup needs audio RTP to make progress before the gateway
+  // can acknowledge. Attach a disabled track (silence) before connecting.
+  // Only gates() after activation can enable microphone content.
+  async function applyAutomaticAnswer(attempt: Attempt, prepared: PreparedVoicePeer) {
+    await attachPreparedMicrophone(attempt, prepared.sender);
+    assertOwns(attempt);
+    await prepared.peer.setRemoteDescription({ type: "answer", sdp: prepared.answerSdp });
   }
 
   // Initial open and owner-issued replacement share receipt activation, not open admission.
   // This helper never opens a channel or changes the target, mute preferences, or silence clock.
   async function activatePending(
     attempt: Attempt,
-    pending: PendingLiveChannelHandle,
+    pending: ConsolePending,
+    prepared?: ApplyingPeer,
   ): Promise<ActiveLiveChannelHandle> {
     assertOwns(attempt);
     attempt.pending = pending;
@@ -1273,13 +1605,45 @@ export function createVoiceSession(
     attempt.connectionStage = "transport";
     publish({ connectionStage: "transport" });
     assertOwns(attempt);
-    preparePeer(attempt);
-    const offer = await connecting(attempt, attempt.peer!.createOffer());
-    assertOwns(attempt);
-    await connecting(attempt, attempt.peer!.setLocalDescription(offer));
-    assertOwns(attempt);
-    const sdp = attempt.peer!.localDescription?.sdp;
-    if (!sdp?.trim()) throw new VoiceError("The browser could not create a voice connection offer.");
+    let sdp: string | undefined;
+    if (prepared) {
+      if (prepared.peer !== attempt.peer || prepared.webrtcCamera !== pending.webrtcCamera) {
+        throw new VoiceError("Live settings changed. Start voice again.");
+      }
+      if ("applied" in prepared) {
+        await attachPreparedMicrophone(attempt, prepared.sender);
+        assertOwns(attempt);
+      }
+      sdp = prepared.offerSdp;
+    } else {
+      preparePeer(attempt);
+      wireMicrophone(attempt);
+      const peer = attempt.peer!;
+      if (pending.webrtcCamera && env.camera) {
+        // Negotiate only a sender. User permission and capture happen later,
+        // after both the authority and the transport have confirmed activation.
+        try {
+          attempt.camera = prepareGptLiveCamera(peer, env.camera.codecs(), attempt.abort.signal, () => {
+            if (owns(attempt) && attempt.peer === peer && attempt.camera && snapshot.phase === "active") {
+              publish(cameraState(attempt));
+            }
+          });
+        } catch {
+          // A browser without usable video negotiation can still carry voice.
+          attempt.camera = undefined;
+        }
+      }
+      const offer = await connecting(attempt, peer.createOffer());
+      assertOwns(attempt);
+      await connecting(attempt, peer.setLocalDescription(offer));
+      assertOwns(attempt);
+      if (attempt.camera) {
+        await connecting(attempt, waitForLiveWebrtcIce(peer, attempt.abort.signal));
+        assertOwns(attempt);
+      }
+      sdp = peer.localDescription?.sdp;
+      if (!sdp?.trim()) throw new VoiceError("The browser could not create a voice connection offer.");
+    }
     const readiness = parseLivePlaybackOwnerReadiness(await connecting(attempt,
       env.rpc("meta/live/playback_owner/register", {
         identity: pending.targetIdentity,
@@ -1289,6 +1653,16 @@ export function createVoiceSession(
     assertOwns(attempt);
     if (readiness.channelId !== pending.channelId) throw new VoiceError("Voice playback authority did not match the session.");
     attempt.readiness = readiness;
+    let sessionHint: string | undefined;
+    if (prepared && "started" in prepared) {
+      // The provider replays startup for only a short interval. Finish
+      // admission and playback registration before starting that clock so
+      // a slow background-agent open cannot consume the verification window.
+      await connecting(attempt, applyAutomaticAnswer(attempt, prepared));
+      assertOwns(attempt);
+      sessionHint = await connecting(attempt, prepared.started);
+      assertOwns(attempt);
+    }
     const answer = await connecting(attempt, env.rpc("live/webrtc/answer", {
       identity: pending.targetIdentity,
       channel_id: pending.channelId,
@@ -1296,6 +1670,8 @@ export function createVoiceSession(
       readiness_receipt: readiness.readinessReceipt,
       token: pending.transport.token,
       offer_sdp: sdp,
+      ...(prepared ? { preparation_id: prepared.preparationId } : {}),
+      ...(sessionHint ? { prepared_session_id: sessionHint } : {}),
     }, VOICE_CONNECT_TIMEOUT_MS));
     assertOwns(attempt);
     if (!answer || typeof answer !== "object" ||
@@ -1303,10 +1679,13 @@ export function createVoiceSession(
       !(answer as { answer_sdp: string }).answer_sdp.trim()) {
       throw new VoiceError("The gateway returned an invalid voice connection answer.");
     }
-    await connecting(attempt, attempt.peer!.setRemoteDescription({
-      type: "answer", sdp: (answer as { answer_sdp: string }).answer_sdp,
-    }));
-    assertOwns(attempt);
+    const remoteSdp = (answer as { answer_sdp: string }).answer_sdp;
+    if (prepared) {
+      if (remoteSdp !== prepared.answerSdp) throw new VoiceError("The prepared voice connection changed. Start voice again.");
+    } else {
+      await connecting(attempt, attempt.peer!.setRemoteDescription({ type: "answer", sdp: remoteSdp }));
+      assertOwns(attempt);
+    }
     const received = await connecting(attempt, env.rpc("meta/console/voice/answer_received", {
       ...closeParams(attempt),
       channel_id: pending.channelId,
@@ -1420,7 +1799,8 @@ export function createVoiceSession(
               if (attempt.transportLoss) {
                 throw new VoiceError("Voice connection was lost without new recovery authority. Start voice again.");
               }
-              if (pending.pendingReceipt !== attempt.pending?.pendingReceipt) {
+              if (pending.pendingReceipt !== attempt.pending?.pendingReceipt ||
+                pending.webrtcCamera !== attempt.pending.webrtcCamera) {
                 throw new VoiceError("Voice recovery returned conflicting channel authority.");
               }
               return;
@@ -1447,9 +1827,10 @@ export function createVoiceSession(
             }
             // A replacement channel is a fresh provider session; its item ids
             // start over, so the provisional rows of the old channel are dropped.
-            publish({ phase: "active", activeChannelId: attempt.active?.channelId ?? null, liveSpeech: [] });
+            publish({ phase: "active", activeChannelId: attempt.active.channelId, liveSpeech: [], ...cameraState(attempt) });
             assertOwns(attempt);
             gates(attempt);
+            watchActiveAudio(attempt);
             scheduleSilence(attempt);
             sampleActivity(attempt);
             observeContext(attempt);
@@ -1492,6 +1873,7 @@ export function createVoiceSession(
         fail(attempt, AUDIO_INTERRUPTED_MESSAGE);
         return;
       }
+      stopCamera(attempt);
       attempt.audioResumeTimer ??= env.setTimeout(() => {
         attempt.audioResumeTimer = undefined;
         if (owns(attempt) && context.state !== "running") fail(attempt, AUDIO_INTERRUPTED_MESSAGE);
@@ -1506,7 +1888,10 @@ export function createVoiceSession(
     void context.resume().catch(() => {});
   }
 
-  async function connect(attempt: Attempt, media: Promise<MediaStream>, resumed: Promise<void>) {
+  async function connect(
+    attempt: Attempt, media: Promise<MediaStream>, resumed: Promise<void>,
+    prepared?: ApplyingPeer,
+  ) {
     try {
       assertOwns(attempt);
       if (teardownBlock) {
@@ -1527,16 +1912,22 @@ export function createVoiceSession(
       publish({ phase: "connecting", connectionStage: "opening" });
       assertOwns(attempt);
       attempt.openSent = true;
-      const raw = await connecting(attempt, env.rpc("meta/console/voice/open", {
+      const opening = env.rpc("meta/console/voice/open", {
         identity: attempt.target.identity, request_id: attempt.requestId,
-      }, VOICE_CONNECT_TIMEOUT_MS));
+      }, VOICE_CONNECT_TIMEOUT_MS);
+      // Only webhook startup waits for a server command after connecting.
+      const applying = prepared && "applied" in prepared && prepared.applied;
+      const raw = await connecting(attempt, applying
+        ? Promise.all([opening, applying]).then(([raw]) => raw)
+        : opening);
       assertOwns(attempt);
-      attempt.active = await activatePending(attempt, parsePendingLiveChannelHandle(raw));
+      attempt.active = await activatePending(attempt, parseConsolePending(raw), prepared);
       assertOwns(attempt);
       attempt.lastActivity = env.now();
-      publish({ phase: "active", activeChannelId: attempt.active?.channelId ?? null, liveSpeech: [] });
+      publish({ phase: "active", activeChannelId: attempt.active.channelId, liveSpeech: [], ...cameraState(attempt) });
       assertOwns(attempt);
       gates(attempt);
+      watchActiveAudio(attempt);
       scheduleSilence(attempt);
       sampleActivity(attempt);
       scheduleReplacement(attempt);
@@ -1557,6 +1948,14 @@ export function createVoiceSession(
       return () => { listeners.delete(listener); };
     },
     getSnapshot: () => snapshot,
+    async prepare(identity, capability) {
+      if (disposed || pageHidden || current || teardownBlock || !identity.trim() || memberDoor?.(identity).mobId) {
+        instant.discard();
+        return;
+      }
+      await instant.prepare(identity, capability);
+    },
+    discardPreparation: instant.discard,
     start(target) {
       if (pageHidden) return Promise.resolve();
       // React StrictMode can replay an effect cleanup without replacing its memoized
@@ -1603,6 +2002,7 @@ export function createVoiceSession(
       }
       let media: Promise<MediaStream>;
       let resumed: Promise<void>;
+      let prepared: ApplyingPeer | undefined;
       try {
         if (!target.identity.trim()) throw new VoiceError("Select an agent before starting voice.");
         // Unlock playback and request the microphone during the click, while the gateway
@@ -1622,6 +2022,10 @@ export function createVoiceSession(
             for (const track of stream.getTracks()) track.stop();
           }).catch(() => {});
         };
+        // Also release late grants when the gateway never answers readiness.
+        attempt.abort.signal.addEventListener("abort", () => {
+          if (!attempt.stream) releaseMicrophone();
+        }, { once: true });
         media = env.voiceAvailable(attempt.target.identity).then((available) => {
           if (!owns(attempt) || available !== "available") releaseMicrophone();
           assertOwns(attempt);
@@ -1645,6 +2049,20 @@ export function createVoiceSession(
           return stream;
         });
         void media.catch(() => {});
+        // Signed startup applies the answer during permission and readiness.
+        // Automatic startup arms the event observer now and applies the
+        // answer after admission, with a silent microphone attached.
+        const ticket = instant.take(attempt.target.identity);
+        if (ticket) {
+          const started = preparePeer(attempt, ticket);
+          if (started) {
+            prepared = { ...ticket, started };
+          } else {
+            const applied = ticket.peer.setRemoteDescription({ type: "answer", sdp: ticket.answerSdp });
+            void applied.catch(() => fail(attempt, "The prepared connection failed. Start voice again."));
+            prepared = { ...ticket, applied };
+          }
+        }
         removePagehide ??= env.onPagehide(() => {
           pageHidden = true;
           // A bfcache restore fires pageshow without re-running any effect; the one-shot
@@ -1675,10 +2093,11 @@ export function createVoiceSession(
             return;
           }
         }
-        await connect(attempt, media, resumed);
+        await connect(attempt, media, resumed, prepared);
       });
     },
     close() {
+      instant.discard();
       const attempt = current ?? teardownBlock;
       if (!attempt) {
         publish({ phase: "idle", target: null, error: null, notice: null });
@@ -1696,9 +2115,29 @@ export function createVoiceSession(
         }
       });
     },
+    startCamera(channelId, deviceId) {
+      return selectVideo(channelId, { source: "camera", video: deviceId ? { deviceId: { exact: deviceId } } : true });
+    },
+    startScreen(channelId) {
+      return selectVideo(channelId, { source: "screen" });
+    },
+    async flipCamera(channelId) {
+      if (!snapshot.canFlipCamera || !snapshot.cameraFacing) return;
+      const exact = snapshot.cameraFacing === "user" ? "environment" : "user";
+      await selectVideo(channelId, { source: "camera", video: { facingMode: { exact } } });
+    },
+    stopCamera() {
+      if (current && owns(current)) stopCamera(current);
+    },
+    async selectMicrophone(channelId, deviceId) {
+      if (current && !snapshot.reconnecting) await current.audioDevices?.select("microphone", channelId, deviceId);
+    },
+    async selectSpeaker(channelId, deviceId) {
+      if (current && !snapshot.reconnecting) await current.audioDevices?.select("speaker", channelId, deviceId);
+    },
     toggleMicrophone() {
       if (!current || !owns(current)) return;
-      publish({ microphoneMuted: !snapshot.microphoneMuted });
+      publish({ microphoneMuted: !snapshot.microphoneMuted, inputCaption: undefined });
       gates(current);
       // Mute toggles are user gestures, which is what a suspended AudioContext needs.
       resumeAudio(current);

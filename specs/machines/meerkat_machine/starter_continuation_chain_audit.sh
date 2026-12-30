@@ -55,7 +55,8 @@ AuditJobEndArmsAnswerExactlyWhenDue
 AuditResetArmsAnswerExactlyWhenDue
 AuditReservationArmsAnswerExactlyWhenDue
 AuditSettleArmsAnswerExactlyWhenDue"
-audit_properties="AuditChainCountsJobEndTurns
+audit_properties="AuditAdmissionRuntimeMatchesPhase
+AuditChainCountsJobEndTurns
 AuditJobEndTurnOnlyBelowTheBound
 AuditJobEndTurnOnlyWhileNoTurnIsActive
 AuditWithheldOnlyAtTheBound
@@ -109,8 +110,8 @@ indented_lines() {
 # and the two witnesses that read the history (their runs' view holds it).
 # The two counts are part of that view and are not checked here.
 unprimed_reads="$(sed -e 's/\\\*.*$//' "${spec_dir}/starter_continuation_chain_audit.tla" \
-  | grep -nE "audit_(step(_active_turn|_restarts|_own)?|bound_reached)([^'_a-z]|\$)" \
-  | grep -vE "^[0-9]+:(    audit_[_a-z]*,? *\$|auditVars == |    /\\\\ audit_[_a-z]* = (\"init\"|FALSE)\$)" \
+  | grep -nE "audit_(admission|step(_active_turn|_restarts|_own)?|bound_reached)([^'_a-z]|\$)" \
+  | grep -vE "^[0-9]+:(    audit_[_a-z]*,? *\$|auditVars == |    /\\\\ audit_[_a-z]* = (\"init\"|FALSE|None)\$)" \
   | grep -vxE "[0-9]+:    AuditJobEndTurnStep /\\\\ audit_bound_reached /\\\\ starter_continuation_chain' = AuditChainBound" \
   | grep -vxE "[0-9]+:         \(audit_bound_reached \\\\/ starter_continuation_chain' = AuditChainBound\)" \
   | grep -vxE "[0-9]+:    AuditJobEndTurnStep /\\\\ audit_bound_reached /\\\\ starter_continuation_chain' = 1" || true)"
@@ -249,6 +250,16 @@ NotAuditWitness${witness}" "${audit_invariants}" AuditSerialFreeView
     echo "error: witness ${witness} is not reachable at bound ${max_steps} (tlc exit ${status})" >&2
     exit 1
   fi
+  receipt_args=()
+  # These goals can be reached entirely through reservation/settlement arms.
+  # The checker still refuses a missing receipt for any actual admission step.
+  case "${witness}" in
+    ReservationReachesTheBound|NinthReservationWithheld|KeptAfterAnUnsettledReservation)
+      receipt_args+=(--allow-empty-admissions) ;;
+  esac
+  python3 "${spec_dir}/audit_admission_trace.py" "${log}" "${receipt_args[@]}" \
+    --output-dir "${MACHINE_AUDIT_TRACE_DIR:-${work_dir}}/starter_continuation_chain" \
+    --audit-source "${spec_dir}/starter_continuation_chain_audit.tla"
   depth="$(grep -cE '^State [0-9]+:' "${log}" || true)"
   echo "witness ${witness} reached in ${depth} states"
 done

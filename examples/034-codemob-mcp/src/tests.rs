@@ -15,7 +15,7 @@ use meerkat_core::service::{
     CreateSessionRequest, DeferredPromptPolicy, InitialTurnPolicy, SessionBuildOptions,
     SessionQuery, StartTurnRequest,
 };
-use meerkat_core::{Config, Message, Provider, Session, SystemPromptOverride};
+use meerkat_core::{Config, Message, Provider, Session, SystemNoticeBlock, SystemPromptOverride};
 use meerkat_session::{EphemeralSessionService, SessionAgentBuilder};
 use serde_json::json;
 use tokio::sync::Notify;
@@ -270,6 +270,20 @@ async fn workspace_tools_use_workspace_not_session_storage() {
     assert!(!store.join("marker.txt").exists());
 }
 
+// Flow steps are runtime notices, not user messages. Read only the step
+// block so unrelated notices and echoed model replies cannot satisfy a test.
+fn flow_step_text(message: &Message) -> Option<String> {
+    let Message::SystemNotice(notice) = message else {
+        return None;
+    };
+    notice.blocks.iter().find_map(|block| match block {
+        SystemNoticeBlock::RuntimeNotice { category, .. } if category == "flow_step" => {
+            Some(block.model_projection_text())
+        }
+        _ => None,
+    })
+}
+
 async fn assert_pack_templates(name: &str) {
     use crate::packs::PackRegistry;
     let _ = tracing_subscriber::fmt()
@@ -312,28 +326,22 @@ async fn assert_pack_templates(name: &str) {
         )),
     );
     let requests = client.requests.lock().unwrap();
-    let user_text: Vec<_> = requests[before..]
+    let step_text: Vec<_> = requests[before..]
         .iter()
         .flat_map(|request| request.messages.iter())
-        .filter_map(|message| {
-            if let Message::User(user) = message {
-                Some(user.text_content())
-            } else {
-                None
-            }
-        })
+        .filter_map(flow_step_text)
         .collect();
     assert!(
-        user_text.iter().any(|text| text.contains(&expected)),
-        "{}: {user_text:?}",
+        step_text.iter().any(|text| text.contains(&expected)),
+        "{}: {step_text:?}",
         pack.name()
     );
     if pack.flow_step_count() > 1 {
         assert!(
-            user_text
+            step_text
                 .iter()
                 .any(|text| text.contains("synthetic {{output}}")),
-            "{} did not forward prior output: {user_text:?}",
+            "{} did not forward prior output: {step_text:?}",
             pack.name(),
         );
     }
@@ -396,8 +404,14 @@ async fn custom_modes_admit_members_and_preserve_task_aliases_as_opaque_data() {
         .unwrap();
         let requests = client.requests.lock().unwrap();
         let expected = format!("{task}\n\n## Context\n\n{context}");
-        assert!(requests[before..].iter().flat_map(|request| request.messages.iter())
-            .any(|message| matches!(message, Message::User(user) if user.text_content().contains(&expected))));
+        assert!(
+            requests[before..]
+                .iter()
+                .flat_map(|request| request.messages.iter())
+                .filter_map(flow_step_text)
+                .any(|text| text.contains(&expected)),
+            "{mode}: missing task or context in flow step"
+        );
     }
 }
 

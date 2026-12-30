@@ -61,8 +61,8 @@ Meta release (`SELECTED_VERSION` in `launchkit/guide_sdk.py`), so packaging
 refuses inputs of another release. These pins exist only once that release is
 published: after a release, fill them from it together with the agent-team
 runtime (`launchkit/public_meta_runtime.py`: its wheel's SHA-256, its release
-fixture under `installer/tests/fixtures/` and its model catalog, recorded with
-`python -m launchkit.public_meta_runtime`).
+fixture under `installer/tests/fixtures/` and its model catalog), as
+"Recording a published Meta release" below describes.
 The installer workflow tests the release commit's own `meta/sdk/python`, while
 the package carries that release's published client, so a candidate and its
 publication refuse unless the commit's `meta/sdk/python` is the tree at
@@ -81,6 +81,62 @@ skeleton, and the inputs schema refuses it until every value is filled. Add the
 owner's selection, its paths and their pinned files, then replace
 `forge-release-inputs.json` with it.
 
+## Recording a published Meta release
+
+The model catalog and the storage reports of the release fixture come from
+running the release's own binaries. That is done on a GitHub-hosted runner, by
+the dispatch-only workflow `.github/workflows/meta-installer-record.yml`
+(`installer/tests/installer_record_release.py`), never on a development or
+build computer:
+
+1. On a branch, set `VERSION` and `SDK_WHEEL_SHA256` in
+   `launchkit/public_meta_runtime.py` to the release and to the SHA-256 the
+   index records for its wheel (`https://pypi.org/pypi/meerkat-meta/<version>/json`),
+   and push the branch.
+2. `gh workflow run meta-installer-record.yml --ref <branch> -f tag=meta-v<version>`.
+   The run downloads the release's manifests, both gateway archives for
+   `x86_64-unknown-linux-gnu`, the `rpc_gateway` archive for
+   `aarch64-apple-darwin` and the wheel. Before running release code, it checks
+   the tag, version and three archives against `index.json`, each archive
+   against its unique row in `checksums.sha256`, and the wheel against the
+   pinned digest. It measures and hashes the single regular file in each
+   archive. The Mac binary is never written to disk or run. On Linux, the
+   run reads the catalog through `rpc_gateway`, compiles, installs and starts
+   the starter agent team once, and has `meta_gateway` write the five storage
+   reports. It holds no secret and pushes nothing.
+3. The run's artifact `meta-release-record-<attempt>` holds the catalog, the
+   gateway archives (`launchkit/meta_gateway_archives_<X_Y_Z>.json`: the
+   digests the release's two checksum manifests give for the two gateways'
+   archives of the four targets a package installs for) and the fixture
+   folder at their places under `installer/`. New fixtures include both
+   Guide gateways' archive and binary sizes and SHA-256 values in
+   `SOURCE.json` under `guide_gateways`. Older Linux recordings remain valid.
+   `RECORD.json` says for each recorded file whether the branch already held
+   the same bytes. Commit the catalog, the gateway archives and the fixture
+   folder in place of the earlier release's.
+4. Use `guide-pins.json` for `linux-x86_64` and `guide-pins-macos-arm64.json`
+   for `macos-arm64`. Copy the shared `guide` entry and each configured
+   target's `gateway`, `guide_sdk` and corresponding `files` rows into
+   `forge-release-inputs.json`, its skeleton and the matching stable inputs.
+   The Mac pins establish the gateway's identity only. The recorder neither
+   supplies the product owner's target inputs nor tests the gateway on macOS.
+
+`installer/tests/test_installer_record_release.py` runs the recorder against a
+stubbed release, with no network and no release binary.
+
+Record each Meta release once it is published. The in-repository pin check
+(`scripts/check_inrepo_version_pins.py`, run by `make verify-version-parity`)
+passes while these inputs name Meta's version in the tree or the release
+before it, and fails once they are a second release behind. Meta's release
+hook (`meta/scripts/release-hook.sh`) runs the check on the bumped tree, so
+the version bump of the next Meta release stops there, before anything is
+staged, until the refresh has landed. The stopped run names the other
+products' manifests its bump moved in `meta/.release-hook-moved-pins`, a file
+Git ignores; the run of the hook that completes for that version stages them
+and removes the file. A bump made with
+`meta/scripts/bump-sdk-versions.sh` alone goes on past the failure; the format
+and governance job of its pull request then fails.
+
 ## Forge CI evidence
 
 A candidate does not rerun Forge's own suite. Instead it binds a green
@@ -96,6 +152,14 @@ binding covers:
   vendored wheels;
 - `meta/crates/meerkat-meta/src/rpc_gateway.rs`, whose advertised shutdown
   horizon a Forge test pins;
+- `meta/scripts/colony-macos-live.py`, the launcher shared by the macOS and
+  Slack installer tests, and `connect/crates/meerkat-connect/examples/workbook/xlsx.mjs`,
+  the Excel writer used by the installer tests;
+- `.github/workflows/meta-installer-record.yml`, the recording workflow the
+  tests check, and five Connect files under `connect/crates/meerkat-connect/tests/`.
+  The portable team and studio tests use `fixtures/portable/briefing.json`,
+  `fixtures/portable/paired.json`, `fixtures/portable/studio.json`,
+  `fixtures/portable/team.json` and `provisioning/studio.json`.
 - a recorded toolchain that fits `meta-installer.yml`'s declared Python and
   Node versions.
 
@@ -111,10 +175,21 @@ takes each backend shard's newest execution across the run's attempts; a
 candidate still refuses that run unless every backend shard of the workflow's
 matrix planned in the attempt it binds. What is matched to the bound attempt
 is the backend shards, the frontend job and the `backend` job; the attempt
-the `agent-team-live` job ran in is not read. Publication checks
+the `agent-team-live` job ran in is not read, nor is the `cli-team-live`
+job's. Publication checks
 the bound run again on the attempt the candidate bound, so a later rerun of
 that run changes nothing it reads; a candidate that should use the newer
 attempt is a new candidate.
+
+An older dispatch that predates a required input cannot match. The search
+continues through the other runs and checks the listing again if needed.
+A missing input at the candidate commit or in the selected evidence still
+stops publication. A read error or a truncated Git tree cannot establish
+that a path is absent.
+
+Already published releases stay available. If a manifest predates the expanded
+set of inputs, collect fresh passing evidence and build a new candidate
+before publishing again. The old manifest cannot supply the missing files.
 
 If no run qualifies, the candidate refuses and names the members that changed.
 Dispatch `meta-installer.yml` on main for the commit
@@ -166,3 +241,17 @@ sha256sum -c meta-installer-<version>-<target>.zip.sha256
 
 Each package's README states the destination it supports. Nothing else is
 qualified.
+
+## Refresh the published downloads
+
+After verifying the public Linux ZIP, update the installer links and archive
+names in `meta/docs/forge/quickstart.mdx` and `meta/docs/forge/reference.mdx`.
+In the Linux example, update the download URL in `release`, the ZIP name
+in `archive` and the attested source commit in `source_sha`.
+Check the runtime versions against the extracted package and update the
+compatibility and pairing guidance for that platform. Keep the Apple Silicon download
+on its own verified release until a replacement is available.
+
+In the same change, remove the two Linux documentation entries held at
+`0.3.2` from `allow` in `ci/inrepo-version-pins.json`.
+Run `make verify-version-parity` from the repository root.

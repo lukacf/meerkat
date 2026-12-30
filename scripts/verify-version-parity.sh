@@ -299,7 +299,8 @@ if python3 "$ROOT/scripts/check_inrepo_version_pins.py" --root "$ROOT"; then
     green "  In-repo product pins: OK"
 else
     red "FAIL: an in-repo package is pinned below its version in this tree"
-    red "  Run: python3 scripts/check_inrepo_version_pins.py --write (moves the plain-text pins)"
+    red "  Run: python3 scripts/check_inrepo_version_pins.py --write (moves the plain-text pins of dependency manifests)"
+    red "  A published release input moves only by a refresh from a published release, never by --write."
     FAIL=1
 fi
 

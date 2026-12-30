@@ -13,10 +13,10 @@ use super::{
     handle_work_register_tools_call, work_register_tool_names, work_register_tools_list,
 };
 use crate::register::{WORK_REGISTER_REFUSAL_CODES, WorkRegisterRefusal};
-use crate::register_rows::{Rig, StoreKind, member, party, scope};
+use crate::register_rows::{Rig, Seated, StoreKind, actor, member, party, scope};
 use crate::register_service::WorkRegisterService;
 
-/// The ten tools, in catalog order: the one hand-written list of them.
+/// The thirteen tools in catalog order.
 const REGISTER_TOOL_NAMES: &[&str] = &[
     "workgraph_register_open",
     "workgraph_register_delegate",
@@ -28,6 +28,9 @@ const REGISTER_TOOL_NAMES: &[&str] = &[
     "workgraph_register_take_over",
     "workgraph_register_succession",
     "workgraph_register_read",
+    "workgraph_register_revoke",
+    "workgraph_register_spend",
+    "workgraph_register_delete",
 ];
 
 fn key_of(name: &str) -> Value {
@@ -66,10 +69,10 @@ fn invalid(result: Result<Value, WorkRegisterToolError>) -> String {
     }
 }
 
-/// The catalog is the ten tools, in order; every tool has a description
+/// The catalog is the thirteen tools, in order; every tool has a description
 /// and a closed object schema that names no acting party.
 #[test]
-fn the_catalog_is_the_ten_tools_and_none_names_the_acting_party() {
+fn the_catalog_is_the_thirteen_tools_and_none_names_the_acting_party() {
     assert_eq!(work_register_tool_names(), REGISTER_TOOL_NAMES);
     let tools = work_register_tools_list();
     assert_eq!(
@@ -101,6 +104,197 @@ fn the_catalog_is_the_ten_tools_and_none_names_the_acting_party() {
         }
     }
     assert_eq!(WorkRegisterToolContract::from_name("workgraph_get"), None);
+}
+
+#[test]
+fn the_model_can_omit_the_interpretation_or_supply_all_five_fields() {
+    let tools = work_register_tools_list();
+    let schema =
+        |name: &str| &tools.iter().find(|tool| tool["name"] == name).unwrap()["inputSchema"];
+    let answer = schema("workgraph_register_answer");
+    let rule = schema("workgraph_register_rule");
+    for (tool, optional) in [(answer, "interpretation"), (rule, "reason")] {
+        assert!(
+            !tool["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(optional))
+        );
+    }
+    assert_eq!(rule["properties"]["reason"]["type"], "string");
+    let interpretation = &answer["properties"]["interpretation"];
+    assert_eq!(interpretation["type"], "object");
+    assert_eq!(interpretation["additionalProperties"], false);
+    let fields = &interpretation["properties"];
+    let required = ["quote", "strength", "certainty", "duration", "context"];
+    assert_eq!(members(fields), names(required));
+    assert_eq!(interpretation["required"], json!(required));
+    for field in required {
+        assert_eq!(fields[field]["type"], "string");
+    }
+    assert_eq!(
+        fields["strength"]["enum"],
+        json!([
+            "preference",
+            "request",
+            "requirement",
+            "prohibition",
+            "permission",
+            "uncertain"
+        ])
+    );
+    assert_eq!(
+        fields["certainty"]["enum"],
+        json!(["high", "medium", "low"])
+    );
+    assert_eq!(
+        fields["duration"]["enum"],
+        json!(["once", "standing", "unspecified"])
+    );
+}
+
+async fn the_participant_interprets_and_only_the_decider_rules(kind: StoreKind) {
+    const ANSWER: &str = "workgraph_register_answer";
+    const RULE: &str = "workgraph_register_rule";
+    let seated = Seated::on(kind).await;
+    let reviewer = seated.rig.as_actor("reviewer", 1);
+    let chair = seated.rig.as_actor("chair", 5);
+    let proposal = committed(
+        &seated.rig.as_actor("liaison", 3),
+        "workgraph_register_propose",
+        json!({
+            "responsibility_id": seated.responsibility,
+            "expected_version": seated.version,
+            "scope": ["release.cut"],
+            "question": "For build 417, wait for the restore test. Send the result.",
+            "input_key": "propose-417",
+        }),
+    )
+    .await;
+    let answer = json!({
+        "responsibility_id": seated.responsibility,
+        "expected_version": proposal["responsibility_version"],
+        "proposal_id": proposal["proposal_id"],
+        "text": "Hold this build until the restore result arrives.",
+        "interpretation": {
+            "quote": "For build 417, wait for the restore test.",
+            "strength": "requirement",
+            "certainty": "medium",
+            "duration": "once",
+            "context": "Only build 417 is named. The required result is unclear."
+        },
+        "input_key": "reading-417",
+        "answer": "full"
+    });
+    let before = seated.rig.steps().await;
+    for field in ["quote", "strength", "certainty", "duration", "context"] {
+        let mut missing = answer.clone();
+        missing["interpretation"]
+            .as_object_mut()
+            .unwrap()
+            .remove(field);
+        invalid(call(&reviewer, ANSWER, missing).await);
+    }
+    for (field, value) in [
+        ("actor", json!("chair")),
+        ("extra", json!("unexpected")),
+        ("strength", json!("approved")),
+        ("certainty", json!("certain")),
+        ("duration", json!("forever")),
+        ("strength", json!({"requirement": null})),
+        ("context", json!({"actor": "chair"})),
+        ("quote", json!("Wait for all tests.")),
+    ] {
+        let mut bad = answer.clone();
+        bad["interpretation"][field] = value;
+        invalid(call(&reviewer, ANSWER, bad).await);
+    }
+    for value in [
+        Value::Null,
+        json!(["test", "request", "low", "once", "build 417"]),
+    ] {
+        let mut bad = answer.clone();
+        bad["interpretation"] = value;
+        invalid(call(&reviewer, ANSWER, bad).await);
+    }
+    let mut spoofed = answer.clone();
+    spoofed["actor"] = json!("chair");
+    invalid(call(&reviewer, ANSWER, spoofed).await);
+    assert_eq!(seated.rig.steps().await, before);
+
+    let answered = call(&reviewer, ANSWER, answer.clone()).await.unwrap();
+    assert_eq!(answered["outcome"], "committed");
+    let reading = &answered["readback"]["proposals"][0]["answers"][0];
+    assert_eq!(reading["by"], json!(actor("reviewer", 1).record()));
+    assert_eq!(reading["text"], answer["text"]);
+    assert_eq!(reading["interpretation"], answer["interpretation"]);
+    assert!(answered["readback"].get("operative").is_none());
+
+    let rule = json!({
+        "responsibility_id": seated.responsibility,
+        "expected_version": answered["receipt"]["responsibility_version"],
+        "proposal_id": proposal["proposal_id"],
+        "verdict": "approved",
+        "statement": "Hold build 417 until the restore test finishes.",
+        "reason": "The last build lost purchases on a clean install.",
+        "input_key": "ruling-417",
+        "answer": "full"
+    });
+    let mut spoofed = rule.clone();
+    spoofed["actor"] = json!("chair");
+    invalid(call(&reviewer, RULE, spoofed).await);
+    for value in [Value::Null, json!({"actor":"chair"}), json!("")] {
+        let mut bad = rule.clone();
+        bad["reason"] = value;
+        invalid(call(&chair, RULE, bad).await);
+    }
+    assert_eq!(
+        refused(call(&reviewer, RULE, rule.clone()).await),
+        WorkRegisterRefusal::NotTheDecider
+    );
+    let ruled = call(&chair, RULE, rule.clone()).await.unwrap();
+    assert_eq!(ruled["outcome"], "committed");
+    let ruling = &ruled["readback"]["operative"][0]["ruling"];
+    assert_eq!(ruling["decider"], json!(actor("chair", 5).record()));
+    assert_eq!(ruling["statement"], rule["statement"]);
+    assert_eq!(ruling["reason"], rule["reason"]);
+
+    for (by, tool, mut args) in [(&reviewer, ANSWER, answer), (&chair, RULE, rule)] {
+        assert_eq!(
+            call(by, tool, args.clone()).await.unwrap()["outcome"],
+            "replayed"
+        );
+        if tool == ANSWER {
+            args["interpretation"]["certainty"] = json!("high");
+        } else {
+            args["reason"] = json!("A different reason.");
+        }
+        assert_eq!(call(by, tool, args).await.unwrap()["outcome"], "conflict");
+    }
+    let read = call(
+        &reviewer,
+        "workgraph_register_read",
+        json!({"responsibility_id": seated.responsibility}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read["proposals"][0]["answers"][0], *reading);
+    assert_eq!(read["operative"][0]["ruling"], *ruling);
+    let trace = call(
+        &reviewer,
+        "workgraph_register_read",
+        json!({"responsibility_id": seated.responsibility, "ruling_id": ruling["id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        trace,
+        json!({
+            "ruling_id": ruling["id"],
+            "trace": {"decision": read["operative"][0], "proposal": read["proposals"][0]}
+        })
+    );
+    assert_eq!(seated.rig.steps().await, before + 2);
 }
 
 /// The whole of a decision through the tools alone: open, delegate, name,
@@ -355,6 +549,75 @@ async fn a_decision_is_made_and_read_through_the_tools(kind: StoreKind) {
     assert_eq!(superseded["superseded_by"], second_ruling.as_str());
     assert_eq!(read["delegated"][0]["work"], migration_id);
     assert_eq!(read["proposals"][0]["answers"][0]["role"], "consulted");
+    assert!(
+        read["proposals"][0]["answers"][0]
+            .get("interpretation")
+            .is_none()
+    );
+    assert!(operative.get("reason").is_none());
+    assert!(superseded.get("reason").is_none());
+
+    const READ: &str = "workgraph_register_read";
+    let lookup = json!({"work_id": plan_id, "ruling_id": first_ruling});
+    let old = call(&successor, READ, lookup.clone()).await.unwrap();
+    assert_eq!(
+        old,
+        json!({
+            "ruling_id": first_ruling,
+            "trace": {"decision": read["superseded"][0], "proposal": read["proposals"][0]}
+        })
+    );
+    let child = call(
+        &rig.as_actor("worker", 4),
+        READ,
+        json!({"work_id": migration_id, "ruling_id": first_ruling}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(child["trace"]["decision"]["inherited_from"], id);
+    assert_eq!(child["trace"]["decision"]["ruling"], *superseded);
+    assert_eq!(child["trace"].get("proposal"), Some(&Value::Null));
+    let absent = call(
+        &successor,
+        READ,
+        json!({"work_id":plan_id, "ruling_id":"ruling_unknown"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(absent, json!({"ruling_id":"ruling_unknown", "trace":null}));
+    let now = call(
+        &successor,
+        READ,
+        json!({"work_id":plan_id, "topic":"release.cut"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        now,
+        json!({"work_id":plan_id, "topic":"release.cut","operative":read["operative"]})
+    );
+    let unrelated = call(
+        &successor,
+        READ,
+        json!({"responsibility_id":id, "topic":"release"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unrelated["operative"], json!([]));
+    invalid(
+        call(
+            &successor,
+            READ,
+            json!({"work_id":plan_id,"topic":"release.cut","ruling_id":first_ruling}),
+        )
+        .await,
+    );
+    for service in [&liaison, &rig.as_actor("outsider", 2)] {
+        assert_eq!(
+            refused(call(service, READ, lookup.clone()).await),
+            WorkRegisterRefusal::ResponsibilityNotFound
+        );
+    }
 
     // The earlier seat, and a party that takes no part, read nothing.
     for (name, generation) in [("liaison", 3), ("outsider", 2)] {
@@ -496,7 +759,11 @@ async fn a_tool_adds_nothing_to_the_services_answer(kind: StoreKind) {
     );
 }
 
-/// The eight tools that write, in catalog order.
+#[path = "register_withdrawal_rows.rs"]
+mod withdrawals;
+
+/// The first eight write tools are exercised together. The three
+/// withdrawal tools use separate rulings in the rows above.
 const WRITE_TOOL_NAMES: &[&str] = &[
     "workgraph_register_open",
     "workgraph_register_delegate",
@@ -533,7 +800,7 @@ fn names<const N: usize>(members: [&'static str; N]) -> std::collections::BTreeS
     members.into_iter().collect()
 }
 
-/// One committed call of each of the eight tools that write, on one
+/// One committed call of each of the first eight write tools, on one
 /// responsibility: the liaison opens it, delegates, names a reviewer, binds
 /// the chair and proposes; the reviewer answers; the chair rules; the
 /// liaison's later seat takes over. `form` is the `answer` argument every call
@@ -777,7 +1044,7 @@ async fn a_write_asked_for_the_whole_answer_adds_its_caller_s_own_readback(kind:
 }
 
 /// Any other word for `answer` is refused as an invalid argument before
-/// the service is asked, for each of the eight tools, and nothing is
+/// the service is asked, for each of these eight tools, and nothing is
 /// written. A refusal of the service is the same refusal whatever answer
 /// was asked for: its text and its typed form are equal with `answer`
 /// absent, with `receipt` and with `full`.
@@ -862,6 +1129,7 @@ macro_rules! register_tool_rows {
 }
 
 register_tool_rows!(
+    the_participant_interprets_and_only_the_decider_rules,
     a_decision_is_made_and_read_through_the_tools,
     a_tool_adds_nothing_to_the_services_answer,
     a_write_that_states_no_answer_is_answered_its_outcome_and_receipt_alone,

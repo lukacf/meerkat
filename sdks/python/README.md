@@ -46,13 +46,41 @@ On a mismatch the SDK raises `BinaryIntegrityError` (code
 `actual_sha256`), deletes what failed, runs nothing and does not fall back to
 another binary.
 
+The download is written to a staging file beside the cache entry as it
+arrives and is never held whole in memory. The staging directory is removed
+whether the install succeeds or not; if it cannot be removed, the SDK logs a
+warning that names it (logger `meerkat.client`) and the outcome stands: a
+verified binary stays installed, and a refusal stays the refusal it was. The
+archive must hold the one `rkat-rpc` binary at its root and nothing else. A
+second or nested member, a link, an extension header or a damaged stream is
+refused with `BINARY_DOWNLOAD_FAILED`, and nothing is installed. A download or
+a binary that cannot be written to its file (a full disk) is reported under
+the same code with the file and the cause, and is not blamed on the archive
+or the connection. Every archive of a release is
+read back this way in the job that builds it, before it is published.
+
+The Linux `rkat-rpc` binaries need glibc 2.31 or newer and load
+`libstdc++.so.6` and `libgcc_s.so.1`: read from the dynamic sections of the
+two that 0.9.22 published (x86_64 and aarch64, which name glibc symbols up to
+2.30), not a tested floor, and the SDK looks at the C library only. On a musl host such as
+Alpine, or with an older glibc, the SDK does not download the binary: it raises
+`MeerkatError` with code `UNSUPPORTED_PLATFORM` and says what to do. Build
+`rkat-rpc` of the SDK's own version on that host
+(`cargo install meerkat-rpc --version <version>`; the error states the command
+with the version) or use an image with glibc 2.31 or newer, then put the
+binary on `PATH` or name it in `MEERKAT_BIN_PATH` or `rkat_path`.
+
 A source or git install of the SDK (for example `pip install -e`) pins no
 digests, so instead of downloading it raises `MeerkatError` with code
 `BINARY_DIGEST_UNAVAILABLE`. Install `rkat-rpc` yourself
 (`brew install lukacf/meerkat/rkat`, or the release archive for your platform)
 and put it on `PATH`, or set `MEERKAT_BIN_PATH` or `rkat_path` to a binary you
-trust. In that case, and when the download fails, an `rkat` binary on `PATH`
-is still used through its `rpc` subcommand.
+trust. If the download fails, the SDK reports the original error and stops.
+
+The SDK never selects `rkat` from `PATH` automatically. Current versions of
+`rkat` treat `rpc` as a model prompt. Only point `MEERKAT_BIN_PATH` or
+`rkat_path` at a binary named `rkat` if it is a legacy version with an
+`rpc` subcommand.
 
 ## Quick start
 
@@ -166,6 +194,49 @@ updated = await client.patch_config(
 )
 ```
 
+### Skill resources
+
+A realm's `skills.resources` configuration states which filesystem skills
+serve resources to its sessions (`skill_list_resources`,
+`skill_read_resource`): a skill's own `references/*.md`, and one shared
+Markdown document of a plugin for the skills an entry names. Write it with
+`patch_config` as a plain mapping; a skill is named by its key, in the form
+`list_skills()` returns it:
+
+```python
+import dataclasses
+
+keys = {
+    entry.key.skill_name: dataclasses.asdict(entry.key)
+    for entry in await client.list_skills()
+}
+await client.patch_config(
+    {
+        "skills": {
+            "resources": {
+                "skills": [keys["release-notes"]],
+                "shared_documents": [
+                    {
+                        "plugin_root": "/opt/plugins/team",
+                        "document": "docs/conventions.md",
+                        "skills": [keys["release-notes"], keys["changelog"]],
+                    }
+                ],
+            }
+        }
+    }
+)
+```
+
+Each named skill then lists the document as `shared/docs/conventions.md`
+under its own key; a skill the entry does not name is refused. The
+declaration is in force for the next session, with no restart. The two tools
+are builtin tools, which `rkat-rpc` offers a session unless it is created
+with `enable_builtins=False`. A declaration that cannot be
+served is refused at the write: `MeerkatError` with code `"-32602"`, whose
+`details` name the refused entry (`key`) and the `reason`. See the
+[Python SDK reference](https://docs.rkat.ai/sdks/python/reference#skill-resources).
+
 ## Additional surfaces
 
 ### Models catalog
@@ -197,8 +268,8 @@ events finds the receipt there, not the whole schedule or `item`.
 
 ### WorkGraph
 
-WorkGraph is exposed as read-only observability from the SDK. Agents mutate
-work through their WorkGraph tools; SDK callers inspect the current graph.
+SDK callers can inspect the graph. On a host that binds a party, they can
+also submit a keyed input to the responsibility register.
 
 - `await client.get_workgraph_item(item_id, realm_id=None, namespace=None)`
 - `await client.list_workgraph_items(filter=None)`
@@ -210,6 +281,7 @@ work through their WorkGraph tools; SDK callers inspect the current graph.
 - `await client.get_workgraph_order(order_id)`
 - `await client.list_workgraph_orders(filter=None)`
 - `await client.read_workgraph_register(responsibility_id=None, work_id=None)`
+- `await client.submit_workgraph_register_input(input_key=key, input=step)`
 
 The two work order methods read the orders of the party the host bound on the
 server's WorkGraph service (`WorkOrderRead`); a plain `rkat-rpc` binds none
@@ -221,11 +293,64 @@ order's `carried` (a value the SDK does not know reads as `not_known`).
 
 `read_workgraph_register` reads one responsibility of the responsibility
 register (`WorkRegisterReadback`), named by exactly one of its id and its
-work item, for the party the host bound; a plain `rkat-rpc` binds none and
-refuses `actor_required`, and no register input is an RPC method. The roles,
+work item, for the party the host bound. The roles,
 the states, a ruling's `verdict`, a party's `kind` and a refusal's `code` are
-closed (`work_register_refusal(error)` reads the typed refusal); the source
-of a decision grant is kept as sent. The register is unstable.
+closed. The SDK retains the source of a decision grant. The register is unstable.
+
+#### Connect to the responsibility register
+
+`MeerkatClient.connect()` starts a stdio subprocess. A plain `rkat-rpc` binds
+no party and refuses register calls with `actor_required`. Register writes
+need an authenticated connection on which the server binds a participant.
+For a Rust host, `serve_tcp_connection_with_register` accepts the host's
+resolver for that connection. A read-only binding cannot submit inputs.
+
+Pass your host's async `request(method, params)` function to
+`MeerkatClient.for_work_register`. The returned `WorkRegisterClient` exposes
+only the read, input and citation methods. Your transport owns authentication,
+JSON-RPC framing, response IDs, timeouts and connection cleanup. Return the
+decoded `result` on success. For a JSON-RPC error, raise
+`MeerkatError(str(error["code"]), error["message"], details=error.get("data"))`
+so `work_register_refusal` can read the refusal. The host resolves the caller
+on each request. Do not add credentials or actor fields to the parameters.
+
+Use the version from a fresh read for every step except `open`. The host binds
+the actor and checks authority for each change. For example, a participant
+can propose a decision using a stable key for this one request.
+
+```python
+from meerkat import MeerkatClient
+
+# authenticated_rpc is your host's existing JSON-RPC connection.
+client = MeerkatClient.for_work_register(authenticated_rpc.request)
+snapshot = await client.read_workgraph_register(work_id=work_id)
+result = await client.submit_workgraph_register_input(
+    input_key="release-2026-12-28/proposal-1",
+    input={
+        "step": "propose",
+        "responsibility_id": snapshot.responsibility.id,
+        "expected_version": snapshot.responsibility.version,
+        "scope": ["release.cut"],
+        "question": "Cut the release on Monday?",
+    },
+)
+if result["outcome"] == "conflict":
+    print("Key already used by", result["step"])
+else:
+    print(result["outcome"], result["receipt"].proposal_id)
+```
+
+If the answer is lost, repeat the exact input and key. A `replayed` result
+returns the original receipt. A `conflict` writes nothing. For a refusal,
+inspect `work_register_refusal(error)`. A fresh read keeps lapsed, superseded,
+revoked, spent and soft-deleted decisions in separate history lists.
+Lapsed rulings keep their recorded state. Check `trace.lapsed` when you
+use `decision_trace_by_id` to look up a decision across those lists.
+
+On a host with a bound principal and an instruction reader,
+`cite_workgraph_instruction` rechecks the operator words behind a ruling.
+Pass `responsibility_id`, `proposal_id`, `ruling_id`, `work_id`, `topic`,
+`namespace` and `key` as named arguments. The result grants no permission.
 
 ### Jobs, approvals, artifacts, and projected event replay
 
@@ -281,9 +406,13 @@ discriminated `websocket` or `webrtc` bootstrap. Only the WebSocket variant has
 `live_webrtc_answer(channel_id, token, offer_sdp)`.
 
 WebRTC requires `connect(live_webrtc=True)` and an `rkat-rpc` binary compiled
-with its non-default `live-webrtc` Cargo feature. The 0.8.24 auto-downloaded
-release binary omits that feature. Build a custom binary with
-`./scripts/repo-cargo build -p meerkat-rpc --features live-webrtc`, and add an
+with its non-default `live-webrtc` Cargo feature. The release binaries the SDK
+downloads for Linux and macOS are compiled with it. The Windows
+`rkat-rpc.exe` is not: it serves the WebSocket transport only. (A release
+built on the project's GitHub-hosted fallback backend has the feature on no
+platform, and its release notes say so.) To build a binary with the feature
+from the Meerkat repository, run
+`./scripts/repo-cargo build -p meerkat-rpc --features live-webrtc`. Add an
 audio track or the `meerkat.live` data channel before the browser creates its
 offer. Set the local description, wait for ICE gathering to complete, and send
 `peer.localDescription.sdp`; there is no candidate-trickle RPC. Install the
@@ -365,6 +494,13 @@ pip install -e "sdks/python[dev]"
 
 pytest sdks/python/tests/test_types.py -v
 pytest sdks/python/tests/test_audit_parity.py -v
+pytest sdks/python/tests/test_work_register*.py -v
 pytest sdks/python/tests/test_e2e.py -v
 pytest sdks/python/tests/test_e2e_smoke.py -v
 ```
+
+The register tests include a scripted TCP peer. Set
+`MEERKAT_REGISTER_RPC_FIXTURE` to the absolute path of the
+`meerkat-rpc` Rust test executable built with the `workgraph` feature
+to also exercise the authenticated loopback host. Its reviewer can submit
+a proposal and retry it, but the host refuses the reviewer's attempt to rule.

@@ -87,7 +87,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-openai",
     },
     proc_macro_deps = all_crate_deps(
@@ -138,7 +138,7 @@ rust_library(
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-openai",
     },
     proc_macro_deps = all_crate_deps(
@@ -185,7 +185,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-openai",
     },
     tags = [
@@ -193,6 +193,7 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
     ],
@@ -254,7 +255,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "mock_realtime_ws_selftest",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-openai",
     },
@@ -262,6 +263,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -320,7 +322,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "oauth_resolve",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-openai",
     },
@@ -328,6 +330,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",

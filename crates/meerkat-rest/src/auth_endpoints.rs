@@ -3454,14 +3454,34 @@ mod tests {
         };
         use tracing_subscriber::util::SubscriberInitExt;
 
+        fn capture_probe() {
+            tracing::trace!("REST OAuth log capture is active");
+        }
+
         let logs = CanaryLogBuffer::default();
-        let writer = logs.clone();
-        let _capture = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish()
-            .set_default();
+        let subscriber = |writer: CanaryLogBuffer| {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish()
+        };
+        // Keep a second dispatch of this concrete subscriber alive when
+        // another test thread registers a callsite without a subscriber.
+        let _callsite_anchor = tracing::Dispatch::new(subscriber(CanaryLogBuffer::default()));
+        let _capture = subscriber(logs.clone()).set_default();
+        std::thread::spawn(capture_probe)
+            .join()
+            .expect("the unsubscribed thread registered the capture probe");
+        capture_probe();
+        assert_eq!(
+            String::from_utf8(logs.0.lock().unwrap().clone())
+                .unwrap()
+                .matches("REST OAuth log capture is active")
+                .count(),
+            1,
+            "the capture sees its own event after unsubscribed callsite registration"
+        );
 
         let fixture = McpOAuthFixture::spawn().await.unwrap();
         let temp = tempfile::tempdir().unwrap();

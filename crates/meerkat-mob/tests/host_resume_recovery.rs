@@ -29,7 +29,8 @@ use meerkat_mob::event::{
 use meerkat_mob::runtime::host_actor::RecordedTrackedInputCancelKind;
 use support::{
     HostFixtureOptions, REAL_COMMS_TEST_LOCK, create_controlling_mob,
-    scripted_member_client_completing, spawn_host_daemon_fixture,
+    create_controlling_mob_without_owner, scripted_member_client_completing,
+    spawn_host_daemon_fixture,
 };
 #[cfg(feature = "test-support")]
 use support::{StallGate, scripted_member_client_stalling, wait_until};
@@ -117,6 +118,77 @@ async fn controlling_restart_skips_local_recreate_for_placed_members() {
     .await
     .expect("delivery does not hang")
     .expect("placed member serves after the controlling restart");
+
+    fixture.shutdown().await;
+}
+
+// ===========================================================================
+// A mob its host created has no owner at its create: the host binds the
+// owner of its placed members' operations afterwards, an event at its place
+// among the mob's events. A cold start replays that event before the
+// placement that needs it.
+// ===========================================================================
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cold_start_keeps_the_owner_a_host_bound_and_the_member_placed_under_it() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("resume-owner-anchor-host").with_member_build(),
+    )
+    .await
+    .expect("member-build fixture");
+    let controlling = create_controlling_mob_without_owner("resume-owner-anchor").await;
+    assert_eq!(
+        controlling
+            .handle
+            .owner_bridge_session_lifecycle_authority(),
+        None,
+        "a mob its host created has no owner"
+    );
+
+    // The stock hosts' order: the owner first, then the bind, then the
+    // placement.
+    let offered = meerkat_core::SessionId::new();
+    let bound = controlling
+        .handle
+        .ensure_owner_bridge_session(offered.clone())
+        .await
+        .expect("the mob takes the owner its host offers");
+    assert_eq!(bound, offered);
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("placed spawn under the owner the host bound");
+
+    // Cold restart over the same storage handles.
+    let controlling = controlling.restart().await;
+
+    assert_eq!(
+        controlling
+            .handle
+            .owner_bridge_session_lifecycle_authority()
+            .map(|authority| authority.bridge_session_id),
+        Some(offered),
+        "the cold start recovers the owner the host bound"
+    );
+    let members = controlling.handle.list_members().await;
+    assert!(
+        members.iter().any(|entry| entry.agent_identity == "b2"),
+        "the placed member survives the cold start, roster {members:?}"
+    );
+    let placed = controlling
+        .handle
+        .member(&AgentIdentity::from("b2"))
+        .await
+        .expect("placed member handle");
+    tokio::time::timeout(
+        WAIT,
+        placed.send("post-restart remote turn", HandlingMode::Queue),
+    )
+    .await
+    .expect("delivery does not hang")
+    .expect("the placed member serves after the cold start");
 
     fixture.shutdown().await;
 }
@@ -213,6 +285,77 @@ async fn running_controlling_restart_republishes_placed_member_peer_id() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stopped_controlling_restart_republishes_placed_member_peer_id() {
     assert_controlling_restart_republishes_placed_member_peer_id(true).await;
+}
+
+// ===========================================================================
+// A stop and a resume in the process that placed the member: no restart of
+// the controlling process stands between the spawn, the stop and the resume
+// ===========================================================================
+
+/// A MOB IS STOPPED AND RESUMED BY THE PROCESS THAT PLACED ITS MEMBER. The
+/// controlling process binds a host, places a member on it and is not
+/// restarted. The mob is stopped and resumed, twice. Each resume answers
+/// `Ok`, the mob runs, and the member reads active with no error; after the
+/// second resume the member serves a turn through its host.
+///
+/// The rows above restart the controlling process before the resume. A start
+/// marks every placed member it recovers as active; the spawn itself marks
+/// nothing, so this row's member carries no mark when the mob is resumed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mob_is_stopped_and_resumed_by_the_process_that_placed_its_member() {
+    let _guard = REAL_COMMS_TEST_LOCK.lock().await;
+    let fixture = spawn_host_daemon_fixture(
+        HostFixtureOptions::named("resume-same-process-host").with_member_build(),
+    )
+    .await
+    .expect("member-build fixture");
+    let controlling = create_controlling_mob("resume-same-process").await;
+    let report = controlling.bind_fixture(&fixture).await;
+    controlling
+        .spawn_placed("worker", "b2", &report.host_id)
+        .await
+        .expect("placed spawn");
+    let placed = AgentIdentity::from("b2");
+
+    for cycle in ["first", "second"] {
+        controlling.handle.stop().await.expect("clean stop");
+        let resumed = controlling.handle.resume().await;
+        assert!(
+            resumed.is_ok(),
+            "the {cycle} resume of a mob whose member this process placed answers Ok; got \
+             {resumed:?}"
+        );
+        assert_eq!(
+            controlling.handle.status().await.expect("status"),
+            meerkat_mob::MobState::Running,
+            "the mob runs after its {cycle} resume"
+        );
+        let member = controlling
+            .handle
+            .member_status(&placed)
+            .await
+            .expect("placed member status");
+        assert_eq!(
+            (member.status, member.is_final, member.error),
+            (meerkat_mob::MobMemberStatus::Active, false, None),
+            "the placed member reads active after the {cycle} resume"
+        );
+    }
+
+    let member = controlling
+        .handle
+        .member(&placed)
+        .await
+        .expect("placed member handle");
+    tokio::time::timeout(
+        WAIT,
+        member.send("turn after the resumes", HandlingMode::Queue),
+    )
+    .await
+    .expect("delivery does not hang")
+    .expect("the placed member serves through its host after the resumes");
+
+    fixture.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

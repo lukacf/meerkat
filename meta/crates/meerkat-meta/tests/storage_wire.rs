@@ -1,8 +1,9 @@
 //! M5 wire acceptance for the storage durability vocabulary on the real
 //! `rpc_gateway` binary: the `runtime_options.runtime_store` declaration,
-//! the `event_log.storage = "null"` form, the per-slot storage census on
-//! `meta/status`, and the typed `STORAGE_RESOLUTION_CODE` (-32014) init
-//! refusals the SDKs reify as `StorageResolutionError`.
+//! the `event_log.storage = "null"` form, the limits of the `memory` event
+//! log and the refusal of a cursor its log cannot serve, the per-slot
+//! storage census on `meta/status`, and the typed `STORAGE_RESOLUTION_CODE`
+//! (-32014) init refusals the SDKs reify as `StorageResolutionError`.
 
 #![allow(
     clippy::expect_used,
@@ -300,4 +301,159 @@ fn non_integer_event_log_flush_interval_rejects_as_invalid_params() {
         message.contains("runtime_options.event_log.flush_interval_ms"),
         "{message}"
     );
+}
+
+fn feature_capabilities(gateway: &mut GatewayProcess) -> Vec<String> {
+    let capabilities = gateway.rpc(json!({
+        "jsonrpc": "2.0",
+        "id": "capabilities",
+        "method": "meta/capabilities",
+        "params": {}
+    }));
+    capabilities["result"]["feature_capabilities"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no feature capabilities in {capabilities}"))
+        .iter()
+        .filter_map(|feature| feature.as_str().map(str::to_string))
+        .collect()
+}
+
+fn query_events(gateway: &mut GatewayProcess, params: Value) -> Value {
+    gateway.rpc(json!({
+        "jsonrpc": "2.0",
+        "id": "events",
+        "method": "meta/query_events",
+        "params": params
+    }))
+}
+
+/// A memory event log that names its limits boots, the census names the
+/// limits in force, and the gateway lists the feature a client checks for
+/// before it declares one. On the log, still empty, a cursor is refused as
+/// not of this log, and a request that asks for a complete answer is
+/// answered: nothing was dropped.
+#[test]
+fn event_log_limits_boot_and_are_census_visible() {
+    let state_dir = tempfile::tempdir().expect("state dir");
+    let mut gateway = GatewayProcess::start();
+    let init = gateway.init(
+        &state_dir,
+        json!({ "event_log": { "storage": "memory", "max_events": 7, "max_bytes": 9000 } }),
+    );
+    assert!(init["result"]["contract_version"].is_string(), "{init}");
+
+    let status = gateway.status();
+    let event_slot = slot(&status, "event_log");
+    assert_eq!(event_slot["resolution"], json!("declared_ephemeral"));
+    let detail = event_slot["detail"].as_str().expect("event log detail");
+    assert!(
+        detail.contains("at most 7 events (max_events) and 9000 bytes (max_bytes)"),
+        "{detail}"
+    );
+
+    let listed = feature_capabilities(&mut gateway)
+        .iter()
+        .filter(|feature| feature.as_str() == "event_log_retention")
+        .count();
+    assert_eq!(listed, 1);
+
+    let ahead = query_events(&mut gateway, json!({ "after_seq": 5 }));
+    assert_eq!(
+        ahead["error"]["code"],
+        json!(meerkat_meta::EVENT_LOG_CURSOR_REFUSED_CODE),
+        "{ahead}"
+    );
+    assert_eq!(
+        ahead["error"]["data"],
+        json!({
+            "kind": "event_log_cursor_ahead",
+            "after_seq": 5,
+            "earliest_retained_seq": 0,
+            "latest_seq": 0,
+            "resume_after_seq": null,
+        }),
+        "{ahead}"
+    );
+    let complete = query_events(&mut gateway, json!({ "require_complete": true }));
+    assert_eq!(complete["result"], json!([]), "{complete}");
+    let no_boolean = query_events(&mut gateway, json!({ "require_complete": 1 }));
+    assert_eq!(no_boolean["error"]["code"], json!(-32602), "{no_boolean}");
+}
+
+/// A memory event log that names no limit boots bounded, with the default
+/// limits; `unbounded` boots a log that keeps every event; and a key of
+/// the declaration the gateway does not read is not refused: the census
+/// names it.
+#[test]
+fn event_log_default_unbounded_and_unread_keys_are_census_visible() {
+    for (declaration, said) in [
+        (
+            json!({ "storage": "memory" }),
+            format!(
+                "at most {} events (max_events) and {} bytes (max_bytes)",
+                meerkat_meta::EventLogRetention::DEFAULT_MAX_EVENTS,
+                meerkat_meta::EventLogRetention::DEFAULT_MAX_BYTES
+            ),
+        ),
+        (
+            json!({ "storage": "memory", "unbounded": true }),
+            "'memory' keeps every event, with no size limit".to_string(),
+        ),
+        (
+            json!({ "storage": "memory", "retention_days": 7 }),
+            "; keys not read: retention_days".to_string(),
+        ),
+    ] {
+        let state_dir = tempfile::tempdir().expect("state dir");
+        let mut gateway = GatewayProcess::start();
+        let init = gateway.init(&state_dir, json!({ "event_log": declaration }));
+        assert!(init["result"]["contract_version"].is_string(), "{init}");
+        let status = gateway.status();
+        let detail = slot(&status, "event_log")["detail"]
+            .as_str()
+            .expect("event log detail")
+            .to_string();
+        assert!(detail.contains(&said), "{declaration}: {detail}");
+    }
+}
+
+/// A limit the gateway cannot honour is invalid params, not a log with no
+/// limit: a limit that is not a positive integer, an `unbounded` that is
+/// not a boolean, `unbounded` beside a limit, and a limit on the store
+/// that keeps no event.
+#[test]
+fn event_log_limits_the_gateway_cannot_honour_reject_as_invalid_params() {
+    for (declaration, said) in [
+        (
+            json!({ "storage": "memory", "max_events": 0 }),
+            "runtime_options.event_log.max_events must be a positive integer",
+        ),
+        (
+            json!({ "storage": "memory", "max_bytes": "64MiB" }),
+            "runtime_options.event_log.max_bytes must be a positive integer",
+        ),
+        (
+            json!({ "storage": "memory", "unbounded": "yes" }),
+            "runtime_options.event_log.unbounded must be a boolean",
+        ),
+        (
+            json!({ "storage": "memory", "unbounded": true, "max_bytes": 4096 }),
+            "cannot be combined with max_events or max_bytes",
+        ),
+        (
+            json!({ "storage": "null", "max_events": 10 }),
+            "keeps no event and takes no max_events, max_bytes or unbounded",
+        ),
+    ] {
+        let state_dir = tempfile::tempdir().expect("state dir");
+        let mut gateway = GatewayProcess::start();
+        let init = gateway.init(&state_dir, json!({ "event_log": declaration }));
+        assert_eq!(
+            init["error"]["code"],
+            json!(-32602),
+            "{declaration}: {init}"
+        );
+        let message = init["error"]["message"].as_str().expect("error message");
+        assert!(message.contains(said), "{declaration}: {message}");
+    }
 }

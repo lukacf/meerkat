@@ -994,6 +994,54 @@ async fn a_placed_member_journals_one_session_on_its_seat_and_its_retirement() {
     scripted.shutdown();
 }
 
+/// A placed member records the host's choice for its kickoff notices as a
+/// local member does: the choice its spawn states is written with its
+/// membership and read from the controlling mob's roster
+/// ([`MobHandle::member_kickoff_notices`]). An identity the mob never
+/// seated reads the default.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_placed_member_records_the_kickoff_notices_its_spawn_states() {
+    use super::placement_support as placement;
+    let _guard = placement::REAL_COMMS_TEST_LOCK.lock().await;
+    let scripted = placement::spawn_scripted_host_peer("kickoff-choice-placed-host").await;
+    let member = Arc::new(
+        placement::spawn_peer_comms_endpoint("kickoff-choice-placed-member", true, None).await,
+    );
+    scripted.script_member_identity("placed", placement::member_identity_of(&member));
+    scripted.bind_member_endpoint("placed", Arc::clone(&member));
+    let responder = placement::spawn_scripted_member_turn_responder(member);
+    let controlling = placement::create_controlling_mob("kickoff-choice-placed").await;
+    let report = controlling.bind_scripted(&scripted).await;
+    controlling
+        .handle
+        .spawn_spec(
+            placement::placed_spawn_spec("worker", "placed", &report.host_id)
+                .with_kickoff_notices(crate::KickoffNotices::Off),
+        )
+        .await
+        .expect("the placed spawn commits");
+    assert_eq!(
+        (
+            controlling
+                .handle
+                .member_kickoff_notices(&id("placed"))
+                .await,
+            controlling
+                .handle
+                .member_kickoff_notices(&id("never-seated"))
+                .await,
+        ),
+        (
+            crate::KickoffNotices::Off,
+            crate::KickoffNotices::WiredPeers
+        ),
+        "what the controlling mob records for a placed member spawned with the option off, and \
+         what it reads for an identity it never seated"
+    );
+    responder.shutdown();
+    scripted.shutdown();
+}
+
 /// A mob reset ends every incarnation's standing, and with it the
 /// generation MobMachine retains for an identity: a fresh life after a
 /// reset follows no pre-reset incarnation, right after the reset as after

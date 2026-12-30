@@ -1,0 +1,30 @@
+{
+  "project": "launch-brief",
+  "snapshots": [
+    {
+      "member": "researcher:main",
+      "operation": "messages.history",
+      "resource": "launch-channel",
+      "purpose": "weekly-summary",
+      "operator_reviewed": false,
+      "tool": "launch_history",
+      "description": "Read the trail map launch discussion",
+      "data": {
+        "messages": ["The parks team recorded the publication date in the launch decision."]
+      }
+    }
+  ],
+  "http_reads": [
+    {
+      "member": "researcher:main",
+      "operation": "documents.read",
+      "resource": "project-documents",
+      "purpose": "decision-context",
+      "server": "launch-documents",
+      "url": "https://documents.example.invalid/mcp",
+      "account": "replace-with-verified-account-id",
+      "raw_operation": "read_launch_decision",
+      "tool": "launch_decision"
+    }
+  ]
+}

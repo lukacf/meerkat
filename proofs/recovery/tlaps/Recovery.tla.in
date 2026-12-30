@@ -1,0 +1,44 @@
+---- MODULE Recovery ----
+EXTENDS TLAPS
+\* Generated from model.tla and exclusivity.tla by verify-recovery-tlaps.py.
+\* Only the first two variables constrain stuttering. All other fields
+\* read by the retained expressions can change arbitrarily at every step.
+VARIABLES input_phases, input_run_associations, phase,
+          admission_authorized_existing_actions, admission_authorized_existing_targets,
+          input_lane, input_live_boundary_join_run, input_authority_batch_keys
+vars == <<input_phases, input_run_associations>>
+
+$definitions
+
+Init ==
+$initial
+
+THEOREM Base == Init => staged_inputs_have_run_association
+  BY SMT DEF Init, staged_inputs_have_run_association
+
+$actions
+Next == $next
+Spec == Init /\ [][Next]_vars
+
+THEOREM Safety == Spec => []staged_inputs_have_run_association
+<1>1. staged_inputs_have_run_association /\ [Next]_vars
+      => staged_inputs_have_run_association'
+  BY $steps DEF vars, Next, staged_inputs_have_run_association
+<1> QED BY <1>1, Base, PTL DEF Spec
+
+\* Negative control. Remove the staged-run guard in the projection only.
+\* Exhibit an unsafe step, so this test needs no failed solver or timeout.
+WithoutRunGuard ==
+$guardless
+
+THEOREM MissingRun ==
+  Init /\ input_phases' = MapSet(input_phases, "test", "Staged")
+       /\ UNCHANGED input_run_associations
+  => (staged_inputs_have_run_association /\ WithoutRunGuard
+      /\ ~staged_inputs_have_run_association')
+  BY SMT DEF Init, staged_inputs_have_run_association, WithoutRunGuard, MapSet, MapRemove
+
+\* Independent of reachability, two sibling guards cannot both hold on
+\* the same observation. All phases use the generated guards verbatim.
+$normalization
+====

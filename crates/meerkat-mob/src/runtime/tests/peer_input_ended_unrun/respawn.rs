@@ -11,7 +11,7 @@
 //! nothing of them, and a send to it is a new send.
 //!
 //! The rows run that form. Of the other form, a successor that keeps the
-//! member's session (`respawn_member`, `start_member_respawn`), two rows
+//! member's session (`respawn_member`, `start_member_respawn`), three rows
 //! run what a sender reads. On this module's ordinary service, which keeps
 //! no durable sessions, the mob refuses such a respawn before it touches
 //! the member, and nothing is ended or sent
@@ -21,6 +21,12 @@
 //! incarnation's registration ends the queued message and tells its sender
 //! once
 //! ([`a_message_queued_at_a_member_respawned_on_its_own_session_is_reported_once`]).
+//! Where a run of the member holds the message, the respawn cancels that
+//! run, and the sender is told once that the message was taken up and
+//! ended before a run finished with it
+//! ([`a_message_a_run_held_at_a_same_session_respawn_is_reported_once_as_unfinished`];
+//! the fixture's service applies the cancel of that exact run only when a
+//! row tells it to, as the machine-owned session service always does).
 //! What follows of that form beyond those rows rests on the source alone:
 //! the successor's wake, and the branch that keeps a queued input for it.
 //! It
@@ -418,5 +424,106 @@ async fn a_message_queued_at_a_member_respawned_on_its_own_session_is_reported_o
         "(the respawn's answer, the successor keeps the session, what the sender was shown about \
          the message, the sender was shown the send's id, a model of the receiver saw the \
          message)"
+    );
+}
+
+/// TAKEN, THEN RESPAWNED ON ITS OWN SESSION. On a service that reports
+/// durable sessions, with members whose runtimes commit to a store, a run of
+/// the peer takes a plain message and stays running; the mob respawns the
+/// peer on its own session with no auto-compact floor
+/// (`respawn_member` with `with_compaction_floor(None)`), the step a host
+/// asks for to take a maintenance floor off a member's seat. The retirement
+/// the respawn starts cancels that run.
+///
+/// This is what a sender reads when its message started a run of a member
+/// between a host's last read of that member's work and the host's respawn
+/// of it: a host that respawns only a member it read as idle can still meet
+/// such a run.
+///
+/// - The respawn is carried out, and the successor keeps the member's
+///   session.
+/// - The sender's model is shown one notice, with exactly the text a
+///   retirement gives for a message that was taken up
+///   ([`unfinished_message_notice`]), and no id of the send: the message
+///   may have been processed in part, and the receiver's runtime will not
+///   take it up again.
+/// - It is never told that the message ended without a run or was not
+///   processed.
+#[tokio::test]
+async fn a_message_a_run_held_at_a_same_session_respawn_is_reported_once_as_unfinished() {
+    let _serial = lock_real_comms_tests();
+    let trio = wired_trio_with_durable_sessions().await;
+    trio.service
+        .set_keep_alive_turns_complete_immediately(false);
+    trio.service
+        .set_cancelled_keep_alive_turns_end_cancelled(true);
+    // The kept-session retirement cancels the member's exact run, which the
+    // machine-owned session service applies; this fixture applies it only
+    // when told to.
+    trio.service.set_interrupts_exact_runs(true);
+    trio.service
+        .reset_keep_alive_notifier(&trio.sid_receiver)
+        .await;
+    let sender_baseline = baseline_of(&trio, &trio.sid_sender).await;
+    let envelope_id = sent_id(
+        send_to_the_receiver(&trio, Sent::Message)
+            .await
+            .expect("the receiver accepts the message"),
+    );
+    tokio::time::timeout(STEP, async {
+        while attempts_at_the_receiver(&trio, envelope_id).await != Some(1) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a run of the receiver took the message");
+
+    let respawned = tokio::time::timeout(
+        Duration::from_mins(1),
+        trio.handle.respawn_member(
+            AgentIdentity::from(RECEIVER),
+            crate::runtime::MemberRespawn::new().with_compaction_floor(None),
+        ),
+    )
+    .await
+    .expect("the respawn returns")
+    .map(|receipt| receipt.identity.to_string())
+    .map_err(|error| error.to_string());
+    let session = format!(
+        "{:?}",
+        trio.handle
+            .resolve_bridge_session_id(&AgentIdentity::from(RECEIVER))
+            .await
+    );
+    let notice = unfinished_message_notice();
+    assert!(
+        the_sender_is_shown(&trio, sender_baseline, &notice).await,
+        "the sender was not shown the notice at the respawn ({respawned:?}); it was shown: {:?}",
+        shown_since(&trio, &trio.sid_sender, sender_baseline).await,
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let all_shown = shown_since(&trio, &trio.sid_sender, sender_baseline).await;
+    assert_eq!(
+        (
+            respawned,
+            session.contains(&trio.sid_receiver.to_string()),
+            outcomes_shown_to_the_sender(&trio, sender_baseline).await,
+            all_shown.iter().any(|text| {
+                text.contains("without a run")
+                    || text.contains("did not process it")
+                    || text.contains(&envelope_id.to_string())
+            }),
+        ),
+        (
+            Ok(RECEIVER.to_string()),
+            true,
+            // The notice is its run's provider-visible prompt and that run's
+            // one runtime-authored append: the same text, each once.
+            vec![notice.clone(), notice],
+            false,
+        ),
+        "(the respawn's answer, the successor keeps the session, what the sender was shown about \
+         the message, whether the sender was told that nothing ran or was shown the send's id)"
     );
 }

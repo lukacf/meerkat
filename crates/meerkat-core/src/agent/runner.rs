@@ -635,6 +635,28 @@ where
         self.live_mcp_attachment.as_ref()
     }
 
+    /// Retire a reviewed live attachment through this actor's own router
+    /// and the gate its construction installed. Never accepts a caller's
+    /// substitute for the member's grant subjects.
+    pub async fn retire_mcp_server(
+        &mut self,
+        attempt: &crate::mcp_attachment::McpAttachmentAttempt,
+    ) -> Result<(), crate::mcp_attachment::LiveMcpAttachError> {
+        use crate::mcp_attachment::{LiveMcpAttachError, McpAttachmentRefusal};
+        let surface = self
+            .live_mcp_attachment
+            .clone()
+            .ok_or(LiveMcpAttachError::Unsupported)?;
+        let gate = self
+            .tool_grant_gate
+            .clone()
+            .ok_or(LiveMcpAttachError::Unsupported)?;
+        if !gate.install().gates_server(attempt.server()) {
+            return Err(LiveMcpAttachError::Refused(McpAttachmentRefusal::Mismatch));
+        }
+        surface.retire(attempt, &gate).await
+    }
+
     pub fn set_runtime_execution_kind(
         &mut self,
         execution_kind: Option<crate::lifecycle::RuntimeExecutionKind>,
@@ -688,6 +710,7 @@ where
         self.active_transcript_identity = None;
         self.active_turn_request_contexts.clear();
         self.active_turn_request_reasoning = None;
+        self.compaction_check.clear();
         self.runtime_started_run_id = None;
         self.run_start_input_ids.clear();
         self.pending_resumed_round = None;
@@ -696,6 +719,7 @@ where
     }
 
     fn reset_runtime_terminal_failure_witness(&mut self) {
+        self.compaction_check.clear();
         self.runtime_started_run_id = None;
         self.runtime_terminal_failure_witness = None;
     }
@@ -1033,10 +1057,20 @@ where
     /// as one exact adjacent `ToolResults` set, followed by staged assistant
     /// blocks, and then replaces the durable staging record with an
     /// idempotency receipt.
+    ///
+    /// A callback's result is a tool result entering the session. One the
+    /// session cannot keep (structured data or host data that uses a
+    /// reserved JSON key, nests deeper than a value is kept, or cannot be
+    /// written) is replaced by the tool error that answers its call, as in
+    /// a round, and the batch is completed with that.
     pub fn apply_pending_callback_tool_results(
         &mut self,
         results: Vec<crate::types::ToolResult>,
     ) -> Result<bool, AgentError> {
+        let results: Vec<crate::types::ToolResult> = results
+            .into_iter()
+            .map(crate::reserved_json_key::UnkeptToolResult::kept_or_tool_error)
+            .collect();
         let resolution = self
             .session
             .resolve_pending_callback_tool_results(results)
@@ -1313,8 +1347,7 @@ where
         self.config.provider_native_tools = next_provider_native_tools;
         self.auth_credential_identity = next_auth_credential_identity;
         self.session = next_session;
-        self.tool_application_observations
-            .refresh(self.session.messages());
+        self.tool_application_observations.refresh(&self.session);
         self.active_model_profile = Some(target_profile);
         self.operator_instruction_lowering = Some(next_operator_instruction_lowering);
         Ok(())
@@ -1510,6 +1543,10 @@ where
         }
         // An external call belongs to no round of the agent's loop: it
         // carries no dedupe key, whatever round the agent bound last.
+        // Arguments that use a key the JSON layer reserves for itself are
+        // refused by the dispatch itself, as in a round of the loop: the
+        // call is answered with an invalid-arguments tool error and its tool
+        // does not run.
         let context = self
             .observed_tool_dispatch_context(self.operation_review.clone())
             .outside_round();
@@ -1605,7 +1642,7 @@ where
     /// Publish the canonical transcript between native actor commands.
     pub fn publish_idle_tool_application_observations(&self) {
         self.tool_application_observations
-            .publish_idle(self.session.messages());
+            .publish_idle(&self.session);
     }
 
     /// Consume the latest successful provisional write for `run_id`.
@@ -2045,18 +2082,40 @@ where
         }
     }
 
+    /// The request of the model call at this boundary and, when a compaction
+    /// check is parked at it, the measures that check reads: both come from
+    /// one model boundary projection of the session.
     pub(crate) fn llm_messages_for_boundary(
         &self,
         include_turn_request_context: bool,
-    ) -> Result<Vec<Message>, AgentError> {
+    ) -> Result<
+        (
+            Vec<Message>,
+            Option<Box<super::compact::ComposedBoundaryMeasures>>,
+        ),
+        AgentError,
+    > {
         self.session
             .validate_instruction_activation_turn_readiness()
             .map_err(AgentError::InstructionActivation)?;
+        // A parked check reads the model boundary projection the request is
+        // composed from, so the projection is measured for it here, before
+        // the request-only steps below write into the rows.
+        let check_reads_the_boundary = self.compaction_check.pending() && self.compactor.is_some();
         // Operator-instruction rows a fork copied that this model cannot
         // lower where they stand are left out of its request.
-        let mut messages = self
-            .session
-            .messages_for_model_request(self.operator_instruction_lowering())?;
+        let (mut messages, boundary_measures) =
+            self.session.messages_for_model_request_reading_boundary(
+                self.operator_instruction_lowering(),
+                |boundary| {
+                    check_reads_the_boundary.then(|| {
+                        Box::new(super::compact::ComposedBoundaryMeasures::of(
+                            &self.session,
+                            boundary,
+                        ))
+                    })
+                },
+            )?;
         if let Some(instructions) = self.output_schema_request_instructions() {
             crate::structured_output::project_output_schema_instructions(
                 &mut messages,
@@ -2070,7 +2129,7 @@ where
                 include_turn_request_context,
             );
         }
-        Ok(messages)
+        Ok((messages, boundary_measures))
     }
     /// Synchronize actor-owned control state before the service/runtime owns the
     /// terminal durable boundary.
@@ -2625,10 +2684,8 @@ where
         let saved_run_reasoning_effort = self.run_reasoning_effort.take();
         let saved_run_usage_suspended_run = self.run_usage_suspended_run.take();
         let saved_compaction_cadence = self.compaction_cadence.clone();
-        let saved_pending_compaction_boundary_index = self.pending_compaction_boundary_index.take();
-        let saved_pending_compaction_request_pressure =
-            self.pending_compaction_request_pressure.take();
-        let saved_pending_compaction_request_budget = self.pending_compaction_request_budget.take();
+        // A nested run borrows neither the outer boundary nor its event stream.
+        let saved_compaction_check = std::mem::take(&mut self.compaction_check);
         let saved_post_compaction_pressure_check = self.post_compaction_pressure_check.take();
         let saved_compaction_transaction = self.compaction_transaction.take();
         let saved_in_flight_compaction_stage = self.in_flight_compaction_stage.take();
@@ -2729,9 +2786,7 @@ where
         self.run_reasoning_effort = saved_run_reasoning_effort;
         self.run_usage_suspended_run = saved_run_usage_suspended_run;
         self.compaction_cadence = saved_compaction_cadence;
-        self.pending_compaction_boundary_index = saved_pending_compaction_boundary_index;
-        self.pending_compaction_request_pressure = saved_pending_compaction_request_pressure;
-        self.pending_compaction_request_budget = saved_pending_compaction_request_budget;
+        self.compaction_check = saved_compaction_check;
         self.post_compaction_pressure_check = saved_post_compaction_pressure_check;
         self.compaction_transaction = saved_compaction_transaction;
         self.in_flight_compaction_stage = saved_in_flight_compaction_stage;
@@ -2995,7 +3050,11 @@ where
     ///   again: a call whose process `interrupted_calls` shows may have run, a
     ///   call to one of Core's comms tools that sends to another agent, and a
     ///   call whose plan is Detached under a runner that cannot resume or
-    ///   repeat it.
+    ///   repeat it. A staged call whose arguments use a reserved key (an
+    ///   object key that begins with `$serde_json::private::`) is answered
+    ///   the same way, whatever its kind and whatever `interrupted_calls`
+    ///   shows of its process, with the namespace named: it is not run
+    ///   again, and the run that staged it may have run it.
     /// - At `AwaitingModel` the run makes its next model call. Asynchronous
     ///   operations the run was to wait for ended with the restart; it does
     ///   not wait for them, and the model is told so.
@@ -3173,8 +3232,8 @@ where
         // Product guidance that is due at this fresh run start travels the
         // same way, at the head of the input: one typed `SkillContext` block
         // per guidance. It is the product's own (the build matched it to
-        // the session by its composed tools), so a text that does not
-        // resolve never fails the run; it is recorded as unavailable below.
+        // the session), so a text that does not resolve never fails the
+        // run; it is recorded as unavailable below.
         let (guidance_blocks, run_start_guidance) = self.resolve_due_guidance(&skill_blocks).await;
         let skill_blocks = if guidance_blocks.is_empty() {
             skill_blocks
@@ -3659,6 +3718,14 @@ where
     /// bound to the run, and the cursor is their record. Staging none (a
     /// direct resume) leaves the cursor's.
     fn check_resumed_run_inputs(&self, cursor: &crate::SessionRunCursor) -> Result<(), AgentError> {
+        // A staged batch enters the same id-keyed dispatch path as a
+        // live response. Check it before run admission, even on a direct
+        // resume with no staged input ids.
+        if let crate::RunResumePoint::ToolsPending { assistant_message } = &cursor.resume_point {
+            super::validate_tool_batch_identity(&assistant_message.blocks, &[]).map_err(
+                |error| AgentError::InternalError(format!("invalid staged tool batch: {error}")),
+            )?;
+        }
         if self.run_start_input_ids.is_empty() {
             return Ok(());
         }
@@ -4022,6 +4089,10 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             admitted_hook_topology: crate::hooks::HookMandatoryTopology::none(),
             post_commit_hooks,
             compactor: None,
+            tells_compaction_is_near: self.tells_compaction_is_near,
+            // The child speaks for its parent, so it carries whether a
+            // request of the parent has been answered.
+            model_request_answered: self.model_request_answered,
             compaction_curator: None,
             last_input_tokens: self.last_input_tokens,
             run_usage_baseline: crate::types::Usage::default(),
@@ -4030,9 +4101,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             run_reasoning_effort: None,
             run_usage_suspended_run: None,
             compaction_cadence: self.compaction_cadence.clone(),
-            pending_compaction_boundary_index: None,
-            pending_compaction_request_pressure: None,
-            pending_compaction_request_budget: None,
+            compaction_check: Default::default(),
             post_compaction_pressure_check: None,
             memory_store: None,
             compaction_commit_coordinator: None,
@@ -4064,6 +4133,7 @@ impl Agent<dyn AgentLlmClient, dyn AgentToolDispatcher, dyn AgentSessionStore> {
             blob_store: self.blob_store.clone(),
             terminal_error_detail: None,
             terminal_error_metadata: None,
+            fallback_resume_sign_in: None,
             run_completed_hooks_applied: false,
             run_completed_event_emitted: false,
             run_lifecycle_publication: crate::agent::RunLifecyclePublication::default(),
@@ -5681,6 +5751,156 @@ mod skill_activation_effect_tests {
                 .is_err()
         );
         assert!(!entered.load(Ordering::SeqCst));
+    }
+
+    /// An application's call whose arguments use a key the JSON layer
+    /// reserves for itself is answered by an invalid-arguments tool error
+    /// that names the reserved keys, wherever the key stands among the keys
+    /// of its object: no hook is handed the arguments, and the tool is not
+    /// entered. One warning is logged for the refusal, with the size of the
+    /// arguments and nothing of them.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn an_application_call_with_a_reserved_key_in_its_arguments_is_answered_by_a_tool_error_naming_the_reserved_key()
+     {
+        /// Records the tool of every call a pre-tool hook is handed.
+        struct RecordingPreToolHook {
+            handed: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+        impl crate::hooks::HookEngine for RecordingPreToolHook {
+            fn mandatory_topology(
+                &self,
+                _overrides: Option<&crate::config::HookRunOverrides>,
+            ) -> Result<crate::hooks::HookMandatoryTopology, crate::hooks::HookEngineError>
+            {
+                Ok(crate::hooks::HookMandatoryTopology::none())
+            }
+
+            async fn execute(
+                &self,
+                invocation: crate::hooks::HookInvocation,
+                _overrides: Option<&crate::config::HookRunOverrides>,
+            ) -> Result<crate::hooks::HookExecutionReport, crate::hooks::HookEngineError>
+            {
+                if invocation.point == crate::hooks::HookPoint::PreToolExecution
+                    && let Some(call) = &invocation.tool_call
+                {
+                    self.handed.lock().unwrap().push(call.name.clone());
+                }
+                Ok(crate::hooks::HookExecutionReport::empty())
+            }
+        }
+
+        let mut every_case_is_refused = true;
+        let mut observed = Vec::new();
+        for (case, arguments) in [
+            (
+                "the reserved key first among the keys of its object",
+                serde_json::json!({"path": "x", "$serde_json::private::RawValue": "{}"}),
+            ),
+            (
+                "the reserved key behind a key that sorts before it",
+                serde_json::json!({"!path": "x", "$serde_json::private::RawValue": "{}"}),
+            ),
+        ] {
+            let (warnings, _installed) =
+                crate::agent::refusal_warning_capture::RefusalWarnings::install();
+            let arguments_bytes = serde_json::to_string(&arguments).unwrap().len();
+            let entered = Arc::new(AtomicBool::new(false));
+            let handed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+                .with_hook_engine(Arc::new(RecordingPreToolHook {
+                    handed: Arc::clone(&handed),
+                }))
+                .build_standalone(
+                    Arc::new(StaticLlmClient),
+                    Arc::new(AppTestTools {
+                        entered: entered.clone(),
+                        effects: Vec::new(),
+                        settlement_failures: Vec::new(),
+                    }),
+                    Arc::new(NoopStore),
+                )
+                .await;
+            agent
+                .session
+                .push(Message::BlockAssistant(BlockAssistantMessage::new(
+                    vec![AssistantBlock::ToolUse {
+                        id: "original".into(),
+                        name: "show".into(),
+                        args: serde_json::value::to_raw_value(&serde_json::json!({})).unwrap(),
+                        meta: None,
+                    }],
+                    StopReason::ToolUse,
+                )));
+            let mut original =
+                crate::ToolResult::new("original".into(), "text fallback".into(), false);
+            original
+                .host_metadata
+                .insert("test.app".into(), serde_json::json!({"original":true}));
+            agent.session.push(Message::ToolResults {
+                results: vec![original],
+                created_at: crate::types::message_timestamp_now(),
+            });
+            let request = crate::ToolApplicationRequest {
+                tool_call_id: "original".into(),
+                extension: "test.app".into(),
+                operation: crate::ToolApplicationOperation::CallTool {
+                    name: "raw-action".into(),
+                    arguments,
+                },
+            };
+            let control = crate::ToolApplicationControlRequest::from_trusted_ingress(
+                agent.session.id().clone(),
+                request.clone(),
+                Arc::new(AppTestIngress),
+            )
+            .unwrap();
+            let result = agent
+                .tool_application(
+                    request,
+                    crate::ToolDispatchContext::default().with_tool_application_control(control),
+                )
+                .await;
+            let answer = match &result {
+                Ok(value) => format!("answered {value}"),
+                Err(error) => format!("refused: {error}"),
+            };
+            let names_the_reserved_keys_only = answer.contains("`$serde_json::private::`")
+                && !answer.contains("RawValue")
+                && !answer.contains("path");
+            let refused_as_invalid_arguments = result
+                .as_ref()
+                .err()
+                .and_then(crate::error::AgentError::tool_error_code)
+                == Some("invalid_arguments");
+            let was_entered = entered.load(Ordering::SeqCst);
+            let handed = handed.lock().unwrap().clone();
+            let logged = warnings.logged();
+            let one_warning_with_the_size_only = matches!(
+                logged.as_slice(),
+                [warning] if warning.contains(&format!("arguments_bytes={arguments_bytes} "))
+                    && warning.contains("reserved")
+                    && !warning.contains("RawValue")
+            );
+            every_case_is_refused &= refused_as_invalid_arguments
+                && names_the_reserved_keys_only
+                && !was_entered
+                && handed.is_empty()
+                && one_warning_with_the_size_only;
+            observed.push(format!(
+                "{case}: {answer}; tool entered: {was_entered}; calls handed to a pre-tool hook: {handed:?}; warnings: {logged:?}"
+            ));
+        }
+        assert!(
+            every_case_is_refused,
+            "each call is answered by an invalid-arguments tool error that names the reserved \
+             keys only, before any hook and without entering the tool, and logs one warning \
+             with the size of its arguments:\n{}",
+            observed.join("\n")
+        );
     }
 
     /// The application test dispatcher, whose action also declares that the

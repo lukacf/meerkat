@@ -275,6 +275,21 @@ def _symbols_function_parameter_count_changed(text: str) -> tuple[str, ...] | No
     return symbols[-1:] if symbols else None
 
 
+def _symbols_method_receiver_type_changed(text: str) -> tuple[str, ...] | None:
+    # Match the receiver forms reported for borrowed methods. Refuse unknown
+    # shapes so the declaration check never drops part of the signature.
+    receiver = r"&(?:mut )?(?:Self|Arc<Self>)"
+    match = re.fullmatch(
+        rf"([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+) "
+        rf"now takes ({receiver}), not ({receiver})",
+        text,
+    )
+    if not match or match.group(2) == match.group(3):
+        return None
+    member = _symbols_path_member(match.group(1))
+    return member + (match.group(2), match.group(3)) if member else None
+
+
 def _symbols_method_generic_count_changed(text: str) -> tuple[str, ...] | None:
     # PendingPromotionCleanup::recover takes 1 generic types instead of 0
     match = re.match(
@@ -373,6 +388,7 @@ STRUCTURAL_EXTRACTORS = {
     "function_missing": _symbols_function_missing,
     "function_parameter_count_changed": _symbols_function_parameter_count_changed,
     "method_parameter_count_changed": _symbols_callable_parameter_count_changed,
+    "method_receiver_type_changed": _symbols_method_receiver_type_changed,
     "method_requires_different_generic_type_params": _symbols_method_generic_count_changed,
     "partial_ord_enum_variants_reordered": _symbols_enum_variant_added,
     "partial_ord_struct_fields_reordered": _symbols_partial_ord_struct_field_reordered,

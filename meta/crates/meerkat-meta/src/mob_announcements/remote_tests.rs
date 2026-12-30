@@ -265,6 +265,7 @@ fn remote_batch(id: &str, body_text: &str) -> Batch {
         &[format!("- [ios] payments #1 key=k\n  {body_text}\n")],
     );
     Batch {
+        revision: 0,
         member: Member::new(
             MobId::new(PEER).unwrap(),
             MemberIdentity::new(MEMBER).unwrap(),

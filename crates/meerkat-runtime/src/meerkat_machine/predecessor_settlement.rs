@@ -1186,13 +1186,9 @@ impl MeerkatMachine {
             concluded_drain = true;
             // The predecessor's own unregister concludes first, unmarked.
             drop(lease.registration_guard.take());
-            self.conclude_cold_recovered_unregister_drain_before(
-                &session_id,
-                &published.epoch_id,
-                deadline,
-            )
-            .await
-            .map_err(PredecessorSettlementRefusal::Runtime)?;
+            self.conclude_cold_recovered_unregister_drain_before(&published.registration, deadline)
+                .await
+                .map_err(PredecessorSettlementRefusal::Runtime)?;
             lease.registration_guard = Some(
                 self.lock_registration_transaction_before(&session_id, deadline)
                     .await?,
@@ -1825,6 +1821,13 @@ impl MeerkatMachine {
     /// vacant), with no other publication task on its driver. It writes
     /// nothing, so it equals a process exit at this point; an absent
     /// registration is converged.
+    ///
+    /// The registration leaves no writer behind. Its operations registry is
+    /// sealed before the entry goes, so a caller that was handed the
+    /// registry (a job's delivery is, when it is routed) is refused every
+    /// change from then on and can replace no stored row; and its
+    /// persistence worker is joined before T is released, so it has ended
+    /// before a successor can register.
     async fn remove_predecessor_settlement_registration_exact(
         &self,
         session_id: &SessionId,
@@ -1859,11 +1862,7 @@ impl MeerkatMachine {
                     .materialization_claim_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                claim.current.is_none()
-                    && matches!(
-                        claim.phase,
-                        crate::RuntimeActorMaterializationClaimPhase::Vacant
-                    )
+                claim.is_vacant()
             };
             if !matches!(entry.attachment_slot, RuntimeLoopAttachmentSlot::Empty)
                 || entry.runtime_loop_teardown.is_some()
@@ -1883,15 +1882,29 @@ impl MeerkatMachine {
             {
                 return Err(not_exact("a publication task still runs for its driver"));
             }
+            // The entry goes next. Seal its operations registry first, under
+            // this lock: whoever kept the registry meets the seal, never a
+            // registry that still takes a change for a registration the
+            // session no longer has.
+            super::session_management::seal_ops_lifecycle_for_registration_removal(
+                entry, session_id,
+            )?;
             sessions.remove(session_id)
         };
-        if let Some(entry) = removed.as_ref() {
+        if let Some(mut entry) = removed {
+            // What the removed registration is owed comes first and waits
+            // for nothing, in one stretch with the removal, as in the
+            // archive's removal of the registration it recovered.
             entry.post_commit_hooks.shutdown();
             entry.notify_registration_removed();
             // The session is no longer served here.
             self.tool_grant_deadlines.disarm(session_id);
+            let joined =
+                super::session_management::join_removed_registration_ops_persistence(&mut entry)
+                    .await;
+            drop(entry);
+            joined?;
         }
-        drop(removed);
         Ok(())
     }
 }

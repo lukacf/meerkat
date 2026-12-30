@@ -5,6 +5,7 @@
 import React from "react";
 
 import type { LayoutBounds } from "../layout/types";
+import type { graphScrollAxis } from "./zoom-pan";
 import { CLUSTER_DOT } from "../layout/geometry";
 import { MarkShape, chevronPath } from "./marks";
 import { vizKindWord, vizRelationWord } from "./words";
@@ -12,6 +13,45 @@ import type { VizNodeKind, VizRelation, VizViewport, VizZoomAction } from "./typ
 
 function cx(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(" ");
+}
+
+/** A long card chain can be tens of thousands of pixels wide. Use
+ * native range controls so a pointer, touch or keyboard can traverse it
+ * directly, with no second copy of the graph or scroll-event feedback. */
+export function GraphScroll({
+  vertical, range, shift, onMove,
+}: {
+  vertical?: boolean;
+  range: NonNullable<ReturnType<typeof graphScrollAxis>>;
+  shift: number;
+  onMove: (shift: number) => void;
+}) {
+  const { origin, max, extent } = range;
+  const value = Math.max(0, Math.min(max, Math.round(origin - shift)));
+  const label = vertical ? "Scroll graph vertically" : "Scroll graph horizontally";
+  return (
+    <input
+      type="range"
+      min={0} max={max} value={value}
+      aria-label={label}
+      aria-orientation={vertical ? "vertical" : "horizontal"}
+      aria-valuetext={Math.round(100 * value / max) + (vertical ? "% from the top" : "% from the left")}
+      title={label}
+      className={cx("cc-viz-scroll", vertical ? "is-vertical" : "is-horizontal")}
+      style={{ "--_viz-thumb": 100 * extent / (extent + max) + "%" } as React.CSSProperties}
+      onChange={event => onMove(origin - event.currentTarget.valueAsNumber)}
+      onKeyDown={event => {
+        if (event.ctrlKey || event.metaKey || event.altKey) return;
+        const page = Math.round(extent * 0.85);
+        const delta = event.key === "PageDown" ? page : event.key === "PageUp" ? -page
+          : event.key === "ArrowDown" || event.key === "ArrowRight" ? 48
+          : event.key === "ArrowUp" || event.key === "ArrowLeft" ? -48 : 0;
+        if (!delta) return;
+        event.preventDefault();
+        onMove(origin - Math.min(max, Math.max(0, value + delta)));
+      }}
+    />
+  );
 }
 
 /** The controls' glyphs, in the sprite's 24 px stroke style. */
@@ -57,7 +97,7 @@ export function ZoomControls({ scale, onZoom, minimap, testIdOf }: ZoomControlsP
         data-testid={testIdOf?.("reset")}
         onClick={() => onZoom("reset")}
       >
-        {percent}
+        <span className="cc-viz-zoom-value">{percent}</span>
       </button>
       <button type="button" className="cc-viz-ctl" aria-label="Zoom in" title="Zoom in (+)" data-testid={testIdOf?.("in")} onClick={() => onZoom("in")}>
         <ControlGlyph name="plus" />
@@ -304,18 +344,23 @@ export interface TooltipProps {
   /** Space between the anchor and the tooltip. */
   gap: number;
   frameWidth: number;
+  frameHeight: number;
   tone?: string;
 }
 
-export function GraphTooltip({ lines, x, y, gap, frameWidth, tone }: TooltipProps): React.JSX.Element | null {
-  if (lines.length === 0) return null;
-  const below = y < 72;
-  const left = Math.max(8, Math.min(frameWidth - 8, x));
+export function GraphTooltip({ lines, x, y, gap, frameWidth, frameHeight, tone }: TooltipProps): React.JSX.Element | null {
+  if (lines.length === 0 || frameHeight < 48 || frameWidth < 48) return null;
+  // Translate percentages refer to the tip's own size. Keep it within
+  // the graph without measuring text on every pointer movement.
+  const inside = (offset: string, extent: number) => `clamp(8px, ${offset}, calc(${extent - 8}px - 100%))`;
+  const left = inside(`calc(${x}px - 50%)`, frameWidth);
+  const top = inside(y < frameHeight / 2 ? `${y + gap}px` : `calc(${y - gap}px - 100%)`, frameHeight);
+  const maxLines = Math.floor((frameHeight - 30) / 17);
   return (
     <div
-      className={cx("cc-viz-tooltip", below && "is-below")}
+      className="cc-viz-tooltip"
       role="tooltip"
-      style={{ left, top: below ? y + gap : y - gap }}
+      style={{ transform: `translate(${left}, ${top})`, WebkitLineClamp: maxLines }}
       data-tone={tone}
     >
       <div className="cc-viz-tooltip__title">{lines[0]}</div>

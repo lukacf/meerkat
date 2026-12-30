@@ -343,6 +343,21 @@ pub struct PortableSpawnOverlay {
     /// authority source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mob_tool_authority_context: Option<WireMobToolAuthorityContext>,
+    /// The controlling host gives this member the work order tools at its
+    /// placement. The member host mounts the forwarding work order tools
+    /// for a spec that carries it; the controlling host serves a work order
+    /// request only for a member whose committed spec carries it. It is no
+    /// operator authority and `mob_tool_authority_context` is no work order
+    /// grant: neither stands for the other.
+    ///
+    /// Written only when true, for the two reasons `PortableProfile::durable`
+    /// states: a spec that asks for nothing keeps the exact digest-covered
+    /// bytes it had before the member existed, and a spec that carries it,
+    /// sent to a host too old to know the member, is refused by
+    /// `deny_unknown_fields` instead of materializing a member without the
+    /// tools its controlling host recorded for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub work_orders: bool,
     /// Name-ref only; zero credential material travels (D3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_binding: Option<WireAuthBindingRef>,
@@ -567,6 +582,7 @@ pub(crate) fn sample_portable_member_spec() -> PortableMemberSpec {
                 max_tool_calls: Some(50),
             }),
             runtime_mode: WireMobRuntimeMode::TurnDriven,
+            work_orders: false,
             continuity_intent: WireSpawnContinuityIntent::Ephemeral,
         },
         required_env_keys: vec!["DOCS_TOKEN".to_string()],

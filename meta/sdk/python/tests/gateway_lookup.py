@@ -24,6 +24,11 @@ under it, not built with either wrapper.
 A lookup that finds nothing says every path it looked at and the command that
 builds a gateway, so that a skipped row says why it was skipped.
 
+A run of this suite gives its process homes of its own (``run_homes``), and a
+wrapper asked under those would name a root in an empty home. A lookup that
+is given no environment reads this process's with the run's homes put back
+to the caller's (``run_homes.as_started``); a home a row set itself is kept.
+
 Not every real-gateway file of the suite calls this lookup: some take a
 gateway from the variable alone, or from the variable and one fixed path, and
 skip their rows without it, each with a reason of its own. The lookup and the
@@ -36,6 +41,8 @@ import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+
+from . import run_homes
 
 VARIABLE = "META_GATEWAY_BIN"
 BUILD_COMMAND = "./scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway"
@@ -133,11 +140,17 @@ def _target_root(wrapper: Path, directory: Path, environ: Mapping[str, str]) -> 
     return ""
 
 
+def _read(environ: Mapping[str, str] | None) -> Mapping[str, str]:
+    """The environment a lookup reads: the one it is given, or else this
+    process's with the run's homes put back to the caller's."""
+    return run_homes.as_started(os.environ) if environ is None else environ
+
+
 def find_built_gateway(environ: Mapping[str, str] | None = None) -> GatewayLookup:
     """The gateway this tree built, Meta's lane before the repository's: the
     first ``debug/rpc_gateway`` that can be run. A file there that cannot be
     run is no gateway and does not end the search. The variable is not read."""
-    environ = os.environ if environ is None else environ
+    environ = _read(environ)
     # A root the caller set is one place, whichever wrapper names it first.
     shared = bool(environ.get(SHARED_ROOT))
     looked_at: list[tuple[str, str]] = []
@@ -160,7 +173,7 @@ def find_built_gateway(environ: Mapping[str, str] | None = None) -> GatewayLooku
 
 def find_gateway(environ: Mapping[str, str] | None = None) -> GatewayLookup:
     """The gateway the variable names, or else the one this tree built."""
-    environ = os.environ if environ is None else environ
+    environ = _read(environ)
     named = environ.get(VARIABLE)
     if named is not None:
         # Never discover a different binary for an explicitly invalid path.
@@ -173,7 +186,7 @@ def find_gateway(environ: Mapping[str, str] | None = None) -> GatewayLookup:
 def find_gateway_as_written(environ: Mapping[str, str] | None = None) -> GatewayLookup:
     """For the files that take a named path as it is written and read an
     empty variable as unset: that path, or else the gateway this tree built."""
-    environ = os.environ if environ is None else environ
+    environ = _read(environ)
     named = environ.get(VARIABLE, "").strip()
     if named:
         return GatewayLookup(named, VARIABLE, ((VARIABLE, named),), ())

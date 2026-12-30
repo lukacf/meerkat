@@ -15,8 +15,12 @@ Run:
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import json
 import os
+import time
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -28,6 +32,8 @@ from meerkat_meta import (
     AgentRef,
     AgentSet,
     AgentSpec,
+    ConsoleIdentityRecord,
+    CreateAgents,
     IDENTITY_REFUSAL_KINDS,
     INSTRUCTION_OUTCOME_KINDS,
     IdentityChangePlan,
@@ -170,7 +176,15 @@ class Roster:
 
 
 @contextlib.asynccontextmanager
-async def gateway(tmp_path: Path, policy: dict | None = _HOST_MAY_CHANGE_AGENTS):
+async def started(
+    tmp_path: Path,
+    policy: dict | None = _HOST_MAY_CHANGE_AGENTS,
+    *,
+    open_console: bool = False,
+):
+    """The runtime of a gateway on the row's own state. ``open_console``
+    lets the row read the gateway's Console listing without a signed
+    token."""
     mob_toml = tmp_path / "mob.toml"
     mob_toml.write_text(_MOB_TOML)
     state_dir = tmp_path / "state"
@@ -184,11 +198,19 @@ async def gateway(tmp_path: Path, policy: dict | None = _HOST_MAY_CHANGE_AGENTS)
     )
     if policy is not None:
         builder = builder.identity_creation(policy)
+    if open_console:
+        builder = builder.console_auth_required(False)
     runtime = await builder.build()
     try:
-        yield runtime.identities
+        yield runtime
     finally:
         await runtime.shutdown()
+
+
+@contextlib.asynccontextmanager
+async def gateway(tmp_path: Path, policy: dict | None = _HOST_MAY_CHANGE_AGENTS):
+    async with started(tmp_path, policy) as runtime:
+        yield runtime.identities
 
 
 async def _created(identities, name: str = "editor") -> str:
@@ -399,6 +421,125 @@ async def test_update_changes_an_agent_and_says_when_instructions_apply(tmp_path
         assert refused.value.details.get("current_digest") == agent.spec_digest
 
 
+async def test_a_display_group_is_the_label_group_wherever_the_agent_is_read(tmp_path):
+    """Read the independent presentation group and legacy label after each change."""
+    async with started(tmp_path, open_console=True) as runtime:
+        identities = runtime.identities
+
+        async def listed_editor(record: AgentRecord) -> ConsoleIdentityRecord:
+            """Wait up to ten seconds for the Console read model to catch up."""
+            deadline = time.monotonic() + 10
+            while True:
+                listed = next(
+                    (one for one in await runtime.list_identities() if one.identity == "editor"),
+                    None,
+                )
+                agrees = (
+                    listed is not None
+                    and listed.presentation_group == record.presentation_group
+                    and all(
+                        listed.labels.get(key) == record.labels.get(key)
+                        for key in ("group", "area")
+                    )
+                )
+                if agrees or time.monotonic() >= deadline:
+                    assert listed is not None, "the Console lists the editor"
+                    return listed
+                await asyncio.sleep(0.1)
+
+        async def read() -> dict:
+            record = await identities.get("editor")
+            summary = next(a for a in (await identities.list()).agents if a.name == "editor")
+            assert summary.presentation_group == record.presentation_group
+            member = next(
+                member for member in await runtime.mob_handle().list_members()
+                if member.agent_identity == "editor"
+            )
+            console = await listed_editor(record)
+            return {
+                "display_group": record.display_group,
+                "presentation_group": record.presentation_group,
+                "console_presentation_group": console.presentation_group,
+                "record": record.labels.get("group"),
+                "member": member.labels.get("group"),
+                "console": console.labels.get("group"),
+                "area": (
+                    record.labels.get("area"), member.labels.get("area"), console.labels.get("area")
+                ),
+            }
+
+        def everywhere(group: str | None, presentation: str | None = None) -> dict:
+            return {
+                "presentation_group": presentation,
+                "console_presentation_group": presentation,
+                "display_group": group, "record": group, "member": group, "console": group,
+                # The agent's other label is kept through every change.
+                "area": ("features",) * 3,
+            }
+
+        created = await identities.create(
+            [
+                AgentSpec(
+                    name="editor",
+                    profile="writer",
+                    labels={"area": "features"},
+                    display_group=" Review ",
+                    presentation_group=" Editorial ",
+                )
+            ],
+            request_id="create-editor",
+        )
+        assert isinstance(created, IdentityDone), created
+        assert await read() == everywhere("Review", "Editorial")
+
+        updated = await identities.update(
+            "editor",
+            expected_spec_digest=created.agents[0].spec_digest,
+            request_id="group-set",
+            set=AgentSet(display_group="Desk"),
+        )
+        assert isinstance(updated, IdentityDone), updated
+        assert await read() == everywhere("Desk", "Editorial")
+
+        regrouped = await identities.update(
+            "editor",
+            expected_spec_digest=updated.agents[0].spec_digest,
+            request_id="presentation-set",
+            set=AgentSet(presentation_group=" News "),
+        )
+        assert isinstance(regrouped, IdentityDone), regrouped
+        assert await read() == everywhere("Desk", "News")
+
+        reset = await identities.update(
+            "editor",
+            expected_spec_digest=regrouped.agents[0].spec_digest,
+            request_id="presentation-cleared",
+            set=AgentSet(clear_presentation_group=True),
+        )
+        assert isinstance(reset, IdentityDone), reset
+        assert await read() == everywhere("Desk")
+
+        cleared = await identities.update(
+            "editor",
+            expected_spec_digest=reset.agents[0].spec_digest,
+            request_id="group-cleared",
+            set=AgentSet(clear_display_group=True),
+        )
+        assert isinstance(cleared, IdentityDone), cleared
+        assert await read() == everywhere(None)
+
+        # Written as a label, the group goes as it is given: the gateway
+        # takes an empty value, which the record reads as no display group.
+        raw = await identities.update(
+            "editor",
+            expected_spec_digest=cleared.agents[0].spec_digest,
+            request_id="group-raw-empty",
+            set=AgentSet(labels={"group": ""}),
+        )
+        assert isinstance(raw, IdentityDone), raw
+        assert await read() == dict(everywhere(""), display_group=None)
+
+
 async def test_archive_and_unarchive_keep_the_agent(tmp_path):
     async with gateway(tmp_path) as identities:
         digest = await _created(identities)
@@ -566,8 +707,7 @@ async def test_a_create_and_an_update_set_who_reaches_an_agent_and_how_it_runs(t
 async def test_a_change_that_stops_or_restores_an_agent_says_what_became_of_its_schedules(
     tmp_path,
 ):
-    """No schedule targets the agent here, so each first answer says that
-    none was followed; a replay states nothing of them."""
+    """No schedule targets this agent. Each attempt reports zero."""
     async with gateway(tmp_path) as identities:
         digest = await _created(identities)
         steps = [
@@ -599,7 +739,7 @@ async def test_a_change_that_stops_or_restores_an_agent_says_what_became_of_its_
             assert isinstance(replay, IdentityDone), replay
             assert replay.operation_id == first.operation_id
             assert [agent.name for agent in replay.agents] == ["editor"]
-            assert replay.agents[0].schedules is None, change
+            assert replay.agents[0].schedules == none_followed, change
             read = await identities.operation(request_id=f"{change}-editor")
             assert isinstance(read, IdentityDone), read
             assert read.agents[0].schedules is None, change
@@ -717,6 +857,164 @@ async def test_get_list_the_directory_and_a_plan_say_when_the_roster_lists_an_ag
         assert await planned_rename("editor", digest) is False
 
 
+class LabelledRoster:
+    """``scout`` as the host's configuration declares it, with the labels
+    that configuration gives it. :meth:`declare` stands for an edit of a
+    running host's configuration: the next read of the roster answers the
+    new labels."""
+
+    def __init__(self, labels: dict[str, str]) -> None:
+        self._labels = dict(labels)
+
+    def declare(self, labels: dict[str, str]) -> None:
+        self._labels = dict(labels)
+
+    async def roster(self, context: dict) -> list[DurableAgentSpec]:
+        return [
+            DurableAgentSpec(
+                identity="scout",
+                profile="researcher",
+                addressability="addressable",
+                display_name="Scout",
+                labels=dict(self._labels),
+                runtime_mode_override="turn_driven",
+            )
+        ]
+
+
+@contextlib.asynccontextmanager
+async def declaring(tmp_path: Path, roster: LabelledRoster):
+    """A gateway over ``tmp_path``'s state whose configuration is
+    ``roster``. Its console takes this process's reads, so a row reads what
+    a console is sent."""
+    mob_toml = tmp_path / "mob.toml"
+    mob_toml.write_text(_MOB_TOML)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(exist_ok=True)
+    runtime = await (
+        Meta.builder()
+        .gateway(_GATEWAY_BIN)
+        .mob(str(mob_toml))
+        .persistent_state(str(state_dir))
+        .roster(roster)
+        .identity_creation(_HOST_MAY_CHANGE_AGENTS)
+        .console_auth_required(False)
+        .build()
+    )
+    try:
+        yield runtime
+    finally:
+        await runtime.shutdown()
+
+
+def _console_experience(base: str) -> dict:
+    """The snapshot a console loads first, as the gateway serves it."""
+    with urllib.request.urlopen(f"{base}/console/experience", timeout=20) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _of(labels, keys) -> dict[str, str | None]:
+    """``labels`` under ``keys``; a key the labels do not hold reads ``None``."""
+    return {key: (labels or {}).get(key) for key in keys}
+
+
+async def _labels_by_read(runtime, name: str, keys) -> dict[str, dict | None]:
+    """``name``'s labels under ``keys`` as each stock read answers them: its
+    record, the mob's member, the console's identity list and the row a
+    console's sidebar is sent, and with them the group that row files the
+    agent under. A member also carries labels the gateway sets itself (its
+    profile's name, for one), so only ``keys`` are read. A read that does
+    not list the agent answers ``None``."""
+    record = await runtime.identities.get(name)
+    members = [
+        member
+        for member in await runtime.mob_handle().list_members()
+        if member.agent_identity == name
+    ]
+    listed = [entry for entry in await runtime.list_identities() if entry.identity == name]
+    experience = await asyncio.to_thread(_console_experience, runtime.rust_http_base_url)
+    rows = [
+        row
+        for row in experience["agent_sidebar"]["live_snapshot"]["agents"]
+        if row.get("identity") == name
+    ]
+    return {
+        "record": _of(record.labels, keys),
+        "member": _of(members[0].labels, keys) if members else None,
+        "console identity list": _of(listed[0].labels, keys) if listed else None,
+        "sidebar row": _of(rows[0].get("labels"), keys) if rows else None,
+        "sidebar group": {"group": rows[0].get("group")} if rows else None,
+    }
+
+
+def _every_read(declared: dict[str, str]) -> dict[str, dict]:
+    """What :func:`_labels_by_read` answers of an agent every read knows
+    under the labels ``declared``."""
+    return {
+        "record": dict(declared),
+        "member": dict(declared),
+        "console identity list": dict(declared),
+        "sidebar row": dict(declared),
+        "sidebar group": {"group": declared["group"]},
+    }
+
+
+async def _settled(runtime, name: str, declared: dict[str, str], within: float = 20.0):
+    """What each read answers of ``name`` once all of them answer
+    ``declared``, or what they answer when ``within`` seconds have passed:
+    a console's rows follow the mob's members a moment behind."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + within
+    while True:
+        reads = await _labels_by_read(runtime, name, declared)
+        if reads == _every_read(declared) or loop.time() >= deadline:
+            return reads
+        await asyncio.sleep(0.5)
+
+
+async def _seat_of(runtime, name: str) -> tuple[str | None, str] | None:
+    """The seat ``name``'s member holds, as the console lists it: the
+    session it is bound to and its runtime member id. A member that is
+    seated again on its session keeps the session and takes the next id, so
+    the pair tells a kept seat from a new one."""
+    for entry in await runtime.list_identities():
+        if entry.identity == name:
+            return (entry.session_id, entry.runtime_member_id)
+    return None
+
+
+async def test_a_declared_agents_changed_labels_are_read_the_same_everywhere_after_a_restart(
+    tmp_path,
+):
+    """The host's configuration declares ``scout`` under one group. The
+    gateway stops, the configuration moves the agent to another group, and
+    the gateway starts again over the same state. The agent's record, the
+    mob's member and what a console is sent then name one group, the one
+    the configuration declares now, and the member still holds the seat it
+    had, on the same session and under the same runtime member id: nothing
+    is seated again for a label. Every read names that group at the first
+    read after the start. A roster refresh of the running gateway follows a
+    further edit the same way; a console's snapshot carries it from its
+    second load, so the reads after the refresh are repeated until they
+    agree."""
+    before = {"group": "Research", "team": "Research"}
+    after = {"group": "Field", "team": "Field"}
+    later = {"group": "Review", "team": "Review"}
+    async with declaring(tmp_path, LabelledRoster(before)) as runtime:
+        assert await _settled(runtime, "scout", before) == _every_read(before)
+        seat = await _seat_of(runtime, "scout")
+        assert seat and seat[0] and seat[1], seat
+    configuration = LabelledRoster(after)
+    async with declaring(tmp_path, configuration) as runtime:
+        first = await _labels_by_read(runtime, "scout", after)
+        assert first == _every_read(after), first
+        assert await _seat_of(runtime, "scout") == seat
+        configuration.declare(later)
+        await runtime.reconcile()
+        assert await _settled(runtime, "scout", later) == _every_read(later)
+        assert await _seat_of(runtime, "scout") == seat
+
+
 async def test_an_agent_that_waits_for_its_host_says_so_and_names_its_create(tmp_path):
     async with gateway(tmp_path, policy=_THE_HOST_PREPARES_WRITERS) as identities:
         runtime = identities._runtime
@@ -789,6 +1087,141 @@ async def test_directory_lists_what_a_change_may_name(tmp_path):
         assert "scout" in {peer.name for peer in directory.peers}
         narrowed = await identities.directory(query="writ")
         assert {entry.profile for entry in narrowed.profiles} == {"writer"}
+
+
+async def test_a_model_choice_stays_with_one_sibling_across_restart(tmp_path):
+    policy = dict(_HOST_MAY_CHANGE_AGENTS, model_choices={"writer": ["gpt-5.4-mini"]})
+    request_id = "model-pair"
+    # Reverse name order: an index in a sorted batch identifies the wrong agent.
+    agents = [AgentSpec("proofreader", "writer", model="gpt-5.4-mini"), AgentSpec("editor", "writer")]
+
+    async def check_records(identities, saved):
+        digests = {agent.name: agent.spec_digest for agent in saved.agents}
+        assert len(saved.agents) == 2 and set(digests) == {"proofreader", "editor"}
+        selected = await identities.get("proofreader")
+        inherited = await identities.get("editor")
+        assert selected.profile == inherited.profile == "writer"
+        assert selected.model == selected.model_override == "gpt-5.4-mini"
+        assert inherited.model == "gpt-5.5"
+        assert inherited.model_override is None
+        assert selected.spec_digest == digests["proofreader"]
+        assert inherited.spec_digest == digests["editor"]
+
+    async with gateway(tmp_path, policy) as identities:
+        profiles = {p.profile: p for p in (await identities.directory()).profiles}
+        assert profiles["writer"].verdict == "allowed"
+        assert profiles["writer"].model == "gpt-5.5"
+        assert profiles["writer"].model_choices == ("gpt-5.4-mini",)
+        assert profiles["researcher"].model_choices == ()
+        plain = [AgentSpec(agent.name, agent.profile) for agent in agents]
+        inherited = await identities.plan("create", CreateAgents(plain, request_id))
+        plan = await identities.plan("create", CreateAgents(agents, request_id))
+        assert plan.outcome == inherited.outcome == "allow"
+        assert "gpt-5.4-mini" in plan.rendering
+        assert plan.request_digest != inherited.request_digest
+        assert plan.subject_digest != inherited.subject_digest
+        assert isinstance(await identities.operation(request_id=request_id), IdentityOperationUnknown)
+        saved = await identities.create(agents, request_id=request_id)
+        assert isinstance(saved, IdentityDone), saved
+        await check_records(identities, saved)
+
+    async with gateway(tmp_path, policy) as reopened:
+        await check_records(reopened, saved)
+
+
+async def test_a_withdrawn_model_choice_refuses_plan_and_create_before_either_agent(tmp_path):
+    # Keep create permission, but withdraw an option a client legitimately read.
+    policy = dict(_HOST_MAY_CHANGE_AGENTS, model_choices={"writer": ["gpt-5.4-mini"]})
+    request_id = "stale-model"
+    async with gateway(tmp_path, policy) as identities:
+        writer = next(p for p in (await identities.directory()).profiles if p.profile == "writer")
+        assert writer.model_choices == ("gpt-5.4-mini",)
+        agents = [
+            AgentSpec("proofreader", "writer"),
+            AgentSpec("editor", "writer", model=writer.model_choices[0]),
+        ]
+        request = CreateAgents(agents, request_id)
+        assert (await identities.plan("create", request)).outcome == "allow"
+
+    narrowed = dict(policy, model_choices={"writer": []})
+    async with gateway(tmp_path, narrowed) as identities:
+        writer = next(p for p in (await identities.directory()).profiles if p.profile == "writer")
+        assert writer.verdict == "allowed" and writer.model_choices == ()
+        for call in (
+            lambda: identities.plan("create", request),
+            lambda: identities.create(agents, request_id=request_id),
+        ):
+            with pytest.raises(IdentityRefusedError) as refused:
+                await call()
+            assert refused.value.code == -32058
+            assert refused.value.kind == "change_denied"
+            assert refused.value.field == "agents[1].model"
+            assert isinstance(await identities.operation(request_id=request_id), IdentityOperationUnknown)
+            for agent in agents:
+                with pytest.raises(IdentityRefusedError) as missing:
+                    await identities.get(agent.name)
+                assert missing.value.kind == "identity_unknown"
+
+        # Neither name nor the request ID was consumed. Only the choice changes.
+        corrected = [AgentSpec(agent.name, agent.profile) for agent in agents]
+        saved = await identities.create(corrected, request_id=request_id)
+        assert isinstance(saved, IdentityDone), saved
+        assert {agent.name for agent in saved.agents} == {"proofreader", "editor"}
+        for agent in agents:
+            record = await identities.get(agent.name)
+            assert record.model == "gpt-5.5" and record.model_override is None
+
+
+async def test_the_directory_says_why_a_profile_is_refused_and_who_asks(tmp_path):
+    """The directory names the caller as the host's rules read it, and a
+    profile they refuse the caller says why. Under the rule that lets the
+    host on the stdio surface create, both profiles are allowed and carry no
+    cause; under a policy whose one rule is for an adoption, no rule covers
+    a create (``no_rule``); a launch without a policy says that of every
+    profile (``no_policy``). Under a rule that allows a create of one named
+    agent alone, the list answers the most generous answer an agent the
+    rules name would get: ``allowed``, with no cause."""
+    from meerkat_meta import DirectoryRequester
+
+    adopt_only = {
+        "enabled": True,
+        "approval": {
+            "rules": [
+                {
+                    "change": ["adopt"],
+                    "requester": {"kind": "host", "surface": "rpc"},
+                    "outcome": {"kind": "allow"},
+                }
+            ]
+        },
+    }
+    one_named_agent = {
+        "enabled": True,
+        "approval": {
+            "rules": [
+                {
+                    "change": ["create"],
+                    "requester": {"kind": "host", "surface": "rpc"},
+                    "target": {"identity": ["named-one"]},
+                    "outcome": {"kind": "allow"},
+                }
+            ]
+        },
+    }
+    for launch, policy, verdict, cause in (
+        ("allowed", _HOST_MAY_CHANGE_AGENTS, "allowed", None),
+        ("no-rule", adopt_only, "not_allowed", "no_rule"),
+        ("no-policy", None, "not_allowed", "no_policy"),
+        ("one-named-agent", one_named_agent, "allowed", None),
+    ):
+        home = tmp_path / launch
+        home.mkdir()
+        async with gateway(home, policy=policy) as identities:
+            directory = await identities.directory()
+        assert directory.requester == DirectoryRequester(kind="host", surface="rpc"), launch
+        assert {
+            (entry.profile, entry.verdict, entry.cause) for entry in directory.profiles
+        } == {("researcher", verdict, cause), ("writer", verdict, cause)}, launch
 
 
 async def test_plan_answers_the_outcome_and_writes_nothing(tmp_path):

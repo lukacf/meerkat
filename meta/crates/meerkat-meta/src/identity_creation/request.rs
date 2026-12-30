@@ -357,6 +357,9 @@ pub struct CreateIdentitySpec {
     /// request created. Absent for an identity that follows its profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_overrides: Option<ToolOverridesRequest>,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
 }
 
 impl CreateIdentitySpec {
@@ -366,6 +369,7 @@ impl CreateIdentitySpec {
             spec,
             peers: Vec::new(),
             tool_overrides: None,
+            presentation_group: None,
         }
     }
 }
@@ -418,6 +422,9 @@ pub struct UpdateSetSpec {
     /// The profile: a role migration from the identity's current one.
     #[serde(default)]
     pub profile: Option<ProfileName>,
+    /// Select or clear a per-agent model without changing profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<super::AgentModelChange>,
     /// Whether the identity accepts sends, or only dispatches.
     #[serde(default)]
     pub addressability: Option<AgentAddressability>,
@@ -450,6 +457,12 @@ pub struct UpdateSetSpec {
     /// profile in every family. Absent, they are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_overrides: Option<ToolOverridesRequest>,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
+    /// Remove the presentation choice without changing any agent labels.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_presentation_group: bool,
     /// Whether the request this update was made from changes labels by
     /// removing keys alone (its `set.labels_remove`, with no
     /// `set.labels`): a refusal of the update for what a change of labels
@@ -717,6 +730,18 @@ pub enum ConsequenceEffect {
         /// The value.
         value: String,
     },
+    /// A create binds this identity to a specific model instead of following
+    /// the profile's model. This is part of the approved request, not a label.
+    /// A 0.9.23 reader refuses this unknown effect in a saved decision rather
+    /// than executing it as inheritance. Ordinary creates add no effect.
+    ModelSelection {
+        /// The exact model selected from the host's list for the profile.
+        model: super::AgentModelChoice,
+        /// Original position, for a refusal after approval. Diagnostic only:
+        /// an agent's name, not the order of the batch, binds the model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submitted_at: Option<u8>,
+    },
 }
 
 impl Consequence {
@@ -743,6 +768,9 @@ pub struct CreatedSpec {
     /// before a request could carry them.
     #[serde(default, skip_serializing_if = "AgentToolOverrides::is_inherit")]
     pub tool_overrides: AgentToolOverrides,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
 }
 
 /// A profile change: the role migration of an identity from its profile
@@ -767,6 +795,9 @@ pub struct UpdatedSpec {
     pub expected_spec_digest: Sha256Digest,
     /// The profile change: a role migration.
     pub profile: Option<ProfileChange>,
+    /// The per-agent choice, bound into both the request and the decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<super::AgentModelChange>,
     /// The new addressability.
     pub addressability: Option<AgentAddressability>,
     /// The new runtime mode.
@@ -792,6 +823,12 @@ pub struct UpdatedSpec {
     /// could carry them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_overrides: Option<AgentToolOverrides>,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
+    /// Remove the presentation choice without changing any agent labels.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_presentation_group: bool,
 }
 
 impl UpdatedSpec {
@@ -873,6 +910,7 @@ impl UpdatedSpec {
             identity: _,
             expected_spec_digest: _,
             profile,
+            model,
             addressability,
             runtime_mode_override,
             display_name,
@@ -883,16 +921,20 @@ impl UpdatedSpec {
             peers_add,
             peers_remove,
             tool_overrides: _,
+            presentation_group,
+            clear_presentation_group,
         } = self;
         let mut classes = BTreeSet::new();
         if display_name.is_some()
+            || presentation_group.is_some()
+            || *clear_presentation_group
             || additional_instructions.is_some()
             || context.is_some()
             || descriptive_labels.is_some()
         {
             classes.insert(ChangeClass::Descriptive);
         }
-        if addressability.is_some() || runtime_mode_override.is_some() {
+        if model.is_some() || addressability.is_some() || runtime_mode_override.is_some() {
             classes.insert(ChangeClass::Capability);
         }
         if !peers_add.is_empty() || !peers_remove.is_empty() {
@@ -1023,8 +1065,30 @@ impl IdentityRequest {
     /// The request's digest: sha256 of its canonical JSON. Receipts and
     /// replays compare it; the subject digest is the rendering's.
     pub fn request_digest(&self) -> Result<Sha256Digest, serde_json::Error> {
+        // A held request remembers where to report an error, but the
+        // request is the same when the caller permutes its batch. Retain
+        // the identity and model in the digest, not the diagnostic index.
+        let mut canonical;
+        let request = if self.selected_models().next().is_some() {
+            canonical = self.clone();
+            canonical.consequences = canonical
+                .consequences
+                .into_iter()
+                .map(|mut consequence| {
+                    if let ConsequenceEffect::ModelSelection { submitted_at, .. } =
+                        &mut consequence.effect
+                    {
+                        *submitted_at = None;
+                    }
+                    consequence
+                })
+                .collect();
+            &canonical
+        } else {
+            self
+        };
         Ok(canonical_digest(
-            &json!({ "format": FORMAT_REQUEST, "request": self.to_json()? }),
+            &json!({ "format": FORMAT_REQUEST, "request": request.to_json()? }),
         ))
     }
 }
@@ -1190,7 +1254,7 @@ fn within_body_limit(normalized: NormalizedRequest) -> Result<NormalizedRequest,
 }
 
 /// Refuse `request` where its JSON text is past `REQUEST_BODY_MAX_BYTES`.
-fn request_within_body_limit(request: &IdentityRequest) -> Result<(), IdentityRefusal> {
+pub(super) fn request_within_body_limit(request: &IdentityRequest) -> Result<(), IdentityRefusal> {
     let size = serde_json::to_vec(request).map_or(usize::MAX, |body| body.len());
     if size > REQUEST_BODY_MAX_BYTES {
         return Err(refused(
@@ -1473,6 +1537,25 @@ fn peer_edges(
     Ok((edges, needs_approval))
 }
 
+/// The Console's presentation field is outside both sets of labels.
+/// Normalize before hashing or showing a proposed change to an approver.
+fn normalized_presentation_group(
+    value: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, IdentityRefusal> {
+    let Some(value) = value else { return Ok(None) };
+    let value = value.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    if value.trim().is_empty() || value.chars().any(char::is_control) {
+        return Err(refused(
+            IdentityRefusalKind::InvalidRequest {
+                problem: RequestProblem::Malformed,
+            },
+            field,
+        ));
+    }
+    Ok(Some(value.to_owned()))
+}
+
 /// One identity of a create batch, checked before its peers are.
 struct Checked<'a> {
     index: usize,
@@ -1593,6 +1676,10 @@ pub fn normalize_create(
         )?;
         raise |= peers_need_approval;
         identities.push(CreatedSpec {
+            presentation_group: normalized_presentation_group(
+                entry.request.presentation_group.as_deref(),
+                &format!("{path}.presentation_group"),
+            )?,
             spec,
             peers,
             tool_overrides,
@@ -1743,8 +1830,41 @@ pub fn normalize_any_update(
         &spec.identity,
         &spec.expected_spec_digest,
     )?;
+    let normalized = update_body(policy, context, envelope, entry, spec)?;
+    if let Some(change) = &spec.set.model {
+        change.check_offer(policy, &requester.requester, &entry.profile)?;
+    }
+    Ok(normalized)
+}
+
+/// A committed request's original digest is normally stale by the time its
+/// caller retries it. Compare the requested selection with the receipt using
+/// the submitted digest, never by relabelling the current row as the old one.
+/// This path returns no plan or request that could be used for a write.
+pub(super) fn replay_update_digest(
+    policy: &IdentityCreationPolicy,
+    context: &RequestContext<'_>,
+    envelope: RequestEnvelope,
+    entry: &IdentityEntryFacts,
+    spec: &UpdateIdentitySpec,
+) -> Option<Sha256Digest> {
+    let change: NormalizedChange = update_body(policy, context, envelope, entry, spec)
+        .ok()?
+        .into();
+    change.request().request_digest().ok()
+}
+
+fn update_body(
+    policy: &IdentityCreationPolicy,
+    context: &RequestContext<'_>,
+    envelope: RequestEnvelope,
+    entry: &IdentityEntryFacts,
+    spec: &UpdateIdentitySpec,
+) -> Result<NormalizedUpdate, IdentityRefusal> {
+    let requester = context.requester;
     let UpdateSetSpec {
         profile,
+        model,
         addressability,
         runtime_mode_override,
         display_name,
@@ -1755,8 +1875,27 @@ pub fn normalize_any_update(
         peers_add,
         peers_remove,
         tool_overrides: new_tool_overrides,
+        presentation_group,
+        clear_presentation_group,
         labels_removed_only,
     } = &spec.set;
+    if model.is_some() && profile.is_some() {
+        return Err(refused(
+            IdentityRefusalKind::InvalidRequest {
+                problem: RequestProblem::Conflicting,
+            },
+            "set.profile",
+        )
+        .with_detail("Change the profile and the model in separate requests."));
+    }
+    if *clear_presentation_group && presentation_group.is_some() {
+        return Err(refused(
+            IdentityRefusalKind::InvalidRequest {
+                problem: RequestProblem::Conflicting,
+            },
+            "set.clear_presentation_group",
+        ));
+    }
     // The overrides are replaced whole: an update that names the ones the
     // identity holds already changes nothing of them.
     let tool_overrides = match new_tool_overrides {
@@ -1855,9 +1994,15 @@ pub fn normalize_any_update(
         &mut consequences,
     )?;
     let updated = UpdatedSpec {
+        presentation_group: normalized_presentation_group(
+            presentation_group.as_deref(),
+            "set.presentation_group",
+        )?,
+        clear_presentation_group: *clear_presentation_group,
         identity: entry.identity.clone(),
         expected_spec_digest: spec.expected_spec_digest.clone(),
         profile,
+        model: model.clone(),
         addressability: *addressability,
         runtime_mode_override: *runtime_mode_override,
         display_name: display_name.clone(),

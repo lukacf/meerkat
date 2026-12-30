@@ -101,6 +101,76 @@ impl std::fmt::Display for ScopePoisonCause {
     serde::Serialize,
     serde::Deserialize,
 )]
+pub enum ScopeRecoveryRefusal {
+    #[default]
+    #[serde(rename = "NotOpened")]
+    NotOpened,
+    #[serde(rename = "Lost")]
+    Lost,
+    #[serde(rename = "WriterNotLive")]
+    WriterNotLive,
+    #[serde(rename = "Quarantined")]
+    Quarantined,
+    #[serde(rename = "NotPoisoned")]
+    NotPoisoned,
+    #[serde(rename = "NeverLifted")]
+    NeverLifted,
+    #[serde(rename = "TokenNotAbove")]
+    TokenNotAbove,
+}
+impl ScopeRecoveryRefusal {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::NotOpened => "NotOpened",
+            Self::Lost => "Lost",
+            Self::WriterNotLive => "WriterNotLive",
+            Self::Quarantined => "Quarantined",
+            Self::NotPoisoned => "NotPoisoned",
+            Self::NeverLifted => "NeverLifted",
+            Self::TokenNotAbove => "TokenNotAbove",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for ScopeRecoveryRefusal {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "NotOpened" => Ok(Self::NotOpened),
+            "Lost" => Ok(Self::Lost),
+            "WriterNotLive" => Ok(Self::WriterNotLive),
+            "Quarantined" => Ok(Self::Quarantined),
+            "NotPoisoned" => Ok(Self::NotPoisoned),
+            "NeverLifted" => Ok(Self::NeverLifted),
+            "TokenNotAbove" => Ok(Self::TokenNotAbove),
+            other => Err(format!("invalid ScopeRecoveryRefusal value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for ScopeRecoveryRefusal {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for ScopeRecoveryRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub enum WriterFenceAcquireOutcome {
     #[default]
     #[serde(rename = "Granted")]
@@ -589,6 +659,8 @@ pub struct State {
     pub quarantine_commit_ids:
         std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub poisoned_scopes: std::collections::BTreeMap<String, ScopePoisonCause>,
+    pub poison_tokens: std::collections::BTreeMap<String, u64>,
+    pub scope_generations: std::collections::BTreeMap<String, u64>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -645,6 +717,10 @@ pub mod inputs {
         pub scope: String,
         pub cause: ScopePoisonCause,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecoverScope {
+        pub scope: String,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -660,6 +736,7 @@ pub enum Input {
     OpenListingFailed(inputs::OpenListingFailed),
     ScopeQuarantined(inputs::ScopeQuarantined),
     ScopePoisoned(inputs::ScopePoisoned),
+    RecoverScope(inputs::RecoverScope),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -675,6 +752,7 @@ impl Input {
             Self::OpenListingFailed(_) => InputKind::OpenListingFailed,
             Self::ScopeQuarantined(_) => InputKind::ScopeQuarantined,
             Self::ScopePoisoned(_) => InputKind::ScopePoisoned,
+            Self::RecoverScope(_) => InputKind::RecoverScope,
         }
     }
 }
@@ -691,6 +769,7 @@ pub enum InputKind {
     OpenListingFailed,
     ScopeQuarantined,
     ScopePoisoned,
+    RecoverScope,
 }
 
 pub mod effects {
@@ -748,6 +827,16 @@ pub mod effects {
         pub scope: String,
         pub cause: ScopePoisonCause,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ScopeRecovered {
+        pub scope: String,
+        pub generation: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ScopeRecoveryRefused {
+        pub scope: String,
+        pub reason: ScopeRecoveryRefusal,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -765,6 +854,8 @@ pub enum Effect {
     RequestRefused(effects::RequestRefused),
     ScopeQuarantineRecorded(effects::ScopeQuarantineRecorded),
     ScopePoisonRecorded(effects::ScopePoisonRecorded),
+    ScopeRecovered(effects::ScopeRecovered),
+    ScopeRecoveryRefused(effects::ScopeRecoveryRefused),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -781,6 +872,8 @@ pub enum EffectKind {
     RequestRefused,
     ScopeQuarantineRecorded,
     ScopePoisonRecorded,
+    ScopeRecovered,
+    ScopeRecoveryRefused,
 }
 
 #[allow(non_camel_case_types)]
@@ -922,6 +1015,18 @@ pub enum TransitionId {
     ScopePoisonedQuarantinedWaitingOut,
     ScopePoisonedUnopened,
     ScopePoisonedLost,
+    RecoverScope,
+    RecoverScopeTokenNotAbove,
+    RecoverScopeNeverLifted,
+    RecoverScopeQuarantined,
+    RecoverScopeNotPoisoned,
+    RecoverScopeNotLiveStopped,
+    RecoverScopeNotLiveAcquiring,
+    RecoverScopeNotLiveProving,
+    RecoverScopeNotLiveResuming,
+    RecoverScopeNotLiveWaitingOut,
+    RecoverScopeUnopened,
+    RecoverScopeLost,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1008,5 +1113,7 @@ pub fn initial_state() -> State {
         quarantine_versions: Default::default(),
         quarantine_commit_ids: Default::default(),
         poisoned_scopes: Default::default(),
+        poison_tokens: Default::default(),
+        scope_generations: Default::default(),
     }
 }

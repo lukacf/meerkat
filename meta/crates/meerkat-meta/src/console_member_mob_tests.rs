@@ -849,6 +849,137 @@ async fn member_mob_id_on_a_method_that_does_not_take_it_is_refused() -> TestRes
     Ok(())
 }
 
+/// A side chat is the door that seats a member private to a person beside
+/// shared members, and it forks only in a mob the host composes: no request
+/// reaches a member of a mob that a member created. The launch mob's shared
+/// member creates a mob and seats a shared member in it. A signed-in person
+/// then asks for a side chat of that member in each form a request can name
+/// it: by its name with its mob in `member_mob_id`, which the method does
+/// not take; by the one string the launch mob's door knows it by; and by
+/// its name alone. Each is refused, and afterwards the created mob holds
+/// the member it had, private to no one, and neither mob holds a member
+/// under the side chat's name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_side_chat_of_a_member_of_a_mob_a_member_created_is_refused_in_every_form() -> TestResult
+{
+    const SIDE_CHAT: &str = "sub-helper-side";
+    let nested = Nested::start_without_the_nested_mob("member-mob-no-side-chat").await?;
+    let creator = AgentIdentity::from(LAUNCH_MEMBER);
+    nested.runtime.handle().ensure_member_live(&creator).await?;
+    let creators_session = nested
+        .runtime
+        .handle()
+        .get_member(&creator)
+        .await?
+        .and_then(|entry| entry.bridge_session_id().cloned())
+        .ok_or("the launch mob's member has a session")?;
+    let mobs = nested
+        .runtime
+        .agent_mob_mcp_state()
+        .ok_or("the runtime carries agent mob tools")?;
+    let definition: MobDefinition = serde_json::from_value(json!({
+        "id": nested.team,
+        "profiles": {
+            "worker": {
+                "model": "gpt-5.5",
+                "runtime_mode": "turn_driven",
+                "tools": { "comms": true }
+            }
+        }
+    }))?;
+    let created = Box::pin(mobs.mob_create_definition_with_owner_bridge_session(
+        definition,
+        creators_session.clone(),
+        true,
+        false,
+    ))
+    .await
+    .map_err(|error| error.to_string())?;
+    let team = Box::pin(mobs.handle_for(&created))
+        .await
+        .map_err(|error| error.to_string())?;
+    let helper = AgentIdentity::from(NESTED_MEMBER);
+    Box::pin(
+        team.spawn_spec_with_generated_owner_context(
+            SpawnMemberSpec::new("worker", helper.clone())
+                .with_runtime_mode(MobRuntimeMode::TurnDriven),
+            creators_session,
+        ),
+    )
+    .await?;
+    let shared_before = team
+        .get_member(&helper)
+        .await?
+        .is_some_and(|entry| crate::access::private_owner(&entry.labels).is_none());
+
+    let by_two_values = nested
+        .ask(
+            "meta/fork_member",
+            json!({
+                "source_member_id": NESTED_MEMBER,
+                "agent_identity": SIDE_CHAT,
+                "member_mob_id": nested.team,
+            }),
+        )
+        .await;
+    let by_the_one_string = nested
+        .ask(
+            "meta/fork_member",
+            json!({
+                "source_member_id": nested.nested_by_one_string(),
+                "agent_identity": SIDE_CHAT,
+            }),
+        )
+        .await;
+    let by_its_name_alone = nested
+        .ask(
+            "meta/fork_member",
+            json!({ "source_member_id": NESTED_MEMBER, "agent_identity": SIDE_CHAT }),
+        )
+        .await;
+
+    let refused = |answer: &Value| answer["result"].is_null() && answer["error"].is_object();
+    let mut wrong = Vec::new();
+    if !is_the_not_accepted_refusal(&by_two_values, "meta/fork_member") {
+        wrong.push(format!("by its name and its mob: {by_two_values}"));
+    }
+    if !refused(&by_the_one_string) {
+        wrong.push(format!("by the one string: {by_the_one_string}"));
+    }
+    if !refused(&by_its_name_alone) {
+        wrong.push(format!("by its name alone: {by_its_name_alone}"));
+    }
+    let side_chat = AgentIdentity::from(SIDE_CHAT);
+    let shared_after = team
+        .get_member(&helper)
+        .await?
+        .is_some_and(|entry| crate::access::private_owner(&entry.labels).is_none());
+    let seated_in_the_created_mob = team.get_member(&side_chat).await?.is_some();
+    let seated_in_the_launch_mob = nested
+        .runtime
+        .handle()
+        .get_member(&side_chat)
+        .await?
+        .is_some();
+    assert!(
+        wrong.is_empty(),
+        "a side chat of a member of a mob a member created is not refused:\n{}",
+        wrong.join("\n")
+    );
+    assert_eq!(
+        (
+            shared_before,
+            shared_after,
+            seated_in_the_created_mob,
+            seated_in_the_launch_mob
+        ),
+        (true, true, false, false),
+        "the created mob holds its member as private to no one before and after the requests, \
+         and neither mob holds a member under the side chat's name"
+    );
+    Ok(())
+}
+
 /// An inspect names the member it resolved by the three values of its row:
 /// the mob whose door answered (`mob_id`), the mob the member sits in
 /// (`member_mob_id`) and its name there (`member_name`), whichever form
@@ -4602,8 +4733,10 @@ mod member_inbox_rows {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    use meerkat_client::{LlmClient, TestClient};
     use meerkat_mob::{AgentIdentity, MemberInboxSight};
     use serde_json::{Value, json};
+    use tokio::sync::{Notify, watch};
 
     use super::super::console_private_side_chat_tests::{
         alice_claims, bearer, bob_claims, enforced_console, fork_on_console, send_on_console,
@@ -4636,6 +4769,58 @@ mod member_inbox_rows {
     /// The five parts of an inbox answer.
     const PARTS: [&str; 5] = ["queued", "waiting", "running", "delivered", "ended"];
 
+    // The runtime retires the input's origin when the turn ends. Stop at
+    // the model so both callers read the same live input, however fast
+    // the test client answers. Dropping the sender also releases the
+    // model if an assertion unwinds.
+    struct InboxModel {
+        client: TestClient,
+        hold: watch::Receiver<bool>,
+        entered: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for InboxModel {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            self.client.project_replay_messages(messages)
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> meerkat_client::types::LlmStream<'a> {
+            use futures::StreamExt as _;
+            let mut hold = self.hold.clone();
+            Box::pin(
+                futures::stream::once(async move {
+                    let paused = *hold.borrow_and_update();
+                    if paused {
+                        self.entered.notify_one();
+                        let _ = hold.wait_for(|held| !*held).await;
+                    }
+                    self.client.stream(request)
+                })
+                .flatten(),
+            )
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            self.client.provider()
+        }
+
+        async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+            self.client.health_check().await
+        }
+    }
+
+    struct ReplyGate {
+        hold: watch::Sender<bool>,
+        entered: Arc<Notify>,
+    }
+
     /// A console over the fixture's launch mob.
     struct Door {
         app: Router,
@@ -4663,6 +4848,58 @@ mod member_inbox_rows {
         ) -> TestResult<Self> {
             let state = tempfile::tempdir()?;
             let runtime = persistent_gateway_runtime_in(state.path(), tag, "", "").await?;
+            Self::seed(runtime, state, records).await
+        }
+
+        /// The same persistent gateway with its test model controllable
+        /// for the two rows that need a live operator input.
+        async fn with_reply_gate(tag: &str) -> TestResult<(Self, ReplyGate)> {
+            let state = tempfile::tempdir()?;
+            let layout = crate::storage_layout::MetaStorageLayout::with_injected_roots(
+                state.path().to_path_buf(),
+                None,
+            );
+            let (storage, provenance) =
+                crate::mob_composition_manifest::persistent_mob_storage(layout.event_log_db())?;
+            let definition = serde_json::from_value(json!({
+                "id": tag,
+                "profiles": { "worker": {
+                    "model": "gpt-5.5", "runtime_mode": "turn_driven",
+                    "external_addressable": true, "tools": { "comms": true }
+                }}
+            }))?;
+            let mut spec = crate::MobBootstrapSpec::persistent(
+                definition,
+                storage,
+                provenance,
+                state.path().to_path_buf(),
+                4,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let (hold, gate) = watch::channel(false);
+            let entered = Arc::new(Notify::new());
+            spec.options.default_llm_client = Some(Arc::new(InboxModel {
+                client: TestClient::default(),
+                hold: gate,
+                entered: Arc::clone(&entered),
+            }));
+            let runtime = Box::pin(MobRuntime::bootstrap(spec)).await?;
+            let door = Self::seed(
+                runtime,
+                state,
+                Some(records_with_the_owner_as_administrator),
+            )
+            .await?;
+            hold.send_replace(true);
+            Ok((door, ReplyGate { hold, entered }))
+        }
+
+        async fn seed(
+            runtime: MobRuntime,
+            state: tempfile::TempDir,
+            records: Option<fn(&People) -> AccessControlConfig>,
+        ) -> TestResult<Self> {
             seeded_member(&runtime, "worker", MEMBER, &[]).await?;
             // The console holds the records before its door is built; the row's
             // own records replace them once the door has said who its two
@@ -4770,12 +5007,43 @@ mod member_inbox_rows {
 
         /// The owner sends the launch mob's member one message from the
         /// console: an input no peer sent.
-        async fn owner_sends_the_member_a_message(&self) -> TestResult {
+        async fn owner_sends_the_member_a_message(&self, gate: &ReplyGate) -> TestResult<Value> {
             let (status, sent) = send_on_console(&self.app, &self.owner, MEMBER).await;
             if !status.is_success() {
                 return Err(format!("the owner's send to the member: {status} {sent}").into());
             }
-            Ok(())
+            tokio::time::timeout(Duration::from_secs(30), gate.entered.notified())
+                .await
+                .expect("the owner's message reached the model");
+            let answer = self.ask_as(&self.owner, INBOX, MEMBER).await;
+            assert!(answer["error"].is_null(), "{answer}");
+            Ok(answer)
+        }
+
+        /// The matching terminal row persists even after its origin retires.
+        async fn release_and_check(&self, gate: ReplyGate, sent: &Value) {
+            assert!(sent["input_id"].is_string(), "{sent}");
+            gate.hold.send_replace(false);
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let answer = self.ask_as(&self.owner, INBOX, MEMBER).await;
+                    assert!(answer["error"].is_null(), "{answer}");
+                    if let Some(ended) =
+                        answer["result"]["ended"]["value"]
+                            .as_array()
+                            .and_then(|rows| {
+                                rows.iter().find(|row| row["input_id"] == sent["input_id"])
+                            })
+                    {
+                        assert_eq!(ended["phase"], json!("consumed"), "{answer}");
+                        assert_eq!(ended["admission_sequence"], sent["admission_sequence"]);
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the released operator input was consumed");
         }
 
         /// The side chat makes the mob `mob_id`, as a member makes one with the
@@ -5004,11 +5272,7 @@ mod member_inbox_rows {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_restricted_callers_answer_does_not_move_with_a_sender_it_is_not_shown() -> TestResult
     {
-        let door = Door::start_with(
-            "member-inbox-restricted",
-            Some(records_with_the_owner_as_administrator),
-        )
-        .await?;
+        let (door, gate) = Door::with_reply_gate("member-inbox-restricted").await?;
         door.the_owner_is_the_administrator().await?;
         let before = door.ask_as(&door.other, INBOX, MEMBER).await;
         let administrators_before = door.ask_as(&door.owner, INBOX, MEMBER).await;
@@ -5016,28 +5280,9 @@ mod member_inbox_rows {
             before["error"].is_null(),
             "the row's premise: the other person is answered the member's inbox: {before}"
         );
-        door.owner_sends_the_member_a_message().await?;
-        // The administrator's answer shows the message once the runtime has
-        // admitted it: asked for up to five seconds.
-        let mut administrators_after = Value::Null;
-        for _ in 0..50 {
-            administrators_after = door.ask_as(&door.owner, INBOX, MEMBER).await;
-            if administrators_after
-                .to_string()
-                .contains(r#""kind":"no_peer""#)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert!(
-            administrators_after
-                .to_string()
-                .contains(r#""kind":"no_peer""#)
-                && administrators_after != administrators_before,
-            "the row's premise: the administrator's answer shows the message the owner sent: \
-         {administrators_after}"
-        );
+        let administrators_after = door.owner_sends_the_member_a_message(&gate).await?;
+        let sent = live_operator_input(&administrators_after);
+        assert_ne!(administrators_after, administrators_before);
         let after = door.ask_as(&door.other, INBOX, MEMBER).await;
         assert_eq!(
             after.to_string(),
@@ -5051,7 +5296,18 @@ mod member_inbox_rows {
             !after.to_string().contains("no_peer"),
             "the restricted caller is shown an input no peer sent: {after}"
         );
+        door.release_and_check(gate, sent).await;
         Ok(())
+    }
+
+    fn live_operator_input(answer: &Value) -> &Value {
+        answer["result"]["running"]["value"]
+            .as_array()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row["from"]["kind"] == json!("no_peer"))
+            })
+            .unwrap_or_else(|| panic!("the live message the owner sent is missing: {answer}"))
     }
 
     /// An administrator, who can be kept out of no member, reads a complete
@@ -5060,22 +5316,9 @@ mod member_inbox_rows {
     /// carries its number in the session's admission order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_administrator_reads_a_complete_inbox() -> TestResult {
-        let door = Door::start_with(
-            "member-inbox-administrator",
-            Some(records_with_the_owner_as_administrator),
-        )
-        .await?;
+        let (door, gate) = Door::with_reply_gate("member-inbox-administrator").await?;
         door.the_owner_is_the_administrator().await?;
-        door.owner_sends_the_member_a_message().await?;
-        let mut answer = Value::Null;
-        for _ in 0..50 {
-            answer = door.ask_as(&door.owner, INBOX, MEMBER).await;
-            if answer.to_string().contains(r#""kind":"no_peer""#) {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        assert!(answer["error"].is_null(), "{answer}");
+        let answer = door.owner_sends_the_member_a_message(&gate).await?;
         let result = &answer["result"];
         assert_eq!(result["completeness"], json!("complete"), "{answer}");
         assert_eq!(result["agent_identity"], json!(MEMBER), "{answer}");
@@ -5090,19 +5333,7 @@ mod member_inbox_rows {
                 state => panic!("the part {part} of a complete answer reads {state:?}: {answer}"),
             }
         }
-        let inputs = ["waiting", "running", "ended"]
-            .iter()
-            .flat_map(|part| {
-                result[*part]["value"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .collect::<Vec<_>>();
-        let sent = inputs
-            .iter()
-            .find(|row| row["from"]["kind"] == json!("no_peer"))
-            .unwrap_or_else(|| panic!("the message the owner sent is in no part: {answer}"));
+        let sent = live_operator_input(&answer);
         assert!(sent["admission_sequence"].is_u64(), "{sent}");
         assert!(
             sent["input_id"].is_string() && sent["admitted_at"].is_string(),
@@ -5128,6 +5359,7 @@ mod member_inbox_rows {
                 assert!(said, "{count} of a sender: {sender}");
             }
         }
+        door.release_and_check(gate, sent).await;
         Ok(())
     }
 
@@ -5144,7 +5376,10 @@ mod member_inbox_rows {
         let params = json!({ "identity": MEMBER });
         assert_eq!(
             console_rpc_access_requirements(INBOX, &params),
-            Some(vec![(ACTION_AGENT_VIEW, Some(MEMBER.to_string()))])
+            Some(vec![(
+                ACTION_AGENT_VIEW,
+                ConsoleRequirementTarget::from(MEMBER)
+            )])
         );
         assert_eq!(
             console_rpc_access_requirements(INBOX, &params),
@@ -5768,6 +6003,7 @@ mod member_inbox_rows {
         Row: std::future::Future<Output = TestResult>,
     {
         let captured = Captured::default();
+        let _anchor = crate::test_diagnostics::capture_anchor();
         let dispatch = tracing::Dispatch::new(
             tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::TRACE)

@@ -1,0 +1,46 @@
+{
+  "tag": "meta-installer-v0.3.1",
+  "commit": "c711d90e656ffa4ced48e6071a25eb9828329d8e",
+  "inputs_sha256": "c1ea57e223cf5448e247a87efa517cac4d4ef0f70afe42c51ab509d6f538faf5",
+  "schema": 1,
+  "target": "linux-x86_64",
+  "guide": {
+    "meta": "0.9.3",
+    "core": "0.9.3",
+    "gateway": {
+      "version": "0.9.3",
+      "sha256": "757519ed1210d16d865e2e37de3fba098a1cca6ccba6a7e1dc646963fb04a335"
+    },
+    "wheel_sha256": "3e87446e560b94ab6d9d0b3dfac5868b2603db7739316e251aefb5e3b4b4d610",
+    "wheel_version": "0.9.3"
+  },
+  "application": {
+    "format": "forge-meta-toolkit-runtime-selection-v1",
+    "platform": "x86_64-unknown-linux-gnu",
+    "catalog_sha256": "c3bf3eb2f2000367921e2314672ef616d9e9baa7028cc0a037ff4463b9fceb00",
+    "selection_sha256": "90f0bb7b193e019aaeb027ea5b9673c56122522285fa727ce407e4d4144dacfd",
+    "assembly_sha256": "4ae1d44a90b0c5917c832542fa8b4a7d3c5ed7f9cc750100f826beba009b8084",
+    "meta": {
+      "version": "0.9.10",
+      "sha256": "eba0a858acb4c9be97d0d215cf68ae1946269ce76400d3370586f226d8245818"
+    },
+    "toolkit": {
+      "version": "0.9.10",
+      "sha256": "7c74b688eae9eaa017c726a2864d3d5119ea6b0ffcf978ab7584d2ed74b17499"
+    },
+    "gateway": {
+      "version": "0.9.10",
+      "sha256": "d5d6c813e70499147fd13f8e8523650445e051d443db32aa09a561b7d3c9a853",
+      "archive_sha256": "23cc203ef19ff753258c77d6455f25750791b3dfd2500b5fbf2544adef9ebeef",
+      "resources_sha256": "807200a5f0fd330750765d26e59748799b97675e559a8f5aebecf559bf1e58b0"
+    }
+  },
+  "ordinary_gateway": {
+    "version": "0.9.10",
+    "sha256": "aa8238ac8e9cc626635d1d9150bcbcdeada58dec26c9b914d72eae5719d8fe1c"
+  },
+  "provider_adapter": {
+    "version": "0.9.10",
+    "sha256": "0dac424d74ae90b8c417724e08a0f81e812536d34504a64909cc3fb2bf2e6535"
+  }
+}

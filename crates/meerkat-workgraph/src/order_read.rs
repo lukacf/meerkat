@@ -11,9 +11,10 @@
 //! and whose end no commit has recorded, is read with that standing.
 //!
 //! No read is served to an actor that is no party of the order, with two
-//! exceptions the host makes at binding: an operator it marked reads one
-//! order by its id as a party does, and an observer it marked for one
-//! exchange reads the orders this graph sent under that exchange, reduced
+//! exceptions the host makes at binding: an operator it marked reads an
+//! order of its scope as a party does, one by its id or each of them in a
+//! page of their own, and an observer it marked for one exchange reads the
+//! orders this graph sent under that exchange, reduced
 //! ([`WorkOrderObservation`], [`read_for_observer`]).
 
 use chrono::{DateTime, Utc};
@@ -110,6 +111,10 @@ pub struct WorkOrderRead {
     /// never that the offer was carried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried: Option<WorkOrderCarried>,
+    /// The party's assignment has a required file or result that cannot
+    /// currently be shown. No private file metadata is provided by this flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_unavailable: bool,
 }
 
 impl WorkOrderRead {
@@ -212,17 +217,22 @@ pub(crate) fn standing_at(
     subject: Option<&WorkItem>,
     now: DateTime<Utc>,
 ) -> WorkOrderStanding {
-    // The lifecycle machine classifies the order against the present, on
-    // raw facts: the store's time and, where a local holder holds one, the
-    // subject item as read. An item whose end cannot be classified is read
-    // as it stands.
-    let subject = subject.map(|item| {
-        (
-            item,
-            WorkGraphMachine::classify_terminality(item).unwrap_or(false),
-        )
-    });
-    crate::order_lifecycle::classify_standing(order, subject, now)
+    // A row in the independent order listing can explicitly carry no
+    // verdict. Preserve the refusal without withholding the other rows.
+    try_standing_at(order, subject, now).unwrap_or(WorkOrderStanding::NotClassified)
+}
+
+pub(crate) fn try_standing_at(
+    order: &WorkOrder,
+    subject: Option<&WorkItem>,
+    now: DateTime<Utc>,
+) -> Result<WorkOrderStanding, crate::WorkGraphError> {
+    let subject = subject
+        .map(|item| WorkGraphMachine::classify_terminality(item).map(|terminal| (item, terminal)))
+        .transpose()?;
+    Ok(crate::order_lifecycle::classify_standing(
+        order, subject, now,
+    ))
 }
 
 /// What a reader that did not make a request to take an offer back is told
@@ -315,6 +325,7 @@ pub(crate) fn read_for(
         })
         .collect();
     WorkOrderRead {
+        files_unavailable: false,
         id,
         realm_id,
         namespace,
@@ -619,6 +630,7 @@ pub(crate) fn read_for_observer(
     // The standing is derived from what is shown: withheld terms count for
     // nothing, and this graph's subject item is not read.
     let mut order = order;
+    order.terms.files = None;
     if !disclosure.terms {
         order.terms = WorkOrderTerms::default();
     }
@@ -686,12 +698,14 @@ pub(crate) fn read_for_observer(
     });
     let closure = closure.map(|closure| {
         let WorkOrderClosure {
+            file_result: _,
             outcome,
             evidence: _,
             successor: _,
             result,
         } = closure;
         WorkOrderClosure {
+            file_result: None,
             outcome,
             evidence: Vec::new(),
             successor: None,
@@ -758,6 +772,7 @@ pub(crate) fn read_for_observer(
         })
         .collect();
     WorkOrderRead {
+        files_unavailable: false,
         id,
         realm_id,
         namespace,

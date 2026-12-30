@@ -25,6 +25,8 @@ import {
   Session,
   DeferredSession,
   liveWebrtcMediaConstraints,
+  parseWorkGraphEventsResponse,
+  parseWorkGraphFeedPage,
   parseWorkItem,
   parseWorkItemView,
 } from "../dist/index.js";
@@ -1991,6 +1993,20 @@ describe("WorkGraph parsers", () => {
     assert.deepEqual(released, parseWorkItem({ ...claimedItem, due_at: timestamp }));
   });
 
+  it("a view reads both parts of a wait note without changing readiness", () => {
+    const note = { reason: "Await input", resume_when: "The reviewer attaches it" };
+    const answer = { ...claimedItem, wait_note: note };
+    const view = parseWorkItemView(answer);
+    assert.deepEqual(view.wait_note, note);
+    assert.equal(view.snoozed_until, claimedItem.snoozed_until);
+    assert.equal(parseWorkItemView(claimedItem).wait_note, undefined);
+    assert.equal(parseWorkItemView({ ...claimedItem, wait_note: null }).wait_note, undefined);
+    assert.deepEqual(parseWorkItem(answer), parseWorkItem(claimedItem));
+    for (const invalid of [42, {}, { reason: "Waiting" }, { ...note, resume_when: 42 }]) {
+      assert.throws(() => parseWorkItemView({ ...claimedItem, wait_note: invalid }));
+    }
+  });
+
   it("the released item reader reads an answer that carries finish_by and loses nothing else", () => {
     // `WorkItem` is the type of the last release: it has no finish_by. A
     // client that reads an answer of this release through it reads past the
@@ -2008,6 +2024,24 @@ describe("WorkGraph parsers", () => {
     assert.equal(item.owner?.key.kind, "agent");
     assert.equal(item.claim?.owner.key.id, "example-coordinator");
     assert.deepEqual(item.completion_policy, { kind: "host_confirmed" });
+  });
+
+  it("keeps a claim revision distinct from the item revision and accepts older claims", () => {
+    const withRevision = (claim_revision) => ({
+      ...claimedItem, claim: { ...claimedItem.claim, claim_revision },
+    });
+    for (const decode of [parseWorkItem, parseWorkItemView]) {
+      assert.equal(decode(claimedItem).claim.claim_revision, undefined);
+      const item = decode(withRevision(2));
+      assert.equal(item.claim.claim_revision, 2);
+      assert.equal(item.revision, 4);
+      for (const invalid of [true, 2 ** 53]) {
+        assert.throws(
+          () => decode(withRevision(invalid)),
+          (error) => error instanceof MeerkatError && error.code === "INVALID_RESPONSE",
+        );
+      }
+    }
   });
 
   it("accepts the largest lossless integer and rejects the first unsafe integer", () => {
@@ -2131,6 +2165,25 @@ describe("WorkGraph parsers", () => {
       clientFor({ events: 42 }).listWorkGraphEvents({ realm_id: "example" }),
       invalidResponse,
     );
+  });
+
+  it("decodes unblocked in events and records and rejects unknown event kinds", () => {
+    const event = { at: timestamp, realm_id: "example", namespace: "default", item_id: "item-1" };
+    const events = [
+      { ...event, seq: 7, kind: "blocked" },
+      { ...event, seq: 8, kind: "unblocked" },
+    ];
+    for (const decode of [parseWorkGraphEventsResponse, parseWorkGraphFeedPage]) {
+      const page = decode({ events });
+      assert.deepEqual(
+        page.events.map(({ seq, kind }) => [seq, kind]),
+        [[7, "blocked"], [8, "unblocked"]],
+      );
+      assert.throws(
+        () => decode({ events: [{ ...event, kind: "unknown_kind" }] }),
+        (error) => error instanceof MeerkatError && error.code === "INVALID_RESPONSE",
+      );
+    }
   });
 
   it("reads WorkGraph events as recorded, beside the released event read", async () => {
@@ -4429,6 +4482,54 @@ describe("Parity wrappers", () => {
     });
     assert.equal(calls[4].params.after_cursor, 10);
     assert.equal(calls[4].params.limit, 5);
+  });
+
+  it("sends kickoff_notices only for a spawn that states it", async () => {
+    const client = new MeerkatClient();
+    const calls = [];
+    client.request = async (method, params) => {
+      calls.push({ method, params });
+      if (method === "mob/spawn") {
+        return {
+          mob_id: params.mob_id,
+          agent_identity: params.agent_identity,
+          member_ref: makeMemberRef(params.mob_id, params.agent_identity),
+        };
+      }
+      return {
+        results: params.specs.map((spec) => ({
+          status: "spawned",
+          result: {
+            agent_identity: spec.agent_identity,
+            member_ref: makeMemberRef(params.mob_id, spec.agent_identity),
+          },
+        })),
+      };
+    };
+
+    await client.spawnMobMember("mob-1", {
+      profile: "worker",
+      agentIdentity: "quiet",
+      kickoffNotices: "off",
+    });
+    await client.spawnMobMember("mob-1", {
+      profile: "worker",
+      agentIdentity: "plain",
+    });
+    await client.spawnMobMembers("mob-1", [
+      { profile: "worker", agentIdentity: "quiet-2", kickoffNotices: "off" },
+      { profile: "worker", agentIdentity: "plain-2" },
+    ]);
+
+    assert.deepEqual(calls.map((call) => call.method), [
+      "mob/spawn",
+      "mob/spawn",
+      "mob/spawn_many",
+    ]);
+    assert.equal(calls[0].params.kickoff_notices, "off");
+    assert.equal("kickoff_notices" in calls[1].params, false);
+    assert.equal(calls[2].params.specs[0].kickoff_notices, "off");
+    assert.equal("kickoff_notices" in calls[2].params.specs[1], false);
   });
 
   it("rejects malformed mob wrapper success responses instead of fabricating defaults", async () => {

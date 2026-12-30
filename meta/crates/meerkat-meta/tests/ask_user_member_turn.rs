@@ -507,7 +507,8 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
         .get(&other.decision_id)
         .expect("the other decision");
 
-    // An omitted opt-in stays strict even if the person submits prose.
+    // An omitted opt-in stays strict even if the person submits prose: the
+    // reply is at fault in that one answer, and the refusal names it.
     let written_refused = console_rpc(
         &app,
         "meta/gating/decide",
@@ -521,9 +522,25 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
         }),
     )
     .await;
-    assert!(written_refused["error"].is_object(), "{written_refused}");
+    // The embedding host's reply names a choice the question does not have:
+    // the same refusal, on its own connection.
+    let host_refused = stdio_rpc(
+        &runtime,
+        "meta/gating/decide",
+        json!({
+            "pending_id": pending_id,
+            "approver_id": "person:host",
+            "decision": "approve",
+            "presented_digest": set["subject_digest"],
+            "answers": [{"question_id": "day", "answer": {"kind": "choice", "choice_id": "sun"}}],
+        }),
+    )
+    .await;
+    // Neither attempt ended the request: the same set is listed as it was.
+    let listed_after_refusals = console_rpc(&app, "meta/gating/questions", json!({})).await;
 
-    // The person answers on the Console; the member's next turn reads it.
+    // The person corrects the answer on the same request, on the Console;
+    // the member's next turn reads it.
     let decided = console_rpc(
         &app,
         "meta/gating/decide",
@@ -614,6 +631,39 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
     assert_eq!(other_after.state.phase, DecisionPhase::Open);
     assert!(other_after.outcome.is_none());
     assert!(other_after.presentations.is_empty());
+    // A reply at fault in one answer is refused with that answer named, on
+    // the Console and on stdio, and the set stays open as it was.
+    assert!(written_refused["error"].is_object(), "{written_refused}");
+    let named = |reason: &str| {
+        json!({
+            "kind": "decision_field_invalid",
+            "field": { "name": "answer", "question_id": "day" },
+            "reason": reason,
+        })
+    };
+    assert_eq!(
+        (
+            &written_refused["error"]["code"],
+            &written_refused["error"]["data"]
+        ),
+        (&json!(-32602), &named("free_text_not_allowed")),
+        "the Console names the answer at fault: {written_refused}"
+    );
+    assert_eq!(
+        (
+            &host_refused["error"]["code"],
+            &host_refused["error"]["data"]
+        ),
+        (&json!(-32602), &named("unknown_choice")),
+        "stdio names the answer at fault: {host_refused}"
+    );
+    assert_eq!(
+        listed_after_refusals["result"]["question_sets"],
+        json!([set]),
+        "a refused reply leaves the set open as it was: {listed_after_refusals}"
+    );
+    // The corrected reply is taken on the same request, and the member
+    // reads its answer once.
     assert_eq!(
         decided["result"]["pending_id"],
         json!(pending_id),
@@ -622,6 +672,27 @@ async fn a_member_asks_a_person_and_reads_the_answer_on_its_next_turn() {
     assert_eq!(decided["result"]["kind"], json!("question_set"));
     assert_eq!(decided["result"]["outcome"], json!("answered"));
     assert!(told.contains(&pending_id), "{told}");
+    // The turn that reads the answer holds one result for the set.
+    let messages: Vec<meerkat_core::Message> = serde_json::from_str(&told).unwrap();
+    let told_of_the_set = messages
+        .iter()
+        .filter(|message| {
+            matches!(
+                message,
+                meerkat_core::Message::User(input)
+                    if input.text_content().contains("ask_user_result\n")
+                        && input.text_content().contains(&pending_id)
+            )
+        })
+        .count();
+    assert_eq!(
+        told_of_the_set, 1,
+        "the member is told of the set once: {told}"
+    );
+    assert!(
+        !told.contains("Approve Friday instead.") && !told.contains(r#"\"choice_id\":\"sun\""#),
+        "nothing of a refused reply reaches the member: {told}"
+    );
     assert_eq!(
         listed_after["result"],
         json!({ "question_sets": [] }),

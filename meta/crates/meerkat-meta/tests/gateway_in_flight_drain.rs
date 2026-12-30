@@ -25,6 +25,7 @@
 )]
 
 use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -170,21 +171,12 @@ fn roster_spec() -> Value {
 /// its failure.
 const PORT_ATTEMPTS: usize = 3;
 
-/// Two free loopback ports. Both probes are held until both ports are read,
-/// so the two are never one port.
-///
-/// The ports are released before the gateways bind them (both contact
-/// directories must be written before either gateway boots, so `:0` cannot
-/// be used), and any process of the host can take one in between. A gateway
-/// whose port was taken refuses its init with [`control_port_taken`], and
-/// [`on_two_control_ports`] then runs the row again.
-fn probe_two_ports() -> (u16, u16) {
-    let first = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
-    let second = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
-    (
-        first.local_addr().expect("probe addr").port(),
-        second.local_addr().expect("probe addr").port(),
-    )
+/// Both contact directories must name the ports before either gateway
+/// boots. Keep the probes bound until the row needs them, so the retry
+/// test can hold the peer port without a race to rebind it.
+fn probe_two_ports() -> (TcpListener, TcpListener) {
+    let probe = || TcpListener::bind("127.0.0.1:0").expect("probe port");
+    (probe(), probe())
 }
 
 /// What `meta/init` answers when another socket holds the address of the
@@ -207,15 +199,17 @@ struct PortTaken(String);
 /// ports (and, in the row, on a new model, new state directories and new
 /// keys), at most [`PORT_ATTEMPTS`] times; nothing else is tried again. Each
 /// attempt that found a port taken prints one line, so a row that passed
-/// after one leaves a trace. Returns the init answers of those attempts.
-fn on_two_control_ports(row: impl Fn(&str, &str) -> Result<(), PortTaken>) -> Vec<String> {
+/// after one leaves a trace.
+fn on_two_control_ports(mut row: impl FnMut(&str, &str, TcpListener) -> Result<(), PortTaken>) {
     let mut taken = Vec::new();
-    while taken.len() < PORT_ATTEMPTS {
-        let (port, peer_port) = probe_two_ports();
-        let control = format!("tcp://127.0.0.1:{port}");
-        let peer_control = format!("tcp://127.0.0.1:{peer_port}");
-        match row(&control, &peer_control) {
-            Ok(()) => return taken,
+    // Reserve the pairs together so no retry reuses either earlier port.
+    let pairs = [(); PORT_ATTEMPTS].map(|()| probe_two_ports());
+    for (primary, peer) in pairs {
+        let control = format!("tcp://{}", primary.local_addr().expect("probe addr"));
+        let peer_control = format!("tcp://{}", peer.local_addr().expect("peer probe addr"));
+        drop(primary);
+        match row(&control, &peer_control, peer) {
+            Ok(()) => return,
             Err(PortTaken(answer)) => {
                 eprintln!(
                     "[{}] attempt {} of {PORT_ATTEMPTS} on {control} and {peer_control}: a \
@@ -1026,42 +1020,37 @@ fn a_sigterm_drain_answers_a_drained_turns_host_callback() {
 #[cfg(unix)]
 #[test]
 fn a_cross_mob_inject_while_the_drain_waits_is_refused_at_the_peer() {
-    on_two_control_ports(inject_while_the_drain_waits);
+    on_two_control_ports(|control, peer_control, probe| {
+        drop(probe);
+        inject_while_the_drain_waits(control, peer_control)
+    });
 }
 
-/// The fixture's own answer to a taken port, on the real gateways: the
-/// first attempt's peer control port is held here before the peer gateway
-/// binds it, as another process of the host can hold it. That gateway's
-/// init must give the answer [`control_port_taken`] pins, and the whole row
-/// must then pass on two other ports.
+/// The drained gateway boots first. If its port was taken, the peer never
+/// starts. Keep holding the peer probe on each fresh pair until the peer
+/// names its held address. Then require the full drain on two other ports.
 #[cfg(unix)]
 #[test]
 fn a_control_port_taken_before_its_gateway_binds_it_is_tried_again_on_other_ports() {
-    let held: Mutex<Vec<(String, Option<std::net::TcpListener>)>> = Mutex::new(Vec::new());
-    let taken = on_two_control_ports(|control, peer_control| {
-        {
-            let mut held = held.lock().expect("held ports");
-            if held.is_empty() {
-                let address = peer_control
-                    .strip_prefix("tcp://")
-                    .expect("a tcp control address");
-                // A bind refused here means another process already took
-                // the port, which holds it just as well.
-                let holder = std::net::TcpListener::bind(address).ok();
-                held.push((peer_control.to_string(), holder));
-            }
+    let mut held_peer = None;
+    on_two_control_ports(|control, peer_control, probe| {
+        if held_peer.is_some() {
+            drop(probe);
+            return inject_while_the_drain_waits(control, peer_control);
         }
-        inject_while_the_drain_waits(control, peer_control)
+
+        let taken = inject_while_the_drain_waits(control, peer_control)
+            .expect_err("the peer cannot bind its held control port");
+        if taken.0.contains(&control_port_taken(peer_control)) {
+            held_peer = Some(probe);
+        } else {
+            assert!(
+                taken.0.contains(&control_port_taken(control)),
+                "expected the held peer port {peer_control} or an earlier conflict on {control}: {taken:?}"
+            );
+        }
+        Err(taken)
     });
-    let held = held.into_inner().expect("held ports");
-    let (held_address, _holder) = held.first().expect("the first attempt's port was held");
-    let first = taken
-        .first()
-        .expect("the attempt whose port was held must report its port taken");
-    assert!(
-        first.contains(&control_port_taken(held_address)),
-        "the first attempt's answer names the held address {held_address}: {first}"
-    );
 }
 
 /// The row on two control addresses: every assertion of the drain's

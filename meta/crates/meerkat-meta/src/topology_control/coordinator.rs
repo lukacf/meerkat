@@ -74,6 +74,25 @@ enum CoordinatorDecision {
     Committed,
 }
 
+impl CoordinatorDecision {
+    fn journal(self) -> Journal {
+        match self {
+            Self::Applying => Journal::Apply,
+            Self::RollingBack => Journal::Undo,
+            Self::Committed => Journal::Commit,
+        }
+    }
+
+    fn from_effect(effect: &TxEffect) -> Result<Self, TopologyControlError> {
+        match effect {
+            TxEffect::JournalThenApply => Ok(Self::Applying),
+            TxEffect::JournalThenUndo => Ok(Self::RollingBack),
+            TxEffect::CommitBoth => Ok(Self::Committed),
+            _ => Err(invalid_transition()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct CrossIntentMembership {
     added: bool,
@@ -115,6 +134,10 @@ struct PendingBilateralOperation {
     authority_revisions_after: BTreeMap<String, u64>,
     intent_deltas: Vec<BilateralIntentDelta>,
     physical_before: Vec<BilateralPhysicalBefore>,
+    /// Ordered like operations. Absent on legacy journals and before
+    /// actuation. Recovery always asks the current member owners again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bindings: Option<Vec<PairReceipt>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_recovery_error: Option<String>,
     #[serde(default)]
@@ -122,6 +145,52 @@ struct PendingBilateralOperation {
 }
 
 impl PendingBilateralOperation {
+    fn validate_recovery(
+        &self,
+        first: &UnifiedRuntime,
+        second: &UnifiedRuntime,
+    ) -> Result<(), TopologyControlError> {
+        let authorities = [first.mob_id(), second.mob_id()];
+        let pair = |revisions: &BTreeMap<String, u64>| {
+            revisions.len() == 2 && authorities.iter().all(|id| revisions.contains_key(id))
+        };
+        if self.operation_id.is_empty()
+            || self.fingerprint.is_empty()
+            || self.operations.is_empty()
+            || self.operations.len() != self.intent_deltas.len()
+            || self.operations.len() != self.physical_before.len()
+            || !pair(&self.authority_revisions_before)
+            || !pair(&self.authority_revisions_after)
+            || self.bindings.as_ref().is_some_and(|receipts| {
+                receipts.len() != self.operations.len()
+                    || self.decision != CoordinatorDecision::Committed
+                    || receipts
+                        .iter()
+                        .zip(&self.operations)
+                        .any(|(r, op)| !r.confirms(op))
+            })
+        {
+            return Err(invalid_transition());
+        }
+        for ((op, delta), before) in self
+            .operations
+            .iter()
+            .zip(&self.intent_deltas)
+            .zip(&self.physical_before)
+        {
+            endpoints_for_pair(&op.edge, first, second)?;
+            if op.edge != delta.edge
+                || op.edge != before.edge
+                || !authorities
+                    .iter()
+                    .all(|a| delta.before.contains_key(a) && delta.after.contains_key(a))
+            {
+                return Err(invalid_transition());
+            }
+        }
+        Ok(())
+    }
+
     /// The key this operation's idempotency entry is filed under, if any
     /// (see [`filing_key`]).
     fn idempotency_map_key(&self) -> Option<&str> {
@@ -1080,12 +1149,13 @@ impl SameProcessTopologyCoordinator {
             .collect::<Vec<_>>();
         let operation_id = operation_id(scoped_key, &fingerprint);
         let created_at = chrono::Utc::now().to_rfc3339();
-        if !changed {
+        let (mut transaction, initial) = Transaction::plan(true, changed)?;
+        if initial == TxEffect::NoChange {
             let receipt = bilateral_receipt(
                 &operation_id,
                 &request.idempotency_key,
                 actor,
-                TopologyOperationStatus::Noop,
+                terminal(initial)?,
                 &created_at,
                 request.reason.clone(),
                 &plan,
@@ -1117,7 +1187,8 @@ impl SameProcessTopologyCoordinator {
             created_at: created_at.clone(),
             reason: request.reason.clone(),
             operations: request.operations.clone(),
-            decision: CoordinatorDecision::Applying,
+            decision: CoordinatorDecision::from_effect(&initial)?,
+            bindings: None,
             authority_revisions_before: authority_revisions_before.clone(),
             authority_revisions_after: authority_revisions_after.clone(),
             intent_deltas,
@@ -1137,25 +1208,36 @@ impl SameProcessTopologyCoordinator {
         self.persist(&applying)?;
         *self.inner.state.write().await = applying;
 
+        let mut bindings = Vec::with_capacity(request.operations.len());
         let mut failure = None;
         for operation in &request.operations {
-            if let Err(error) = actuate(first, second, operation).await {
-                failure = Some(error.to_string());
-                break;
+            match actuate(first, second, operation).await {
+                Ok(proof) => bindings.push(proof),
+                Err(error) => {
+                    failure = Some(error.to_string());
+                    break;
+                }
             }
         }
-        if let Some(error) = failure {
+        let outcome = transaction.pair_result(&request.operations, &bindings)?;
+        let decision = CoordinatorDecision::from_effect(&outcome)?;
+        if outcome == TxEffect::JournalThenUndo {
+            let error = failure.unwrap_or_else(|| invalid_transition().to_string());
             let mut rolling_back = self.inner.state.read().await.clone();
-            if let Some(pending) = rolling_back.pending.as_mut() {
-                pending.decision = CoordinatorDecision::RollingBack;
-            }
+            rolling_back
+                .pending
+                .as_mut()
+                .ok_or_else(invalid_transition)?
+                .decision = decision;
             self.persist(&rolling_back)?;
             *self.inner.state.write().await = rolling_back;
             let rollback_failures = rollback_physical_pair(first, second, &physical_before).await;
-            let status = if rollback_failures.is_empty() {
-                TopologyOperationStatus::RolledBack
-            } else {
+            let rollback = transaction.reconciled(rollback_failures.is_empty())?;
+            let keep_pending = rollback == TxEffect::KeepPending;
+            let status = if keep_pending {
                 TopologyOperationStatus::PartialDegraded
+            } else {
+                terminal(rollback)?
             };
             let detail = if rollback_failures.is_empty() {
                 error
@@ -1177,19 +1259,7 @@ impl SameProcessTopologyCoordinator {
                 &authority_revisions_before,
                 Some(detail.clone()),
             );
-            if rollback_failures.is_empty() {
-                let coordinator = self.inner.state.read().await.clone();
-                self.commit_terminal_receipt(
-                    coordinator,
-                    states_before,
-                    receipt.clone(),
-                    fingerprint,
-                    Some(scoped_key),
-                    first,
-                    second,
-                )
-                .await?;
-            } else {
+            if keep_pending {
                 let mut retryable = self.inner.state.read().await.clone();
                 if let Some(pending) = retryable.pending.as_mut() {
                     pending.recovery_attempts = pending.recovery_attempts.saturating_add(1);
@@ -1208,6 +1278,18 @@ impl SameProcessTopologyCoordinator {
                 }
                 self.persist(&retryable)?;
                 *self.inner.state.write().await = retryable;
+            } else {
+                let coordinator = self.inner.state.read().await.clone();
+                self.commit_terminal_receipt(
+                    coordinator,
+                    states_before,
+                    receipt.clone(),
+                    fingerprint,
+                    Some(scoped_key),
+                    first,
+                    second,
+                )
+                .await?;
             }
             return Err(TopologyControlError::ApplyFailed {
                 message: detail,
@@ -1219,16 +1301,16 @@ impl SameProcessTopologyCoordinator {
         // intent file. Recovery therefore rolls back Applying and converges
         // Committed, never guessing from a half-written pair.
         let mut committed = self.inner.state.read().await.clone();
-        if let Some(pending) = committed.pending.as_mut() {
-            pending.decision = CoordinatorDecision::Committed;
-        }
+        let journal = committed.pending.as_mut().ok_or_else(invalid_transition)?;
+        journal.decision = decision;
+        journal.bindings = Some(bindings);
         self.persist(&committed)?;
         *self.inner.state.write().await = committed.clone();
         let receipt = bilateral_receipt(
             &operation_id,
             &request.idempotency_key,
             actor,
-            TopologyOperationStatus::Applied,
+            transaction.journal_committed()?,
             &created_at,
             request.reason,
             &plan,
@@ -1280,25 +1362,23 @@ impl SameProcessTopologyCoordinator {
             return Ok(None);
         };
         self.inner.pair_reconciled.store(false, Ordering::Release);
-        if pending.decision == CoordinatorDecision::Applying {
+        pending.validate_recovery(first, second)?;
+        let (mut transaction, action) = Transaction::recovery(pending.decision.journal(), true)?;
+        if action == TxEffect::JournalThenUndo {
             let mut rolling_back = state.clone();
-            if let Some(pending) = rolling_back.pending.as_mut() {
-                pending.decision = CoordinatorDecision::RollingBack;
-            }
+            rolling_back
+                .pending
+                .as_mut()
+                .ok_or_else(invalid_transition)?
+                .decision = CoordinatorDecision::from_effect(&action)?;
             self.persist(&rolling_back)?;
             *self.inner.state.write().await = rolling_back;
         }
-        let committed = pending.decision == CoordinatorDecision::Committed;
-        let status = if committed {
-            TopologyOperationStatus::Applied
-        } else {
-            TopologyOperationStatus::RolledBack
-        };
-        let failures = match pending.decision {
-            CoordinatorDecision::Applying | CoordinatorDecision::RollingBack => {
+        let failures = match action {
+            TxEffect::Undo | TxEffect::JournalThenUndo => {
                 rollback_physical_pair(first, second, &pending.physical_before).await
             }
-            CoordinatorDecision::Committed => {
+            TxEffect::Converge => {
                 let mut failures = Vec::new();
                 for operation in &pending.operations {
                     if let Err(error) = actuate(first, second, operation).await {
@@ -1307,8 +1387,10 @@ impl SameProcessTopologyCoordinator {
                 }
                 failures
             }
+            _ => return Err(invalid_transition()),
         };
-        if !failures.is_empty() {
+        let outcome = transaction.reconciled(failures.is_empty())?;
+        if outcome == TxEffect::KeepPending {
             // Keep the journal intact so every subsequent startup/query retries
             // convergence. Never erase the only durable recovery authority.
             let detail = format!(
@@ -1317,12 +1399,6 @@ impl SameProcessTopologyCoordinator {
             );
             let mut retryable = self.inner.state.read().await.clone();
             if let Some(pending) = retryable.pending.as_mut() {
-                // A fsynced Committed decision is irrevocable. A transient
-                // actuator failure must leave recovery on the commit path;
-                // only pre-commit work is ever changed to RollingBack.
-                if pending.decision == CoordinatorDecision::Applying {
-                    pending.decision = CoordinatorDecision::RollingBack;
-                }
                 pending.recovery_attempts = pending.recovery_attempts.saturating_add(1);
                 pending.last_recovery_error = Some(detail.clone());
             }
@@ -1342,6 +1418,8 @@ impl SameProcessTopologyCoordinator {
             *self.inner.state.write().await = retryable;
             return Err(TopologyControlError::Actuator(detail));
         }
+        let status = terminal(outcome)?;
+        let committed = matches!(status, TopologyOperationStatus::Applied);
         let mut current_states = BTreeMap::new();
         current_states.insert(
             first.mob_id(),
@@ -2036,9 +2114,9 @@ async fn actuate(
     first: &UnifiedRuntime,
     second: &UnifiedRuntime,
     operation: &TopologyMutation,
-) -> Result<(), TopologyControlError> {
+) -> Result<PairReceipt, TopologyControlError> {
     let (first_endpoint, second_endpoint) = endpoints_for_pair(&operation.edge, first, second)?;
-    match operation.action {
+    let receipt = match operation.action {
         // Always call the idempotent bilateral primitive for Connect. Besides
         // the two trust halves it repairs process-local cross-namespace
         // aliases, whose loss is not visible in `wired_to` alone.
@@ -2062,7 +2140,7 @@ async fn actuate(
             .await
             .map_err(|error| TopologyControlError::Actuator(error.to_string())),
         TopologyAction::Reconnect => {
-            first
+            let removed = first
                 .unwire_bilateral_same_process(
                     second,
                     &first_endpoint.identity,
@@ -2070,16 +2148,21 @@ async fn actuate(
                 )
                 .await
                 .map_err(|error| TopologyControlError::Actuator(error.to_string()))?;
-            first
+            let restored = first
                 .wire_bilateral_same_process(
                     second,
                     &first_endpoint.identity,
                     &second_endpoint.identity,
                 )
                 .await
-                .map_err(|error| TopologyControlError::Actuator(error.to_string()))
+                .map_err(|error| TopologyControlError::Actuator(error.to_string()))?;
+            PairReceipt::reconnect(removed, restored)
         }
+    }?;
+    if !receipt.confirms(operation) {
+        return Err(invalid_transition());
     }
+    Ok(receipt)
 }
 
 async fn rollback_physical_pair(
@@ -2382,6 +2465,65 @@ mod tests {
     use crate::access::{
         AccessControlConfig, AccessController, AccessRule, AgentResourceAttributes,
     };
+
+    #[test]
+    fn bilateral_evidence_is_for_this_edge_action_and_pair_of_incarnations() {
+        let endpoint = |authority: &str| TopologyEndpoint {
+            authority: Some(authority.to_owned()),
+            identity: "worker".into(),
+        };
+        let binding = |id: &str| EndpointBinding {
+            member: "worker".into(),
+            incarnation: Some(id.to_owned()),
+        };
+        let op = TopologyMutation {
+            action: TopologyAction::Connect,
+            edge: TopologyEdge::new(endpoint("alpha"), endpoint("beta")).unwrap(),
+        };
+        let proof = PairReceipt {
+            action: TopologyAction::Connect,
+            first_target: endpoint("beta"),
+            second_target: endpoint("alpha"),
+            first: binding("old"),
+            second: binding("right"),
+        };
+        let commit = |evidence: &PairReceipt| {
+            let (mut owner, plan) = Transaction::plan(true, true).unwrap();
+            assert_eq!(plan, TxEffect::JournalThenApply);
+            owner
+                .pair_result(std::slice::from_ref(&op), std::slice::from_ref(evidence))
+                .unwrap()
+        };
+        assert_eq!(commit(&proof), TxEffect::CommitBoth);
+        let (mut tx, _) = Transaction::plan(true, true).unwrap();
+        assert!(tx.journal_committed().is_err());
+        assert_eq!(
+            tx.pair_result(std::slice::from_ref(&op), std::slice::from_ref(&proof))
+                .unwrap(),
+            TxEffect::CommitBoth
+        );
+        assert_eq!(
+            tx.journal_committed().unwrap(),
+            TopologyOperationStatus::Applied
+        );
+        assert!(tx.journal_committed().is_err());
+        let mut wrong = proof.clone();
+        wrong.first_target.authority = Some("third".into());
+        assert_eq!(commit(&wrong), TxEffect::JournalThenUndo);
+        wrong = proof.clone();
+        wrong.second.incarnation = Some(String::new());
+        assert_eq!(commit(&wrong), TxEffect::JournalThenUndo);
+        let removed = PairReceipt {
+            action: TopologyAction::Disconnect,
+            ..proof.clone()
+        };
+        assert_eq!(commit(&removed), TxEffect::JournalThenUndo);
+        let mut replacement = proof.clone();
+        replacement.first = binding("new");
+        assert!(PairReceipt::reconnect(removed.clone(), replacement).is_err());
+        let receipt = PairReceipt::reconnect(removed, proof).unwrap();
+        assert_eq!(receipt.action, TopologyAction::Reconnect);
+    }
 
     /// Under an enforcing controller an endpoint of the view's own authority
     /// that the access attributes do not know is shown to an access

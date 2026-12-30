@@ -4,20 +4,23 @@
 
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  GatingDecision,
   Meta,
   MetaRuntime,
   MobHandle,
   ToolCaller,
   CapabilityUnavailableError,
   NotConnectedError,
+  OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID,
   RpcError,
   TransportError,
   ContractMismatchError,
+  KICKOFF_NOTICES,
 } from "../dist/index.js";
 import type { AgentEvent } from "../dist/index.js";
 import { runtimeConfig } from "./runtime-config.js";
@@ -370,6 +373,22 @@ describe("MetaRuntime", () => {
     assert.equal(params.runtime_options.console_read_only, true);
   });
 
+  it("builds console_allowed_origins runtime option only for a list that names an origin", () => {
+    const unset = createMockRuntime();
+    assert.equal("console_allowed_origins" in (unset.rt as any)._buildInitParams().runtime_options, false);
+
+    const empty = createMockRuntime();
+    (empty.rt as any)._config.consoleAllowedOrigins = [];
+    assert.equal("console_allowed_origins" in (empty.rt as any)._buildInitParams().runtime_options, false);
+
+    const { rt } = createMockRuntime();
+    const origins = ["https://console.example.test", "http://127.0.0.1:8443"];
+    (rt as any)._config.consoleAllowedOrigins = origins;
+    const params = (rt as any)._buildInitParams();
+    assert.deepEqual(params.runtime_options.console_allowed_origins, origins);
+    assert.notEqual(params.runtime_options.console_allowed_origins, origins);
+  });
+
   it("builds console_list_nested_mobs runtime option only when set", () => {
     const { rt } = createMockRuntime();
 
@@ -383,6 +402,20 @@ describe("MetaRuntime", () => {
     const params = (rt as any)._buildInitParams();
 
     assert.equal(params.runtime_options.console_list_nested_mobs, false);
+  });
+
+  it("builds console_log runtime option only when a retention is set", () => {
+    const { rt } = createMockRuntime();
+
+    const unset = (rt as any)._buildInitParams();
+    assert.equal("console_log" in (unset.runtime_options ?? {}), false);
+
+    (rt as any)._config.consoleLogRetentionMs = 2_592_000_000;
+    const params = (rt as any)._buildInitParams();
+
+    assert.deepEqual(params.runtime_options.console_log, {
+      retention_ms: 2_592_000_000,
+    });
   });
 
   it("builds access_config_path runtime option", () => {
@@ -462,6 +495,29 @@ describe("MetaRuntime", () => {
     const params = (rt as any)._buildInitParams();
 
     assert.equal("provider_credentials_root" in params.runtime_options, false);
+  });
+
+  it("builds session_identity_config_root runtime option", () => {
+    const { rt } = createMockRuntime();
+    (rt as any)._config.sessionIdentityConfigRoot = "/srv/meta/volume";
+
+    const params = (rt as any)._buildInitParams();
+
+    assert.equal(
+      params.runtime_options.session_identity_config_root,
+      "/srv/meta/volume",
+    );
+  });
+
+  it("omits session_identity_config_root runtime option when unset", () => {
+    const { rt } = createMockRuntime();
+
+    const params = (rt as any)._buildInitParams();
+
+    assert.equal(
+      "session_identity_config_root" in params.runtime_options,
+      false,
+    );
   });
 
   it("builds native_realm and member_auth_binding runtime options", () => {
@@ -1234,6 +1290,95 @@ describe("MobHandle.spawnMember()", () => {
     assert.equal(result.moduleId, "mod-y");
     assert.equal(result.agentIdentity, null);
     assert.equal(result.role, null);
+  });
+});
+
+describe("MobHandle.spawnProfileMember()", () => {
+  it("sends the member form alone when the spawn states nothing", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({ accepted: true, meerkat_id: "worker-1" }));
+
+    const result = await handle.spawnProfileMember("worker", "worker-1");
+
+    assert.equal(calls[0].method, "meta/spawn_member");
+    assert.deepEqual(calls[0].params, {
+      profile: "worker",
+      meerkat_id: "worker-1",
+    });
+    assert.deepEqual(result, { accepted: true, meerkatId: "worker-1" });
+  });
+
+  it("sends the kickoff notices it states", async () => {
+    for (const stated of ["wired_peers", "off"] as const) {
+      const { handle, calls, setResponse } = createMockRuntime();
+      setResponse(() => ({ accepted: true, meerkat_id: "worker-1" }));
+
+      await handle.spawnProfileMember("worker", "worker-1", {
+        initialMessage: "start",
+        kickoffNotices: stated,
+      });
+
+      assert.deepEqual(calls[0].params, {
+        profile: "worker",
+        meerkat_id: "worker-1",
+        initial_message: "start",
+        kickoff_notices: stated,
+      });
+    }
+  });
+
+  it("refuses a kickoffNotices value outside the two before anything is sent", async () => {
+    for (const stated of ["OFF", "sometimes", "", true, 0]) {
+      const { handle, calls } = createMockRuntime();
+
+      await assert.rejects(
+        handle.spawnProfileMember("worker", "worker-1", {
+          kickoffNotices: stated as never,
+        }),
+        (error: unknown) =>
+          error instanceof TypeError &&
+          error.message.startsWith("kickoffNotices: "),
+      );
+      assert.equal(calls.length, 0);
+    }
+  });
+
+  it("names the member the gateway seated", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    setResponse(() => ({ accepted: true, meerkat_id: "seated-as" }));
+
+    const result = await handle.spawnProfileMember("worker", "asked-for");
+
+    assert.equal(result.meerkatId, "seated-as");
+  });
+
+  it("has two values for the option", () => {
+    assert.deepEqual(KICKOFF_NOTICES, ["wired_peers", "off"]);
+  });
+});
+
+describe("MobHandle.memberStatus() kickoff", () => {
+  it("carries the member's kickoff state", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({
+      status: "active",
+      tokens_used: 0,
+      is_final: false,
+      kickoff: { phase: "started" },
+    }));
+
+    const status = await handle.memberStatus("worker-1");
+
+    assert.equal(calls[0].method, "meta/member_status");
+    assert.deepEqual(calls[0].params, { member_id: "worker-1" });
+    assert.deepEqual(status.kickoff, { phase: "started" });
+  });
+
+  it("is null for a member that has no kickoff", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    setResponse(() => ({ status: "active", tokens_used: 0, is_final: false }));
+
+    assert.equal((await handle.memberStatus("worker-1")).kickoff, null);
   });
 });
 
@@ -2170,7 +2315,9 @@ describe("MobHandle.sendDelivery()", () => {
   it("sends meta/delivery/send with options", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
     setResponse(() => ({
-      delivered: true,
+      status: "sent",
+      receipt_contract: "adapter_receipt_v1",
+      attempts: [{ attempt: 1, status: "sent", backoff_ms: 0 }],
       delivery_id: "dlv-1",
     }));
 
@@ -2180,7 +2327,7 @@ describe("MobHandle.sendDelivery()", () => {
     });
     assert.equal(calls[0].method, "meta/delivery/send");
     assert.deepEqual(calls[0].params, { recipient: "alice", payload: "hi" });
-    assert.equal(result.delivered, true);
+    assert.equal(result.status, "sent");
     assert.equal(result.deliveryId, "dlv-1");
   });
 });
@@ -2534,6 +2681,34 @@ describe("MobHandle.listAgentMemoryVerdicts()", () => {
     ]);
   });
 
+  it("preserves turn counts when a revision has no readable lifetime counters", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    for (const status of ["unmeasured", "unreadable"]) {
+      const usage = { status, turn_injections: 2 };
+      setResponse(() => ({ records: [{ ...record, usage }], next_cursor: null }));
+      const page = await handle.listAgentMemoryVerdicts("identity:desk");
+      assert.deepEqual(page.records[0].usage, {
+        status,
+        turnInjections: 2,
+        injectedCount: null,
+        explicitRecallCount: null,
+        judgedUsefulCount: null,
+        lastInjectedAtMs: null,
+        lastRecalledAtMs: null,
+        lastUsefulAtMs: null,
+      });
+    }
+    for (const usage of [
+      { status: "later", turn_injections: 2 },
+      { status: "unmeasured", turn_injections: 2, injected_count: 0 },
+      { status: "unreadable" },
+      { turn_injections: 2 },
+    ]) {
+      setResponse(() => ({ records: [{ ...record, usage }], next_cursor: null }));
+      await assert.rejects(handle.listAgentMemoryVerdicts("identity:desk"), /agent_memory_record_usage/);
+    }
+  });
+
   it("reads a last page without a cursor and refuses a page that is none", async () => {
     const { handle, setResponse } = createMockRuntime();
     setResponse(() => ({ records: [], next_cursor: null }));
@@ -2712,6 +2887,198 @@ describe("MobHandle.updateAgentMemory()", () => {
   });
 });
 
+describe("a review-by time on the agent memory calls", () => {
+  // A review-by time in milliseconds since the Unix epoch, and a later one.
+  const reviewByMs = 1_935_878_399_999;
+  const laterReviewByMs = 1_956_528_000_000;
+  const record = {
+    memory_id: "mem-1",
+    title: "Harbour rota",
+    body: "The harbour rota changes in May.",
+    tags: [],
+    created_at_ms: 1,
+    updated_at_ms: 1,
+    record_id: "mem-1",
+  };
+
+  it("leaves only when the call names it, and is read where answered", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+
+    setResponse(() => ({ ...record, review_by_ms: reviewByMs }));
+    const remembered = await handle.rememberAgentMemory("identity:desk", {
+      title: "Harbour rota",
+      body: "The harbour rota changes in May.",
+      reviewByMs,
+    });
+    assert.deepEqual(calls[0].params, {
+      identity: "identity:desk",
+      title: "Harbour rota",
+      body: "The harbour rota changes in May.",
+      review_by_ms: reviewByMs,
+    });
+    assert.equal(remembered.reviewByMs, reviewByMs);
+    assert.equal(remembered.reviewByNotStored, undefined);
+
+    setResponse(() => ({
+      memory_id: "mem-2",
+      supersedes: "mem-1",
+      record_id: "mem-1",
+      review_by_ms: laterReviewByMs,
+    }));
+    const moved = await handle.updateAgentMemory("identity:desk", null, {
+      recordId: "mem-1",
+      title: "Harbour rota",
+      body: "The harbour rota changes in June.",
+      reviewByMs: laterReviewByMs,
+    });
+    assert.deepEqual(calls[1].params, {
+      identity: "identity:desk",
+      record_id: "mem-1",
+      title: "Harbour rota",
+      body: "The harbour rota changes in June.",
+      review_by_ms: laterReviewByMs,
+    });
+    assert.equal(moved.reviewByMs, laterReviewByMs);
+
+    setResponse(() => ({
+      records: [{ ...record, memory_id: "mem-2", review_by_ms: laterReviewByMs }],
+    }));
+    const recalled = await handle.recallAgentMemory("identity:desk", { recordId: "mem-1" });
+    assert.equal(recalled[0]!.reviewByMs, laterReviewByMs);
+
+    setResponse(() => ({
+      records: [
+        { id: "mem-9", kind: "fact", title: "Harbour office", age_days: 0 },
+        {
+          id: "mem-2",
+          kind: "fact",
+          title: "Harbour rota",
+          age_days: 0,
+          record_id: "mem-1",
+          review_by_ms: laterReviewByMs,
+        },
+      ],
+    }));
+    const manifest = await handle.manifestAgentMemory("identity:desk", { tier: "full" });
+    // A row of a record that holds no time carries no member of one.
+    assert.equal("reviewByMs" in manifest[0]!, false);
+    assert.equal(manifest[1]!.reviewByMs, laterReviewByMs);
+  });
+
+  it("is kept by an update that names none, cleared by null, and reported when not stored", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    const edit = { title: "T", body: "B" };
+
+    // Kept: no member of a time leaves, and the answer carries none.
+    setResponse(() => ({ memory_id: "mem-2", supersedes: "mem-1" }));
+    const kept = await handle.updateAgentMemory("identity:desk", "mem-1", edit);
+    assert.deepEqual(calls[0].params, {
+      identity: "identity:desk",
+      memory_id: "mem-1",
+      title: "T",
+      body: "B",
+    });
+    assert.equal("reviewByMs" in kept, false);
+    assert.equal("reviewByNotStored" in kept, false);
+
+    // Cleared: null leaves, and the answer's null is the record holding no time.
+    setResponse(() => ({ memory_id: "mem-3", supersedes: "mem-2", review_by_ms: null }));
+    const cleared = await handle.updateAgentMemory("identity:desk", "mem-2", {
+      ...edit,
+      reviewByMs: null,
+    });
+    assert.deepEqual(calls[1].params, {
+      identity: "identity:desk",
+      memory_id: "mem-2",
+      title: "T",
+      body: "B",
+      review_by_ms: null,
+    });
+    assert.equal(cleared.reviewByMs, null);
+
+    // Not stored: the update stands and the answer says why its time does
+    // not, in words and as a token.
+    setResponse(() => ({
+      memory_id: "mem-4",
+      supersedes: "mem-3",
+      review_by_not_stored: "agent memory unsupported operation: no times",
+      review_by_not_stored_kind: "not_supported",
+    }));
+    const notStored = await handle.updateAgentMemory("identity:desk", "mem-3", {
+      ...edit,
+      reviewByMs,
+    });
+    assert.equal(notStored.memoryId, "mem-4");
+    assert.equal("reviewByMs" in notStored, false);
+    assert.equal(
+      notStored.reviewByNotStored,
+      "agent memory unsupported operation: no times",
+    );
+    assert.equal(notStored.reviewByNotStoredKind, "not_supported");
+
+    // A storage of a later version than the gateway knows: the same form,
+    // on a remember as on an update. A token this SDK does not know is kept.
+    setResponse(() => ({
+      ...record,
+      memory_id: "mem-5",
+      review_by_not_stored: "the storage is of version 2, later than version 1",
+      review_by_not_stored_kind: "storage_of_a_later_version",
+    }));
+    const later = await handle.rememberAgentMemory("identity:desk", {
+      title: "T",
+      body: "B",
+      reviewByMs,
+    });
+    assert.equal("reviewByMs" in later, false);
+    assert.equal(later.reviewByNotStoredKind, "storage_of_a_later_version");
+    setResponse(() => ({
+      memory_id: "mem-6",
+      supersedes: "mem-5",
+      review_by_not_stored: "a reason of a later gateway",
+      review_by_not_stored_kind: "a_token_of_a_later_gateway",
+    }));
+    const unknown = await handle.updateAgentMemory("identity:desk", "mem-5", {
+      ...edit,
+      reviewByMs,
+    });
+    assert.equal(unknown.reviewByNotStoredKind, "a_token_of_a_later_gateway");
+  });
+
+  it("is not read from an answer whose review_by_ms is no time", async () => {
+    const { handle, setResponse } = createMockRuntime();
+    for (const noTime of ["2031-05-06", 1.5, -5, true]) {
+      setResponse(() => ({ ...record, review_by_ms: noTime }));
+      await assert.rejects(
+        handle.rememberAgentMemory("identity:desk", { title: "T", body: "B" }),
+        /review_by_ms/,
+      );
+      setResponse(() => ({ memory_id: "mem-2", supersedes: "mem-1", review_by_ms: noTime }));
+      await assert.rejects(
+        handle.updateAgentMemory("identity:desk", "mem-1", { title: "T", body: "B" }),
+        /review_by_ms/,
+      );
+      setResponse(() => ({
+        records: [{ id: "mem-1", kind: "fact", title: "T", age_days: 0, review_by_ms: noTime }],
+      }));
+      await assert.rejects(handle.manifestAgentMemory("identity:desk"), /review_by_ms/);
+    }
+    setResponse(() => ({ memory_id: "mem-2", supersedes: "mem-1", review_by_not_stored: 7 }));
+    await assert.rejects(
+      handle.updateAgentMemory("identity:desk", "mem-1", { title: "T", body: "B" }),
+      /review_by_not_stored/,
+    );
+    setResponse(() => ({
+      memory_id: "mem-2",
+      supersedes: "mem-1",
+      review_by_not_stored_kind: 7,
+    }));
+    await assert.rejects(
+      handle.updateAgentMemory("identity:desk", "mem-1", { title: "T", body: "B" }),
+      /review_by_not_stored_kind/,
+    );
+  });
+});
+
 describe("MobHandle.manifestAgentMemory()", () => {
   it("sends meta/agent_memory/manifest and parses record metas", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
@@ -2763,6 +3130,92 @@ describe("MobHandle.manifestAgentMemory()", () => {
     assert.deepEqual(calls[0].params, { identity: "identity:luka" });
     assert.equal(result[0]!.rank, null);
     assert.equal(result[0]!.description, "");
+  });
+});
+
+describe("MobHandle.pendingAgentMemoryPromotions()", () => {
+  it("sends meta/agent_memory/pending_promotions and parses the promotions that wait", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({
+      realm: "example",
+      promotions: [
+        {
+          pending_id: "gate-pending-v2-abc-000001",
+          record_id: "mem-7",
+          scope_kind: "mob",
+          scope_key: "front-desk",
+          rationale: "every agent hands requests to that desk",
+          created_at_ms: 1_700_000_000_000,
+          gate: {
+            requested_approver: "archivist",
+            deadline_at_ms: 1_700_000_060_000,
+            added_later: 1,
+          },
+          source: {
+            form: "record",
+            scope_kind: "identity",
+            scope_key: "clerk",
+            owner: "clerk",
+            kind: "fact",
+            title: "The archive desk closes at noon on Fridays",
+            description: "",
+            body: "Requests handed in later wait until Monday.",
+            quarantine_reason: "llm_writes=quarantined policy",
+          },
+          added_later: true,
+        },
+        // A promotion whose gate has ended and whose source is gone.
+        {
+          pending_id: "gate-pending-v2-abc-000004",
+          record_id: "prop-2",
+          scope_kind: "mob",
+          scope_key: "front-desk",
+          rationale: null,
+          created_at_ms: 1_700_000_000_500,
+          gate: null,
+          source: null,
+        },
+      ],
+    }));
+
+    const waiting = await handle.pendingAgentMemoryPromotions({ realm: "example" });
+    await handle.pendingAgentMemoryPromotions();
+
+    assert.equal(calls[0].method, "meta/agent_memory/pending_promotions");
+    assert.deepEqual(calls[0].params, { realm: "example" });
+    assert.deepEqual(calls[1].params, {});
+    assert.deepEqual(waiting, [
+      {
+        pendingId: "gate-pending-v2-abc-000001",
+        recordId: "mem-7",
+        scopeKind: "mob",
+        scopeKey: "front-desk",
+        rationale: "every agent hands requests to that desk",
+        createdAtMs: 1_700_000_000_000,
+        gate: { requestedApprover: "archivist", deadlineAtMs: 1_700_000_060_000 },
+        source: {
+          form: "record",
+          scopeKind: "identity",
+          scopeKey: "clerk",
+          owner: "clerk",
+          kind: "fact",
+          title: "The archive desk closes at noon on Fridays",
+          description: "",
+          body: "Requests handed in later wait until Monday.",
+          quarantineReason: "llm_writes=quarantined policy",
+        },
+      },
+      {
+        pendingId: "gate-pending-v2-abc-000004",
+        recordId: "prop-2",
+        scopeKind: "mob",
+        scopeKey: "front-desk",
+        rationale: null,
+        createdAtMs: 1_700_000_000_500,
+        gate: null,
+        source: null,
+      },
+    ]);
   });
 });
 
@@ -2912,6 +3365,21 @@ describe("MobHandle.gatingWithdraw()", () => {
 });
 
 describe("MobHandle.gatingDecide()", () => {
+  it("exports the decision vocabulary and sends its wire value", async () => {
+    assert.deepEqual(GatingDecision, {
+      Approve: "approve",
+      Reject: "reject",
+      Escalate: "escalate",
+    });
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({ pending_id: "p-2", action_id: "a-2", decision: "reject" }));
+    await handle.gatingDecide("p-2", GatingDecision.Reject, "admin-1");
+    assert.deepEqual(calls, [{
+      method: "meta/gating/decide",
+      params: { pending_id: "p-2", decision: "reject", approver_id: "admin-1" },
+    }]);
+  });
+
   for (const [decision, outcome, nextPendingId] of [
     ["approve", "allowed", null],
     ["reject", "safe_draft", null],
@@ -3779,6 +4247,40 @@ describe("MobHandle.workgraphBlock()", () => {
   });
 });
 
+describe("MobHandle.workgraphUnblock()", () => {
+  it("sends the blocked revision and returns the reopened item", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({ item: { ...WG_ITEM_WIRE, revision: 3 } }));
+
+    const item = await handle.workgraphUnblock("work_1", 2);
+    assert.deepEqual(calls, [{
+      method: "meta/workgraph/unblock",
+      params: { id: "work_1", expected_revision: 2 },
+    }]);
+    assert.equal(item.status, "open");
+    assert.equal(item.revision, 3);
+    assert.equal(item.targetsNotRead, undefined);
+  });
+
+  it("forwards only namespace and preserves a committed write when targets cannot be read", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    const options = { namespace: "planning", waitNote: "pending review" };
+    const targets = { cause: "read_failed_after_write" };
+    setResponse(() => ({
+      item: { ...WG_ITEM_WIRE, namespace: options.namespace, revision: 3 },
+      targets_not_read: targets,
+    }));
+
+    const item = await handle.workgraphUnblock("work_1", 2, options);
+    assert.deepEqual(calls, [{
+      method: "meta/workgraph/unblock",
+      params: { id: "work_1", expected_revision: 2, namespace: "planning" },
+    }]);
+    assert.deepEqual(item.targetsNotRead, targets);
+    assert.equal(item.revision, 3);
+  });
+});
+
 describe("MobHandle.workgraphLink()", () => {
   it("sends kind/from_id/to_id and parses the {edge} wrapped result", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
@@ -4102,6 +4604,16 @@ describe("MobHandle live methods", () => {
     });
   });
 
+  it("leaves the ordinary typed open transport to the gateway", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    const fixture = new URL("../../../crates/meerkat-meta/tests/fixtures/live_contracts_v1.json", import.meta.url);
+    const channel = JSON.parse(readFileSync(fixture, "utf8")).channel_handle;
+    setResponse(() => channel);
+    const opened = await handle.liveOpenTyped("identity:example");
+    assert.equal(opened.transport.transport, "websocket");
+    assert.deepEqual(calls, [{ method: "meta/live/open", params: { identity: "identity:example" } }]);
+  });
+
   it("serializes v1 execution identity and returns a typed handle", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
     setResponse((method) => method === "meta/capabilities" ? {
@@ -4141,11 +4653,42 @@ describe("MobHandle live methods", () => {
     assert.equal(calls[0].method, "meta/capabilities");
     assert.deepEqual(calls[1].params, {
       identity: "identity:robot",
+      transport: "webrtc",
       execution_identity: {
         version: "v1",
         profile_id: "example.device.open-room.v1",
       },
     });
+  });
+
+  it("refuses to redirect a strict open through options before any RPC", async () => {
+    const { handle, calls } = createMockRuntime();
+    for (const identity of ["identity:other", "", null, undefined]) {
+      await assert.rejects(
+        handle.liveOpenTyped(
+          "identity:robot",
+          { profileId: OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID },
+          { identity },
+        ),
+        /target identity/,
+      );
+    }
+    assert.deepEqual(calls, []);
+  });
+
+  it("rejects invalid strict transports before any RPC", async () => {
+    const { handle, calls } = createMockRuntime();
+    for (const transport of ["websocket", "", null, false, undefined]) {
+      await assert.rejects(
+        handle.liveOpenTyped(
+          "identity:robot",
+          { profileId: "example.device.open-room.v1" },
+          { transport },
+        ),
+        /transport/,
+      );
+    }
+    assert.deepEqual(calls, []);
   });
 
   it("refuses execution identity before opening against an old gateway", async () => {
@@ -4244,6 +4787,21 @@ describe("MobHandle live methods", () => {
     });
   });
 
+  it("never falls back to an ordinary open when liveConnect lacks a profile", async () => {
+    const { handle, calls } = createMockRuntime();
+    await assert.rejects(
+      // @ts-expect-error JavaScript callers may omit the required profile.
+      handle.liveConnect("identity:robot", undefined, {
+        async prepare() { return "offer"; },
+        async acceptAnswer() {},
+        async activate() {},
+        async abort() {},
+      }),
+      /executionIdentity/,
+    );
+    assert.deepEqual(calls, []);
+  });
+
   it("connects only after owner readiness, answer, and active authority", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
     const events: string[] = [];
@@ -4254,13 +4812,13 @@ describe("MobHandle live methods", () => {
         loaded_modules: [],
         feature_capabilities: [
           "live.execution_identity.v1",
-          "live.execution.function_bridge.v1",
+          "live.execution.client_context.v1",
         ],
       };
       if (method === "meta/live/open") return {
         channel_id: "chan-1",
         target_identity: "identity:robot",
-        execution_mode: "function_bridge",
+        execution_mode: "client_context",
         pending_receipt: "pending-receipt",
         transport: {
           transport: "webrtc",
@@ -4290,7 +4848,7 @@ describe("MobHandle live methods", () => {
         handle: {
           channel_id: "chan-1",
           target_identity: "identity:robot",
-          execution_mode: "function_bridge",
+          execution_mode: "client_context",
           activation_receipt: "active-receipt",
         },
       };
@@ -4303,7 +4861,7 @@ describe("MobHandle live methods", () => {
     const active = await handle.liveConnect(
       "identity:robot",
       {
-        profileId: "example.device.open-room.v1",
+        profileId: OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID,
       },
       {
         async prepare(pending) {
@@ -4338,6 +4896,14 @@ describe("MobHandle live methods", () => {
       "live/webrtc/answer",
       "meta/live/status",
     ]);
+    assert.deepEqual(calls[1].params, {
+      identity: "identity:robot",
+      transport: "webrtc",
+      execution_identity: {
+        version: "v1",
+        profile_id: OPENAI_GPT_LIVE_PUBLIC_CLIENT_CONTEXT_PROFILE_ID,
+      },
+    });
     assert.deepEqual(calls[2].params, {
       identity: "identity:robot",
       channel_id: "chan-1",
@@ -4366,6 +4932,7 @@ describe("MobHandle live methods", () => {
   it("aborts and closes the pending channel when owner authority is revoked", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
     const events: string[] = [];
+    const options = { activationPollIntervalMs: 0, transport: "webrtc", identity: "identity:robot" };
     setResponse((method) => {
       if (method === "meta/capabilities") return {
         contract_version: "0.6.0",
@@ -4430,11 +4997,13 @@ describe("MobHandle live methods", () => {
             events.push("abort");
           },
         },
-        { activationPollIntervalMs: 0 },
+        options,
       ),
       /revoked before activation/,
     );
 
+    assert.equal(calls[1].params?.identity, "identity:robot");
+    assert.equal(calls[1].params?.transport, "webrtc");
     assert.deepEqual(events, ["prepare", "answer", "abort"]);
     assert.deepEqual(calls.map((call) => call.method), [
       "meta/capabilities",

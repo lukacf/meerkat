@@ -6,6 +6,11 @@ Core and Meta. See the [component overview](README.md)
 for how they fit together. Forge is a developer alpha. A running process or an
 attractive simulation does not establish that your job works.
 
+**Want to run a local colony or give an agent a missing tool?**
+Use the [source quickstart in the README](README.md#start-a-local-colony-from-source).
+The `--colony` launcher and `meerkat-connect agent` use a separate Git
+checkout. The steps below use the packaged application wizard.
+
 You can design, save and build a setup now. Follow the installation controls
 offered by your copy of Forge. **Install application** leaves it stopped for
 private application setup before first use; **Install and start** also starts
@@ -60,11 +65,9 @@ product bundles include their application runtime and select it when you run
 `start.sh`; they do not need application-host environment variables.
 The standalone wizard opens without Node.js or npm. Follow the printed address, normally
 [http://127.0.0.1:8787](http://127.0.0.1:8787), and keep the terminal open.
-A source-only Meta 0.9 checkout does not include the selected product runtime;
-its launcher stops before dependency preparation. Maintainers must first assemble
-[the complete product package](README.md#maintainer-preparation). Installing
-Node.js or a Python SDK alone does not turn that checkout into a launchable ZIP.
-See [startup prerequisites](README.md#open-the-wizard) if preparation fails.
+The packaged wizard needs its selected product runtime. If you have a
+Git checkout, use the [local colony launcher](README.md#start-a-local-colony-from-source)
+for a guided interview and a team you can run on this computer.
 
 To install applications, run Forge on CPython 3.11: the Toolkit packages in this
 release are built for it. On Ubuntu 24.04, whose `python3` is 3.12, run
@@ -90,6 +93,9 @@ or give it separate saved state.
 same folder when you return. `MOBKIT_LAUNCH_PORT` and `MOBKIT_LAUNCH_HOME` remain
 compatibility aliases. If both names are set, the corresponding `META_FORGE_*`
 setting takes precedence.
+
+To take this journey from a terminal instead, for example over SSH, see
+[Work from a terminal](#work-from-a-terminal).
 
 At **What would you like to get done?**, describe one job, project or recurring task
 in the idea box. Forge helps you create your own team of AI agents around that
@@ -197,8 +203,8 @@ you have already moved to another control.
 If a model provider is needed, Forge opens its settings and keeps your idea and
 starting point. The provider screen shows them separately, both marked **Not
 sent**. Connecting, saving a key and starting the guide send neither.
-Select your provider, enter its API key, and choose
-**Save locally**, then **Start guide**, or use the existing configured provider.
+Use the configured provider or select your provider, enter its API key
+and choose **Save locally**.
 This powers the guide, builder and animation agent. Installed applications have
 their own private setup. Enter keys in these forms, not in the conversation.
 You can also open these settings through **Guide settings** at any time.
@@ -215,22 +221,25 @@ these steps. Keys are saved privately on the computer running Forge, including
 when you open Forge from a different device. They are excluded from the setup
 conversation and deployment downloads.
 
-After **Save locally**, the form keeps its confirmation and **Start guide**
-action visible. Choose **Start guide**, then wait for **Ready for your first
-message** and choose **Back to my draft**. If you selected help without typing, choose
-**Back to my starting point**; with neither, choose **Return to Forge**. Review the
-retained draft and choose **Send to guide** to send it. Saving the key
-and starting the team do not test model access; your first message does.
+Choose **Continue** to return to your idea. Review your draft or starting
+point and choose **Send to guide**. Your first message starts the guide
+and checks model access. Saving a key and choosing **Continue** leave
+your draft unsent.
 
-If a guide message reports that your locally saved API key was rejected, wait
-for current work to finish. Open **Guide settings**, choose **Stop setup team**
-and wait for it to confirm the stop. Enter a replacement key for the same
-provider, choose **Save locally**, then **Start guide**. Saved conversations are
-retained; this does not resend the failed answer. Return to the conversation and
-use its offered retry deliberately. Keys configured by the server environment
-cannot be replaced in this form.
+To prepare the guide before sending anything, open **Guide controls** and
+choose **Start guide**. When you see **Ready for your first message**,
+choose **Continue** to return to your draft.
 
-While the guide starts, its **Now** panel explains the current preparation
+If the provider rejects your saved key, wait for current work to finish.
+Open **Guide settings** and expand **Advanced guide controls**.
+If the guide is running, choose **Stop setup
+team** and wait for confirmation. Under **Advanced model settings**, enter a
+replacement key for the same provider and choose **Save locally**. Under
+**Advanced guide controls**, choose **Start guide**. Your conversation stays saved.
+Choose **Return to conversation** and retry the message when you’re ready.
+Only the server operator can replace keys supplied through the environment.
+
+If you start the guide from settings, its **Now** panel explains the current preparation
 phase. The first start may download its runtime. A confirmed failure shows
 specific guidance, including storage trouble on the computer running Forge.
 Use **Check guide status** to read the current state without repeating Start.
@@ -937,3 +946,52 @@ reviews your edits against the current proposal. If review is disabled, choose
 
 Continue with the [full reference](README.md) for exported packages, credentials,
 connection checks, background operation and supported update/recovery controls.
+
+## Work from a terminal
+
+`meta-forge`, beside `start.sh` in the Forge folder, takes the same journey for
+an agent team from a terminal on the same computer, for example over SSH. It
+uses the same local API as the browser, so your setups, approvals and
+installations are the ones the browser shows. Forge is for a single person on
+their own computer or server account: other local users on the same machine
+can reach its local port.
+
+Start Forge in one terminal:
+
+```bash
+./meta-forge serve
+```
+
+In a second terminal in the same folder:
+
+```bash
+./meta-forge provider status
+./meta-forge chat --new
+```
+
+`provider status` shows whether Forge's own agents have a model provider. The
+key itself is entered only in **Guide settings** in a browser: over SSH, forward
+the port first with `ssh -L 8787:127.0.0.1:8787 HOST` and open
+`http://127.0.0.1:8787` on your own computer. `meta-forge` never asks for a key
+and never shows one.
+
+In the chat, answer each question with an option number or your own words.
+`/plan` shows the proposed team, `/accept` shows what you are accepting and asks
+you to confirm, and `/quit` leaves with the setup saved; `./meta-forge chat last`
+continues it. Then install the agent team into a new, empty folder:
+
+```bash
+./meta-forge install last --team --folder ~/agents/research --reuse-forge-keys
+./meta-forge installation open last
+```
+
+`install` shows what it installs, where, on which port and with which settings,
+and asks before it changes anything. `--reuse-forge-keys` lets Forge copy its
+own saved provider keys into the installation's private settings. When a package
+needs another secret, such as a connection's token, `install` stops and names
+it; enter it in the installation form in the browser. Afterwards,
+`installation status`, `stop`, `start` and `log` operate the installation, and
+`./meta-forge --help` lists every command. Scripts use `--json` and add
+`--approve` with the digest of the review the command printed; the
+[Forge reference](https://docs.rkat.ai/meta/forge/reference#terminal-commands)
+describes the commands, the JSON output and the exit codes.

@@ -9,7 +9,7 @@ and automation. Create and resume sessions, stream results, use tools, schedule
 work or coordinate teams through async Python APIs. The SDK connects through
 `rkat-rpc` to the same runtime used by the CLI and other service surfaces.
 
-- **Contract version:** `0.9.21`
+- **Contract version:** `0.9.41`
 - **Python:** `>=3.10`
 - **Runtime dependencies:** `websockets>=12,<16`, plus `typing_extensions>=4.1` on Python 3.10
 
@@ -27,6 +27,23 @@ pip install -e "sdks/python[dev]"
 
 ## The rkat-rpc binary
 
+<Warning>
+**Use `rkat-rpc`, not `rkat`.** In SDK 0.9.33, if the RPC download fails
+and `rkat` is on `PATH`, the SDK can try `rkat rpc` instead of reporting
+the installation error. The current CLI treats `rpc` as a prompt, which
+can trigger a billable model request. A digest mismatch stops the SDK
+without this fallback.
+
+To avoid the fallback, install a matching `rkat-rpc` and set
+`MEERKAT_BIN_PATH` to its absolute path before connecting. Starting in
+0.9.34, the SDK reports the installation error instead of automatically
+selecting `rkat`.
+</Warning>
+
+A successful connection does not prove that the SDK and `rkat-rpc` have
+identical versions. [Check which binary starts](/quickstart#check-the-rpc-version)
+if an upgrade seems to have had no effect.
+
 `MeerkatClient` starts the first `rkat-rpc` it finds: `MEERKAT_BIN_PATH` when
 set, then an explicit `MeerkatClient(rkat_path=...)`, then `rkat-rpc` on
 `PATH`. The SDK runs those as they are: trusting a binary you chose is your
@@ -43,6 +60,30 @@ time it is reused. A mismatch raises `BinaryIntegrityError` (code
 `BINARY_INTEGRITY_MISMATCH`, with `asset`, `path`, `expected_sha256` and
 `actual_sha256`): the SDK deletes what failed, runs nothing and does not fall
 back to another binary.
+
+The download is written to a staging file beside the cache entry as it
+arrives and is never held whole in memory. The staging directory is removed
+whether the install succeeds or not; if it cannot be removed, the SDK logs a
+warning that names it (logger `meerkat.client`) and the outcome stands: a
+verified binary stays installed, and a refusal stays the refusal it was. The
+archive must hold the one `rkat-rpc` binary at its root and nothing else. A
+second or nested member, a link, an extension header or a damaged stream is
+refused with `BINARY_DOWNLOAD_FAILED`, and nothing is installed. A download or
+a binary that cannot be written to its file (a full disk) is reported under
+the same code with the file and the cause, and is not blamed on the archive
+or the connection. Every archive of a release is
+read back this way in the job that builds it, before it is published.
+
+The Linux `rkat-rpc` binaries need glibc 2.31 or newer and load
+`libstdc++.so.6` and `libgcc_s.so.1`: read from the dynamic sections of the
+two that 0.9.22 published (x86_64 and aarch64, which name glibc symbols up to
+2.30), not a tested floor, and the SDK looks at the C library only. On a musl host such as
+Alpine, or with an older glibc, the SDK does not download the binary: it raises
+`MeerkatError` with code `UNSUPPORTED_PLATFORM` and says what to do. Build
+`rkat-rpc` of the SDK's own version on that host
+(`cargo install meerkat-rpc --version <version>`; the error states the command
+with the version) or use an image with glibc 2.31 or newer, then put the
+binary on `PATH` or name it in `MEERKAT_BIN_PATH` or `rkat_path`.
 
 <Note>
 A source or git install of the SDK (`pip install -e "sdks/python[dev]"`) pins
@@ -149,6 +190,49 @@ turn context is not durable transcript history.
 - `await client.patch_config(patch, expected_generation=None) -> ConfigWriteResult`
 
 All config APIs return an **envelope** (`config`, `generation`, realm metadata), not a bare config object; writes additionally carry `live_propagation`.
+
+#### Skill resources
+
+A realm's `skills.resources` configuration states which filesystem skills
+serve resources to the realm's sessions through `skill_list_resources` and
+`skill_read_resource`. The SDK has no method of its own for it: write the
+declaration with `patch_config` (or `set_config`) as a plain mapping.
+
+```python
+import dataclasses
+
+keys = {
+    entry.key.skill_name: dataclasses.asdict(entry.key)
+    for entry in await client.list_skills()
+}
+await client.patch_config(
+    {
+        "skills": {
+            "resources": {
+                # The skills whose own references/*.md are served.
+                "skills": [keys["release-notes"]],
+                # One Markdown document of a plugin, for the skills it names.
+                "shared_documents": [
+                    {
+                        "plugin_root": "/opt/plugins/team",
+                        "document": "docs/conventions.md",
+                        "skills": [keys["release-notes"], keys["changelog"]],
+                    }
+                ],
+            }
+        }
+    }
+)
+```
+
+A skill is named by its key, `{"source_uuid": ..., "skill_name": ...}`. The
+declaration is in force for the next session, with no restart. The two tools
+are builtin tools, which `rkat-rpc` offers a session unless it is created
+with `enable_builtins=False`. See the
+[reference](/sdks/python/reference#skill-resources) for the key's form and
+for what a refused declaration raises, and
+[Filesystem skill resources](/guides/skills#filesystem-skill-resources) for
+what a session is then served.
 
 ### Additional runtime surfaces
 
@@ -300,9 +384,12 @@ Install the returned `answer_sdp` as the browser peer's remote description.
 <Warning>
 `live_webrtc=True` passes the `--live-webrtc` process flag, which exists only
 when `rkat-rpc` was compiled with its non-default `live-webrtc` Cargo feature.
-The 0.8.24 auto-downloaded release binary and a normal default-feature build do
-not include that flag. From the Meerkat repository, build an explicit binary
-with `./scripts/repo-cargo build -p meerkat-rpc --features live-webrtc`, then
+The release binaries for Linux and macOS, which the SDK downloads, are compiled
+with it. The Windows `rkat-rpc.exe` and a normal default-feature build are not:
+they serve the WebSocket transport only. (A release built on the project's
+GitHub-hosted fallback backend has the flag on no platform, and its release
+notes say so.) To build a binary with the flag from the Meerkat repository, run
+`./scripts/repo-cargo build -p meerkat-rpc --features live-webrtc`, then
 put it on `PATH` or pass its path as `MeerkatClient(rkat_path)`.
 </Warning>
 
@@ -370,6 +457,12 @@ JSON-RPC SDK surface. They are intentionally not exposed as agent-callable mob
 tools. The agent-callable spawn wire also cannot declare the Rust-only
 `resume_from_role` durable role-migration authority.
 
+The stock server (`rkat-rpc`) binds hosts and places no member itself: every
+mob it builds carries tools of its own, and a spawn with a `placement` in
+such a mob is refused with code `-32602` and `NonPortableMobDefaultExternalTools`
+in the message. See "Not every host places a member" under
+[Multi-Host Placement](/guides/mobs#multi-host-placement).
+
 ### Realm profile CRUD
 
 - `await client.create_mob_profile(name, profile)`
@@ -377,6 +470,19 @@ tools. The agent-callable spawn wire also cannot declare the Rust-only
 - `await client.list_mob_profiles()`
 - `await client.update_mob_profile(name, profile, expected_revision=...)`
 - `await client.delete_mob_profile(name, expected_revision=...)`
+
+A profile's tool table takes `placed_work_orders` in each form the SDK sends
+one in: `MobToolConfigInput(placed_work_orders=True)` on a profile of a
+definition given to `create_mob`, and the `tools` mapping of a realm profile
+(`MobProfileTools`). It gives the profile's members that are placed on
+another host the four work order tools; the role's profile decides, so the
+same key on a spawn's `override_profile` is sent and gives the member
+nothing. It is left out when it is not set. A server of an earlier release
+refuses a definition or a spawn's profile that states it and does not keep
+it on a realm profile. See
+[Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member).
+The key matters on a host that places members; the stock server places
+none.
 
 ### Additional wrappers
 

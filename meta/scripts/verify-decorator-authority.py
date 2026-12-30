@@ -93,15 +93,27 @@ def test_regions(lines: list[str]) -> list[tuple[int, int]]:
             continue
         j = i + 1
         while j < len(lines) and (lines[j].strip().startswith("#[") or not lines[j].strip()):
+            # rustfmt can wrap the unit partition's cfg across several lines.
+            # Only skip a complete attribute, never an intervening item.
+            if lines[j].lstrip().startswith("#[cfg("):
+                while j < len(lines) and not lines[j].rstrip().endswith(")]"):
+                    if any(c in lines[j] for c in "{};]"):
+                        break
+                    j += 1
+                if j >= len(lines) or not lines[j].rstrip().endswith(")]"):
+                    break
             j += 1
-        if j >= len(lines) or not MOD_LINE.match(lines[j]):
+        module = MOD_LINE.match(lines[j]) if j < len(lines) else None
+        if not module:
             continue  # cfg(test) on something other than a module
         depth = 0
         for k in range(j, len(lines)):
             depth += lines[k].count("{") - lines[k].count("}")
             # MOD_LINE requires the `{`, so a balanced declaration line is a
             # module that closes where it opens (`pub(crate) mod empty {}`).
-            if depth <= 0:
+            # Malformed JSON fixtures can contain unmatched opening braces.
+            # Never extend a test region beyond its rustfmt-aligned close.
+            if depth <= 0 or lines[k].rstrip() == module.group(1) + "}":
                 regions.append((i, k + 1))
                 break
         else:

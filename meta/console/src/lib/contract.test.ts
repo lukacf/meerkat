@@ -2,10 +2,17 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
+import { allPermissions } from "./personal-mcp";
 
 import {
   CONSOLE_CONTRACT_VERSION,
   CONSOLE_BLOB_PATH_PREFIX,
+  CONSOLE_CROSS_ORIGIN_METHODS,
+  CONSOLE_CROSS_ORIGIN_REQUEST_HEADERS,
+  CONSOLE_GATEWAY_FIELDS,
+  CONSOLE_GATEWAYS_FIELD,
+  CONSOLE_GATEWAYS_LIMIT,
+  CONSOLE_REMOTE_REACH_REFUSAL,
   CONSOLE_HOST_SCOPED_RPC_METHODS,
   CONSOLE_PER_MOB_RPC_METHODS,
   CONSOLE_LISTED_MOB_FIELDS,
@@ -87,6 +94,46 @@ type ContractSchema = {
   };
 };
 
+test("every Console command has a documented MCP tool or an explicit boundary", () => {
+  const guide = readFileSync(resolve(process.cwd(), "../docs/guides/console-mcp.mdx"), "utf8");
+  const contract = JSON.parse(readFileSync(
+    resolve(process.cwd(), "../docs/rct/console-rest-sse-contract-v0.6.0.json"), "utf8",
+  ));
+  const management = contract.surfaces.rest.mcp_token.request;
+  assert.deepEqual(management.action_values, ["issue", "status", "revoke", "list", "create", "revoke_named"]);
+  assert.deepEqual([...management.create.permission_values].sort(), [...allPermissions].sort());
+
+  const commands = new Set<string>(Object.values(CONSOLE_RPC_METHODS));
+  const tools = new Set<string>();
+  const methods = new Set<string>();
+  const permissions = new Set<string>();
+  const inventory = guide.slice(guide.indexOf("## Tool inventory"));
+  for (const row of inventory.split("\n").filter(line => line.startsWith("| `meta_"))) {
+    const [, name, method, surface, grants] = row.split("|").map(cell => cell.trim().replaceAll("`", ""));
+    assert.ok(name && !tools.has(name), name);
+    assert.ok(method && !methods.has(method), method);
+    tools.add(name);
+    methods.add(method);
+    assert.equal(surface, commands.has(method) ? "Console" : "Additional", method);
+    if (name === "meta_whoami") assert.equal(grants, "Any valid token");
+    else for (const grant of grants.split(" + ")) permissions.add(grant);
+  }
+  assert.deepEqual(permissions, new Set(allPermissions));
+  const boundaries = [
+    "meta/workgraph/decisions/list", "meta/workgraph/decisions/create", "meta/workgraph/decisions/update",
+    "meta/workgraph/decisions/revoke", "meta/workgraph/decisions/delete", "meta/workgraph/decisions/spend",
+    "meta/capabilities", "meta/identity/settle_preparation", "meta/access/set", "meta/access/enable",
+    "meta/access/rules/upsert", "meta/access/rules/delete", "meta/access/groups/set", "meta/access/groups/delete",
+  ];
+  assert.deepEqual([...commands].filter(method => !methods.has(method)).sort(), boundaries.sort());
+  const mapped = commands.size - boundaries.length;
+  assert.ok(inventory.includes(`Of the ${commands.size} methods in the shared Console command contract, ${mapped} have named`));
+  assert.ok(inventory.includes(`includes ${tools.size - mapped} operations available`));
+  assert.ok(inventory.includes(`for ${tools.size} tools in total`));
+  const explanation = guide.split("### Boundaries")[1].split("###")[0];
+  for (const method of boundaries) assert.ok(explanation.includes("`" + method + "`"), method);
+});
+
 test("console contract constants stay synchronized with docs/rct contract v0.6.0", () => {
   const schema = JSON.parse(
     readFileSync(resolve(process.cwd(), "../docs/rct/console-rest-sse-contract-v0.6.0.json"), "utf8"),
@@ -99,6 +146,8 @@ test("console contract constants stay synchronized with docs/rct contract v0.6.0
   assert.equal(CONSOLE_REST_PATHS.timeline, schema.surfaces.rest.timeline.path);
   assert.equal(CONSOLE_REST_PATHS.legacySend, schema.surfaces.rest.legacy_send.path);
   assert.equal(CONSOLE_REST_PATHS.sendRecover, schema.surfaces.rest.send_recover.path);
+  assert.equal(CONSOLE_REST_PATHS.mcp, schema.surfaces.rest.mcp.path);
+  assert.equal(CONSOLE_REST_PATHS.mcpToken, schema.surfaces.rest.mcp_token.path);
   assert.equal(CONSOLE_REST_PATHS.mcpAppsResolve, schema.surfaces.rest.mcp_apps_resolve.path);
   assert.equal(CONSOLE_REST_PATHS.mcpAppsReadResource, schema.surfaces.rest.mcp_apps_read_resource.path);
   assert.equal(CONSOLE_REST_PATHS.mcpAppsCallTool, schema.surfaces.rest.mcp_apps_call_tool.path);
@@ -352,6 +401,9 @@ test("console contract route and method names stay synchronized with Rust http c
   const rustSource = readFileSync(resolve(process.cwd(), "../crates/meerkat-meta/src/http_console.rs"), "utf8");
   const registeredRoutes = parseAxumRoutes(rustSource);
   const dispatchedRpcMethods = parseJsonRpcDispatchMethods(rustSource);
+  for (const method of consoleApprovalMethods(rustSource).methods) {
+    dispatchedRpcMethods.add(method);
+  }
   // The meta/workgraph/* group dispatches through one guard arm
   // (`method if workgraph_methods::is_workgraph_method(method)`) whose
   // authoritative method list lives in rpc/workgraph_methods.rs — union it in
@@ -364,6 +416,12 @@ test("console contract route and method names stay synchronized with Rust http c
     for (const method of parseWorkGraphMethodLists(workGraphSource)) {
       dispatchedRpcMethods.add(method);
     }
+  }
+  // The Console routes Decision Ledger commands before the general WorkGraph handler.
+  if (/decisions::METHODS\.contains\(&method\)/.test(rustSource)) {
+    const source = readFileSync(resolve(process.cwd(), "../crates/meerkat-meta/src/http_console/decisions.rs"), "utf8");
+    const list = /const METHODS: &\[&str\] = &\[([^\]]+)\]/.exec(source)?.[1] ?? "";
+    for (const entry of list.matchAll(/"([^"]+)"/g)) dispatchedRpcMethods.add(entry[1]!);
   }
   // The work order doors dispatch through one guard arm of their own
   // (`method if work_order_methods::is_work_order_method(method)`), whose
@@ -476,6 +534,19 @@ test("console contract route and method names stay synchronized with Rust http c
   }
 });
 
+test("the Instant Connect callback belongs to the provider and accepts signed events only", () => {
+  const schema = JSON.parse(readFileSync(resolve(process.cwd(), CONTRACT_V6_PATH), "utf8"));
+  const callback = schema.surfaces.rest.voice_transport_connected;
+  assert.equal(callback.method, "POST");
+  assert.equal(callback.path, "/console/voice/transport-connected");
+  assert.ok(!Object.values<string>(CONSOLE_REST_PATHS).includes(callback.path));
+  assert.deepEqual(callback.request.required_headers, ["webhook-id", "webhook-timestamp", "webhook-signature"]);
+  assert.equal(callback.request.max_body_bytes, 64 * 1024);
+  assert.equal(callback.request.event, "live.transport.connected");
+  assert.equal(callback.response.status, 204);
+  assert.deepEqual(callback.errors.map((error: ContractError) => error.status), [400, 401, 404, 413]);
+});
+
 test("console experience contract names required top-level projection fields", () => {
   const schema = JSON.parse(
     readFileSync(resolve(process.cwd(), "../docs/rct/console-rest-sse-contract-v0.6.0.json"), "utf8"),
@@ -533,9 +604,47 @@ function parseJsonRpcDispatchMethods(source: string): Set<string> {
   return methods;
 }
 
+// Resolve actual HTTP match arms independently of the operations with a
+// Console audience. A host SDK method alone proves neither.
+function consoleApprovalMethods(dispatcher: string) {
+  const source = readFileSync(resolve(process.cwd(), "../crates/meerkat-meta/src/approval_operations.rs"), "utf8");
+  const table = /operations!\s*\{([^}]+)\}/.exec(source)?.[1];
+  assert.ok(table, "approval operation declaration");
+  const rows = [...table.matchAll(/^\s*(\w+)\s+([A-Z_]+)\s*=\s*"([^"]+)"/gm)];
+  const keys = new Map(rows.map(([, , key, method]) => [key!, method!]));
+  assert.equal(keys.size, rows.length, "unique approval operation keys");
+  const methods = new Set<string>();
+  for (const [, key] of dispatcher.matchAll(/^\s*crate::approval_operations::([A-Z_]+)\s*=>/gm)) {
+    const method = keys.get(key!);
+    assert.ok(method, "unknown approval dispatch key " + key);
+    methods.add(method);
+  }
+
+  // Read the positive arms of the two rules. Rust tests also exercise the
+  // selector with real request parameters for each of the declared rows.
+  const variants = (rule: "writes" | "console", result: "false" | "Audience::") => {
+    const body = new RegExp("fn " + rule + "\\(self\\)[^{]+\\{[^{}]*match self\\s*\\{([^}]+)\\}").exec(source)?.[1];
+    assert.ok(body, "approval rule " + rule);
+    const arms = new RegExp("^\\s*(Self::\\w+(?:\\s*\\|\\s*Self::\\w+)*)\\s*=>\\s*" + result, "gm");
+    const names = new Set<string>();
+    for (const [, pattern] of body.matchAll(arms)) {
+      for (const [, variant] of pattern!.matchAll(/Self::(\w+)/g)) names.add(variant!);
+    }
+    assert.ok(names.size, "expected approval operation rules");
+    const selected = new Set(rows.filter(([, variant]) => names.has(variant!)).map(([, , , method]) => method!));
+    assert.equal(selected.size, names.size, "each rule names distinct declared operations");
+    return selected;
+  };
+  const visible = variants("console", "Audience::");
+  assert.deepEqual(methods, visible, "approval dispatch and Console audiences agree");
+  assert.ok(/takes_mobs:\s*!self\.writes\(\)/.test(source), "approval reads take the selector");
+  const reads = variants("writes", "false");
+  return { methods, lists: [...methods].filter((method) => reads.has(method)) };
+}
+
 function parseWorkGraphMethodLists(source: string): Set<string> {
   const methods = new Set<string>();
-  const listPattern = /const WORKGRAPH_(?:READ|MUTATE)_METHODS: &\[&str\] = &\[([^\]]+)\]/g;
+  const listPattern = /const WORKGRAPH_(?:READ|MUTATE|CONSOLE_MUTATE)_METHODS: &\[&str\] = &\[([^\]]+)\]/g;
   for (const list of source.matchAll(listPattern)) {
     for (const entry of list[1]!.matchAll(/"([^"]+)"/g)) {
       methods.add(entry[1]!);
@@ -950,10 +1059,17 @@ test("contract v0.6.0 places the mob of a request on each of the twelve console 
     "the twelve routes, each once",
   );
   assert.equal(taking.length, 12);
-  // A blob is the host's and is addressed by its id alone.
+  // Blobs use their own id. MCP addresses tools inside JSON-RPC, and the
+  // token route manages the signed-in person at the gateway. The signed
+  // Live callback correlates by preparation reference on this process.
   assert.deepEqual(
     routes.filter(([, route]) => route.mob_scope === undefined).map(([door]) => door),
-    [`GET ${CONSOLE_BLOB_PATH_PREFIX}{blob_id}`],
+    [
+      `GET ${CONSOLE_BLOB_PATH_PREFIX}{blob_id}`,
+      `POST ${CONSOLE_REST_PATHS.mcp}`,
+      `POST ${CONSOLE_REST_PATHS.mcpToken}`,
+      "POST /console/voice/transport-connected",
+    ],
   );
   for (const [door, route] of taking) {
     const inQuery = route.query_optional_fields?.includes(CONSOLE_MOB_ID_PARAM) === true;
@@ -991,16 +1107,26 @@ test("the gateway's methods of the host are contract v0.6.0's", () => {
   // list the door that takes a request's mob decides by.
   const door = gatewaySource("../crates/meerkat-meta/src/http_console/mobs_selector.rs");
   assert.notEqual(door, null, "the console's door lists its methods of the host (http_console/mobs_selector.rs)");
-  const listOf = (name: string): Set<string> => {
-    const list = new RegExp(`const ${name}: &\\[&str\\] = &\\[([^\\]]*)\\]`).exec(door!)?.[1] ?? "";
-    return new Set([...list.matchAll(/"([^"]+)"/g)].map((match) => match[1]!));
-  };
-  const hostMethods = listOf("CONSOLE_METHODS_OF_THE_HOST");
+  const literals = (list: string) => [...list.matchAll(/"([^"]+)"/g)].map((match) => match[1]!);
+  const host = /static CONSOLE_METHODS_OF_THE_HOST\b[\s\S]*?let mut methods = vec!\[([^\]]+)\]/.exec(door!)?.[1];
+  const lists = /const HOST_LIST_METHODS: &\[&str\] = &\[([^\]]+)\]/.exec(door!)?.[1];
+  assert.ok(host && lists, "host and selector method lists");
+  assert.ok(
+    /methods\.extend\(\s*crate::approval_operations::ALL[^;]*\.filter\(\|op\| op\.console\(\)\.is_some\(\)\)/.test(door!),
+    "the host includes operations with a Console audience",
+  );
+  assert.ok(
+    /approval_operations::console\(method\)\s*\.is_some_and\(\|rule\| rule\.takes_mobs\)/.test(door!),
+    "the selector follows the approval rule",
+  );
+  const dispatcher = readFileSync(resolve(process.cwd(), "../crates/meerkat-meta/src/http_console.rs"), "utf8");
+  const approvals = consoleApprovalMethods(dispatcher);
+  const hostMethods = new Set([...literals(host), ...approvals.methods]);
   assert.equal(hostMethods.size > 0, true, "the door lists its methods of the host");
   // The lists of the host that take the selector are the document's.
   const selectorLists = (schema.mob_addressing.mobs_selector.valid_on as { host_lists?: string[] }).host_lists ?? [];
   assert.deepEqual(
-    [...listOf("HOST_LIST_METHODS")].sort(),
+    [...literals(lists), ...approvals.lists].sort(),
     [...selectorLists].sort(),
     "the lists that take the selector are the document's",
   );
@@ -1625,7 +1751,6 @@ const DOOR_PER_MOB_METHODS_OUTSIDE_THE_CONTRACT = [
   "meta/workgraph/orders/pairs",
   "meta/workgraph/policy/escalate",
   "meta/workgraph/ready",
-  "meta/workgraph/update",
 ];
 
 test("a method the gateway's door serves per mob is a method of contract v0.6.0 or one of the named methods the contract does not list", () => {
@@ -1750,4 +1875,105 @@ test("contract v0.6.0 names the member of each entry of the listing of identitie
     (CONSOLE_PER_MOB_RPC_METHODS as readonly string[]).includes(CONSOLE_RPC_METHODS.inspectIdentity),
     "the inspection of an identity is served for the mob a request names",
   );
+});
+
+// ---------------------------------------------------------------------------
+// Contract v0.6.0: other gateways one page reads (listed_gateways).
+// ---------------------------------------------------------------------------
+
+type ListedGateways = {
+  note: string;
+  list: {
+    path: string;
+    presence: string;
+    source: string;
+    members: Record<string, string>;
+    limit: number;
+    refused_at_start: string;
+  };
+  cross_origin: {
+    option: string;
+    option_value: string;
+    routes: string;
+    request_classes: Record<string, string>;
+    preflight: { when: string; status: number; headers: Record<string, string>; note: string };
+    answer: { when: string; headers: Record<string, string>; note: string };
+  };
+  refusal: {
+    when: string;
+    status: number;
+    shape: { error: string; reason: string; message: string };
+    headers: string;
+    order: string;
+    rpc: string;
+    streams: string;
+  };
+};
+
+function readListedGateways(): ListedGateways {
+  const schema = JSON.parse(readFileSync(resolve(process.cwd(), CONTRACT_V6_PATH), "utf8")) as { listed_gateways: ListedGateways };
+  return schema.listed_gateways;
+}
+
+test("console contract constants for the gateways a host lists equal contract v0.6.0", () => {
+  const listed = readListedGateways();
+
+  assert.equal(listed.list.path, `GET ${CONSOLE_REST_PATHS.experience}: ${CONSOLE_GATEWAYS_FIELD}[]`);
+  assert.deepEqual([...CONSOLE_GATEWAY_FIELDS], Object.keys(listed.list.members));
+  assert.equal(CONSOLE_GATEWAYS_LIMIT, listed.list.limit);
+
+  assert.equal(CONSOLE_REMOTE_REACH_REFUSAL.status, listed.refusal.status);
+  assert.equal(CONSOLE_REMOTE_REACH_REFUSAL.error, listed.refusal.shape.error);
+  assert.equal(CONSOLE_REMOTE_REACH_REFUSAL.reason, listed.refusal.shape.reason);
+  assert.deepEqual(Object.keys(listed.refusal.shape), ["error", "reason", "message"]);
+
+  assert.equal(CONSOLE_CROSS_ORIGIN_METHODS.join(", "), listed.cross_origin.preflight.headers["Access-Control-Allow-Methods"]);
+  assert.equal(
+    CONSOLE_CROSS_ORIGIN_REQUEST_HEADERS.join(", "),
+    listed.cross_origin.preflight.headers["Access-Control-Allow-Headers"],
+  );
+});
+
+test("contract v0.6.0 answers a listed origin with credentials and its own name, and never the wildcard or a bearer header", () => {
+  const { preflight, answer, request_classes: classes } = readListedGateways().cross_origin;
+
+  assert.deepEqual(Object.keys(classes), ["no_origin", "own_origin", "listed_origin", "unlisted_origin"]);
+  for (const unchanged of ["no_origin", "own_origin", "unlisted_origin"]) {
+    assert.match(classes[unchanged], /answered as before/, `${unchanged} is answered as before`);
+  }
+  assert.equal(preflight.status, 204);
+  assert.deepEqual(Object.keys(preflight.headers), [
+    "Access-Control-Allow-Origin",
+    "Access-Control-Allow-Credentials",
+    "Access-Control-Allow-Methods",
+    "Access-Control-Allow-Headers",
+    "Access-Control-Max-Age",
+    "Vary",
+  ]);
+  assert.deepEqual(Object.keys(answer.headers), ["Access-Control-Allow-Origin", "Access-Control-Allow-Credentials", "Vary"]);
+  for (const headers of [preflight.headers, answer.headers]) {
+    assert.equal(headers["Access-Control-Allow-Origin"], "the request's Origin");
+    assert.equal(headers["Access-Control-Allow-Credentials"], "true");
+    assert.match(headers.Vary, /^Origin\b/);
+    for (const value of Object.values(headers)) assert.doesNotMatch(value, /\*/, "no wildcard in an answered header");
+  }
+  // The page holds no credential of its own, so it sends no Authorization
+  // header and the answer does not allow one.
+  assert.doesNotMatch(preflight.headers["Access-Control-Allow-Headers"], /authorization/i);
+  // A preflight carries no credential: it is answered in either state.
+  assert.match(preflight.note, /on or off/);
+});
+
+test("contract v0.6.0 refuses a listed origin before the route while access control is off, on every route in one form", () => {
+  const { refusal, cross_origin: crossOrigin } = readListedGateways();
+
+  assert.match(refusal.when, /while access control is off/);
+  assert.match(crossOrigin.answer.when, /while access control is on/);
+  assert.match(refusal.order, /^Before the route and before its 401/);
+  assert.match(refusal.order, /nothing is read or written/);
+  assert.match(refusal.rpc, new RegExp(`POST ${CONSOLE_RPC_PATHS.jsonRpc} and POST ${CONSOLE_RPC_PATHS.multipartJsonRpc}`));
+  assert.match(refusal.rpc, /not a JSON-RPC error/);
+  assert.equal(refusal.headers.startsWith("#/listed_gateways/cross_origin/answer/headers"), true);
+  // No new event: the stream ends, and its reopening is answered the refusal.
+  assert.match(refusal.streams, /ends when access control is switched off/);
 });

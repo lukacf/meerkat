@@ -8,6 +8,7 @@ import { implementationIsCurrent, implementationIsRunning, implementationCanDown
 import { installedUseScopeKey, installedUseReadKey, installedApplicationUse, installedUseFeedback,
   installedUseUrl, createInstalledUseGate, INSTALLED_USE_OUTCOMES, installedNativeTeamUse } from "./deployment-use.mjs";
 import { nativeTeamTaskScopeKey, getNativeTeamTaskDraftStore } from "./native-team-task-draft.mjs";
+import { ScheduledFlow } from "./scheduled-flow.jsx";
 import { copyInstalledUseTask, installedUseIdeaPreview, installedUseTaskAllowed,
   getInstalledUsePageStores, installedUseTaskHandoff,
   installedUseSelectedIdea,
@@ -265,7 +266,7 @@ export function InstalledApplicationUseView({ use, task, outcome, improvement, a
   loading, error, submitted, onReload, onCopyTask, onSelectTask, taskRef, copying, copyStatus,
   experienceLoading, experienceIssue, onReloadExperiences, draftPersistent, taskIssue, onTaskRejected,
   selectedIdea, onIdea, ideasOwnerKey, success, onNextTask, onCheckReports, deploymentStatus, Icon, selectionBlocked = false,
-  commandUnconfirmed = false }) {
+  commandUnconfirmed = false, schedule }) {
   const accessBlocked = selectionBlocked || commandUnconfirmed;
   const stopped = deploymentStatus === "stopped";
   const interfaces = use?.interfaces?.entries || [];
@@ -395,6 +396,7 @@ export function InstalledApplicationUseView({ use, task, outcome, improvement, a
                 <p className="deployment-use-help">Continue in that same conversation for replies, tool activity and follow-up questions.</p>
                 <p className="deployment-use-help">If it uses its own UI, use that UI's sign-in, job and saved-result controls. Native Console remains available for administration and inspection.</p>
               </details>
+              {schedule}
             </div>}
             {customUi && <div className="deployment-use-interfaces" aria-label="Declared application UI">
               <h4>{stopped ? "Open after starting the application" : interfaces.length > 1 ? "Choose an application UI" : "Open the application UI"}</h4>
@@ -748,6 +750,9 @@ export function InstalledApplicationUse({ state, receipt, build, blocked, comman
   const observedImprovement = observation?.receipt && installedUseImprovementMatches(admission, observation.receipt)
     ? observation.receipt : build;
   return <div ref={ideasField} aria-disabled={selectionBlocked} {...guideSelectionEvents(selectionScope, state, selectionToken)}><InstalledApplicationUseView use={use} deploymentStatus={receipt?.status} task={task} outcome={outcome} improvement={improvement}
+    schedule={<ScheduledFlow state={state} receipt={receipt} build={build} use={use} metadata={metadata}
+      blocked={blocked || selectionBlocked || commandUnconfirmed || loading || sending || !!admission}
+      selectionScope={selectionScope} selectionToken={selectionToken} />}
     acknowledgement={acknowledgement} onTask={(value) => { if (!guideSelectionAvailable(selectionScope, state, selectionToken)) return; setTaskIssue(""); updateDraft("task", value); }}
     taskIssue={taskIssue} onTaskRejected={() => { if (guideSelectionAvailable(selectionScope, state, selectionToken)) setTaskIssue(INSTALLED_USE_TASK_LIMIT_MESSAGE); }}
     onOutcome={(value) => updateDraft("outcome", value)} onImprovement={(value) => updateDraft("improvement", value)}
@@ -807,7 +812,7 @@ export function InstalledApplicationUseMount(props) {
   return key ? <InstalledApplicationUse key={key} {...props} /> : null;
 }
 
-export function InstalledNativeTeamUse({ receipt, state, Icon, selectionScope, commandUnconfirmed = false }) {
+export function InstalledNativeTeamUse({ receipt, state, Icon, selectionScope, blocked, commandUnconfirmed = false }) {
   const selectionToken = selectionScope?.token();
   const selectionBlocked = !guideSelectionAvailable(selectionScope, state, selectionToken);
   const accessBlocked = selectionBlocked || commandUnconfirmed;
@@ -905,6 +910,8 @@ export function InstalledNativeTeamUse({ receipt, state, Icon, selectionScope, c
       aria-disabled={accessBlocked} tabIndex={accessBlocked ? -1 : undefined} target="_blank" rel="noopener noreferrer">
       Open agent team Console {Icon && <Icon name="external-link" size={14} />}</a>
       : !selectionBlocked && use && <p>{installedUseUnavailableInstruction(receipt.status, true)}</p>}
+    <ScheduledFlow state={state} receipt={receipt} metadata={snapshot?.value} use={use}
+      blocked={blocked || accessBlocked} selectionScope={selectionScope} selectionToken={selectionToken} />
     {observed && !use?.consoleUrl && <button disabled={selectionBlocked} className="setup-action" type="button" onClick={() => {
       if (!guideSelectionAvailable(selectionScope, state, selectionToken)) return;
       setSnapshot(null); setRetry((value) => value + 1);

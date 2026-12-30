@@ -605,6 +605,11 @@ pub(crate) fn classify_initialize_error(
         E::TransportError { error, .. } if broken_pipe(error) => {
             McpStdioSetupFailureClass::Closed { exit: None }
         }
+        // The server answered, and this host did not decode the answer: the
+        // server rejected nothing.
+        E::JsonRpcError(data) if crate::transport::protected::is_undecoded_answer(data) => {
+            McpStdioSetupFailureClass::ProtocolError
+        }
         E::JsonRpcError(data) => McpStdioSetupFailureClass::Rejected { code: data.code.0 },
         E::ExpectedInitResult(_) | E::ExpectedInitResponse(_) | E::ConflictInitResponseId(..) => {
             McpStdioSetupFailureClass::ProtocolError
@@ -623,6 +628,13 @@ pub(crate) fn classify_service_error(
         rmcp::ServiceError::TransportClosed => class_of_end(end),
         rmcp::ServiceError::TransportSend(error) if broken_pipe(error) => {
             McpStdioSetupFailureClass::Closed { exit: None }
+        }
+        // The server answered, and this host did not decode the answer: the
+        // server rejected nothing.
+        rmcp::ServiceError::McpError(data)
+            if crate::transport::protected::is_undecoded_answer(data) =>
+        {
+            McpStdioSetupFailureClass::ProtocolError
         }
         rmcp::ServiceError::McpError(data) => {
             McpStdioSetupFailureClass::Rejected { code: data.code.0 }

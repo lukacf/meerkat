@@ -35,6 +35,29 @@ const NESTED_CONTROLS = [
 ].join(", ");
 
 describe("Roster manual order", () => {
+  it("navigates the roster without reordering and accepts a unique search result", () => {
+    const onSelect = vi.fn();
+    const view = render(<Sidebar {...props} onSelect={onSelect} />);
+    const search = view.getByTestId("sidebar-search");
+    const agentButton = (id: string) => view.getByTestId("sidebar-agent:" + id);
+    search.focus();
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(agentButton("a"));
+    fireEvent.keyDown(agentButton("a"), { key: "End" });
+    expect(document.activeElement).toBe(agentButton("c"));
+    fireEvent.keyDown(agentButton("c"), { key: "ArrowUp" });
+    expect(document.activeElement).toBe(agentButton("b"));
+    expect(rows(view.container)).toEqual(["a", "b", "c"]);
+    search.focus();
+    fireEvent.change(search, { target: { value: "bravo" } });
+    fireEvent.keyDown(search, { key: "Enter", isComposing: true });
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(onSelect.mock.calls[0]?.[0].member_id).toBe("b");
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(rows(view.container)).toEqual(["a", "b", "c"]);
+  });
+
   it("moves the focused agent with Alt+ArrowDown, names it in the announcement and keeps focus", async () => {
     const view = render(<Sidebar {...props} />);
     const alpha = view.getByTestId("sidebar-agent:a");
@@ -179,6 +202,22 @@ describe("Roster manual order", () => {
     expect(rows(view.container)).toEqual(["c", "b", "a"]);
   });
 
+  it("keeps the pin button focused as a worker changes sections", async () => {
+    const onTogglePinnedAgent = vi.fn();
+    const roster = (ids: string[]) => <Sidebar {...props} pinnedAgentIds={new Set(ids)} onTogglePinnedAgent={onTogglePinnedAgent} />;
+    const view = render(roster([]));
+    const button = () => view.getByTestId("sidebar-agent-pin:b");
+    button().focus();
+    fireEvent.click(button());
+    view.rerender(roster(["b"]));
+    await waitFor(() => expect(document.activeElement).toBe(button()));
+    expect(rows(view.container)).toEqual(["b", "a", "c"]);
+    fireEvent.click(button());
+    view.rerender(roster([]));
+    await waitFor(() => expect(document.activeElement).toBe(button()));
+    expect(rows(view.container)).toEqual(["a", "b", "c"]);
+  });
+
   it("lets the pin button take Enter without opening the agent", () => {
     const onSelect = vi.fn();
     const onTogglePinnedAgent = vi.fn();
@@ -251,6 +290,43 @@ describe("Roster pointer drag", () => {
     expect(view.getByTestId("sidebar-agent:a").getAttribute("data-drag-over")).toBe("after");
     fireEvent.pointerUp(window);
     expect(rows(view.container)).toEqual(["a", "c", "b"]);
+  });
+
+  it("preserves generated identity codes and serial numbers as the row narrows", () => {
+    const agents = [
+      agent("a", "Long-running reviewer 4e5f60"),
+      agent("b", "Quality assurance agent 1c276f"),
+      agent("c", "Overnight transfer worker #372112"),
+      agent("d", "Billing review"),
+    ];
+    const view = render(<Sidebar {...props} agents={agents} />);
+    const suffix = (id: string) => view.getByTestId("sidebar-agent:" + id)
+      .querySelector(".cc-numbered-name > :last-child")?.textContent?.trim();
+    expect(suffix("a")).toBe("4e5f60");
+    expect(suffix("b")).toBe("1c276f");
+    expect(suffix("c")).toBe("#372112");
+    expect(suffix("d")).toBeUndefined();
+    expect(view.getByTestId("sidebar-agent:a").querySelector(".agent__name")?.textContent).toBe(agents[0]!.label);
+  });
+
+  it("continues a worker branch through its descendants and stops before the next family", () => {
+    const agents = [
+      agent("p", "Planner"),
+      agent("w1", "Worker one", { labels: { spawned_by: "agent:p" } }),
+      agent("w2", "Worker two", { labels: { spawned_by: "agent:p" } }),
+      agent("g", "Grandchild", { labels: { spawned_by: "agent:w1" } }),
+      agent("q", "Queue"),
+    ];
+    const view = render(<Sidebar {...props} agents={agents} />);
+    const lines = (id: string) => Array.from(view.getByTestId("sidebar-agent:" + id).querySelectorAll(".agent__branch"))
+      .map(line => [line.getAttribute("data-level"), line.hasAttribute("data-start")]);
+    expect(lines("p")).toEqual([["0", true]]);
+    expect(lines("w1")).toEqual([["0", false], ["1", true]]);
+    expect(lines("g")).toEqual([["0", false]]);
+    expect(lines("w2")).toEqual([]);
+    expect(lines("q")).toEqual([]);
+    fireEvent.change(view.getByTestId("sidebar-search"), { target: { value: "Grandchild" } });
+    expect(lines("g")).toEqual([]);
   });
 
   it("shows no drop line over a row of another container and drops nothing there", () => {

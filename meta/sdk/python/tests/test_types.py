@@ -1,4 +1,8 @@
 """Tests for typed return models (from_dict)."""
+
+import json
+from pathlib import Path
+
 import pytest
 from meerkat_meta.types import (
     AgentMemoryForgetResult,
@@ -50,6 +54,7 @@ from meerkat_meta.types import (
     ReconcileResult,
     RichMemberSnapshot,
     RediscoverReport,
+    RetryingMember,
     RoutingResolution,
     RuntimeRouteResult,
     SendMessageResult,
@@ -78,6 +83,48 @@ class TestStatusResult:
         assert r.contract_version == "1.0"
         assert r.running is True
         assert r.loaded_modules == ["a", "b"]
+
+    def test_carries_the_members_whose_wake_is_being_retried(self):
+        r = StatusResult.from_dict(
+            {
+                "contract_version": "0.9.23",
+                "running": True,
+                "loaded_modules": [],
+                "retrying_members": [
+                    {"member_id": "team:a", "kind": "resume_gate_unavailable"},
+                    {"member_id": "team:b", "kind": "a_kind_of_a_later_gateway"},
+                ],
+            }
+        )
+        assert r.retrying_members == [
+            RetryingMember(member_id="team:a", kind="resume_gate_unavailable"),
+            RetryingMember(member_id="team:b", kind="a_kind_of_a_later_gateway"),
+        ]
+
+    def test_names_no_retrying_members_where_the_gateway_names_none(self):
+        base = {"contract_version": "0.9.22", "running": True}
+        assert StatusResult.from_dict(base).retrying_members == []
+        assert StatusResult.from_dict(base).retrying_members_error is None
+        assert (
+            StatusResult.from_dict({**base, "retrying_members": "team:a"}).retrying_members
+            == []
+        )
+
+    def test_a_list_the_gateway_could_not_read_is_unknown_and_not_empty(self):
+        base = {"contract_version": "0.9.23", "running": True}
+        unknown = StatusResult.from_dict(
+            {**base, "retrying_members_error": "the entries were not listed"}
+        )
+        assert unknown.retrying_members == []
+        assert unknown.retrying_members_error == "the entries were not listed"
+        # A status that says the list is unknown is not the status that names
+        # none.
+        assert unknown != StatusResult.from_dict(base)
+        # A value that is no text is not an error text.
+        assert (
+            StatusResult.from_dict({**base, "retrying_members_error": 7}).retrying_members_error
+            is None
+        )
 
 
 class TestCapabilitiesResult:
@@ -664,10 +711,57 @@ class TestRoutingResolution:
 
 
 class TestDeliveryResult:
-    def test_from_dict(self):
-        r = DeliveryResult.from_dict({"delivered": True, "delivery_id": "d-1"})
-        assert r.delivered is True
+    @pytest.mark.parametrize("status", ["sent", "failed", "unconfirmed"])
+    def test_from_dict(self, status):
+        raw = {
+            "delivery_id": "d-1",
+            "receipt_contract": "adapter_receipt_v1",
+            "status": status,
+            "attempts": [{"attempt": 1, "status": status, "backoff_ms": 0}],
+        }
+        r = DeliveryResult.from_dict(raw)
         assert r.delivery_id == "d-1"
+        assert r.receipt_contract == "adapter_receipt_v1"
+        assert r.status == r.attempts[0].status == status
+        history = DeliveryHistoryResult.from_dict(
+            {"deliveries": [raw, {**raw, "receipt_contract": None}]}
+        )
+        assert history.deliveries[0] == r
+        assert history.deliveries[1].receipt_contract is None
+        assert history.deliveries[1].status == "unconfirmed"
+
+    def test_released_gateway_synthesizes_success_even_without_retries(self):
+        path = Path(__file__).parents[2] / "fixtures" / "delivery-0.9.26.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        history = DeliveryHistoryResult.from_dict(data)
+        assert len(history.deliveries) == 3
+        for wire, parsed in zip(data["deliveries"], history.deliveries, strict=True):
+            assert wire["status"] == "sent"
+            assert parsed == DeliveryResult.from_dict(wire)
+            assert parsed.delivery_id == wire["delivery_id"]
+            assert parsed.status == "unconfirmed"
+            assert parsed.attempts == ()
+            assert parsed.receipt_contract is None
+
+    def test_unknown_contract_or_inconsistent_evidence_is_not_a_receipt(self):
+        attempt = {"attempt": 1, "status": "sent", "backoff_ms": 0}
+        valid = {
+            "status": "sent", "sink_adapter": "legacy",
+            "receipt_contract": "adapter_receipt_v1", "attempts": [attempt],
+        }
+        for change in (
+            {"receipt_contract": "adapter_receipt_v2"}, {"status": "future"},
+            {"status": "failed"}, {"attempts": [attempt, attempt]},
+            {"attempts": []}, {"attempts": [None]},
+            {"attempts": [{**attempt, "attempt": True}]},
+            {"attempts": [{**attempt, "backoff_ms": 1}]},
+        ):
+            result = DeliveryResult.from_dict({**valid, **change})
+            assert result.status == "unconfirmed"
+            assert result.receipt_contract is result.sink_adapter is None
+            assert result.attempts == ()
+        for raw in ({"delivered": True}, {"status": "future"}, {}):
+            assert DeliveryResult.from_dict(raw).status == "unconfirmed"
 
 
 class TestMemoryQueryResult:
@@ -771,7 +865,8 @@ class TestDeliveryHistoryResult:
         r = DeliveryHistoryResult.from_dict(
             {"deliveries": [{"delivery_id": "d1", "status": "sent"}]}
         )
-        assert r.deliveries == [{"delivery_id": "d1", "status": "sent"}]
+        assert r.deliveries[0].delivery_id == "d1"
+        assert r.deliveries[0].status == "unconfirmed"
 
 
 class TestGatingEvaluateResult:

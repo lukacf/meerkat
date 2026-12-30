@@ -19,6 +19,8 @@ use meerkat_core::skills_config::GitSkillRepoAuth;
 use meerkat_core::skills_config::HttpSkillRepoAuth;
 use meerkat_core::skills_config::{SkillRepoTransport, SkillsConfig};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::resource_declarations::SkillResourceDeclarations;
 use crate::source::composite::NamedSource;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::source::git::{GitRef, GitSkillAuth, GitSkillConfig, GitSkillSource};
@@ -118,6 +120,19 @@ impl SkillHostBoundary {
 /// one linked out of a Git checkout is not read. Stdio skill sources launch through the host's
 /// runner. Each refusal is logged; the embedded skills and every other
 /// source still load.
+///
+/// The skill resources the configuration declares (`[skills.resources]`)
+/// are applied to the filesystem sources built here: a configured
+/// `filesystem` repository and the project skills directory each take the
+/// declarations whose keys carry their source id, through the source's own
+/// constructors ([`FilesystemSkillSource::with_skill_resources`],
+/// [`FilesystemSkillSource::declare_shared_document`]). A declaration that
+/// cannot be applied (the source refuses it, or its key names no filesystem
+/// source composed here, a refused directory included) is logged by its
+/// configuration key and serves nothing; it fails no resolution and costs
+/// no other repository, skill or resource. A configuration that declares
+/// nothing builds the sources as before. On wasm32 no filesystem source is
+/// built and nothing is served.
 pub async fn resolve_repositories_with_roots_trusting(
     config: &SkillsConfig,
     context_root: Option<&Path>,
@@ -161,6 +176,9 @@ pub async fn resolve_repositories_with_roots_trusting(
             builtin_identity,
             SourceNode::Embedded(EmbeddedSkillSource::new()),
         )];
+        // What the configuration declares for the skill resource tools: each
+        // filesystem source below takes the declarations for its own skills.
+        let mut resources = SkillResourceDeclarations::of(&config.resources);
         for repo in &config.repositories {
             let source_identity = active_source_identity(&registry, &records, &repo.source_uuid)?;
             match &repo.transport {
@@ -179,14 +197,17 @@ pub async fn resolve_repositories_with_roots_trusting(
                     }
                     sources.push(NamedSource::new(
                         source_identity,
-                        SourceNode::Filesystem(judged_links(
-                            FilesystemSkillSource::new_with_identity(
-                                full_path,
-                                SkillScope::Project,
-                                repo.source_uuid.clone(),
-                                config.health_thresholds,
+                        SourceNode::Filesystem(resources.declare(
+                            &repo.source_uuid,
+                            judged_links(
+                                FilesystemSkillSource::new_with_identity(
+                                    full_path,
+                                    SkillScope::Project,
+                                    repo.source_uuid.clone(),
+                                    config.health_thresholds,
+                                ),
+                                host,
                             ),
-                            host,
                         )),
                     ));
                 }
@@ -325,18 +346,24 @@ pub async fn resolve_repositories_with_roots_trusting(
                     active_source_identity(&registry, &records, &SourceUuid::project_local())?;
                 sources.push(NamedSource::new(
                     project_identity,
-                    SourceNode::Filesystem(judged_links(
-                        FilesystemSkillSource::new_with_identity(
-                            default_project_skills,
-                            SkillScope::Project,
-                            SourceUuid::project_local(),
-                            config.health_thresholds,
+                    SourceNode::Filesystem(resources.declare(
+                        &SourceUuid::project_local(),
+                        judged_links(
+                            FilesystemSkillSource::new_with_identity(
+                                default_project_skills,
+                                SkillScope::Project,
+                                SourceUuid::project_local(),
+                                config.health_thresholds,
+                            ),
+                            host,
                         ),
-                        host,
                     )),
                 ));
             }
         }
+        // A declaration that reached no filesystem source is said in the
+        // log; it fails nothing.
+        resources.warn_unserved();
 
         Ok(Some(CompositeSkillSource::from_named_with_registry(
             sources, registry,

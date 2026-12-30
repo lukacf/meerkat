@@ -21,6 +21,15 @@ use uuid::Uuid;
 pub trait WorkGraphFlowHost: Send + Sync {
     fn workgraph_execution_bridge(&self) -> Option<meerkat::WorkExecutionBridge>;
 
+    /// Already loaded target, bound to this caller. A lookup must never
+    /// restore a suspended mob just to answer a question about its activity.
+    async fn loaded_workgraph_flow_observer(
+        &self,
+        _mob_id: &MobId,
+    ) -> Option<(WorkExecutionAuthority, crate::MobHandle)> {
+        None
+    }
+
     async fn acquire_workgraph_flow_custody(
         &self,
         binding_id: &WorkExecutionBindingId,
@@ -370,12 +379,147 @@ pub enum WorkGraphFlowBridgeError {
     },
 }
 
+// Reads must never launch, reconcile, repair a delivery or project evidence.
+// Even an accepted launch can be pending. Require an exact live runtime sample.
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl<H: WorkGraphFlowHost + ?Sized> meerkat::WorkRuntimeReader for WorkGraphFlowBridge<'_, H> {
+    async fn observe(
+        &self,
+        binding: &WorkExecutionBinding,
+    ) -> Option<meerkat::WorkRuntimeObservation> {
+        let service = self.host.workgraph_execution_bridge()?;
+        let (mob_id, _, _, _) = binding_target(binding).ok()?;
+        let (caller, handle) = self.host.loaded_workgraph_flow_observer(&mob_id).await?;
+        WorkGraphFlowObserver::new(&service, &handle, caller)
+            .observe(binding)
+            .await
+    }
+}
+
+/// Read an existing mob's live attempts through a caller-bound handle.
+/// The host supplies the authenticated caller and its scoped WorkGraph.
+/// The observer never resolves targets into new mobs or starts an actor.
+pub struct WorkGraphFlowObserver<'a> {
+    service: &'a meerkat::WorkGraphService,
+    handle: &'a crate::MobHandle,
+    caller: WorkExecutionAuthority,
+}
+
+impl<'a> WorkGraphFlowObserver<'a> {
+    pub fn new(
+        service: &'a meerkat::WorkGraphService,
+        handle: &'a crate::MobHandle,
+        caller: WorkExecutionAuthority,
+    ) -> Self {
+        Self {
+            service,
+            handle,
+            caller,
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl meerkat::WorkRuntimeReader for WorkGraphFlowObserver<'_> {
+    async fn observe(
+        &self,
+        binding: &WorkExecutionBinding,
+    ) -> Option<meerkat::WorkRuntimeObservation> {
+        let canonical = self
+            .service
+            .execution_binding(
+                Some(binding.work_ref.realm_id.clone()),
+                Some(binding.work_ref.namespace.clone()),
+                binding.binding_id.clone(),
+            )
+            .await
+            .ok()?;
+        if &canonical != binding
+            || !matches!(
+                WorkExecutionMachine::recover_effect(&canonical),
+                Ok(WorkExecutionLifecycleEffect::FlowLaunchAccepted { .. })
+            )
+        {
+            return None;
+        }
+        let (mob_id, _, run_id, _) = binding_target(&canonical).ok()?;
+        let handle = self.handle;
+        let caller = &self.caller;
+        let WorkExecutionTarget::MobFlow {
+            execution_authority,
+            ..
+        } = &canonical.target;
+        if handle.definition().id != mob_id
+            || (caller != &WorkExecutionAuthority::TargetOwner && caller != execution_authority)
+        {
+            return None;
+        }
+        handle
+            .admit_control_scope(crate::ControlScope::SendCommand)
+            .await
+            .ok()?;
+        let intent = delivery_intent(&canonical).ok()?;
+        let record = handle
+            .load_external_delivery(&intent.identity.idempotency_key)
+            .await
+            .ok()??;
+        if record.intent != intent
+            || !matches!(
+                record.phase,
+                MobExternalDeliveryPhase::Terminal {
+                    terminal: MobExternalDeliveryTerminal::Completed,
+                }
+            )
+        {
+            return None;
+        }
+        // The actor checks the task and the durable status in one read.
+        // Only Pending on that task is queued. The delivery alone says neither.
+        let run = handle.observed_live_flow(run_id).await.ok()??;
+        let sample = meerkat::WorkRunObservation::from_mob_flow(
+            &canonical,
+            run.mob_id.as_str(),
+            run.flow_id.as_str(),
+            &run.run_id.to_string(),
+            run.flow_definition_digest.as_deref(),
+            &run.activation_params,
+        )?;
+        match run.status {
+            MobRunStatus::Pending => Some(meerkat::WorkRuntimeObservation::Queued(sample)),
+            MobRunStatus::Running => Some(meerkat::WorkRuntimeObservation::Running(sample)),
+            MobRunStatus::Completed | MobRunStatus::Failed | MobRunStatus::Canceled => None,
+        }
+    }
+}
+
 impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
     /// Bind a WorkGraph item to one exact Flow run, durably record the binding
     /// before launch, and reconcile any immediately visible terminal outcome.
     pub async fn launch_workgraph_flow(
         &self,
         request: LaunchWorkGraphFlowRequest,
+    ) -> Result<WorkGraphFlowLaunchResult, WorkGraphFlowBridgeError> {
+        self.launch(request, None).await
+    }
+
+    /// Cite a ruling when binding an attempt. The host supplies the citation
+    /// separately from the launch request. It grants no execution authority.
+    /// On replay this method checks the supplied citation against the one
+    /// recorded at binding. It cannot add a citation to an existing attempt.
+    pub async fn launch_workgraph_flow_citing(
+        &self,
+        request: LaunchWorkGraphFlowRequest,
+        citation: meerkat::WorkExecutionCitation<'_>,
+    ) -> Result<WorkGraphFlowLaunchResult, WorkGraphFlowBridgeError> {
+        self.launch(request, Some(citation)).await
+    }
+
+    async fn launch(
+        &self,
+        request: LaunchWorkGraphFlowRequest,
+        citation: Option<meerkat::WorkExecutionCitation<'_>>,
     ) -> Result<WorkGraphFlowLaunchResult, WorkGraphFlowBridgeError> {
         let workgraph = self
             .host
@@ -440,6 +584,11 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
                     "execution binding {} was admitted under a different principal or Flow configuration",
                     existing.binding_id
                 )));
+            }
+            if let Some(citation) = citation {
+                workgraph
+                    .check_execution_citation(&existing, citation)
+                    .await?;
             }
             let reconciled = self.drive_work_execution(existing).await?;
             return Ok(WorkGraphFlowLaunchResult {
@@ -515,10 +664,19 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
             created_at: workgraph.store().get_store_time_utc().await?,
         };
 
-        let binding = workgraph
-            .bind_execution(candidate, request.expected_item_revision)
-            .await?
-            .binding;
+        let binding = match citation {
+            Some(citation) => {
+                workgraph
+                    .bind_execution_citing(candidate, request.expected_item_revision, citation)
+                    .await?
+            }
+            None => {
+                workgraph
+                    .bind_execution(candidate, request.expected_item_revision)
+                    .await?
+            }
+        }
+        .binding;
 
         let reconciled = self.drive_work_execution(binding).await?;
         Ok(WorkGraphFlowLaunchResult {

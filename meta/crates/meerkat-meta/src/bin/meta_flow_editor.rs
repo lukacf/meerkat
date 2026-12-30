@@ -47,12 +47,26 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
                  in front of this listener."
             );
         }
-        axum::serve(listener, flow_editor_router_with_host_deploy()).await?;
+        axum::serve(listener, served_app(true)).await?;
     } else {
         eprintln!("meta flow editor listening on http://{addr}/flow-editor");
-        axum::serve(listener, flow_editor_router()).await?;
+        axum::serve(listener, served_app(false)).await?;
     }
     Ok(())
+}
+
+/// The application this binary serves: the flow editor's routes, with host
+/// deploy when the operator allowed it, behind the walk every Meta listener
+/// puts in front of its routes: a request whose JSON body uses a key the
+/// JSON layer reserves for itself, or nests deeper than a value is kept, is
+/// refused before a route runs.
+fn served_app(allow_host_deploy: bool) -> axum::Router {
+    let routes = if allow_host_deploy {
+        flow_editor_router_with_host_deploy()
+    } else {
+        flow_editor_router()
+    };
+    meerkat_meta::reserved_json_keys::refusing_reserved_json_keys(routes)
 }
 
 struct ServerOptions {
@@ -99,4 +113,70 @@ fn env_flag(name: &str) -> bool {
         .ok()
         .map(|value| matches!(value.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::served_app;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    /// The application this binary serves refuses a request whose JSON body
+    /// uses a key that begins with `$serde_json::private::` before a route
+    /// runs, as every Meta listener does, with host deploy and without. The
+    /// request is answered as JSON-RPC under its own id, and a body that only
+    /// resembles such a key reaches its route.
+    #[tokio::test]
+    async fn the_served_flow_editor_refuses_a_json_body_with_a_reserved_key() {
+        async fn post(app: axum::Router, body: &str) -> (StatusCode, String) {
+            let response = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/flow-editor/rpc")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+
+        for allow_host_deploy in [false, true] {
+            let (status, said) = post(
+                served_app(allow_host_deploy),
+                r#"{"jsonrpc":"2.0","id":"edit-1","method":"flow_editor/validate","params":{"item":"private-notes","$serde_json::private::RawValue":"{}"}}"#,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+            let answer: serde_json::Value = serde_json::from_str(&said).expect("a JSON answer");
+            assert_eq!(answer["id"], "edit-1", "{said}");
+            assert_eq!(answer["error"]["code"], -32600, "{said}");
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{said}"
+            );
+            assert!(
+                !said.contains("private-notes") && !said.contains("RawValue"),
+                "{said}"
+            );
+
+            let (_status, said) = post(
+                served_app(allow_host_deploy),
+                r#"{"jsonrpc":"2.0","id":"edit-2","method":"flow_editor/validate","params":{"text":"$serde_json::private::RawValue","$serde_json":1}}"#,
+            )
+            .await;
+            assert!(
+                !said.contains("which is reserved"),
+                "a body that only resembles the key reaches its route: {said}"
+            );
+        }
+    }
 }

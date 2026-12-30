@@ -67,6 +67,42 @@ test("routes keep their channel and recipient, mark roster routes, and count mat
   assert.deepEqual(normalizeTopologyRoutes({ routes: "nope" }), []);
 });
 
+test("shared routes count each delivery once without rescanning the history per route", () => {
+  const routes = Array.from({ length: 520 }, (_, i) => ({
+    route_key: `review-${i}`, recipient: "review", sink: "email", target_module: "delivery",
+  }));
+  let reads = 0;
+  const deliveries = Array.from({ length: 5_200 }, (_, i) => ({
+    recipient: "review", sink: "email", target_module: "delivery", final_attempt_ms: i,
+    get status() { reads++; return i % 10 === 0 ? "failed" : "delivered"; },
+  }));
+  const result = normalizeTopologyRoutes(routes, deliveries);
+  assert.equal(reads, deliveries.length);
+  assert.equal(result.length, routes.length);
+  for (const route of result) assert.deepEqual(route.deliveries, { sent: 4_680, failed: 520, lastAtMs: 5_199 });
+});
+
+test("incomplete targets match, but different recipients and destinations stay separate", () => {
+  const email = { recipient: "ops", sink: "email", target_module: "notify" };
+  const result = normalizeTopologyRoutes([
+    { route_key: "all", recipient: "ops" },
+    { route_key: "email", ...email },
+    { route_key: "chat", ...email, sink: "chat" },
+  ], [
+    { ...email, status: "sent", first_attempt_ms: 5 },
+    { ...email, status: "pending", final_attempt_ms: 18 },
+    { ...email, target_module: "other", status: "delivery_failed", final_attempt_ms: 20 },
+    { ...email, sink: "chat", status: "dead_letter", final_attempt_ms: 9 },
+    { recipient: " ops ", status: "delivered", first_attempt_ms: 12 },
+    { recipient: "elsewhere", status: "failed", first_attempt_ms: 30 },
+  ]);
+  assert.deepEqual(result.map(route => route.deliveries), [
+    { sent: 2, failed: 2, lastAtMs: 20 },
+    { sent: 2, failed: 0, lastAtMs: 18 },
+    { sent: 1, failed: 1, lastAtMs: 12 },
+  ]);
+});
+
 test("lineage reads forks, spawns and side chats from member_spawned events", () => {
   const spawned = (cursor: number, identity: string, data: Record<string, unknown>) => ({
     cursor,

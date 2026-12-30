@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 
 import { copyTextToClipboard } from "../shared";
 import { cx } from "./cx";
+import { RangePager, pageRange } from "./page-controls";
 import { KeyValueList } from "./key-value";
 import { usePanelOptions } from "./panel";
 import { TechnicalId } from "./technical-id";
@@ -87,6 +88,8 @@ export function TechnicalDetails({
   testId?: string;
 }) {
   const options = usePanelOptions();
+  const [page, setPage] = useState(0);
+  const [expanded, setExpanded] = useState(false);
   const rows = (items ?? []).filter(present);
   if (!rows.length && !children) return null;
   const inlineMode = inline ?? options.showTechnicalIds;
@@ -96,10 +99,25 @@ export function TechnicalDetails({
       : typeof row.value === "number"
         ? String(row.value)
         : row.value;
+  // Many agents may be assigned to one item. Bound the number of
+  // copy buttons even when every panel shows technical IDs inline.
+  // Copy all always uses the complete record, including the other pages.
+  const range = pageRange(rows.length, 24, page);
+  const paged = range.total > 1;
+  const visible = paged ? rows.slice(range.start, range.end) : rows;
+  const showBody = !paged || expanded || open || inlineMode;
+  const copyText = showBody && copyAll && (!inlineMode || paged) ? technicalDetailsText(rows) : "";
+  const tools = (
+    <div className="cc-tech__tools">
+      <RangePager range={range} label="technical fields" onChange={setPage} />
+      {copyText.includes("\n") ? <CopyAll text={copyText} /> : null}
+    </div>
+  );
   if (inlineMode) {
     return (
       <div className={cx("cc-tech", "cc-tech--inline", className)} data-testid={testId}>
-        {rows.map((row, index) => (
+        {paged ? tools : null}
+        {visible.map((row, index) => (
           <span className="cc-tech__pair" key={`${row.label}:${index}`} data-testid={row.testId}>
             <span className="cc-tech__key">{row.label}</span>
             {renderValue(row)}
@@ -109,31 +127,28 @@ export function TechnicalDetails({
       </div>
     );
   }
-  const copyText = copyAll ? technicalDetailsText(rows) : "";
-  const copyRows = copyText ? copyText.split("\n").length : 0;
   return (
-    <details className={cx("cc-tech", className)} open={open} data-testid={testId}>
+    <details className={cx("cc-tech", className)} open={open} data-testid={testId}
+      onToggle={event => setExpanded(event.currentTarget.open)}>
       <summary className="cc-tech__summary">
         <span className="cc-tech__label">{summary}</span>
         {showCount && rows.length ? <span className="cc-tech__count">{` · ${rows.length}`}</span> : null}
       </summary>
-      <div className="cc-tech__body">
-        {copyRows >= 2 ? (
-          <div className="cc-tech__tools">
-            <CopyAll text={copyText} />
-          </div>
-        ) : null}
-        <KeyValueList
-          items={rows.map((row, index) => ({
-            // Labels repeat (one "Session ID" per binding): key by position too.
-            key: `${row.label}:${index}`,
-            label: row.label,
-            testId: row.testId,
-            value: renderValue(row),
-          }))}
-        />
-        {children}
-      </div>
+      {showBody ? (
+        <div className="cc-tech__body">
+          {paged || copyText.includes("\n") ? tools : null}
+          <KeyValueList
+            items={visible.map((row, index) => ({
+              // Labels repeat (one "Session ID" per binding): key by position too.
+              key: `${row.label}:${range.start + index}`,
+              label: row.label,
+              testId: row.testId,
+              value: renderValue(row),
+            }))}
+          />
+          {children}
+        </div>
+      ) : null}
     </details>
   );
 }

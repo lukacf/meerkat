@@ -10,10 +10,13 @@ more, and a later list writes none.
 A second row follows the notice to its end as a host would: with the id the
 notice names it reads the set (:meth:`MobHandle.gating_questions`; a set's
 ``pending_id`` is the decision's id) and answers it
-(:meth:`MobHandle.gating_answer`). The set then leaves the open sets and its
-decision is no longer open. Its launch names a roster (one long-term agent
-that is never sent anything): a gateway serves and lists the questions of
-its agents only for a launch with a roster.
+(:meth:`MobHandle.gating_answer`). Its first reply names a choice the first
+question does not have: the gateway refuses it with the answer named
+(:class:`DecisionFieldInvalidError`), the set is still listed as it was, and
+the corrected reply on the same ``pending_id`` is taken. The set then leaves
+the open sets and its decision is no longer open. Its launch names a roster
+(one long-term agent that is never sent anything): a gateway serves and
+lists the questions of its agents only for a launch with a roster.
 
 A row between the two pins what a launch WITHOUT a roster does with that
 same set, as the gateway is today: the notice still arrives, and it is
@@ -117,7 +120,7 @@ from typing import Any
 import pytest
 
 from meerkat_meta.builder import Meta
-from meerkat_meta.errors import RpcError
+from meerkat_meta.errors import DecisionFieldInvalidError, RpcError
 from meerkat_meta.identity_first_models import DurableAgentSpec
 from meerkat_meta.runtime import MetaRuntime
 from meerkat_meta.types import GatingQuestionAnswer
@@ -141,6 +144,9 @@ _ROSTER_AGENT = "held-question-row-agent"
 # refuses.
 _SEEDED_QUESTION = "q1"
 _SEEDED_CHOICE = "a"
+# A choice no question of the seeded set has: what the answering row names
+# in the reply the gateway refuses for that one answer.
+_NO_SUCH_CHOICE = "not-a-choice"
 
 # How long the row waits for an observation it expects.
 _WAIT_SECONDS = 30.0
@@ -525,6 +531,37 @@ async def test_the_host_reads_and_answers_the_question_set_its_notice_names(
         assert asked.questions, asked
         assert all(question.choices for question in asked.questions), asked
         assert asked.subject_digest == noticed["rendering_ref"], (asked, noticed)
+
+        # A reply at fault in one answer does not end the request: the
+        # gateway names the answer, the set is listed as it was, and the
+        # same pending id takes the corrected reply below.
+        first = asked.questions[0]
+        assert _NO_SUCH_CHOICE not in [choice.id for choice in first.choices], first
+        with pytest.raises(DecisionFieldInvalidError) as refused:
+            await _answered(
+                handle.gating_answer(
+                    asked.pending_id,
+                    approver_id=_ANSWERS_AS,
+                    presented_digest=asked.subject_digest,
+                    answers=[GatingQuestionAnswer.choice(first.id, _NO_SUCH_CHOICE)],
+                ),
+                "the refusal of a reply at fault in one answer (gating_answer)",
+                note,
+            )
+        assert refused.value.code == -32602, (refused.value.code, str(refused.value))
+        assert (refused.value.field, refused.value.question_id, refused.value.reason) == (
+            "answer",
+            first.id,
+            "unknown_choice",
+        ), (refused.value.data, str(refused.value))
+        after_refusal = await _answered(
+            handle.gating_questions(), "the open question sets after the refusal", note
+        )
+        assert [
+            (one.pending_id, one.subject_digest)
+            for one in after_refusal
+            if one.pending_id == asked.pending_id
+        ] == [(asked.pending_id, asked.subject_digest)], after_refusal
 
         # The host answers every question with its first choice, as the set
         # it read offers them.

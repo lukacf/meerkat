@@ -27,6 +27,9 @@ mod cross_host_live_member;
 #[path = "e2e_fast/durable_in_turn_steer.rs"]
 mod durable_in_turn_steer;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "e2e_fast/host_created_mob_places_member.rs"]
+mod host_created_mob_places_member;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "e2e_fast/mixed_temporary_council.rs"]
 mod mixed_temporary_council;
 #[cfg(not(target_arch = "wasm32"))]

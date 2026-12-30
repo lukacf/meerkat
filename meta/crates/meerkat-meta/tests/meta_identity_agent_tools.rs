@@ -2021,6 +2021,7 @@ fn every_schema_names_the_wire_request_without_the_host_plane() {
     let digest = sha("spec");
 
     let mut agent = AgentSpec::new("scout", WORKER);
+    agent.presentation_group = Some("Research".to_owned());
     agent.display_name = Some("Scout".to_owned());
     agent.instructions = vec!["brief".to_owned()];
     agent.context = Some(json!({}));
@@ -2050,6 +2051,7 @@ fn every_schema_names_the_wire_request_without_the_host_plane() {
     );
 
     let mut set = AgentSet::default();
+    set.presentation_group = Some("Review".to_owned());
     set.display_name = Some("Scout".to_owned());
     set.instructions = Some(vec!["brief".to_owned()]);
     set.context = Some(json!({}));
@@ -2071,9 +2073,12 @@ fn every_schema_names_the_wire_request_without_the_host_plane() {
         member_names(&update),
         "identity_update"
     );
+    // Setting and clearing the section are mutually exclusive.
+    let mut clear = AgentSet::default();
+    clear.clear_presentation_group = true;
     assert_eq!(
         &property_names(&schema["properties"]["set"]) | &host_sets,
-        member_names(&set),
+        &member_names(&set) | &member_names(&clear),
         "the set of identity_update"
     );
     assert!(
@@ -2155,7 +2160,7 @@ fn the_descriptions_say_what_a_model_must_know() {
         "You are recorded as who asked for it. You do not own it, it does not report to you, \
          and it is not limited to your tools.",
         "a `profile` of the mob, which gives its model, tools and skills",
-        "nothing is wired to you unless you list your own name",
+        "An empty list does not guarantee isolation",
         "a kickoff with no requester",
         "That turn has the same tools as any other turn of the agent.",
         "A create with a first message answers once the new agent's session exists; the first \
@@ -2343,7 +2348,7 @@ fn the_descriptions_say_what_a_model_must_know() {
     for (tool, own) in follows_schedules {
         for sentence in [
             own,
-            "The first `done` answer says how they stand in `agents[0].schedules`: `effect` and \
+            "Each `done` answer that checks schedules reports that attempt in `agents[0].schedules`: `effect` and \
              `count` (how many), never which schedules they are.",
             "`incomplete: true` there means one could not be read or changed yet: the identical \
              call with the same `request_id` follows the rest.",
@@ -2503,6 +2508,28 @@ async fn an_agent_creates_changes_archives_and_removes_an_agent_under_the_hosts_
         "the policy allows the worker profile"
     );
     assert_eq!(verdict_of(MAKER), "not_allowed", "and no other");
+    // The profile the rules refuse says why, and the answer says who asks:
+    // no rule covers a create of an agent of that profile by this agent,
+    // and the rules read the caller as an agent, by its kind alone.
+    let maker = directory.content["profiles"]
+        .as_array()
+        .expect("the profiles")
+        .iter()
+        .find(|entry| entry["profile"] == MAKER)
+        .cloned()
+        .unwrap_or_else(|| panic!("{MAKER} is in the directory: {}", directory.content));
+    assert_eq!(
+        maker,
+        json!({"profile": MAKER, "verdict": "not_allowed", "cause": "no_rule"}),
+        "{}",
+        directory.content
+    );
+    assert_eq!(
+        directory.content["requester"],
+        json!({"kind": "agent"}),
+        "{}",
+        directory.content
+    );
 
     // Create: the agent exists, dormant, with nothing built.
     let created = rig
@@ -3325,7 +3352,8 @@ async fn identity_get_reads_one_agent_and_answers_unknown_for_a_name_it_is_not_s
 /// A launch's schedules as its host gives them to the family: two schedules
 /// target the agent, whoever wrote them, and each change of the agent takes
 /// both with it.
-struct TwoSchedules;
+#[derive(Default)]
+struct TwoSchedules(std::sync::atomic::AtomicUsize);
 
 impl TwoSchedules {
     fn both(effect: ScheduleEffect) -> SchedulesFollowed {
@@ -3348,6 +3376,15 @@ impl AgentSchedules for TwoSchedules {
         _agent: &str,
         effect: ScheduleEffect,
     ) -> SchedulesFollowed {
+        // The middle attempt of each operation fails partway through.
+        // Its caller must see that, even after an earlier complete pass.
+        if self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 3 == 1 {
+            return SchedulesFollowed::new(
+                effect,
+                vec![ScheduleRef::new("sched-nightly", None)],
+                true,
+            );
+        }
         Self::both(effect)
     }
 
@@ -3374,7 +3411,7 @@ async fn an_agent_is_told_what_became_of_an_agents_schedules_not_which() {
     assert!(
         rig.runtime.attach_identity_policy(
             policy(),
-            IdentityFamilyOptions::new().with_schedules(Arc::new(TwoSchedules)),
+            IdentityFamilyOptions::new().with_schedules(Arc::new(TwoSchedules::default())),
         ),
         "the launch attaches its identity policy and its schedules"
     );
@@ -3391,13 +3428,16 @@ async fn an_agent_is_told_what_became_of_an_agents_schedules_not_which() {
         .as_str()
         .expect("a spec digest")
         .to_owned();
-    let one = json!({"name": "scout", "expected_spec_digest": digest});
-
     for (tool, effect) in [
         (IDENTITY_ARCHIVE, "paused"),
         (IDENTITY_UNARCHIVE, "resumed"),
         (IDENTITY_REMOVE, "ended"),
     ] {
+        let one = json!({
+            "name": "scout",
+            "expected_spec_digest": digest,
+            "request_id": format!("schedules-{effect}"),
+        });
         let answer = rig
             .tool(LEAD, &format!("schedules-{tool}"), tool, one.clone())
             .await;
@@ -3411,6 +3451,20 @@ async fn an_agent_is_told_what_became_of_an_agents_schedules_not_which() {
             json!({"effect": effect, "count": 2}),
             "{tool} tells an agent the effect and the count, and no list: {}",
             answer.content
+        );
+        let retry = rig
+            .tool(LEAD, &format!("retry-{effect}"), tool, one.clone())
+            .await;
+        assert_eq!(
+            retry.content["agents"][0]["schedules"],
+            json!({"effect": effect, "count": 1, "incomplete": true}),
+            "{tool} reports the new partial result"
+        );
+        let settled = rig.tool(LEAD, &format!("settle-{effect}"), tool, one).await;
+        assert_eq!(
+            settled.content["agents"][0]["schedules"],
+            json!({"effect": effect, "count": 2}),
+            "{tool} reports convergence"
         );
         let said = answer.content.to_string();
         for hidden in [

@@ -36,6 +36,11 @@ pub enum RuntimeDriverError {
     #[error("Runtime not ready: {state}")]
     NotReady { state: RuntimeState },
 
+    /// The owner committed an edit to this session's build. The input was
+    /// not admitted. Retry on the successor registration.
+    #[error("session build update pending: the current registration must finish first")]
+    BuildReleasePending { state: RuntimeState },
+
     /// The runtime was never registered / does not exist.
     ///
     /// Distinct from [`RuntimeDriverError::Destroyed`] and
@@ -162,6 +167,22 @@ pub enum RuntimeDriverError {
     RecoveryRepairBlocked {
         evidence_digest: Option<String>,
         reason: String,
+    },
+
+    /// A reload that was asked to keep one operation cannot keep it
+    /// ([`crate::MeerkatMachine::recover_or_discard_reload_required_registration_with_operation_if_current`]
+    /// and the reload entries that take the same request). `refusal` says
+    /// why. No successor registration was published, nothing of the
+    /// registration the reload would have replaced was written once the
+    /// store refused its handle, and the registration still waits for a
+    /// reload. Not retryable as asked: the same request answers the same.
+    /// What changes the answer is the operation's owner asking for the
+    /// reload without that operation, or disposing of the registration.
+    #[error("the reload of session {session_id} cannot keep operation {operation_id}: {refusal}")]
+    ReloadOperationNotKept {
+        session_id: meerkat_core::SessionId,
+        operation_id: meerkat_core::ops_lifecycle::OperationId,
+        refusal: crate::ops_lifecycle::ReloadOperationRefusal,
     },
 
     /// An input's terminal is not readable yet: its session's durability
@@ -540,7 +561,8 @@ pub trait RuntimeControlPlane: Send + Sync {
     /// Recycle a runtime (reset driver and recover state).
     ///
     /// Refused while the runtime holds a run marked resumable: resume that
-    /// run, release it (`MeerkatMachine::release_resumable_run`) or settle it
+    /// run, release it (`MeerkatMachine::release_resumable_run`, which a run
+    /// whose tail holds committed work refuses) or settle it
     /// (`MeerkatMachine::settle_retained_run`) first. A stop of the session
     /// is not that: it leaves the runtime stopped, where no recycle is
     /// taken. The refusal is [`RuntimeControlPlaneError::Internal`] with a

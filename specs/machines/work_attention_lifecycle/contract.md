@@ -30,6 +30,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ClassifyAttentionEligibility`(now_utc_ms: u64)
 - `ClassifyAttentionAuthority`(mode: WorkAttentionMode, delegated_authority: AttentionDelegatedAuthority)
 - `ClassifyAttentionWeighing`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, claim_held_elsewhere: Bool, turn_starts_enabled: Bool, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
+- `ObserveDependencyReady`(expected_revision: u64, item_revision: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool, continuity_carried: Bool, turn_starts_enabled: Bool, pursues: Bool, still_ready: Bool, latest_sequence: u64, covered_sequence: u64, started_sequence: u64)
+- `RestoreUnadmittedDependency`(started_revision: u64, recorded_own_revision: u64, observed_item_revision: u64, starts: u64, prior: AttentionWeighingRecord, captured_sequence: u64, covered_sequence: u64, latest_sequence: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool, continuity_carried: Bool)
 - `MarkAttentionUnweighed`(expected_revision: u64, item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool, written_by: AttentionWriteAttribution, writer_is_the_bindings_target: Bool)
 - `WeighAttentionPursuerWrite`(expected_revision: u64, item_revision: u64, written_item_revision: u64, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
 - `BindAttentionClaim`(item_revision: u64, claimed_at_utc_ms: u64, lease_expires_at_utc_ms: u64, now_utc_ms: u64, continuity_carried: Bool, record_epoch: u64, ledger_epoch: u64, record_names_binding: Bool)
@@ -693,6 +695,110 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `no_record`
   - `an_earlier_start_is_unresolved`
   - `names_a_real_revision`
+- Emits: `AttentionWeighingRecorded`
+- To: `Stopped`
+
+### `ReconsiderReleasedDependency`
+- From: `Active`
+- On: `ObserveDependencyReady`(expected_revision, item_revision, record_epoch, ledger_epoch, record_names_binding, continuity_carried, turn_starts_enabled, pursues, still_ready, latest_sequence, covered_sequence, started_sequence)
+- Guards:
+  - `revision_current`
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `continuity_carried`
+  - `turn_starts_enabled`
+  - `pursuing`
+  - `dependency_still_released`
+  - `new_close`
+  - `no_start_outstanding`
+  - `settled_record`
+  - `same_revision`
+  - `no_unresolved_end`
+  - `no_unweighed_write`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `RestoreReleasedDependencyActive`
+- From: `Active`
+- On: `RestoreUnadmittedDependency`(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `continuity_carried`
+  - `after_withdrawal`
+  - `same_attempt`
+  - `settled_before_start`
+  - `real_revision`
+  - `not_ahead_of_item`
+  - `own_writes_follow_start`
+  - `own_writes_not_ahead_of_item`
+  - `uncovered_at_start`
+  - `captured_in_ledger`
+  - `no_unresolved_end`
+  - `no_unweighed_write`
+- Emits: `AttentionWeighingRecorded`
+- To: `Active`
+
+### `RestoreReleasedDependencyPaused`
+- From: `Paused`
+- On: `RestoreUnadmittedDependency`(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `continuity_carried`
+  - `after_withdrawal`
+  - `same_attempt`
+  - `settled_before_start`
+  - `real_revision`
+  - `not_ahead_of_item`
+  - `own_writes_follow_start`
+  - `own_writes_not_ahead_of_item`
+  - `uncovered_at_start`
+  - `captured_in_ledger`
+  - `no_unresolved_end`
+  - `no_unweighed_write`
+- Emits: `AttentionWeighingRecorded`
+- To: `Paused`
+
+### `RestoreReleasedDependencySuperseded`
+- From: `Superseded`
+- On: `RestoreUnadmittedDependency`(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `continuity_carried`
+  - `after_withdrawal`
+  - `same_attempt`
+  - `settled_before_start`
+  - `real_revision`
+  - `not_ahead_of_item`
+  - `own_writes_follow_start`
+  - `own_writes_not_ahead_of_item`
+  - `uncovered_at_start`
+  - `captured_in_ledger`
+  - `no_unresolved_end`
+  - `no_unweighed_write`
+- Emits: `AttentionWeighingRecorded`
+- To: `Superseded`
+
+### `RestoreReleasedDependencyStopped`
+- From: `Stopped`
+- On: `RestoreUnadmittedDependency`(started_revision, recorded_own_revision, observed_item_revision, starts, prior, captured_sequence, covered_sequence, latest_sequence, record_epoch, ledger_epoch, record_names_binding, continuity_carried)
+- Guards:
+  - `record_epoch_current`
+  - `record_names_this_binding`
+  - `continuity_carried`
+  - `after_withdrawal`
+  - `same_attempt`
+  - `settled_before_start`
+  - `real_revision`
+  - `not_ahead_of_item`
+  - `own_writes_follow_start`
+  - `own_writes_not_ahead_of_item`
+  - `uncovered_at_start`
+  - `captured_in_ledger`
+  - `no_unresolved_end`
+  - `no_unweighed_write`
 - Emits: `AttentionWeighingRecorded`
 - To: `Stopped`
 

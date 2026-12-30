@@ -174,9 +174,12 @@ pub(crate) fn dispatch_runtime_input_error(
     error: &RuntimeDriverError,
 ) {
     let reason = match error {
-        RuntimeDriverError::NotReady { state } => HookRuntimeInputRejection::NotReady {
-            state: (*state).into(),
-        },
+        RuntimeDriverError::NotReady { state }
+        | RuntimeDriverError::BuildReleasePending { state } => {
+            HookRuntimeInputRejection::NotReady {
+                state: (*state).into(),
+            }
+        }
         RuntimeDriverError::Destroyed => HookRuntimeInputRejection::NotReady {
             state: HookRuntimeState::Destroyed,
         },

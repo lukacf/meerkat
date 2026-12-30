@@ -13,7 +13,7 @@
 // be left out, so a listed test that is still selected, or that its binary no
 // longer has, fails the row too.
 //
-// usage: ci-verify-row-binaries.mjs <nextest-list.json> [--partition count:K/N] <binary-id>...
+// usage: ci-verify-row-binaries.mjs <nextest-list.json> [--partition count:K/N | --empty-units] <binary-id>...
 //   <nextest-list.json> is `cargo nextest list ... --message-format json`
 //   output; a binary id is nextest's (`package` for a lib, `package::test`).
 //   --partition names the row's own `--partition`: its tests outside that
@@ -21,13 +21,15 @@
 //   check requires all of, so only they may be left out here.
 
 import { readFileSync } from "node:fs";
-import { HOSTED_RUNNER_EXCLUDED_TESTS } from "./ci-cargo-lanes.mjs";
+import { HOSTED_RUNNER_EXCLUDED_TESTS, LIVE_ROUNDTRIP, emptyUnitBinaries } from "./ci-cargo-lanes.mjs";
 
 function main() {
   const args = process.argv.slice(2);
   const listPath = args.shift();
+  const units = args[0] === "--empty-units";
+  if (units) args.shift();
   let partition = null;
-  if (args[0] === "--partition") {
+  if (!units && args[0] === "--partition") {
     args.shift();
     partition = args.shift() ?? "";
     if (!/^count:[1-9][0-9]*\/[1-9][0-9]*$/.test(partition)) {
@@ -36,7 +38,7 @@ function main() {
   }
   const expected = args;
   if (!listPath || expected.length === 0) {
-    throw new Error("usage: ci-verify-row-binaries.mjs <nextest-list.json> [--partition count:K/N] <binary-id>...");
+    throw new Error("usage: ci-verify-row-binaries.mjs <nextest-list.json> [--partition count:K/N | --empty-units] <binary-id>...");
   }
   const list = JSON.parse(readFileSync(listPath, "utf8"));
   const suites = list["rust-suites"];
@@ -50,6 +52,7 @@ function main() {
   let excluded = 0;
   for (const [id, suite] of Object.entries(suites)) {
     if (!wanted.has(id)) {
+      if (units) problems.push("unexpected unit binary " + id);
       const selected = Object.entries(suite.testcases ?? {}).filter(([, testCase]) => testCase["filter-match"]?.status === "matches");
       if (selected.length > 0) {
         problems.push(`nextest selects ${selected.length} test(s) of ${id}, which the row does not name`);
@@ -58,6 +61,10 @@ function main() {
     }
     if (suite.status !== "listed") {
       problems.push(`${id} was not listed (status ${suite.status ?? "missing"})`);
+      continue;
+    }
+    if (!suite.testcases || typeof suite.testcases !== "object" || Array.isArray(suite.testcases)) {
+      problems.push(`${id} has no testcase inventory`);
       continue;
     }
     const out = planned.get(id) ?? new Set();
@@ -92,10 +99,26 @@ function main() {
   for (const id of wanted) {
     if (!Object.hasOwn(suites, id)) problems.push(`nextest did not list ${id}`);
   }
-  if (partition !== null && matched === 0) problems.push(`partition ${partition} selects no test of the row's binaries`);
+  if (units && matched !== 0) problems.push("unit inventory contradicts the empty run");
+  if (matched === 0) {
+    if (partition !== null) {
+      problems.push(`partition ${partition} selects no test of the row's binaries`);
+    } else if (!units && expected.length === 1 && expected[0] === LIVE_ROUNDTRIP) {
+      const cases = suites[LIVE_ROUNDTRIP]?.testcases ?? {};
+      const live = ["live_embedded_min_roundtrip", "live_runtime_backed_min_roundtrip"];
+      if (ignored !== live.length || !live.every((name) => cases[name]?.["filter-match"]?.reason === "ignored")) {
+        problems.push("expected exactly the two ignored live roundtrip tests");
+      }
+    } else if (!emptyUnitBinaries(expected) || ignored || excluded) {
+      problems.push(`unexpected empty selection for ${expected.join(" ")}`);
+    }
+  }
   if (problems.length > 0) {
     for (const problem of problems) process.stderr.write(`::error::${problem}\n`);
     process.exit(1);
+  }
+  if (matched === 0) {
+    process.stdout.write(`::notice::0 selected by plan (${ignored} ignored): ${expected.join(" ")}\n`);
   }
   process.stdout.write(
     `row binaries verified: ${wanted.size} listed as planned, ${matched} tests selected, ${ignored} ignored` +

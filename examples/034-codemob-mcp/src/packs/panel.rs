@@ -42,19 +42,19 @@ impl Pack for PanelPack {
                 "moderator",
                 "moderator-skill",
                 "Neutral moderator — keeps discussion productive",
-                resolve_model(overrides, "moderator", "claude-opus-5-5"),
+                resolve_model(overrides, "moderator", "claude-opus-5-6"),
             ),
             (
                 "purist",
                 "purist-skill",
                 "Architecture purist — demands clean design",
-                resolve_model(overrides, "purist", "gemini-4-argon"),
+                resolve_model(overrides, "purist", "gemini-4-carbon"),
             ),
             (
                 "pragmatist",
                 "pragmatist-skill",
                 "Pragmatist — ship it and iterate",
-                resolve_model(overrides, "pragmatist", "gpt-6.2-astra"),
+                resolve_model(overrides, "pragmatist", "gpt-6.3-astra"),
             ),
             (
                 "skeptic",
@@ -66,7 +66,7 @@ impl Pack for PanelPack {
                 "veteran",
                 "veteran-skill",
                 "Industry veteran — 20 years of war stories",
-                resolve_model(overrides, "veteran", "claude-sonnet-5-5"),
+                resolve_model(overrides, "veteran", "claude-sonnet-5-6"),
             ),
         ];
 

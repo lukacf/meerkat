@@ -3,7 +3,7 @@ import limits from "../launchkit/blueprint-limits.json" with { type: "json" };
 export const PLANNING_LIMITS = Object.freeze(limits);
 export const DEFAULT_MODELS = {
   openai: "gpt-6.1-sol",
-  anthropic: "claude-sonnet-4-6",
+  anthropic: "claude-opus-5-6",
   gemini: "gemini-3.1-pro-preview",
 };
 export const DRAFT_KEY = "mobkit-launch-blueprint-v2";
@@ -19,10 +19,13 @@ export function slugify(value) {
     .slice(0, 36);
   return /^[a-z]/.test(safe) ? safe || "my-mob" : `mob-${safe || "project"}`;
 }
+function memberIdentity(agent, index, instances = agent.instances) {
+  return `${agent.id}:${agent.members?.[index]?.key || (instances === 1 ? "main" : index + 1)}`;
+}
 export function identities(blueprint) {
   return blueprint.agent_classes.flatMap((c) =>
     Array.from({ length: c.instances }, (_, i) => ({
-      id: `${c.id}:${c.members?.[i]?.key || (c.instances === 1 ? "main" : i + 1)}`,
+      id: memberIdentity(c, i),
       classId: c.id,
       name: c.members?.[i]?.name || (c.instances === 1 ? c.name : `${c.name} ${i + 1}`),
       role: c.description,
@@ -89,7 +92,11 @@ export function canResizeClass(blueprint, classId, count) {
   const agent = blueprint.agent_classes.find((item) => item.id === classId);
   if (!agent || !Number.isInteger(count) || count < 0) return false;
   const target = Math.min(classInstanceLimit(blueprint, classId), count);
-  const currentIds = identities(blueprint).filter((item) => item.classId === classId).map((item) => item.id);
+  const currentIds = Array.from({ length: agent.instances }, (_, i) => memberIdentity(agent, i));
+  // A single unnamed member becomes :1 when the class grows. Never
+  // transfer a declaration to another identity during a topology rewrite.
+  if (blueprint.requirements && currentIds.some((id, i) =>
+    Object.hasOwn(blueprint.requirements, id) && (i >= target || memberIdentity(agent, i, target) !== id))) return false;
   if (target === 0 || (agent.members?.length && target < agent.instances)) {
     const removed = new Set(currentIds.slice(target));
     if (removed.has(blueprint.topology.entrypoint)
@@ -147,8 +154,11 @@ export function dedupeEdges(edges) {
     return true;
   });
 }
+export function classHasRequirements(blueprint, classId) {
+  return Object.keys(blueprint.requirements || {}).some((id) => id.startsWith(`${classId}:`));
+}
 export function removeClass(blueprint, classId) {
-  if (blueprint.agent_classes.length === 1
+  if (blueprint.agent_classes.length === 1 || classHasRequirements(blueprint, classId)
       || !blueprint.agent_classes.some((item) => item.id !== classId && item.instances > 0)) return clone(blueprint);
   const next = clone(blueprint);
   next.agent_classes = next.agent_classes.filter((c) => c.id !== classId);
@@ -230,6 +240,7 @@ export function blueprintDiff(before, after) {
   }
   for (const c of original.values()) rows.push(`Remove ${c.name}`);
   compare("Tool connections", before.connections, after.connections);
+  compare("Capability requirements", before.requirements, after.requirements);
   compare("Communication topology", before.topology, after.topology);
   compare("Workflows", before.flows, after.flows);
   compare("Knowledge base", before.knowledge, after.knowledge);
@@ -279,9 +290,34 @@ export function request(url, options = {}) {
 export function requestBlob(url, options = {}) {
   return requestBody(url, options, response => response.blob());
 }
+// The launcher can stop this server. Keep the quit control disabled until
+// every submitted change has finished, including response decoding.
+let writes = 0;
+const observers = new Set();
+export const changesPending = () => writes > 0;
+export function watchChanges(listener) {
+  observers.add(listener);
+  return () => observers.delete(listener);
+}
+function trackWrite(delta) {
+  writes += delta;
+  for (const listener of observers) listener();
+}
+const writesData = options => !["GET", "HEAD"].includes(String(options?.method ?? "GET").toUpperCase());
+
+// Some panels need the raw response to interpret protocol-specific failures.
+export async function trackedFetch(url, options) {
+  if (!writesData(options)) return fetch(url, options);
+  trackWrite(1);
+  try { return await fetch(url, options); }
+  finally { trackWrite(-1); }
+}
+
 async function requestBody(url, options, decode) {
   // Reads may opt into a deadline. Mutating requests retain their normal lifecycle.
-  const { timeoutMs, stillCurrent, ...fetchOptions } = options;
+  // Preserve uploaded files and editor text verbatim so the server can
+  // reject duplicate JSON keys before converting a document to an object.
+  const { timeoutMs, stillCurrent, jsonSource, ...fetchOptions } = options;
   const timed = Number.isFinite(timeoutMs) && timeoutMs > 0;
   const controller = timed ? new AbortController() : null;
   const signal = fetchOptions.signal;
@@ -302,12 +338,12 @@ async function requestBody(url, options, decode) {
   const read = async () => {
     const result = await fetch(
       url,
-      fetchOptions.body
+      jsonSource !== undefined || fetchOptions.body
         ? {
             ...fetchOptions,
             ...(controller ? { signal: controller.signal } : {}),
             headers: { "Content-Type": "application/json", ...fetchOptions.headers },
-            body: JSON.stringify(fetchOptions.body),
+            body: jsonSource ?? JSON.stringify(fetchOptions.body),
           }
         : controller ? { ...fetchOptions, signal: controller.signal } : fetchOptions,
     );
@@ -335,9 +371,12 @@ async function requestBody(url, options, decode) {
     }
     return decode(result);
   };
+  const writing = writesData(options);
+  if (writing) trackWrite(1);
   try {
     return await (deadline ? Promise.race([read(), deadline]) : read());
   } finally {
+    if (writing) trackWrite(-1);
     clearTimeout(timer);
     if (controller && signal) signal.removeEventListener("abort", forwardAbort);
   }

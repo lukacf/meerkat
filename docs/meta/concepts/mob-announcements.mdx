@@ -4,7 +4,7 @@ description: "Announce a development to a mob and deliver it, in bounded batches
 icon: "bullhorn"
 ---
 
-*Mirrored from Meerkat Meta main at [b4deac11b6cb](https://github.com/lukacf/meerkat/commit/b4deac11b6cb9a7c851b42464e40d9e86f8b8c67) on 2026-12-08; Meta version 0.9.21 at that commit.*
+*Mirrored from Meerkat Meta main at [1404cbceca73](https://github.com/lukacf/meerkat/commit/1404cbceca73dc686921e5fed831edb9a54597f1) on 2026-12-29; Meta version 0.9.40 at that commit.*
 
 Mob announcements carry developments to the members that asked for them. The
 host, or a member through its tools, announces a development to a mob. Every
@@ -82,6 +82,13 @@ A subscriber can be:
   contact directory files that mob with a pinned key and this gateway holds a
   signing key.
 
+**Private members and side chats.** An owner with the required Console
+access can subscribe a private member that the announcement service
+serves. Ownership alone does not make a member eligible. In the gateway's
+own mob, `meta/fork_member` creates a side chat, not a registered identity.
+Using that unregistered alias in `meta/mob_announcements/subscriptions/put`
+can return `unknown_member` even to the person who opened the chat.
+
 Members announce and subscribe for themselves through the `mob_announcements`
 tool bundle (`mob_announce` and `mob_subscription`) when their profile lists
 it in `tools.rust_bundles`. A member of a mob a member created gets them only
@@ -99,13 +106,20 @@ within per-member limits.
 - A lost acknowledgment is reconciled from the native status, without a second
   submission. A batch is submitted again only after a signed answer that
   nothing was committed.
-- A delivery stranded on a retired incarnation moves to a successor batch that
-  names its predecessor.
+- The batch, the items it carries and any successor change in one transaction.
+  An admission, refusal or stranding for a committed delivery must name both
+  its delivery ID and its submission digest. Conflicting evidence blocks the
+  batch and its items. It cannot mark them delivered or start a successor.
+- If the committed delivery is stranded on a retired incarnation and a
+  subscription still needs it, a single successor takes over. Its predecessor
+  no longer owns the outstanding items. A withdrawal before the transfer
+  commits can prevent the handoff.
 - What waited past the retention window for a delivery that never started
   expires, and the member's next batch reports it as a gap. A batch whose
   outcome, or whose admission, was never confirmed settles without being
   submitted again, and the next batch reports its announcements as not
-  confirmed.
+  confirmed. Late evidence stays on the original batch. It cannot reopen it,
+  report the gaps twice or move the time from which retention is measured.
 - Reading a batch shows the native status and the admitted input's runtime
   state. Admission is not processing: the input's state says what the
   runtime did with it.
@@ -125,6 +139,32 @@ within per-member limits.
   have happened, at most twice per item; the hold policy keeps them for an
   operator instead.
 - An operator redelivers or dismisses what a batch holds.
+
+### Reading an admitted turn
+
+Core owns the turn outcome. The announcement handling machine uses its
+receipt and terminal evidence to decide whether to read again, follow a
+local input that absorbed this one, or record the result. It can follow
+up to four local hops. A peer lookup stays on the original batch.
+Unrecognized terminal evidence cannot certify success.
+
+Rust hosts implementing `NativeDelivery::input` return an `InputReading`.
+Pass the report from Core's `input_terminal_receipt_observation` to
+`InputReading::from_runtime`. One read distinguishes a pending receipt,
+a finalized one and an input that ended without one. Results and callback
+bodies stay out of the observation. The peer adapter
+`InputReading::from_peer` also accepts both older callback tags. Current
+senders report `callback_pending` for one or more callbacks.
+
+A peer proves an end without a receipt by providing a typed
+`terminal_outcome` and an explicit `null` completion. A phase alone
+cannot settle a batch. Meta asks again until the retention deadline
+and reports `unknown` if the answer is still incomplete.
+
+In `record_handling`, call
+`BatchHandling::decide` on the current record in the item transaction.
+Only its callback can obtain the item decisions. A duplicate final
+read makes no changes. A failed item write rolls back the entire read.
 
 ## When a subscription ends
 
@@ -264,6 +304,51 @@ member: a role template. Each member with the role gets its own child
 subscription at the first announcement the template matches, so members
 spawned later are covered, and a member that loses the role stops
 capturing at once and still receives what it was owed.
+
+### Registration changes
+
+Subscriptions, role templates and sources use the same registration
+machine for lifecycle changes. Each store transaction begins at the
+record it read. A stale change cannot install a new revision. A repeated
+pause does no work. Resuming a template wakes only the children it paused.
+Changing a child’s selector and delivery settings together advances the
+revision once and moves the frontier only when the selector changes.
+
+A role template controls only the subscriptions it installed. An
+independent subscription can already occupy the proposed child ID, even
+for the same member. The proposal stays pending and the independent
+subscription keeps capturing under its own selector. Pausing, resuming,
+replacing or cancelling the template leaves that subscription alone.
+
+The subscription checkpoint records its issuer at creation. Reusing the
+ID after retention creates a new checkpoint with its own issuer. Older
+stores use their recorded role link and member, including any refusal
+that identified an independent occupant. The public subscription response
+keeps its existing shape. If a pending request gets a new refusal, the
+store first preserves the original installation.
+
+The declaration view reads role links and their installed states together.
+Custom Rust stores that keep role children must implement
+`AnnouncementStore::role_child_registrations` with that same guarantee.
+Stores without children keep the empty default. Pausing and resuming a
+subscription keep the selector indexed, so matching announcements are
+still captured during a pause.
+
+Declaration reconciliation distinguishes a cancelled subscription from a
+subscription that ended when its member or mobs left. A missing end reason
+is a storage fault. The reconciler leaves the declaration available for a
+retry after repair.
+
+Retention may remove a retired subscription once all of its work is settled.
+The installation mark stays with the declaration or role template. Replaying
+the same declaration, including at a higher overall revision, leaves a cancelled
+subscription suppressed. Changing that record or its template permits a new
+installation. A pending declaration can still retry after retention.
+
+When a mob ends, a subscription that still names other mobs keeps its
+outstanding work. Losing its last mob ends the subscription. A template
+losing its host cancels its children. Starting a source again after it
+ended creates a fresh generation.
 
 ## Health and escalations
 

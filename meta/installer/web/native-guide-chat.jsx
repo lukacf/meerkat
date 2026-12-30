@@ -100,12 +100,13 @@ export function useGuideTimeline(state) {
     : { frames: [], bindings: [], error: "", available: false };
 }
 
-export function NativeGuideChat({ state, snapshot, pendingMessage, Icon, onActivity, signInNoticeExternal = false, activityStatusExternal = false }) {
+export function NativeGuideChat({ state, snapshot, pendingMessage, Icon, onActivity, savedColonyPlan = false, signInNoticeExternal = false, activityStatusExternal = false }) {
   const conversation = useMemo(() => guideConversation({ state,
     frames: snapshot.frames, bindings: snapshot.bindings, pendingMessage,
   }), [state, snapshot.frames, snapshot.bindings, pendingMessage]);
   useEffect(() => onActivity?.(conversation.entries), [conversation.entries, onActivity]);
   const startup = guideStartupPresentation(state, snapshot);
+  const offlineGuide = savedColonyPlan && startup === "unavailable";
   const startupDetail = snapshot.guideId === state.id ? guideStartupDetail(snapshot.startup) : null;
   const turns = groupConversationTranscriptTurns(conversation.viewState.groups);
   let previousDay = null;
@@ -133,9 +134,10 @@ export function NativeGuideChat({ state, snapshot, pendingMessage, Icon, onActiv
       {startup === "sign_in_required" && !signInNoticeExternal && <SignInRecovery key={state.id} onCheck={snapshot.checkSignIn} />}
       {startup !== "sign_in_required" && (startup === "failed" || startup === "retrying" || startup === "unavailable" || snapshot.retryError || snapshot.checkingStatus) && <div className="setup-error" role="status">
         <strong>{startup === "retrying" ? "Retrying setup team" : startup === "failed" ? startupDetail?.title || "Setup team could not start"
-          : startup === "unavailable" ? "Setup team is unavailable" : "Check setup team status"}</strong>
+          : offlineGuide ? "Setup guide is unavailable" : startup === "unavailable" ? "Setup team is unavailable" : "Check setup team status"}</strong>
         {startup === "failed" && startupDetail && <p>{startupDetail.detail}</p>}
-        <p>{startup === "unavailable" ? "Check its current status. This does not send or resend an answer."
+        <p>{offlineGuide ? "You can still review this plan and manage an existing colony. Open Guide settings to reconnect for edits."
+          : startup === "unavailable" ? "Check its current status. This does not send or resend an answer."
           : "Your conversation is retained. Starting the setup team does not resend your answer."}</p>
         {snapshot.retryError && <p>{snapshot.retryError}</p>}
         {(startup === "failed" || startup === "retrying") && <button type="button"
@@ -143,7 +145,7 @@ export function NativeGuideChat({ state, snapshot, pendingMessage, Icon, onActiv
           onClick={() => snapshot.retrySetupTeam?.()}>Retry setup team</button>}
         <button type="button" disabled={snapshot.checkingStatus || !snapshot.checkSetupTeamStatus}
           onClick={() => snapshot.checkSetupTeamStatus?.()}>
-          {snapshot.checkingStatus ? "Checking setup team status..." : "Check setup team status"}
+          {snapshot.checkingStatus ? "Checking setup team status..." : offlineGuide ? "Check guide status" : "Check setup team status"}
         </button>
       </div>}
       {startup === "starting" && <div className="setup-stream-status" role="status">

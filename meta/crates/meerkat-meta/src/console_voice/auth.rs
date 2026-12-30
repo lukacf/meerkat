@@ -150,6 +150,15 @@ impl ConsoleLiveBindingAuthority {
 
 #[async_trait]
 impl ExperimentalLiveSessionBindingAuthority for ConsoleLiveBindingAuthority {
+    async fn materialize_authorized_target(
+        &self,
+        session: &SessionId,
+    ) -> Result<(), ExperimentalLiveOpenAuthorityError> {
+        self.for_session(session)?
+            .materialize_authorized_target(session)
+            .await
+    }
+
     async fn validate_live_durable_source_availability(
         &self,
         session: &SessionId,
@@ -261,7 +270,11 @@ impl MetaExperimentalLiveBindingUsePolicy for ConsoleBindingPolicy {
 }
 
 #[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-3",
+    feature = "unit-voice"
+))]
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;

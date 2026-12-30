@@ -27,8 +27,8 @@ export interface GuidanceUnknown {
  * `given`: the session was given the text at the recorded version.
  * `deferred`: the text is due and the session's next fresh run gives it.
  * `unavailable`: the text is due and cannot be given to this session.
- * `not_applicable`: the session's latest build composed no tool the guidance
- * is for, and the session was never given it.
+ * `not_applicable`: the guidance did not match the session's latest build,
+ * and the session was never given it.
  */
 export type GuidanceStatus = WireGuidanceStatus | GuidanceUnknown;
 /**

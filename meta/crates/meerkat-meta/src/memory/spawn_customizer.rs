@@ -121,6 +121,22 @@ impl MemorySpawnCustomizer {
         spawner_identity: Option<&meerkat_mob::ids::AgentIdentity>,
         spec: &mut SpawnMemberSpec,
     ) -> Result<(), MobError> {
+        // A member placed on a member host is built there. The recorder is
+        // a dispatcher of this process, which cannot follow it and which
+        // Core refuses on a placed spawn, and both the recorder's protocol
+        // and the build's memory section tell the member to reach its
+        // memory through that tool. A placed member is meant to have agent
+        // memory as a local one does; until its memory can follow it, it
+        // gets no memory surface, and its spawn is not blocked by one.
+        if let Some(host) = spec.placement.as_ref() {
+            tracing::info!(
+                identity = %spec.identity,
+                host = %host.0,
+                "agent memory is not given to a member placed on a member host yet"
+            );
+            return Ok(());
+        }
+
         // Memory scope keys pin to the LOGICAL identity (task #53) - the
         // identity space the console, panel filters, persisted records, and
         // the SDK agent_memory surface speak - never the comms-safe roster
@@ -377,6 +393,76 @@ mod tests {
                 .iter()
                 .any(|section| section.contains("Memory recorder protocol")),
             "recorder protocol instructions must be injected: {instructions:#?}"
+        );
+    }
+
+    /// Pins today's behaviour, which is a limit of this release and not the
+    /// design: a member placed on a member host is meant to have agent
+    /// memory as a local one does. Until its memory can follow it, the
+    /// spawn customizer gives a placed spawn no memory surface (no recorder
+    /// dispatcher, which Core refuses on a placed spawn; no recorder
+    /// protocol and no memory section, which both name that tool) and does
+    /// not refuse it. The same spec without a placement is given all three.
+    #[tokio::test]
+    async fn a_member_placed_on_a_member_host_is_given_no_memory_surface_yet() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = sqlite_store(dir.path());
+        seed_record(
+            &store,
+            "agent:mem",
+            "Deploy window",
+            "Deploys go out on Tuesdays.",
+        )
+        .await;
+        let customizer = MemorySpawnCustomizer::new(
+            store,
+            AgentMemoryConfig {
+                selection: crate::identity_first::AgentMemorySelection::Always,
+                ..AgentMemoryConfig::default()
+            },
+        );
+        let mob_id = MobId::from("test-mob");
+
+        let mut local = spec_for("agent:mem");
+        customizer
+            .apply(&mob_id, None, &mut local)
+            .expect("apply succeeds for a local member");
+        assert!(
+            local.external_tools.is_some(),
+            "a local member is given the recorder"
+        );
+        let given = local
+            .additional_instructions
+            .as_ref()
+            .expect("a local member is given instructions");
+        assert!(
+            given
+                .iter()
+                .any(|section| section.contains("Memory recorder protocol")),
+            "a local member is given the recorder protocol: {given:#?}"
+        );
+        assert!(
+            given
+                .iter()
+                .any(|section| section.contains("Deploys go out on Tuesdays.")),
+            "a local member is given its memory at the build: {given:#?}"
+        );
+
+        let mut placed = spec_for("agent:mem");
+        placed.placement = Some(meerkat_mob::machines::mob_machine::HostId::from(
+            "12D3KooWRemoteHost",
+        ));
+        customizer
+            .apply(&mob_id, None, &mut placed)
+            .expect("a placed spawn is not refused for agent memory");
+        assert!(
+            placed.external_tools.is_none(),
+            "a placed spawn carries no dispatcher of this process"
+        );
+        assert!(
+            placed.additional_instructions.is_none(),
+            "a placed spawn is given no recorder protocol and no memory section: {:#?}",
+            placed.additional_instructions
         );
     }
 

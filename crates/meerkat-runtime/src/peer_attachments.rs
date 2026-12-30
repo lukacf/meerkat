@@ -26,13 +26,85 @@
 use std::sync::Arc;
 
 use meerkat_core::comms::{
-    MAX_PEER_ATTACHMENTS, PeerAttachment, PeerAttachmentContent, PeerMessageMarks,
-    peer_attachment_notice_lines,
+    MAX_PEER_ATTACHMENTS, PeerAttachment, PeerAttachmentContent, PeerFileAccess, PeerFileMetadata,
+    PeerFileRefusal, PeerId, PeerMessageMarks, check_peer_files, peer_attachment_notice_lines,
+    resolve_peer_file,
 };
 use meerkat_core::types::{ContentInput, HandlingMode};
 use meerkat_core::{BlobStore, BlobStoreError};
 
 use crate::input::Input;
+use meerkat_core::artifact::FileRevision;
+
+/// The machine may already have running sessions when Meta binds its
+/// launch mob. This holds only the host interface, never grants or metadata.
+#[derive(Default)]
+pub(crate) struct PeerFileHost(std::sync::RwLock<Option<std::sync::Weak<dyn PeerFileAccess>>>);
+
+impl PeerFileHost {
+    pub(crate) fn install(&self, host: std::sync::Weak<dyn PeerFileAccess>) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(host);
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerFileAccess for PeerFileHost {
+    async fn stat(
+        &self,
+        peer: &PeerId,
+        file: &FileRevision,
+    ) -> Result<PeerFileMetadata, PeerFileRefusal> {
+        let host = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(PeerFileRefusal::Unsupported)?;
+        host.stat(peer, file).await
+    }
+}
+
+/// Project metadata once on admission. A refused projection keeps the
+/// message text and reports the unavailable attachment without naming it.
+/// The delivery mark carries only the pin, never a right to read a file.
+pub(crate) async fn attach_file_notices(
+    host: &dyn PeerFileAccess,
+    parties: Option<(PeerId, PeerId)>,
+    input: &mut Input,
+    marks: &PeerMessageMarks,
+) {
+    let (Input::Peer(peer), Some(files)) = (input, &marks.files) else {
+        return;
+    };
+    if peer.handling_mode == Some(HandlingMode::Steer) {
+        return;
+    }
+    let unavailable = "[required peer file unavailable]";
+    let mut lines = Vec::new();
+    if let Some((sender, recipient)) = parties
+        && check_peer_files(files, marks.attachments.as_ref().map_or(0, Vec::len)).is_ok()
+    {
+        for file in files {
+            match resolve_peer_file(host, &sender, &recipient, file).await {
+                Ok(metadata) => {
+                    // JSON escaping keeps all file labels data and preserves
+                    // the exact unmodified revision for subsequent tool calls.
+                    let projection = serde_json::json!({"file": file, "metadata": metadata});
+                    lines.push(format!("Peer file (untrusted labels): {projection}"));
+                }
+                Err(_) => lines.push(unavailable.to_string()),
+            }
+        }
+    } else {
+        lines.push(unavailable.to_string());
+    }
+    peer.injected_context
+        .push(ContentInput::Text(lines.join("\n")));
+}
 
 /// The first line of the host context: it says whose statement the lines
 /// under it are, and that a name in them is the sender's word. The facts

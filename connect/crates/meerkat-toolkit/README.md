@@ -1,5 +1,12 @@
 # Application contracts
 
+The default `setup` feature includes the service and frontend workflows
+described below. Hosts that only need read adapters can use
+`meerkat-toolkit` with `default-features = false`. That configuration
+exposes `embedded` and leaves the host in charge of its Core session.
+The existing `binding::ServiceAccess` and `embedded::ServiceAccess`
+paths refer to the same type when setup is enabled.
+
 This crate currently implements host-attested authority and typed service/frontend readiness checks. It is not yet the complete optional Meta setup feature. The full target remains [revision 8](../../docs/spec/meerkat-toolkit-capability-acquisition.md).
 
 `validate_request` preserves the original request, supplied context and labeled caller observations without selecting packages or roles. Its model-facing JSON has no authority or routing fields. The authenticated host supplies the target, correlation, original-task continuation, environment and limits; current owner checks gate exact context references. Separate correlation and full-input digests permit a future atomic admission owner to distinguish exact retries from changed requests. Validation alone does not create an operation, spawn agents or persist a decision. Referenced content must be checked again before a helper receives it, and request serialization belongs in access-controlled storage rather than logs or a public UI.
@@ -12,4 +19,5 @@ Role lifetime and setup-request validity are separate. A short setup task can be
 
 The owner traits are trusted composition ports. Only adapters to actual policy and runtime owners can establish live grants, account identity, incarnation/catalog freshness and audience-side readiness. Test fixtures demonstrate validator behavior, not live owner conformance.
 
-Run `./scripts/repo-cargo test --manifest-path native-candidate/Cargo.toml -p meerkat-toolkit` from the repository root. This explicitly selects the [native candidate workspace](../../native-candidate/README.md) and requires its retained development prerequisites; it does not certify a released native integration. Review findings and their dispositions are in `docs/reviews/`.
+From the repository root, run `./scripts/repo-cargo test --locked -p meerkat-toolkit`.
+Add `--no-default-features` to exercise the embedded adapters alone.

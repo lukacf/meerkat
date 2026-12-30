@@ -20,6 +20,14 @@
 //! references them, and replaced chunks are deleted. A restart reads them
 //! back and verifies each chunk's length and digest.
 //!
+//! The check runs under the session document layout the store declares
+//! ([`meerkat_core::host_store::HostStore::session_document_layout`]). Over a
+//! store that declares segmented documents the same documents go through as
+//! segments in the session's own scope: the first save of a document writes
+//! all its segments (rows that do not fit one batch travel in a chunk
+//! written before it), every later save writes what changed, and a restart
+//! verifies each segment's length and digest.
+//!
 //! The first process acquires the fence exclusively, so on a realm whose
 //! writer is live the check fails at its `open` step and fences nobody out.
 //! Each restart takes over the fence of the process the check dropped, and

@@ -7,12 +7,3305 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Meta gateway builds now use Rust optimization level 3 for `meerkat-core`
+  and the memory index crates `meerkat-memory`, `hnsw_rs` and `anndists`.
+  This trades additional compilation time for faster session and index operations.
+
+## [0.9.41] - 2026-12-29
+
+### Changed
+
+- Forge ships separately. Its recorded inputs now select the published
+  0.9.40 gateway, model catalog and Python SDK. Packaging the 0.9.41 Guide
+  requires recording matching inputs after publication.
+- The standalone installer recognizes 0.9.41 Python wheels. The supported
+  native host pairs are unchanged.
+
+## [0.9.40] - 2026-12-29
+
+### Changed
+
+- Meta checks thread safety when constructing runtime and work order hosts.
+- Forge's release inputs now record the published 0.9.39 gateway, model
+  catalog and Python SDK. Packaging Forge with the 0.9.40 Guide requires
+  a separate update to those inputs after 0.9.40 is published.
+- The standalone installer recognizes 0.9.40 Python wheels. The set of
+  supported native host pairs is unchanged.
+
+## [0.9.39] - 2026-12-29
+
+### Changed
+
+- Forge uses the published 0.9.38 gateway, model catalog and Python SDK
+  for the Guide and agent teams.
+- The standalone installer recognizes 0.9.39 Python wheels. The set of
+  supported native host pairs is unchanged.
+- The gateway restart test now waits for cleanup to finish before checking
+  that the gateway refuses to release a member of a removed mob.
+
+## [0.9.38] - 2026-12-28
+
+### Changed
+
+- Forge uses the published 0.9.37 gateway, model catalog and Python SDK
+  for the Guide and agent teams.
+- The standalone installer recognizes 0.9.38 Python wheels. The set of
+  supported native host pairs is unchanged.
+- The paired Core release checks all 52 Linux confinement cases across
+  two parallel jobs.
+
+## [0.9.37] - 2026-12-28
+
+### Changed
+
+- Forge now uses the published 0.9.36 gateway and Python SDK as inputs for
+  the Guide and agent teams.
+- The integration test jobs redistribute work across shards. Release checks
+  can reuse a compatible API baseline from the tagged commit.
+- The standalone wheel reader recognizes the 0.9.37 Python SDK. The set of
+  approved native host pairs is unchanged.
+
+## [0.9.36] - 2026-12-28
+
+### Fixed
+
+- GPT Live hands playback cleanup to the owner of the affected channel
+  when a receipt goes missing. Reopening voice preserves the session.
+  A missing receipt leaves it uncertain whether the audio played. Check
+  the session history before repeating an action.
+
+### Changed
+
+- Forge now records the published 0.9.35 gateway and Python SDK for its
+  Guide and agent team. The recorded Anthropic default is Claude Opus 5.6.
+
+## [0.9.35] - 2026-12-27
+
+### Changed
+
+- Forge selects Claude Opus 5.6 (`claude-opus-5-6`) when you choose
+  Anthropic without specifying a model. Saved profiles and explicit model
+  choices still take precedence.
+
+### Fixed
+
+- A quick sleep and wake during a voice interaction no longer stops the
+  member's session task. Reopening voice after an upgrade also clears
+  abandoned playback for the same session without resetting its history.
+- Forge can start when its usual port is busy and can open paths containing
+  an equals sign. You can stop other colonies while signing in to a service.
+- After an interrupted approval, Forge checks the host for the outcome
+  before offering another action. A rejected cloud path no longer
+  prevents local use.
+
+## [0.9.34] - 2026-12-27
+
 ### Added
 
-- A member can read and answer the memory steward's usage-audit verdicts on its own records. Where the steward is enabled, the `memory` tool has two more actions: `verdicts` lists, in pages, the member's own records that an open `dead_weight` verdict stands against, each whole with its usage figures, and `keep` with a `reason` settles the open verdicts of one record with that reason and the member's name. Both act on the scope the host bound the tool to, so a member reads and settles nothing of another member, and the steward's own rationale is not shown to it. The usage audit does not judge a kept revision again until the record is rewritten, and a purge blanks the reason of a keep with the record it is about. A keep is the member's own judgment of its record and follows the rule of its memory writes: while they are held for review (its session read untrusted content, or `llm_writes` is `"quarantined"`), the keep is not applied, the member is told so and why, and the verdict stays open on the list a person reads. Where `llm_writes` is `"quarantined"`, that is every member's keep: no member's keep is applied there, and a verdict is answered by the application's keep or by a rewrite or a forget of the record. Without a steward the tool's name, description and input schema are unchanged. See [Usage-audit verdicts](docs/concepts/memory.mdx#usage-audit-verdicts).
-- Rust: `AgentMemoryProvider::open_verdicts`, `keep_record` and `supports_verdict_review`, `StewardStore::kept_revisions` and `MemoryPanelStore::kept_dream_audit_verdicts` are provided methods (the bundled SQLite store implements them), with the types of `memory::verdicts` (`VerdictResolution`, `ReadResolution`, `OpenVerdictsPage`, `RecordUnderVerdict`, `OpenVerdictCursor`, `VerdictKeepReceipt`, `KeepNotApplied`). A custom provider, steward store or panel store compiles unchanged and offers none of it.
-- Hosts read and answer the same verdicts for an identity they name: `meta/agent_memory/verdicts` lists its records under an open usage-audit verdict in pages, each whole with its usage figures and each verdict's rationale, and `meta/agent_memory/keep` answers that a record is kept, recorded as the application's or, with `resolver: "member"`, as the identity's. A keep recorded as the identity's follows the rule of that identity's own memory writes: while they are held for review it is not applied, and the answer says so (`kept: false`, `settled: 0`, and `not_applied` with `kind: "writes_held"` and the reason). The application's keep is always applied. The stdio gateway serves both and the Console neither; they are advertised in `meta/capabilities` when the provider keeps such verdicts, and a candidate launch refuses the keep. TypeScript `handle.listAgentMemoryVerdicts` and `handle.keepAgentMemory`; Python `handle.list_agent_memory_verdicts` and `handle.keep_agent_memory`. A rationale is model-written text over transcripts that can include untrusted content: treat it as untrusted where it is shown to an agent. See [`meta/agent_memory/verdicts`](docs/api/rpc.mdx#metaagent_memoryverdicts).
-- The Console's list of usage-audit verdicts, `meta/memory/panel/audit_verdicts`, answers the kept verdicts beside the open ones: `kept` lists the verdicts a keep settled on records that are still active, the newest keep first, each with who kept it (`kept_by`), when (`kept_at_ms`), the keeper's `reason` and the steward's rationale, under the same per-record read rule as `verdicts`. A verdict that a rewrite or a forget of its record settled is in neither list. The Console's memory panel does not show the second list yet.
+- The Console's Decision Ledger lets signed-in participants search
+  WorkGraph rulings and follow their history. With an explicit grant
+  in `META_CONSOLE_WORK_GRANTS`, a decider can claim and release work,
+  record a ruling, supersede it, revoke it or mark it deleted. A decider
+  can record the action that used a one-time approval. The ledger retains
+  earlier decisions and the reasons for withdrawal and deletion.
+  On a gateway serving multiple mobs, select the mob that owns the
+  decision. A grant for one mob does not apply to another.
+- Python and TypeScript hosts can link a new standing instruction to
+  one authenticated message on the stock stdio gateway. The
+  host keeps the original and authorizes each reader. Reserve submits
+  the edit, completion checks the applied instruction, and verification
+  rechecks both the current member and the reader's access.
+- The embedded Console has a separate, optional private archive for an
+  authenticated author's own instruction messages. Set both the archive
+  directory and lifetime to enable it. Withdrawal stops private reads
+  and leaves the ordinary instruction in place.
+
+### Fixed
+
+- The Console keeps the RPC timeout active while reading the response
+  body. When an agent change needs a schedule preview, **Confirm** stays
+  disabled until the preview finishes or fails. **Cancel** remains available.
+- The gateway honors the configured model's inline video support,
+  including explicit refusals for self-hosted models.
+
+### Upgrade
+
+- Before enabling Console grants or member register tools on a durable
+  gateway, stop other writers and back up the WorkGraph database. Keep
+  the register witness outside the backup. An older gateway cannot
+  enforce the witness check or interpret all new ruling states.
+
+- Use matching SDK and gateway versions for stdio verification. Existing
+  edits stay unattributed. Multiple sections are preserved and reported
+  as unsupported. A save can commit without a usable link. Check the
+  native operation and the host archive before considering another edit.
+
+## [0.9.33] - 2026-12-25
+
+### Added
+
+- Rust hosts can now verify the original message behind a standing
+  instruction for a local, persistent mob member. Before submitting
+  the edit, the host reserves a link to one authenticated message.
+  Once the instruction takes effect, the host can check the saved
+  revision, change receipt and applied instruction together.
+- Private reads require the writing host to authorize the reader for
+  that exact message and revision. Existing edits stay unattributed.
+  The Console and agent prompts receive no additional message content.
+
+## [0.9.32] - 2026-12-24
+
+### Breaking
+
+- **Console RPC clients handling retirement errors (behavior change).**
+  For live member retirement, `meta/retire` now reports unconfirmed
+  admission, ongoing teardown and stuck retirement as structured
+  `-32000` errors. Check `error.data.kind` before retrying. A successful
+  result can include a `cleanup_warning` if a stale member remains.
+
+### Fixed
+
+- The Console distinguishes a refusal from a request whose acceptance
+  is still unknown, a retirement in progress and a stuck retirement.
+  Choose **Check status** to inspect the agent without sending another
+  retirement request.
+- When the active gateway starts with the memory steward disabled, it
+  pauses the steward’s saved dream timers before processing due work.
+  Other schedules keep running. Re-enabling the steward restores one
+  timer at the configured interval.
+
+### Forge and documentation
+
+- Forge teams generated from this source with the public Meta runtime
+  use 0.9.31 and its model catalog. The Linux Guide packaging inputs
+  pair the 0.9.31 gateway and Python SDK. Native host pairings are unchanged.
+- The Forge guide covers setup from 0.9.31 source and Slack sign-in
+  recovery. After returning from Slack, choose **Check account** in Forge
+  to confirm sign-in before granting access.
+- The RPC guide explains which gateway directories to use. Pass a state
+  directory as `store_path` for `meta_gateway` or as `persistent_state`
+  for `rpc_gateway --persistent`. The Python and TypeScript guides show
+  how to reconnect a stored worker session.
+
+## [0.9.31] - 2026-12-22
+
+### Fixed
+
+- Local Forge installations now accept the Meta 0.9.31 Python SDK wheel.
+  Native hosts still require a matching SDK and Toolkit pair.
+- In the local Forge and Connect workflow built from this source,
+  a failed OAuth sign-in can now tell you which step failed after the
+  browser returned. For example, check the app registration if the host
+  could not exchange the code. If you see **Sign-in unconfirmed**, check
+  account status before retrying. The companion installer and standalone
+  Forge downloads are distributed separately.
+
+### Documentation and examples
+
+- The RPC guide shows how to read an adopted member’s saved tools with
+  `mob/member_tool_declaration` and compare them with a session’s tools.
+  The Console guide distinguishes the host’s respawn operation from the
+  tools a member can call.
+- The Forge guide covers local setup and adding reads to a running
+  colony. The upgrade guide explains when hosted GPT Live requires
+  WebRTC with an execution identity.
+- Both scripts in the WorkGraph example now use Claude Sonnet 5.6.
+  Run them with a matching gateway and Python SDK at 0.9.30 or later.
+
+## [0.9.30] - 2026-12-21
+
+### Added
+
+- Agents can use `claude-opus-5-6` and `claude-sonnet-5-6` on the
+  Claude API where the host permits them. The Console includes both
+  models in token cost estimates. Existing agents keep their model.
+- Open **Work orders → Diagnostics** to compare open handoffs, waits
+  and visible member activity. Choose **Check handoffs** for a fresh
+  WorkGraph snapshot. Opening Diagnostics uses the data already loaded.
+  **Review** opens an order without changing it.
+- When the roster and Today are available, Diagnostics shows each visible
+  member’s coordination share and estimated cost since local midnight.
+  The share counts tool calls. Check how many turns were priced across
+  the member’s loaded timeline. An individual order has no cost breakdown.
+- In a conversation, expand a completed `workgraph_register_read` and use
+  **Find a ruling** when several are present. Inspect the recorded decider,
+  grant, reason, scope, exceptions and replacements. An exact trace can
+  include a linked proposal and participant interpretations. The original
+  speaker remains unavailable in this view. **Copy ruling reference**
+  copies the IDs for a fresh read in the same team. It grants no access.
+- A trusted Rust host can retire one live, grant-gated MCP attachment
+  between turns without replacing the member’s session. Keep the original
+  session ID and attachment attempt for
+  `ControllerPinSource::try_retire_live_mcp_server`. All matching member
+  and session grants must end first. Saved configuration stays in place.
+- In **Roster**, open an agent and choose **Edit** to review its model,
+  standing instructions and tools together. On supported hosts you can
+  change just this agent’s model or return to its profile default. Choose
+  **Review changes** to see which settings will change before saving.
+  Resume or restart the agent separately if needed.
+- In **Agent Details**, choose **Check model and tools** to compare saved
+  settings with the running session. Check whether instructions have
+  reached it. Policy can still block a visible tool. A saved edit can still be
+  pending while the previous turn finishes.
+- In the local Forge browser workflow built from these sources, review
+  optional reads under **Manage colony** or from a workflow result.
+  Where the host offers it, add a public server read, an installed package
+  read or an account read while the colony runs. Grant access separately
+  under **Service access**. Check the receipt for any required member
+  rebuild. Existing deployments keep their original options. Standalone
+  Forge and the Connect and Forge companion are distributed separately.
+- In Forge’s local Excel workflow, choose **JSON array for multiline
+  messages** to check complete records against the original messages.
+  Forge keeps the message ID and full text with each number. The check
+  runs in the browser. Reported gaps prevent a table, and the rows
+  still need review because dates and links can contain digits.
+- For an optional Slack read, choose **Review Slack history** to check
+  one public channel and its threads before exporting numbers to Excel.
+  With your approval and an active grant, the host follows pages for a
+  fresh browser preview. If it cannot verify coverage, Forge withholds
+  the workbook. Member reads still return one page at a time.
+- In a running colony, **Help me choose a package** lets Finder compare
+  up to 16 registry records you review before sharing with the model.
+  Keeping a suggestion leaves installation up to you. On supported hosts,
+  you can also inspect an eligible npm server and its dependencies.
+  **Listing tools runs the package unsandboxed with your file and network
+  access.** Review the code and archive digest first. Grant access separately.
+- In **Service writes**, review a completed step’s proposed change,
+  including the account, destination, operation and arguments. Choose
+  **Approve one write** or reject the proposal. Core checks permission
+  for that call. The member keeps its read-only profile.
+- Choose **Review game studio plan** to schedule daily prototypes and
+  improvements for a private player. Set a release limit and approval
+  period, compare two versions by replay rate and roll back a promotion.
+  Stopping the player leaves schedules active. Remove them separately
+  to prevent further scheduled model charges.
+
+### Breaking
+
+- **Rollback for hosts using the WorkGraph attention ledger.** Back up
+  the store and review active pursuits before upgrading. A new turn
+  can incur model charges. After a qualifying dependency clears, the
+  affected pursuit’s ledger record keeps a `dependency` field even after
+  the turn completes. Meta 0.9.29 cannot resume that binding. To roll back,
+  stop the host, restore the pre-upgrade state, keep the separate continuity
+  witness current and follow the restore and reconciliation procedure.
+- **Downgrading after an agent edit.** A same-profile model change,
+  including a reset, or an outstanding release after a model or tool
+  change can make that agent's record unreadable to 0.9.29. Back up
+  the state before upgrading. Restore a consistent copy to roll back.
+- **TypeScript.** Code constructing an `AgentToolsPage` must provide
+  `sessionId`. Each `AgentToolEntry` now requires `active` and `usable`.
+  Use `null` for unavailable observations.
+
+### Fixed
+
+- Console and hosted GPT Live can wake a dormant member on its original
+  session. Checking readiness leaves the member asleep. Python and
+  TypeScript now select WebRTC for typed profile opens when the caller
+  omits the transport. An invalid profile transport can no longer
+  displace an existing Console call on a shared gateway.
+- Closing the last blocker can make a dependent ready without changing
+  its revision. With the WorkGraph attention ledger enabled, a close by
+  another identified member or an authenticated operator can prompt a
+  new turn on an existing `pursue` binding. The host checks readiness,
+  the claim and the ledger before starting. Repeated notifications of
+  the same close cannot start the turn twice. The ledger remains off
+  by default.
+- When an agent edit needs approval, Console checks the completion
+  receipt against the original request and agent before reporting the
+  result. This keeps edits for agents with the same name on different
+  teams separate.
+- Forge accepts the standalone Meta 0.9.30 SDK wheel when validating
+  local installation inputs. The supported native Meta and Toolkit
+  pairings are unchanged.
+
+## [0.9.29] - 2026-12-20
+
+### Added
+
+- Set `console_voice.webrtc_camera` to `true` on the gateway to select
+  GPT Live 1.2 and offer camera sharing in Console voice calls. Sharing
+  requires a separate user action. The default remains voice on 1.1.
+  This option also works under `runtime_options.console_voice` in
+  `rpc_gateway`. Hosts that supply their own WebRTC peer can select 1.2
+  with `runtime_options.openai_live.webrtc_camera` instead. The host
+  retains control of the source and its permissions.
+- In an active Console voice call, choose **Camera** or **Screen** and
+  grant browser access to share one source at a time. Screen sharing
+  excludes system audio. Muting the microphone leaves video on. Choose
+  **Stop** to end sharing and keep talking. A replacement call needs
+  fresh consent.
+- **Instant Connect** can prepare a short-lived WebRTC connection for the
+  focused chat before you start a call. Preparation sends transport details
+  to OpenAI without opening devices, sending chat history or starting a
+  conversation. It is off by default and independent of video. Set `instant_connect`
+  to `"automatic"` for outbound-only startup. See the
+  [Console setup guide](docs/guides/console.mdx) for this mode and the
+  separate signed webhook option.
+- Applications can share Console's Live registration through
+  `runtime_options.console_voice.external_live.session_instructions` in
+  `rpc_gateway`. Provide separate trusted instructions for the application.
+  A standalone `openai_live` host with continuous audio can select
+  `playback_policy: "provider_managed_unmeasured"` when it cannot confirm
+  how much the listener heard.
+- Open a team in Meta Console after deploying it from Forge. Use Forge
+  to review the deployment, check workflow results and resume a stopped
+  team from its reviewed configuration.
+- Ask the Guide to interview you before proposing a team. Review a
+  privately saved result and send feedback to its original workflow
+  for a revision. You choose whether to save the new result.
+
+### Breaking
+
+- **Rust Live hosts.** Add both `webrtc_camera: false` and
+  `instant_connect: InstantConnectMode::Disabled` to `meerkat_meta::public_live_config::PublicLiveRegistration`
+  literals to keep existing behavior. Import `InstantConnectMode` from
+  the same module. JSON can omit both. Use
+  `PublicLiveRegistration::parse_console` for Console options. Standalone
+  `openai_live` rejects `instant_connect`.
+- **Rust memory providers.** Pass the realm that served the read to
+  `AgentMemoryProvider::mark_usage` before the revision IDs and event.
+  Update overrides to accept `realm: &str` after `&self`. Some marks
+  can succeed even if the batch returns an error. Replaying the whole
+  batch can double-count them.
+- **Memory readers.** `MemoryRecord.usage` now holds `RecordUsage`.
+  Convert measured `UsageStats` with `.into()` and read them with
+  `record.usage.counts()`. When lifetime counts are unavailable, the
+  gateway returns only `turn_injections` and a status of `unmeasured`
+  or `unreadable`. Upgrade clients that expect numeric lifetime counts.
+  Python reports missing counts as `None` and TypeScript as `null`.
+  Upgrade the gateway and SDKs together. The 0.9.28 Python and TypeScript
+  readers reject records with either of these new statuses.
+- **Announcement delivery in Rust.** Implementations of
+  `NativeDelivery::input` now return `Result<Option<InputReading>, NativeUnavailable>`.
+  Construct the reading with `InputReading::from_runtime` for a Core
+  receipt observation or `InputReading::from_peer` for a peer frame.
+- **Custom announcement stores in Rust.** Stores with role children
+  must implement `AnnouncementStore::role_child_registrations`. The
+  default returns an error if children exist without a matching read.
+  Stores that support reusing IDs after pruning need the declaration
+  read, put and cancel methods described in the upgrade guide.
+- **Held startup in Rust.** Exhaustive matches must handle
+  `HeldBootstrapRefusal::HostInterrupted` and
+  `HeldCompletionOutcome::Interrupted` when a host callback unwinds.
+- **Rust module hosts.** Handle `RuntimeMutationError::Stopped` in
+  exhaustive matches. A runtime that has shut down refuses both
+  module starts and changes to discovery.
+
+### Fixed
+
+- Files keeps the recipient you select immediately after opening a share
+  or handoff form. It still clears the selection if that member becomes
+  unavailable.
+- Retrying an archive, unarchive or removal reports the current schedule
+  attempt while the identity change still applies. A removal counts only
+  schedules ended on that pass. Console keeps **Try again** available
+  when work remains. An older request cannot change a schedule that now
+  targets someone else.
+- Checking a turn ticket or waiting for its result no longer displaces
+  another live ticket. A settled ticket expires after ten minutes even
+  on an idle gateway. An `unknown` result means the gateway has no current
+  record for this identity. Check the original work before resubmitting.
+- Memory usage updates stay in the realm that served the read. Concurrent
+  updates preserve counts, and delayed updates keep the later timestamp.
+  Console excludes unmeasured records from usefulness rankings.
+- The live and offline views of orders between teams now agree about
+  which handoffs still need attention. If an unsent offer expires during
+  the receiving team's lookup, the sender sees `declined` with reason `offer_expired` and the
+  recipient gets no new order.
+- Announcement results now use the recorded turn outcome. If a peer
+  reports a malformed outcome, the result stays unknown. A phase alone
+  can no longer establish whether a turn ended without a receipt.
+- An announcement template can change only the subscriptions it installed.
+  An independent subscription keeps its settings even if it occupies a
+  proposed child ID. Pruning a cancelled registration no longer causes
+  an unchanged declaration to recreate it.
+- When an operator resumes a child and later pauses it, resuming the
+  template leaves the operator's pause in place, even after a restart.
+  Dropping or changing a declaration leaves a new runtime subscription
+  that reused the old ID alone.
+- Held startup keeps the original reason for an abort. A later timeout
+  cannot obscure a host refusal. An interrupted callback releases its
+  place so another attempt can start after cleanup.
+- A ready module can replace its predecessor only after the previous
+  process has stopped. If cleanup is pending, retrying the start in the
+  gateway checks that module's process again before launching it.
+
+## [0.9.28] - 2026-12-19
+
+### Added
+
+- Reopen a manually blocked item at its current revision with
+  `MobHandle.workgraph_unblock` in Python or `MobHandle.workgraphUnblock`
+  in TypeScript. Dependencies and timing restrictions still apply.
+- Python hosts on POSIX can use
+  `PersistentTransport(..., start_new_session=True)` to handle Ctrl+C
+  themselves and shut down the gateway over its existing connection.
+
+### Fixed
+
+- Recover a blocked WorkGraph item in the Console with **Unblock**, through
+  `meta/workgraph/unblock`, or with the Console MCP tool `meta_unblock_work`.
+  This requires the same management access as blocking an item. The item
+  opens without a claim. Refresh readiness before claiming it.
+
+### Breaking
+
+- **Stop all WorkGraph writers and back up the whole store before upgrading.**
+  Upgrade readers and writers together before resuming work. A 0.9.27 reader
+  can show an earlier order as current after the same worker reclaims an item.
+  A 0.9.27 writer can erase the new claim revision, leaving that order
+  apparently current even after returning to 0.9.28. To roll back, stop
+  writers, restore the matching pre-upgrade backup and reconcile later work.
+
+- Upgrade all readers of a shared WorkGraph store before the first unblock.
+  Older readers cannot decode the new `unblocked` event.
+
+## [0.9.27] - 2026-12-18
+
+### Added
+
+- The Console and the Python and TypeScript SDKs can upload, inspect,
+  share, revoke and download individual file revisions.
+- Agents with the `shared_files` bundle can read small selections into
+  context or check out a file in a host-mapped private directory for
+  their existing shell or desktop tools. They can register an output
+  with its source revision and return it separately. Applications and
+  shell permissions remain under host control. Revocation prevents
+  future access through Meerkat. Copies already delivered to a workspace
+  or external recipient remain there.
+
+### Breaking
+
+- **Use 0.9.27 on every participant before attaching files to work
+  orders.** Version 0.9.26 rejects an offer with `terms.files` and cannot
+  read a saved order containing those references. One such order also
+  prevents the older reader from listing a page that contains it.
+  Direct lookups of plain orders remain compatible. Reopen with 0.9.27
+  or restore a full pre-upgrade backup of the store, files and configuration
+  and reconcile any later changes.
+
+- **Back up the realm before upgrading.** Stop writers and take a
+  consistent backup of the entire SQLite database or hosted store.
+  Meta reads v1 and v2 approval records and writes v3 on the first
+  successful change. Restore the backup to roll back. Upgrade every
+  announcement writer before resuming dispatch.
+- **Upgrade delivery adapters, gateway and clients together.** Return one
+  JSON receipt such as `{"status":"sent"}` from `delivery.send`. Use
+  `failed` for explicit refusal and `unconfirmed` for uncertainty.
+  `sent` means the adapter accepted the dispatch. Missing or ambiguous
+  receipts and legacy gateway results appear as `unconfirmed`. Reconcile
+  them with the adapter before retrying, especially after restart.
+  Python and TypeScript callers should read `status` and `attempts`
+  instead of `delivered`, including when inspecting history.
+- **Rust delivery hosts.** Use `DeliveryStatus` for `DeliveryRecord` and
+  `DeliveryAttempt`. Records now carry `receipt_contract`. Handle
+  `DeliverySendError::DispatchBusy` and `MobRetired`. Check
+  `RuntimeShutdownReport::delivery_settlement` and keep the executor
+  running while calls are outstanding. Only `DeliverySettlement::Drained`
+  allows shutdown to report completed cleanup.
+- **Rust approval stores.** Implement atomic
+  `PersistentMetadataStore::compare_exchange_realm_document` for durable
+  approvals. The private `GatingStateSnapshot.protocol` field rules out
+  struct literals. Obtain the full value from `gating_state_snapshot`
+  and persist it intact. Handle `GatingDecideError::EscalationLimit`,
+  `GatingDecideError::StateNotStored` and `GatingWithdrawError::StateNotStored`.
+  Check the pending ID and audit before retrying an unconfirmed write.
+- **Rust Console and announcement stores.** Custom `ConsoleLogStore`
+  implementations must support conditional send transitions to accept
+  sends. Implement `commit_send_change` for atomic transcript updates
+  and `send_recovery_page` for paged recovery. Handle
+  `ConsoleFrameStatus::Unrecognized` and new `SendTransition` variants
+  `Checked`, `ObserveAdmission`, `ReportRefusal` and `TakeHold`.
+  In `AnnouncementStore`, initialize
+  `Batch.revision` to zero, replace `transition_batch` with `advance_batch`
+  and use `Batch::version()` for conditional updates. Pass the expected
+  `BatchVersion` immediately after the batch ID in
+  `AnnouncementStore::record_late_read`. Replace
+  `BatchEvent::settlement` with the full decision from `BatchState::decide`.
+  Submit only when the committed result specifies `AfterCommit::Submit`.
+  `AfterCommit` is non-exhaustive. Include a fallback arm in Rust matches
+  and leave the batch unsubmitted for any unrecognized action.
+  The numeric discriminants of `BatchEvent` and `BatchEventTag` changed
+  for `NativeCommitted`, `NativeApplied`, `NativeRefused`, `NativeStranded`,
+  `Cancel`, `Block`, `Expire`, `ExpireNotCommitted`, `SubmitRefused`,
+  `ExpireUnverified` and `ExpireUnconfirmed`. Use the named tags from
+  `BatchEvent::tag()` and store their snake_case strings.
+  See the [Rust store migration guide](docs/sdks/rust.mdx#announcement-stores).
+- **Rust image sends.** Update exhaustive matches for
+  `ImageCapabilityUnavailable` on `BridgeError`, `BridgeAdmissionError`,
+  `IdentityRuntimeError` and `MobRuntimeError`.
+
+### Deprecated
+
+- `SourceIngestionState::apply` and `ReplaySubscriptionState::apply` now
+  provide previews only. For ingestion, check the replay or backfill result
+  from the event store. For subscriptions, use the snapshot, gap and live
+  events from the subscription.
+
+### Fixed
+
+- A governed steer waits for its unresolved admission record before
+  returning HTTP 504. The first replay with the same key can then check
+  runtime evidence, even when the original reply was lost. A disconnected
+  caller leaves the writer running. Queued sends still return acceptance
+  before delivery.
+- Open approvals survive audit pruning. At 512 concurrent requests, a
+  new request returns a draft with `pending_capacity`. Only the current
+  escalation ID can decide. The host can withdraw through a known
+  predecessor. Notification delivery cannot approve an action.
+- Console recovery checks interrupted sends against runtime admission
+  without resubmitting them. If a status is unfamiliar, the Console
+  preserves the message and warns you to inspect the runtime before
+  resending. If delivery finishes while recovery is checking admission,
+  recovery returns the recorded receipt. A delivered input can still
+  have a failed turn.
+- Announcement batches check the delivery ID and digest before settling.
+  Topology recovery checks both endpoints after restart. Member replacement
+  reports partial restoration separately from failed cleanup. Retirement
+  hooks can run again after interruption, so make them safe to repeat.
+- Memory tracks incoming peer evidence in the receiving session. Quoted
+  text cannot change a trust verdict. Peers without a trust declaration
+  may cause more writes to enter quarantine. A first image wakes a dormant
+  recipient without starting a turn so the gateway can check the active
+  session model. If that check is unavailable, the gateway returns
+  `image_capability_unavailable` before submission and allows a retry.
+- Approval pages apply mob and audience restrictions before pagination.
+  Console token listings and authorization now use the same expiry and
+  revocation checks. A waiting action must retain its original grant.
+  Existing token permissions and lifetimes stay in place.
+
+## [0.9.26] - 2026-12-16
+
+### Added
+
+- Agents and gateway callers can offer work by durable name
+  (`{"kind":"identity","identity":"ops:reviewer"}`) or exact roster ID
+  (`{"kind":"member_id","member_id":"reviewer-7"}`). Core keeps the two
+  distinct even when one member’s name matches another’s ID. Agents can
+  copy the name from `identity_list` or the ID from `list_members`.
+- The WorkGraph queue shows current work, waits, expiry and recent progress.
+  Operators can record what they need and when to resume, defer an open
+  item until a chosen time and review related changes together.
+- Work orders distinguish acceptance from an observed queue or run.
+  An idle team with only a message or parent item can check whether
+  anyone actually accepted the assignment. Missing observations leave
+  the start unconfirmed.
+
+- In **Agent Details**, check a loaded hosted team member’s model, overrides,
+  pending model switch and visible tools. The Console matches the team and
+  session even when two teams use the same member name.
+- **Today → Coordination** shows per-agent token cost estimates, the
+  reference rates and the number of turns priced in each interval.
+- In **Roster → Team settings**, preview and verify display groups,
+  context and instructions for several agents. The Console defers a
+  member’s whole change if a profile or runtime change would replace
+  its setup.
+
+- In **MCP access**, issue named personal tokens with individual permissions,
+  a chosen expiration or **Never expires**. Copy the gateway endpoint and
+  client setup, check last use, rotate a token or revoke it. Named tokens
+  survive sign-out and persist across restarts on a durable gateway.
+- Use a scoped token at `/console/mcp` to operate agents, conversations,
+  WorkGraphs, schedules, memory and teams under your current access rules.
+  An explicit permission lets a client decide approvals as you. Existing
+  tokens keep their original tools and expiration.
+
+### Fixed
+
+- In chat, acknowledged alerts stay where you acknowledged them.
+  Later messages and tool calls appear below the alert, even within
+  the same turn. Answered and dismissed questions follow the same rule.
+
+## [0.9.25] - 2026-12-16
+
+### Breaking
+
+- **Downgrades after Console grouping.** Before saving a presentation
+  group, stop writers and back up the store and configuration together.
+  The 0.9.24 reader rejects saved identity records containing
+  `presentation_group`. Restore the matching backup before downgrading.
+  Leaving the group unset preserves the earlier record format.
+
+### Added
+
+- Compare a team’s standing and unresolved offers in **Work orders**.
+  **Check handoffs** shows visible holders and dependencies alongside
+  recorded acceptance and outcomes. When the team reports it is idle,
+  review unanswered offers and unresolved dependencies from the warning.
+  The work orders guide shows how to delegate a check under an existing
+  item. For a new assignment, the tester's acceptance creates the child
+  item. A message alone creates no order for this view to inspect, and
+  team activity cannot establish that a particular check has started.
+- Open **Coordination** in **Today** to compare one agent’s observed tool
+  calls across intervals and see where instruction changes were recorded.
+  Check how many timed calls and measured turns contributed to each total.
+  The share measures calls. The view has no charge data.
+
+- Preview and apply instruction replacements for several agents from the
+  Console roster. Review each change separately and check the saved record,
+  session, work and instruction status. Agent Details can also compare
+  configured and effective models, live tools and recorded builds.
+
+- Choose a Console group without changing agent labels or access. Use the
+  Group field, Python's `presentation_group` or TypeScript's
+  `presentationGroup`. The older `display_group` and `displayGroup` helpers
+  still edit the `group` label, which a host may use in access rules.
+
+### Fixed
+
+- Updating the tools of an adopted identity through the native host could
+  overflow a worker stack in debug builds. The RPC dispatcher now builds
+  large send futures in a separate frame.
+
+- On Windows, a Meta runtime can now start with a valid persistent state
+  directory, save its topology and reopen the same mob after a clean shutdown.
+  Startup could fail while reading its own locked `meta-runtime.lock` or
+  while saving `topology-control.json`. The runtime keeps its exclusive
+  claim throughout startup. It skips the top-level claim file only if empty
+  during the scan. A second runtime still cannot use the directory while
+  the first holds it. An unrelated unreadable file still stops startup,
+  and the error identifies the file.
+
+- An idle gateway could leave an unanswered `ask_user` question set or an
+  unacknowledged `alert_user` alert open past its deadline, delaying the
+  requesting agent's `timed_out` input until unrelated activity. The gateway
+  now processes these timeouts without waiting for another request. Approval
+  expiry still depends on a gating operation.
+
+## [0.9.24] - 2026-12-15
+
+### Breaking
+
+- **The WorkGraph fact stream sends no fact of an item with an audience to
+  a caller outside it (behavior change):** on
+  `GET /meta/workgraph/facts/stream`, and on the tail a Rust host spawns
+  with `spawn_workgraph_fact_tail`, a caller that received facts of a work
+  item confidential to a named audience receives none now. The stream sent
+  every fact its tail read to every caller it serves, and the tail read
+  with whatever grant the WorkGraph value it was handed states. A tail over
+  a value that holds a grant set by hand therefore sent the facts of such
+  an item (the item's id and what the fact names: for a lapsed lease the
+  owner key and its times) to callers outside that audience. The hub hands
+  every caller what it holds, so the tail that feeds it now reads as a
+  reader of no audience whatever grant the value states, and the hub holds
+  no fact of such an item: a tail and a router a host composes by hand send
+  such a fact to nobody. On the runtime's route a caller the host's
+  membership source puts in the item's audience reads its own facts (see
+  Fixed). A tail over a value with no grant set by hand read no audience
+  before and is unchanged, and so is every fact of an item with no
+  audience. See "WorkGraph wake stream" in `docs/api/sse.mdx`.
+
+- **The Console's WorkGraph methods answer each caller as that caller where
+  the WorkGraph names audiences (behavior change):** a runtime whose
+  WorkGraph value says something of named audiences (a membership source
+  installed with `WorkGraphService::with_audience_membership`, or a grant
+  set on the value by hand, whatever it names) answered every Console
+  caller's `meta/workgraph/*` item calls through the value as it was handed
+  in, bound to no caller. On a value with a reach set by hand every Console
+  caller, signed in or not, read and wrote with the host's reach. A
+  signed-in caller is now bound for the call under its principal key
+  (`{"kind":"principal","id":"<authenticated principal>"}`): it reads and
+  writes the items that have no audience and the items of the audiences the
+  membership source gives that key, and takes nothing of a reach set by
+  hand. A Console caller with no sign-in belongs to no audience. For the
+  Console callers of such a runtime:
+  - `get`, `list`, `snapshot`, `ready`, `events`, `facts`, `attention/list`
+    and `goal/status` answer a caller as itself. A read or a write that
+    names an item outside the caller's audiences, or the binding of a goal
+    outside them, answers exactly what an id that names nothing answers,
+    and the reads of sets leave such an item and such a binding out.
+  - A goal made for a target that a goal outside the caller's audiences
+    holds, and a binding moved onto it, are refused as occupied, and the
+    refusal names neither the occupying binding nor its state. On a value
+    with a reach set by hand a signed-in person outside the audience was
+    told the binding's id.
+  - The events a bound caller's writes append carry the caller's key as
+    their `actor`, every item it writes carries that key as the write's
+    mark, and a goal it makes names it as the goal's maker. On a value
+    whose grant set by hand names no audience the events of a Console
+    write carried no actor and now carry the signed-in person.
+  - On a host that opted in to attention turns, the first record of a goal
+    a signed-in person makes for a session no member holds, or for the
+    person's own key, reads `baselined` where it read `never_weighed`. For
+    a session no member holds no turn was started before or after this
+    change: a binding is asked about only when a member holds its target.
+    A member that later comes to hold such a session was not tried; by the
+    weighing's rule a `never_weighed` record would then have its first
+    turn started at the next write or host start, and a `baselined` one
+    not until the item moves.
+  - Where the membership source cannot be read for a caller, the caller is
+    answered as a caller of no audience, and every answer and every
+    refusal of these methods for that caller carries
+    `"audience_membership": "unreadable"` (on the answer's object, in a
+    refusal's `data`): its view may be incomplete.
+  - A Console shared by several runtimes answers its caller as the
+    runtime's own Console does.
+
+  The stdio gateway authenticates nobody: its item methods bind no caller
+  and read the value as it was handed in, and its work order methods act as
+  the host principal, as before. Neither SDK reads the WorkGraph over the
+  Console's door as a signed-in person, so no SDK member is added, and both
+  SDKs keep a refusal's `data` whole. A runtime whose value says nothing of
+  audiences is unchanged. See "Named audiences and the caller" in
+  `docs/api/rpc.mdx`, and the upgrade note.
+
+- **A reassignment that names no binding answers not found, whatever holds
+  the target (behavior change):** `meta/workgraph/attention/reassign` and
+  `meta/workgraph/attention/break_glass_reassign` look their binding up
+  before they read whether the target is occupied. A call with a binding id
+  that names nothing, onto a target a goal holds, answered that the target
+  is occupied (`-32042`) and named the occupying binding; it now answers
+  that the binding is not found (`-32000`). This holds for every caller on
+  every runtime, at the Console and, for `attention/reassign`, at the stdio
+  gateway. Moving a readable binding onto an occupied target still returns
+  an occupied refusal. The refusal names the occupying binding only when
+  the caller can read that binding too.
+
+- **The Console's `attention/prune` is an access administrator's alone
+  where the WorkGraph names audiences (behavior change):**
+  `meta/workgraph/attention/prune` deletes every stopped and superseded
+  attention binding of the graph up to its bound, whatever audience the
+  binding's goal belongs to. On a runtime whose WorkGraph value says
+  something of named audiences the Console's RPC door answered it for every
+  caller who holds `workgraph.manage`, so a caller deleted the ended
+  bindings of goals it is not given. It is now answered there for an
+  administrator of the access configuration alone, as `attention/reconcile`
+  is. Any other caller, a member of an audience included, is refused
+  (`-32030`, `data.kind` `access_denied`) and nothing is deleted. A Console
+  with no access configuration has no administrator, so every caller is
+  refused there. The stdio gateway's prune, which both SDKs call, is
+  carried out as before, and so is every prune on a runtime whose value
+  says nothing of audiences. See `docs/api/rpc.mdx`, and the upgrade note.
+
+- **Profile verdicts.** The identity directory now reports the best
+  outcome the caller can obtain for a valid name and authority labels
+  under each profile's rules. A profile previously shown as **Not allowed**
+  can now be selectable when a rule permits a particular name. The gateway
+  still checks each submitted name and label and enforces approval.
+- **Downgrades after model selection.** Stop writers and back up the store
+  and matching configuration before upgrading. Meta 0.9.23 cannot read
+  affected identity rows or replay a mob's journal past a model reset.
+  To roll back, restore the backup and configuration together.
+
+### Added
+
+- **New agent** explains why every listed profile is denied and where to
+  check the policy. The directory reports the requester kind and a cause
+  for each denied profile. See the [identity policy](docs/reference/identity-policy.mdx#what-the-directory-says-of-a-profile).
+- Keep the profile's default model or choose an alternative the host
+  offers for this agent. Use **Preview** to check the model and tools
+  before creating an agent. Built-in tools now show their descriptions.
+  The Python and TypeScript SDKs also expose the profile's model choices,
+  the agent's configured model and its explicit override if present.
+  See [Long-term agents](docs/guides/console.mdx#long-term-agents).
+
+- A signed-in person can generate and revoke a **Personal MCP token** from
+  their identity menu on a gateway with Console MCP enabled. Connect a
+  Streamable HTTP client to `/console/mcp` to identify yourself, list
+  agents, read timelines and send messages under your current access
+  rules. The Console marks these messages **through MCP**. Tokens expire
+  within an hour and end when the Console revokes the login.
+- Enable the [Console MCP endpoint](docs/guides/console-mcp.mdx) with
+  `.console_mcp()` in Python or `.consoleMcp()` in TypeScript. Existing
+  Console credentials can also inspect agent status, list pending
+  approvals and manage schedules. No MCP tool decides approvals.
+
+### Changed
+
+- **WorkGraph** opens large lists of mostly independent tasks in
+  **Cards**. Group by holder, goal, status or priority, sort by urgency,
+  impact, age, title or priority and step through results in the drawer.
+  At 25% the compact layout keeps task titles readable. **Graph** opens
+  a grouped overview for large networks. Follow a dependency in **Trace**,
+  rank blockers by the work they hold up in **Impact**, or switch to
+  **Outline** for a list by goal.
+- **Today** groups events that land in the same part of the chart. Open
+  a mark to inspect individual turns or follow a handoff. **History**
+  shows how many agents have been checked and lets you load the next
+  group. **Roster** can show temporary helpers by parent agent.
+- New agent teams compiled from the Forge sources in this release use the
+  published Meta 0.9.23 runtime, its gateway archives and its model catalog.
+  Existing teams keep the runtime they were compiled for. This does not
+  change the published Forge package.
+- In the **Approvals** inbox, jump to a section and search or page through
+  it without losing a draft answer. In **Schedules**, choose an hour in
+  the week to see which jobs contribute to its count. The
+  [console guide](docs/guides/console.mdx#layout) covers the updated
+  navigation and keyboard controls.
+
+- WorkGraph waits: a mob member woken for a holder that a claim names by
+  the session owner key of the member's session is told nothing of the
+  wait where the host does not give the item to the member; 0.9.23 told it
+  that a wait on the item ended. Where the host gives the item to the
+  member and not to the key, the member is told only that a wait on the
+  item ended, as in 0.9.23. Core's changelog has the holder's wake under
+  Breaking.
+
+### Fixed
+
+- A long conversation keeps the turn you are reading in view while new
+  output arrives. Narrow panes keep the composer and its send control
+  within reach.
+- **WorkGraph** no longer shows a partially loaded goal as complete or
+  reports a missing prerequisite for an item opened outside the current
+  snapshot. **Cards** stops showing finished work as waiting. **View
+  failed** clears conflicting filters so it can show the failed items.
+- Switching teams while **Memory** or **WorkGraph** is loading no longer
+  leaves the new view waiting for an earlier request. A late reply cannot
+  replace the selected team's results. **Approvals** clears the previous
+  viewer's audit records when the viewer changes or the gateway refuses
+  access.
+
+- WorkGraph wake stream: the WorkGraph fact stream's poll no longer reads
+  again, every two seconds, the events it does not send. On a WorkGraph
+  store that keeps named audiences the poll passes over the events of items
+  with an audience, and it read on from the last event the stream had sent:
+  while a caller was connected, every poll read again all the events passed
+  over since that one, and the read grew with them until the stream sent a
+  newer event. In 0.9.20 to 0.9.23 that was the poll of a runtime whose
+  WorkGraph value states no grant, over such a store. On the memory and
+  SQLite stores the poll now continues from the ledger's newest event, sent
+  or not; an event written while a poll is reading is read once more by the
+  next poll and by none after it. A host's own WorkGraph store that keeps
+  audiences is read as before, from the last event the stream sent, and
+  that read grows as before.
+
+- WorkGraph item methods under named audiences: a signed-in caller who
+  belongs to an item's audience can read the item in the runtime's own
+  Console and in a shared Console. Only the runtime's own Console accepts
+  writes, subject to the caller's permissions. Previously, these reads
+  could report the item missing because the runtime had no caller bound to
+  the read. See Breaking for changes outside the caller's audiences.
+
+- WorkGraph wake stream: a signed-in caller that the host's membership
+  source puts in an item's audience is sent the facts of that item by
+  `GET /meta/workgraph/facts/stream`. The runtime's route answers a caller
+  as that caller where all of this holds when the stream opens: a token
+  identified the caller; the WorkGraph value has the host's membership
+  source; the store is the memory or the SQLite store; the store keeps
+  named audiences or cannot say whether it does; and the ledger's newest
+  event could be read (where only that failed the stream reads the hub,
+  with a warning in the host's log). Such a caller is bound under its
+  principal key again each time the ledger moves, and is sent the facts its
+  own `meta/workgraph/facts` pull answers, each once and in the ledger's
+  order. While the membership source cannot be read for the caller the
+  stream sends it nothing and reads again after the poll interval; nothing
+  is passed over, and the pull methods' answers say that the membership
+  could not be read. What a stream is for its caller is decided when it
+  opens: a stream opened while the store kept no named audiences reads the
+  hub until its caller opens it again. A fact the stream read for a caller
+  and passed over is not sent to that caller by the stream afterwards. No
+  release sent such a caller these facts on a value with a membership
+  source. Every other caller, every caller over a host's own store and
+  every caller of a route a host mounts over `spawn_workgraph_fact_tail`
+  is sent no fact of an item with an audience.
+
+### Upgrade notes
+
+- **WorkGraph named audiences at the Console.** A runtime whose WorkGraph
+  value holds a reach set by hand no longer answers its Console callers
+  with that reach. To keep a person reading and writing an audience's
+  items, install a membership source on the value
+  (`WorkGraphService::with_audience_membership`) that answers for the
+  person's principal key
+  (`{"kind":"principal","id":"<authenticated principal>"}`). An
+  administrator of the access configuration has no reach of its own into an
+  audience: only the membership source puts a caller in one.
+  For a confidential goal, both Console recovery methods require
+  membership in the goal’s audience. `attention/break_glass_reassign`
+  requires an authenticated caller with `workgraph.manage` and a non-empty
+  reason, not administrator status. `attention/reconcile` is restricted to
+  access administrators. A client that
+  sends a reassignment with a binding id that names nothing is answered
+  `-32000` (not found) also where the target is occupied.
+
+- **Pruning attention bindings at the Console where the WorkGraph names
+  audiences.** A person or a script that calls
+  `meta/workgraph/attention/prune` on the Console's RPC door of such a
+  runtime must be an administrator of the access configuration, or the
+  call moves to the stdio gateway (the WorkGraph prune of either SDK). A
+  host whose Console has no access configuration prunes through the stdio
+  gateway. Ended bindings are kept until a prune, and `attention/list` is
+  refused (`-32602`) when more than 1,000 bindings match it, which a list
+  with no `status` reaches through ended bindings. Nothing changes for a
+  runtime whose value says nothing of audiences.
+
+## [0.9.23] - 2026-12-12
+
+### Breaking
+
+- `meerkat_meta::COMPACTION_POLICY_KEYS` is a slice, `&[&str]` (it was a
+  `[&str; 5]`), and names the new key `near_notice` (see Added). Rust code
+  that writes the array type, takes the constant where an array is expected
+  or destructures it no longer compiles until it reads a `&[&str]`, and a
+  loop over the constant by value now yields `&&str` where it yielded
+  `&str`; `iter()`, `contains`, `len` and indexing read as before. A key
+  added later changes the list and not the constant's type.
+
+- **Schedules that create a session, on a gateway (behavior change):**
+  Meerkat's rule for a schedule's create spec applies on a gateway (see
+  Meerkat's changelog for this release: what is refused, and what answers
+  at each door), and a gateway adds two things. A host or an agent that
+  wrote such a spec notices.
+  - A create spec carries none of the labels only Meta writes on a session
+    (`console.private_to`, `side_chat_of`, `side_chat_of_session`,
+    `side_chat_creator`), as a label or a `peer_meta` label, in any letter
+    case. An agent's schedule tools refuse a create or an update that
+    carries one, and the resume of a schedule that holds one, as a policy
+    denial with the code `schedule_session_spec_not_allowed`; a write
+    through the gateway's schedule service is refused as an invalid
+    schedule; and a schedule stored earlier with one builds no session when
+    it fires.
+  - The gateway's schedule service states the gateway's own realm, the
+    meerkat-level realm of its installation (`meta`, or `mobkit` for an
+    adopted installation). A create spec that names another `realm_id` is
+    refused when it is written. A schedule stored earlier that names
+    another realm fired until now and built its session in the realm it
+    named; from this release each of its occurrences ends `delivery_failed`
+    with failure class `target_materialization_failed`. A spec that names
+    the gateway's own realm, or none, is taken and built as before. A
+    runtime built over a caller's schedule store
+    (`UnifiedRuntimeBuilder::schedule_store`) fires nothing itself and
+    states no realm: there a create spec that names a `realm_id` is refused
+    when it is written.
+  - A stored schedule is not changed, paused or deleted by this. To repair
+    one, read its occurrences for the member the detail names and write its
+    `target` again without it.
+
+- **A person's Console message to an agent on another host is refused
+  (behavior change):** `POST /console/send` and `meta/console/send` on the
+  console RPC answered accepted for an agent whose record places it on
+  another host. The gateway's runtime does not serve such an agent's
+  member, so nothing reached the agent and the send ended as a failed
+  delivery in the timeline. The send is now refused before anything is
+  recorded for it: HTTP 400 `invalid_request` on `POST /console/send` and
+  `-32602` on the console RPC, with the text "invalid request: this agent
+  runs on another host; a person's message is not delivered to an agent on
+  another host". No send frame is written, and a repeat under the same
+  idempotency key is refused the same way. So is a repeat of a key whose
+  send an earlier release accepted for such an agent: the refusal comes
+  before the key is looked up, and the frames that send left are not
+  touched. A
+  console schedule defined for such an agent sends through the same path:
+  its fire is refused the same way, and the occurrence ends
+  `delivery_failed` with failure class `runtime_rejected`, where it ended
+  `completed` with nothing delivered; the schedule itself is not changed,
+  paused or deleted. Not changed: a send to an externally bound agent, a
+  governed send, and a send to a member that is no registered long-term
+  agent. Where such a member runs on another host, a send to it is still
+  answered accepted and fails at its dispatch. Messages between agents are
+  not affected.
+
+- **`UnifiedRuntime::reconcile` on a mob that does not run is refused and
+  records nothing (behavior change):** With Core's mob refusing a reconcile
+  outside Running, a
+  whole-mob reconcile of a stopped or completed mob fails with
+  `UnifiedRuntimeReconcileError::Mob` carrying the mob's refusal
+  (`invalid state transition: Stopped -> Running`, or `Completed`), where
+  it answered a report built from the last reconcile the mob ran. A runtime
+  whose mob still waits for its activation refuses the call too,
+  where it answered Ok and did nothing. A destroyed mob answers an error,
+  as before. The desired specs are now recorded as the runtime's baseline
+  only after the mob has taken the reconcile: a refused reconcile leaves
+  the last baseline as it was, where it was replaced before the mob was
+  asked. A reconcile the mob takes records its baseline also when some
+  members failed, and returns `PartialFailure` with the report, as before.
+  A host that reconciles a stopped mob resumes it first; a host that
+  activates its runtime itself activates it first
+  (`activate_without_identity_context()`, or the identity bootstrap); a
+  runtime from `UnifiedRuntime::builder().build()` is already activated.
+
+- **A work order offered to an agent key that holds a name alone names the
+  member of that name, and is refused where no member holds the name
+  (behavior change):** Core's own designation of an acceptor
+  (`{kind: "local", key}`) takes any owner key, and an agent key with no mob
+  before its id (`{"kind": "agent", "id": "team:alice"}`) is the key a
+  member writes as the `owner` of an item it claims as itself. As the
+  acceptor of an order such a key named nobody. 0.9.21 and 0.9.22 answered
+  the offer `committed`, whatever the name, and stored the order under that
+  key with no seat, and no caller can act as that party: a member the name
+  names found nothing pending, read `order_not_found` for the order's id,
+  and could neither accept nor decline it. Only the offerer and an operator
+  could read the order, and nothing ended it but its offerer (a withdrawal,
+  or a later offer that replaced it) or the time limit the offer stated.
+  The order door (`meta/workgraph/orders/offer`) and a member's own
+  `workgraph_order_offer` now read such a key as the member of their mob
+  that its id names, before the offer is decided: a name by the name rule,
+  and a string that begins with `mk--` as a member id. A member's tool
+  reads the key in the member's own mob. Where the name names a member, the
+  offer is decided as an offer by the member's own key is:
+  where the member can take it, the order is stored under the
+  member's own key, with its seat, and the member
+  finds it pending and can accept it. Where no member of the mob holds the
+  name, the offer is refused `authority_not_live`, as an offer that names
+  nobody in any other spelling is, where it was answered `committed`. A
+  member with no seat is answered the same, and a member private to a
+  person is refused as by its own key. Two keys are stored as written, as
+  before: an agent key whose id holds a slash and has not the form
+  `mob/<mob_id>/agent/<member_id>`, which names no member, and a key of any
+  other kind (a person's key of kind `principal` is still an acceptor with
+  no seat). An order that 0.9.21 or 0.9.22 stored under an agent key that
+  holds a name alone stays `offered` until its offerer withdraws or
+  replaces it; past a time limit the offer stated, a read shows it
+  `offered` with the standing `offer_expired_unobserved`. `orders/list`
+  with `all: true` shows it to an operator, as an order whose acceptor has
+  no `seat` and whose key is no member's. See Upgrade notes.
+
+- **A work order exchange declaration that names its accepting member by the
+  member's name holds that member (behavior change):** A row of the
+  declaration names the member that accepts (`acceptor_member`) by a text
+  the host writes. A member is seated under a member id, which is its name
+  only where the name has the shape of one (an ASCII letter or `_` first,
+  then ASCII letters, digits, `-` and `_`); any other name is seated under
+  the member id the mob's name rule gives it (`team:alice` under
+  `mk--team_calice`). Where a row named such a member by its NAME, the row
+  held nothing until this release: an apply reached no seat
+  (`exchanges/apply` and `exchanges/get` read the member `not_pinned` with
+  the reason `no_live_seat` at every step, seated or not), and a local
+  offer to the member was admitted without an apply, as an offer to a
+  member no row names is. A row that named the member by its member id held
+  it, and a host whose members are all named in the shape of a member id
+  was not affected. The accepting member of a row is now read as an offer's
+  acceptor is: a name by the name rule, and a text that begins with `mk--`
+  as a member id as written. So an apply reaches the seat of the member the
+  name names; the member's row reads `no_apply_in_this_load` once the
+  member is seated and `pinned` after the apply; and the member takes no
+  local offer, offered by its name, by its member id or by an agent key
+  that holds either alone, from the host door or from a colleague's own
+  tool, until `exchanges/apply` has reached its seat in this load of its
+  mob. Such an offer is answered `authority_not_live`, where it was
+  committed. The row keeps the text the host wrote, and every read shows
+  that text. Two things are as they were: the members of `offerer_members`
+  are read as written, and an order from another mob reaches only an
+  accepting member that its row names by member id. See Upgrade notes.
+
+- **Build callback options (behavior change):** the gateway takes what it
+  states about a build in the options of `callback/build_agent`
+  (`SessionAgentBuilder.build_agent` in Python,
+  `SessionAgentBuilder.buildAgent` in TypeScript) from the build itself, and
+  a label of the same name no longer sets it.
+  - `profile_name` is the role of the build's typed member binding, which a
+    mob gives its member's build. A build that is no mob member's is handed
+    none (`None`, `null`). Earlier releases took it from a `profile_name`
+    label, else a `role` label, of the build.
+  - `session_id` is the id of the session the build is seated on, and none
+    (`None`, `null`) where the build carries no session. Earlier releases took
+    it first from a label named `session_id`. `resume_session_id` is
+    unchanged.
+  - Among `labels`, the five labels a mob states for its member (`mob_id`,
+    `role`, `profile_name`, `meerkat_id`, `agent_identity`) are handed on
+    from a member's build alone, as its mob stamped them. On a build that is
+    no member's they are not handed on, and neither is a label whose key
+    differs from one of them only by letter case, on any build. Every other
+    label arrives as written, a label named `session_id` included.
+  - A mob member's build is handed the same profile name and member labels
+    as before, and the same session id unless a label named `session_id`
+    was written on the member: its builder is then handed the member's own
+    session id, where earlier releases handed on the label's value. What
+    changes besides is a session that is no mob member's and carries such
+    labels: its builder is handed no profile name and none of the five
+    labels, at its first build and at every later one, a session built by
+    an earlier release included. A builder that selects by one of them for
+    such a session reads a label of its own instead.
+
+- **Readers of `meta/query_events` on a gateway that keeps its event log in
+  memory (behavior change):** a gateway's in-memory event log is bounded
+  unless its launch says otherwise. A launch with `runtime_options.event_log =
+  {"storage": "memory"}` and no further key (`event_log.memory()`,
+  `eventLog.memory()`) kept every event until the gateway stopped; it now
+  keeps the newest 50,000 events within 64 MiB. Two things change for a reader
+  of `meta/query_events` on such a gateway. A reader that pages with
+  `after_seq` and falls behind the rows kept is refused with `-32063` until it
+  reads on from the oldest row kept (`resume_after_seq`), where it was
+  answered every row before. And a request without a cursor is answered the
+  rows kept, not every row since the gateway started: once the log has passed
+  a limit that answer is short, and nothing in it says so unless the request
+  asks with `require_complete`. The Python and TypeScript SDKs of earlier
+  releases do not know `-32063`: they raise their plain `RpcError` with the
+  `code` and the `data`, so a reader that fell behind fails where it was
+  answered before, and must catch that error and read on from
+  `data.resume_after_seq`. Their `query_events` cannot send `require_complete`
+  either: a reader on an earlier SDK that needs every row declares the log in
+  the raw form, `{"storage": "memory", "unbounded": true}`, or upgrades. To
+  keep the earlier behaviour on this release's gateway, launch with
+  `"unbounded": true` (`event_log.memory(unbounded=True)`, `eventLog.memory({
+  unbounded: true })`). An earlier gateway keeps every event without the key,
+  and the SDKs refuse the key against it (see Added).
+
+- **Readers of `meta/query_events` that kept a cursor across a gateway restart
+  (behavior change):** `meta/query_events` refuses a request whose `after_seq`
+  is greater than the `seq` of the newest row (`-32063`,
+  `event_log_cursor_ahead`), on a bounded and on an unbounded log; it answered
+  no row before. A reader that kept a cursor across a gateway restart was
+  answered no row until the new log had grown past its cursor, and then rows
+  of the new log as if they followed the old ones. It is still answered that
+  way once the new log is longer than the old cursor: compare `source_epoch`,
+  which the payload of an agent event carries beside its `session_id`, to
+  notice a restart. An earlier SDK raises its plain `RpcError` for this
+  refusal too, where it returned an empty list.
+
+### Added
+
+- A held identity request shows it when a profile gives its placed agents
+  the work order tools. A mob profile's optional `tools.placed_work_orders`
+  (see the Meerkat changelog) is shown in the rendering of a held identity
+  request as `Work orders on another host: yes`, after the grant gate, only
+  for a profile that sets it, and the profile's digest covers the key. A
+  profile without it is rendered and digested as it was.
+
+- Console: the New agent and Edit forms have a Group field for an agent's
+  display group, the section the sidebar, the roster panel and the topology
+  list it in. It offers the sections (Personal, Coordinators, Domains,
+  Internal, Other) and takes any other name, trimmed; it is stored as the
+  label `group`, and an emptied field takes the label off. A host's
+  `console_group` label, where an agent carries one, is read first; the Edit
+  form's hint then names that group and says it is read before the field's
+  value. Display only in the Console: its views are the only
+  readers there. The New agent form now writes the label `group`, and a host
+  whose access rules select agents by that label reads it as an access
+  attribute too (see the console guide, "Which section an agent is listed
+  in").
+
+- The gateway writes a line for each member its start leaves broken, with
+  the reason: `the mob's start left this member broken` at WARN, with
+  `member`, `code` (Core's refusal code, `none` where Core recorded none)
+  and `reason`. Its ready warning counted and named the members without a
+  reason, so the cause was readable only from `broken_members`. The lines
+  are bounded as the names in the ready warning are, at eight: the reason
+  of a ninth member is read from `meta/status`. Shown by rows over the real
+  gateway: one line for one member left broken, eight for nine.
+- The event log a gateway keeps in memory takes limits.
+  `runtime_options.event_log` with `storage = "memory"` reads `max_events`
+  and `max_bytes` (positive integers) and `unbounded` (a boolean). The
+  Python SDK declares them with
+  `event_log.memory(max_events=..., max_bytes=..., unbounded=...)`, the
+  TypeScript SDK with `eventLog.memory({ maxEvents, maxBytes, unbounded })`.
+  The log keeps its newest events within both limits and drops the oldest
+  beyond them. A limit that is not named has its default: 50,000 events,
+  and 64 MiB counted as the gateway holds an event in memory, which is
+  several times its JSON size. `unbounded` keeps every event until the
+  gateway stops and cannot be combined with a limit. A value the gateway
+  cannot honour fails initialization, and so does any of the three keys
+  with `storage = "null"`. Any other key of the object is not read, as
+  before; the storage census (`meta/status`, `storage.slots`) now names
+  such keys, and the limits in force.
+  A gateway that reads the three keys lists the feature capability
+  `event_log_retention` (`supports_event_log_retention`,
+  `supportsEventLogRetention`). An earlier gateway ignores them and keeps
+  every event, so both SDKs refuse a launch that names one of them against
+  a gateway without the capability: the start fails with
+  `CapabilityUnavailableError` once `meta/init` has settled, and the
+  gateway is stopped. See `docs/reference/configuration.mdx`.
+- `meta/query_events` refuses a cursor its log cannot serve, with the new
+  code `-32063` and `data`
+  `{kind, after_seq, earliest_retained_seq, latest_seq, resume_after_seq}`,
+  instead of answering it short. `event_log_history_trimmed`: a row the
+  request could have selected was dropped after its `after_seq`.
+  `event_log_cursor_ahead`: `after_seq` is past the newest row, so the
+  cursor is not of this log (a cursor kept from a gateway process that has
+  since stopped). Either way `resume_after_seq` is the cursor to read on
+  with, one below the oldest row kept (`null` while the log holds no row:
+  send no cursor): a reader handles both kinds in one branch, and the
+  request it sends next is answered unless further rows were dropped
+  meanwhile. What a request could have selected is judged by its mob, its
+  `member_id` and its `event_types`: the reader of one agent is not refused
+  because another agent's rows were dropped. Both SDKs raise the refusal
+  typed: `EventLogHistoryTrimmedError` and `EventLogCursorAheadError`, each
+  an `EventLogCursorRefusedError` with `after_seq`, `earliest_retained_seq`,
+  `latest_seq` and `resume_after_seq` (camel case in TypeScript, with the
+  guards `isEventLogCursorRefusedError`, `isEventLogHistoryTrimmedError`
+  and `isEventLogCursorAheadError`), and export
+  `EVENT_LOG_CURSOR_REFUSED_CODE`. See `docs/api/rpc.mdx`.
+- `meta/query_events` takes `require_complete`. A request with no
+  `after_seq`, or with 0, is answered the rows the log holds; with
+  `require_complete: true` it is refused with `-32063`
+  (`event_log_history_trimmed`, `after_seq` 0) when rows of its selection
+  were dropped, so a reader that needs its selection from the first row on
+  is told when the start is gone. `query_events(require_complete=True)` in
+  the Python SDK, `queryEvents(query, { requireComplete: true })` in the
+  TypeScript SDK. A gateway from before this release ignores the key and
+  keeps every event, so its answer is complete.
+- For Rust hosts: `MemoryEventLogStore`, the event log a gateway keeps in
+  memory, with its `EventLogRetention`; `EventLogCursorRefusal` (with
+  `EventLogCursorRefusalKind`), the error a store returns from a query to
+  have `meta/query_events` answer `-32063`, so a store of a host's own
+  that drops rows can tell its readers the same way;
+  `EventLogStore::query_with_options` with `EventQueryOptions`, a provided
+  method that carries `require_complete` to the store (the provided form
+  answers as `query` does, which is right for a store that keeps every
+  row; a store that can drop rows must override it); and
+  `EVENT_LOG_CURSOR_REFUSED_CODE`.
+- Python and TypeScript SDKs: a typed `DecisionPresentation` for what a host
+  showed of a durable decision. `MobHandle.decisions_present` /
+  `decisionsPresent` and the `presentation` of a `DecisionAttestation` take
+  it beside the mapping they took before. It is built from named members
+  (the audience, the subject digest, the parts shown, the channel and
+  message references, the time, and the optional part size and link) and is
+  checked when it is built, before anything is sent. A member of the wrong
+  type, an integer outside the range the request carries, a digest that is
+  not `sha256:` and 64 lowercase hex digits, an empty approver id, reviewer,
+  channel reference, message reference or link reference, and a part size
+  of 0 are refused there, in a message that begins with the member at
+  fault. `DecisionPresentation.from_rendering` / `fromRendering` builds the
+  presentation of a rendering that was shown whole from the answer of
+  `decisions_rendering` / `decisionsRendering`, carrying its digest, its
+  part size and its parts over as they are. The remaining rules of a text
+  and everything that depends on the held decision stay with the gateway,
+  which answers as before. A mapping is still accepted in both places and
+  is sent as it is.
+- Python and TypeScript SDKs: a host can name the root of the members'
+  comms key pairs. `MetaBuilder.session_identity_config_root(path)` (Python)
+  and `MetaBuilder.sessionIdentityConfigRoot(path)` (TypeScript) send
+  `runtime_options.session_identity_config_root`, which the gateway already
+  takes and the Rust builder already sets. With it the gateway keeps each
+  member session's key pair under `<path>/.rkat/session_comms_identity` and
+  looks nowhere else; without it the key pairs stay under the per-user
+  default of the account that runs the gateway, as before. Until now a host
+  on either SDK could send the key only from a hand-built `meta/init`
+  payload. It matters for a state directory that moves to another machine:
+  a restored member's comms endpoint must match the one its state recorded,
+  and a start that does not find the key pairs brings every restored member up
+  broken. Turning it on, or changing it, for members whose key pairs are
+  elsewhere brings each of them up broken at the next start: copy their
+  per-session directories into `<path>/.rkat/session_comms_identity` first.
+  The option's row in the configuration reference is new as well. An empty
+  path is refused by both builders before anything is sent.
+- Python and TypeScript SDKs: a host can observe the gateway's startup
+  phases while `connect()` waits. `MetaBuilder.on_init_progress(handler)`
+  (Python) and `MetaBuilder.onInitProgress(handler)` (TypeScript) call the
+  handler once for each `meta/init_progress` phase the gateway names
+  (`storage`, `owner_publication`, `prepare`, `roster`, `register_owners`,
+  `activate`, `restore`, `schedules`, `serve`, and `cleanup` before a failed
+  settlement). The handler gets an `InitProgress` with the init id and the
+  phase as the gateway sent them, in the gateway's order, and every call
+  happens before `connect()` returns or raises. If the wait ends with
+  `InitOutcomeUnknownError`, the error's last phase is the last one the
+  handler was given. The handler only observes: its return value is ignored,
+  an exception it raises is logged as a warning and dropped, and the
+  gateway, which asks for no answer to a progress notification, never waits
+  for the handler itself. A handler that blocks holds up the host's event
+  loop, which also runs the provider callbacks the gateway makes during
+  startup and notices the host's own init deadline: a callback that arrives
+  meanwhile starts only when the handler returns, and an init that has
+  settled by the time a deadline is noticed late is reported as it settled.
+  A config built without the builder takes the same value as
+  `init_progress_handler` (Python) or `initProgressHandler` (TypeScript).
+  Nothing changes on the wire or in the gateway, which has sent these
+  notifications since Meta 0.9.0; an older gateway that answers `meta/init`
+  once never calls the handler.
+
+- `meta/status` and the gateway's init result name the members whose last
+  wake ended for a cause that clears on its own and that have not come up
+  since: `retrying_members`, each entry with `member_id` and `kind`
+  (`resume_gate_unavailable`, `wake_timed_out`, `build_preparation_refused`;
+  `hosting_claim_held` is reserved). Such a member is not broken and was
+  listed nowhere: it read as dormant, and the cause was in Core's warning
+  in the log alone. The field is present only when there is such a member,
+  so a result that names none has the keys it had; when Core cannot list
+  its entries the result carries `retrying_members_error` and no list. The
+  entry goes when a wake of the member ends live, when the member is
+  recorded broken or when it is retired, and a new process starts without
+  it. The gateway also logs one warning at ready with the count and up to
+  eight names. An entry carries the kind and never the failure's text.
+  Python SDK: `StatusResult.retrying_members`, a list of the new
+  `RetryingMember` (`member_id`, `kind`), empty when the gateway names
+  none, and `retrying_members_error`, the gateway's text when it could not
+  list them (`None` otherwise). TypeScript SDK:
+  `StatusResult.retryingMembers`, optional, of the new `RetryingMember`
+  (`memberId`, `kind`), and `retryingMembersError`, optional. In both, an
+  error text beside an empty or absent list means the list is unknown. A
+  delivery refused for the
+  session limit (`-32052`) is the plainest case: the member is named until
+  its next wake ends live. Shown by rows over the real gateway for the
+  status read; the init result writes the list through the same function,
+  which a unit row holds, and no row holds a member retrying at ready. See
+  "`retrying_members`" under `meta/status` in `docs/api/rpc.mdx`.
+
+- Python and TypeScript SDKs: a member's four `model_fallback_*` events are
+  typed. Python has `ModelFallbackSkipped`, `ModelFallbackStaged`,
+  `ModelFallbackCommitted` and `ModelFallbackTargetFailed` (base
+  `ModelFallbackEvent`, with `ModelFallbackModel` and
+  `MODEL_FALLBACK_SKIP_REASONS`), all subclasses of `UnknownEvent`.
+  TypeScript has `ModelFallbackSkippedEvent`, `ModelFallbackStagedEvent`,
+  `ModelFallbackCommittedEvent` and `ModelFallbackTargetFailedEvent` in
+  the event union, the guards `isModelFallbackSkipped`,
+  `isModelFallbackStaged`, `isModelFallbackCommitted`,
+  `isModelFallbackTargetFailed` and `isModelFallbackEvent`, and
+  `MODEL_FALLBACK_SKIP_REASONS`. The events arrive as they did, as an
+  unknown event with the wire payload in `data`: code that reads `data`
+  itself is unchanged.
+
+- The Console says which models a model fallback is about. The frame of a
+  skipped target names the target and the reason ("openai:gpt-5.5: request
+  unsupported"), the frames of a staged and a committed switch name both
+  models ("anthropic:claude-sonnet-4-5 to openai:gpt-5.5"). The frames
+  showed their title alone.
+
+- **A host can switch Meerkat's near-compaction notice off for its
+  members.** A member whose context nears a compaction is told once, by a
+  system notice that names `memory_handover`. A host that asks its agents
+  for the handover itself can now declare `near_notice: false` in its
+  compaction policy: `runtime_options.compaction` of `rpc_gateway`, the
+  `compaction` key of `meta_gateway`, and
+  `UnifiedRuntimeBuilder::compaction` for a Rust host. No notice is given
+  then, and nothing else changes: members are offered `memory_handover` as
+  before, a recorded handover is carried through every compaction, and the
+  policy's other keys mean what they meant. A host that states the key in
+  the Meerkat host config its gateway starts from (`[compaction]
+  near_notice`, through `meerkat_config_path`, which the SDK builders set
+  with `meerkat_config` and `meerkatConfig`) is heard as well. Where both
+  are given, the switch is kept from the host config when the policy does
+  not state it; every other key is the policy's, as before (a policy
+  replaces the host config's `[compaction]` section, an empty policy
+  included, so a policy that states only `near_notice` resets the other
+  keys too). A policy that does not state the key, on a host config that
+  does not either, behaves as before. The key takes effect for the members
+  built after the gateway starts with it. It needs Meerkat Core of this
+  release. (#3507)
+
+- Member hosts: a work order for an agent placed on a member host. The
+  WorkGraph stays with the gateway, so an agent built on a member host has
+  none of its own. Four work order tools now reach it there
+  (`workgraph_order_pending`, `workgraph_order_get`, `workgraph_order_accept`,
+  `workgraph_order_decline`), so that the host can hand it work and it
+  answers the offer as itself; a call travels to the gateway's host and runs
+  there as that agent. Both sides choose it, and a deployment that chooses
+  nothing behaves as before: the mob's definition sets
+  `placed_work_orders = true` in the profile's tool table, and the member
+  host is started with `rkat mob host --member-work-orders`, which the bind's
+  answer and the hosts list report as `capabilities.member_work_orders`
+  (`member_work_orders`, `memberWorkOrders` in the SDKs). The gateway takes
+  the key with the definition it is given, so no SDK call and no gateway
+  option is added. The host's side is the calls it has:
+  `meta/workgraph/exchanges/apply` with the placed agent as an acceptor pins
+  its seat, `meta/workgraph/orders/offer` hands it an order, and after the
+  agent's own turn accepted it the order reads `accepted`. A placed agent of
+  a profile without the key is offered no order tool, the declaration reports
+  it not pinned (`no_live_seat`) and an offer to it is refused `-32061`
+  (`authority_not_live`); a placed agent of a profile with the key is refused
+  on a host that was started without the option, and by a gateway whose
+  WorkGraph is switched off, before anything is sent to the host. Held by
+  four rows in each SDK's member host suite, against a real gateway and a
+  real `rkat mob host`. The RPC page's section "A work order for a placed
+  agent" has the calls; Meerkat's mobs guide ("Work order tools for a placed
+  member") has the rules of the four tools.
+
+- The Console shows a member's kickoff from the member's own record. The
+  gateway writes one Console frame for each phase a mob records of a
+  member's kickoff (kind `member_kickoff_updated`, under the member's
+  identity, with the phase, the error of a failed kickoff and the member's
+  role), and the activity rail, Today and the logs read it: "Kickoff
+  started", and "Kickoff failed" as a warning with the reason. Until now the
+  Console learned of a kickoff only from the notice a wired peer received,
+  so a member wired to nobody showed no kickoff at all, a failed one
+  included. A kickoff needs no first message: a mob runs one for a fresh
+  `autonomous_host` member (the default runtime mode) at every spawn, so
+  nearly every spawn of such a member now writes three frames (pending,
+  starting, started), not only a spawn with a first message, and whatever
+  counts a member's Console events counts them. The spawns
+  that run no kickoff write none: a member its mob spawns again from an
+  adopted identity's declaration (an identity reconcile spawn), a resume of
+  a session whose first turn already started, and a `turn_driven` member
+  spawned with no first message. Where a peer's notice of the same phase is
+  held too, the two are one line. The frame is read by whoever may view the
+  member, where the gateway can tie the record to the member's seat. A
+  record it cannot tie to one is read by administrators only on a console
+  that identifies people; the Console guide lists the cases, a member with
+  no session in the gateway's process among them. A pending record is such a
+  record when the gateway reads it before its member is on the roster, which
+  is the usual order, because a mob writes it when it admits the spawn: on
+  such a console that "Kickoff pending" is read by administrators only, and
+  whoever may view the member reads the kickoff from "Kickoff starting" on.
+  In the member's own
+  conversation the kickoff's status row appears when the history is loaded.
+  A gateway writes the frames for the kickoffs a mob
+  records from its first start on this release (a mob's first start, and a
+  mob created again under its id, also look back 1,024 journal events for
+  them); a member of a mob that a member's own tool created has none, and
+  its kickoff shows only through the notices its wired peers receive, as
+  before. The frame is removable by the console log's retention, and a
+  gateway of this release walks the old end of a log that declares one once
+  more at its first start (see "Console log retention" in the configuration
+  reference). A Console of an earlier release names the frame in one
+  neutral line.
+
+- A host can spawn a member whose kickoff tells no peer, through the stdio
+  gateway and both SDKs. The member form of `meta/spawn_member` (`profile`,
+  `meerkat_id` and `initial_message`) reads one typed member,
+  `kickoff_notices`: `wired_peers`, the default, or `off`. With `off` the
+  phases of the member's kickoff are not sent to its wired peers as
+  lifecycle notices, each of which costs the receiving peer a model turn.
+  The first message is recorded and run as before, and the member's own
+  status holds the kickoff's phase (`kickoff.phase` in `meta/member_status`
+  and in the member's row of `meta/list_members`). It is Core's per-spawn
+  option, recorded with the member and kept by its respawn: see the Core
+  changelog and "Spawning a member whose kickoff tells no peer" in Core's
+  comms guide.
+  - A value that is neither `wired_peers` nor `off` is refused with `-32602`
+    (`Invalid params: kickoff_notices: ...`) before anything is reserved or
+    spawned. `null` states nothing. A member of another name is not read,
+    as before.
+  - Python SDK: `MobHandle.spawn_profile_member(profile, meerkat_id, *,
+    initial_message=None, kickoff_notices=None)`, new, the typed call for
+    the member form; it answers a `ProfileMemberSpawnResult`. TypeScript
+    SDK: `MobHandle.spawnProfileMember(profile, meerkatId, { initialMessage,
+    kickoffNotices })`. Both refuse a value outside the two before anything
+    is sent.
+  - Both SDKs' `RichMemberSnapshot` (the answer of `member_status` and
+    `memberStatus`) now carries `kickoff`, the member's kickoff state as the
+    gateway answers it, which the typed snapshot left out. It is where a
+    host that turned the notices off reads the kickoff's outcome.
+  - A Rust host states the option on Core's `SpawnMemberSpec`
+    (`with_kickoff_notices`), which `UnifiedRuntime::spawn` takes as it is.
+  - The option is per spawn and exists on this form only. A long-term
+    agent's kickoff notices are sent as before, and so are those of a member
+    that `meta/ensure_member` spawns: a roster row (`DurableAgentSpec`) and
+    an `ensure_member` request do not carry it. No agent-facing spawn tool
+    takes it.
+
+  See `meta/spawn_member` in `docs/api/rpc.mdx`. (#3508)
+
+- Forge: the terminal command drives only the server of its own folder's
+  build. Forge's local `/api/capabilities` answer gains `guide_runtime`, the
+  runtime selected for Forge's own setup team: its Meta and Core versions
+  and, for a selected gateway file, the file's digest; `null` without a
+  selection; never a path. The browser pages do not read it. `meta-forge
+  version` shows the Forge release, the agent team runtime and the guide
+  runtime of its folder and of the server. Every other command that drives
+  the server stops with exit code 80 and names both sides when one of the
+  three differs. A server that does not report its guide runtime is served,
+  and the command says so on standard error.
+- Forge: a package records what it pairs. The `pairing` entry of a
+  package's `standalone-manifest.json` names its Forge release, the runtime
+  of Forge's own setup team and the public Meta release that agent teams
+  install (with the keys `/api/capabilities` reports for them), the
+  application runtime, the supplemental native programs, and which of these
+  runtimes are on another Meta release than the setup team's. It is written
+  when the package is built, selects nothing, and is worked out again from
+  the package's pins and from Forge's code at every start. The release
+  script prints it when it checks a package.
+- Python and TypeScript SDKs: the handler of a host tool reads the dedupe
+  key of its call. In Python a handler that declares a `call` parameter
+  reads `call.dedupe_key`, a `ToolCallDedupeKey` (`run_id`, `round`,
+  `call_id`, `call_digest`): two keys of one call are equal and hash alike.
+  In TypeScript the handler's third argument has `call.dedupeKey`, a
+  `ToolCallDedupeKey` (`runId`, `round`, `callId`, `callDigest`). The key is
+  absent (`None` in Python, no member in TypeScript) for a call made outside
+  a run's tool round, under a gateway that sends none, and where the key
+  that arrived is not complete; an absent key never fails a call. Both SDKs
+  export `ToolCallDedupeKey`, with `ToolCallDedupeKey.from_wire` in Python
+  and `parseToolCallDedupeKey` in TypeScript for a host that reads the wire
+  object itself. A handler that does not take the call is served as before.
+- `rpc_gateway` and `meta_gateway` honour `RKAT_IDLE_MEMORY_RETURN_SECS`,
+  off unless it is set. A gateway with many members keeps its resident
+  memory near the peak of its last burst of turns, because glibc keeps
+  freed memory inside its arenas. With a number of seconds the gateway looks
+  at its members' sessions that often and, once two looks in a row find
+  them unchanged and none in a run, asks glibc to return the memory it
+  holds free to the system. A member that is not in a run does not keep the
+  gateway from returning memory, whatever stands open for it (a background
+  job, an input that has not been taken up). The gateway's own work after a
+  burst takes part of the returned memory back, so a later look of the same
+  idle stretch returns memory again once the gateway has grown, since the
+  last return, by an eighth of what that return left and by 64 MiB at
+  least, never twice within a minute. Both gateways' default log filters
+  show the feature's lines: one at INFO at the latest five seconds after
+  the start that says it is on, and one for each return of 64 MiB or more;
+  a gateway that left it off writes none. Measured with 128 members: the
+  first return gave 981 MiB of 2,895 MiB back in 215 ms. The gateway then
+  worked on for eight minutes on what the burst had left behind and touched
+  about 500 MiB of the returned memory again each minute, and each minute
+  the return handed that back: seven returns in all. At rest the level then
+  rose by 189 MiB and stood there, under an eighth of what the last return
+  had left, and memory was not returned again. The next burst takes the
+  memory back within a few turns, so the return lowers the level between
+  bursts and not the next peak, and a gateway that is never idle returns
+  nothing. Unset or `0` changes nothing; a value that is not a whole number
+  of seconds is refused at startup; glibc only. See
+  [Idle memory return](docs/guides/deployment.mdx#idle-memory-return).
+- For an embedder with a metadata store of its own: `PersistentMetadataStore`
+  has three new provided methods, `set_compaction_floor_record`,
+  `clear_compaction_floor_record` and `compaction_floor_records`, with the
+  record type `CompactionFloorRecord`. `meta/compact_member` writes the
+  record before its first rebuild asks Meerkat for the seat with the
+  temporary threshold, and the gateway removes it once the threshold is off
+  and no removal is owed, so that a restart of the gateway no longer
+  forgets the threshold where the store keeps the record (see Fixed). The
+  stock stores implement the three: the SQLite store and the host store
+  keep the record across restarts; the in-memory store, and a SQLite store
+  opened in memory, keep it for the life of the process. A store outside
+  Meta compiles as it is and keeps no record until it implements them.
+  `set_compaction_floor_record` answers how long the record is kept (a
+  `RecordRetention`, or `None` from a store that keeps none, which is what
+  the provided method answers); a write that fails refuses the rebuild
+  before Meerkat is asked. Over a store that keeps no record across a
+  restart, the verb's answer says that a restart forgets an owed removal.
+- Forge: `meta-forge`, a terminal command beside `start.sh` in the Forge
+  folder, drives a running Forge from the same computer, over SSH too: talk
+  to the guide, accept a plan, install an agent team on this computer and
+  operate it, with text, JSON or JSON Lines output, typed exit codes and
+  digests for approvals. It never takes or shows a secret value. It is in
+  Forge's source tree and in Forge packages built from it; a package built
+  earlier does not have it.
+- The console page of another gateway can use a gateway's console.
+  The new launch option `console_allowed_origins` lists the origins whose
+  pages the console answers: `runtime_options.console_allowed_origins` on
+  `rpc_gateway`, the `console_allowed_origins` init parameter on
+  `meta_gateway`, `UnifiedRuntimeBuilder::console_allowed_origins` in Rust,
+  `.console_allowed_origins([...])` in Python and
+  `.consoleAllowedOrigins([...])` in TypeScript. At most 32 origins, each an
+  `http` or `https` origin with no path; a wildcard, `null` and a value
+  outside the form fail the launch. No origin is listed by default, and a
+  gateway that lists none lets no other origin's page read its answers, as
+  before.
+  - For a listed origin the console answers the browser's preflight and
+    puts `Access-Control-Allow-Origin` (naming that origin),
+    `Access-Control-Allow-Credentials: true` and `Vary: Origin` on every
+    answer of its JSON routes, its two RPC endpoints, the blob route and
+    its event streams, a route's own 401 included. The wildcard origin is
+    never sent, `authorization` is not an allowed request header, and the
+    live WebSocket route is not among the routes.
+  - Listing an origin lets that origin's pages act at this gateway as
+    whoever is signed in here, within its rules: the caller is whoever the
+    request's own credential names at this gateway, and this gateway's
+    access rules decide every read and every write. Nothing the other
+    gateway knows names the caller.
+  - A listed origin is answered only while access control is on. While it
+    is off, a request from a listed origin that is not a preflight is
+    refused before any route runs, with `403` and
+    `{"error": "remote_reach_refused", "reason": "access_control_off", "message": "..."}`,
+    on the RPC endpoints too, and a stream opened from a listed origin ends
+    when access control is switched off.
+  - A gateway's own page needs no listing and is answered as before
+    whatever is listed: the page whose origin is the request's `Host`, and
+    on both bundled gateways the page of the launch's public base URL
+    (`http_public_base_url`).
+  - On `meta_gateway` the list joins the resume key of a launch that lists
+    an origin: such a launch with `--resume-from-registry` is answered only
+    by a live runtime whose launch listed the same origins, in any order. A
+    launch that lists none keeps the key it had.
+  See `docs/guides/authentication.mdx`, "A console page of another
+  gateway", for what the sign-in in front of such a gateway has to do.
+- The console configuration file takes `[[gateways]]` tables (`id`, `name`,
+  `base_url`; at most 16): the other gateways this gateway's console page
+  shows beside its own. `meta_gateway` reads them from
+  `config/console.toml`, `rpc_gateway` from the file
+  `runtime_options.console_config_path` names. The list reaches the page as
+  `gateways` of `GET /console/experience`, the same for every caller the
+  route answers, and grants nothing: each listed gateway decides what it
+  answers. A list outside its form, or one that names the gateway's own
+  address, fails the start. A Rust host reads it with
+  `ConsoleListedGateways::from_console_config_path` and hands it to
+  `UnifiedRuntimeBuilder::console_listed_gateways`. See
+  `docs/reference/configuration.mdx`, "Listed gateways".
+- Console: one console page shows several gateways. With `[[gateways]]`
+  tables in the console configuration, a strip above the console names the
+  page's own gateway and each listed one with what the page knows of it:
+  how many agents the person sees there, that a sign-in is needed, that the
+  gateway's access control is off, or that it cannot be read. Choosing an
+  entry shows that gateway in the page, as that gateway shows itself to the
+  person; every request goes to it with what the browser holds for it, and
+  the page holds no credential of it. A person signs in at each gateway, in
+  that gateway's own console, and each gateway's own access rules decide
+  what they see and may do there: the console offers at a listed gateway
+  what it offers in that gateway's own page, messages, decisions on held
+  actions, schedules, changes to agents and an administrator's access
+  configuration included. One gateway is shown at a time, in the look of
+  the page's own gateway (the person's choices, else the defaults its
+  `appearance` sets): a listed gateway's own `appearance` is not applied in
+  another gateway's page. Voice, custom panels, inline MCP Apps, host
+  attention items, the sign-out, the logo and sidebar buttons that name a
+  page of a listed gateway are not offered in another gateway's page. The
+  gateways of one console belong on one site, each under a host name of its
+  own: the page relies on the cookie of the sign-in in front of each
+  gateway, which a browser sends across sites only where third-party
+  cookies are allowed. See the console guide, "Several gateways in one
+  console".
+- Python and TypeScript SDKs: an agent's display group by a member of its own.
+  `AgentSpec.display_group` and `AgentSet.display_group` (`displayGroup` in
+  TypeScript) write the label `group`, `clear_display_group`
+  (`clearDisplayGroup`) takes it off, and `AgentRecord.display_group`
+  (`displayGroup`) reads it back. The value is trimmed and checked in the SDK
+  before anything is sent; no request member is new. A host whose access rules
+  select agents by that label reads a display group as an access attribute
+  too.
+- TypeScript SDK: `rt.listIdentities()`, the roster as the Console lists it
+  (`meta/console/list_identities`), which the Python SDK has as
+  `list_identities()`. Only a Console the host opened answers it; one that
+  requires a signed-in caller refuses it with the gateway's `RpcError`
+  (`-32600`, kind `unauthenticated`), where the Python call raises
+  `TransportError`.
+
+### Changed
+
+- Console: the sidebar, the roster panel and the topology list an agent in
+  the same section, by one rule: the console's `agent_list.group_by`
+  selectors where it names any, then the agent's explicit group
+  (`console_group`, else `group`), then the default as before. Four things
+  change:
+  - The roster panel now follows the configured selectors, fallback group
+    and section order, and lists a helper in the section of the agent that
+    started it, as the sidebar did. The topology already drew a helper in
+    its starter's lane and still does.
+  - A group whose name contains none of the section words (coordinator,
+    personal, internal, domain, specialist, responder, communication) is
+    listed as a section of its own name; `Other` as the whole name is
+    listed under Other. Before, such a group fell back to the section the
+    role's name suggested.
+  - With selectors, an agent they give no value has its explicit group
+    before the fallback group.
+  - A `group` label that is empty or only spaces is no group: the agent is
+    listed as if it had no such label (the gateway still accepts and keeps
+    the value). Before, the sidebar read its role's words only, so a role
+    such as `internal-audit` that names a section only by its group words
+    was listed under Domains.
+  An agent without a `group` or `console_group` label is listed as before
+  in the sidebar and the topology.
+
+- Forge: a start that Forge runs follows the steps the application reports
+  (an application built by this Forge reports them, and Forge shows them)
+  and ends after 240 seconds without a step or 1,200 seconds in all, where
+  every start had 240 seconds in all; an application that reports no step
+  keeps that one limit.
+  From `Starting the agent runtime.` to `The agent runtime is ready.`
+  only the 1,200 seconds apply, because a restart that restores agents
+  which were in the middle of a run is silent for the length of the restore
+  (in one measurement with a debug gateway on one computer about 25 seconds
+  for six agents with about 800 MB of stored state, about 160 seconds on
+  one processor core), at the price that a gateway which hangs there
+  without exiting is noticed only when the 1,200 seconds end; see "A start
+  runs out of time" in Forge's troubleshooting page.
+  A background service is started by the support files saved when it was
+  installed, so one installed by an earlier Forge keeps the one limit, and
+  its application reports no step, until **Apply support update** under
+  **Installation support** replaces them.
+- Forge: a package installed as a background service by its own commands
+  follows the same steps under the same limits. Its service ends a start as
+  Forge does; its `start` and `restart` commands print the steps they find
+  (they look once a second) and wait 250 seconds after the last one, to at
+  most 1,210 seconds and for all of those while the agent runtime starts,
+  where they waited 250 seconds in all; until the application is ready
+  `status` shows the last step as `startup`. The update of an application
+  that runs as a background service no longer ends after 270 seconds while
+  the new version still reports its start: a start that reports steps
+  suspends that wait and the update's own 1,200 seconds, for at most 1,200
+  seconds. A service that still runs the support files of an earlier Forge
+  reports no step to the update and keeps the 270 seconds. When the new
+  version does not pass and the previous version is started again, the
+  steps of that start suspend both in the same way for up to 1,200 seconds
+  of their own, so an update can now take up to 3,600 seconds where it
+  took up to 2,400.
+- Forge: an agent team that Forge compiles installs Meta 0.9.22, where it
+  installed 0.9.11: the `meerkat-meta` 0.9.22 client, pinned by its SHA-256,
+  and the `rpc_gateway` and `meta_gateway` of the `meta-v0.9.22` release,
+  checked against that release's checksum manifests. The models a team may
+  name are those of the 0.9.22 catalog: the earlier ones and
+  `claude-fable-5-2`, `gemini-4-carbon`, `gemini-4-hydrogen`,
+  `gemini-4-neon`, `gpt-6.2-astra`, `gpt-6.2-sol` and `gpt-live-1.1`. The
+  Guide rows of Forge's release inputs name the same release. A team that
+  is installed keeps the release it was compiled for, as before: Forge does
+  not update an installed agent team, and a package of another release
+  unpacked over one does not start and leaves its state as it is. To move
+  to 0.9.22, install the new package as a new team. Custom applications
+  keep their own runtime selection, and the published Forge 0.3.1 package
+  is as it was: a Forge package is cut from a commit whose Meta SDK is
+  unchanged since the guide's Meta release, and none is cut with this
+  change.
+- WorkGraph waits: a holder that a claim names by the session owner key of a
+  member's session is judged as that member (see Fixed), which changes what
+  a gateway answers for such a holder. A shared member named so in the realm
+  of its mob is woken once, as before, and a session that is no member's is
+  woken as before.
+  - A member's session named as a holder in the realm of another mob, or in
+    a realm that is no mob's, is woken no longer. Nobody takes a turn, the
+    wait is told, `owner_wake` reads `owed`, and the wake ends as
+    `undeliverable` at the wait's deadline plus seven days.
+  - A member that moved to another session after the claim is woken in the
+    session it is in when the wake arrives, and no longer in the session the
+    claim names.
+  - A member whose life ended, named as a holder by the key of the session
+    it had, is answered as when it is named by its member owner key: nobody
+    takes a turn, the wait is told, `owner_wake` reads `owed`, and the wake
+    ends as `undeliverable` at the wait's deadline plus seven days, and no
+    longer as soon as a pass finds that session ended.
+  - The wake of a member woken so has the form of a member's wake: its
+    facts are the last line of the prompt.
+  - On a store that keeps named audiences, what the wake says is judged for
+    the key the claim wrote, as before, and once more for the member under
+    its member owner key: the member is told why the wait ended only where
+    the host gives the item to both, and otherwise only that a wait on the
+    item ended.
+
+- Console: two things an event of a running member did as a side effect of
+  looking its member up no longer happen once the member's session has
+  been asked for (the entry under Fixed on a gateway's processor use while
+  a member runs says why the lookup went).
+  - A change of a live member's attributes (its labels, its role, its
+    wiring, its status) reaches the frames of a session that is in the
+    middle of a run at the session's next turn start or with the Console's
+    next sweep of its runtime, which runs every five seconds, whichever
+    comes first. Until now it reached them with the event after next. The
+    frames stored in between carry the member's attributes from before the
+    change. While the Console knows the member, a frame is shown only when
+    both the attributes stored with it and the member's current attributes
+    allow it, so a change that denies takes effect at once, on those
+    frames too, and a change that allows leaves them hidden. Once the
+    member has left, the attributes stored with a frame decide alone, and
+    the frames of that stretch are then shown as the attributes from
+    before a denying change allow. That case existed for the frames of up
+    to two events after a change; it now covers the frames of up to one
+    turn or five seconds. A run or interaction start, a read of the
+    identities and a pass at a run's end renew the attributes as before.
+    The same holds for the owner a nested mob gives its member: a member
+    whose attributes were read while its mob's owner was not yet known is
+    withheld from everyone but administrators on the frames stored until
+    the next of these renewals. See
+    [Timeline frames of members that changed or left](docs/concepts/access-control.mdx#timeline-frames-of-members-that-changed-or-left).
+  - An event that names a session its member has left (a retained event
+    replayed when a runtime registers or after a lag, or work still in
+    flight when a member is reset or spawned again) no longer starts the
+    first pass over the session the member holds now, once the session it
+    names has itself been asked for; before that it still does. The
+    session the member holds now is asked for by its own first event, by
+    the next sweep, by a run's end or by a read of its timeline. The same
+    holds for an event whose member's name is found in another runtime
+    registered for the default mob.
+
+- Console log: a runtime's position among its console events is written when
+  its projection has caught up, not with every event. The live projection of
+  a runtime registered for the default mob stored the position of the last
+  event it had written, the watermark its recovery after a lag replays from,
+  in a statement of its own after every event: a second commit beside the
+  frame's. It now hands the position to the log when it has caught up with
+  its channel and before a recovery reads it, and a recovery hands over one
+  position for its whole replay, where it wrote one with each of up to 4,096
+  events. A projection that keeps up writes a position with every event, as
+  before, and so do a registration's replay at its start and a shutdown's
+  last projection. Nothing replays from that position after a restart (a
+  registration writes everything its event store holds), so a crash loses
+  what it lost before: the events its process had not written. A position
+  the log refuses the live projection or its recovery is kept and written
+  the next time, and is warned of as a position. Before, it was dropped and
+  warned of as an event that was not written, and inside a recovery it
+  ended the replay; a registration's replay at its start and a shutdown's
+  last projection still treat it so.
+- Grant gates and identity tools: a member whose profile both denies an
+  identity tool and puts it behind a grant (`tools.deny` and
+  `tools.grant_gated` name the same identity tool) is now built, and the
+  deny wins (the tool is not offered and a call of it is refused
+  `access_denied`), where its build was refused before (`'<tool>' is
+  grant-gated, but the build's tool policy refuses it`). A member whose
+  profile gates an identity tool on a launch that offers no identity tool
+  is built now too, where its build was refused before (`... but no tool
+  source of this build provides it`): no identity tool is offered and a
+  call of the name is answered `tool_not_found`. Both come with the change
+  under Fixed for a member whose own profile puts an identity tool behind a
+  grant.
+- Configured agents: a label key the roster declares is the declaration's.
+  Every seat of a configured agent carries the declared value of such a
+  key (its first seat, the seat of an agent hosted on its first use, a
+  respawn's and a reset's), and the member reads it from then on, also
+  where the host's build customizer sets another value for that key;
+  before, the seat carried the customizer's value. A customizer that is
+  meant to own a label key must not find it declared in the roster. Labels
+  the roster entry does not name stay as the member's seat carries them.
+  This comes with the change under Fixed for a configured agent's labels
+  after a restart.
+- Console: the chat composer's text input grows with its draft. It is two
+  lines tall, and one line taller for each further line of the draft, up to
+  ten; a longer draft scrolls inside the input. A line that wraps at the
+  input's width counts as one that a line break starts. The height follows
+  the draft as it is typed, pasted and deleted, and is two lines again once a
+  send has emptied it. Enter still sends and Shift+Enter still starts a line.
+  Every chat panel has this composer: a docked chat, each panel of a split
+  and a side chat. The composer of the embeddable conversation panel
+  (`ConsoleComposer` of the components package) is unchanged.
+
+- Forge: a start that finds another pairing than its package records stops
+  with one line that names both sides, for example `This Forge 0.3.1 runs
+  its guide on Meta 0.9.23; this package carries the guide of Meta 0.9.22.
+  Unpack one complete Forge package into a new folder.` Such a difference
+  was answered with `Standalone preparation could not verify its public
+  package inputs.`, which every other refusal of a package still prints.
+  `start.sh` gains one step: after it installed the package's SDKs it
+  checks that `.venv` holds the Meta SDK and the Toolkit the package
+  records, and names both versions when it does not. The refusal of an
+  application SDK pair names versions too: the unsupported Meta or Toolkit
+  version beside the supported ones, and the Meta version a Toolkit
+  requires beside the selected one. Packaging refuses release inputs that
+  select the guide of another Meta release with both releases named. See
+  "The package and its runtimes do not match" in Forge's troubleshooting
+  page.
+- Python and TypeScript SDKs: the declared type of
+  `DecisionAttestation.presentation` is the typed `DecisionPresentation` or
+  the mapping (Python `DecisionPresentation | dict[str, Any] | None`,
+  TypeScript `DecisionPresentation | Record<string, unknown>`). Passing a
+  mapping is unchanged, and nothing changes at run time. Code that reads
+  `presentation` back from a `DecisionAttestation` it built narrows the type
+  first (for example `isinstance(attestation.presentation, dict)` in Python,
+  `presentation instanceof DecisionPresentation` in TypeScript): without that
+  a type checker reports the read of a mapping member.
+- Shutdown waits for the event log's last flush until the end of its event
+  drain window (`drain_timeout`, 30 seconds by default): a stop over a store
+  that does not answer takes the rest of that window, where it returned at
+  once. The log's first flush comes one flush interval after the log starts,
+  not at the start. The lines of a refused flush have new words (see Fixed).
+- `meta/compact_member`: an admission refused for certain answers
+  `compact_member_admission_failed` at stage `profile_restored`, where it
+  answered stage `dispatch`. Taking the temporary threshold off seats the
+  member once more: its generation advances, a run in flight ends as at a
+  respawn, and for an agent the host's configuration declares the host's
+  `customize_build` is asked for that seat (see Fixed).
+- A candidate launch of a host built with `extension-state` that registers a
+  tool bundle refuses a mob create that the extension checks, where it
+  admitted it, lists each mob it binds in `extension_mob_quarantines` as
+  `Unverifiable`, and reports the `extension-state` slot as `unverified` in
+  the storage census (see Fixed).
+
+### Fixed
+
+- An edge reconcile says which unwire the mob refused, and a gateway starts
+  past a wire to a placed agent that the mob keeps. On an identity-first
+  gateway, when the topology no longer names an edge and the mob refuses to
+  unwire it, the failure was filed under every edge the topology still
+  named, each with `operation` `reconcile`, and under no edge when it named
+  none: `meta/reconcile_edges` then answered a report with every list empty,
+  which reads complete, and an interrupted topology operation whose rollback
+  unwires an edge was settled as rolled back. In the default bootstrap mode
+  the roster's reconcile (`meta/reconcile_identity`) answered `-32603` for
+  the same refusal, and a gateway whose mob held such an edge did not start
+  (`identity-first bootstrap failed`). In this release the one such refusal
+  a gateway's reconcile is known to meet is of a wire between a placed agent
+  and an agent of the gateway. Now `meta/reconcile_edges` lists a refused
+  unwire as that edge's own failure, with `operation` `unwire` and the mob's
+  error, for every edge: the edge stays wired and is in neither
+  `unwired_edges` nor
+  `skipped_missing_members`, the other edges of the reconcile are wired,
+  unwired and reported as they are, the report is not complete, and an
+  interrupted operation stays pending until a reconcile in which the mob
+  takes the unwire. A reconcile that fails for another cause while the
+  topology names no edge is one failure with `operation` `reconcile` on a
+  placeholder edge, where it was an empty report. In the default bootstrap
+  mode the roster's reconcile and a gateway's start go on past a refused
+  unwire of one kind of edge: a wire the topology no longer names between a
+  placed agent and an agent that runs in the gateway's own process (not
+  placed, and not bound to an external runtime), both still served (listed
+  in the roster, or served from their record in the mob's identity store).
+  The identities' outcomes stand, the edge stays wired, and the failure is
+  reported on the host's error hook (`reconcile_incomplete`) and in the
+  gateway's log. The answer of `meta/reconcile_identity` does not list it;
+  `meta/reconcile_edges` does. Not changed: what the mob refuses; a refused
+  unwire between two local agents, between two placed agents (either wire
+  still delivers), or to an agent bound to an external runtime still fails
+  the roster's reconcile (`-32603`) and the start, also in a pass that
+  meets a refused unwire of the first kind as well; so does, for the
+  roster's reconcile, a refused unwire of an edge whose agent the roster
+  stopped listing; an unwire that does not answer within its bound still
+  ends the reconcile with its error; a flow run's start, which reconciles
+  the edges when the topology names any, still fails on a refused unwire;
+  and the lazy bootstrap modes, which log any failed edge reconcile and go
+  on, still report nothing on the hook.
+- A work order can be offered to a member by its name where the name is no
+  member id. A member id starts with an ASCII letter or `_` and holds ASCII
+  letters, digits, `-` and `_`. A member whose name has another shape (a
+  colon, a dot or a non-ASCII letter in it, or a digit first) is seated
+  under the member id the mob's name rule gives the name (`team:alice`
+  under `mk--team_calice`). A host whose members are all named in the shape
+  of a member id, none with `mk--` first, was not affected. 0.9.21 and
+  0.9.22 answered an offer that named such a member by its name
+  `authority_not_live`, as for a name no member holds: at the order door
+  (`meta/workgraph/orders/offer` with `acceptor: {kind: "member", member}`,
+  the form the SDKs' `work_order_member` and `workOrderMember` send) and at a
+  member's own `workgraph_order_offer` with the name in the member part of the
+  acceptor's key (`mob/<mob_id>/agent/<name>`; an agent key that holds the
+  name alone was answered `committed` and reached nobody, see Breaking). Only
+  an offer by the member id in one of those two forms reached the member. The
+  door and a member's offer tool now read the acceptor's member before the
+  offer is decided: a name by the name rule, and a member id (a string that
+  begins with `mk--`) as written, so an offer by the member id is admitted as
+  before. A name that itself begins with `mk--` is read as a member id, as it
+  was: a member named so is seated under the id the name rule gives the name
+  and is offered work by that id, not by its name. The order is stored under
+  the member's own key, and the member finds it pending and can accept it.
+  The door reads a name inside Core's own designation
+  (`{kind: "local", key}`) the same way. A name no member holds is still
+  answered `authority_not_live`, with the same bytes. Elsewhere a key that
+  names a member is still read as written and takes the member id: the
+  `acceptor` and `offerer` filters of an order list, at a member's tool and
+  at `orders/list` (a key that holds a name selects no order and answers no
+  error), the designations of the register tools (`to`, `participant`,
+  `decider`), and the targets of `workgraph_attention_reassign` and
+  `workgraph_policy_escalate`.
+- The Console shows a session's runtime notices after a restart interrupted
+  one of its tool processes. Core writes a notice of kind
+  `tool_process_recovery` for that (since Core 0.8.49), and the Console's
+  list of notice kinds lacked it, so a session notice snapshot holding one
+  was dropped whole: none of its notices were shown from it and its settled
+  attempts were lost, so a settled live notice could show again; nothing was
+  logged. The list now holds the kind, and it and the projection's other
+  wire vocabularies are held equal to Core's wire schema by a Console test,
+  so a kind Core adds fails the Console's tests until the list has it.
+  Notice blocks of type `tool_process_interrupted` and `fork_boundary` were
+  and are shown, as dividers.
+- A runtime follows its mob's events again after a read of the mob's event
+  journal fails. One task per mob of a runtime reads the mob's structural
+  events and does the runtime's part with each: it shows the event on the
+  runtime's own stream (`UnifiedRuntime::subscribe_mob_events`), releases
+  the idle-retire opt-in of a member that retired, asks for a pass of the
+  work orders between two mobs when a member's seat ends, does what follows
+  the end of a member private to a person, writes the record of a member's
+  kickoff into the Console events, and stores the cursor it has reached. It
+  reads through the mob's event subscription, which reads the journal by
+  cursor at its start when it begins after a cursor, whenever an event's
+  cursor is not the next one (a host's record takes a cursor too) and when
+  it falls behind the live feed, and which stops at its first failed read
+  (`mob structural event subscription stopped after catch-up failure`). The
+  task then ended without a line of its own. Where its first subscribe was
+  refused it ended with one warning (`mob_events subscription: initial
+  subscribe failed`, `... failed to resume from persisted cursor` or `...
+  failed to subscribe at latest after stale-cursor recovery`). For the rest
+  of the process none of the mob's later events was shown or acted on and
+  the stored cursor stood still, while the mob went on and wrote its events
+  to the journal; the next start read on from the stored cursor. By the
+  code this held from 0.9.9 to 0.9.22 (earlier releases were not read). The
+  task now subscribes again: after a pause of 250 ms, twice as long after
+  each further attempt in a row up to 5 seconds, and 250 ms again once an
+  event is shown. It reads on from the last event it was shown, and before
+  any from the cursor its subscription began after, so every later event is
+  shown once, in the journal's order, and the stored cursor follows. An
+  outage is logged once (`mob_events subscription: the subscription ended
+  under the reader; it subscribes again and reads on from the last event it
+  was shown`, or `... a subscribe was refused; the reader tries again until
+  the journal answers`), and so is its end (`... the reader is shown the
+  mob's events again`); the three warnings named above are gone. The mob's
+  own warning for a subscription that stopped is written again by every
+  attempt whose read fails, at the same pauses, for as long as the
+  journal's reads fail. The task ends, as before, when the mob's entry
+  closes or the runtime shuts down, and no longer by itself: while the
+  journal does not answer it asks again every 5 seconds. Two things are as
+  they were. A task that has no stored cursor and whose first subscribe was
+  refused is shown the events written after the first subscribe that
+  succeeds. And the stream of structural events over SSE has a subscription
+  of its own for each client and was never read through this task: it still
+  ends at a failed read of the journal, which its client sees as the end of
+  the stream.
+
+- The event log's last flush runs inside `UnifiedRuntime::shutdown`. A batch
+  the log still held at a clean stop was written only when the runtime was
+  dropped, after `shutdown()` had returned. A host that closed its store's
+  client between the two lost the batch, and the `event_log_flush_failure`
+  line it got promised a retry that nothing could make; a host whose
+  executor ended right after the drop lost the batch with no line at all.
+  Shutdown now closes the log's intake when it closes the event router, the
+  log sends the store what it holds in one last flush, and shutdown waits
+  for that flush until the end of its event drain window (`drain_timeout`,
+  30 seconds by default and on the stock gateways): a store that answers
+  within what is left of the window has the batch when the call returns,
+  and the published shutdown horizon is unchanged. The window is the one
+  the event drains already share, and it starts before the mob's own stop
+  and teardown: a shutdown whose teardown uses it up gives the last flush
+  no wait. A last flush still running when shutdown stops waiting is
+  reported with the number of events the store has not taken (`event log
+  flush did not end within the shutdown's event drain window; N events not
+  yet in the store, lost if the process exits before the store answers`)
+  and left running; a log that holds no event is not reported. A stop over
+  a store that never answers therefore takes the rest of the window where
+  it returned without waiting. A refused last flush is not retried, and its
+  line says so and how many events are lost: `event log flush failed:
+  <error>; N events lost: this was the log's last flush and there is no
+  retry`. The line of every other refused flush now says how many events
+  wait for the retry it promises (`N events kept for retry; will retry in
+  ...`). The log's first flush tick comes one flush interval after the log
+  starts, like every later one. It was due at the start, so events the log
+  was handed before its flush task first ran were written at once, whatever
+  the interval was; where the store refused that write at the start and the
+  runtime stopped next, the line of that flush promised a retry ahead of
+  the last flush's line. The shutdown report is as it was: the line carries
+  the outcome of the last flush. A runtime that is dropped without a
+  shutdown is as before: its last flush runs only if the executor lives
+  long enough.
+
+- A member whose own profile puts an identity tool behind a grant is no
+  longer left broken by the start that follows a kill of the gateway
+  process. Such a profile names, as a tool of its `tools.grant_gated`, one
+  of `identity_create`, `identity_update`, `identity_archive`,
+  `identity_unarchive`, `identity_remove`, `identity_list`, `identity_get`
+  and `identity_directory`. Since 0.9.15 by the code, and confirmed by runs
+  on the published 0.9.21 and 0.9.22 gateways, such a member that was in a
+  run when the process was killed (a model turn is enough: no tool call
+  need be in flight) was named in `broken_members` by the next start, with
+  an `error` that reads `failed to restore durable session '<id>': session
+  error: agent error: scoped tool grant gate refused: 'identity_archive' is
+  grant-gated, ...`, a gated identity tool as the name. On a release from
+  0.9.15 to 0.9.22, bring such a member back by stopping the gateway
+  normally (`meta/shutdown`) and starting it again within fifteen minutes,
+  the time a normal stop keeps a turn for: that start lists no broken
+  member and resumes the run the member was in. A later start ends the run
+  instead of resuming it. Do not reload the member before the stop
+  (`meta/reload_member` is refused and ends the run in the same way), and
+  do not retire, respawn or reset it. The cause: a member is offered the
+  identity tools only while the host's identity surface is mounted on its
+  session, and a start after a kill restores a member that was in a run
+  before the gateway has mounted that surface. A member's own grant gate
+  refuses its build for a gated tool name the build does not mount, so the
+  build was refused for the identity tool's name. The hook every member
+  build passes now hands Core each identity tool name of the member's own
+  gate as an entry the gate installs where the build mounts the tool. Such
+  an entry never refuses a build and gates the tool from the moment it
+  appears: the start builds the member, the member's run goes on at that
+  start, the gated tool is not offered, and a call of it is held
+  `tool_grant_required` in the words it had before the kill. Only the eight
+  names are handed over. A gate that names any other tool the build does
+  not mount is refused as before, a misspelt identity tool name included,
+  at a member's first build and at the start after a kill, which names that
+  tool. Two builds that were refused are built now, and neither opens a
+  tool. On a launch that offers no identity tool (it gives no identity
+  policy), a profile that gates one builds its member, and a call of the
+  name is answered `tool_not_found`. A profile that both denies an identity
+  tool and gates it builds its member, and the deny wins: the tool is not
+  offered and a call of it is refused `access_denied`. A gate that names a
+  tool of the host's agent customizer is repaired too: see the entry on a
+  member whose own profile puts a tool of the host's agent customizer
+  behind a grant. Shown
+  by rows over the real gateway with a scripted model (a
+  command in flight at the kill, a model turn at the kill alone and with an
+  input queued, two kills in a row, a misspelt gate at the first build and
+  at the start after a kill, the two builds that were refused) and by rows
+  of the hook with Core's factory.
+- A member whose own profile puts a tool of the host's agent customizer
+  behind a grant (the profile names the tool in its `tools.grant_gated`) is
+  no longer broken by the start that follows a stop in a run. Such a member
+  that was in a run when the gateway stopped, by a kill or by a normal stop
+  (`meta/shutdown`), was named in `broken_members` by the next start and by
+  every start after it, with an `error` that ends `scoped tool grant gate
+  refused: '<tool>' is grant-gated, but no tool source of this build
+  provides it`. The cause: a start builds a member that was in a run before
+  the gateway has published the customizer's tools to it, and the member's
+  own grant gate refused that build for the name of a tool the build did
+  not mount. The gate's tool names of such a build are now judged where the
+  gateway publishes the customizer's tools to the member and releases its
+  run starts, before the member starts a run. A tool the customizer gives
+  is closed from the moment it is offered: the start names no member
+  broken, the run the stop interrupted goes on, and a call of the tool is
+  held `tool_grant_required` in the words it had before the stop. A name
+  that nothing provides once the tools are published (a misspelt tool name)
+  still leaves the member broken, for that name and in the same words, and
+  the member starts no run. Its status (`meta/status_identity`) then says
+  `broken` and names no unpublished customizer tools
+  (`customizer_tools_pending` is null), and a message to it is refused with
+  that reason, without the host's customizer being asked for the member
+  again. A message that reaches a member while the gateway is still waking
+  it under the hold for its customizer's tools is answered `-32052`
+  (`identity_wake_retryable`, retryable) where it was admitted before:
+  every such member until the wake's build has read that hold, and after
+  that a member whose gate names a tool, since its gate is judged once its
+  build is live. Retry the message. While the host's customizer gives no
+  tools (it answers the member's build with an error), nothing is published
+  and the member stays held, as before: it starts no run, and it is not
+  broken.
+  One thing is judged by name only there: a tool the profile's tool policy
+  refuses for its kind of effect and not by name is not refused where the
+  tools are published, and every call of it is still refused
+  `access_denied`. Shown by rows over the real gateway with a scripted
+  model (a kill and a normal stop in a run, a misspelt name at the first
+  build and at the start after a kill, a host whose customizer gives no
+  tools, and the same tool given by the session builder as the control);
+  that the customizer is not asked again for a broken member, by a unit
+  row.
+  Needs Meerkat with the same change (its entry on a member build that its
+  host holds).
+- The Console shows the failure of a fallback target. The frame of a
+  `model_fallback_target_failed` event read the failure from keys this
+  event does not carry and showed none. It reads the event's own report
+  and names the target with it ("openai:gpt-5.5: Rate limited (429)").
+- A configured agent's member follows the labels of its roster entry. When
+  a host changed the labels of an agent its roster declares and started the
+  gateway again, the agent's record read the new labels while its member,
+  and with it the member list and the Console's roster, sidebar groups and
+  topology, kept the labels the member was seated with, until the agent
+  was respawned. The member now takes each label its roster entry names at
+  the roster pass: at a start, and at a roster refresh
+  (`meta/reconcile_identity`) of a running gateway. It keeps its
+  conversation, session and generation. Nothing is built, woken or
+  released for a label, a pass whose labels agree changes nothing and
+  calls no build customizer, and an edit that also moves the agent's
+  runtime mode or profile is carried out in the same pass: the label takes
+  effect at that pass even where the mode or profile change waits for the
+  member's work, or is held because the roster declares no migration for
+  the profile. A label only taken out of the roster entry stays on the
+  member until the agent is respawned (`meta/respawn`, which keeps its
+  conversation); `meta/retire` releases the member's runtime and keeps its
+  seat, and so the label.
+  Agents created at run time or adopted are unchanged: their labels are
+  their record's. See "Changing a configured agent's labels" in the roster
+  concept page. Shown by a named case of each SDK over the real gateway
+  (the record, the member, the Console's identity list and its sidebar row
+  after a restart and after a refresh, on the same seat) and by rows of
+  the runtime that count the build customizer's calls and take the agent
+  through a respawn and a reset.
+- The Console names the skill, and says why, when a preloaded skill does not
+  resolve. Its row for a `skill_resolution_failed` event read "Skill
+  resolution failed" with the bare name of the reason (`not_found`, `load`)
+  and never the skill, and a conversation's transcript read "Skill resolution
+  failed." alone. The row now reads `<agent> could not load the skill <name>`
+  with the reason in words: not found in its source, with the source's id;
+  the loader's own message; and words for every other reason the event
+  carries. It reads the same in the activity rail, the logs, the Today story
+  and the transcript. A reason the Console does not know still shows the row
+  and the skill.
+- Member hosts: an agent placed on a bound member host is built there and
+  takes a message. A gateway could bind a member host and could not place an
+  agent on it: an agent declared with a `placement` was refused when it was
+  built, and after that a message to it was refused. Four things stood in
+  the way.
+  - The mob had no owner of its placed agents' operations. A placed agent
+    keeps its provisioning and the outcome of each of its turns with one
+    session of the gateway, the mob's owner bridge session, and the mob
+    places an agent only while it has one. A mob the gateway created for
+    itself had none (`-32603`, "requires a generated owner-bridge ops
+    binding"). `meta/mob_hosts/bind` (`bind_host`, `bindHost`) now gives
+    such a mob its owner before the bind, as Meerkat's `mob/bind_host`
+    does: a session the gateway mints, which no agent holds and which makes
+    nobody the mob's owner. The first bind writes one event,
+    `mob_owner_bridge_session_bound`, into the mob's journal, before the
+    bind itself and whatever the bind then answers; a later bind, and a
+    gateway started again on the same state, find that owner and write
+    nothing. A mob that has an owner keeps it, and a bind refused before
+    the mob is asked (params that do not read, a descriptor whose identity
+    is no key, a candidate launch) gives it none.
+  - A placed agent whose profile has no skill and no prompt of its own is
+    built with the gateway's base system prompt, and no source for it was
+    wired ("needs the controlling host's base system prompt"). The gateway
+    now resolves it from the config its agents are built with.
+  - A host that composes an agent customizer, or agent memory, attached
+    each agent's tool dispatcher to its build, and a build on another host
+    cannot carry a dispatcher of the gateway host's process (`-32603`,
+    `NonPortablePerSpawnExternalTools`), also when the customizer
+    registered no tool. A placed agent's build now carries none, so the
+    agent is built: the build callback is still asked for a placed agent,
+    and is told its `placement`, and a tool it registers is offered to
+    local agents only for now. A placed agent does not get agent memory
+    yet either: no `memory` tool, none of its protocol text and no memory
+    section in its prompt.
+  - `meta/send` and `meta/status_identity` refused a placed agent as a
+    stale binding (`-32000`, `stale_identity_runtime_binding`): the guard
+    before an identity control call compared the session the identity is
+    registered under with the session of the mob roster's member entry,
+    and that entry holds none for an agent whose session lives on another
+    host. The guard now reads the session the mob binds such an agent to.
+  Limits of this release, none of them the design: an agent placed on a
+  member host is meant to differ from a local one as little as it can. It
+  does not get the tools a build callback registers, or agent memory, yet
+  (the third point above), and it is offered neither `ask_user` nor
+  `alert_user` yet, which are tools of the gateway's process too. An agent
+  whose profile sets `tools.mob` is not placed yet: built on a member host
+  it would hold the mob's operator tools with nothing of the gateway
+  bounding them, so the reconcile answers it `refused` (`-32603`, with
+  `placed_member_mob_tools_unsupported` and the profile's name in the
+  message) and nothing is sent to the member host; an agent of that profile
+  that is not placed is built as before. `meta/identity/warm` answers
+  `-32603` for a placed agent (it is built on its host when it is
+  declared), a profile that sets `tools.workgraph` is refused at the build
+  (`NonPortableWorkgraphTools`), and so is a build on which a Rust host's
+  agent customizer set a compaction curator (Meerkat refuses one on a
+  placed spawn). Held by a row of the gateway's own suite and five rows in
+  each SDK's member host suite, against a real gateway and a real
+  `rkat mob host`. A placed agent lacks more than these for now, and the
+  RPC page lists it all under "An agent placed on a member host": a member
+  status read of it carries no preview and a token count of 0 (its session
+  is not read), the gateway's
+  gating does not see its tool calls, the Console neither shows that it is
+  placed nor delivers a person's message to it (the send is refused) nor
+  loads its earlier conversation, a placed agent and a local agent that are
+  wired to each other cannot message each other (the wiring succeeds and
+  shows as wired), and it cannot use the announcement tools.
+- The Console serves the frames of an agent placed on a member host to the
+  people who may view that agent. No earlier gateway placed an agent (the
+  entry above), so in a released build this concerned a Rust host that placed
+  agents on a member host itself. The Console keeps each frame of an agent
+  with the agent's own attributes (its role, its labels, who spawned it, the
+  person it is private to) and decides by them who is served the frame; a
+  frame kept without them is served to an administrator only on a Console with
+  sign-in, whatever the access configuration says. It found the agent a frame
+  belongs to by the session the frame names, and read each agent's session
+  from the mob roster's member entry alone, which holds none for an agent
+  whose session lives on another host (the guard of the entry above read the
+  same entry). So every frame of a placed agent was kept without the agent's
+  attributes, and on a Console with sign-in only an administrator was served a
+  placed agent's conversation: no other person who may view the agent, also
+  with access control off, and not the person the agent is private to. The
+  Console now reads the session the mob binds an agent to where the agent's
+  roster entry names none, and compares it with the session the frame names,
+  as it compares a local agent's: a placed agent's frames are kept with its
+  attributes, as the controlling host's own roster holds them, and are served
+  to exactly the people who may view that agent. The host's visibility policy,
+  and the rule that a council participant's frames are served on no policy,
+  are asked about a placed agent's frames as about a local agent's. A frame
+  that names another session, such as the session of an earlier agent of the
+  same name, is still never kept as the agent's that holds the name now, and a
+  local agent's session is read from its roster entry as before. A frame of a
+  placed agent that was stored without the agent's attributes (by a Rust host
+  that placed agents itself, or by a build of this release made before this
+  change) stays as it was stored: it is served to an administrator, and on a
+  Console without sign-in to its operator, as before. Held by rows of the
+  Console's own suite and two rows of the Python SDK's member host suite,
+  against a real gateway and a real `rkat mob host`.
+- Member hosts: a bind asked of a mob that is not running is refused with
+  the mob's invalid state transition. `meta/mob_hosts/bind` (`bind_host`,
+  `bindHost`) of a host the mob had not bound answered an internal error
+  when the mob was not running (a mob of the host stopped with
+  `meta/mobs/lifecycle`, for one); the text quoted the mob's state machine,
+  the host's id and its address. It now answers a message that begins
+  `invalid state transition:` and names the mob's state
+  (`Stopped -> Running` for a stopped mob), as Meerkat's `mob/bind_host`
+  does. The code is unchanged (`-32602`, no data), and nothing of the bind
+  is recorded, as before: the host is not listed, no revoke is owed, and a
+  mob without an owner is given none. The method came with 0.9.22, which
+  has this defect. Held by a row of the gateway's own suite.
+- The shutdown of a runtime whose root mob had completed did not attest its
+  cleanup. No gateway method or SDK call completes a mob; a Rust host does,
+  through `UnifiedRuntime::mob_handle()`. For such a runtime
+  `UnifiedRuntime::shutdown` reported `mob_stop` as an `InvalidTransition`
+  from Completed to Stopped and `cleanup_completed()` as false, and skipped
+  the mob's terminal teardown, which ends the mob's actor and releases what
+  it holds of the state directory, and the stand-down of its child mobs. A
+  gateway of such a host answered `meta/shutdown` with `shutdown: false` and
+  `runtime_cleanup_completed: false`, and the Python and TypeScript SDKs
+  then raised "persistent transport: gateway shutdown failed after bounded
+  cleanup" from their own shutdown, after reaping the gateway. A completed
+  mob has archived every member, so the shutdown now takes it as a mob that
+  needs no stop: the terminal teardown runs, the actor has exited when the
+  shutdown returns, and the cleanup is attested. With a drain window
+  (`shutdown_in_flight_drain_ms`) the drain before that shutdown reported
+  `stop_failed`, and now reports `drained` with no member: a completed mob
+  has no run in flight. Two things stay as they were:
+  `stop_mob_for_teardown` hands the refusal of a completed mob back as it
+  is, and a later start over the storage of a completed mob is refused,
+  because that storage holds a mob in a terminal state.
+- Reads of a member that is not materialized in the gateway's process no
+  longer read its session from the store, and the tools read of such a
+  member no longer fails. After a restart a member that holds no work is
+  seated and not materialized until something is delivered to it; five
+  reads still treated it as live. All five are in 0.9.22.
+  - `meta/identity/resolved_tools`, `meta/identity/routing_status` and
+    `meta/identity/guidance_status` of a member that is no registered
+    identity (one spawned at runtime) asked Core for the member's status
+    to learn its session. For a member that is not materialized that
+    status read reads the committed session from the store; on a slow
+    store its callers are answered at its one-second deadline while the
+    read goes on behind them. For such a member the three reads now take
+    the session from the mob's own record of its members and ask for no
+    status; every other member is read as before. The tools read of such
+    a member answered an internal error (`resolved_tools failed: internal
+    error: session not found: <session id>`) on the Console and over
+    JSON-RPC stdio; it now answers `tools_source: "no_build_recorded"`
+    with the member's session and no tools, as for a registered identity
+    with no recorded build: such a member keeps no tool record. The
+    answers of the routing and of the guidance status read are unchanged.
+    For such a member the three reads keep Core's admission of a member
+    status read: a handle without the `list` scope, and a mob whose actor
+    has ended, are refused with the reason and the text they were refused
+    with. One answer differs: while a mob's shutdown drains, the three
+    reads of such a member were refused with the mob's shutting-down
+    text, and they now answer as at any other time. That answer says
+    which session the member holds, not that the member is live.
+  - `meta/console/inspect_identity`, the Console's `meta/status_identity`
+    of a member that is no registered identity, and
+    `meta/console/list_identities` each asked for a history pass of the
+    member's session. Such a pass reads the session's committed boundary,
+    and the whole committed session where no earlier pass in the process
+    has read it. The list decided by the record's health, which reads
+    `ready` for a roster identity whose member is not materialized. They
+    ask for none for such a member now, and their answers are unchanged.
+    Its timeline is read when a read of the timeline names it
+    (`meta/console/query_timeline`, `GET /console/timeline`) and after the
+    member's next run.
+  - The Console's roster walk (when a Console router is built, at an
+    experience read and after an identity's binding moved; for a roster
+    within the progress cap, 64 members by default) read every member's
+    status. For a member that is not materialized it now takes Core's own
+    record of the member's progress, which is what that status read
+    answered (idle, healthy, the last progress recorded): the roster shows
+    the same.
+- Over JSON-RPC stdio, `meta/identity/resolved_tools` of a registered
+  identity whose status Core could not read is refused with that read's own
+  error, as the Console's read already was. It answered from the member's
+  session: the member's live tools, or an internal error for a member that
+  is not live.
+- Console: a change of a chat transcript's height in a chat panel that keeps
+  its own size (the queued messages' note appearing above the composer or
+  going, and now a composer that gains or loses a line) no longer makes the
+  browser report `ResizeObserver loop completed with undelivered
+  notifications` as an error event on the window. The turn rail observed its
+  own height and resized itself in the same callback; its height is now
+  worked out where its position is set.
+
+- Forge: installing a package's gateway and maintenance tool no longer
+  holds them in memory. The package's installer kept each downloaded
+  archive whole, asked the decompressor for its whole size limit at once (1
+  GiB and more for a Meta package, whatever the size of the binary) and
+  held both unpacked binaries until both were verified. Measured with two
+  binaries of 24 MiB each, an install held 1,120 MiB at its peak for a Meta
+  package and 608 MiB for a 0.8 package; it now holds 4.6 MiB, the same for
+  binaries of 200 MiB. Each archive goes to a file as it is received, with
+  its SHA-256 and its size limit kept as it goes; each binary goes from
+  there to a second file the same way; and the files are renamed into place
+  once every binary is verified. They are staged in a folder of the
+  install's own in the package's private `.bin`, so `.bin` needs room for
+  both binaries and one archive at once, beside what is installed. An
+  install that fails, or is asked to end (SIGTERM, SIGHUP), removes its
+  folder. The folder of an install that was killed is removed by the next
+  install in that package before it stages anything; an install that still
+  runs is never touched, so two at once both succeed. A request to end that
+  the caller had ignored, as under `nohup`, stays ignored. Once an install
+  is done, `.bin` holds what it installed and nothing else. Every check is
+  as it was, and the receipts are unchanged.
+- The Console's log says a lag once. The log's live reader takes a runtime's
+  console events from a channel; when a burst makes them faster than the log
+  writes them, the reader falls behind the channel and events are lost to it.
+  Until now the reader then stood at the oldest event its channel held, so
+  while events kept arriving nearly every read lagged again and wrote another
+  gap marker: 11,012 markers in one 128-member run, while the log wrote 3
+  event frames a second, where the same run with this change wrote 6
+  markers, each more than 30 seconds after the one before. Each of the
+  default mob's markers also tells every open timeline stream that events
+  were lost, and a Console page that is told so more than five times without
+  30 seconds of live stream in between stops following until someone
+  retries. The reader now takes its place at the channel's newest event,
+  writes one gap marker, writes what the runtime's event store still holds
+  (its newest 4,096 events), and goes on from there.
+  What this gives up: the events that were still in the channel at the lag
+  and are older than the store keeps, up to 61,440 in a stock runtime, are
+  inside the declared gap instead of written late; their text still reaches
+  the timeline from the session history passes. A recovery that cannot write
+  an event keeps its old place in the channel, as before. A runtime whose
+  log has taken none of its events when it lags (its first write failed)
+  now says that loss in a gap marker too, as a mob beside the default mob
+  did; before, the events its channel had dropped were lost unsaid.
+- A gateway's in-memory event log (`runtime_options.event_log` with
+  `storage = "memory"`) grew for as long as the gateway ran, and every
+  `meta/query_events` copied the whole log while holding its lock, so a
+  poll that returned no row cost time in proportion to the log, and the
+  ingestion of new events waited behind it. On a gateway with one agent
+  streaming text, 103,419 rows held about 149 MiB, each page a reader took
+  copied the whole log, and a poll that returned no row took 36 ms at
+  21,210 rows and 200 ms at 103,419 (a debug build). The log is now
+  bounded (see Breaking), a query finds its first row by its sequence
+  number and copies the rows it answers and no other, and it copies them
+  after it has let go of the lock, so an append waits for no copy.
+- The gateway's in-memory event log kept a row twice when it was appended
+  twice, where the store contract asks a store to keep a row once by its
+  `id`. The gateway's own ingestion sends a row again only after an append
+  failed, and this store's appends did not fail, so no reader of a stock
+  gateway saw an event twice. The store now keeps a row once, and it is run
+  against the event log chapter of Meta's store conformance suite
+  (`meta-store-conformance`), whose first step it failed.
+- A candidate launch (`mob_composition.authority = "candidate"`; for a host
+  that builds the runtime itself, a mob spec with
+  `CompositionAuthority::NonAuthoritative`) no longer opens the extension
+  document store for its tool bundles. This concerns a host built with the
+  `extension-state` feature that registers a tool bundle; no stock gateway
+  registers one.
+  - Until now such a candidate opened the store as every launch does. It
+    made the store where the state directory held none and applied a pending
+    schema step to one that was there (a store written before 0.9.3 gained
+    its holders table). For each mob that activated in it, its launch mob at
+    the least, it recorded the mob as the holder of the mob's id where the
+    store recorded none, and replaced a recorded holder that differed while
+    no document named the id.
+  - Now the store is not opened for the bundles. They are still built, over
+    a store that refuses every call, so the candidate lists the tools the
+    authoritative launch lists. Each mob it binds has no extension
+    authority: `UnifiedRuntime::extension_mob_quarantines` lists it with
+    `MobIdQuarantineReason::Unverifiable`, whose error names the candidate
+    launch. The storage census lists the `extension-state` slot as
+    `unverified` with the backend
+    `not opened for tool bundles: candidate launch`, and a
+    `candidate launch census` warning says the same.
+  - A mob create is refused under such a candidate before the extension's
+    check is asked, as every create under a candidate launch is (the next
+    entry). Until now the candidate admitted the create, made the child
+    mob's store and recorded the child's holder.
+  - The authoritative launch is unchanged: it opens the store, makes it
+    where there is none, and records the holders a candidate left
+    unrecorded.
+  - What remains is the read every launch makes of a document store that
+    is there: its schema ledger, at startup, through read-only connections,
+    which tells a predecessor's store apart. That read leaves the store's
+    `-shm` and `-wal` files beside it, and a candidate does not remove them.
+  - A candidate has tool bundle factories only: the builder refuses a
+    supplied mob spec, which is what makes a launch a candidate, together
+    with an MCP document binding, a storage provider or a host store realm.
+  - A limit: a candidate does not find out whether the document store can
+    be opened. A store that cannot be opened, or one a later release must
+    step, meets the authoritative launch, not the candidate.
+- A candidate launch creates no mob and spawns no member below the RPC
+  surface either. Over RPC a candidate already refused the methods that do
+  (`meta/mobs/create`, `meta/spawn_member`, `meta/rediscover` and the others
+  of their families), so this concerns a host that builds the runtime in Rust
+  and what runs under it.
+  - Creates. Its agent mob tools refuse every create, whoever asks (a host
+    that calls them itself, a member's `mob_create`, the implicit mob of a
+    delegation, the mob of a temporary council), before anything of the mob
+    exists, with the mob tools' create refusal (`mob_create_refused`) and a
+    reason that names the candidate launch. Until now such a create was
+    admitted: the candidate made the child mob's store and its records in
+    the state directory it is meant to leave as it found it. Where the host
+    keeps something under the id that a create must release first (a
+    schedule that names an earlier mob of the id), the create was refused
+    before too, in the words of the failed release; the candidate's own
+    refusal now comes before the release is asked.
+  - Spawns. `UnifiedRuntime::spawn`, `spawn_many` for a list that names a
+    member, and `rediscover` on a launch with a discovery are refused before
+    anything of the member exists and before the mob is reset. The refusal
+    names the candidate launch, and the new
+    `MobRuntimeError::is_candidate_launch_refusal` recognizes it. Until now
+    these were admitted where the stored mob was running (the store of a
+    process that was killed, a copy of a live state directory): the member
+    was journalled, its session was made, a turn the host asked of it ran,
+    and a rediscover reset the stored mob and spawned again. Over a mob that
+    a shutdown stopped, the mob itself refused the spawn by its phase.
+  - Reconcile. `UnifiedRuntime::reconcile` is refused before its member
+    step, with the same refusal inside `UnifiedRuntimeReconcileError::Mob`;
+    `reconcile_edges` stays the dry run it was. Until now a candidate over a
+    stored mob that was running spawned the members its list added and
+    retired the stored ones the list left out; over a mob that a shutdown
+    stopped it answered a report with nothing done.
+  - Forks. `UnifiedRuntime::fork_member` and
+    `fork_member_with_identity_runtime` are refused before the fork's
+    durable child session exists, with the same refusal inside
+    `ForkMemberError::Mob`, which the new
+    `ForkMemberError::is_candidate_launch_refusal` recognizes. Until now a
+    candidate over a stored mob that was running seated the child; over a
+    mob that a shutdown stopped the fork failed at the seat and left the
+    child session it had committed first.
+  - Start. A candidate launch no longer asks its `Discovery` at its start; a
+    `candidate launch census` warning says that the discovery is left to the
+    authoritative launch. Until now the start asked it and spawned what it
+    named, and over a mob that a shutdown stopped the launch failed to start,
+    because the stopped mob refused that spawn.
+  - Not reached: a Rust host's own calls on Core's handle of the mob
+    (`UnifiedRuntime::mob_handle`, `MobRuntime::handle`), which the mob
+    answers alone. By runs under a candidate: where the stored mob is
+    running, the handle admits a spawn, a respawn, a retire, a reconcile
+    (which spawns what its list adds and retires what it leaves out) and a
+    fork (which seats the child); where a shutdown stopped the mob, its
+    phase refuses a spawn and a respawn but not a retire, a reconcile
+    answers a report with nothing done, and a fork fails at the seat and
+    leaves the child session it committed first. The handle's other calls
+    are answered by the mob alone as well and were not run. A member spawned
+    that way has its agent mob tools. Also not reached:
+    `UnifiedRuntime::spawn_member`, which starts a configured module's
+    process.
+- A candidate launch's mob tools run none of the passes that take up what a
+  process that ended left in the stores. They were not told that their
+  launch does not speak, so they ran the passes that follow a restore as on
+  every launch. Over the state directory of an installation a candidate
+  launch
+  - sealed a temporary council that a process had left unfinished, as
+    interrupted;
+  - recorded the outcome of a sealed council for the job it was bound to,
+    settled it and queued its delivery to the member that convened it (the
+    authoritative launch that followed ran that delivery and delivered
+    nothing of its own);
+  - committed the end of a detached fork's job to the mob's journal and
+    queued the delivery of its outcome to the member that forked, over a mob
+    that a shutdown stopped and over a mob left running alike;
+  - built a mob that a member's session created, when it loaded one, as the
+    mob of a launch that speaks, whose actor reconciled an identity intent
+    left in the child's store and wrote a status row for it;
+  - removed the files of an empty mob store, over an opened store and over
+    a declared store (the store configuration of a gateway) alike;
+  - and started the forked-participant sweeper and the sweep over the
+    dormant mob stores, whose loads also tear down a child mob whose owner
+    session is archived and finish a destroy a mob's history left open
+    (each of the first five by a row over a candidate launch that fails
+    without the part of this change that holds it; these by the source and
+    by Core's rows of a state nobody told).
+
+  A candidate launch now tells its mob tools that it does not speak
+  (`MobMcpState::set_composition_authority`, new in Meerkat). They start
+  none of these passes, do none of a load's duties on a stored mob and build
+  a mob they build themselves as a candidate's, and one `candidate launch
+  census` warning says so. Each record stays as it was found, and the
+  authoritative launch seals, delivers, sweeps and tears down itself, once.
+  - The council store of a candidate launch answers every read and refuses
+    every write. A temporary council that a Rust host starts itself on a
+    candidate launch is therefore refused at its admission, in the candidate
+    launch's words, and leaves no record; it was refused where it creates
+    its mob, after its record was written. Where a launch installs no
+    council store (child mobs bound to the process), the mob tools keep
+    councils in memory, nothing is wrapped, and such a council is still
+    refused where it creates its mob.
+  - Not reached: the explicit verbs of the mob-tool state that a Rust host
+    calls itself (`relink_detached_councils`,
+    `relink_restored_fork_children`, a council's `sweep_unfinished`), and
+    the restart reconciler of the live delegation coordinator, which a
+    launch arms as before.
+- `meta/compact_member` no longer leaves its temporary threshold on a
+  member without saying so. The call's first rebuild seats the member with
+  the temporary threshold. Through 0.9.22 a call that failed after that
+  seat could end with the threshold still on the member's seat and an
+  answer that named none, and the member then compacted at its next run and
+  again every third model request, across a gateway restart too (the known
+  issue in the Upgrade notes of 0.9.22 describes it for a first rebuild
+  whose wake fails). Now every failure the verb answers once that seat was
+  asked for either leaves no seat of the member with the threshold or ends
+  its message with "the temporary threshold may still be on the member".
+  Taken off: a first rebuild that fails after its seat
+  (`compact_member_rebuild_failed` at stage `floor_install`) has the member
+  seated once more on the same session without the threshold, or, where the
+  same-session step does not serve the member, retires it and seats it
+  again at once without the threshold; and a maintenance turn that is
+  refused for certain at its admission is followed by the restoring
+  rebuild, so that the call answers `compact_member_admission_failed` at
+  stage `profile_restored` (through 0.9.22: stage `dispatch`, with nothing
+  restored).
+  Said: a first rebuild whose removal was refused, or whose step that seats
+  the member with the threshold started and did not finish (both
+  `compact_member_rebuild_failed` at stage `floor_install`); a restoring
+  rebuild whose step did not answer that it was carried out
+  (`compact_member_rebuild_failed` at stage `profile_restore`, whose
+  message now tells that apart from a step that did take the threshold off
+  before the rebuild failed, and from a member that another incarnation
+  replaced); a call superseded by a successor on the same session
+  (`compact_member_superseded`); a terminal that is not definite
+  (`compact_member_completion_failed` at stage `terminal`); the three
+  answers given while the operation goes on (stage `terminal_pending`, and
+  `compact_member_admission_pending`); and the busy answer of a later call
+  that finds an earlier call's threshold.
+  Where a call was entitled to take the threshold off and could not, or was
+  superseded on the same session, the next `meta/compact_member` for the
+  identity takes it off before anything else. Through 0.9.22, after a
+  failed restoring rebuild the next call was refused `compact_member_busy`
+  until the gateway restarted, and in the other cases it was taken with the
+  threshold still on the seat and no record of it. After a terminal that is
+  not definite, later calls still answer `compact_member_busy` until the
+  gateway restarts.
+  Kinds and data are unchanged; messages grow, and the stage of a restored
+  admission failure is new. Taking the threshold off costs one more seat of
+  the member: its generation advances, a run it has in flight is ended as a
+  respawn ends it, and for an agent the host's configuration declares the
+  host's `customize_build` is asked for that seat. The host is asked before
+  anything is retired: a host that refuses the build keeps the member on
+  its seat with the threshold, the answer says so, and the removal is owed.
+  While it is owed the member compacts every third model request, and a
+  turn on a short conversation can fail with "compaction is irreducible at
+  the configured retention".
+  Taking the threshold off can leave a member without a seat in two ways.
+  A member that is retired with no build composed for a successor (an agent
+  placed on another host, a member that holds no session, a member whose
+  session is kept in memory only, a composition whose session bridge does
+  not say whether a session outlives its member) is left without one when
+  the host refuses to compose its seat after the retire. A member the
+  same-session step does not serve is left without one when Meerkat refuses
+  the seat after the retire. It holds no seat until its next
+  delivery wakes it. For that time a compaction call for the identity fails
+  with nothing seated, a session kept in a store reads archived, and a
+  gateway restart ends the mobs the session owns, as a restart between the
+  retire and the wake of any rebuild of such a member does (read from the
+  source; not run). The threshold is off, the answer is the plain failure
+  and the gateway logs a warning.
+  An owed removal is tried again by the next `meta/compact_member` for the
+  identity, and also at the member's next delivery through the gateway
+  (`meta/send`, `meta/dispatch`, a schedule's fire, a Console message; a
+  wake that delivers nothing does not try), while the member holds no
+  work: a delivery that finds the member in a run, waiting after its run
+  for a job or a background operation, or with another member seated under
+  its session (a delegate, a helper, a member it spawned), asks for
+  nothing, and no run and no wait is ended for a removal. A delivery the
+  gateway refuses for
+  its expected alias or spec digest tries nothing, and one delivery tries
+  once. The delivery that makes the removal wakes the member's successor
+  and pays that start; a wake that fails refuses it. A try the host
+  refuses leaves the member on its seat
+  with the threshold and is made again at the next delivery. Only a removal
+  that leaves the member seated throughout is made at a delivery. A member
+  that would have to be retired first (the four kinds above, and a member
+  the same-session step does not serve) keeps the threshold until the next
+  `meta/compact_member` for the identity, and so does a member of a
+  composition whose session bridge does not say whether its session holds
+  work. A peer's message does not pass the gateway: it never tries the
+  removal, and a run it starts while a try is under way can be ended by
+  the try's step; the peer is then told once, with the typed outcome
+  `ended_unfinished`, that the member may have processed its message in
+  part and will not take it up again, and whether to send it again is the
+  sender's to judge. For a Rust host that composes its own runtime: the
+  runtime takes the bridge's floor registry with
+  `IdentityRuntime::with_compaction_floors`, as the stock gateways hand it,
+  and a session bridge of the host's own answers the new provided method
+  `SessionBridge::member_session_holds_work` (its default is that it cannot
+  say, so no delivery tries the removal).
+  Across a gateway restart: the gateway writes a record of the threshold to
+  the realm's metadata store before the first rebuild asks for the seat
+  that carries it, and removes it once the threshold is off and no removal
+  is owed. Over a durable metadata store (`rpc_gateway` over a state
+  directory or a host store realm, `meta_gateway` with persistent sessions)
+  the record outlives the gateway: the next one reads it before its first
+  delivery or compaction call and owes the removal, which the member's next
+  delivery that finds it without work, or the next `meta/compact_member`
+  for the identity, makes. That holds for a removal that was owed when the
+  gateway stopped and for a gateway that stopped while the threshold was on
+  the seat. A record whose step never reached Meerkat is dropped with
+  nothing asked, and a gateway that stopped after a removal and before its
+  record was removed costs the member one more seat without the threshold.
+  A record that cannot be written refuses the first rebuild with nothing
+  asked of Meerkat (`compact_member_rebuild_failed` at stage
+  `floor_install`), and so do the records a stopped gateway left while they
+  cannot be read. Over a launch that keeps its metadata in memory, and
+  over an embedder's store without the three record methods (see Added), a
+  restart forgets as through 0.9.22: the threshold stays on the seat with
+  no record of it, nothing at a start takes it off, and an answer that
+  leaves the removal owed says so, with "a gateway restart forgets that its
+  removal is owed" before the words.
+  Not changed: no RPC method reads whether a seat carries the threshold, or
+  how an operation ended after an early answer (the gateway's log has it);
+  and a member that an earlier release left with the threshold keeps it
+  through the upgrade. The `meta/compact_member` section of the RPC
+  reference lists the answers and what clears the threshold.
+- WorkGraph waits: a holder that a claim names by the session owner key of a
+  member's session is judged as that member (see Changed). The gateway reads
+  whose member's session it is from its stored record of the session, and
+  the lane of the member's mob says whether the member can hold work itself,
+  as for a holder named by its name or by its member owner key. A shared
+  member is woken once, in the session it is in then. A member private to a
+  person that is named as a holder by the key of its session is not woken as
+  a holder, as when it is named by its name or by its member owner key:
+  nobody takes a turn, the wait is told, `owner_wake` reads `owed`, and the
+  wake ends as `undeliverable` at the wait's deadline plus seven days. Where
+  the record of the session cannot be read now, the gateway asks again after
+  its pause, unless the session has ended, which ends the wake as before. A
+  waiter is woken as before, whoever it is.
+
+- Console: while a member ran, a gateway's processor use grew with the
+  number of members of its mob and with the wiring between them. For each
+  streamed text delta of a member, each start of a turn or a run, each
+  tool call's request and the start of its execution, each completed
+  reasoning block and each system notice, the Console listed every member
+  of the runtime, and read the mob's wiring for each of them, to find the
+  one member's session. Only then did it ask whether a pass over that
+  session's history had already been asked for, and after a session's
+  first event it always had. It has done so since 0.6.22. An event that
+  names a session already asked for now starts no such lookup, so a
+  streamed answer and the events of a tool call of such a session cost no
+  listing of the mob, whatever its size. The start of a turn still looks
+  its member up, once or twice, for the tool application refresh, as
+  before.
+  What stays as it was: a session's first event lists the members and asks
+  for its pass, and so does the first event of a member's later session;
+  until that first lookup has answered, each further event of the session
+  lists once more; an event that names no session is looked up each time;
+  so is an event of a session no pass was asked for (its member is hidden
+  by the visibility policy, is not live, runs on another host, or holds
+  another session by now), and the first event after such a member can be
+  found asks for its pass; the roster row of a member that runs on another
+  host names no session, so no pass is asked for its session and each of
+  its events lists the members as before; and a session whose pass failed
+  or was dropped is not asked for again by a live event, and is read by
+  the next sweep, by its run's end or by a read of its timeline. Two
+  things the lookup did on the side no longer happen for a session already
+  asked for: see the entry under Changed.
+
+- A shutdown that skips the mob's terminal teardown now says so, and says
+  only what it saw. When the mob's stop does not complete,
+  `UnifiedRuntime::shutdown` logs one warning. It says how the stop routine
+  ended: the mob did not answer within the bound, flow runs were left
+  unsettled at the bound, the Stop was still refused at the bound, or the
+  routine ended with an error. It also gives the kind of the error, the state
+  transition the mob refused where there is one, what the routine was waiting
+  on when its bound ran out, the bound and the elapsed time, the mob's
+  lifecycle as its handles read it at that moment, and whether the mob's
+  actor had stopped with a failure on record. It says that the terminal
+  teardown is skipped, and with it the stand-down of child mobs where the
+  runtime owns a child root. The line holds kinds, ids and counts, and none
+  of the error's text. Before, the runtime logged nothing on this path.
+  The text of `MobRuntimeError::MobStopFlowRunsUnsettled` no longer speaks of
+  unsettled flow runs when no run was being settled and no refusal was
+  recorded: it says the mob did not answer in time. A Stop that was refused
+  before the bound ran out at the listing of the flow runs is now recorded as
+  the error's `last_refusal`, so that error names the refusal where it said
+  that none was recorded. A caller sees the changed text in two places: the
+  error's `Display`, and the `error` string of an in-flight drain report
+  whose outcome is `stop_failed`, which is that same text. The report's
+  fields and outcome values are unchanged. The gateways' warning for a
+  shutdown whose cleanup is not attested also names the terminal teardown's
+  outcome. The HTTP gateway (`meta_gateway`) no longer logs "shutdown
+  complete" when its runtime's report is absent or does not attest complete
+  cleanup: it logs a warning that names the phases that did not complete, or
+  says that there was no report. Where the only thing left is durable child
+  mobs held until the process exits, it says that. Its exit status is
+  unchanged. The choice of that line is new public Rust API:
+  `GatewayRuntimeShutdown::closing()` returns the non-exhaustive enum
+  `gateway_composition::GatewayRuntimeClosing`. Nothing else changes: the
+  same skip, the same error kinds and the same wire shape.
+
+- A host tool call carries its dedupe key. Meerkat makes a dedupe key for
+  every tool call of a run's tool round (the run, the round, the call's id,
+  and a digest of the tool's name and the call's arguments) and hands it to
+  every kind of tool, but the gateway's `callback/call_tool` request did not
+  carry it. A run that is resumed after a restart sends the calls of a round
+  whose results were not committed to the host again, and the host had
+  nothing to tell such a request from a new call, so a tool whose effect
+  must not happen twice could not skip it. The request now carries
+  `dedupe_key`, the same at the first sending of a call and at every later
+  one, for a tool of the session builder and of the agent customizer alike.
+  A call made outside a run's tool round has no key, and its request has no
+  `dedupe_key` member. A host tool that runs as a detached job gets none
+  either: the gateway deduplicates the job's submission in the job store.
+  A host that checks the request's params against a closed set of names
+  must allow `dedupe_key`. Delivery stays at least once: the key lets a tool
+  deduplicate, and the call is still sent again.
+
+- Schedules that create a session: the labels only Meta writes on a
+  session (`console.private_to`, `side_chat_of`, `side_chat_of_session`,
+  `side_chat_creator`) are kept by the gateway's schedule service, and the
+  service states the gateway's own realm; both are stated once, where the
+  schedule tools are attached (`ScheduleService::reserve_session_label`,
+  `ScheduleService::stand_in_realm`), so a create spec no longer decides
+  them. What is refused is under Breaking.
+
+- Python and TypeScript SDKs: an init deadline (`init_deadline(seconds)`,
+  `initDeadline(ms)`) no longer fails an init that the gateway settled while
+  the host's event loop was busy. The deadline is noticed on the host's
+  loop. A loop held by other work noticed it late, after the settlement had
+  arrived, and `connect()` still raised `InitOutcomeUnknownError` and asked
+  the gateway to shut down. An init that has settled by the time the
+  deadline is noticed is now reported as it settled, `ready` or `failed`. In
+  TypeScript the old behaviour took work that held the thread from an I/O
+  callback or what follows one; work in a timer callback did not show it.
+
+### Upgrade notes
+
+- Hosts that declare `near_notice` in a compaction policy and later go back
+  to 0.9.22. A 0.9.22 gateway that is handed
+  `runtime_options.compaction.near_notice` (or the key in `meta_gateway`'s
+  `compaction`) refuses to start, naming the unsupported field: remove the
+  key from the policy before the rollback. A 0.9.22 gateway ignores the key
+  in the Meerkat host config, and its members are told again.
+- Member hosts bound by a 0.9.22 gateway. Such a bind gave the mob
+  no owner of its placed agents' operations, and the mob's state holds the
+  host without one: an agent placed on it stays refused. Call `bind_host`
+  (`bindHost` in TypeScript; `meta/mob_hosts/bind`) for the mob once more,
+  with the descriptor the host holds now, while the mob runs and no stop,
+  complete or reset of it is under way: the mob is then given its owner before
+  the bind, whatever the bind answers. At any other time it is given none.
+  What an agent placed on the host does not get yet: agent memory, the tools a
+  build callback registers, the stock tools `ask_user` and `alert_user`, and a
+  profile that sets `tools.mob` (the reconcile answers such an agent
+  `refused`). Parity with a local agent is the aim; plan a placed agent
+  without them for now, and read the list under "An agent placed on a member
+  host" on the RPC page before you place one: it names more, the status read,
+  gating, the Console and a wire to a local agent among it.
+- Gateways that give a profile's placed agents the work order tools
+  (`placed_work_orders` in a mob's definition). Both the gateway and the
+  member host run this release: a member host of an earlier release never
+  states the option, so no agent of such a profile is placed on it. Give a
+  member host its option (`rkat mob host --member-work-orders`) only after
+  every gateway that binds it runs this release. What follows was run on a
+  gateway built without this change, which reads a host's answers with the
+  decoder 0.9.22 has (by source): its bind of a host that declares member
+  work orders does not end (`MobHostOutcomeUncertainError`, `actor_stopped`),
+  a message to an agent is refused until the gateway is started again, the
+  host stays `requested`, a revoke of it is refused, and every later bind of
+  it ends the same way, also after the host is started again without the
+  option. A gateway of this release started on the same state binds the
+  host. Such a gateway also takes a definition that has the key and places
+  the profile's agents without the tools; by source, a 0.9.22 gateway reports
+  the key in a TOML definition as an unknown key of the tool table, as a
+  warning, ignores it without a word in a `definition.json`, and resumes a
+  stored definition that has the key without it. Before a gateway or a
+  member host goes back to an earlier release, take the placed agents that
+  were given the tools out of the roster and reconcile it while their host can
+  be reached, which retires them (`meta/reconcile_identity`; `meta/retire`
+  does not release a placed agent): each host keeps such an agent's spec in
+  its stored record, and an earlier release refuses a spec that states the
+  tools. A member host's own declaration is recorded
+  apart from the agents, in its stored binding record: before such a host
+  goes back, start it once on this release without the option, then revoke
+  it and bind it again through the gateway (`meta/mob_hosts/revoke`,
+  `meta/mob_hosts/bind`), so that the record no longer names the
+  declaration. Run with a member host built without this change, which reads
+  that record as 0.9.22 does (by source): started on the record of a host
+  that declared, it ends with "host binding record serde failed: unknown
+  field `member_work_orders`", also after the host was started once without
+  the option and neither revoked nor bound again; after the revoke and the
+  new bind it starts, and the gateway lists it bound and can revoke it.
+  Meerkat's mobs guide ("Work order tools for a placed member") and its CLI
+  reference (`--member-work-orders`) have the steps for both hosts.
+- Rust hosts that launch a candidate (a mob spec with
+  `CompositionAuthority::NonAuthoritative`) and spawned, reconciled or forked
+  members on it. `UnifiedRuntime::spawn`, `spawn_many`, `rediscover`,
+  `reconcile` and `fork_member` now answer the candidate launch's refusal
+  (`MobRuntimeError::is_candidate_launch_refusal`, for a reconcile inside
+  `UnifiedRuntimeReconcileError::Mob`; for a fork
+  `ForkMemberError::is_candidate_launch_refusal`), a create through the agent
+  mob tools answers `mob_create_refused`, and the launch no longer asks its
+  `Discovery` at its start. Members and mobs are made by the launch that
+  speaks for the composition.
+
+- Hosts that state `kickoff_notices` on `meta/spawn_member` to a 0.9.22
+  gateway, or go back to one. A 0.9.22 gateway does not read the member:
+  the request is served, the member is spawned, and its kickoff notices are
+  sent. Nothing is refused there, so nothing tells the host that the
+  notices were sent. A member row that a newer gateway wrote with the
+  choice is read by 0.9.22 as an ordinary member row, and that member's
+  notices are sent again (see the Core changelog). (#3508)
+
+- Schedules that create a session: Meerkat's scheduling guide
+  (`docs/guides/scheduling.mdx`, in its part on a schedule that creates a
+  session) prints one read-only statement that lists the stored schedules
+  the create spec rule of this release affects and says what its columns
+  mean; a gateway's schedule store is `schedule.sqlite` in its state
+  directory.
+
+- Hosts whose people or console schedules send to an agent placed on
+  another host. Such a send was answered accepted and never delivered; it
+  is now refused as an invalid request (see Breaking). A client that took
+  the accepted answer for a delivery must expect the refusal, and a console
+  schedule for such an agent now ends its occurrences `delivery_failed`
+  where they ended `completed`. No send that was delivered before is
+  refused now.
+
+- Rust hosts that call `UnifiedRuntime::reconcile` while the mob does not
+  run. A stopped or completed mob, and a runtime whose mob still waits for
+  its activation, now answer `UnifiedRuntimeReconcileError::Mob` with the
+  mob's refusal where they answered Ok, and the baseline is kept. Resume a
+  stopped mob first (through `mob_handle()`); a host that activates its
+  runtime itself activates it first (`activate_without_identity_context()`,
+  or the identity bootstrap); then reconcile.
+
+- Hosts and agents that offer a work order to an agent key that holds a
+  name alone (`{"kind": "local", "key": {"kind": "agent", "id": "<name>"}}`).
+  0.9.21 and 0.9.22 answered such an offer `committed` whatever the name
+  and kept an order nobody could accept or decline. Where no member of the
+  mob holds the name, or the member has no seat, the order door and a
+  member's own `workgraph_order_offer` now refuse the offer
+  `authority_not_live`, and a member private to a person is refused as by
+  its own key (see Breaking). Until an apply in this load of its mob
+  (`meta/workgraph/exchanges/apply`) has pinned its seat, a member that a
+  work order exchange declaration names as an acceptor is refused
+  `authority_not_live` too, as an offer by the member's own key is.
+  Name a member of the mob that can take the
+  order: its name or its member id in such a key, or
+  `{kind: "member", member}` at the order door.
+
+- Hosts whose work order exchange declaration names an accepting member by
+  a name that is no member id (`acceptor_member = "team:alice"`, a member
+  seated as `mk--team_calice`). Such a row held nothing until now, and the
+  member took local offers with no apply. From this release the row holds:
+  the member takes no local offer until `exchanges/apply` has reached its
+  seat in this load of its mob, and an offer made before that is answered
+  `authority_not_live`. Apply the declaration once the member is seated,
+  and again after each load of its mob, as for a member a row names by its
+  member id. The same text applied again is enough: it answers `unchanged`
+  and confirms the seat the member has now, and `exchanges/get` then shows
+  the member `pinned`. A host that does not mean to hold the member takes
+  the row out of its declaration.
+
+- A member that 0.9.22 or an earlier release left with the temporary
+  compaction threshold keeps it through the upgrade: no record of it was
+  written, so nothing at a start takes it off. A `meta/compact_member` for it
+  that completes does.
+
+- Console log: a gateway of this release writes three frames for nearly every
+  spawn of an `autonomous_host` member, so whatever counts a member's Console
+  events counts them, and at its first start it walks the old end of a log
+  that declares a retention once more (see Added).
+
+- A host that checks the params of `callback/call_tool` against a closed set
+  of names must allow `dedupe_key` before the upgrade: the gateway sends it
+  with every call of a run's tool round.
+
+## [0.9.22] - 2026-12-10
+
+### Breaking
+
+- Behaviour only, for a Rust host that registers its own observer of the
+  ends of gating requests
+  (`UnifiedRuntime::register_gating_resolution_observer`) on a runtime
+  that keeps its gating state across restarts (the stock gateways, or
+  `UnifiedRuntimeBuilder::keep_gating_state`). The observer is told of an
+  end from a task of the runtime, after the gating state that records the
+  end is written, and no longer inside the call that ended the request.
+  One task tells every observer, in the order the ends were decided, by
+  whichever door they were decided. While that write fails nobody is
+  told; the write is tried again, and each end is told once, in that
+  order, after the write that succeeds. Once the runtime has made its last
+  write of the gating state, at its shutdown, no write is tried and nobody
+  is told. A panic of an observer is caught and logged, and costs that
+  observer's telling of that end only; it reached the call that ended the
+  request before.
+  A host that expects to have been told when `decide_gating_action`,
+  `withdraw_gating_action` or a read that applies a deadline returns must
+  wait for the observer's call, or read the request's state
+  (`list_gating_pending`, the gating audit). Nothing changes on a runtime
+  that keeps its gating state in memory only, in a launch that does not
+  speak for its composition (a candidate), or for an observer registered
+  on a `MetaRuntimeHandle`: there the observer is told inside the call.
+  A candidate says in a `candidate launch census` warning that an observer
+  is registered with it and that it makes no write of the gating state
+  for it.
+  The defect this closes is under Fixed (the record of the end of a
+  gate).
+- Behaviour-only: a host tool that an agent
+  customizer registers (`customize_build`) is cut by the gateway at its host
+  tool call time limit, 120 seconds, where the SDK's own wait of 125 seconds
+  used to end it. For a call whose handler runs longer than that, two things
+  change. The call ends five seconds sooner. And the agent is given the
+  `timeout` tool result, `{"error": "timeout", "message": "Tool '<tool>'
+  timed out after 120000ms", "data": {"kind": "host_tool_call_time_limit",
+  "limit_ms": 120000}}`, where it was given `Tool execution failed: callback
+  error: provider callback exceeded its 125s host completion deadline` (or,
+  from a host that never answered, `Tool execution failed: callback timed out
+  after 130s; execution outcome unknown`); its run now also raises
+  `tool_execution_timed_out` for the call. A tool the session builder
+  registers (`build_agent`) was already cut at 120 seconds with the
+  `timeout` result and keeps both. The limit counts from the dispatch of the
+  agent's call, the wait for a dispatch slot included. For a customizer's
+  tool that is new as well: each call used to have its own 125 seconds from
+  the moment the host received it, and the calls of one answer of the model
+  beyond `tools.max_concurrent` (ten by default) now use their 120 seconds
+  while they wait behind the others. A call that gets its slot with less
+  than a second of its time left is not sent to the host, and the agent is
+  given the `timeout` result; it used to be sent, to run, and to have its
+  answer used. Affected: a host whose customizer tools take between 120 and
+  125 seconds, a host whose agents call more customizer tools in one answer
+  than they run at once while an earlier one is not answered in time, and
+  anything that matches the old sentences. The entry under Fixed has the
+  whole change.
+
+### Added
+
+- A member can read and answer the memory steward's usage-audit verdicts on
+  its own records. Where the steward is enabled, the `memory` tool has two
+  more actions: `verdicts` lists, in pages, the member's own records that an
+  open `dead_weight` verdict stands against, each whole with its usage
+  figures, and `keep` with a `reason` settles the open verdicts of one
+  record with that reason and the member's name. Both act on the scope the
+  host bound the tool to, so a member reads and settles nothing of another
+  member, and the steward's own rationale is not shown to it. The usage
+  audit does not judge a kept revision again until the record is rewritten,
+  and a purge blanks the reason of a keep with the record it is about. A
+  keep is the member's own judgment of its record and follows the rule of
+  its memory writes: while they are held for review (its session read
+  untrusted content, or `llm_writes` is `"quarantined"`), the keep is not
+  applied, the member is told so and why, and the verdict stays open on the
+  list a person reads. Where `llm_writes` is `"quarantined"`, that is every
+  member's keep: no member's keep is applied there, and a verdict is
+  answered by the application's keep or by a rewrite or a forget of the
+  record. Without a steward the tool's name and description are unchanged,
+  and so is its input schema but for the `review_by` argument of the next
+  entry. Two kinds of member keep the tool without the two actions also
+  where the steward is enabled, a member private to a person and a Console
+  side chat: their verdicts are settled by an update or a forget of the
+  record, like any other. A Rust host that composes `AgentMemoryCustomizer`
+  itself is not offered the two actions either. See [Usage-audit
+  verdicts](docs/concepts/memory.mdx#usage-audit-verdicts).
+- Agent memory: a record can hold a review-by time, the time after which it
+  is due for a second look. A record whose time has passed is still stored,
+  recalled, injected and listed. It is placed after the records whose time
+  has not passed and the records that hold none: in a recall, and so in the
+  records injected when an agent is built and on each turn, in the manifest,
+  and in the memory index an agent is given. Where a bound leaves no room
+  for every record, the ones past their time are the first left out.
+  Nothing is deleted, withdrawn or hidden by a time, and a store in which
+  no record holds one orders and answers exactly as before.
+  - An agent sets, moves and clears the time of its own records with the
+    `memory` tool: `review_by` on `remember` and `update`, an RFC 3339
+    date-time or date (a date stands for the end of that day in UTC), and
+    `"none"` in an `update` to clear it. An `update` may name `review_by`
+    alone, which writes no revision and so settles no open verdict of the
+    usage audit. `recall` shows `review_by` on a record that holds a time.
+    Every other action refuses a call that names `review_by` and does
+    nothing. A deployment that configures nothing sees its agents' tool
+    definitions change once: the input schema of the `memory` tool gains
+    this one optional argument. The tool's name and description are the
+    released ones.
+  - A host does it with `review_by_ms` on `meta/agent_memory/remember` and
+    `meta/agent_memory/update`, on the stdio gateway and on the Console's
+    RPC: milliseconds since the Unix epoch set or move the time, `null`
+    clears it, and a request without the member keeps it. The answer
+    carries `review_by_ms`, and a manifest row and a recalled record carry
+    it where the record holds a time. Python: `review_by_ms` and
+    `clear_review_by`; TypeScript: `reviewByMs`.
+  - The record is written first and its time second. Where the time cannot
+    be stored, the record write stands and the answer says so:
+    `review_by_not_stored` with the reason and `review_by_not_stored_kind`
+    with its token, and the tool says it in its answer.
+  - A session whose memory writes are held for review (it has read
+    untrusted content, or `llm_writes` is `"quarantined"`) sets, moves and
+    clears no time: a time changes which records a reader is shown first,
+    and it has no held form that a review could release. This is decided
+    from the gateway's own record of the session and the write posture,
+    never from what the call says. A call that names only a time is refused
+    with a typed tool error (`data.kind` is `review_by_held`) that names the
+    gate's reason and nothing of the record. A host's call is not held.
+  - The time is the record's: it stays with the record across updates, and
+    forgetting or purging the record drops it.
+  - The bundled SQLite store keeps the times in storage of their own in the
+    realm's memory database, which the first stored time creates. Opening a
+    store and reading from it create nothing, also on a candidate launch,
+    so a database in which no time was set is the file it was. An earlier
+    release opens a database that holds times and shows none of them.
+    `meta/storage/doctor` lists the new storage among a realm database's
+    schema domains and has no finding about it, and `meta_gateway
+    storage-migrate` reports it without changing it.
+  - A step back to this release from a later one that changed the storage
+    of the times leaves memory working without times: this release reads
+    no time from storage of a later version, orders records as before
+    review-by times, refuses to set, move or clear a time there (typed,
+    with both versions named), logs one warning for each such realm
+    database it opens, and reports it in `meta/storage/doctor`
+    (`memory-review-by-later-version`). The stored times are not touched.
+  - For an embedder: `AgentMemoryProvider` has two new provided methods,
+    `set_review_by` (refused as unsupported by default) and `review_by_of`
+    (no times by default), so an existing provider compiles unchanged and
+    keeps no times. `ReviewByOutcome` and `RecordReviewBy` are their types.
+  - Not included: the Console's Memory panel does not show the time, and
+    neither does the tool's `verdicts` action on the records it lists. The
+    memory steward and the distiller set no time and are shown none; the
+    manifest they read lists the records past their time after the others,
+    as every manifest does.
+  - See [Review-by times](docs/concepts/memory.mdx#review-by-times).
+- Rust: `AgentMemoryProvider::open_verdicts`, `keep_record` and
+  `supports_verdict_review`, `StewardStore::kept_revisions` and
+  `MemoryPanelStore::kept_dream_audit_verdicts` are provided methods (the
+  bundled SQLite store implements them), with the types of
+  `memory::verdicts` (`VerdictResolution`, `ReadResolution`,
+  `OpenVerdictsPage`, `RecordUnderVerdict`, `OpenVerdictCursor`,
+  `VerdictKeepReceipt`, `KeepNotApplied`). A custom provider, steward store
+  or panel store compiles unchanged and offers none of it.
+- Hosts read and answer the same verdicts for an identity they name:
+  `meta/agent_memory/verdicts` lists its records under an open usage-audit
+  verdict in pages, each whole with its usage figures and each verdict's
+  rationale, and `meta/agent_memory/keep` answers that a record is kept,
+  recorded as the application's or, with `resolver: "member"`, as the
+  identity's. A keep recorded as the identity's follows the rule of that
+  identity's own memory writes: while they are held for review it is not
+  applied, and the answer says so (`kept: false`, `settled: 0`, and
+  `not_applied` with `kind: "writes_held"` and the reason). The
+  application's keep is always applied. The stdio gateway serves both and
+  the Console neither; they are advertised in `meta/capabilities` when the
+  provider keeps such verdicts, and a candidate launch refuses the keep.
+  TypeScript `handle.listAgentMemoryVerdicts` and `handle.keepAgentMemory`;
+  Python `handle.list_agent_memory_verdicts` and `handle.keep_agent_memory`.
+  A rationale is model-written text over transcripts that can include
+  untrusted content: treat it as untrusted where it is shown to an agent.
+  See
+  [`meta/agent_memory/verdicts`](docs/api/rpc.mdx#metaagent_memoryverdicts).
+- The Console's list of usage-audit verdicts,
+  `meta/memory/panel/audit_verdicts`, answers the kept verdicts beside the
+  open ones: `kept` lists the verdicts a keep settled on records that are
+  still active, the newest keep first, each with who kept it (`kept_by`),
+  when (`kept_at_ms`), the keeper's `reason` and the steward's rationale,
+  under the same per-record read rule as `verdicts`. A verdict that a
+  rewrite or a forget of its record settled is in neither list. The
+  Console's memory panel does not show the second list yet.
+- The memory steward's promotion gates can name who decides them and how
+  long they stay open. `agent_memory.steward.promotion_gate` takes
+  `requested_approver`, the one approver id whose decision a promotion gate
+  takes, and `approval_timeout_ms`, the gate's window (1000 to 604800000
+  milliseconds). Each is optional, and a launch that sets neither raises
+  its gates as before: no approver named, the 60-second gating default. A
+  value the gateway cannot honour is refused at init, with the steward
+  enabled or not, and never clamped: an unknown key, an approver that is
+  empty, padded or a steward actor id, a window outside the range. A
+  timeout approves nothing: the promotion is expired and its source may be
+  proposed again. The gate names an approver id: on the host door the
+  embedding host vouches for the id it passes, and on the Console the
+  signed-in person must be that approver or hold its id. No agent reaches
+  either door. Both SDK builders pass the option through (`promotion_gate`,
+  `promotionGate`), a value that is no object included, so the gateway
+  refuses it by name. See
+  [Promotion gates](docs/concepts/memory.mdx#promotion-gates).
+- `meta/agent_memory/pending_promotions` lists the promotions into shared
+  memory that wait on a gate, each with the gate's id, the approver it
+  names and its deadline, the steward's rationale and the source whole, so
+  a host that decides the steward's gates can judge them. It is the host's
+  read (stdio, `UnifiedRuntime::pending_agent_memory_promotions`,
+  `pending_agent_memory_promotions()` and `pendingAgentMemoryPromotions()`
+  in the SDKs), not on the Console, and advertised in `meta/capabilities`
+  after the methods earlier releases named. The texts it returns are
+  untrusted content: show them as data.
+- `meta/gating/decide` over stdio tells a decision made as another
+  approver than the one the request names apart by a kind: the `-32602`
+  refusal carries `data` `{"kind": "approver_mismatch"}`. Its code and
+  message are as before, and a client of an earlier release ignores the
+  data.
+- `StewardStore::commit_gated_promotion` (Rust) applies an approved
+  promotion as one unit and answers a `GatedPromotionCommit`. It is a
+  provided method: the bundled store makes it one transaction, and a
+  custom steward store keeps compiling on the default, which makes the
+  three calls the steward made before, the proposal's resolution now
+  before the promotion's settlement.
+- `StewardStore::end_gated_promotion` (Rust) ends a promotion whose gate
+  ended with no approval and answers a `GatedPromotionEnd`. It is a
+  provided method: the bundled store makes the look-up and the writes one
+  transaction and settles a promotion whose batch was already applied
+  `committed` (see Fixed), and a custom steward store keeps compiling on
+  the default, which makes the two calls the steward made before, the
+  discard of the staged batch and then the promotion's settlement, and
+  cannot tell an applied batch apart.
+- A deployment can tell the distiller and the memory steward what belongs in
+  agent memory and what belongs in another system it has.
+  `agent_memory.distiller.guidance` and `agent_memory.steward.guidance` each
+  take a text of at most 4096 bytes of UTF-8. The stage places it as the last
+  section of its prompt, between `<deployment_guidance>` marker lines: the
+  distiller with every extraction, the steward with the consolidate prompt
+  and each exit interview of a dream, in the launch mob and in every mob the
+  launch hosts. The section tells the model to follow the text where it and
+  the stage's own instructions differ on what to keep. The text is a host
+  declaration: the launch configuration sets it, and no agent, tool or
+  Console call does. A longer text is refused whole at init (`-32602`) and
+  never cut; an empty one, one that is no string and one that holds a
+  section marker are refused too, also for a stage that is switched off. A
+  stage without the key sends its prompt unchanged, byte for byte. A run
+  names the guidance it ran under by a `sha256:` version of the text, never
+  by the text: a completed dream keeps `guidance: { version, bytes }` in its
+  run detail (`meta/memory/panel/dream_runs` and the
+  `memory.dream.completed` event), and the log line of a completed distill
+  run or dream names the version. A distill run has no stored run detail.
+  The Python and TypeScript builders take the key in both blocks. What a
+  model then keeps or leaves out is the model's judgment. See
+  [Deployment guidance for the distiller and the steward](docs/concepts/memory.mdx#deployment-guidance-for-the-distiller-and-the-steward).
+- Rust API of `meerkat-meta`, memory engines: `StageGuidance` (one fallible
+  constructor), `StageGuidanceError`, `MAX_STAGE_GUIDANCE_BYTES`,
+  `DistillerOptions`, `StewardOptions` and `MemoryEnginesOptions`; the
+  option types and the error are non-exhaustive. One new entry per door:
+  `UnifiedRuntimeBuilder::memory_engines_options`,
+  `HostMobEngines::with_options`,
+  `memory_wiring::attach_memory_engines_with_options`,
+  `DistillerEngine::with_options` and `StewardEngine::with_options`, with
+  `guidance()` on both engines. `DistillerConfig`, `StewardConfig` and
+  `MemoryEnginesConfig` keep their members.
+
+- Rust API of `meerkat-meta`, for a gateway binary:
+  `UnifiedRuntime::report_start_missing_trust` makes the report of the trust
+  a start is missing (see Fixed). A gateway binary calls it once, when it is
+  ready to answer its launcher and after `set_gateway_peer_keys`, with the
+  path of its signing key when this start minted the key over a state
+  directory that was already in use. The call adds what the load of the
+  paired runtime hosts' file left missing and the recorded links this build
+  cannot read, keeps the report for `meta/status`, writes the ready-time
+  warnings, and answers the members for the init answer. `meta_gateway`
+  calls it. The stdio gateway makes the same observations and writes the
+  same warnings by the same code in two steps, because it writes them only
+  once its init goes on to report ready. Nothing else becomes public, and
+  no wire type or stored data changes.
+
+- Host store realms: a host whose store declared segmented session documents
+  (Core's `HostStore::session_document_layout`) can save them whole again
+  before it goes back to a release that cannot read them.
+  `HostStoreMetaStorageProvider::save_session_documents_whole` and
+  `HostStoreMetaStorageProvider::sessions_holding_segments`, also on
+  `HostStoreRealm`, call Core's runtime store of the realm; the module
+  re-exports their answers (`WholeDocumentsReport`, `SegmentedSessions`,
+  `SessionDocumentsRefusal`). The save is refused while the store declares
+  the segmented layout, it is never called at an open, and it works with or
+  without a runtime built over the realm. Without it an archived session, or
+  the session of a retired or destroyed member, keeps its segments for good,
+  and a release without the segmented layout fails to open the realm or, at
+  its first read of such a session, refuses the session and the realm's
+  session listing, delivery authority listing and controller custody until
+  it restarts. The steps are in "Going Back To A Release Without Segments"
+  of Core's host store reference (`docs/reference/host-store-spi.mdx`).
+
+- Host tools: the time limit of a host tool call is stated and readable.
+  The gateway waits 120 seconds for the host's answer to
+  `callback/call_tool`: as before for a tool the session builder registers,
+  and now also for a tool an agent customizer registers, which had no
+  gateway bound (see Breaking). It now advertises that limit as
+  `host_tool_call_time_limit_ms` in the `accepted` answer of `meta/init`,
+  and every `callback/call_tool` names what the call has left as
+  `time_limit_ms` (less than the limit when the operator's
+  `tools.tool_timeouts` entry for the tool is shorter). Both are additions
+  to the wire: a host that reads them by name is unaffected, and a host
+  that checks the params of `callback/call_tool` against a closed set of
+  members must allow the new one. The SDKs report the
+  limit (`runtime.host_tool_call_time_limit_ms` in Python,
+  `runtime.hostToolCallTimeLimitMs` in TypeScript) and pass the call to the
+  tool handler: in Python to a handler that declares a `call` parameter
+  (`HostToolCall`), in TypeScript as the handler's third argument. See
+  [How long a tool call may take](docs/sdks/python.mdx#how-long-a-tool-call-may-take).
+- A host callback tool can wait behind a member's deferred tool catalog.
+  `register_tool(..., discovery="deferred")` in Python and
+  `registerTool(..., { discovery: "deferred" })` in TypeScript mark one
+  tool, on a session builder's options and on an identity customizer's
+  draft alike. The gateway then leaves that tool's definition out of the
+  model's requests until the model has found it with `tool_catalog_search`
+  and loaded it with `tool_catalog_load`. Inline stays the default: a host
+  that sets nothing sends what it sent and its members get the requests
+  they got.
+  - Discovery grants no access. A tool the member's tool policy denies is
+    not found by a search, not loaded, not sent and not callable, opted in
+    or not.
+  - A member whose profile mounts the mob tools (`mob = true`) has no
+    deferred catalog unless its `[profiles.<name>.tools.discovery]`
+    section sets `mode = "deferred"`. Marking a callback tool deferred does
+    not opt the member in. With the profile setting, eligible MCP tools
+    and callbacks can wait while permitted mob and comms tools stay inline.
+    Without it, the member's tool definitions and requests stay unchanged.
+    Meta announcement and remote/upcall tool compositions remain unsupported
+    for deferred discovery.
+  - What it does not do. A session defers only once its tools that may wait are
+    two or more, or hold 160 bytes of name, description and schema
+    together. A live member that was built while none of its tools could
+    wait is sent a tool that opts in later with every request, until its
+    next build. Realtime sessions are not covered: a realtime session is
+    offered the tools the member's text turns have made visible, a tool
+    that waits is not among them, and asking for it from the realtime
+    session does not make it callable there: the load waits for the
+    member's next text turn, and the realtime session is offered the tool
+    when its channel is refreshed or opened again. Keep a tool inline if a
+    realtime session must call it.
+  - On the wire the choice is the tool object's optional `discovery` key,
+    `"inline"` or `"deferred"`, in the answer to `callback/build_agent` and
+    in the `external_tools` of a `customize_build` draft. Any other value
+    refuses the build. An earlier gateway ignores the key and sends the
+    tool with every request. In Python `discovery` is the last field of
+    `ExternalToolDef`, with a default, so positional construction keeps its
+    meaning; the Rust `ExternalToolDef` is unchanged, and a Rust host's own
+    dispatcher declares its catalog entries itself, as before. See
+    [Callback tools behind discovery](docs/sdks/python.mdx#callback-tools-behind-discovery).
+
+- A mob profile states how its members' tools are offered, and a held
+  identity request shows it. The sub-table `tools.discovery` under a
+  profile of the mob definition holds `mode` (`"inline"`: every tool with
+  every request and no catalog tool; `"deferred"`: the profile asks for
+  Meerkat's deferred tool catalog) and `inline` (tools sent with every
+  request; the rest that may wait are left to the catalog); see the
+  `discovery` row of
+  [Mob profile tools](docs/reference/configuration.mdx#mob-profile-tools).
+  The rendering of a held identity request shows the mode as
+  `Tool discovery` and the pinned tools as `Inline tools`, sorted, after
+  the denied tools, each only when the profile states it, and the
+  profile's digest covers the sub-table. A profile without it is rendered
+  and digested as it was.
+  - It grants no access: the profile's deny list, its read-only switch,
+    the grant gate and a spawn's tool policy apply as before.
+  - It is the profile's as the definition holds it: every build of a
+    member, a resume included, reads it from the member's profile in the
+    definition as it stands then, also for a member whose build draft
+    gave it a profile of its own and for the member of an adopted
+    identity, as for the deny list.
+  - Turning it on is a definition change: on a store that holds the mob, a
+    launch whose `mob_config` gained the sub-table is refused as
+    `divergent` until the host declares the change with
+    `runtime_options.declare_spec_update`, as for a changed deny list.
+  - `mode = "deferred"` lets supported locally hosted mob members defer
+    eligible MCP and host tools when every source reports an exact catalog;
+    permitted mob and comms tools stay inline. Without it, mob members keep
+    their previous offering. Meta announcement and remote/upcall compositions
+    remain unsupported for deferred discovery.
+  - The SDKs' profile types and the profile input of the mob create call
+    carry no sub-table. The Console's pack editor shows no control for it
+    and carries it unshown, so a pack that states it keeps it through an
+    export or a deploy; a draft made from a running mob's flow or profile
+    does not carry it.
+
 - Python and TypeScript SDKs: token usage is typed on the two completion
   events. `usage` on `run_completed` is the session's total to date, not
   this run's share, and `usage` on `turn_completed` is one model call's
@@ -32,7 +3325,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     session. Take the latest value and never add two. The SDKs do not
     make a run's share for you, because the runtime publishes none: add
     `accounting.presented_tokens` and `output_tokens` over the run's turn
-    events. The SDK pages have a worked example.
+    events; that sum leaves out the model calls that publish no turn event.
+    The SDK pages have a worked example.
   - Missing is not zero. A turn whose provider reported no usage has no
     `usage` (`None` in Python, absent in TypeScript), and an optional
     counter that was not reported stays unreported; a reported `0` stays
@@ -51,6 +3345,126 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     construction and positional patterns keep their meaning. See
     [Token usage on completion events](docs/sdks/python.mdx#token-usage-on-completion-events)
     and [Token usage payload](docs/concepts/events.mdx#token-usage-payload).
+
+- **Console log retention, off unless a launch declares it.** A launch can
+  say how long the console log (`meta_console.sqlite3`) keeps the frames
+  retention removes: `runtime_options.console_log = {"retention_ms": N}` on
+  `rpc_gateway`, the `console_log` init param on `meta_gateway`,
+  `.console_log(retention_ms=N)` in Python, `.consoleLog({ retentionMs: N })`
+  in TypeScript, and `UnifiedRuntimeBuilder::with_console_log_retention` or
+  `UnifiedRuntime::set_console_log_retention` for a Rust host. `N` is a
+  whole number of milliseconds, at least 3600000 (one hour). A launch
+  without the option removes nothing, as before.
+  - When the gateway builds its console, and then every hour, a run
+    removes from the old end of the log each removable frame that is older
+    than the retention and stops at the first that is not. A frame is
+    removed once it, and every removable frame stored before it, is older
+    than the retention: a removable frame is gone at the first run after
+    one retention since it was stored, and never earlier than one
+    retention after its own time. A transcript row stored late with an
+    older time stays up to one retention after it was stored.
+  - Removed once old: the live agent events this release names (text and
+    reasoning, tool calls and results, runs and turns among them), the
+    spawn and retirement of a temporary member, memory events, notices,
+    transcript rows, history snapshots, update markers and gap markers,
+    the frame that says why a console send was not delivered
+    (`message_delivery_failed`; the send's own record stays and says that
+    it was not delivered), and the start of an interaction where a log
+    holds one under the kind `interaction_started`.
+    Kept however old: the record of every console send, every private
+    reply, the agent lifecycle records (`identity_respawned`,
+    `identity_retired`, `identity_reset`, `identity_deleted`), app locators
+    (`mcp_app`), the record of each run, the marker of each launch
+    (`runtime_bootstrapped`), and every frame of a kind this release does
+    not name as removable (a frame a Rust host stored of its own, a kind a
+    later release writes). The newest frame of each mob a gateway hosts
+    beside its own stays too, so a reader of that mob is not told to start
+    over.
+  - Only rows of the console log go. A session's transcript is not touched,
+    and the console's reading of a session's history keeps to the same
+    cutoff, so a removed transcript row is not stored again.
+  - A run removes at most 1,000 frames in one transaction, one transaction
+    for each thousand removable frames that grew old since the run before,
+    and pauses after each for as long as it took, so the log is free for at
+    least half of a run. After a transaction that removed frames the next
+    read of each session's history reads that member's frames once from the
+    first that is left and writes the session's snapshots again; a history
+    read that is under way is run again.
+  - A limit of the option: while a run of many transactions is under way,
+    the history read of a session that is active may not complete until the
+    run ends. On a busy gateway that is every hour's run, not only the first
+    run over a large log.
+  - A run that removes anything leaves one frame of the kind
+    `console_log_pruned` under the console's own identity, with the counts
+    by frame kind. No cursor is given out again.
+  - No schema changes: an older gateway opens a log a run removed frames
+    from. An `rpc_gateway` older than the option refuses it as an
+    unsupported runtime option; an older `meta_gateway` ignores the init
+    param and keeps every frame.
+  - The file does not shrink: the pages of removed frames are reused for
+    the frames to come.
+  - A candidate launch removes nothing and starts no hourly run. It reads
+    the old end of the log once and logs one `candidate launch census` line
+    with the number of frames the first transaction of the authoritative
+    launch's run will remove (1,000 at most) and whether further frames
+    would go after them.
+  - `ConsoleLogStore` has two more provided methods,
+    `remove_frames_older_than` and `supports_removal_by_age`. A custom
+    store that keeps the provided forms compiles as before and removes
+    nothing by age, and a launch that declares a retention over it is
+    refused.
+    One order on a Rust host is not refused: a store that cannot remove, set
+    after the retention was declared, leaves the declaration without effect,
+    and the runtime logs that as an error when it builds its console. Set
+    the store first.
+  - See
+    [Console log retention](docs/reference/configuration.mdx#console-log-retention).
+  - Two limits. A launch answered from the registry starts nothing, so the
+    live runtime keeps the retention its own launch declared. And retention
+    reads the host's clock.
+
+- Console: the Work orders panel is one list of the work orders the gateway
+  shows you, with one order in a detail view beside it, in place of three
+  stacked lists. A row says what the work is, who offered it and who took
+  it, how it stands and when it last changed. The detail view adds the
+  holder's result, the work that was asked for, the terms of the offer and
+  the order's history, and holds what you may do to the order, which is
+  unchanged: accept or decline an offer, take back an offer, close what you
+  accepted, end an order whose holder is gone. The list filters by how an
+  order stands. The detail says how an order stands in step with it: an
+  order that was taken or ended says what was offered and what became of
+  it, and no longer what accepting it would do. People and agents are
+  named, an agent that left the roster
+  by its own name, and ids are technical details. An order about a work
+  item is named by the item's title also where the Console does not hold
+  the item (a page that never showed WorkGraph, an item of another team, a
+  finished item, which WorkGraph reads only while finished items are shown
+  there): the panel reads that one
+  item from the gateway by its id, once in the session of the page, right
+  after it read the orders it lists, and an order's detail shows the item's
+  description as the work. See
+  [Work orders](docs/guides/console.mdx#work-orders) in the Console guide.
+  - An operator of the host is listed every order of the team beside its
+    own, and ends one whose holder is gone from the order's detail: the form
+    that took an order's id by hand is gone. An operator is the caller that
+    could already read any one order by its id: the host on the stdio
+    gateway, a Console caller with `runtime.admin`, and every Console caller
+    where the host enforces no access control. Nobody else is shown an order
+    between two other parties, in the panel or over RPC, as before.
+  - `meta/workgraph/orders/list` takes `all: true` for that list, on the
+    stdio gateway and on `POST /console/rpc`: every order of the mob, newest
+    first, each as `meta/workgraph/orders/get` reads it for the caller,
+    filtered and paged by the list's other members. A Console caller that is
+    no operator is refused (`-32030`, `access denied: runtime.admin`).
+    Without `all` the list answers as before, and no other method takes the
+    member. `meta/capabilities` names the feature `work_orders.all.v1` to a
+    caller the list is served to. The list writes nothing: a read-only
+    console and a candidate launch serve it.
+  - A deployment that configures nothing: on a Console whose host enforces
+    no access control, every signed-in person now sees every work order of
+    the team in the panel, where each could already read any one of them by
+    its id. With access control enforced a person sees their own orders, as
+    before, unless they hold `runtime.admin`.
 
 - `meta/identity/launch_preview` previews what the next start of a mob
   would do with each agent of the launch's roster, without starting
@@ -74,6 +3488,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - It promises nothing about a later start, which decides again on the
     state it finds, and it names the listed agents only: a stored agent the
     roster no longer lists is not in the answer.
+  - An agent that a pending first-boot row of the launch resumes on a
+    session of the row's own, of which the session store holds no durable
+    copy, is answered `refused` with `first_boot_row_refused`, as a start
+    refuses it: no fresh life is started in that session's place. Where the
+    stored mob archived that session for the agent, the entry is that of
+    any owed seat whose session cannot be continued (`keep` or
+    `change_role`, on an `unrestorable` session), and a start seats the
+    agent on a fresh session. Where the stored mob's record of the agent
+    does not tell which of the two the session is, the entry is `unknown`.
   - It takes no parameter: the roster previewed is the launch's own, and a
     request that carries a roster is refused (`-32602`).
   - On the Console (`agent.view`, for the launch mob) a caller is answered
@@ -88,24 +3511,473 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     `IdentityRuntime::launch_preview`.
   - See
     [`meta/identity/launch_preview`](docs/api/rpc.mdx#meta%2Fidentity%2Flaunch_preview).
+- Member hosts on a running mob, from the SDKs: a host binds, lists and
+  revokes the member hosts (`rkat mob host`) of a mob while the mob runs.
+  The mob is not recreated and its agents keep their sessions. Python:
+  `MobHandle.hosts()`, `bind_host(descriptor)` and `revoke_host(host_id)`.
+  TypeScript: `MobHandle.hosts()`, `bindHost(descriptor)` and
+  `revokeHost(hostId)`. Both work on the handle of the launch's mob and on
+  the handle of a named mob, and return typed results (`MobHostStatus`,
+  `MobBindHostResult`, `MobRevokeHostResult`). The stdio gateway serves
+  them as `meta/mob_hosts/list`, `meta/mob_hosts/bind` and
+  `meta/mob_hosts/revoke`: each is one call of the mob's own handle, and
+  the answers are Meerkat's wire types for the same verbs.
+  - No access is added. The methods reach what the gateway's own
+    connection may already do with the mob, and what the mob answers is
+    passed on with the code, data and message Meerkat's own RPC gives it.
+    The Console does not serve them (`-32601`) and no agent tool reaches
+    them. A candidate launch refuses the bind and the revoke (`-32047`
+    `candidate_launch`) and answers the listing.
+  - The binding descriptor holds the member host's one-time bootstrap
+    token. The SDK sends it once, in the bind request, and keeps nothing of
+    it. The gateway stores nothing of it, and no answer, error or log line
+    carries it. A bind whose params do not read is refused without quoting
+    them.
+  - A refusal changes nothing on the host, and the mob keeps running: a
+    host whose address takes no connection (`-32026` with the host named;
+    nothing was sent), a host that rejects the token or that another mob of
+    the same id holds (`-32602`), a host that has since ended the binding
+    the mob's entry names (`-32028`). After a refused bind the host is
+    listed as `requested` and a revoke clears it. A revoke of a bound host
+    that is down is refused the same way (`-32026`): the host stays bound
+    and the revoke stays owed, also after the gateway is started again
+    while the host is down. The same revoke goes through once the host
+    serves again, and a gateway that is started again sends it itself.
+  - An outcome that is not known is not a refusal. When the host's address
+    took a bind or a revoke and no usable answer came, the answer is
+    `-32602` with the mob's data `kind`
+    `mob_host_command_outcome_uncertain` (`MobHostOutcomeUncertainError` in
+    both SDKs), and the mob's actor has stopped until the gateway is
+    started again. A bind of the same host at the same address then
+    settles a bind. A revoke is sent again by the gateway that is started
+    again; while the host still takes connections and does not answer,
+    the mob does not run.
+  - A binding is the mob's durable state: a gateway started again on the
+    same state directory lists the hosts as the mob left them.
+  - The SDK transports wait at least 90 seconds for the answer of a bind
+    and 150 for that of a revoke, because the gateway waits for the member
+    host first. While it waits the mob takes no other command: a send to
+    one of its members is answered when the bind or the revoke has ended,
+    and the listing of hosts, the roster and the status still answer.
+  - A deployment that calls none of the three methods is unchanged. See
+    [Member hosts of a mob](docs/api/rpc.mdx#member-hosts-of-a-mob-stdio-gateway).
+
+- Validation of a pack names, for each profile, the keys it holds that the
+  pack editor shows no control for. One diagnostic of severity `info` per
+  such profile, `profile_holds_unshown_keys` at `profiles.<name>`, lists the
+  keys of its tools table as `tools.<key>` (a deny list, a grant gate, an MCP
+  server table, opted bundles, the web search key) and the keys of its own
+  table (a provider, a credential binding, fallback models and the like), so
+  a person who deploys a draft sees what a profile carries beside what the
+  editor shows. One more row, `definition_holds_unshown_keys`, names what
+  the definition itself holds beside its settings (its own model entries,
+  its runtime table, its image generation provider). A row names keys and
+  never a value, and it says nothing where a key is no longer there. It is
+  read from the pack the validation parsed,
+  which is what an export writes, and it is added last: a failing validation
+  keeps its first error first, and a pack that validates still reports that
+  first. `severity` so gains the value `info` beside `error` and `warning`;
+  the editor's validation sheet lists the row and counts it with the
+  warnings in its title. See
+  [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
+
+- Question sets and alerts: a reply that is at fault in one field can be
+  corrected without starting again. `meta/gating/decide` for an open
+  question set or alert still refuses such a request `-32602` with its
+  sentence, and now names the field as typed data:
+  `data.kind = "decision_field_invalid"`, `data.field` (an object tagged by
+  `name`: `decision`, `presented_digest`, `answers`, `answer` with the
+  `question_id` it answers, and on stdio `approver_id` and `reason`) and
+  `data.reason`, the rule the field breaks (`required`, `malformed`,
+  `not_accepted`, `no_answers`, `unknown_question`, `repeated_question`,
+  `unanswered_given`, `unknown_choice`, `free_text_not_allowed`,
+  `empty_free_text`, `free_text_too_long`). Nothing is recorded on the
+  decision for the attempt, the set or alert stays open as it was held,
+  the same `pending_id` takes the corrected request, and the agent is told
+  once, with the answers that were taken. The Console and stdio name the
+  same fields and rules, in the same order. As for every decision, they
+  differ in the decision words they take (the Console takes `deny` and
+  takes its words exactly as written; stdio trims the word, ignores its
+  case and has no `deny`) and in `approver_id`, which stdio requires and
+  the Console refuses with no data before it looks at the decision; the
+  reference lists what each answers.
+  - The Console marks the question whose answer the gateway named, says
+    what to correct under its prompt, keeps what the person picked and
+    wrote, puts the focus on the answer, and sends the corrected reply from
+    the same card, also when the person sends it at once, while the
+    Console is still reading the list again.
+  - Both SDKs raise `DecisionFieldInvalidError` (`field`, `question_id` or
+    `questionId`, `reason`) from the calls that answer, dismiss and
+    acknowledge; `DECISION_FIELD_NAMES` and `DECISION_FIELD_REASONS` are
+    the two closed vocabularies.
+  - A field or a rule that the Console or an SDK of this release does not
+    list reads as the refusal it was before fields were named: the SDKs'
+    plain `RpcError` with the gateway's data kept, the Console's "Not
+    accepted" with the gateway's sentence. Neither reads it as another
+    field or rule.
+  - What is not a field's fault names none: a set or alert that is no
+    longer open or past its deadline (`decision_refused`), a caller who is
+    no signed-in person or lacks `gating.decide`, a `pending_id` that is
+    not pending for the caller, and a candidate launch, which refuses the
+    method whole. A request at fault in a way the gateway cannot put to one
+    field keeps its sentence and carries no data.
+  - See [Correcting a field](docs/api/rpc.mdx#correcting-a-field).
 
 ### Changed
 
-- The published gateway binaries (`meta_gateway`, `rpc_gateway`,
-  `meta_repair`) compile `meerkat-core` at opt-level 3, the level Core's own
-  release binaries use; before, it was compiled unoptimised. Nothing changes
-  in an API, on the wire or in behaviour. A gateway process needs less CPU
-  for the same work: about 30% less on a scripted workload of tool-call
-  rounds, measured on x86_64 Linux. The other crates the release profile
-  names keep their levels.
-- The published gateway binaries compile the memory index path at opt-level
-  3: the vector index (`hnsw_rs`), its distance kernels (`anndists`) and
-  `meerkat-memory`. Before, they were compiled at opt-level 1. Nothing
-  changes in an API, on the wire or in behaviour. With the memory store
-  measured alone on x86_64 Linux, building the index of a scope of 10,000
-  rows or more takes 7 to 13% less time, and finalizing a compaction of 300
-  entries into a scope whose index is loaded 8 to 13% less. A scope whose
-  index is not loaded is unaffected.
+- An invalid request to a question set or an alert that is no longer open
+  now reads `not_open`: `meta/gating/decide` answers the decision's own
+  refusal before it reads any field of the request, where a request that
+  was also at fault (a missing `presented_digest`, a word that is no
+  decision, and on stdio an invalid answer or a missing `approver_id`) was
+  answered as plain invalid params, which read as something to correct.
+  One field is still read first on the Console: a request that carries
+  `approver_id` is refused there, with no data, before the decision is
+  looked at.
+- A decide of an open question set or alert that is at fault in one field
+  was refused as invalid params with a sentence and no data; it now carries
+  data (see Added). The code is what it was, and so is the sentence, with
+  two exceptions: a `presented_digest` that is no string, and on the
+  Console a `decision` that is no string, now say that the field must be a
+  string, where they said it was required. A client that read the absence
+  of `data` as "the request was at fault" reads `data.kind` instead.
+- A host that embeds the Console's question set resource or its alert
+  resource (the `console-core` package of this repository) reads one more
+  refusal kind in both,
+  `field_invalid`: a refused reply that read `not_accepted` there now
+  reads `field_invalid` when the gateway names a field and a rule the
+  Console lists. On a question set it carries the `field` and the
+  `reason`, the card shows it at once, and a corrected reply is sent from
+  the same card. On an alert, whose acknowledgement holds nothing a person
+  corrects, it reads in the words `not_accepted` had and is shown after
+  the next read of the list, as `not_accepted` is.
+- An acknowledgement of an alert on another digest than the alert's is
+  answered `subject_changed` whatever else the request carries. On stdio
+  such a request with a `reason` too long for the decision's evidence was
+  refused as invalid params with no data; a question set already answered
+  `subject_changed` there.
+
+- Console, WorkGraph panel: the panel opens on open work, both views can be
+  filtered, the Graph is laid out and moved differently, and the panel asks
+  the gateway for less, less often. This changes what the panel shows and
+  what it reads by default.
+  - Default: items that are open, in progress or blocked are shown, in the
+    Outline and in the Graph alike. Completed, cancelled and failed items
+    are hidden and are no longer read by default: the gateway counts them,
+    the line under the filters says how many finished items are hidden and
+    how many of those failed ("7 finished items hidden (1 failed)"), and
+    "Show finished" reads and shows them, then counted by status. Before,
+    every item was read and listed, and a finished goal was shown folded.
+    The choice holds while the page is open. "Show finished items" on a
+    goal's card reads the finished items and opens that goal's in place,
+    and a finished ancestor of an unfinished item stays as a quiet context
+    row while finished items are read. The figures (in progress, blocked,
+    ready, to finish) still count the whole ledger; the first figure reads
+    "Finished N of M" while finished items are hidden (the gateway says how
+    many finished, not how each one ended) and "Done N of M" with them
+    shown. While finished items are hidden a goal says how many of
+    its items are open ("3 open") where it said how many were done; "done
+    today" is shown with finished items. The menu entries "Show done goals"
+    and "Show cancelled" are gone.
+  - What the default no longer shows, because the panel holds no finished
+    item then: an open item that waits on a failed or cancelled item (which
+    still holds it back) no longer names it, and says "Waits on an item
+    that is not shown" in its row, card and drawer. The panel says so for
+    an open item the gateway did not call ready when nothing it holds says
+    why (no blocker among the items, every child done, its time window
+    open at the time of the read), and not for an item in progress
+    or one whose own status is blocked. The item it waits on may also be
+    one the person is not shown, or one beyond a read that was cut; the
+    drawer names a failed or cancelled item as the likely cause, not as
+    the fact. An unfinished item
+    under a finished goal is listed without that goal; "To finish" counts
+    unfinished steps only, where a failed item on the way counted as a
+    step; and the Blocked figure's "waiting on N items" counts the blockers
+    held. "Show finished" brings these back. The item a person has open
+    stays in its drawer when it finishes, and a link from another panel to
+    a finished item opens it: the panel reads that one item by its ID.
+  - Filters over both views: text (title, description, label, holder name,
+    item ID), status chips with counts (In progress, Blocked and Ready, and
+    the finished statuses once those are shown), holder by name with
+    Unassigned, and label. A filter narrows what the gateway answered for
+    the signed-in person and shows nothing else. While finished items are
+    shown, a goal whose every item is finished is listed by its card alone
+    until it is opened, and is listed open while a filter is set, so that
+    a match under it is on screen. Items under no goal are never folded,
+    in either view.
+  - Ready: the Ready mark, chip and figure follow the items the gateway
+    calls ready at the read, less any that a link among the items read
+    shows as still blocked. The panel no longer also leaves out an item
+    that stores a blocker count above zero. The runtime writes that count
+    when it checks the item (inside a claim, or when a host calls the
+    WorkGraph's readiness observation) and judges its ready items from the
+    links at each read, so on a host that sweeps readiness an item whose
+    blocker completed after the sweep was shown as plain open until the
+    next sweep. A stock gateway makes no such sweep and stores no count
+    above zero: nothing changes there.
+  - Outline: goals in progress come first, then blocked, open and finished
+    ones (they were listed oldest first). A goal's items are listed by
+    status and then age, and a row reads title, what the item waits on,
+    priority, holder, status and age. A row, or a goal's title, opens the
+    item's drawer beside the list (the drawer the Graph opens); before,
+    only the Graph had it.
+  - Graph: items with no dependency wrap in rows across the pane, where
+    each goal was one column of cards. A link that skips a step no longer
+    runs through the card between. A link between items of two goals is
+    drawn only while one of them is selected and is counted on both cards
+    until then; "Draw every link between goals" in the panel menu draws
+    them all, as before. "Show its dependencies" in an item's drawer draws
+    that item alone with everything that blocks it and everything it
+    blocks, across goals. The picture opens as Fit shows it. On a pane too
+    narrow to hold the drawer beside the picture (under 900 px) the drawer
+    closes as the picture opens. An item that finishes while its picture is
+    shown there is hidden with the finished items, and the picture ends at
+    the next refresh; where its drawer is open the item stays, and the
+    picture with it. "Back to all work" returns, with the item
+    brought back into view. The keyboard focus follows each way: to the
+    item's card, or to the drawer where one opens with the picture. A click
+    on a card, or Enter on it, opens that item's drawer again. A link in
+    the drawer to another item opens that item and brings its card into
+    view. Fit shows the
+    whole picture down to a quarter of full size, and the top of a picture
+    that is taller than that. The wheel scrolls
+    the picture, and zooms with Ctrl or Cmd held; the plain wheel zoomed
+    before. When more items are shown than the 300 cards the Graph draws,
+    the most pressing are drawn first and the rest are counted.
+  - Activity: the ledger's events are read on request and no longer with
+    every refresh. "Show activity" reads the newest 200 events (the week's
+    chart, the latest events, the full list), "Read again" reads them anew,
+    and opening an item reads them for its drawer unless they were read in
+    the last 30 seconds. A page of events that the gateway cut is followed
+    for up to four pages; a read that stayed cut says that newer activity
+    may exist and is never shown as "No activity yet". A read that found no
+    event says "No activity in the recent window." unless it began at the
+    start of the ledger.
+  - Reads: by default the panel reads the unfinished items (up to 1,000)
+    and, in two reads that return no item, the number of all items and of
+    failed ones. The counts are read again in three cases: when an item
+    joined or left the unfinished ones; for a person's own refresh (the
+    refresh button, a change they make in the panel, docking the panel);
+    and, while signals that the ledger changed keep coming, once the last
+    count is a minute old. The third is for an item that is created and
+    finished between two reads: it never joins the unfinished ones as the
+    panel sees them, so nothing else says to count it.
+    Before,
+    each refresh read the 1,000 most recently updated items of every
+    status, which left out open items updated longer ago on a ledger with
+    a long history, and the newest 200 events with their payloads. With
+    finished items shown the panel reads that page of every status, and the
+    unfinished items in a second read when the page is cut; hiding them
+    again, or closing the last WorkGraph pane, reads nothing (the rows that
+    are held are hidden, and the next refresh reads the unfinished items).
+    An item a
+    person has open that the read does not hold is read by its ID
+    (`meta/workgraph/get`), one item at each refresh while it is open. When
+    the WorkGraph answers that read with its own error the drawer closes:
+    the gateway answers an ID no item holds, an item the person is not
+    shown and a fault of the WorkGraph's store alike. When the read fails
+    without the WorkGraph's answer, the item stays as an earlier read by
+    its ID gave it; where no such read was made yet (the item finished
+    while it was open) the drawer closes until a read gives the item, and
+    then opens again by itself. When
+    more than 1,000 items are open the panel says that it shows a part of
+    them. Agent
+    details and the Work orders panel read the same items: they now get
+    every unfinished item, and a finished item's title only while finished
+    items are shown. No gateway method and no wire type changes.
+  - Refresh: while the panel is docked, a change of the ledger still reads
+    the items again a quarter of a second later, now with at least 2
+    seconds between two such reads, or four times as long as the last read
+    took, and with at most one read under way and one owed. Other activity
+    (a turn that starts, a tool that runs) read the items after every
+    event; it now owes the panel a read at most every 15 seconds. The
+    refresh button and a person's own change read at once.
+  - See the WorkGraph panel section of the
+    [Console guide](docs/guides/console.mdx).
+
+- Console: the Work orders panel no longer has a form to offer work. Agents
+  make work orders, with their own tools, and the panel is where a person
+  inspects orders and answers the ones that involve them. What a person
+  does to an order they are a party of stays as it was: accept or decline
+  an offer, take back an offer, close what was accepted, end an order whose
+  holder is gone. Nothing changes in the gateway or in the SDKs:
+  `meta/workgraph/orders/offer` is served as before on the stdio gateway
+  and on `POST /console/rpc`, under the same grant (`workgraph.manage`), so
+  a client that offers work keeps working, and an offer a person made
+  before the upgrade is still listed and can still be taken back. A
+  deployment whose people offered work to an agent in the panel now asks
+  an agent to offer it, or calls the method.
+
+- Storage doctor: the finding for a registered backup
+  (`*.pre-<version>-<timestamp>`) or a quarantined file
+  (`*.corrupt-<digits>`) now gives the file's size and age, the two numbers
+  `meta_gateway storage-prune` prints for it, and names that verb with the
+  state directory to give it. The findings' codes (`backup-artifact`,
+  `quarantine-artifact`) and severity are unchanged; only the message text
+  is new.
+- `meta_gateway storage-prune` now lists the registered backups and
+  quarantined files that lie beside the stores of the mobs a launch hosts
+  (`mobs/` in the state directory), and with `--apply` removes them by age,
+  as it does those at the state directory's root and in its agent memory
+  directories. Until now the storage doctor reported such a file and no
+  verb removed it. A scheduled `storage-prune --apply` removes them from
+  its next run on. Only files with a registered name directly in that
+  directory are listed: no store, no directory and no file of another name
+  there is touched.
+- A purge of a forgotten memory record (`meta/agent_memory/purge`) now also
+  blanks the rationale of the memory steward's usage-audit verdicts on that
+  record and on the earlier versions it replaced. The rationale is the
+  steward's own text about a record it judged dead weight and can restate
+  the record. Until now a purge left it in the realm's memory database:
+  the documentation listed it as a limit of a purge, among the things a
+  purge does not touch. A pending promotion's rationale and a dream's run
+  notes are still not touched.
+- The Console's list of open usage-audit verdicts
+  (`meta/memory/panel/audit_verdicts`) leaves out a verdict on a record
+  that was forgotten or purged also where the verdict was not settled, and
+  such verdicts take no place in the list's `limit`. A verdict stays
+  unsettled on such a record where a release that settled none left it and
+  the store's open settles none: a candidate launch's store, and a store a
+  host opened for itself. There the list named the record, with the
+  steward's rationale, also after the record was purged. Forgetting still
+  erases nothing: the verdict's row and its rationale stay in the realm's
+  memory database until the record is purged, as the record's own text
+  does.
+- Rationale that earlier purges left is blanked for the launch's memory
+  realm at the next start of a launch that speaks for its composition (a
+  candidate launch reads and writes nothing for it), and in any realm by
+  the next purge of a forgotten record made there. A verdict saved on a
+  record after its purge, as a dream that was under way during the purge
+  saves it, is stored without its rationale. Nothing changes in the stored
+  shape: a blanked rationale is an empty text in the same column, and an
+  earlier release reads it as such.
+- WorkGraph waits, a holder named by a member owner key
+  (`mob/<mob_id>/agent/<id>`) in the launch's mob or in a mob the host
+  serves beside it: four answers change, each for a key whose id names
+  no one member of the mob that can hold work.
+  - A key whose id the mob never held. Before: its wake stayed owed with
+    no end, and the host asked again after a pause that grew to fifteen
+    minutes. Now: the wait is told, `owner_wake` reads `owed`, and the
+    wake ends as `undeliverable` at the wait's deadline plus seven days.
+  - A key whose member's life ended. Before: its wake ended as
+    `undeliverable` at once. Now: it reads `owed` until the wait's
+    deadline plus seven days and ends as `undeliverable` then.
+  - A key whose id begins with the marker of an encoded member id
+    (`mk--`), in a mob that holds one member under that id and another
+    under the encoding of that id as a name (an agent whose own name
+    begins with the marker). Before: the wake was delivered to one of the
+    two. Now: the id names none, as a holder's name with two readings
+    does, and the wake ends as that of a key that names no member.
+  - A key written with the generated id of one incarnation of an agent
+    (`rt:<identity>:<generation>`). Before: in a mob with an identity
+    runtime the wake was delivered to that agent while the incarnation was
+    its live one. Now: such an id names no member, and the wake ends as
+    that of a key that names no member.
+  - The four read alike. Until such a wake ends, the mob is asked again
+    only by an occurrence of the wait's own schedules: at the deadline,
+    once at each start of a host, and at the time the wake may end at. An
+    occurrence of another wait's schedule asks nothing.
+  - Unchanged: an agent with no seated member and an archived agent are
+    members still, and a wake for them stays owed until it can be
+    delivered.
+- WorkGraph waits, a holder that is an identity entry with no seated
+  member, where the entry is private to a person, was seated through the
+  mob's own handle (an entry that an identity runtime neither registered
+  nor created) and its member was then retired. Before: its wake ended as
+  `undeliverable` at once. Now: it reads as a holder that names no member:
+  the wait is told, `owner_wake` reads `owed`, and the wake ends as
+  `undeliverable` at the wait's deadline plus seven days. A shared entry
+  of that kind is unchanged: no wake seats it, and its wake stays owed
+  until it can be delivered.
+- **A profile's own prompt bundle must hold each placeholder below the
+  comment it opens with.** This concerns a host that loads a distiller or
+  hygienist calibration profile from a file (`DistillerProfile::load`,
+  `HygienistProfile::load`, and the calibration tools when their input
+  names a `profile_path`). A gateway uses the embedded bundles and is not
+  affected. An HTML comment that such a bundle opens with, after its title,
+  is no longer sent, like the comment of the embedded bundles. The loader
+  refuses a bundle that lacks a placeholder, and that check now looks at
+  the bundle as it is sent. A bundle that names a placeholder in its
+  opening comment and nowhere else used to pass, and the comment was sent
+  filled. It is now refused at the moment the profile is loaded, with the
+  existing profile error, which names the bundle and the placeholder:
+
+  ```text
+  distiller profile error: prompt bundle 'prompts/own.md' is missing placeholder `{{recent_tombstones}}`
+  ```
+
+  The hygienist's error is the same text after `hygienist profile error:`.
+  To keep such a bundle, write the placeholder into the bundle's text below
+  the comment, at the place where its content belongs in the prompt.
+- A delivery that wakes a member while every place under the session limit
+  is taken no longer breaks the member. On a gateway whose mob has more
+  members than `runtime_options.max_sessions` admits at once (16 by default
+  on the stdio gateway), a delivery that woke a member while every place
+  was held left that member broken up to 0.9.21: `meta/status` named it in
+  `broken_members`, and every later delivery to it was refused. Now the
+  delivery is answered `-32052` (`identity_wake_retryable`, `retryable:
+  true`), nothing of it is delivered, the member is not broken, and the
+  same delivery, sent again once a turn has ended, wakes the member and
+  runs. A member that messaged it is told `peer_wake_refused` with the kind
+  `resume_gate_unavailable`.
+  - This holds for a member that has not run since it was seated and for
+    one that resumes a session it already has. The gateway logs one warning
+    for each refused wake, with the member and `Max sessions reached`.
+  - One case ends broken although its delivery was answered with a retry:
+    a member that is wired to a member placed on another host. The
+    refused wake leaves the mob owing that member a wake of its own, and
+    that wake records the member broken when no place is free then.
+  - A start that builds more members than the limit admits
+    (`member_restore: "eager"`) still leaves the members past the limit
+    broken, and names them in the ready report and in `meta/status`. So
+    does a member whose boot work a start left owed, whether the gateway's
+    own retry of that work or a delivery wakes it first: it is recorded
+    broken as before. One member of a start is treated as a delivery's:
+    a member whose runtime registration the start had to reload, which is
+    recovered right after the start. Past the limit it is left dormant
+    until its next delivery, where it was recorded broken.
+  - A turn of a member that is already live is as before: the delivery is
+    accepted, the turn finds no place three times and fails.
+    `meta/wait_for_turn` on its ticket answers `failed` with the limit's
+    sentence, and a `meta/wait_for_completion` on the identity is not told
+    of it. That sentence no longer contains `Internal error: `.
+  - See [Session limit](docs/reference/configuration.mdx#session-limit).
+- Python and TypeScript SDKs, `agent_memory` / `agentMemory`: a memory
+  stage (`distiller`, `steward`, `hygienist`) that is given its
+  output-token ceiling under both spellings, `maxOutputTokens` and
+  `max_output_tokens`, with different values is refused by the builder,
+  with an error that names the stage and the two keys. Such a call passed
+  until now in the Python builder, which took `max_output_tokens`, and for
+  the steward and the hygienist in the TypeScript builder, which took
+  `maxOutputTokens`, each without a word. The TypeScript builder refused
+  the distiller's ceiling under either spelling (see Fixed). The same value
+  under both spellings is forwarded.
+- TypeScript SDK, `agentMemory`: the steward and the hygienist forward the
+  ceiling under the snake spelling `max_output_tokens` too, as the Python
+  builder does. The TypeScript builder let that spelling pass its check for
+  unknown options and then left it out, so the value never reached the
+  gateway and nothing said so. A caller that wrote it now has it sent: the
+  steward runs under that ceiling, and a value the gateway refuses
+  (anything but a positive integer) fails `meta/init`. The hygienist is
+  parked, so its ceiling travels on its disabled form and nothing reads it.
+- `MetaConsoleAggregator::refresh_session_history` no longer reads the
+  document of a session nothing moved in since its last complete pass:
+  its pass over such a session reads the member's status and, before
+  and after it, the session's committed boundary (two bounded reads of
+  the runtime store, as many as a complete pass made), and ends, as
+  described under Fixed. A host that needs a session read in full
+  although nothing moved has three ways, none of which leaves both the log
+  and the registration as they are: a restart of the process; a new
+  registration of the runtime (`unregister_runtime`, then registering it
+  again), since what a registration's passes keep goes with it; and
+  `clear_timeline_frames`, which removes every stored frame of the default
+  mob with what the passes keep: the passes store the history again, the
+  event frames are gone, and so it is no repair tool. A log that lost
+  frames of a member needs none of them: the next pass that the method, a
+  request for the member's newest page or an event at the end of a stretch
+  of the session asks for notices it, reads the session in full and stores
+  the missing history again. No call repairs a frame whose payload was
+  rewritten in place under its key, before this change or after it.
 
 ### Fixed
 
@@ -141,7 +4013,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     host and so no pass: it delivers and ends none of these wakes.
   - The words of a deadline wake are in the past tense, for the waiter and
     for the holder alike: `its deadline passed and the item was still open
-    then`, and for the holder `which you held then`. They say how the item
+    then`, and for the holder `which was held under your name then`. They
+    say how the item
     stood at the deadline, which a wake delivered late (after a gateway was
     down, or to a mob that was not running) would otherwise state as the
     present. Core's changelog has the wording of every ending.
@@ -151,12 +4024,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a resource selector (`agents`, `roles`, `match_labels` or `mobs`). The
   methods are the changes and reads of one long-term agent
   (`meta/identity/update`, `archive`, `unarchive`, `adopt`, `remove`, `get`,
-  `tools` and `plan`) and the methods that make a member under a name the
-  request gives it (`meta/ensure_member`, `meta/spawn_helper`,
-  `meta/attach_existing_session`, `meta/fork_member` and
-  `meta/fork_helper`). They were listed to an administrator, and to any
-  other caller only by a rule with no selector, though the gateway served
-  the call of a caller whose rule selects the agent. The stock Console
+  `tools` and `plan`); the methods that make a member have the next entry.
+  They were listed to an administrator, and to any other caller only by a
+  rule with no selector, though the gateway served the call of a caller
+  whose rule selects the agent. The stock Console
   sends a command only when its method is listed, so for such a person a
   change of an agent the rule selects ended in the browser with nothing
   sent; a client that called the method without reading the list was
@@ -174,18 +4045,167 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   allow selects, where an allow names an agent no record holds, and where
   an allow reaches another mob only (the Console has one list for all its
   mobs). The gateway refuses such a call as before: every call is judged
-  on the agent it names, and no method is taken from a list. A Console
+  on the agent it names, and none of these methods is taken from a list.
+  A Console
   whose access rules are not enforced, or that has no access
   configuration, lists what it listed. `meta/identity/list`, `directory`,
-  `operation` and `withdraw` name no agent and are still listed, and
-  served, only to an administrator and to a caller who views agents by a
-  rule with no selector. So in the stock Console a person whose rule gives
-  `agent.view` and the change's action on the agents it selects can now
-  archive and remove such an agent (those dialogs read the agent and the
-  plan of the change). The edit form still does not work for that person,
-  since it reads the directory first, and neither does the list of
-  archived agents (and with it the unarchive), nor the read and the
-  withdrawal of a change that waits for a decision.
+  `operation` and `withdraw` name no agent: the entry after the next has
+  them. So in the stock Console a person whose rule gives `agent.view` and
+  the change's action on the agents it selects can now archive and remove
+  such an agent (those dialogs read the agent and the plan of the change),
+  and with that entry edit one.
+
+- Console: what the Console tells a caller of making members now follows
+  what the gateway answers a spawn. No decision of the gateway changes:
+  only two flags and a list do. A spawn names a member that does not exist
+  yet, so the gateway judges `agent.spawn` on the name alone: an allow
+  with no resource selector gives it, one whose `agents` lists the name or
+  `"*"`, and one whose `mobs` selects the Console's mob, unless a `deny`
+  reaches the name. An allow for a role or a label gives the spawn of no
+  new member, which has neither when the spawn is judged.
+  - `runtime_capabilities.can_spawn_members`, in `GET /console/experience`
+    and in `meta/capabilities`, now says in both places whether the caller
+    may make a member under a name of its own choosing, which a side chat
+    needs: the gateway's answer for a name no rule lists. The two used to
+    disagree, and neither followed the gateway. The experience said no to
+    a caller whose rule gives the spawn by `agents = ["*"]` or by `mobs`,
+    so the stock Console offered such a person no side chat though the
+    gateway would fork one, and it said yes under a `deny` that keeps the
+    caller from every name by `agents = ["*"]` or by `mobs`.
+    `meta/capabilities` said yes wherever an allow rule named the spawn
+    at all, whatever it selects and whatever a `deny` takes. A caller
+    whose rule gives the spawn only for an agent's own name, for a role or
+    for a label reads no in both: a side chat has a new name, so such a
+    rule forks none.
+  - `meta/capabilities` lists the methods that make a new member
+    (`meta/spawn_helper`, `meta/attach_existing_session`,
+    `meta/fork_member` and `meta/fork_helper`) to a caller the gateway
+    would make one for under some name: a name no rule lists, or a name an
+    allow rule lists for the caller. They were listed only by a rule with
+    no selector. So a caller whose rule gives the spawn by `agents` or by
+    `mobs` is now listed them. A caller a `deny` keeps from every name by
+    `agents = ["*"]` or by `mobs` is no longer listed them: every call of
+    them by that caller was refused, so no call that worked is lost.
+  - `meta/ensure_member` also answers a member that already holds the
+    name it is given, and makes nothing then: the gateway judges such a
+    request on that member's record, so a rule for the member's role or
+    for a label it carries passes it. It is therefore listed like the
+    changes of one agent in the entry above: to a caller an allow rule
+    gives the spawn, whatever the rule selects, unless a `deny` with no
+    selector takes it. It was listed only by a rule with no selector.
+  - Listed, though the gateway refuses the call as it did:
+    `meta/ensure_member` for a new name, to a caller whose rule gives the
+    spawn for a role, a label or another mob, or whom a `deny` with a
+    selector keeps from every name; and a fork or a helper under a name an
+    allow rule lists, where a member already holds that name. A Console
+    whose access rules are not enforced, or that has no access
+    configuration, answers as before.
+
+- Console: a caller whose access rule gives `agent.view` on some agents
+  through a resource selector (`agents`, `roles`, `match_labels` or `mobs`)
+  is now served the four methods of the long-term agents that name no
+  agent: `meta/identity/list`, `meta/identity/directory`,
+  `meta/identity/operation` and `meta/identity/withdraw`. The gateway
+  asked `agent.view` of a rule with no selector for them, so it refused
+  every such caller. In the stock Console the Edit button was shown to a
+  person whose rule gives the change on the agents it selects, and the
+  form then failed on its directory read; the list of archived agents
+  (and with it the unarchive) and the read and the withdrawal of a change
+  that waits for a decision were refused the same way.
+  - The gateway serves the four, for the mob a request is for, to a
+    caller who holds `agent.view` on some agent of that mob as far as the
+    rules tell: by a rule with no selector, as before, or by an allow rule
+    that names the action for the caller and selects that mob (a rule
+    with no `mobs` selects the default mob, one with `mobs` the mobs it
+    lists), unless a `deny` with no selector takes the view. A caller who
+    views agents of one mob only is refused the four for another mob,
+    `access_denied` as before.
+  - What a call answers is cut to its caller, as it was: the list and the
+    directory name the agents the caller views, the operation read answers
+    the caller's own change and reads another caller's as one nobody
+    asked, and the withdrawal withdraws the caller's own held change. A
+    caller a `deny` with a selector keeps from every agent is admitted and
+    reads an empty list.
+  - The directory names the mob's profiles to a caller who views agents by
+    a rule with no selector, and to an administrator, as before. A caller
+    the gateway admits by a selector reads `profiles` empty; a rule that
+    selects a whole mob by `mobs` is such a rule too. In the stock Console
+    that person's edit form shows the agent's own profile and no other,
+    and the peers that person views; a move to another profile is made by
+    naming the profile in `meta/identity/update`. The New agent form lists
+    no profile for that person, so it sends no create; a create that
+    names its profile is judged as before.
+  - On a Console whose sign-in names no persons every caller is the host
+    on its console surface, so an operation asked there is no one caller's
+    own. A caller the gateway admits by a selector reads such an operation
+    as one nobody asked, since its outcome may name an agent that caller
+    may not view. A caller who views agents by a rule with no selector
+    reads it, and a caller who is no signed-in person withdraws nothing,
+    both as before.
+  - `meta/capabilities` lists the four to a caller an allow rule gives
+    `agent.view`, whatever the rule selects, unless a `deny` with no
+    selector takes it. The Console has one list for all its mobs, so a
+    caller who views agents of another mob only is listed them and is
+    refused them for the Console's own mob.
+  - As it was: a caller who may create agents and views none is refused the
+    directory, so the New agent form reads no
+    profile for that caller; and `meta/identity/launch_preview`, which is
+    not one of the four, is served to an administrator and to a caller
+    who views agents by a rule with no selector, and to no caller who
+    views agents by a selector only. A Console whose access rules are not
+    enforced, or that has no access configuration, answers as before.
+    That is so for these reads. What a withdrawal by operation id answers
+    changes there too: see the entry on `meta/identity/withdraw` under
+    Fixed.
+
+- Console: a page read of the SQLite Console log (a timeline read, and each
+  page of a session history pass's or a provenance search's read of a
+  member's stored frames) no longer holds a worker of the gateway's runtime
+  while it waits for the log's connection and reads its rows: the page is
+  read on a blocking thread, so a pass over a member with tens of thousands
+  of frames, which held one worker from its first page to its last, now
+  leaves the workers to tool rounds and other work at every page. The
+  lookup of a console send by its interaction and the read of members'
+  last activity are read the same way. A read whose caller went away while
+  it waited for the connection (a deadline, a dropped request) runs no
+  statement when its turn comes.
+
+- Console: after some refusals of a reply to a question set, or of the
+  acknowledgement of an alert, a press on Send, Dismiss or Acknowledge did
+  nothing and said nothing until the list had been read again. They are
+  the refusals that do not say the decision stands as it was shown: the
+  questions or the alert changed (`subject_changed`), the person is not one
+  of those who can decide it (`not_eligible`), a refusal of the decision
+  the Console does not know by name, the caller's two refusals
+  (`caller_changed`, `caller_not_current`) and a request that was not
+  sent. The card showed such a refusal at once and offered its buttons,
+  while the Console sends nothing more for the decision before the list
+  has said what it is now. The card now reads as sending until the list
+  has been read again and the refused reply is over, and then, if the set
+  or the alert is still listed, shows the refusal with its buttons
+  working. A reply the gateway did not accept already waited for that
+  read; where a refresh was asked for during it (the page became visible
+  again, or a host asked), its refusal was shown while the list was read
+  once more, with the same dead buttons, and that is repaired with it.
+  The same is repaired for a reply whose answer was lost, and for a retry
+  of it that was not sent: the card read "Not confirmed" at once, with
+  buttons that did nothing until the list had been read again, and it now
+  reads as sending until then. Where that read fails too, as it often does
+  when an answer is lost, the list is out of date and nothing is sent on
+  it: a card that says "Not confirmed" then offers no button until a read
+  succeeds, where it offered buttons that did nothing. On a slow read the
+  words of a refusal that waits, and "Not confirmed", come as late as the
+  read, and while another reply from the same page is on its way, as late
+  as the end of that one: the Console applies no list meanwhile. Where
+  the read after the last of such replies fails, no card is left reading
+  as sending: one whose answer was lost says "Not confirmed", and one
+  whose reply was refused says the list may be out of date until a read
+  succeeds. Before, a reply the gateway did not accept while another was
+  on its way read as sending in that case, with nothing on its way, until
+  a later read succeeded. A host that embeds the Console's question set or
+  alert resource (the `console-core` package of this repository) sees the
+  decision's `phase` stay `submitting` until then, and `refused` or
+  `failed` after it.
 
 - **A scheduled fire addressed to a member by name is read against the
   member that holds the name now.** A launch reads such a fire against its
@@ -193,20 +4213,127 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   journal. Where that record has not yet read the journal up to the member
   that holds the name now, it reads those rows first, and the fire is then
   delivered or ended as before, instead of being decided from the earlier
-  state. Where the journal cannot be read at that moment, or holds more
-  rows than one read takes (2,048), or the mob does not answer within five
-  seconds, the fire is kept and asked again, as where the record has not
-  read the journal at all; a Console caller's scheduled send that comes due
-  then is not sent for that occurrence. On a long journal a member seated
-  long ago and seated again just now can be thousands of rows from the row
-  the read starts at, so more than one ask is usual there; where the
-  launch's own reader of the journal stays behind for the whole misfire
-  window and more than about 12,000 rows are to be read, the fire ends as
-  misfired, with a warning, and the read goes on at the schedule's next
-  fire. Where two asks for one name overlap, the next read goes on from the
-  one that got further. The follower of a private member's end leaves a
-  schedule created after the retirement began as it is while the record has
-  not read up to the member that holds the name, and its fire is read anew.
+  state. A record that has noted no seating at all under the name has not
+  read that far either: the member the roster holds was seated by a row it
+  has not read. Where no member holds the name, the record reads the
+  journal on for the name to the journal's end before it is asked, so that
+  a seating and an end which the launch's own reader of the journal has not
+  shown it yet are noted first. Where the journal cannot be read at that
+  moment, or holds more rows than one read takes (2,048), or the mob does
+  not answer within five seconds, the fire is kept and asked again, as
+  where the record has not read the journal at all, and so is every fire
+  for a name that no member holds; a Console caller's scheduled send that
+  comes due then is not sent for that occurrence. The read starts no
+  earlier than the row up to which the launch's own reader has shown the
+  record the journal, so it takes at most what that reader is behind by:
+  one page that holds no row where the reader is current, which a fire for
+  a name no member holds now asks for each time. Where that reader stays
+  behind for the whole misfire window and more than about 12,000 rows are
+  to be read, the fire ends as misfired, with a warning, and the read goes
+  on at the schedule's next fire. Where two asks for one name overlap, the
+  next read goes on from the one that got further. The follower of a
+  private member's end leaves a schedule created after the retirement
+  began as it is while the record has not read up to the member that holds
+  the name, and its fire is read anew.
+  A launch that does not speak for its composition composes neither this
+  read nor the follower, as before: it fires no schedule and deletes none.
+
+- **A scheduled fire addressed to a member by name reaches the member it
+  was read against, or no member.** A launch reads such a fire against its
+  record of who held the name before anything delivers it, and the
+  delivery then looked the member up by name once more. Where the member
+  ended and another was seated under the name between the two, the fire
+  reached the later member although it had been read against the earlier
+  one: a schedule made for a member private to a person could be delivered
+  once to the next holder of its name. It took the end of the one member
+  and the seating of the other to fall between the read and the delivery
+  of one fire. Each delivery now has the fire read again against the
+  member it is about to deliver to, and is bound to that member:
+  - A fire, and the wake that tells of a schedule's expiry, for a member
+    of a mob the gateway serves: the fire is read against the roster entry
+    the delivery holds and submitted under that entry's runtime id and
+    fence, which Core refuses once the member has ended. An identity's fire
+    is read against the member Core holds for the identity, under the
+    identity's lifecycle lock, and dispatched to that member.
+  - A Console caller's scheduled send: the Console's send path has the
+    fire read against the member it found for the send, before it records
+    anything for it, and then sends bound to that member's runtime id.
+  - A fire, and the wake that tells of a schedule's expiry, for a name
+    that no member holds. Where the read before the delivery finds no
+    member under the name, or the delivery finds none when it looks the
+    name up because the member ended in between, and the launch's record
+    has noted that a member private to a person held the name when the
+    schedule was made or last changed (for the wake: at any time from the
+    schedule's creation to its end), the fire is not handed on: it is
+    ended where the record has also noted that member's end, and kept and
+    asked again where it has not. Until now such a fire went on to
+    Meerkat's own mob host, which delivers by name, so a member seated
+    under the name before that host sent received it. The read before the
+    delivery keeps such a fire for a private member that is no long-term
+    agent. A long-term agent may stand without a member: a fire its own
+    delivery takes is read again there, once that delivery has seated it.
+    The delivery that finds no member keeps the fire for either. A fire
+    for a name that no member holds now reads its schedule's stored row
+    before it goes on, also on a launch that knows no ended private
+    member; where that row cannot be read the fire is kept and asked
+    again.
+
+  A fire that read ends is not delivered and its schedule is deleted, as
+  by the read before the delivery; one it cannot decide yet is kept and
+  asked again (a Console send that comes due then is not sent for that
+  occurrence, as before). Where Core refuses a submit because its member
+  has ended, the fire is deferred and read again against the member that
+  holds the name then; until now that refusal ended the occurrence as
+  failed. Read before the delivery only, as until now: a fire the gateway
+  hands to Meerkat's own mob host (a flow, a helper, a prompt that brings a
+  system prompt, skills or instructions of its own, a member of a mob the
+  gateway does not serve); a Console send whose name the Console resolves
+  to a member of another roster name, or to a member of a mob inside the
+  mob; a Console send to an identity Core holds no member for at that
+  moment, which the send itself seats; a Console send whose member's name
+  passes to an identity between the read and the send's dispatch (for a
+  member of the mob the dispatch follows the recorded send, and it then
+  takes the identity's door by name); a Console send to a member of the
+  mob that holds no runtime id and fence when the send finds it (it is not
+  read, and the send's own submit refuses a member without them, so
+  nothing is delivered, unless the name is an identity's by then, whose
+  door the dispatch takes); and a fire for an identity whose member Core
+  binds to no session, which is read against the member the roster holds
+  and carries no fence. On the identity runtime's dispatch an identity
+  Core holds no member for is seated before its fire is read, as for any
+  delivery: a fire the read then ends or keeps has seated that identity's
+  own member, which runs its kickoff turn where it owes one, and nothing
+  of the fire reaches it. What stays by name: every other fire for a name
+  that no member holds goes on as before once the record has read the
+  journal to its end, and where that is to Meerkat's own mob host, that
+  host delivers it to whichever member holds the name when it sends.
+  - A launch that does not speak for its composition composes neither read,
+    as before, and a host composed without the read before the delivery
+    gives its deliveries no reader: they deliver as before.
+
+- **The notice of an ended question set or alert is decided on what the
+  mob's journal holds of its asker's name.** The notice an ended set, or
+  an alert, owes its asker is sent to the asker's name only while the
+  member that asked holds that name still, which a launch reads from its
+  record of who held each member name and when. That record follows the
+  mob's journal and can be behind it. Where it had not yet been shown the
+  asker's end, or the seating of a later member under the name, it
+  answered that the asker holds its name still, and the notice was sent
+  to the name. The notice now has the record read the journal on for the
+  asker's name first, as a scheduled fire addressed to a name does: up to
+  the member the mob's roster holds under the name, or to the journal's
+  end where the roster holds none. Where the roster or the journal cannot
+  be read at that moment, the journal holds more rows than one read
+  takes, or the mob does not answer within five seconds, the notice is
+  not decided: it is asked again at the next pass. At each pass every
+  notice that is still owed asks its mob which member holds the asker's
+  name; the journal is read only where the record is behind that member,
+  and one page of it where no member holds the name. A mob that does not
+  answer in time has held the pass until then, which visits owed
+  decisions one after another.
+  What the record then answers is as before: a notice whose asker ended or
+  was replaced is settled as failed for good and nothing is sent, and a
+  notice whose asker holds its name still is sent.
 
 - Console: a gateway's processor use, and with it the time its members'
   tool rounds take, grew with every message or notice delivered to a member
@@ -229,8 +4356,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   from the moment the pass takes the session's slot, so it holds the wait
   for a pass permit and for the session's projection lock; the rule spaces
   a session's passes and promises neither a share of a processor nor a
-  time by which a pass ends. An event's own frame is shown at once, and a
-  timeline read is answered at once from the stored frames, as before.
+  time by which a pass ends. While a session's slot waits it holds nothing
+  of its runtime's registration, so a runtime that is shut down can be
+  opened again in the same process at once. An event's own frame is shown
+  at once, and a timeline read is answered at once from the stored frames,
+  as before.
   What a pass adds (history lines restored from the session, a notice's
   settlement, the assistant history snapshot) is shown by the next pass,
   after that wait.
@@ -244,19 +4374,252 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   pass of the session in flight, or the wait after one, asks nothing of it,
   so such a change can wait one sweep more, about ten seconds after the
   pass before it ended.
-  What stands: every pass still builds the whole list of a session's
-  settled appends and writes it into each notice snapshot; a session that
-  left the cache of 16 sessions is scanned again from its stored frames;
-  the first pass of a session after a gateway start asks about each
-  recorded append once; and a commit to the Console log by a connection
-  other than the gateway's (a truncating checkpoint, ANALYZE, optimize,
-  VACUUM or a write from outside) still makes every session's pass run
-  again, now no more often than the floor allows. One change in what the
-  Console shows: a notice whose append a pass read as final stays settled
-  until its runtime is registered again or the gateway restarts, where a
-  later read that could not answer (a degraded session, a failed store
-  read, a governed input whose result may no longer be disclosed) used to
-  turn it provisional again.
+  What stands: every pass that reads its session still builds the whole
+  list of the session's settled appends and writes it into each notice
+  snapshot; a session that left the cache of 16 sessions is scanned again
+  from its stored frames; and the first pass of a session after a gateway
+  start asks about each recorded append once. A pass over a session
+  nothing moved in, and what a commit to the Console log by a connection
+  other than the gateway's costs, are the next two entries. One change in
+  what the Console shows: a notice whose append a pass read as final stays
+  settled until its runtime is registered again or the gateway restarts,
+  where a later read that could not answer (a degraded session, a failed
+  store read, a governed input whose result may no longer be disclosed)
+  used to turn it provisional again.
+
+- Console: a pass over a member's session history that finds nothing of
+  the session moved since its last complete pass no longer reads the
+  session. A read of a member's newest timeline page asks for such a pass
+  once the newest history frame the log holds of the member is two seconds
+  old, and so does every event that ends a stretch of the member's session
+  (the end or failure of a run or of an extraction, a truncated stream, a
+  completed compaction, a committed transcript rewrite). Each of them read
+  the session's whole document and projected it again, to find that the
+  Console log already held its frames: work that grew with the session and
+  was done again at every such read and event, also for a member that had
+  been idle since the pass before. A client that asks for a member's
+  newest page in a loop kept the gateway reading that session.
+  Such a pass now reads the member's status and ends there, with no read
+  of the session's document and no page of the member's stored frames,
+  when the member is settled and all of this holds: the session's
+  committed boundary is the one the last complete pass read, and still is
+  after the status has answered; the Console log holds no notice, answer
+  or boundary append of the session after the ones that pass verified;
+  every boundary append the log holds for the session was read on a
+  finalized input, and the notice snapshot published last names each of
+  them settled; and no earlier pass left the read of the settled member
+  owed. It reads the committed boundary twice, as a complete pass did.
+  Read as before: a session with a boundary append that can still settle;
+  a member that is not settled, or whose status is not read because an
+  earlier read of it did not answer; a session that was committed while
+  the pass asked for the status; the first pass of a session after a
+  gateway start, after its runtime is registered again and after the
+  session left the cache of 16 sessions; the pass after the Console log
+  was cleared or a mob's frames were removed from it, and after a commit
+  to it by another connection that took a frame of the member (the next
+  entry); a session of a runtime with no durable runtime store, where
+  nothing says whether the session committed; and the passes that a sweep
+  or any other event asks for, a delivery during a run among them.
+  A pass that ends this way stores no frame and does not refresh the time
+  of the session's history watermark, and a session whose document cannot
+  be read is reported by the next pass that reads it. A session that
+  changes with no event is found by the next sweep, as before.
+
+- Console: a commit to the SQLite Console log by a connection other than
+  the gateway's (a truncating checkpoint, ANALYZE, optimize, VACUUM, a
+  write from outside) no longer makes a session history pass read its
+  member's stored frames from the first, and no longer fails a pass it
+  falls into. A pass keeps what it read of a member's frames and its
+  place in them, and reads only behind that place while the log's
+  revision stands. The SQLite log's revision holds the file's data
+  version, which moves at every commit of another connection, whatever
+  that commit stored: at each one a pass dropped what it kept and read
+  every frame the member ever stored again, and a commit that fell
+  between two of a pass's reads of the revision failed the pass (`retry
+  required` in the gateway's log) to be run again. Beside a writer that
+  commits every second, the passes over a member with tens of thousands
+  of frames did little else.
+  A pass that finds the revision moved now asks the log how many frames
+  of the member it holds up to the place, which the member's index
+  answers alone, and whether the frame it keeps as its anchor is still
+  stored at its cursor. The log gives a new frame a cursor above every
+  cursor it gave before, so an equal count says that no frame below the
+  place went, and the pass keeps its place and reads the frames behind
+  it. A lower count can be the gateway's own removal of a streamed
+  block's delta rows, which moves no revision: the pass then counts the
+  member's frames that are no delta rows, and keeps its place when those
+  all stand. In every other case it reads from the first as before: a
+  frame of the member went, the log was cleared or a mob's frames were
+  removed through the gateway, the anchor's frame is gone or stored at
+  another cursor (a log that names no mob gives its cursors out again
+  once it is cleared, also by another holder of its file), the gateway
+  started, or the log is a host's own store that does not count. The
+  counts are read on a blocking thread, as the pages are.
+  Not told apart by the count and the anchor, where every commit of
+  another connection used to cost the place: frames that another holder
+  of the file clears and stores again under the same keys at the same
+  cursors; a frame of the member below the place that it removes while
+  it stores another of the member at a cursor it chooses below the
+  place, which leaves the count as it was (nothing in this repository
+  stores a frame at a chosen cursor); and a frame it rewrites in place.
+  The gateway's own in-place updates touch a send's records only, which
+  a pass does not read.
+  The search for a member's stored witness keeps its own mark by the
+  revision and is unchanged: for a session with no stored witness and no
+  live member it still reads the member's frames from the first after
+  such a commit.
+  For the author of a host store: the new provided method
+  `ConsoleLogStore::member_frames_through` lets a store whose
+  `history_prefix_revision` moves more often than frames go keep its
+  passes in place, by answering how many frames of one member it holds at
+  or below a cursor (with the member's streamed delta rows, and without
+  them when a pass asks a second time because the first count was lower)
+  and nothing once frames were removed or cursors given out again through
+  it since the revision the pass names (the pass also reads the frame it
+  keeps as its anchor by its key, as before), while a store that keeps
+  the default answers nothing and is read from the first at every moved
+  revision, as before.
+
+- Console: the history indexes a gateway keeps of the sessions its
+  history passes read last share one budget of 128 MiB, where the index
+  of each session was dropped by itself once it weighed more than 8 MiB.
+  A pass keeps an index of a session's stored history frames (their keys
+  and places, no bodies, about 570 bytes a frame) to compare the
+  session's document with, for the sixteen sessions read last. The index
+  of a session with more than about fifteen thousand history frames
+  outgrew the 8 MiB, and no pass kept it from then on: every pass that
+  found the session's document changed read all the frames its member
+  ever stored from the first to build the index again, and read the
+  document and the member's status a second time. For a long session
+  that was every append, however little the other sessions held.
+  An index now goes only when the sixteen weigh more than 128 MiB
+  together, which is what they could weigh before, and then the largest
+  goes first. That one is larger than about 8 MiB: the budget drops no
+  index the cut kept, to within a few hundred bytes. A session whose
+  index went keeps its place in the log; the pass that next finds its
+  document changed builds the index again as before, and the gateway's
+  log says so in one line at the debug level.
+  What a pass holds while it runs is outside the budget, as it was
+  outside the cut. A pass copies the index it loads: once when it ends
+  early, up to four times when it reads its session and publishes. No
+  copy was larger than 8 MiB under the cut, and a copy is now as large as
+  the index: on the host this was measured on, the copies of one pass
+  cost up to about 10 ms for an index of 8 MiB and up to about 0.2 s for
+  one at the top of the budget. Each copy is made while the cache is
+  held, so a pass of another session that reads or writes the cache
+  waits for it.
+
+- **`meta/identity/warm` no longer waits for a member's run to end.** A
+  member's session answers a read of its live tools between two of its
+  commands, and a run is one command from its start to its terminal. A warm
+  of a member that was inside a run (one a delivery started, or one a start
+  continued after a stop or a crash) therefore answered only when the whole
+  run had ended, however many rounds that took, and it had no deadline. What
+  a caller meets now:
+  - **An answer within about 10 seconds, whatever the member is doing.** A
+    member inside a run answers at once with the tool record this process
+    last wrote for the identity, in the same result shape
+    (`{identity, session_id, tools, record_revision, published_at_ms}`),
+    when that record is of the member's session. It reads neither the
+    member's session nor the store, builds nothing and writes nothing; the
+    first warm that finds the member idle writes the record again. For any
+    other member the read of its live tools is given 10 seconds. An idle or
+    an unmaterialized member answers and is recorded as before.
+  - **Only a record this process wrote answers for a member in a run, and
+    only while it is of the member as it was last built.** A record another
+    process wrote is never answered: a restart keeps a member's session, so
+    the store holds the earlier process's record of that very session, and
+    a second process over the same state directory writes there too, while
+    the member this process built may offer other tools. A record written
+    before the member was last built, or before its customizer tools were
+    last published, is not answered either. And a runtime that no build
+    preparer reports to answers no record for a member in a run, since
+    nothing tells it when a member is built again: that is a Rust host that
+    composes with `UnifiedRuntime::bootstrap`, declares no agent customizer
+    and installs none, and not the gateways or a `UnifiedRuntimeBuilder`
+    composition. In each of these cases the member is read like one for
+    which no record is written.
+  - **A retryable refusal where the call used to wait.** A warm of a live
+    member whose session did not answer within those 10 seconds, and for
+    which no such record answers, is refused `-32052` with `data.kind`
+    `identity_wake_retryable` and `data.retryable` true. No tool record is
+    written; a member the warm itself built stays built. There are two
+    cases, and the refusal's text says which one was met. The member is in
+    a run that lasts longer, and no record answers for it: a build's record
+    is written once the member's session has answered, and a run that
+    reaches the session first (a kickoff, the input of the delivery that
+    woke the member, a run a start continued where nothing holds the member
+    for its tools) delays it to the end of that run. Such a warm used to
+    wait for the whole run and then answer. Or the runtime reports no open
+    run and the session is busy, settling a run that just ended, for one.
+    In both cases ask again: the warm answers once the run has ended or the
+    record is written. Both SDKs raise the refusal as
+    `IdentityHistoryUnavailableError`, whose `retryable` is true; neither
+    treats it as final.
+  - A run that opens while a warm is reading costs that warm the 10 seconds
+    once; the record then answers.
+  - **A warm no longer holds a graceful shutdown.** A warm that waited
+    behind a run was an open identity operation for as long as the run
+    lasted: a shutdown drain that met it was cut
+    (`identity_foreground_busy`), and the shutdown that followed waited for
+    it too. A warm that is waiting for a member's session now ends at once
+    when a drain or a shutdown begins.
+  - `meta/identity/resolved_tools` is unchanged: for a member inside a run
+    it still gives up after its read budget with `-32017`. The reference now
+    says that the read queues behind the member's whole run, not behind the
+    round in progress.
+- **A start no longer reads a member's tools behind the run it lets
+  start.** A member a start restores (it owes work, such as a run a stop
+  left open) is built before the host's agent customizer can publish its
+  tools, and starts no run until they are published. The roster pass
+  published them, let the member's runs start, and only then read what the
+  member offers to write its tool record. When the run it had just let
+  start reached the member's session first, that read, and with it the
+  start, waited for the whole run. The record is now asked for before the
+  member's runs may start: the member's session, which takes a read while
+  it is held, is given 10 seconds, and what it answers is written. So a
+  start never waits for a member's run, and that record lists the tools the
+  member's runs are offered. When the read does not answer in time or
+  fails, or the write fails, the runs start all the same and the record
+  stays as the build's report wrote it, without the published tools, until
+  the next write; a warm of the member in a run then answers no record. A
+  wake or a delivery that publishes a held member's tools asks the same
+  way, and a publication that knows no session of the member writes no
+  record.
+- WorkGraph waits: at a wait's deadline, a holder of the item that its
+  claim names by a member owner key (`mob/<mob_id>/agent/<id>`) is woken by
+  the rule a holder named by a name alone already has. For a member of the
+  launch's mob and of a mob the host serves beside it, the mob's own lane
+  says which member the key's id names, among the members of the mob that
+  can hold work themselves, before the wake is delivered.
+  - A shared member is woken once, as before. The id is read as a name is:
+    a key written with a member's name reaches the member seated under the
+    name's encoding, as before, and where the id's two readings are two
+    members it names none.
+  - A member that holds no work itself is not woken as a holder: a member
+    private to a person has no WorkGraph tools. Nobody takes a turn, the
+    wait is told, `owner_wake` reads `owed`, and the wake ends as
+    `undeliverable` at the wait's deadline plus seven days, as for a key
+    whose id names no member of the mob (see Changed).
+  - Where the mob cannot say now whether a member can hold work, nothing
+    ends: the wake stays owed, the host asks again after its pause, and the
+    holder is woken once the mob can say.
+  - A waiter is woken as before, whoever it is, and so is a holder that is
+    a session. The wake is judged whoever wrote the claim.
+- WorkGraph waits: the wake of a holder seats no agent that is private to a
+  person. This concerns a host whose roster declares an agent private to a
+  person on a mob with an identity runtime. Before, while no member was
+  seated for such an agent, a wait on an item that named it as its holder,
+  by its name or by its member owner key, seated the agent when the wait's
+  deadline passed and gave it a turn as the holder. Now nobody takes a turn
+  and nothing is seated: the wait is told, `owner_wake` reads `owed`, and
+  the wake ends as `undeliverable` at the wait's deadline plus seven days,
+  as for a name or a key that names no member of the mob. A member private
+  to a person in a mob that no lane of the launch serves (a mob a member
+  created) is not woken as a holder either. A shared agent with no seated
+  member is seated and woken once, as before. Where whose an agent is
+  cannot be read now, nothing ends and the host asks again after its pause.
+  Outside a gateway nothing changes.
 - Agent memory: a contextual recall reads words with letters outside
   ASCII as whole words, which changes the records it selects for such
   text. Until now every character outside ASCII ended a word. A query made
@@ -302,10 +4665,327 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     this way.
   - No stored record changes, and tags are stored as before. See
     [Reading agent memory](docs/concepts/memory.mdx#reading-agent-memory).
+- Ten texts held a run of ten to thirty spaces between two words, where a
+  line of the source had been joined, and are now written with single
+  spaces: two refusals of the `meta/identity/*` family (`change_denied` on a
+  launch that gives no enabled identity policy, "This launch gives no
+  identity creation policy, ...", and `decision_not_found` for a withdrawal
+  by a caller that is neither the person that asked for the held change nor
+  the host), the skip a memory dream records for a proposal it holds while
+  the operator scope is off, the refusal at `meta/init` of a
+  `runtime_options.live` that is neither a boolean nor an object, the
+  storage provider's error for a durability slot that is not declared
+  exactly once, the error for a continuity blob that reads neither as a
+  current document nor as a released 0.8.10 envelope, and four warning
+  lines of the log; a caller that shows or logs one of them showed the gap
+  as written, and no code, kind, member or other word of them changes.
+- TypeScript SDK, `agentMemory`: the builder takes the distiller's
+  output-token ceiling, as `maxOutputTokens` or `max_output_tokens`, and
+  forwards it to the gateway as
+  `runtime_options.agent_memory.distiller.max_output_tokens`. It refused
+  the ceiling as an unsupported option, though the gateway and the Python
+  builder take it.
 - Meta's gateways mark their runtime threads, so a wait for a durable
   registry write hands its worker back to the runtime (see the Core entry
   on a durable host that stopped making progress). See
   [Worker threads and thread limits](docs/guides/deployment.mdx#worker-threads-and-thread-limits).
+
+- JSON from outside: a request, or a roster provider's answer, in which an
+  object uses a key that begins with `$serde_json::private::`, a namespace
+  the JSON layer keeps for itself, or whose arrays and objects nest more
+  than 96 deep (Core's `MAX_JSON_NESTING`), was taken and kept. A value
+  with such a key is not read back from a store as it was written, and a
+  value nested near the depth the JSON layer reads was kept inside a
+  stored document that could then not be read back. Such JSON is now
+  refused where it enters, before it is parsed or kept, and nothing of it
+  is stored. The nesting is counted from the root of what is checked (the
+  request, the body, a row's `context`), so the deepest value a door takes
+  is the bound less the levels its request puts around the value:
+  `metadata` of `meta/memory/index` may nest 94 deep, a row's `context` in
+  the answer of a roster callback 93. Nothing is checked where a
+  stored document is read. Core's changelog has the check itself and what
+  Core's own surfaces answer. Where Meta refuses it:
+  - a line of a stdio gateway, its init line included, with `-32600` under
+    the line's own `id` (a null `id` when none can be read; a notification
+    gets no answer; a refused response to a callback fails that callback
+    at once);
+  - a JSON body of the Console's HTTP routes with `400`, in front of every
+    route and of a route's own checks: a JSON-RPC request under its `id`,
+    any other body as `reserved_json_key` or `json_nested_too_deep`. A
+    body is checked under every content type the routes take as JSON
+    (`application/json`, a `+json` suffix, `application/json+...`), and
+    the JSON part of `POST /console/rpc/multipart` before it is parsed. A
+    body longer than its route takes is answered by the route as too
+    large, as before;
+  - a request a host in process hands to `handle_unified_rpc_json` or
+    `handle_meta_rpc_json`, as a line is;
+  - a roster provider's answer, where it is taken: an answer in which a
+    row's `context` or initial message has such a key or such nesting is
+    refused whole, with the row and the fault named, and no row of it is
+    registered. This is the check for a provider in process, whose answer
+    passes no line;
+  - the ledger's writer, for the typed call a host in process makes
+    (`MetaRuntimeHandle::memory_index`, `UnifiedRuntime::memory_index`):
+    an assertion's `metadata` with such a key, or nested more than 96
+    deep counted alone, fails the call with its typed error
+    (`MemoryIndexError::BackendPersistFailed`, whose text names the
+    fault), and nothing is indexed or written. A request through the
+    doors is refused before it reaches the writer.
+  - Two limits. The refusal of a roster answer over stdio names the bound
+    and not the row. And a state directory that was already written with
+    such a value is not repaired: a gateway still refuses to start over one
+    it cannot read, as before.
+- A shell command that was in flight when a stdio gateway was killed is not
+  run a second time. The stdio gateway (`rpc_gateway`, the one the SDKs
+  start) kept no record of the processes its members' tools start. The
+  start after a kill found the member's open run and no record of the
+  command its round had asked for, and ran the command again: its effect
+  happened twice, and the model was given the second execution's output as
+  an ordinary result. The gateway now keeps those records, as the HTTP
+  gateway already did. A start that finds a record left by a gateway
+  process that has ended stops what that process left running, does not
+  run the command again, and answers the call as interrupted: the model is
+  told that a restart interrupted it, that it was not run again, and that
+  whether it took effect is unknown.
+
+  Five things change for a host that runs the stdio gateway with members:
+  - Where the records lie: in `tool_process_custody` in the state
+    directory, one directory a session with one file a process, and the
+    gateway process's own lock under `.incarnations`. A member's file tools
+    cannot write there. The HTTP gateway keeps its records under the
+    directory it is started in, beside its state directory, as before.
+  - A member's commands are started through `/bin/sh`, which holds each
+    until its record is written. A host image without `/bin/sh` cannot
+    start a member's command.
+  - A start stops what a killed gateway left running (a shell command, a
+    background job, a monitor, a command hook): every process of the
+    command's group is killed with SIGKILL and no earlier signal, for every
+    session under the state directory, whether or not its member is built
+    again. Before, those processes kept running.
+  - A member's agent is not built while one of that member's records cannot
+    be settled; other members are built. The guide lists the causes and the
+    way out of each.
+  - A record of another boot (a reboot, or a state directory moved to
+    another host) is settled without a signal: the command is not run
+    again, and the model is told.
+
+  What the records do not cover, and what stays as it was:
+  - The records are kept on Linux and macOS only. On Windows the command is
+    run again.
+  - A candidate launch keeps no records, stops no process and leaves the
+    directory as it finds it.
+  - A launch with no state directory keeps none: its sessions do not
+    outlive the process. A Rust program that embeds the library runtime
+    (`MobHandleRuntime`) keeps none yet.
+  - A tool that starts no process (an MCP tool, a host callback tool) is
+    called again under the same call id and dedupe key, as before.
+  - A return to an earlier release is safe for the directory: its stdio
+    gateway does not read it and leaves it as it is, and runs an
+    interrupted command again, as it did.
+  - See [A member's shell command across a restart](docs/guides/deployment.mdx#a-members-shell-command-across-a-restart).
+
+- After an edit in the pack editor, a profile's deny list, grant gate, MCP
+  server table, opted bundles and web search key were no longer in the
+  pack. The editor's document held a profile's tools as the ids it shows
+  (the switches, `mcp:<name>`, `rust:<bundle>`) and the export wrote only
+  those, so an import followed by an export or a deploy dropped every other
+  key of `[profiles.<name>.tools]`, with or without an edit in between. A
+  member of the document now carries those keys (`otherToolKeys`: the rest
+  of the profile's tools table, set only where a profile holds such a key)
+  and the export writes them back; a key added to that table later is
+  carried the same way. `update_member` takes no patch of the field, and
+  validation refuses a member whose carried keys cannot be written
+  (`invalid_other_tool_keys`) or differ from the stored `mob.toml` it is
+  checked against (`editor_profile_other_tool_keys_mismatch`).
+  - A draft an earlier release saved whose stored `mob.toml` is still its
+    source (it has no flow projection) takes the keys from that text the
+    next time it is sent to the editor. A draft that rendered from its
+    members lost them at its first save: import the pack again.
+  - A draft made from a running mob's flow or profile carries none of
+    these keys, as before, so it can be less restricted than the profile it
+    was made from: add them to its `mob.toml` before deploying it. See
+    [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
+
+- After an edit in the pack editor, a profile's provider and self-hosted
+  server, credential binding, fallback models, image generation provider,
+  compaction threshold and resume overrides were no longer in the pack. The
+  editor's document held a profile as the fields it shows and the export
+  wrote only those, so an import followed by an export or a deploy dropped
+  `provider`, `self_hosted_server_id`, `auth_binding`, `model_fallback`,
+  `image_generation_provider`, `auto_compact_threshold` and
+  `resume_overrides` from `[profiles.<name>]`. A member then built on
+  another model route or credential than the pack named, and a pack whose
+  profile's model only its provider makes resolvable was refused at import
+  as naming an unknown model. A member of the document now carries those
+  keys (`otherProfileKeys`: the rest of the profile's own table, set only
+  where a profile holds such a key) and the export writes them back; a key
+  added to a profile later is carried the same way. `update_member` takes no
+  patch of the field, and validation refuses a member whose carried keys
+  cannot be written (`invalid_other_profile_keys`) or differ from the stored
+  `mob.toml` it is checked against
+  (`editor_profile_other_profile_keys_mismatch`).
+  - In `otherToolKeys` and in `otherProfileKeys` a key that the tools table
+    or the profile does not declare is refused.
+  - A draft an earlier release saved whose stored `mob.toml` is still its
+    source (it has no flow projection) takes the keys from that text the
+    next time it is sent to the editor. A draft that rendered from its
+    members lost them at its first save, from the draft and from its stored
+    `mob.toml`: import the pack again.
+  - A draft made from a running mob's flow or profile carries none of these
+    keys, as before, so it can run on another provider or credential than
+    the profile it was made from: add them to its `mob.toml` before
+    deploying it.
+  - A change of a member's model in the editor leaves the carried keys as
+    they are: a profile that states a provider, a self-hosted server or a
+    credential binding keeps it under the new model, and the member is
+    built on the stated provider. Validation warns where the model catalog
+    lists the member's model under another provider than the profile
+    states (`profile_provider_differs_from_model_catalog`, at the member's
+    model, naming the model and the providers). It says nothing for a model
+    the catalog does not list, and nothing about a credential binding.
+    Before, the provider was dropped at the first edit and the new model
+    resolved through the catalog. See
+    [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
+
+- After an edit in the pack editor, a pack's own model entries, its
+  fallback models for every member and the definition's image generation
+  provider were no longer in the pack. The editor's document held the
+  definition as the settings it shows and the export wrote only those, so
+  an import followed by an export or a deploy dropped `[runtime]`, the
+  definition's `image_generation_provider` and a model entry no profile
+  runs without a diagnostic, and a pack whose profile runs a model defined
+  only under `[models.<id>]` was refused at import as naming an unknown
+  model. The document's mob settings now carry those keys
+  (`otherDefinitionKeys`: the rest of the definition as meerkat serializes
+  it, set only where a definition holds such a key) and the export writes
+  them back.
+  `update_mob_settings` takes no patch of the field, and validation refuses
+  settings whose carried keys cannot be written
+  (`invalid_other_definition_keys`, a key no definition declares among
+  them) or differ from the stored `mob.toml` they are checked against
+  (`editor_mob_other_definition_keys_mismatch`).
+  - A draft an earlier release saved whose stored `mob.toml` is still its
+    source (it has no flow projection) takes the keys from that text the
+    next time it is sent to the editor, where the draft has mob settings.
+    A draft that rendered from its document lost them at its first save:
+    import the pack again.
+  - A draft made from a running mob's flow or profile carries none of
+    these keys, as before.
+  - Not carried yet, inside what the editor writes itself: the supervisor
+    bridge endpoint of an external backend
+    (`[backend.external.supervisor_bridge]`), a flow node's
+    `failure_policy` (on a step, a step node of a frame and a repeat node;
+    without it the node escalates, so a failure the pack tolerated fails
+    the run), a skill source no profile lists (`[skills.<id>]`), and the
+    flow's own id, which is written as `main`. An export or a deploy from
+    the editor drops the first three without a diagnostic and renames the
+    flow. Add what is lost to the exported `mob.toml`, give the flow its
+    id back there if a caller runs it by that id, and deploy from that
+    file.
+  - A model that only the pack defines is no entry of the editor's model
+    catalog: a member that runs it keeps its `unknown_model_ref` warning.
+    See [Authoring model](docs/guides/flow-editor.mdx#authoring-model).
+
+- A promotion whose gate ended while the gateway was down is settled when
+  the gateway starts. A gate whose deadline had passed ended at the start,
+  before the steward listened, so the promotion stayed pending until the
+  store's seven-day expiry, and until then its source could be neither
+  released nor proposed again. A gateway now settles, at its start, each
+  promotion whose gate ended unheard, by what the gating audit kept: a
+  timeout or a withdrawal expires it, a rejection denies it, an escalation
+  is followed to its successor, and a gate the gating owner no longer
+  knows (one dropped at its bound of 512 pending requests) expires it. An
+  approval that was recorded and never applied (the process ended between
+  the decision and the commit) is applied, once, where the gating audit
+  shows who made it and that it was made as the approver the gate named,
+  or of a gate that named none; an approval the audit holds after another
+  end of the same gate is not applied. Every release whose gateway keeps
+  its gating state recorded the approver of a decision, so an approval a
+  gateway kept is read this way. One recorded under an empty approver id
+  names nobody and is not applied at a start, and its promotion waits for
+  the store's seven-day expiry: only a Rust host of an earlier release
+  could record such an approval (see the next entry). Each promotion is
+  settled once. A gateway that could not read its stored gating state
+  settles nothing: the gates that state holds may still be alive.
+  A promotion that waits under a pre-epoch sequential pending id
+  (`gate-pending-NNNNNN`) is not settled at a start either: it waits for
+  the store's seven-day expiry.
+  The gating audit keeps its newest 512 rows: an approval whose own row, or
+  whose gate's creation row, has left the audit is not applied, and its
+  promotion waits for the store's seven-day expiry too.
+- The Rust door of gating decisions (`UnifiedRuntime::decide_gating_action`
+  and the runtime handle's `decide_gating_action`) refuses a decision under
+  an empty or blank approver id with `GatingDecideError::EmptyPrincipal`.
+  The stdio door always refused one, and the Console decides as the
+  signed-in person; the Rust door took it and recorded the decision under
+  the empty id, so nothing could say whose decision it was. A Rust host
+  that passed an empty approver id is now refused, and the request stays
+  pending.
+- A read of a Meta document on a host store realm lets its scope go the way
+  a write does. A call queued behind such a read is no longer left behind a
+  task that ended the read and then blocked its worker thread.
+- An agent that misses the five seconds of its readiness check at a mob
+  start or an explicit resume is no longer left broken until a restart
+  (Core's changelog has the detail), with limits that show here: once a
+  wake has bound the session kept for such an agent, `meta/retire` and a
+  scoped retire of the identity, which release its member, answer their
+  retryable refusal (`-32052`, and `Retire(IdentityWakeRetryable)` for the
+  scoped retire) at every call for it, and a roster declaration that waits
+  for the agent to be idle (a label or runtime mode restamp, a role move or
+  rotation, a fresh life) is answered deferred at every pass for it; a
+  restart of the process clears it.
+- A candidate launch settles no promotion. Its steward was told of the end
+  of a gate as any launch's is, so a gate whose deadline passed while a
+  candidate ran expired the promotion in the store of the launch the
+  candidate stood beside, and discarded its staged batch, the next time
+  the candidate's pending approvals or gating audit were read. A
+  candidate's steward is now told of the end of no gate, and its start
+  settles nothing. The candidate logs how many promotions wait and how
+  many of them the next start of the launch that speaks for the
+  composition settles, and that start settles them.
+- An approved promotion is written as one unit: the staged batch, the
+  resolution of the proposal it was made from and the promotion's
+  settlement land together or not at all. They were three writes, and a
+  gateway that ended between them could leave a published record behind
+  an open proposal: a later dream could put it before an approver again,
+  and a second approval would have published it twice. A promotion an
+  earlier release left that way is settled `committed` at the next start,
+  and its proposal is resolved. A store failure while an approval is
+  written no longer expires the promotion: it stays pending, and the
+  approval is applied when the gateway next starts.
+- A promotion that is published is never settled as unpublished. A gateway
+  of an earlier release that ended between the commit of an approved batch
+  and the settlement that followed left a published record behind a
+  promotion that still waited. Where the gate of such a promotion then
+  ended with no approval (a timeout, a rejection, a withdrawal, or the
+  store's seven-day expiry), the promotion was settled `expired` or
+  `denied` and its proposal stayed held or was rejected, so a later dream
+  could put a published record before an approver again. The bundled
+  store now tells such a promotion by the audit rows its batch wrote, on
+  each of those ends as on an approval, at a start and while the gateway
+  runs: the promotion is settled `committed`, its proposal is resolved as
+  accepted, and nothing is applied again or discarded.
+- A gateway stores the record of the end of a gate before its steward acts
+  on that end. The gating state, which holds the audit row of an approval,
+  was written by a task of its own, after the steward had been told. A
+  gateway that ended between the two had published the record and started
+  again with the gate still pending and nothing stored of who approved it,
+  and a later timeout or rejection of that gate was recorded for a
+  promotion that was published. The state is now written first, while the
+  gateway runs and before a start settles anything: a gateway that ends
+  after the write applies the approval at its next start, and one that
+  ends before it starts again with the gate waiting and nothing applied.
+  While the state cannot be written, the steward is not told and the
+  promotion waits; the gateway tries the write again, at intervals of up
+  to half a minute, and settles the promotion once it succeeds, and a
+  gateway that ends before that leaves the promotion to the next start
+  whose stored state holds the end. The ends are told in the order they
+  were decided, so an escalation is followed before the approval of the
+  gate it led to is applied, also after a write that failed. Nothing
+  writes the gating state after the last write a gateway makes at its
+  shutdown, and a candidate launch writes none of it for an observer. The
+  runtime does this for every observer of the ends of gates (see
+  Breaking).
 - The documentation of `meta/mob_status` said more than the read does. It
   said that the mob records a member's work in flight and health class
   when the member's status is read (`meta/member_status`). The mob records
@@ -317,6 +4997,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   then answers the facts of the last status read that observed the member,
   or `never_observed` when none has, however often the member's status was
   read. The API reference now says so. Behaviour is unchanged.
+- Host tools: a host tool call that outlasts its time limit is no longer cut
+  silently. Until now the gateway ended a call of a session builder's tool
+  after 120 seconds with nothing in its log and no word to the host, whose
+  handler ran on until the SDK cancelled it five seconds later. A tool an
+  agent customizer registered had no gateway limit at all: it ended at the
+  SDK's 125 seconds or the 130-second wire deadline, with a different answer
+  for the agent. Every host tool now has the one limit, and when a call is
+  cut at a time bound:
+  - the gateway logs one warning, `host tool call cut`, with the fields
+    `tool`, `limit_ms`, `reason` and `scope_id`;
+  - the gateway tells the host with a `callback/call_tool/cut` notification
+    (the call's id, the tool, the reason and the bound). The SDKs end the
+    handler with a typed cut (`call.cut` in Python, a `HostToolCallCutError`
+    on `call.signal` in TypeScript) and send no answer;
+  - the agent's `timeout` tool result carries `data` that names the
+    gateway's limit: `{"kind": "host_tool_call_time_limit", "limit_ms":
+    120000}`. Its code, its message and the `tool_execution_timed_out` event
+    of the agent's run are unchanged.
+
+  A call is sent to the host only while it has time. Its time counts from
+  the dispatch of the agent's call, so a call that waits for a dispatch slot
+  behind calls that run into the same bound gets its slot as its own time
+  ends. Such a call, with less than one second left of its narrowest bound
+  (a tenth of a bound shorter than ten seconds), is no longer sent: the
+  agent is given the `timeout` result of that bound, the cut is logged with
+  `host_told=false`, and the host is sent nothing. Until now a session
+  builder's tool call in that place was sent in some runs, with about a
+  millisecond left, and the host started a handler for a call whose timeout
+  the agent had already been given.
+
+  A call cut by another bound (the operator's shorter tool timeout, or what
+  a caller the session runs for has left) is logged and told to the host
+  with its own reason, `tool_timeout` or `caller_wait`; the agent is given
+  the plain tool timeout as before. The limit is not changed and cannot be
+  extended: work that must outlast it is a detached tool. Lengthening the
+  limit for one tool is not part of this change. For a tool an agent
+  customizer registers the one limit is a change of its own: see Breaking.
+  - A limit: a notification that finds no room in the host's channel within
+    five seconds is dropped, and the gateway logs that the host was not
+    told.
+- A withdrawal of a held change of an agent (`meta/identity/withdraw`) that
+  names another requester's change by its operation id now answers
+  `decision_not_found` whatever became of that change. It answered so
+  while the change was still held, to everyone but a person the change
+  named as its proposer (the last point but one below). Once the change
+  had ended (approved, rejected, expired, withdrawn or carried out) it
+  answered `decision_closed` with the change's state, or the kind of the
+  refusal the change ended with, so a person could tell that another
+  person's request had ended and how. The withdrawal has answered this
+  way since Meta 0.9.15, where it first appears, to every caller the
+  gateway lets reach it. A held change is withdrawn by the requester
+  whose operation it is, or by the host's operator.
+  - Whose a change is is now asked before anything of its decision is
+    read, in two places. The Console asks it where it asks it for
+    `meta/identity/operation`, which reads another requester's operation
+    as `unknown` to a caller who does not administer the runtime. The
+    family of the agents' changes asks it of every requester but the
+    host's operator, whatever surface the withdrawal came through.
+  - Unchanged: a requester's withdrawal of a change whose operation id is
+    its own, which still says how an ended one ended, and the host's
+    operator on the stdio gateway, who withdraws any held change and
+    reads an ended one's state.
+  - Changed with it: an administrator on the Console, and a person on a
+    Console that enforces no access rule, read `decision_not_found` for
+    another requester's ended change too. They read what became of that
+    change through `meta/identity/operation`, as before.
+  - Changed with it too: a person a host names as the `proposer` of a
+    change it asks no longer withdraws that change. Its decision records
+    that person as its requester, but its operation id is the host's, and
+    whose a change is is read from its operation id: that person reads
+    `decision_not_found` while the change is held and once it has ended.
+    `proposer` is recorded and gives no authority. The host's operator
+    withdraws such a change, as before.
+  - Unchanged: the durable decision itself asks who withdraws only
+    while the decision is open. Nothing in Meta asks it any more for
+    another requester's change, but for the host's operator.
 - Operator instructions: the gateway no longer asks the archived
   conversation of a sleeping member on a timer for the instruction record
   the member is owed, and no longer logs that record as failed. An identity
@@ -335,6 +5091,165 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `last_failure` that says what the record waits for. What is promised
   about when an instruction takes effect is unchanged. Core's changelog has
   the detail.
+
+- An agent whose first build failed is built at its next delivery. From
+  0.9.7 through 0.9.21 a seated agent that had never run could be left
+  unable to start once its first build had failed: at its next delivery,
+  and at every later start, it was recorded broken with `session '<id>' has
+  durable authority or lifecycle rows but no materializable body`,
+  `meta/status` named it in `broken_members`, and its sends were refused
+  (`-32603`). A restart cleared the broken status, and the next delivery
+  broke the agent again. A common way into it was a start that builds more
+  members than `runtime_options.max_sessions` admits (`member_restore:
+  "eager"` on a larger mob): the members past the limit could not be built
+  by a later start either, with the limit raised or not. Now such an agent
+  is built by its next delivery, or by the next start, once the gateway
+  runs on this release. Core's changelog has the detail.
+
+- A gateway start names the agents whose stored record it cannot read.
+  When a mob's store holds an agent's record in a form the running build
+  does not know (a later build wrote it, and the deployment went back to
+  this one), or one whose content fails the record's own checks, Meerkat
+  reads the record as unreadable for that agent alone: the mob starts, its
+  other agents are restored, and the agent's name stays reserved with
+  nothing acting on it. The gateway took no notice of such an agent. One
+  that no roster lists (an agent created while the mob ran) was absent from
+  the identity bootstrap, from the ready report, from `meta/status` and
+  from the log, so it was found only by a call that named it. The
+  `meta/init` result and `meta/status` now carry `unreadable_identities`:
+  each such agent by name, with what its record says of why it does not
+  read. The gateway logs one warning at ready with their count and up to 8
+  names, and the `/healthz` JSON summary reads `degraded` and carries
+  `unreadable_identity_count` while there is one, naming none.
+  - Which records are named: a row that is still JSON and still states its
+    schema version as a number, 2 or later, and that this build cannot read
+    or that fails its checks (a later version, a value this build does not
+    know, a digest that does not match, the wrong mob or key), and a row
+    stored in the wrong storage class, whatever it holds. A row stored as it
+    should be that is no longer JSON, or that has lost its schema version,
+    is not recognised as an agent's record: it is not named. A start
+    records one thing for it, readable by name only: the convergence status
+    of the name it is stored under reads `repair_blocked`, with
+    `malformed identity intent row <digest>: <detail>` as its detail.
+  - A start that reads every record reports exactly what it reported
+    before: the fields are absent, and `/healthz` answers as it did.
+  - A readiness check that requires `ok` in the `/healthz` JSON summary
+    now fails while the mob holds such an agent, as it does for a broken
+    member. The plain-text answer stays `ok`.
+  - The `meta/init` result, the warning and `/healthz` speak of the
+    gateway's own mob. The two fields are in the JSON the gateway answers;
+    the Python and TypeScript SDKs' typed readers of the init result and of
+    the status do not carry them yet.
+    The reason is carried as `detail`: it is the reader's own error text and
+    can quote a value of the stored record. An agent the roster lists is
+    named without `detail`, and is counted `broken` in the identity
+    bootstrap as well.
+  - Nothing else changes for the agent. Its record is kept as stored and
+    reads again under a build that knows its form, and reading the list
+    builds no member and wakes none. A candidate launch names the same
+    agents and writes nothing to do so.
+  - This holds for an agent's record. A journal row or a flow run record
+    that the running build cannot read still stops its whole mob, as
+    before: a hosted mob is kept quarantined with the cause, and when it
+    is the gateway's own mob the start fails with that cause.
+  - `unreadable_identities_error` replaces the list when the read of the
+    mob's identity entries is refused: whether the mob holds such an agent
+    is then not known.
+  - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
+
+- A gateway's start says which trust it is missing. A start that found
+  no signing key, although its state directory was already in use, minted
+  a new one without a word, and every gateway and runtime host that had
+  pinned the old key refuses the new one. A file of paired runtime hosts
+  that did not load was refused whole, as it should be, and the refusal was
+  kept where nobody read it until a placement failed. A recorded link to
+  another gateway that this build cannot read was passed over with a warning
+  that named the mob and no link. The `meta/init` result and `meta/status`
+  now carry `missing_trust`, one entry for each: the minted key by its path,
+  the pairing file with the load's own error and each record of it that does
+  not decode by its host key, and each unreadable link by its document's
+  key, with its mob, member and peer. The gateway logs one warning at ready
+  with each kind and its count.
+  - It is a report. No start is refused for an entry, and nothing is
+    repaired, paired or sent again because of one. The pairing file is
+    still refused whole and kept as it is: honouring the records of it
+    that do read is not part of this change.
+  - Both gateways make the report, by the same observations. The stdio
+    gateway (`rpc_gateway`) answers it in its `meta/init` result and in
+    `meta/status`. `meta_gateway` answers the same members in its one init
+    answer and writes the same warnings; it serves no `meta/status` that
+    carries the report, so there the init answer and the log are where it
+    is read. `meta_gateway` keeps its signing key and its file of paired
+    runtime hosts in its gateway home, the stdio gateway in its state
+    directory: an entry's `path` says where. That gateway home is one for
+    its environment and is shared by every state directory `meta_gateway`
+    serves there, so the minted key is reported by the one start that
+    minted it, for the state directory that start served: the first start
+    over another state directory finds the key and reports nothing, though
+    its peers pinned the old key too.
+  - On both gateways the `/healthz` JSON summary carries
+    `missing_trust_count`, the number of entries the start reported. It
+    names none, and the summary's `status` is not changed for it. A read
+    of the recorded links that the store refused is no entry and is not
+    counted.
+  - A file of paired runtime hosts that a later release wrote loads in
+    this build, as before, and until now this build's next save of the
+    file removed everything in it that this build did not know, at every
+    depth and for every host: the first successful probe of any paired
+    host rewrote the whole file from this build's own members. A save now
+    changes only what this build changed. The file's own members beside
+    its table of hosts are written back unchanged. A record this build has
+    not changed since it read it is written back whole, as the file wrote
+    it. A record this build changed (the host was paired again, or
+    observed) is written from this build's members, followed by the
+    record's own members it does not know, unchanged. So a deployment that
+    goes back to this release and forward again finds what the later
+    release wrote (only a return to this release or a later one is
+    protected: a release before this one still drops what it does not
+    know), with one limit: in a record this build changed, members nested
+    in its cached facts (`last_facts`) are written as this build knows
+    them, also after a health observation that read no facts anew. Cached
+    facts are a copy of what the host says about itself, and the host says
+    it again: a release that knows those members writes them again at its
+    own next probe of the host, and this build's probe does not. It
+    happens soon for a host the gateway can reach, since a gateway that
+    speaks for its composition probes its paired hosts and saves after
+    each probe that succeeds (a candidate launch probes none and saves
+    nothing); only the record of a host it cannot reach stays as it was
+    read. The report
+    names what this build holds and does not know, and not members inside
+    cached facts: `runtime_host_pairings_members_unknown` for the file's
+    own members, and `runtime_host_pairing_members_unknown` for a record's
+    own, by its host key, each with the members' names and never a value.
+    This build keeps what it does not know and reports it, and does not
+    honour it. Forgetting a pairing drops what its record held. A file
+    this build wrote is written byte for byte as before.
+  - A start that is missing nothing reports exactly what it reported
+    before: the field is absent.
+  - The minted key is reported by the one start that minted it. The next
+    start finds that key and reports nothing, and `meta/status` answers the
+    entry for that process alone: keep the report before the gateway is
+    started again. The pairing file and an unreadable link are reported by
+    every start that finds them.
+  - A candidate launch reports the pairing file and an unreadable link as
+    the authoritative launch does, and writes neither: it mints no key and
+    never saves the pairing file, so what it reports as held is written
+    back by the launch that speaks for the composition. Over a state
+    directory that holds no key it installs none and reads no pairing
+    file, and reports nothing of either.
+  - The field is in the JSON the gateway answers to the process that
+    launched it and to a caller of its own `meta/status`. The Console's
+    `meta/status` does not carry it, and the Python and TypeScript SDKs'
+    typed readers of the init result and of the status do not carry it
+    yet.
+  - `missing_trust_error` is present, beside whatever entries were
+    established, when the store refused the list of the recorded links or
+    one of its documents: whether a link that was not read does not read in
+    this build is then not known, which is not the same as none.
+  - See [`meta/status`](docs/api/rpc.mdx#meta%2Fstatus).
+  - A limit: a deployment whose gateway home does not last while its state
+    directory does mints a key, and reports the entry, at every start.
+
 - **Memory stage prompts are made in one pass, and a distill call sends its
   evidence once.** Two defects in how the distiller, the memory steward and
   the hygienist made a prompt from their prompt bundle are fixed.
@@ -368,29 +5283,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   here. The hygienist is parked: the gateway refuses every option that
   would switch it on, so its part changes nothing for a deployment that has
   not built that stage in through the Rust crate.
-- An open usage-audit verdict is settled when its record is rewritten or forgotten, in the transaction that changes the record and whoever changes it: the member's `memory` tool, a host call, the memory panel or the steward. Before, it stayed open, and the list of open verdicts (`meta/memory/panel/audit_verdicts`) kept naming records that no longer held the judged text. An update that is held for review settles nothing until it is released. A verdict queued on a revision that was already replaced or forgotten is stored settled. A settled verdict records what happened, who did it and when; the memory database keeps its schema version.
-- A second save of a run's verdict on a record (`StewardStore::save_dream_audit_verdicts` with a run id and a record it was given before) rewrites the verdict, its rationale and its time and leaves what settled it in place. Before, it opened a settled verdict again. The steward saves each run's verdicts once.
-- When the launch that speaks for its composition (the authoritative launch) opens a realm's memory database, open verdicts on records that were rewritten or forgotten earlier are settled from the record's status: at most 4,096 per open, the oldest first, with one log line that says how many. This is the one change a deployment sees without anybody acting, and it applies to a store an earlier release wrote. No verdict on a record that is still active is changed by it. Only a store that such a launch has told it serves it settles them: the stdio gateway tells the store it opens, and the library builder the store it opens and a bundled store it is given (a storage provider's, or one its host opened and handed to `agent_memory()`). Every other open counts them, says how many in one log line and writes nothing: a candidate launch's, a host's own open of the store, a store inside a host's own provider type, which the launch cannot tell, and the offline `storage migrate` verb. Their verdicts stay open until the authoritative launch that serves that store opens the realm.
-- **A profile's own prompt bundle must hold each placeholder below the
-  comment it opens with.** This concerns a host that loads a distiller or
-  hygienist calibration profile from a file (`DistillerProfile::load`,
-  `HygienistProfile::load`, and the calibration tools when their input
-  names a `profile_path`). A gateway uses the embedded bundles and is not
-  affected. An HTML comment that such a bundle opens with, after its title,
-  is no longer sent, like the comment of the embedded bundles. The loader
-  refuses a bundle that lacks a placeholder, and that check now looks at
-  the bundle as it is sent. A bundle that names a placeholder in its
-  opening comment and nowhere else used to pass, and the comment was sent
-  filled. It is now refused at the moment the profile is loaded, with the
-  existing profile error, which names the bundle and the placeholder:
-
-  ```text
-  distiller profile error: prompt bundle 'prompts/own.md' is missing placeholder `{{recent_tombstones}}`
-  ```
-
-  The hygienist's error is the same text after `hygienist profile error:`.
-  To keep such a bundle, write the placeholder into the bundle's text below
-  the comment, at the place where its content belongs in the prompt.
+- An open usage-audit verdict is settled when its record is rewritten or
+  forgotten, in the transaction that changes the record and whoever changes
+  it: the member's `memory` tool, a host call, the memory panel or the
+  steward. Before, it stayed open, and the list of open verdicts
+  (`meta/memory/panel/audit_verdicts`) kept naming records that no longer
+  held the judged text. An update that is held for review settles nothing
+  until it is released. A verdict queued on a revision that was already
+  replaced or forgotten is stored settled. A settled verdict records what
+  happened, who did it and when; the memory database keeps its schema
+  version.
+- A second save of a run's verdict on a record
+  (`StewardStore::save_dream_audit_verdicts` with a run id and a record it
+  was given before) rewrites the verdict, its rationale and its time and
+  leaves what settled it in place. Before, it opened a settled verdict
+  again. The steward saves each run's verdicts once.
+- When the launch that speaks for its composition (the authoritative launch)
+  opens a realm's memory database, open verdicts on records that were
+  rewritten or forgotten earlier are settled from the record's status: at
+  most 4,096 per open, the oldest first, with one log line that says how
+  many. This is the one change a deployment sees without anybody acting, and
+  it applies to a store an earlier release wrote. No verdict on a record
+  that is still active is changed by it. Only a store that such a launch has
+  told it serves it settles them: the stdio gateway tells the store it
+  opens, and the library builder the store it opens and a bundled store it
+  is given (a storage provider's, or one its host opened and handed to
+  `agent_memory()`). Every other open counts them, says how many in one log
+  line and writes nothing: a candidate launch's, a host's own open of the
+  store, a store inside a host's own provider type, which the launch cannot
+  tell, and the offline `storage migrate` verb. Their verdicts stay open
+  until the authoritative launch that serves that store opens the realm.
+- `meta_gateway identity-census` copies only the files it reads. Its
+  scratch copy held every top-level file of the state directory but the
+  registered backups, the quarantined files and the `-shm` indexes, so it
+  also copied the stores the census never opens: the Console log and the
+  metadata, schedule, WorkGraph, council, mob announcement and
+  extension-state stores, each with its log. On a directory with a large
+  Console log the scratch location needed that much room, and the run took
+  the time of the copy. Those stores are now left out, each with its `-wal`
+  and `-journal`; `runtime.sqlite`, the mob store, the continuity and
+  sessions databases and the directory's other files are copied as before,
+  and the report is unchanged. A Console log the census cannot read no
+  longer refuses it (`scratch_copy_failed`).
+  - A run that is killed leaves its scratch directory behind, as it always
+    did: `meta-identity-census-*` in the temporary directory, or
+    `.meta-identity-census-*` under `--scratch-dir`. The same holds for
+    `meta_gateway storage-migrate-native` (`.meta-storage-migrate-native-*`
+    in the state directory's parent, or under `--scratch-dir`). The verbs'
+    usage texts and the
+    [0.9.4 upgrade guide](docs/guides/upgrading-to-0-9-4.mdx) now say so.
+  - [Back up or move a gateway state directory](docs/guides/deployment.mdx#back-up-or-move-a-gateway-state-directory)
+    now says to look at the registered backups with
+    `meta_gateway storage-prune` before copying a state directory: a copy
+    of the whole directory copies them too.
 - A candidate launch (`mob_composition.authority = "candidate"`) no longer
   changes the gating state it shares with the authoritative launch.
   - It kept that state like any launch: it wrote it as soon as it started,
@@ -435,6 +5380,145 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
     releases or carries is written there, and its event pump releases
     none.
   - An authoritative launch behaves as before.
+- A candidate launch no longer contacts the runtime hosts its gateway is
+  paired with, and no longer mints the gateway's signing key.
+  - Every launch started the task that probes each paired host when it is
+    due, as the gateway, and saves the whole pairing file after a probe
+    that is answered. A candidate started it too: it sent to every paired
+    host, and a candidate of a later release could rewrite the pairing
+    file of the directory the authoritative launch runs from. A candidate
+    now reads the pairings, probes no host and never saves the file. One
+    `candidate launch census` warning counts the pairings it leaves
+    unprobed. Through the Rust API a candidate refuses to pair a host
+    (`pair_runtime_host`), and a placement on a paired host
+    (`runtime_host_placement`) answers `NotAuthenticatedThisBoot` for as
+    long as the candidate runs, as it does on any launch before the host
+    has answered a probe.
+  - Over a state directory without a signing key a candidate minted one
+    and wrote it. It now mints none and runs with no signing identity
+    (one `candidate launch census` warning); the authoritative launch
+    mints the key at its next start.
+  - A limit: a candidate still starts the host's module programs at its
+    bootstrap, so a module that polls a queue, opens a socket or writes a
+    file when it starts does so under a candidate.
+- A candidate launch refuses `meta/routing/resolve` with `-32047`
+  `candidate_launch`. A resolution is one call to the host's router
+  module, which a candidate no longer makes. `meta/routing/routes/list`
+  still answers.
+- A candidate launch writes no frame to the Console log and prunes no page
+  of the Console audit log.
+  - Its registration with the Console projected its own Console events
+    into the log (a frame for its start, and the position of the event
+    source) and started the session-history pass over its members. It
+    starts none of that now: the Console's reads answer from the log as
+    the authoritative launch left it. One `candidate launch census`
+    warning says so.
+  - No pass over a session's history runs for a candidate, whoever asks
+    for one. A read of the identity list, or of one identity, through the
+    Console asks for such a pass for a member that is live there, as it
+    does on every launch; on a candidate the pass reads nothing and writes
+    nothing, and the frames of that history are left to the authoritative
+    launch.
+  - A change a person tries on a candidate's Console is still recorded in
+    the Console audit log, as a refusal. The append that closes a page no
+    longer removes older pages there: only the authoritative launch
+    prunes them.
+- The timeout of an approval whose deadline passed while no launch ran now
+  reaches the observers of gating resolutions. A launch applies such a
+  timeout as it restores its gating state, before any observer is
+  registered, and the notice was delivered to nobody. The notices of the
+  restore are now held for the first observer. It is told of them as it is
+  told of every end: once the state that records them is written, where
+  the launch keeps its gating state across restarts, and inside its
+  registration where the launch keeps that state in memory only.
+- A candidate launch writes no tool record of a member. A member's tool
+  record (`identity_tools/<identity>` in the metadata store) is written at
+  each build of the member, at the read of its tools once its customizer
+  tools are published, and by a warm; on a candidate it stays as the
+  authoritative launch last wrote it. A candidate builds no member and
+  refuses a warm at its doors, so it wrote none before either. The rule now
+  sits where the record is written: it holds for the report of a build, for
+  the read after a publication and for a host's own call of a warm through
+  the Rust API, which is answered the record as it would be written. One
+  `candidate launch census` warning names the identity.
+- A candidate launch's agent memory store makes nothing in the state
+  directory and writes to no realm file, apart from what a candidate does to
+  every SQLite store it opens: the `-shm` and `-wal` files beside a realm
+  file, the lock file of the maintenance fence beside one that has none, and
+  a pending schema step at the open (the entry below on what a candidate
+  launch still writes has all three).
+  - Until now its first open of a realm deleted the staged batches older
+    than a day and imported the memory files an earlier release had left,
+    renaming each; a recall counted itself on every record it answered; a
+    read of a realm no launch had written made that realm's file; and the
+    start removed what an earlier start's releases of hosted mobs' memory
+    had left.
+  - Now a realm with no file is answered as an empty realm, from memory,
+    and nothing is made for it. A realm with a file is opened, and its
+    connection then takes no write: no staged batch is deleted and no
+    memory file is imported or renamed. A recall answers, and its usage
+    marks are not written; a row of the injection ledger is not written
+    either. Any other write through the store is refused.
+  - What the store left to the authoritative launch is counted by kind in
+    the realm's `candidate launch census` warning (staged batches older
+    than a day, memory files of an earlier release, usage marks, injection
+    ledger rows), which is logged each time a count grows, so the last one
+    of a launch holds its totals. The authoritative launch deletes and
+    imports what was left at its next open of the realm. What earlier
+    releases left is counted in a warning of its own and not removed.
+  - This holds for the store a gateway opens, for the store the library
+    builder opens, and for a store a host opened itself and handed to a
+    candidate launch as its memory provider: it is told which launch it
+    serves, and a realm it had opened before then is opened again, so it
+    takes no write either. A host that keeps the bundled store inside a
+    memory provider of its own type opens that store with
+    `SqliteAgentMemoryStore::open_for_candidate_launch`: the builder tells
+    such a store nothing.
+  - A limit: the refusal of a write through the store there is SQLite's own
+    (`attempt to write a readonly database`, as the store's I/O error), not
+    a typed candidate refusal; that is what a host's own write meets. A
+    memory write asked for over RPC is answered the typed refusal (`-32047`
+    `candidate_launch`) before the store is reached.
+- What a candidate launch still writes to the state directory is
+  documented, with one limit that is new in the documentation.
+  - Of its own accord, over a directory its own release wrote, a candidate
+    writes the `-shm` and `-wal` files beside a SQLite store (its
+    connection may make or rewrite them and, at its close, remove them;
+    where the `-wal` file it removes still held pages, SQLite first copies
+    them into the store's file, whose bytes then change; the store's rows
+    and schema are unchanged in every case) and the lock file of the
+    maintenance fence beside a store that has none yet. A test compares
+    every file and every table of a state directory before and after a
+    candidate launch and allows the `-shm` and `-wal` files only; the
+    directory holds an identity intent row Core cannot read, about which a
+    candidate's actor records nothing (see the Core entry on a candidate
+    launch's identity intents).
+  - It also writes what the configuration reference names where it names
+    it: the Console audit row of a change a person tries there, the expiry
+    of a due grant on a grant read, the keyed injects peers send into its
+    inbox, and the repair of an operation an unclean stop interrupted.
+  - A limit, stated and not enforced: a candidate launch opens each store
+    as every launch does and so applies a pending schema step. A store
+    stepped by a later release is refused by an earlier one. Certify a
+    later release over a copy of the state directory, or with the backup
+    taken first.
+- A candidate launch makes no mob announcement store. A gateway that
+  enables mob announcements opens the announcement database of its state
+  directory at its start and makes it where there is none. A candidate
+  launch did so too, before it quiesced its announcements, and so left a
+  new database with its sidecar and fence files in the directory it shares
+  with the authoritative launch. A candidate whose state directory holds
+  no announcement database now reads an empty store kept in memory and
+  makes no file, and a `candidate launch census` warning says so; where
+  the database is there, a candidate opens it as every launch does. A test
+  runs a candidate launch with the agent memory store and mob
+  announcements enabled over the state directory the published 0.9.21
+  gateway left after its first start, which had neither, and allows the
+  `-shm` and `-wal` files only. Not covered, and stated in the
+  configuration reference: the extension document store. A candidate
+  launch of a host built with the `extension-state` feature that registers
+  a tool bundle or an MCP document binding opens that store as every
+  launch does, and makes it where the state directory holds none.
 
 ### Security
 
@@ -449,10 +5533,252 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Candidate launches. A gateway launched as a candidate
   (`mob_composition.authority = "candidate"`) refuses `meta/gating/evaluate`
-  in every risk tier with `-32047` (`candidate_launch`); it used to answer
-  every evaluation but an R3 action that named an approval route. A tool
-  that evaluates gating actions against a candidate gateway now gets that
-  refusal: send the evaluation to the authoritative launch.
+  in every risk tier, and `meta/routing/resolve`, with `-32047`
+  (`candidate_launch`); it used to answer every evaluation but an R3
+  action that named an approval route, and every resolution. A tool that
+  evaluates gating actions or resolves routes against a candidate gateway
+  now gets that refusal: send those calls to the authoritative launch.
+  A host that writes to the bundled agent memory store in its own process
+  on a candidate launch (the Rust API; the RPC door already refused the
+  memory writes) now gets the store's error for a write to a read-only
+  database, and the record is not written: make such writes on the
+  authoritative launch.
+
+- Host tools. A tool an agent customizer registers is now cut by the gateway
+  at 120 seconds, where the SDK's own wait of 125 seconds used to end it. A
+  handler that needs more than 120 seconds has to finish sooner or become a
+  detached tool (`DetachedJobExecution`). An agent whose instructions, or a
+  host whose code, matched `provider callback exceeded its 125s host
+  completion deadline` for such a call now meets the `timeout` tool result:
+  match the `error` code `timeout`, and `data.kind` where it matters whose
+  bound ended the call. A call of such a tool that waits for a dispatch slot
+  behind calls that are not answered in time is no longer sent once its own
+  time is used up: give an agent that calls several slow host tools in one
+  answer a `tools.max_concurrent` that fits them, or make the tools
+  detached. A host on an SDK of an earlier release keeps working
+  against this gateway. Such an SDK does not act on the notification of a
+  cut: the Python SDK logs one warning for it (`notification dispatch error
+  (callback/call_tool/cut): unknown callback method: callback/call_tool/cut`)
+  and the TypeScript SDK drops it. The handler is then ended by the SDK's own
+  125-second wait, after the agent has been answered, and the tool's next
+  call is served as before.
+
+- `meta/compact_member` that fails at its first rebuild (a known issue, not
+  fixed in this release). The call's first rebuild seats the member with the
+  temporary threshold and then wakes it; when that wake fails, the call
+  answers `compact_member_rebuild_failed` at stage `floor_install` with the
+  threshold left on the member's seat, across a gateway restart too, and the
+  answer does not say so. The member then compacts at its next run and again
+  every third model request, until a `meta/compact_member` for it completes
+  (a second call is taken at once) or, for an agent the host's configuration
+  declares, a `meta/respawn` seats it again. On Meta 0.9.21 the call failed
+  this way when the member's session took an operator instruction record
+  while the member was rebuilt (`durable authority changed during resume
+  materialization`), and the member was refused every run until the gateway
+  restarted: a member that failure left behind runs with the threshold after
+  the restart, on 0.9.21 and after the upgrade, and needs one of the two
+  remedies. From this release one such record no longer fails the call: the
+  rebuild reads the session again. Records that keep arriving for the member
+  while it is rebuilt can still refuse the wake (`resume_gate_unavailable`),
+  and the call then fails as above: 30 such records written by the host in
+  nine seconds failed one call of two, and 60 in fifteen seconds failed five
+  of five.
+  [A first rebuild whose wake fails](docs/api/rpc.mdx#a-first-rebuild-whose-wake-fails)
+  has the runs.
+
+- Members with work order tools. A launch that has a WorkGraph offers every
+  member the work order tools, unless its mob runtime was prepared to stand
+  alone. Each such member that existed before the upgrade, and whose profile
+  leaves it at least one of the tools, is given the revised work order
+  guidance once, as one skill-context block at its next fresh run. Nothing
+  fails and nothing is configured. Core's changelog has the whole note under
+  its own Upgrade notes ("Sessions whose build mounts the work order
+  tools").
+
+- Behaviour changes that stand under other headings of this section. Each
+  line says who meets the change and names the entry that has the whole of
+  it, by its heading and its first words or, for a group of entries, by what
+  they are about.
+  - Agents' tool definitions: the input schema of the `memory` tool gains
+    the optional `review_by` argument in every deployment, and the tool
+    gains the actions `verdicts` and `keep` where the memory steward is
+    enabled. (Added: "A member can read and answer the memory steward's
+    usage-audit verdicts", "Agent memory: a record can hold a review-by
+    time")
+  - Custom `StewardStore` implementations (Rust) on the provided
+    `commit_gated_promotion`: an approval's three calls are made in another
+    order, the proposal's resolution before the promotion's settlement.
+    (Added: "`StewardStore::commit_gated_promotion`")
+  - `meta/gating/decide` on a question set or an alert: an invalid request
+    to one that is no longer open is answered `not_open`, where it was
+    answered plain invalid params; an acknowledgement on another digest than
+    the alert's is answered `subject_changed` whatever else the request
+    carries; a decide refused for one field carries `data`, so a client that
+    read the absence of `data` as a fault of the request reads `data.kind`;
+    a host that embeds `console-core` reads the refusal kind `field_invalid`
+    where it read `not_accepted`. (Changed: the four entries on question
+    sets and alerts)
+  - Console, WorkGraph panel: by default the panel shows and reads open,
+    in-progress and blocked items; finished items are counted, and read by
+    "Show finished"; the menu entries "Show done goals" and "Show cancelled"
+    are gone; the plain wheel scrolls the Graph, where it zoomed; the
+    ledger's events are read on request, not with every refresh. (Changed:
+    "Console, WorkGraph panel: the panel opens on open work")
+  - Storage doctor: the message text of the `backup-artifact` and
+    `quarantine-artifact` findings is new; their codes and severity are
+    unchanged. (Changed: "Storage doctor: the finding for a registered
+    backup")
+  - Memory purge: `meta/agent_memory/purge` also blanks the rationale of the
+    steward's usage-audit verdicts on the record; rationale that earlier
+    purges left is blanked at the next start of a launch that speaks for its
+    composition; `meta/memory/panel/audit_verdicts` leaves out an unsettled
+    verdict on a forgotten or purged record. (Changed: the three entries on
+    a purge and on the list of open verdicts)
+  - Hosts that load a distiller or hygienist calibration profile from a
+    file: a prompt bundle that names a placeholder only in the comment it
+    opens with is refused when the profile is loaded. Write the placeholder
+    below the comment. (Changed: "A profile's own prompt bundle must hold
+    each placeholder")
+  - Python and TypeScript SDKs, `agent_memory` / `agentMemory`: a stage
+    given its output-token ceiling under both spellings with different
+    values is refused by the builder; the TypeScript builder sends a
+    steward's `max_output_tokens`, so a value the gateway refuses fails
+    `meta/init`, where it was left out without a word. (Changed: the two
+    entries on the SDK builders)
+  - `meta_gateway storage-prune --apply` also deletes the old registered
+    backups and quarantined files that stand directly in `mobs/`, which the
+    verb did not list. (Changed: "`meta_gateway storage-prune` now lists the
+    registered backups")
+  - WorkGraph waits on a gateway, a holder named by a member owner key: a
+    key whose member's life ended reads `owed` in `owner_wake` until the
+    wait's deadline plus seven days, where its wake ended as `undeliverable`
+    at once; the entry names three more answers that change. (Changed:
+    "WorkGraph waits, a holder named by a member owner key")
+  - Deliveries under the session limit: a delivery that wakes a member while
+    every place under `runtime_options.max_sessions` is taken is answered
+    `-32052` (`identity_wake_retryable`), and the member is not listed in
+    `broken_members`, where the member was left broken. (Changed: "A
+    delivery that wakes a member while every place under the session limit")
+  - Rust hosts that call `MetaConsoleAggregator::refresh_session_history` to
+    have a session read again: the call ends early over a session nothing
+    moved in; the entry names the ways left to have it read in full.
+    (Changed: "`MetaConsoleAggregator::refresh_session_history` no longer
+    reads")
+  - Console, Work orders panel: the panel is one list with a detail view and
+    has no form to offer work; on a Console whose host enforces no access
+    control every signed-in person sees every work order of the team in it.
+    (Added: "Console: the Work orders panel is one list"; Changed: "Console:
+    the Work orders panel no longer has a form to offer work")
+  - Console access rules: `runtime_capabilities.can_spawn_members` (in
+    `GET /console/experience` and in `meta/capabilities`) and the
+    member-making methods that `meta/capabilities` lists follow what the
+    gateway answers a spawn. A caller whose rule gives the spawn by
+    `agents = ["*"]` or by `mobs` reads yes and is listed them; a caller a
+    `deny` keeps from every name reads no and is not. No decision of the
+    gateway changes. (Fixed: "Console: what the Console tells a caller of
+    making members")
+  - Hosts that embed the Console's question set or alert resource
+    (`console-core`): after a refusal that does not say the decision stands
+    as it was shown, and after a lost answer, the decision's `phase` stays
+    `submitting` until the list has been read again, and is `refused` or
+    `failed` after it. (Fixed: "Console: after some refusals of a reply to a
+    question set")
+  - Scheduled fires addressed to a member by name: where Core refuses a
+    submit because its member has ended, the fire is deferred and read again
+    against the member that holds the name then, where the refusal ended the
+    occurrence as failed. A fire for a name no member holds is decided only
+    once the launch's record has read what the journal holds of the name,
+    and is not handed on where the record shows a private member's schedule;
+    it went on by name. (Fixed: the two entries that begin "A scheduled fire
+    addressed to a member by name")
+  - `meta/identity/warm`: a warm of a member inside a run no longer waits
+    for the run to end. It answers within about 10 seconds with the tool
+    record this process last wrote for the member, or is refused `-32052`
+    with `data.kind` `identity_wake_retryable`, which both SDKs raise as
+    `IdentityHistoryUnavailableError` with `retryable` true: ask again.
+    (Fixed: "`meta/identity/warm` no longer waits for a member's run to
+    end")
+  - Agent memory: a contextual recall reads words with letters outside ASCII
+    as whole words, so for such text it selects other records than before;
+    queries and records made only of ASCII are read as before. (Fixed:
+    "Agent memory: a contextual recall reads words with letters outside
+    ASCII")
+  - Promotion gates: an approval that an earlier gateway recorded and never
+    applied is applied, once, at the first start after the upgrade, where
+    the gating audit shows who made it. The Rust door `decide_gating_action`
+    refuses a decision under an empty or blank approver id with
+    `GatingDecideError::EmptyPrincipal`, and the request stays pending.
+    (Fixed: "A promotion whose gate ended while the gateway was down", "The
+    Rust door of gating decisions")
+  - WorkGraph waits, a holder that is an agent private to a person: its wake
+    seats nobody and gives nobody a turn. The wait is told, `owner_wake`
+    reads `owed`, and the wake ends as `undeliverable` at the wait's
+    deadline plus seven days, where the deadline seated the agent and gave
+    it a turn as the holder. (Fixed: "WorkGraph waits: the wake of a holder
+    seats no agent that is private to a"; Changed: "WorkGraph waits, a
+    holder that is an identity entry with no seated")
+  - `meta/identity/withdraw` by operation id: a person who names another
+    requester's change is answered `decision_not_found` whatever became of
+    the change, where an ended change answered `decision_closed` with its
+    state. (Fixed: "A withdrawal of a held change of an agent")
+  - Clients of pack validation and of the pack editor's document calls:
+    validation answers rows of severity `info`, and refuses a document whose
+    carried keys were lost or changed, where such a document validated and
+    the keys were dropped. (Added: "Validation of a pack names, for each
+    profile, the keys"; Fixed: the three entries that begin "After an edit
+    in the pack editor")
+  - JSON from outside: a line of a stdio gateway, a JSON body of the
+    Console's HTTP routes, a request a host in process hands over, a roster
+    provider's answer or an assertion's `metadata` in which an object key
+    begins with `$serde_json::private::`, or whose arrays and objects nest
+    more than 96 deep, is refused where it enters, where it was taken:
+    `-32600` for a line, `400` (`reserved_json_key` or
+    `json_nested_too_deep`) for a body, and a provider's answer is refused
+    whole. (Fixed: "JSON from outside: a request, or a roster provider's
+    answer")
+  - Question sets and alerts: the notice an ended set or alert owes its
+    asker is decided only once the launch's record has read the journal on
+    for the asker's name, and is asked again at the next pass while the
+    roster or the journal cannot be read; it was sent to the name. (Fixed:
+    "The notice of an ended question set or alert is decided on what the")
+  - Readiness checks: the `/healthz` JSON summary reads `degraded`, with
+    `unreadable_identity_count`, while the gateway's mob holds an agent
+    whose stored record this build cannot read, so a check that requires
+    `ok` there fails. The plain-text answer stays `ok`. (Fixed: "A gateway
+    start names the agents whose stored record it cannot read")
+
+- Stdio gateways with members. A persistent `rpc_gateway` now keeps a
+  record of every process a member's tool starts, in `tool_process_custody`
+  in its state directory, and its start settles the records an earlier
+  gateway process left (the entry under Fixed on a shell command in flight
+  has the whole change). For a host that runs one:
+  - The host image needs `/bin/sh`: a member's commands are started through
+    it, and without it none of them starts.
+  - The first start after the upgrade finds no records, since an earlier
+    release's stdio gateway wrote none. It stops nothing, and a command
+    that was in flight when the earlier release was killed is run again
+    when its member's run is resumed, as before. That is this start for a
+    member this start builds. For a member this start leaves broken (a
+    known issue found after this release: a member that puts an identity
+    tool behind a grant and was in a run at the kill), it is the start that
+    builds the member, after a normal stop. From then on a start after a
+    kill stops what the killed gateway's members left running, with SIGKILL
+    and no earlier signal: nothing may rely on such a process outliving its
+    gateway.
+  - A member's agent is not built while one of that member's records cannot
+    be settled. An image or a platform can cause three of the cases: a
+    kernel or a seccomp profile without `pidfd_open` (Linux before 5.3), a
+    `/proc` that is not of the gateway's own pid namespace, and a state
+    directory on a network file system that is opened from another
+    container of the same boot.
+    [When a record cannot be settled](docs/guides/deployment.mdx#when-a-record-cannot-be-settled)
+    lists every cause and the way out of each. Removing a record's file is
+    the last resort: the member's interrupted command is then run again.
+  - A record of another boot (after a reboot, or a state directory moved to
+    another host) is settled without a signal: the command is not run
+    again, and the model is told.
+  - Going back is safe for the directory: a 0.9.21 stdio gateway does not
+    read it and leaves it as it is.
 
 ## [0.9.21] - 2026-12-07
 

@@ -87,6 +87,10 @@
 
 .cc-visually-hidden {
   position: absolute !important;
+  /* A static position below a nested scroller can extend the outer
+     pane's scroll range and let focus scroll its header out of view. */
+  inset-block-start: 0;
+  inset-inline-start: 0;
   width: 1px;
   height: 1px;
   margin: -1px;
@@ -97,6 +101,11 @@
   white-space: nowrap;
   border: 0;
 }
+
+/* Tables normally ignore widths smaller than their longest unbroken cell.
+   Keep the accessible twin of a chart out of the horizontal scroll range. */
+table.cc-visually-hidden { table-layout: fixed; }
+table.cc-visually-hidden caption { white-space: normal; overflow-wrap: anywhere; }
 
 .cc-glyph {
   width: 14px;
@@ -226,11 +235,12 @@
    and no line ends on a dangling dot. */
 .cc-panel-head__summary {
   --_cc-summary-sep: 1.1em;
+  line-height: 1.45;
   text-overflow: clip;
 }
 .cc-panel-head__facts {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   align-items: baseline;
   min-width: 0;
   margin-left: calc(-1 * var(--_cc-summary-sep));
@@ -244,7 +254,6 @@
   white-space: nowrap;
 }
 .cc-panel-head__part:first-child { padding-left: var(--_cc-summary-sep); }
-.cc-panel-head__part:last-child { flex: 0 1 auto; }
 .cc-panel-head__sep {
   display: inline-block;
   width: var(--_cc-summary-sep);
@@ -261,6 +270,8 @@
   margin-right: 6px;
   vertical-align: 0;
 }
+.cc-panel-head__fact > .cc-mark[data-tone="crit"] { margin-right: 6px; }
+.cc-panel-head__fact > .cc-mark[data-tone="live"] { margin-inline-start: 3px; }
 .cc-panel-head__fact > .cc-mark[data-tone="warn"] { vertical-align: 0.5px; }
 .cc-panel-head__sep { color: var(--_cc-foreground-meta); }
 .cc-panel-head--v2 .cc-panel-head__actions {
@@ -312,19 +323,48 @@
   scrollbar-width: none;
 }
 .cc-tabs::-webkit-scrollbar { display: none; }
-/* A strip wider than its pane fades the edge that has more tabs beyond it
-   (PanelTabs sets the attributes from the scroll position). */
-.cc-tabs[data-fade-start] {
-  -webkit-mask-image: linear-gradient(to right, transparent, black 24px);
-  mask-image: linear-gradient(to right, transparent, black 24px);
+.cc-strip {
+  --_cc-fade-inset: 18px;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
 }
-.cc-tabs[data-fade-end] {
-  -webkit-mask-image: linear-gradient(to left, transparent, black 24px);
-  mask-image: linear-gradient(to left, transparent, black 24px);
+.cc-strip--tabs { flex: none; border-bottom: 1px solid var(--_cc-border-soft); }
+.cc-strip--tabs .cc-tabs { border-bottom: 0; }
+.cc-strip__step {
+  position: absolute;
+  inset-block: 0;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--_cc-radius-sm);
+  background: transparent;
+  color: var(--_cc-foreground-muted);
+  cursor: pointer;
 }
-.cc-tabs[data-fade-start][data-fade-end] {
-  -webkit-mask-image: linear-gradient(to right, transparent, black 24px, black calc(100% - 24px), transparent);
-  mask-image: linear-gradient(to right, transparent, black 24px, black calc(100% - 24px), transparent);
+.cc-strip__step--start { left: 0; }
+.cc-strip__step--end { right: 0; }
+.cc-strip__step .cc-glyph { width: 15px; height: 15px; }
+.cc-strip__step--start .cc-glyph { transform: rotate(90deg); }
+.cc-strip__step--end .cc-glyph { transform: rotate(-90deg); }
+.cc-strip__step:hover { color: var(--_cc-foreground); background: var(--_cc-surface-hover); }
+.cc-strip__step:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: -2px; }
+/* Let keyboard focus clear the edge fade on scrolling controls. */
+:is(.cc-tabs, .cc-filterbar__chips, .cc-seg--scroll, .cc-overflow-strip) { scroll-padding-inline: 24px; }
+.cc-filterbar__chips:not(:focus-within) { --_cc-fade-stop: 36px; }
+.cc-filterbar__chips:is([data-fade-start], [data-fade-end]) .cc-filter-chip:focus-visible { outline-offset: -2px; }
+:is(.cc-tabs, .cc-filterbar__chips, .cc-seg--scroll, .cc-overflow-strip)[data-fade-start] {
+  --_cc-mask-start: transparent var(--_cc-fade-inset, 0px), black var(--_cc-fade-stop, 24px);
+}
+:is(.cc-tabs, .cc-filterbar__chips, .cc-seg--scroll, .cc-overflow-strip)[data-fade-end] {
+  --_cc-mask-end: black calc(100% - var(--_cc-fade-stop, 24px)), transparent calc(100% - var(--_cc-fade-inset, 0px));
+}
+:is(.cc-tabs, .cc-filterbar__chips, .cc-seg--scroll, .cc-overflow-strip):is([data-fade-start], [data-fade-end]) {
+  -webkit-mask-image: linear-gradient(to right, var(--_cc-mask-start, black), var(--_cc-mask-end, black));
+  mask-image: linear-gradient(to right, var(--_cc-mask-start, black), var(--_cc-mask-end, black));
 }
 .cc-tab {
   flex: none;
@@ -345,6 +385,9 @@
   color: var(--_cc-foreground);
   box-shadow: inset 0 -2px 0 var(--_cc-member-accent);
 }
+/* Arrow navigation can focus an unselected tab without :focus-visible
+   in WebKit. It still needs a ring distinct from the current underline. */
+.cc-tab:focus[aria-selected="false"]:not(:active),
 .cc-tab:focus-visible {
   outline: 2px solid var(--_cc-focus-ring);
   outline-offset: -2px;
@@ -389,10 +432,10 @@
   right: var(--_cc-panel-pad-x);
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 6px;
   box-sizing: border-box;
   min-height: 34px;
-  padding: 5px 6px 5px 12px;
+  padding: 5px 6px 5px 10px;
   border: 1px solid color-mix(in oklch, var(--_cc-negative) 34%, transparent);
   border-radius: var(--_cc-radius-md);
   background: color-mix(in srgb, var(--_cc-negative) 7%, var(--_cc-surface-card));
@@ -401,6 +444,14 @@
   font-size: 12.5px;
   line-height: 1.4;
   animation: cc-pop-in var(--_cc-dur-enter) var(--_cc-ease-out);
+}
+.cc-status-toast__summary {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
 }
 .cc-status-toast__text {
   flex: 1 1 auto;
@@ -412,6 +463,36 @@
 .cc-status-toast__error { color: var(--_cc-foreground); }
 .cc-status-toast__stale { color: var(--_cc-foreground-muted); }
 .cc-status-toast__retry { flex: none; }
+.cc-status-toast .cc-status-toast__expand { position: static; }
+/* Make the entire truncated message a target. Keep the one alert outside
+   the button so its full text stays available to assistive technology. */
+.cc-status-toast__expand::after { content: ""; position: absolute; inset: 0; border-radius: var(--_cc-radius-sm); }
+/* Let a click already in progress finish on the control underneath. */
+.cc-status-toast-anchor:has(~ :active) .cc-status-toast { pointer-events: none; }
+.cc-status-toast .cc-status-toast__expand:focus-visible { outline: none; }
+.cc-status-toast__expand:focus-visible::after { outline: 2px solid var(--_cc-focus-ring); }
+.cc-status-toast__summary:hover .cc-status-toast__text { text-decoration: underline; text-underline-offset: 2px; }
+.cc-status-toast .cc-status-toast__dismiss { display: none; }
+.cc-panel:has(> .cc-panel-head .cc-panel-head__menu) .cc-status-toast__dismiss { display: inline-flex; }
+.cc-panel-head__menu.has-badge .cc-btn__badge { background: var(--_cc-negative); width: 7px; height: 7px; }
+.cc-popover.cc-status-detail { display: flex; flex-direction: column; padding: 12px; gap: 8px; }
+.cc-status-detail__head { display: flex; flex: none; align-items: center; gap: 6px; font-size: 13px; }
+.cc-status-detail__head strong { margin-right: auto; }
+.cc-status-detail__head .cc-copy-btn { width: 28px; height: 28px; }
+.cc-status-detail__message {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.cc-status-detail__message:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 3px; }
+@container cc-panel (max-width: 420px) {
+  .cc-status-toast { left: 6px; right: 6px; gap: 4px; padding: 4px 4px 4px 8px; }
+}
 
 /* ── Toolbar and fields ────────────────────────────────────────── */
 
@@ -522,6 +603,25 @@ textarea.cc-input {
   text-overflow: ellipsis;
   cursor: pointer;
 }
+/* Only the closed value is shortened. The native select still controls
+   focus, typeahead, the menu and the full accessible value. */
+.cc-select__text {
+  position: absolute;
+  inset: 3px 24px 3px 9px;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  white-space: pre;
+  background: var(--_cc-surface-canvas);
+  color: var(--_cc-foreground);
+  font: 12px/1 var(--_cc-font-display);
+}
+.cc-select__text > :first-child { overflow: hidden; text-overflow: ellipsis; }
+.cc-select__text > :last-child { flex: none; max-width: 62%; display: flex; justify-content: flex-end; overflow: hidden; }
+@media (forced-colors: active) {
+  .cc-select__text { display: none; }
+}
 .cc-select__chevron {
   position: absolute;
   right: 8px;
@@ -561,6 +661,9 @@ textarea.cc-input {
   border: 1px solid var(--_cc-border-soft);
   border-radius: var(--_cc-radius-sm);
 }
+.cc-seg--scroll { overflow-x: auto; scrollbar-width: none; }
+.cc-seg--scroll::-webkit-scrollbar { display: none; }
+.cc-seg--scroll .cc-seg__btn { flex: 1 0 auto; }
 .cc-seg__btn {
   height: calc(var(--_cc-panel-control-h) - 2px);
   padding: 0 10px;
@@ -631,6 +734,10 @@ textarea.cc-input {
 .cc-btn:disabled {
   opacity: 0.45;
   cursor: default;
+}
+.cc-btn--icon[aria-busy="true"] {
+  cursor: progress;
+  opacity: 0.65;
 }
 .cc-btn__icon {
   display: inline-flex;
@@ -821,13 +928,25 @@ textarea.cc-input {
     0 0 0 2px var(--_cc-surface-card),
     0 0 0 3px var(--_cc-tone);
 }
-.cc-dot.is-live {
-  box-shadow: 0 0 0 2px color-mix(in oklch, var(--_cc-member-accent) 45%, transparent);
-  animation: cc-live-pulse 1.6s ease-in-out infinite;
+/* Animate a separate halo. Interpolating a shadow instead repaints the
+   entire containing layer on every frame, even when a run is just waiting. */
+.cc-dot.is-live,
+.cc-mark[data-tone="live"]:not(.cc-chip__mark),
+.cc-agent__avatar.is-live { position: relative; }
+.cc-dot.is-live::after,
+.cc-mark[data-tone="live"]:not(.cc-chip__mark)::after,
+.cc-agent__avatar.is-live::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  border-radius: inherit;
+  inset: -2px;
+  border: 2px solid var(--_cc-member-accent);
+  animation: cc-live-pulse var(--_cc-dur-pulse, 1.6s) ease-in-out infinite;
 }
 @keyframes cc-live-pulse {
-  0%, 100% { box-shadow: 0 0 0 2px color-mix(in oklch, var(--_cc-member-accent) 45%, transparent); }
-  50%      { box-shadow: 0 0 0 4px color-mix(in oklch, var(--_cc-member-accent) 10%, transparent); }
+  0%, 100% { transform: scale(1); opacity: .45; }
+  50% { transform: scale(1.3); opacity: .10; }
 }
 /* Every dot speaks shape too (spec A3.3): warn a triangle, crit a diamond. */
 .cc-dot[data-tone="warn"] {
@@ -888,9 +1007,6 @@ textarea.cc-input {
   box-shadow: inset 0 0 0 1.5px var(--_cc-foreground-meta);
 }
 .cc-mark[data-tone="live"] { background: var(--_cc-viz-live); }
-.cc-mark[data-tone="live"]:not(.cc-chip__mark) {
-  animation: cc-live-pulse var(--_cc-dur-pulse) ease-in-out infinite;
-}
 
 .cc-count {
   font-family: var(--_cc-font-mono);
@@ -1217,8 +1333,13 @@ textarea.cc-input {
   color: var(--_cc-foreground-meta);
   font-variant-numeric: tabular-nums;
 }
+.cc-tech--inline .cc-tech__tools { flex-basis: 100%; margin-top: 0; }
+.cc-tech__tools .cc-pages { margin-right: auto; }
 .cc-tech__tools {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
   justify-content: flex-end;
   margin: -4px -6px 4px 0;
 }
@@ -1254,6 +1375,18 @@ textarea.cc-input {
   max-width: 100%;
   vertical-align: bottom;
 }
+.cc-numbered-name {
+  display: flex;
+  width: fit-content;
+  min-width: 0;
+  max-width: 100%;
+  /* Even when the prefix has shrunk to zero, preserve the final digits. */
+  justify-content: flex-end;
+  overflow: hidden;
+  white-space: pre;
+}
+.cc-numbered-name > :first-child { overflow: hidden; text-overflow: ellipsis; }
+.cc-numbered-name > :last-child { flex: none; font-variant-numeric: tabular-nums; }
 .cc-agent__name {
   min-width: 0;
   overflow: hidden;
@@ -1282,11 +1415,14 @@ textarea.cc-input {
    under reduced motion). */
 .cc-agent__avatar.is-live {
   box-shadow: 0 0 0 2px var(--_cc-surface-card), 0 0 0 3.5px var(--_cc-member-accent);
-  animation: cc-avatar-pulse var(--_cc-dur-pulse) ease-in-out infinite;
+}
+.cc-agent__avatar.is-live::after {
+  inset: -5px;
+  animation-name: cc-avatar-pulse;
 }
 @keyframes cc-avatar-pulse {
-  0%, 100% { box-shadow: 0 0 0 2px var(--_cc-surface-card), 0 0 0 3.5px var(--_cc-member-accent), 0 0 0 3.5px color-mix(in oklch, var(--_cc-member-accent) 30%, transparent); }
-  50%      { box-shadow: 0 0 0 2px var(--_cc-surface-card), 0 0 0 3.5px var(--_cc-member-accent), 0 0 0 7px color-mix(in oklch, var(--_cc-member-accent) 0%, transparent); }
+  0%, 100% { transform: scale(.95); opacity: .3; }
+  50% { transform: scale(1.15); opacity: 0; }
 }
 
 .cc-time {
@@ -1701,6 +1837,8 @@ button.cc-tile:focus-visible,
   z-index: 1000;
   box-sizing: border-box;
   max-height: 60vh;
+  max-height: 60dvh;
+  overscroll-behavior: contain;
   margin: 0;
   padding: 4px;
   overflow-x: hidden;
@@ -1864,6 +2002,40 @@ button.cc-tile:focus-visible,
    An instrument panel under the header: figure cells in one row, 1 px
    rules between them, no boxes. Proportional figures; the tone only ever
    adds a mark. */
+.cc-glance-toggle {
+  display: none;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 7px var(--_cc-panel-pad-x);
+  border: 0;
+  border-bottom: 1px solid var(--_cc-border-soft);
+  background: var(--_cc-surface-card);
+  color: var(--_cc-foreground-meta);
+  font: inherit;
+  font-size: var(--_cc-panel-fs-meta);
+  cursor: pointer;
+}
+.cc-glance-toggle:hover { color: var(--_cc-foreground); background: var(--_cc-surface-hover); }
+.cc-glance-toggle:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: -2px; }
+.cc-glance-toggle::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+.cc-glance-toggle[aria-expanded="true"]::before { transform: rotate(45deg); }
+@container cc-pane (max-height: 360px) or ((max-height: 460px) and (max-width: 720px)) {
+  .cc-glance-toggle { display: flex; }
+  .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
+}
+/* Keep space for the map and avoid moving the list when switching views. */
+@container cc-pane (max-height: 670px) or (max-width: 420px) {
+  .topo .cc-glance-toggle { display: flex; }
+  .topo .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
+}
 .cc-glance {
   display: grid;
   grid-auto-flow: column;
@@ -1912,7 +2084,24 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   color: var(--_cc-foreground-meta);
   white-space: nowrap;
 }
-.cc-figure__label-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cc-figure__label-text {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* Align the figures across a row even if a label wraps or a chart moves
+   below its value. The final unpaired tile on a phone stays inline. */
+@supports (grid-template-rows: subgrid) {
+  .cc-glance > .cc-figure {
+    display: grid;
+    grid-template-rows: subgrid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-row: span 4;
+  }
+  .cc-glance > .cc-figure .cc-figure__label { align-items: flex-start; }
+  .cc-glance > .cc-figure .cc-figure__label .cc-mark { margin-top: 0.35em; }
+  .cc-glance > .cc-figure .cc-figure__foot { grid-row: 4; align-items: flex-start; }
+}
 .cc-figure__fig {
   display: flex;
   align-items: baseline;
@@ -1947,6 +2136,9 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   align-items: baseline;
   gap: 6px;
   min-width: calc(var(--_cc-figure-size) * 2);
+  max-width: 100%;
+  flex-wrap: wrap;
+  row-gap: 1px;
 }
 .cc-figure--hero .cc-figure__group { min-width: calc(var(--_cc-fs-hero) * 2); }
 .cc-figure__trend,
@@ -1962,6 +2154,14 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   min-width: 0;
   overflow: hidden;
 }
+/* A partial progress ring changes the reading. Reserve the complete circle
+   and let the denominator wrap below the count before it touches the ring. */
+.cc-figure__fig:has(> .is-fixed > .cc-ring) .cc-figure__group {
+  flex: 1 1 min-content;
+  max-width: max-content;
+  min-width: min-content;
+}
+.cc-figure__meter.is-fixed:has(> .cc-ring) { flex-shrink: 0; margin-left: 2px; }
 /* A responsive meter without room beside the figure goes below it. */
 .cc-figure__meter.is-below {
   align-self: flex-start;
@@ -1983,6 +2183,13 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   white-space: nowrap;
 }
 .cc-figure__foot-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.cc-figure__foot-text[title] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .cc-figure__delta {
   display: inline-flex;
   align-items: center;
@@ -2095,12 +2302,19 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   font-size: 11px;
   font-weight: 500;
   line-height: 1.35;
-  white-space: nowrap;
+  max-width: min(260px, calc(100% - 12px));
+  width: max-content;
+  white-space: normal;
+  overflow-wrap: anywhere;
   pointer-events: none;
-  transform: translate(-50%, calc(-100% - 6px));
+  /* Percentages on translate resolve against the tip itself. Clamp to
+     both edges of the actual plot even when labels are long. */
+  transform: translate(
+    clamp(6px - var(--_cc-tip-x), -50%, var(--_cc-tip-right) - 100% - 6px),
+    var(--_cc-tip-y, calc(-100% - 6px))
+  );
 }
-.cc-chart-tip[data-align="start"] { transform: translate(-8px, calc(-100% - 6px)); }
-.cc-chart-tip[data-align="end"] { transform: translate(calc(-100% + 8px), calc(-100% - 6px)); }
+.cc-chart-tip.is-below { --_cc-tip-y: 20px; }
 
 .cc-minibar {
   display: inline-flex;
@@ -2141,6 +2355,7 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
 .cc-barcode__seg[data-kind="filled"] { fill: var(--_cc-viz-ink); }
 .cc-barcode__seg[data-kind="live"] { fill: var(--_cc-viz-live); }
 .cc-barcode__seg[data-kind="outlined"] { fill: var(--_cc-viz-plate); stroke: var(--_cc-viz-ink); stroke-width: 1; }
+.cc-barcode__seg[data-kind="outlined"][data-live] { stroke: var(--_cc-viz-live); }
 .cc-barcode__seg[data-kind="unlit"] { fill: var(--_cc-viz-faint); fill-opacity: 0.55; }
 .cc-barcode__peak { stroke: var(--_cc-viz-ink); stroke-opacity: 0.55; stroke-width: 1.5; }
 .cc-barcode-legend {
@@ -2171,15 +2386,31 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
 .cc-ring__arc[data-kind="live"] { stroke: var(--_cc-viz-live); }
 .cc-ring__arc[data-kind="blocked"] { stroke: var(--_cc-warning); }
 
-.cc-heat { display: inline-flex; flex-direction: column; gap: 8px; min-width: 0; }
+.cc-heat { display: inline-flex; flex-direction: column; gap: 8px; min-width: 0; max-width: 100%; }
+.cc-heat__box,
+.cc-heat__svg { max-width: 100%; }
 .cc-heat__label {
-  font-family: var(--_cc-font-display);
-  font-size: 11px;
-  fill: var(--_cc-foreground-meta);
-  stroke: none;
+  position: absolute;
+  left: 0;
+  display: block;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: none;
+  color: var(--_cc-foreground-meta);
+  font: 11px/1 var(--_cc-font-display);
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+button.cc-heat__label { cursor: pointer; color: var(--_cc-foreground); }
+button.cc-heat__label:hover { color: var(--_cc-link-ink); text-decoration: underline; }
+button.cc-heat__label:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: -2px; }
 .cc-heat__cell { stroke: none; fill: var(--_cc-viz-grid); }
-.cc-heat__cell.is-active { stroke: var(--_cc-viz-ink); stroke-width: 1.5; }
+.cc-heat__svg.is-interactive .cc-heat__cell { cursor: pointer; }
+.cc-heat__pin { fill: none; stroke: var(--_cc-viz-live); stroke-width: 3; pointer-events: none; }
+.cc-heat__cursor { fill: none; stroke: var(--_cc-viz-ink); stroke-width: 1.5; pointer-events: none; }
 .cc-heat__cell[data-level="1"], .cc-heat__swatch[data-level="1"] { fill: var(--_cc-viz-seq-1); background: var(--_cc-viz-seq-1); }
 .cc-heat__cell[data-level="2"], .cc-heat__swatch[data-level="2"] { fill: var(--_cc-viz-seq-2); background: var(--_cc-viz-seq-2); }
 .cc-heat__cell[data-level="3"], .cc-heat__swatch[data-level="3"] { fill: var(--_cc-viz-seq-3); background: var(--_cc-viz-seq-3); }
@@ -2245,6 +2476,9 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   min-width: 0;
   min-height: 0;
 }
+/* Keep the slide-in inside the panel. A transient horizontal scrollbar
+   changes the height of both panes while their rows are being measured. */
+.cc-drawer-layout.has-drawer > .cc-drawer-layout__inner { overflow-x: clip; }
 .cc-drawer-layout__main {
   position: relative;
   display: flex;
@@ -2269,8 +2503,8 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   position: relative;
   z-index: 2;
   flex: none;
-  width: 6px;
-  margin-right: -6px;
+  width: 12px;
+  margin-inline: -6px;
   cursor: col-resize;
   touch-action: none;
 }
@@ -2279,7 +2513,7 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 2px;
+  left: 5px;
   width: 2px;
   background: transparent;
   transition: background var(--_cc-dur-fast) ease;
@@ -2334,12 +2568,28 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   .cc-drawer-layout__back { display: flex; }
 }
 
+/* When details replace the list, let the user read and edit them in
+   the whole pane. Keep the hidden list mounted at its scroll position. */
+@container cc-panel (max-width: 599px) {
+  :is(.cc-glance, .cc-glance-toggle, .cc-filterbar):has(~ .cc-drawer-layout.has-drawer, ~ * .cc-drawer-layout.has-drawer) {
+    display: none;
+  }
+}
+
 .cc-drawer {
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
+  overflow: auto;
+  scroll-padding-block: calc(var(--_cc-drawer-offset, 0px) + 4px) 6px;
+  background: var(--_cc-surface-card);
+}
+.cc-drawer[data-pinned-heading] > .cc-drawer__head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
   background: var(--_cc-surface-card);
 }
 .cc-drawer__head {
@@ -2381,6 +2631,7 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   border-radius: var(--_cc-radius-xs);
 }
 .cc-drawer__sub {
+  overflow-wrap: anywhere;
   margin-top: 2px;
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
@@ -2393,11 +2644,16 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   margin-top: 1px;
 }
 .cc-drawer__body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
+  flex: 1 0 auto;
+  min-width: 0;
   padding: 0 16px 24px;
 }
+@container cc-pane (max-height: 450px) {
+  .cc-drawer__head { padding-block: 8px; }
+  .cc-drawer__title { font-size: 15px; }
+  .cc-drawer__body .cc-drawer__section { padding-top: 12px; }
+}
+.cc-drawer__body:has(> :first-child:not(.cc-drawer__section)) { padding-top: 12px; }
 .cc-drawer__section { padding-top: 16px; }
 .cc-drawer__section + .cc-drawer__section { padding-top: 20px; }
 .cc-drawer__section-head {
@@ -2514,14 +2770,17 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   gap: 2px;
   flex: none;
 }
-.cc-entity--card .cc-entity__actions {
-  position: absolute;
-  top: 7px;
-  right: 7px;
-  padding: 2px;
-  border-radius: var(--_cc-radius-sm);
-  background: var(--_cc-surface-card);
-  box-shadow: -8px 0 8px -4px var(--_cc-surface-card);
+/* Keep status and quick actions in separate rows. Both stay readable
+   on touch screens and as the keyboard moves through a card. */
+.cc-entity__activity {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.cc-entity__activity .cc-entity__actions {
+  margin-left: auto;
+  margin-block: -3px;
 }
 .cc-entity__now {
   display: flex;
@@ -2664,7 +2923,8 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   border-bottom: 1px solid var(--_cc-border-soft);
 }
 .cc-filterbar__search .cc-search__input { width: 240px; }
-.cc-filterbar__search-toggle { display: none; }
+.cc-filterbar__search { max-width: 100%; }
+.cc-filterbar__search .cc-search__box { max-width: 100%; }
 .cc-filterbar__chips {
   display: inline-flex;
   flex-wrap: wrap;
@@ -2706,7 +2966,13 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
 }
 .cc-filter-chip:hover { color: var(--_cc-foreground); border-color: var(--_cc-border-strong); }
 .cc-filter-chip:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 2px; }
-.cc-filter-chip.is-pressed {
+/* The native scope control also appears among the full-size filter chips. */
+.cc-filterbar .cc-field--chip .cc-select__control {
+  height: 26px;
+  font-size: var(--_cc-fs-control);
+}
+.cc-filter-chip.is-pressed,
+.cc-filterbar .cc-field--chip.is-pressed .cc-select__control {
   border-color: color-mix(in oklch, var(--_cc-member-accent) 50%, transparent);
   background: var(--_cc-member-surface);
   color: var(--_cc-foreground);
@@ -2823,30 +3089,39 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
 /* 480-719 px: four or more figures do not fit one row. Four wrap two and
    two, five or more three to a row; the rules run between the figures of a
    row and between the rows. */
-@container cc-panel (min-width: 480px) and (max-width: 719px) {
+@container cc-panel (480px <= width < 720px) {
   .cc-glance:has(> :nth-child(4)) {
     grid-auto-flow: row;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .cc-glance:has(> :nth-child(5)) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  /* Six tracks allow a row of thirds followed by a row of halves. */
+  .cc-glance:has(> :nth-child(5)) { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+  .cc-glance:has(> :nth-child(5)) > * { grid-column: span 2; }
+  .cc-glance:has(> :nth-child(5):last-child) > :nth-child(n + 4) { grid-column: span 3; }
   .cc-glance:has(> :nth-child(4)):not(:has(> :nth-child(5))) > :nth-child(2n + 1) { border-left: 0; }
   .cc-glance:has(> :nth-child(4)):not(:has(> :nth-child(5))) > :nth-child(n + 3) { border-top: 1px solid var(--_cc-border-soft); }
   .cc-glance:has(> :nth-child(5)) > :nth-child(3n + 1) { border-left: 0; }
   .cc-glance:has(> :nth-child(5)) > :nth-child(n + 4) { border-top: 1px solid var(--_cc-border-soft); }
 }
 
-@container cc-panel (max-width: 479px) {
-  .cc-filterbar__search { display: none; }
-  .cc-filterbar__search-toggle { display: inline-flex; }
-  .cc-filterbar.is-search-open .cc-filterbar__search {
-    position: absolute;
-    inset: 6px var(--_cc-panel-pad-x);
-    z-index: 2;
-    display: flex;
-    background: var(--_cc-surface-card);
+@container cc-panel (width < 480px) {
+  .cc-filterbar { padding-block: 8px; gap: 6px; }
+  .cc-filterbar .cc-filterbar__search {
+    flex: 1 1 100%;
+    min-width: 0;
   }
-  .cc-filterbar.is-search-open .cc-search__box,
-  .cc-filterbar.is-search-open .cc-search__input { width: 100%; }
+  .cc-filterbar .cc-filterbar__search .cc-search__box,
+  .cc-filterbar .cc-filterbar__search .cc-search__input { width: 100%; }
+  .cc-filterbar__search:has(~ .cc-filterbar__clear) { padding-right: 60px; }
+  .cc-filterbar__search ~ .cc-filterbar__clear {
+    position: absolute;
+    top: 9px;
+    right: var(--_cc-panel-pad-x);
+    max-width: 58px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
   .cc-entity--row .cc-entity__trend,
   .cc-entity--row .cc-entity__figures { display: none; }
   .cc-glance {
@@ -2855,7 +3130,18 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   }
   .cc-glance > :nth-child(2n + 1) { border-left: 0; }
   .cc-glance > :nth-child(n + 3) { border-top: 1px solid var(--_cc-border-soft); }
-  .cc-glance > :nth-child(n + 5) { display: none; }
+  .cc-glance > :nth-child(2n + 3):last-child {
+    display: flex;
+    grid-row: auto;
+    grid-column: 1 / -1;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: 4px 12px;
+  }
+  .cc-glance > :nth-child(2n + 3):last-child :is(.cc-figure__fig, .cc-figure__foot) { margin-top: 0; }
+  .cc-figure { padding-block: 8px; }
+  .cc-figure__label { letter-spacing: 0.045em; }
+  .cc-figure__foot { margin-top: 3px; }
   .cc-figure__trend { display: none; }
   .cc-reveal { opacity: 1; }
   .cc-menu__fold { display: block; }
@@ -2874,12 +3160,8 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  /* The summary may wrap to two lines here (A3.1), clamped. */
-  .cc-panel-head--v2 .cc-panel-head__summary {
-    max-height: calc(2 * 1.45em);
-    line-height: 1.45;
-  }
-  .cc-panel-head--v2 .cc-panel-head__facts { flex-wrap: wrap; }
+  .cc-panel-head--v2 { padding-block: 9px 8px; gap: 5px 8px; }
+  .cc-panel-head--v2.cc-panel-head--flush { padding-bottom: 4px; }
   .cc-panel > * {
     --_cc-panel-row-h: var(--_cc-density-row);
     --_cc-row-pad-y: 3px;
@@ -2902,6 +3184,54 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
   .cc-search__box { flex: 1 1 100%; }
 }
 
+/* The last two columns of a split can be especially narrow. Keep both
+   halves of a count and let a long comparison or legend use another line. */
+@container cc-panel (250px <= width < 320px) {
+  .cc-figure--hero .cc-figure__value { font-size: min(var(--_cc-fs-hero), 8cqi); }
+  .cc-figure__meter.is-fixed > .cc-ring { max-width: 16px; max-height: 16px; }
+  .cc-figure__delta, .cc-barcode-legend__item { white-space: normal; }
+  .cc-figure__foot-text[title] { -webkit-line-clamp: 4; }
+}
+@container cc-panel (width < 250px) {
+  .cc-glance { grid-template-columns: minmax(0, 1fr); }
+  .cc-glance > .cc-figure:nth-child(n + 2) { border-left: none; border-top: 1px solid var(--_cc-border-soft); }
+  .cc-glance > .cc-figure {
+    display: flex;
+    grid-row: auto;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: 4px 12px;
+  }
+  .cc-glance > .cc-figure :is(.cc-figure__fig, .cc-figure__foot) { margin-top: 0; }
+}
+
+/* The summary gets the full width under the heading. A refresh and
+   overflow menu can share the title row even on a phone. */
+@container cc-panel (width < 480px) {
+  .cc-panel-head--v2:not(:has(.cc-panel-head__lead)) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    row-gap: 2px;
+  }
+  .cc-panel-head--v2:not(:has(.cc-panel-head__lead)) .cc-panel-head__text { display: contents; }
+  .cc-panel-head--v2 .cc-panel-head__title { grid-column: 1; }
+  .cc-panel-head--v2 .cc-panel-head__sub { grid-column: 1 / -1; margin-top: 0; }
+  .cc-panel-head--v2:not(:has(.cc-panel-head__lead)) .cc-panel-head__actions {
+    grid-area: 1 / 2;
+    justify-content: flex-end;
+    max-width: calc(100cqw - 150px);
+  }
+}
+
+/* Leave room for an extra action beside an icon-only switch. */
+@container cc-panel (max-width: 359px) {
+  .cc-panel-head--v2:has(.cc-panel-head__view) .cc-panel-head__actions {
+    max-width: calc(100cqw - 112px);
+  }
+  .cc-panel-head__view { margin-right: 0; }
+}
+
 @container cc-panel (max-width: 359px) {
   .cc-kv { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
   .cc-kv dd { margin-bottom: 6px; }
@@ -2910,13 +3240,14 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
 /* ── Motion ────────────────────────────────────────────────────── */
 
 @media (prefers-reduced-motion: reduce) {
-  .cc-dot.is-live,
+  .cc-dot.is-live::after,
+  .cc-mark[data-tone="live"]::after,
+  .cc-agent__avatar.is-live::after { display: none; }
   .cc-skeleton__row { animation: none; }
   .cc-popover,
   .cc-status-toast { animation: cc-fade-in 120ms linear; }
   .cc-panel-head__progress::before { animation: none; width: 50%; }
-  .cc-skeleton__art,
-  .cc-agent__avatar.is-live { animation: none; }
+  .cc-skeleton__art { animation: none; }
   .cc-drawer-layout__drawer { animation-name: cc-fade-in; }
   .cc-enter-live { animation: cc-fade-in 120ms linear, cc-live-rule 1.2s ease-out; }
   .cc-mark[data-tone="live"]:not(.cc-chip__mark),
@@ -2925,17 +3256,180 @@ button.cc-figure:focus-visible { outline: 2px solid var(--_cc-focus-ring); outli
     box-shadow: 0 0 0 1.5px var(--_cc-surface-card), 0 0 0 2.5px var(--_cc-viz-live);
   }
 }
-.reduced-motion .cc-dot.is-live,
+.reduced-motion .cc-dot.is-live::after,
+.reduced-motion .cc-mark[data-tone="live"]::after,
+.reduced-motion .cc-agent__avatar.is-live::after { display: none; }
 .reduced-motion .cc-skeleton__row { animation: none; }
 .reduced-motion .cc-popover,
 .reduced-motion .cc-status-toast { animation: cc-fade-in 120ms linear; }
 .reduced-motion .cc-panel-head__progress::before { animation: none; width: 50%; }
-.reduced-motion .cc-skeleton__art,
-.reduced-motion .cc-agent__avatar.is-live { animation: none; }
+.reduced-motion .cc-skeleton__art { animation: none; }
 .reduced-motion .cc-drawer-layout__drawer { animation-name: cc-fade-in; }
 .reduced-motion .cc-enter-live { animation: cc-fade-in 120ms linear, cc-live-rule 1.2s ease-out; }
 .reduced-motion .cc-mark[data-tone="live"]:not(.cc-chip__mark),
 .reduced-motion .cc-dot.is-live {
   animation: none;
   box-shadow: 0 0 0 1.5px var(--_cc-surface-card), 0 0 0 2.5px var(--_cc-viz-live);
+}
+
+/* Forced colors remove box shadows and replace background fills. Keep
+   selection distinct from the solid keyboard focus ring. */
+@media (forced-colors: active) {
+  .cc-theme-scope :is(button[aria-pressed="true"], [aria-checked="true"],
+    [role="tab"][aria-selected="true"]) {
+    text-decoration: underline 2px;
+    text-underline-offset: 3px;
+  }
+  .cc-theme-scope :is([role="option"][aria-selected="true"], .is-selected,
+    button[aria-pressed="true"]) {
+    outline: 1px dashed CanvasText;
+    outline-offset: -2px;
+  }
+  .cc-theme-scope :is(button, input, select, textarea, a, summary, [tabindex]):focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: -2px !important;
+  }
+
+  /* Preserve the filled/outlined/triangular/diamond status shapes. */
+  .cc-theme-scope :is(.cc-mark, .cc-dot, .cc-transport-status__dot) {
+    forced-color-adjust: none;
+    background: CanvasText;
+    box-shadow: none;
+  }
+  .cc-theme-scope :is(.cc-mark, .cc-dot):is([data-tone="neutral"], [data-tone="locked"]) {
+    background: Canvas;
+    border: 1.5px solid CanvasText;
+  }
+  .cc-theme-scope :is(.cc-mark, .cc-dot):is([data-tone="live"], .is-live) {
+    background: LinkText;
+  }
+}
+
+/* Searchable filters share a virtual list. */
+.cc-search-picker.cc-popover {
+  white-space: normal;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  font-size: 13px;
+}
+.cc-search-picker :is(.cc-search, .cc-search__box, .cc-search__input) {
+  flex: none;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.cc-search-picker__caption { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cc-search-picker__choices {
+  overflow-y: auto;
+  overflow-anchor: none;
+  min-height: 44px;
+  max-height: min(36dvh, 286px);
+  overscroll-behavior: contain;
+  scroll-padding: 4px;
+}
+.cc-search-picker__choices [role="option"] {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 44px;
+  padding: 4px 8px;
+  border-radius: var(--_cc-radius-sm);
+  box-sizing: border-box;
+  line-height: 1.35;
+  cursor: pointer;
+}
+.cc-search-picker__choices [role="option"] > span {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.cc-search-picker__choices small, .cc-search-picker__count {
+  color: var(--_cc-foreground-meta);
+  font-size: 11px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.cc-search-picker__choices span small { display: block; }
+.cc-search-picker__choices svg { width: 16px; height: 16px; color: var(--_cc-member-accent); }
+.cc-search-picker__choices [role="option"]:hover { background: var(--_cc-surface-hover); }
+.cc-search-picker__choices [role="option"].is-active {
+  background: var(--_cc-surface-soft);
+  box-shadow: inset 2px 0 var(--_cc-member-accent);
+}
+.cc-search-picker__count {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 6px 0;
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.cc-search-picker__count > span { flex: 1; min-width: 0; }
+.cc-search-picker__choices[aria-multiselectable] [aria-selected="true"] > span { color: var(--_cc-accent-ink); }
+@media (forced-colors: active) {
+  .cc-search-picker__choices [role="option"].is-active { outline: 2px solid Highlight; outline-offset: -2px; }
+}
+
+/* Paging through a live collection. */
+.cc-pages, .cc-pages__range label { display: flex; align-items: center; }
+.cc-pages__range label svg { width: 14px; height: 14px; }
+.cc-pages { gap: 2px; }
+.cc-pages > button:first-child svg { transform: rotate(90deg); }
+.cc-pages > button:last-child svg { transform: rotate(-90deg); }
+.cc-pages > button[aria-disabled=true] { opacity: 0.4; cursor: default; }
+.cc-pages__range {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--_cc-foreground-muted);
+  white-space: nowrap;
+}
+.cc-pages__range label {
+  gap: 3px;
+  min-height: 28px;
+  position: relative;
+  padding: 0 5px;
+  border-radius: var(--_cc-radius-sm);
+}
+.cc-pages__range label:hover { background: var(--_cc-surface-hover); }
+.cc-pages__range label:focus-within { outline: 2px solid var(--_cc-focus-ring); }
+.cc-pages__range select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+  font-size: 16px;
+}
+
+/* Search and page only the list below this bar. In short panes the bar
+   scrolls away with the list, leaving room to read a complete card. */
+.record-pages { min-width: 0; }
+.record-pages .record-pages__filters {
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  padding-block: 8px;
+  background: var(--_cc-surface-card);
+}
+.record-pages__filters .cc-filterbar__search {
+  flex: 1 1 126px;
+  min-width: 0;
+  max-width: 352px;
+}
+.record-pages__filters :is(.cc-search__box, .cc-search__input) { width: 100%; }
+.record-pages__filters :is(.cc-pages, .record-pages__count) { margin-left: auto; }
+.record-pages__count {
+  color: var(--_cc-foreground-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+@container cc-pane (min-height: 520px) and (min-width: 360px) {
+  .record-pages .record-pages__filters { position: sticky; top: 0; z-index: 3; }
+  .record-pages__filters ~ * :is(button, summary, a, [tabindex], input) { scroll-margin-block-start: 52px; }
+}
+@container cc-panel (max-width: 439px) {
+  .record-pages__filters .cc-search__key { display: none; }
+  .record-pages__filters .cc-search__input:placeholder-shown { padding-right: 4px; }
 }

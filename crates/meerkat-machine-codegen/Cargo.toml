@@ -19,8 +19,8 @@ exclude = [
     "tests/render_contracts.rs",
     # compares the generated alphabets with meerkat-runtime's and meerkat-mob's catalogs
     "tests/runtime_alphabet_parity.rs",
-    # compares production schemas of meerkat-runtime, meerkat-mob, meerkat-schedule and
-    # meerkat-workgraph and embeds meerkat-machine-kernels' generated sources
+    # compares production schemas of meerkat-runtime, meerkat-mob, meerkat-files,
+    # meerkat-schedule and meerkat-workgraph and embeds generated kernel sources
     "tests/runtime_schema_parity.rs",
 ]
 
@@ -37,6 +37,7 @@ thiserror = { workspace = true }
 # changed-crate pre-push gate) fails inside an untouched dependency.
 meerkat-runtime = { path = "../meerkat-runtime", features = ["sqlite-store"] }
 meerkat-mob = { path = "../meerkat-mob" }
+meerkat-files = { path = "../meerkat-files", features = ["machine-schema-exports"] }
 meerkat-schedule = { path = "../meerkat-schedule", features = ["machine-schema-exports"] }
 meerkat-workgraph = { path = "../meerkat-workgraph", features = ["machine-schema-exports"] }
 

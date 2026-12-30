@@ -499,6 +499,7 @@ export function normalizeConsoleTopologyQuery(
       wired_to: Array.from(actualPeers.get(identity) || []).sort(),
       labels: { ...(fallback?.labels || {}), ...(agent?.labels || {}), ...(node.labels || {}) },
       group: fallback?.group || agent?.group,
+      presentation_group: agent?.presentation_group ?? fallback?.presentation_group,
       subgroup: fallback?.subgroup || agent?.subgroup,
       addressable: fallback?.addressable ?? agent?.addressable,
     };

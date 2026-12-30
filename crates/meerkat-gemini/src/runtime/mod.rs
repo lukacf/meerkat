@@ -368,6 +368,24 @@ struct CopilotGeminiRouteTarget {
     supports_image_tool_results: bool,
 }
 
+/// A native-only catalog row cannot establish availability while the
+/// account list is missing. A listed model uses its account endpoint.
+#[cfg(all(feature = "copilot", not(target_arch = "wasm32")))]
+fn optimistic_gemini_endpoint(
+    model: &str,
+) -> Result<meerkat_copilot::CopilotEndpoint, ProviderClientError> {
+    if meerkat_models::capabilities_for(Provider::Gemini, model)
+        .is_some_and(|row| !row.covers_google_backend(GoogleBackendKind::Copilot))
+    {
+        return Err(ProviderClientError::ClientInit(format!(
+            "Copilot must list Gemini model '{model}' before it can be used"
+        )));
+    }
+    meerkat_copilot::CopilotEndpoint::optimistic_for_provider(Provider::Gemini).ok_or_else(|| {
+        ProviderClientError::ClientInit("Copilot has no optimistic Gemini route".to_string())
+    })
+}
+
 /// The client that serves a Gemini model's GitHub Copilot route: the shared
 /// Chat Completions client behind the Gemini adapter. `wire_model` is the id
 /// the account lists the model under; it is the spec's model, the one the
@@ -428,6 +446,12 @@ impl GeminiCopilotChatClient {
             (tag.google_search.is_some(), "google_search"),
             (tag.candidate_count.is_some(), "candidate_count"),
             (tag.cached_content_name.is_some(), "cached_content_name"),
+            // The request-local level names a level this route's effort
+            // field cannot carry; it is never resolved for this route.
+            (
+                tag.resolved_thinking_level.is_some(),
+                "resolved_thinking_level",
+            ),
         ]
         .into_iter()
         .find_map(|(present, field)| present.then_some(field));
@@ -1512,14 +1536,7 @@ impl ProviderRuntime for GoogleProviderRuntime {
                     let endpoint = match route.access {
                         meerkat_copilot::CopilotModelAccess::Available { endpoint } => endpoint,
                         meerkat_copilot::CopilotModelAccess::Unknown => {
-                            meerkat_copilot::CopilotEndpoint::optimistic_for_provider(
-                                Provider::Gemini,
-                            )
-                            .ok_or_else(|| {
-                                ProviderClientError::ClientInit(
-                                    "Copilot has no optimistic Gemini route".to_string(),
-                                )
-                            })?
+                            optimistic_gemini_endpoint(&model)?
                         }
                         meerkat_copilot::CopilotModelAccess::Unavailable => {
                             return Err(ProviderClientError::ClientInit(
@@ -1677,6 +1694,18 @@ mod copilot_wire_model_tests {
     use meerkat_llm_core::{LlmClient, LlmError, LlmRequest, LlmStream};
 
     use super::{CopilotGeminiRouteTarget, copilot_gemini_route_client};
+
+    #[test]
+    fn an_unavailable_account_list_does_not_admit_helium() {
+        assert!(matches!(
+            super::optimistic_gemini_endpoint("gemini-helium"),
+            Err(ProviderClientError::ClientInit(message)) if message.contains("gemini-helium")
+        ));
+        assert_eq!(
+            super::optimistic_gemini_endpoint("gemini-4-hydrogen").expect("unchanged fallback"),
+            meerkat_copilot::CopilotEndpoint::ChatCompletions
+        );
+    }
 
     /// Stands in for the shared Chat Completions client: records the model
     /// of every request it is asked to stream.
@@ -2717,6 +2746,48 @@ mod tests {
             };
             assert_eq!(tag.reasoning_effort, Some(effort), "{level:?}");
             assert_eq!(tag.supports_reasoning_override, Some(true), "{level:?}");
+        }
+    }
+
+    /// The Gemini tag's request-local level names a level the Chat
+    /// Completions effort field of this route cannot carry. It is never
+    /// resolved for the route, so a copy that carries it is refused typed,
+    /// with or without a thinking level beside it, and nothing is handed to
+    /// the Chat Completions client.
+    #[cfg(all(feature = "copilot", not(target_arch = "wasm32")))]
+    #[test]
+    fn the_request_local_thinking_level_is_refused_on_copilot() {
+        use meerkat_core::lifecycle::run_primitive::{
+            GeminiProviderTag, GeminiResolvedThinkingLevel, GeminiThinkingLevel, ProviderTag,
+        };
+
+        for thinking_level in [None, Some(GeminiThinkingLevel::High)] {
+            let seen = Arc::new(Mutex::new(None));
+            let client = GeminiCopilotChatClient {
+                inner: Arc::new(CapturingCopilotChatClient {
+                    diagnostic_calls: Arc::default(),
+                    source_refreshes: Arc::default(),
+                    seen_provider_params: Arc::clone(&seen),
+                }),
+            };
+            let mut request = meerkat_llm_core::LlmRequest::new("gemini-test", Vec::new());
+            request.provider_params = Some(ProviderTag::Gemini(GeminiProviderTag {
+                thinking_level,
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                ..Default::default()
+            }));
+            match client.request_pressure(&request) {
+                Err(meerkat_llm_core::LlmError::InvalidRequest { message }) => assert!(
+                    message.contains("resolved_thinking_level"),
+                    "{thinking_level:?}: {message}"
+                ),
+                Err(other) => panic!("{thinking_level:?}: expected a typed refusal, got {other}"),
+                Ok(_) => panic!("{thinking_level:?}: the request must be refused"),
+            }
+            assert!(
+                seen.lock().expect("capture lock").is_none(),
+                "{thinking_level:?}: nothing reaches the Chat Completions client"
+            );
         }
     }
 

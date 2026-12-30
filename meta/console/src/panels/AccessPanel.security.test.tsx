@@ -307,6 +307,28 @@ describe("group member access inspection", () => {
     expect(input.onSaveGroup).not.toHaveBeenCalled();
   });
 
+  it("focuses Cancel and never applies an old confirmation to a different owner or revision", () => {
+    const input = props();
+    const view = render(<AccessPanel {...input} />);
+    const open = screen.getByTestId("access-toggle-enabled");
+    open.focus();
+    fireEvent.click(open);
+    const dialog = screen.getByRole("alertdialog", { name: "Disable enforcement" });
+    expect(document.activeElement).toBe(screen.getByTestId("access-confirm-cancel"));
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(document.activeElement).toBe(open);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    for (const change of [{ revision: 2 }, { owner_instance: "new" }, { subject: "another" }, { can_administer: false }]) {
+      view.rerender(<AccessPanel {...input} />);
+      fireEvent.click(screen.getByTestId("access-toggle-enabled"));
+      expect(screen.queryByRole("alertdialog")).not.toBeNull();
+      view.rerender(<AccessPanel {...input} status={{ ...input.status, ...change }} />);
+      expect(screen.queryByRole("alertdialog")).toBeNull();
+    }
+    expect(input.onSetEnabled).not.toHaveBeenCalled();
+  });
+
   it("does not switch the preview subject while a policy save is pending", async () => {
     const input = props();
     let finish!: (value: boolean) => void;
@@ -314,6 +336,7 @@ describe("group member access inspection", () => {
     const config = { ...input.config, groups: { operations: { members: [subject] } } };
     render(<AccessPanel {...input} config={config} />);
     fireEvent.click(screen.getByTestId("access-toggle-enabled"));
+    fireEvent.click(screen.getByTestId("access-confirm-apply"));
     fireEvent.click(screen.getByTestId("access-tab:groups"));
     const inspect = screen.queryByRole("button", { name: `Inspect access for ${subject}` });
     if (inspect) {
@@ -432,7 +455,6 @@ describe("checked access edits", () => {
   // none; a group delete that a rule still needs is worded from the delete's
   // side, with the owner's detail naming the rule.
   it("words a refused delete or enforcement change without a draft, and a refused group delete from its own side", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     const input = props();
     const config = {
       ...input.config,
@@ -446,20 +468,23 @@ describe("checked access edits", () => {
 
     let view = render(<AccessPanel {...input} config={config} />);
     fireEvent.click(screen.getByTestId("access-tab:groups"));
-    await act(async () => { fireEvent.click(screen.getByTestId("access-group-delete:ops")); });
+    fireEvent.click(screen.getByTestId("access-group-delete:ops"));
+    await act(async () => { fireEvent.click(screen.getByTestId("access-confirm-apply")); });
     expect(input.onDeleteGroup).toHaveBeenCalledTimes(1);
     expect(notice()).toBe('Changes were not saved. The group is still used by a rule (access rule ops-senders: unknown group "ops").');
     view.unmount();
 
     view = render(<AccessPanel {...input} config={config} />);
     fireEvent.click(screen.getByTestId("access-tab:rules"));
-    await act(async () => { fireEvent.click(screen.getByTestId("access-rule-delete:ops-senders")); });
+    fireEvent.click(screen.getByTestId("access-rule-delete:ops-senders"));
+    await act(async () => { fireEvent.click(screen.getByTestId("access-confirm-apply")); });
     expect(input.onDeleteRule).toHaveBeenCalledTimes(1);
     expect(notice()).toBe("Changes were not saved. Refresh Console access before trying again.");
     view.unmount();
 
     render(<AccessPanel {...input} config={config} />);
-    await act(async () => { fireEvent.click(screen.getByTestId("access-toggle-enabled")); });
+    fireEvent.click(screen.getByTestId("access-toggle-enabled"));
+    await act(async () => { fireEvent.click(screen.getByTestId("access-confirm-apply")); });
     expect(input.onSetEnabled).toHaveBeenCalledTimes(1);
     expect(notice()).toBe("Changes were not saved. Checked access saves are unavailable.");
   });
@@ -577,11 +602,12 @@ describe("plain words", () => {
     // The operator's own selector text stays as written.
     expect(Array.from(card.querySelectorAll(".cc-chip"), (chip) => chip.textContent).includes("org=payments")).toBe(true);
 
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     fireEvent.click(screen.getByTestId("access-rule-delete:deny-lifecycle-outside-ops"));
-    expect(confirm.mock.calls[0]?.[0]).toBe(
+    expect(screen.getByRole("alertdialog").querySelector("p")?.textContent).toBe(
       "Delete this unnamed rule (ID deny-lifecycle-outside-ops)? Access it grants (or denies) stops immediately.",
     );
+    fireEvent.click(screen.getByTestId("access-confirm-cancel"));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(input.onDeleteRule).not.toHaveBeenCalled();
   });
 
@@ -593,9 +619,8 @@ describe("plain words", () => {
     const card = screen.getByTestId("access-rule:ops-view-all");
     expect(card.querySelector("h3")?.textContent).toBe("Ops can see every agent");
     expect(card.querySelector(".access-panel__rule-id")?.textContent?.includes("ops-view-all")).toBe(true);
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     fireEvent.click(screen.getByTestId("access-rule-delete:ops-view-all"));
-    expect(confirm.mock.calls[0]?.[0]).toBe(
+    expect(screen.getByRole("alertdialog").querySelector("p")?.textContent).toBe(
       'Delete the rule "Ops can see every agent" (ID ops-view-all)? Access it grants (or denies) stops immediately.',
     );
   });

@@ -16,9 +16,9 @@ Pushes, dispatches and an empty or unreadable diff run every lane, so main's
 run always covers every job. A pull request runs only the lanes its changed
 files reach and do not leave to the push:
 
-- docs, top-level markdown, the non-CI workflows (release.yml aside, see
-  AREA_FILES) and the files only fmt-lint and audit read (see `skippable`)
-  reach no lane;
+- docs except the contracts under docs/rct/ and the Console MCP guide,
+  top-level markdown, the non-CI workflows (release.yml aside, see AREA_FILES)
+  and the files only fmt-lint and audit read (see `skippable`) reach no lane;
 - the classifier and its test reach every lane;
 - the other top-level scripts reach the console lane, whose fixture test greps
   every script for port reservations;
@@ -64,6 +64,9 @@ root files the jobs that build Rust run (MONOREPO_JOB_FILES) and the release
 candidate declaration (MONOREPO_CANDIDATE_FILE) reach every
 lane. No other path is Meta's: a pull request or push none of whose paths is
 Meta's needs no lane and prints `meta=false`, and the workflow exits early.
+So does a pull request whose only changed path is the candidate declaration:
+the push of its merge runs every lane on the merged tree, and the pull
+request's copy of them would hold runners and decide nothing.
 Every other run prints `meta=true` and its lanes as above, a push every lane.
 Core's crates are not Meta's paths here: the root CI's downstream rows
 type-check Meta against a Core change, and Meta's suites run on the next
@@ -170,6 +173,9 @@ AREAS = (
 # Single files -> the lanes a change to them can reach. They take precedence
 # over the rules for their directory.
 AREA_FILES = {
+    # The Console contract test and the Python SDK's real-gateway test
+    # both compare MCP tools and permissions with the guide's inventory.
+    "docs/guides/console-mcp.mdx": frozenset({"console", "python"}),
     # test-python runs `make test-python`, and the flow editor's source
     # contract test (test:controller) reads its targets.
     "Makefile": frozenset({"python", "flow_editor"}),
@@ -239,7 +245,7 @@ FEATURE_PATHS = {
 # crates/ file a console, flow editor or SDK test reads, runs the same lanes.
 LANE_INPUTS = (
     # The bundles the backends embed and the browser lanes serve.
-    ("crates/meerkat-meta/console-dist/", {"console"}),
+    ("crates/meerkat-meta/console-dist/", {"console", "voice"}),
     ("crates/meerkat-meta/flow-editor-dist/", {"flow_editor"}),
     # The console backends, and the HTTP console and aggregator they serve.
     ("crates/meerkat-meta/examples/", {"console"}),
@@ -260,8 +266,11 @@ LANE_INPUTS = (
     # vocabularies with the SDK's and name the module's directory, the
     # console's tests read its refusal kinds and the family's RPC methods.
     ("crates/meerkat-meta/src/identity_creation/", {"python"}),
+    ("crates/meerkat-meta/src/identity_first/runtime/launch_preview.rs", {"python"}),
     ("crates/meerkat-meta/src/identity_creation/refusal.rs", {"console"}),
     ("crates/meerkat-meta/src/rpc/identity_methods.rs", {"console"}),
+    # Console and Python SDK contract tests read the correction wire enums.
+    ("crates/meerkat-meta/src/ask_user/decide_field.rs", {"console", "python"}),
     # Other sources the console and flow editor contract tests read.
     ("crates/meerkat-meta/src/mcp_apps_sandbox.rs", {"console"}),
     ("crates/meerkat-meta/src/rpc/mob_addressing.rs", {"console"}),
@@ -271,7 +280,7 @@ LANE_INPUTS = (
     ("crates/meerkat-meta/src/unified_runtime/http.rs", {"flow_editor"}),
     # Data the inputs above or feature-gated code embed or load, and the
     # fixtures the console's voice session tests and the Python SDK tests read.
-    ("crates/meerkat-meta/assets/release-targets.json", {"console"}),
+    ("crates/meerkat-meta/assets/release-targets.json", {"console", "voice"}),
     ("crates/meerkat-meta/src/adaptive_layer_decision.schema.json", {"flow_editor"}),
     ("crates/meerkat-meta/tests/fixtures/console_voice_v1.json", {"console"}),
     # The member reference cases the console core package's test parses
@@ -285,7 +294,7 @@ LANE_INPUTS = (
     ("crates/meerkat-meta/src/console_aggregator/types.rs", {"console"}),
     ("crates/meerkat-meta/src/console_audit.rs", {"console"}),
     ("crates/meerkat-meta/tests/fixtures/application_tool_policies_init_params.json", {"python"}),
-    ("crates/meerkat-meta/tests/fixtures/live_contracts_v1.json", {"python"}),
+    ("crates/meerkat-meta/tests/fixtures/live_contracts_v1.json", {"python", "voice"}),
     # The member release contract: the gateway rows and both SDK suites
     # assert its request and answer shapes (the TypeScript suite runs on
     # every pull request).
@@ -335,6 +344,7 @@ MONOREPO_JOB_FILES = frozenset({
     "scripts/ci-resource-readings.sh",
     ".github/actions/setup-rust-ci/action.yml",
     ".github/actions/setup-sccache-ci/action.yml",
+    ".github/actions/setup-tlc-ci/action.yml",
     ".github/actions/setup-mold-ci/action.yml",
     ".github/actions/setup-cargo-tool-ci/action.yml",
 })
@@ -349,6 +359,8 @@ MONOREPO_READ_FILES = frozenset({".github/workflows/meta-release.yml", "MODULE.b
 # (one of the two paths in meta-ci.yml's and ci.yml's trigger filters). A
 # Meta release requires a green Meta CI run with meta-checks at its commit,
 # so the declaration reaches Meta with every lane, marked like the job files.
+# The one exception is a pull request that changes nothing else
+# (declares_only_a_candidate): that commit's run is the push of its merge.
 MONOREPO_CANDIDATE_FILE = "ci/release-candidate"
 
 
@@ -473,16 +485,27 @@ def needs_full_run(event: str, paths: list[str],
     return needed_lanes(event, paths, read) == EVERY_LANE
 
 
+def declares_only_a_candidate(event: str, paths: list[str]) -> bool:
+    """A pull request whose one changed path is the release candidate
+    declaration. The push of its merge runs every lane on the merged tree,
+    which is the run a release reads; the pull request's copy of those lanes
+    would hold runners for its whole length and decide nothing."""
+    return event == "pull_request" and set(paths) == {MONOREPO_CANDIDATE_FILE}
+
+
 def monorepo_classify(event: str, paths: list[str],
                       read: Callable[[str], str | None] = read_changed_file
                       ) -> tuple[bool, frozenset, frozenset]:
     """(whether the run reaches Meta, the lanes it needs, the lanes a pull
     request leaves to the push) for monorepo paths. A pull request or push
-    none of whose paths is Meta's needs nothing; any other is classified on
+    none of whose paths is Meta's needs nothing, and neither does a pull
+    request that only declares a candidate; any other is classified on
     its paths' Meta names, a push with every lane. Other events and an empty
     or unreadable diff run every lane."""
     if event not in ("pull_request", "push") or not paths:
         return True, EVERY_LANE, frozenset()
+    if declares_only_a_candidate(event, paths):
+        return False, frozenset(), frozenset()
     names = [name for name in map(meta_path, paths) if name is not None]
     if not names:
         return False, frozenset(), frozenset()
@@ -530,6 +553,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         meta, (lanes, deferred) = True, classify(args.event, paths)
         names = list(paths)
+    if args.monorepo and declares_only_a_candidate(args.event, paths):
+        print(f"no lane: a pull request that changes {MONOREPO_CANDIDATE_FILE} alone; "
+              "the push of its merge runs every lane")
+        names = []
     for path, name in zip(paths, names):
         if name is not None:
             reached = path_lanes(name)

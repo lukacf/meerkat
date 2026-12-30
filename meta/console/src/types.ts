@@ -107,6 +107,7 @@ export interface ConsoleAgent extends SidebarWatchFields {
   response_phase?: ResponsePhase;
   wired_to?: string[];
   labels?: Record<string, string>;
+  presentation_group?: string;
   group?: string;
   subgroup?: string;
   addressable?: boolean;
@@ -142,6 +143,7 @@ export interface ConsoleExperienceAgentSnapshotRow extends Partial<IdentityStatu
   response_phase?: ResponsePhase;
   wired_to?: string[];
   labels?: Record<string, string>;
+  presentation_group?: string;
   group?: string;
   subgroup?: string;
   addressable?: boolean;
@@ -307,6 +309,7 @@ export interface ConsoleTopologyNode {
   state?: string;
   wired_to?: string[];
   labels?: Record<string, string>;
+  presentation_group?: string;
   group?: string;
   subgroup?: string;
   addressable?: boolean;
@@ -345,6 +348,8 @@ export interface RuntimeCapabilities {
 }
 
 export interface ConsoleExperience {
+  /** Same-origin file service for the authenticated launch team. */
+  files?: { available: boolean; can_manage: boolean; can_send?: boolean };
   /** Native stores currently registered with a shared console. */
   panel_runtimes?: import("@console-core").ConsoleExperience["panel_runtimes"];
   /** Opaque server-owned runtime and principal scope for browser persistence. */
@@ -587,6 +592,8 @@ export interface MemoryProvenance {
 }
 
 export interface MemoryUsage {
+  /** Present only when this revision has no readable lifetime counters. */
+  status?: "unmeasured" | "unreadable";
   injected_count?: number;
   last_injected_at_ms?: number;
   explicit_recall_count?: number;
@@ -889,7 +896,23 @@ export interface WorkGraphWireCompletionPolicy {
   threshold?: number;
 }
 
+export interface WorkGraphOperational {
+  work_ref?: { realm_id?: string; namespace?: string; item_id?: string };
+  revision?: number;
+  state?: "ready" | "queued" | "executing" | "waiting" | "deferred" | "terminal" | "unknown";
+  claim?: "unclaimed" | "leased" | "expired" | "indefinite";
+  ready?: boolean;
+  waiting_on?: Array<{ kind?: string; item_id?: string; at?: string }>;
+  running?: { mob_id?: string; flow_id?: string; run_id?: string; observed_at?: string };
+  queued?: { mob_id?: string; flow_id?: string; run_id?: string; observed_at?: string };
+  dispositions?: unknown[];
+  display_holder?: WorkGraphWireOwnerKey;
+  progress_at?: string;
+  stale?: boolean;
+}
+
 export interface WorkGraphWireItem {
+  operational?: WorkGraphOperational;
   id?: string;
   realm_id?: string;
   namespace?: string;
@@ -906,13 +929,15 @@ export interface WorkGraphWireItem {
   due_at?: string;
   /** Informational finish-by target; never a readiness gate. */
   finish_by?: string;
+  wait_note?: { reason: string; resume_when: string };
   not_before?: string;
   snoozed_until?: string;
   completion_policy?: WorkGraphWireCompletionPolicy;
-  /// The item's stored machine state. Only `unresolved_blocker_count` is
-  /// read, and only as a cross-check: the server refreshes it when it
-  /// observes readiness, so it can lag the edges (the snapshot's
-  /// `ready_item_ids` and its blocks edges are the current truth).
+  /// The item's stored machine state. The Console reads nothing of it:
+  /// `unresolved_blocker_count` is what the runtime counted when it last
+  /// checked the item (at a claim, or at a host's readiness sweep), so it
+  /// can lag the edges. The snapshot's `ready_item_ids` and its blocks
+  /// edges are the truth at the read.
   machine_state?: { unresolved_blocker_count?: number };
   created_at?: string;
   updated_at?: string;
@@ -921,6 +946,8 @@ export interface WorkGraphWireItem {
 }
 
 export interface WorkGraphWireEdge {
+  realm_id?: string;
+  namespace?: string;
   kind?: string;
   from_id?: string;
   to_id?: string;
@@ -940,6 +967,8 @@ export interface WorkGraphWireBinding {
 }
 
 export interface WorkGraphWireEvent {
+  realm_id?: string;
+  namespace?: string;
   seq?: number;
   item_id?: string;
   kind?: string;
@@ -949,6 +978,9 @@ export interface WorkGraphWireEvent {
 
 /// `meta/workgraph/snapshot` result (WorkGraphSnapshot verbatim).
 export interface WorkGraphSnapshotResult {
+  operational?: boolean;
+  supports_disposition?: boolean;
+  supports_wait_note?: boolean;
   realm_id?: string;
   namespace?: string;
   all_namespaces?: boolean;
@@ -962,10 +994,22 @@ export interface WorkGraphSnapshotResult {
   /// absent only from a runtime that predates them.
   total_items?: number;
   truncated?: boolean;
+  next_cursor?: string;
+  anchor_event_seq?: number;
+  changed_since_anchor?: boolean;
 }
 
+/// `meta/workgraph/events` result: one page of the ledger's events,
+/// ascending from `after_seq`.
 export interface WorkGraphEventsResult {
   events?: WorkGraphWireEvent[];
+  /// Events exist after the last one returned (the page was cut at its
+  /// limit or at the runtime's size budget). Absent from a runtime that
+  /// predates the field, which does not mean the page is complete.
+  truncated?: boolean;
+  /// Where the next page starts: pass back as `after_seq`.
+  next_after_seq?: number;
+  event_high_water_mark?: number;
 }
 
 export interface ConsoleModulesResponse {

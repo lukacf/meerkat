@@ -84,7 +84,8 @@ proves that the CLI preloaded that body into a prompt.
 **Member prompt.** The separate `rkat-rpc` check spawns a member with comms
 enabled. Look for `the mob member it spawned carries the` in the successful
 `RUN` result. The check finds the first Markdown heading from the registered
-`mob-communication` skill body in that member's stored prompt. This does not
+`mob-communication-core` skill body (the text a member that holds no WorkGraph
+tool is given) in that member's stored prompt. This does not
 compare the whole body, test the CLI skill above, or show that a model used
 the instructions.
 

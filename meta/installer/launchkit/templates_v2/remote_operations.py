@@ -28,6 +28,18 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parent
 START_TIMEOUT = 240
+# The supervisor starts the application with STARTUP_STEPS_VARIABLE set, and
+# the application then reports its startup steps on the readiness pipe. An
+# application that reports none has START_TIMEOUT. Each step starts the wait
+# again: at most STARTUP_STEP_SILENCE without one and at most
+# STARTUP_STEPS_TIMEOUT for a whole start, with no silence limit while the
+# agent runtime itself starts. A step can only renew the wait; readiness is
+# the readiness line alone. These are the limits of the host's own worker.
+STARTUP_STEPS_VARIABLE = 'MOBKIT_LAUNCH_READY_STEPS'
+STARTUP_STEP_SILENCE = START_TIMEOUT
+STARTUP_STEPS_TIMEOUT = 1200
+MAX_STARTUP_STEP_BYTES = 1024
+MAX_STARTUP_STEPS = 4096
 # The compiler fills this from the host's shutdown budget: margins around the
 # gateway shutdown horizon the application reports at readiness, and the
 # horizon assumed when it reports none. They are bounded grace/reap
@@ -666,8 +678,23 @@ class Operations:
         return values
 
     def status(self):
+        return self.observe()[0]
+
+    def observe(self):
+        """The status, and the unit's main process as its manager shows it, or None when it runs none.
+
+        With the process comes what its own health record says of it on the
+        current source: until the Console confirms its readiness, its record
+        of the last startup step it followed. That is None when the record
+        says nothing of this process or could not be read this once: the
+        record is replaced as it is written, and a read that meets the
+        replacement is refused. Whether the process is there is the manager's
+        word alone. The status shows the step's sentence and count while the
+        unit is not ready, and a start command renews its own wait by the
+        record.
+        """
         if not self.path.exists():
-            return {'status': 'not-installed', 'ready': False, 'scope': 'native-bootstrap-and-console'}
+            return {'status': 'not-installed', 'ready': False, 'scope': 'native-bootstrap-and-console'}, None
         receipt = self.load(require_source=False, allow_legacy_directory=True)
         observed = self.inspect(receipt)
         result = {'status': observed.get('ActiveState', 'unknown'), 'substate': observed.get('SubState'),
@@ -676,23 +703,31 @@ class Operations:
             'scope': 'native-bootstrap-and-console', 'source_digest': receipt['source_digest'],
             'custom_interfaces_verified': False, 'external_workflows_verified': False}
         try:
+            pid = int(observed.get('MainPID', '0'))
+        except ValueError:
+            pid = 0
+        supervisor = {'pid': pid, 'startup': None} if observed.get('ActiveState') == 'active' and pid > 0 else None
+        try:
             result['source_current'] = source_digest(self.root) == receipt['source_digest']
         except (OSError, ValueError):
             result['source_current'] = False
-        if not result['source_current']:
-            return result
+        if not result['source_current'] or supervisor is None:
+            return result, supervisor
         try:
             health = json.loads(ordinary(self.health_path, private=True, maximum=MAX_READY))
-            pid = int(observed.get('MainPID', '0'))
-            if (observed.get('ActiveState') != 'active' or pid <= 0
-                    or health.get('supervisor_pid') != pid or health.get('source_digest') != receipt['source_digest']
-                    or health.get('ready') is not True or not 0 <= time.time() - health.get('observed_at', 0) <= 15):
-                return result
+            if health.get('supervisor_pid') != pid or health.get('source_digest') != receipt['source_digest']:
+                return result, supervisor
+            startup = startup_record(health.get('startup'))
+            supervisor = {'pid': pid, 'startup': startup}
+            if health.get('ready') is not True or not 0 <= time.time() - health.get('observed_at', 0) <= 15:
+                if startup is not None:
+                    result['startup'] = {'steps': startup['steps'], 'step': startup['step']}
+                return result, supervisor
             if console_healthy(self.root, self.spec, health['console_url']):
                 result.update(status='running', ready=True, console_url=health['console_url'], bootstrap=health['bootstrap'])
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             pass
-        return result
+        return result, supervisor
 
     def checks(self):
         command([str(self.root / '.venv/bin/python'), 'app.py', '--doctor'], root=self.root, timeout=180)
@@ -703,7 +738,19 @@ class Operations:
         if any(item['tools'].get('mcp') or item['tools'].get('knowledge') for item in self.spec['classes']):
             command([str(self.root / '.venv/bin/python'), 'app.py', '--connections-check'], root=self.root, timeout=180)
 
-    def start(self, *, restart=False):
+    def start(self, *, restart=False, progress=None):
+        """Start the owned unit and wait for its verified readiness.
+
+        ``progress`` is called with the sentence of each startup step the
+        unit's supervisor follows. Those steps renew this wait as they renew
+        the supervisor's own: STARTUP_STEP_SILENCE without one, the whole
+        start's limit while the agent runtime starts, STARTUP_STEPS_TIMEOUT in
+        all. The first supervisor that reports a step is the one followed;
+        once its manager runs it no more without readiness the wait is the
+        one a start without steps has, so a unit that fails and is started
+        again by its manager does not hold this command. A look that cannot
+        read the supervisor's record says nothing of it and ends nothing.
+        """
         # Verify an existing receipt before executing checks or touching a unit.
         if self.path.exists() or self.path.is_symlink():
             self.load()
@@ -713,15 +760,36 @@ class Operations:
         self.manager(['enable', Path(receipt['unit_path']).name])
         self.manager(['restart' if restart else 'start', Path(receipt['unit_path']).name],
                      **({'timeout': service_command_timeouts(receipt)[1]} if restart else {}))
-        deadline = time.monotonic() + START_TIMEOUT + 10
+        unfollowed = time.monotonic() + START_TIMEOUT + 10
+        limit = time.monotonic() + STARTUP_STEPS_TIMEOUT + 10
+        # `followed` is the pid of the first supervisor that reported a step,
+        # `record` the last record of it this command acted on.
+        deadline, followed, record = unfollowed, None, None
         while time.monotonic() < deadline:
-            result = self.status()
+            result, supervisor = self.observe()
             if result['ready']:
                 return result
             if result['status'] == 'failed':
                 raise DestinationError('The owned service failed. Private settings and native state are preserved; use status and restart after fixing prerequisites.')
+            startup = None if supervisor is None else supervisor['startup']
+            if followed is None and startup is not None:
+                followed = supervisor['pid']
+            if followed is not None:
+                if supervisor is None or supervisor['pid'] != followed:
+                    # Its manager runs it no more: it ended without readiness,
+                    # and the wait is the one a start without steps has.
+                    deadline = unfollowed
+                elif startup is not None and startup != record:
+                    if progress is not None and (record is None or record['steps'] != startup['steps']):
+                        progress(startup['step'])
+                    record = startup
+                    deadline = max(unfollowed, limit if startup['waiting'] == 'runtime'
+                                   else min(time.monotonic() + STARTUP_STEP_SILENCE + 10, limit))
+                # A look that read nothing of it, or nothing new, is no news:
+                # the wait stays as its last record left it.
             time.sleep(1)
-        raise DestinationError('The service has not reported verified native readiness. Its owned unit remains available for status or stop.')
+        raise DestinationError('The service has not reported verified native readiness. Its owned unit remains available for status or stop.'
+                               + ('' if record is None else ' Its last reported startup step: ' + record['step']))
 
     def stop(self, *, remove=False):
         receipt = self.load(require_source=False, allow_legacy_directory=True)
@@ -798,6 +866,89 @@ def console_healthy(root, spec, url):
     return {item['identity'] for item in spec['agents']}.issubset(actual)
 
 
+# The startup steps an application may report before readiness, as one line
+# {"progress": {"step": ...}} each. The set is closed: a step outside it, or
+# with members other than the ones named here, is no step. They are the steps
+# and the sentences of the host's own worker.
+STARTUP_CHILD_PHASES = {
+    'entered': 'The application process started.',
+    'custody-observed': 'The application confirmed its installed source.',
+    'sdk-imported': 'The agent runtime library is loaded.',
+    'app-imported': 'Your application code is loaded.',
+    'app-main': 'Your application is starting.',
+}
+STARTUP_PLAIN_STEPS = {
+    'application_loaded': 'Your application definition is loaded.',
+    'runtime_starting': 'Starting the agent runtime.',
+    'runtime_ready': 'The agent runtime is ready.',
+    'application_started': 'Your application started.',
+}
+STARTUP_GATEWAY_PHASES = ('storage', 'owner_publication', 'prepare', 'roster', 'register_owners', 'activate',
+                          'restore', 'schedules', 'serve', 'cleanup')
+# What a supervisor that reported a step is waiting for: the next step, the
+# agent runtime's own start, or the Console after readiness.
+STARTUP_WAITS = ('step', 'runtime', 'console')
+
+
+def startup_step(record, spec, agents):
+    """The sentence for one startup step an application reported, or None.
+
+    ``record`` is the value of ``progress`` in a line of the readiness pipe.
+    The sentence is composed here, from the closed set of steps and from names
+    in the package's own definition: no text an application wrote is shown.
+    ``agents`` is this start's list of the configured identities reported so
+    far, in order; a newly reported one is added to it. None means the record
+    is no step: it is shown nowhere and renews no wait.
+    """
+    if not isinstance(record, dict) or type(record.get('step')) is not str:
+        return None
+    step = record['step']
+    detail = {key: value for key, value in record.items() if key != 'step'}
+    if step in STARTUP_PLAIN_STEPS:
+        return None if detail else STARTUP_PLAIN_STEPS[step]
+    if step == 'child':
+        phase = detail.get('phase')
+        return STARTUP_CHILD_PHASES.get(phase) if set(detail) == {'phase'} and type(phase) is str else None
+    if step == 'gateway_phase':
+        phase = detail.get('phase')
+        if set(detail) != {'phase'} or type(phase) is not str or phase not in STARTUP_GATEWAY_PHASES:
+            return None
+        return f'The agent runtime is in its {phase} phase.'
+    if step == 'tool_connection':
+        index, total, identifier = (detail.get(key) for key in ('index', 'total', 'id'))
+        if (set(detail) != {'index', 'total', 'id'} or type(index) is not int or type(total) is not int
+                or not 1 <= index <= total <= MAX_STARTUP_STEPS or type(identifier) is not str):
+            return None
+        connections = spec.get('mcpConnections')
+        names = [item.get('name') for item in connections if isinstance(item, dict)
+                 and item.get('id') == identifier] if isinstance(connections, list) else []
+        name = names[0] if len(names) == 1 and type(names[0]) is str and names[0] else None
+        return (f'Tool connection {index} of {total} is ready.' if name is None else
+                f'Tool connection {index} of {total} is ready: {name}.')
+    if step == 'agent':
+        if not set(detail) <= {'identity'}:
+            return None
+        identity = detail.get('identity')
+        configured = [item['identity'] for item in spec['agents']]
+        if type(identity) is not str or identity not in configured:
+            # A helper or an agent this definition does not name: counted by no one.
+            return None if 'identity' in detail and type(identity) is not str else 'An agent is being built.'
+        if identity not in agents:
+            agents.append(identity)
+        return f'Agent {agents.index(identity) + 1} of {len(configured)} is being built: {identity}.'
+    return None
+
+
+def startup_record(value):
+    """A supervisor's own record of the last step it followed, or None if it is not one."""
+    if (not isinstance(value, dict) or set(value) != {'steps', 'step', 'waiting'}
+            or type(value['steps']) is not int or not 1 <= value['steps'] <= MAX_STARTUP_STEPS
+            or type(value['step']) is not str or not 0 < len(value['step']) <= MAX_STARTUP_STEP_BYTES
+            or value['waiting'] not in STARTUP_WAITS):
+        return None
+    return value
+
+
 def startup(payload, spec, pid, port):
     bootstrap = payload.get('bootstrap') or {}
     if (payload.get('pid') != pid or bootstrap.get('complete') is not True or bootstrap.get('ready') is not True
@@ -839,8 +990,11 @@ async def supervise(operations):
         report()
         async def admit_application():
             nonlocal process
+            # The second variable tells the application that this supervisor
+            # follows the startup steps it reports on the pipe.
             process = await asyncio.create_subprocess_exec(str(operations.root / '.venv/bin/python'), 'app.py',
-                cwd=operations.root, env={**environment(), 'MOBKIT_LAUNCH_READY_FD': str(write_fd)},
+                cwd=operations.root, env={**environment(), 'MOBKIT_LAUNCH_READY_FD': str(write_fd),
+                                          STARTUP_STEPS_VARIABLE: '1'},
                 pass_fds=(write_fd,), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True)
         admission_entered = True
@@ -872,13 +1026,63 @@ async def supervise(operations):
         output_task = asyncio.create_task(output())
         exited, stopped, ready = asyncio.create_task(process.wait()), asyncio.create_task(stop.wait()), asyncio.create_task(reader.readline())
         tasks = [output_task, exited, stopped, ready]
-        done, _ = await asyncio.wait({exited, stopped, ready}, timeout=START_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
-        if stopped in done:
-            return
-        if ready not in done or exited in done or not ready.result():
-            raise DestinationError('Native startup did not report readiness before exit or the time limit.')
-        payload = json.loads(ready.result())
+        # One wait ends at `deadline`. An application that reports nothing has
+        # START_TIMEOUT. Each step it reports starts the wait again, for
+        # STARTUP_STEP_SILENCE and never past `limit`, the end of the whole
+        # start. The agent runtime's own start is "ahead" until the first step
+        # that announces it, "under way" until the step that reports it ready
+        # and "over" from then on: it is entered once, and while it is under
+        # way the wait has no silence limit and ends at `limit`.
+        deadline, limit = loop.time() + START_TIMEOUT, loop.time() + STARTUP_STEPS_TIMEOUT
+        steps, last_step, agents, runtime_start, runtime_phase = 0, None, [], 'ahead', None
+        while True:
+            done, _ = await asyncio.wait({exited, stopped, ready}, timeout=max(0, deadline - loop.time()),
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if stopped in done:
+                return
+            # The limit is the limit: a line that is waiting when it has
+            # passed is not read, so an application that writes lines without
+            # a pause is ended like one that writes none.
+            overdue = ready not in done or loop.time() >= deadline
+            if exited in done or (ready in done and not ready.result()) or (overdue and last_step is None):
+                raise DestinationError('Native startup did not report readiness before exit or the time limit.')
+            if overdue:
+                if runtime_start == 'under way':
+                    phase = '' if runtime_phase is None else f' Its last startup phase: {runtime_phase}.'
+                    raise DestinationError(f'The agent runtime did not finish starting within {STARTUP_STEPS_TIMEOUT} seconds, the limit of a whole start.{phase}')
+                if deadline >= limit:
+                    raise DestinationError(f'The application did not finish starting within {STARTUP_STEPS_TIMEOUT} seconds. Its last reported step: {last_step}')
+                raise DestinationError(f'The application reported nothing for {STARTUP_STEP_SILENCE} seconds after this step: {last_step}')
+            line = ready.result()
+            payload = json.loads(line)
+            if not isinstance(payload, dict) or 'progress' not in payload:
+                break
+            if len(payload) != 1:
+                # A step carries nothing else, least of all readiness.
+                raise DestinationError('The owned application did not report exact native bootstrap and loopback Console readiness.')
+            record = payload['progress']
+            ready = tasks[3] = asyncio.create_task(reader.readline())
+            # A line past the size or the count of steps is read and changes
+            # nothing, the agent runtime's start included.
+            sentence = (None if len(line) > MAX_STARTUP_STEP_BYTES or steps >= MAX_STARTUP_STEPS
+                        else startup_step(record, operations.spec, agents))
+            if sentence is None:
+                continue
+            steps, last_step = steps + 1, sentence
+            if record['step'] == 'runtime_starting' and runtime_start == 'ahead':
+                runtime_start = 'under way'
+            elif record['step'] == 'runtime_ready' and runtime_start == 'under way':
+                runtime_start = 'over'
+            elif record['step'] == 'gateway_phase' and runtime_start == 'under way':
+                runtime_phase = record['phase']
+            deadline = limit if runtime_start == 'under way' else min(loop.time() + STARTUP_STEP_SILENCE, limit)
+            print(sentence, flush=True)
+            report(startup={'steps': steps, 'step': sentence,
+                            'waiting': 'runtime' if runtime_start == 'under way' else 'step'})
         bootstrap = startup(payload, operations.spec, process.pid, port)
+        if last_step is not None:
+            # A start command that follows the steps now waits for the Console.
+            report(startup={'steps': steps, 'step': last_step, 'waiting': 'console'})
         horizon_ms = reported_gateway_horizon(payload)
         # An application that reports nothing is sized for the unreported horizon.
         sized_for = SHUTDOWN_BUDGET['unreported_horizon_ms'] if horizon_ms is None else horizon_ms
@@ -894,7 +1098,9 @@ async def supervise(operations):
                 healthy = await asyncio.to_thread(console_healthy, operations.root, operations.spec, payload['console_url'])
             except Exception:
                 healthy = False
-            report(ready=healthy, bootstrap=bootstrap, console_url=payload['console_url'], runtime_pid=process.pid)
+            # The Console confirms the start: the record of its steps ends.
+            report(ready=healthy, bootstrap=bootstrap, console_url=payload['console_url'], runtime_pid=process.pid,
+                   **({'startup': None} if healthy else {}))
             done, _ = await asyncio.wait({exited, stopped}, timeout=3, return_when=asyncio.FIRST_COMPLETED)
             if done:
                 break
@@ -977,6 +1183,18 @@ namespace['receive_archive'](archive, root, sys.argv[2], sys.argv[3])
     return ' '.join(shlex.quote(value) for value in arguments)
 
 
+def startup_progress(sentence):
+    """Show one followed startup step beside the command's result, which stays on standard output.
+
+    A step that cannot be shown, because nobody reads the command's error
+    output any more, ends nothing: the wait and the result are what they were.
+    """
+    try:
+        print(sentence, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['install-command', 'archive', 'digest', 'setup', 'start', 'status', 'stop', 'restart', 'remove-service', 'supervise'])
@@ -1019,9 +1237,9 @@ def main():
             import pwd
             user = pwd.getpwuid(os.getuid()).pw_name
             command(['sudo', 'loginctl', 'enable-linger', user], terminal=True)
-        result = operations.start()
+        result = operations.start(progress=startup_progress)
     elif args.action in {'start', 'restart'}:
-        result = operations.start(restart=args.action == 'restart')
+        result = operations.start(restart=args.action == 'restart', progress=startup_progress)
     elif args.action in {'stop', 'remove-service'}:
         result = operations.stop(remove=args.action == 'remove-service')
     else:

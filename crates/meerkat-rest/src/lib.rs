@@ -28,6 +28,10 @@
 
 pub mod allowed_origins;
 pub mod auth_endpoints;
+#[cfg(all(test, feature = "workgraph"))]
+#[allow(clippy::unwrap_used)]
+mod register_input_tests;
+mod reserved_json_keys;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod resumed_run_tests;
@@ -716,7 +720,9 @@ impl AppState {
             )
             .await?;
         let session_store = persistence.session_store();
-        let schedule_service = ScheduleService::new(persistence.schedule_store());
+        // The realm's own schedule service: it stands in the realm this
+        // host opened, so a session a schedule creates stands there too.
+        let schedule_service = persistence.schedule_service();
         let realm_paths = meerkat_store::realm_paths_in(&realms_root, realm.as_str());
 
         // Shared filesystem realm-config source, composed before the head
@@ -1203,6 +1209,36 @@ async fn ensure_rest_session_runtime_executor_for_actor_slot_over(
         .await
 }
 
+/// Cold attach selects a fresh snapshot after tail settlement, even when
+/// reservation checked an earlier copy. A runtime driver error would lose
+/// the restore rejection's structured data on this second check.
+#[derive(Debug, thiserror::Error)]
+enum RestAttachError {
+    #[error(transparent)]
+    Runtime(#[from] meerkat_runtime::RuntimeDriverError),
+    #[error(transparent)]
+    Restore(Box<SessionError>),
+}
+
+impl From<SessionError> for RestAttachError {
+    fn from(error: SessionError) -> Self {
+        if error.is_restore_rejected() {
+            Self::Restore(Box::new(error))
+        } else {
+            Self::Runtime(runtime_driver_error_from_session_error(error))
+        }
+    }
+}
+
+impl RestAttachError {
+    fn into_api_error(self) -> ApiError {
+        match self {
+            Self::Restore(error) => create_session_error_to_api(*error),
+            Self::Runtime(error) => runtime_executor_attach_error_to_api(error),
+        }
+    }
+}
+
 /// Prepare a REST runtime under the caller-held per-session registration lock.
 /// A persisted-only session is materialized with the exact admission reserved
 /// for this input before the executor is attached, so startup reconciliation
@@ -1211,7 +1247,7 @@ async fn prepare_rest_session_runtime_executor_locked(
     state: &AppState,
     session_id: &SessionId,
     input_id: &meerkat_core::lifecycle::InputId,
-) -> Result<(), meerkat_runtime::RuntimeDriverError> {
+) -> Result<(), RestAttachError> {
     prepare_rest_session_runtime_executor_over_locked(
         &state.runtime_executor_context(),
         session_id,
@@ -1227,14 +1263,9 @@ async fn prepare_rest_session_runtime_executor_over_locked(
     state: &RestRuntimeExecutorContext,
     session_id: &SessionId,
     input_id: &meerkat_core::lifecycle::InputId,
-) -> Result<(), meerkat_runtime::RuntimeDriverError> {
+) -> Result<(), RestAttachError> {
     let mut actor_witness_slot = None;
-    if !state
-        .session_service
-        .has_live_session(session_id)
-        .await
-        .map_err(runtime_driver_error_from_session_error)?
-    {
+    if !state.session_service.has_live_session(session_id).await? {
         let admission = take_rest_runtime_pre_admission(
             &state.runtime_pre_admissions,
             session_id,
@@ -1248,15 +1279,11 @@ async fn prepare_rest_session_runtime_executor_over_locked(
         })?;
         // Attaching a persisted-only session: resolve a crash-window
         // provisional tail before the committed read.
-        let claim = state
-            .session_service
-            .grant_session_hosting(session_id)
-            .map_err(runtime_driver_error_from_session_error)?;
+        let claim = state.session_service.grant_session_hosting(session_id)?;
         state
             .session_service
             .prepare_cold_attach(session_id, claim)
-            .await
-            .map_err(runtime_driver_error_from_session_error)?;
+            .await?;
         // A crash-window tail is settled above. A durable run's open tail at
         // a committed round is continued without a write, so it still stands
         // ahead of the committed boundary and the committed read refuses it.
@@ -1284,21 +1311,21 @@ async fn prepare_rest_session_runtime_executor_over_locked(
                 .session_service
                 .load_authoritative_session(session_id)
                 .await
-        }
-        .map_err(runtime_driver_error_from_session_error)?
+        }?
         .ok_or(meerkat_runtime::RuntimeDriverError::NotReady {
             state: meerkat_runtime::RuntimeState::Destroyed,
         })?;
         if state
             .session_service
             .session_archived_by_authority(session_id, &session)
-            .await
-            .map_err(runtime_driver_error_from_session_error)?
+            .await?
         {
             return Err(meerkat_runtime::RuntimeDriverError::NotReady {
                 state: meerkat_runtime::RuntimeState::Retired,
-            });
+            }
+            .into());
         }
+        session.validate_for_resume()?;
         let bindings = state
             .runtime_adapter
             .prepare_bindings(session_id.clone())
@@ -1333,8 +1360,7 @@ async fn prepare_rest_session_runtime_executor_over_locked(
                 admission,
                 &exact_actor_witness_slot,
             )
-            .await
-            .map_err(runtime_driver_error_from_session_error)?;
+            .await?;
         actor_witness_slot = Some(exact_actor_witness_slot);
     }
     match actor_witness_slot {
@@ -1348,6 +1374,7 @@ async fn prepare_rest_session_runtime_executor_over_locked(
         }
         None => ensure_rest_session_runtime_executor_over(state, session_id).await,
     }
+    .map_err(Into::into)
 }
 
 fn runtime_driver_error_from_session_error(
@@ -1388,6 +1415,16 @@ fn durable_hold_session_id(error: &SessionError) -> Option<SessionId> {
         | SessionError::DurableEvidenceQuarantined { id }
         | SessionError::WholeBlobAuditedEndpointDivergence { id } => Some(id.clone()),
         _ => None,
+    }
+}
+
+fn runtime_input_error_to_api(error: meerkat_runtime::RuntimeDriverError) -> ApiError {
+    match meerkat::surface::build_release_busy_error(&error) {
+        Some(busy) => ApiError::SessionBusyWithData {
+            message: busy.message.into_owned(),
+            details: busy.details.unwrap_or(Value::Null),
+        },
+        None => ApiError::Internal(error.to_string()),
     }
 }
 
@@ -2023,6 +2060,9 @@ async fn require_rest_session_exists_for_read(
         .await
         .map(|_| ())
         .map_err(|err| {
+            if let Some(error) = session_restore_rejected_api_error(&err) {
+                return error.into_response();
+            }
             (
                 StatusCode::NOT_FOUND,
                 Json(json!({"error": err.to_string()})),
@@ -2089,24 +2129,29 @@ async fn resolve_default_model(state: &AppState) -> Result<String, ApiError> {
     let config = effective_config_for_state(state).await.map_err(|err| {
         ApiError::Internal(format!("failed to compose realm config chain: {err}"))
     })?;
-    resolve_rest_create_session_model(&config, None, None, None)
+    resolve_rest_create_session_model(&config, None, None, None, Some(&state.realm))
         .map(|resolution| resolution.model)
         .map_err(|err| ApiError::Configuration(err.to_string()))
 }
 
+/// Resolve a session's model for a session of `realm`: the realm whose
+/// chain the build walks for the session's auth binding when the request
+/// names none (`None` reads the reserved `global` realm).
 fn resolve_rest_create_session_model(
     config: &Config,
     model: Option<String>,
     provider: Option<Provider>,
     auth_binding: Option<meerkat_core::AuthBindingRef>,
+    realm: Option<&meerkat_core::RealmId>,
 ) -> Result<meerkat::CreateSessionModelResolution, meerkat::CreateSessionModelResolutionError> {
-    meerkat::resolve_create_session_model(
+    meerkat::resolve_create_session_model_in_realm(
         config,
         meerkat::CreateSessionModelResolutionRequest {
             model,
             provider,
             auth_binding,
         },
+        realm,
     )
 }
 
@@ -2129,7 +2174,7 @@ async fn resolve_rest_create_session_model_for_state(
     let config = effective_config_for_state(state).await.map_err(|err| {
         ApiError::Internal(format!("failed to compose realm config chain: {err}"))
     })?;
-    resolve_rest_create_session_model(&config, model, provider, auth_binding)
+    resolve_rest_create_session_model(&config, model, provider, auth_binding, Some(&state.realm))
         .map_err(create_session_model_resolution_error_to_api)
 }
 
@@ -2270,6 +2315,19 @@ async fn apply_runtime_turn_under_runtime_turn_boundary(
         });
     }
 
+    // The session's identity is the committed snapshot's: a run resumed over
+    // its open provisional tail is applied while that tail stands, and a run's
+    // rounds never change the identity. A read failure is the apply's error,
+    // never a skipped validation.
+    let session_identity = context
+        .session_service
+        .load_committed_session_tolerating_tail(session_id)
+        .await?
+        .map(|session| session.restored_metadata())
+        .transpose()?
+        .flatten()
+        .map(|metadata| metadata.llm_identity());
+
     let (event_tx, event_rx) = mpsc::channel::<EventEnvelope<AgentEvent>>(100);
     let forwarder = spawn_event_forwarder(
         event_rx,
@@ -2308,19 +2366,6 @@ async fn apply_runtime_turn_under_runtime_turn_boundary(
         SessionError::Agent(meerkat_core::AgentError::InternalError(error.to_string()))
     })?;
 
-    // The session's identity is the committed snapshot's: a run resumed over
-    // its open provisional tail is applied while that tail stands, and a run's
-    // rounds never change the identity. A read failure is the apply's error,
-    // never a skipped validation.
-    let session_identity = context
-        .session_service
-        .load_committed_session_tolerating_tail(session_id)
-        .await?
-        .and_then(|session| {
-            session
-                .session_metadata()
-                .map(|metadata| metadata.llm_identity())
-        });
     if let Some(identity) = session_identity {
         let effective = context.effective_config().await.map_err(|err| {
             SessionError::Agent(meerkat_core::AgentError::ConfigError(err.to_string()))
@@ -2874,16 +2919,91 @@ pub use meerkat_contracts::wire::RestContinueSessionRequest as ContinueSessionRe
 /// `text` string.
 pub use meerkat_contracts::wire::RestAppendSystemContextRequest as AppendSystemContextRequest;
 
-#[derive(Debug, Deserialize)]
+/// The query of `GET /sessions`: `limit`, `offset` and a repeatable label
+/// filter.
+#[derive(Debug)]
 pub struct ListSessionsQuery {
-    #[serde(default)]
     pub limit: Option<usize>,
-    #[serde(default)]
     pub offset: Option<usize>,
     /// Repeatable label filter: `?label=env%3Dprod&label=team%3Dinfra`.
     /// Each value is parsed as `key=value` via `split_once('=')`.
-    #[serde(default)]
     pub label: Option<Vec<String>>,
+}
+
+/// Read by hand, because a query string names a repeated parameter once
+/// for each of its values: `label` may occur any number of times, and each
+/// occurrence is one value (or, where the form that is read has sequences,
+/// a sequence of them). The derived form took `label` for a single value
+/// that had to be a sequence, which no query string can spell, so a
+/// request that carried a `label` pair was refused before its filter was
+/// read. `limit` and `offset` are read as before: each at most once.
+impl<'de> Deserialize<'de> for ListSessionsQuery {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        /// One occurrence of `label`: one value, or a sequence of them.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum LabelValues {
+            One(String),
+            Many(Vec<String>),
+        }
+
+        struct QueryVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for QueryVisitor {
+            type Value = ListSessionsQuery;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("the query of a session list")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut query = ListSessionsQuery {
+                    limit: None,
+                    offset: None,
+                    label: None,
+                };
+                let mut limit_read = false;
+                let mut offset_read = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "limit" => {
+                            if std::mem::replace(&mut limit_read, true) {
+                                return Err(serde::de::Error::duplicate_field("limit"));
+                            }
+                            query.limit = map.next_value()?;
+                        }
+                        "offset" => {
+                            if std::mem::replace(&mut offset_read, true) {
+                                return Err(serde::de::Error::duplicate_field("offset"));
+                            }
+                            query.offset = map.next_value()?;
+                        }
+                        "label" => match map.next_value::<Option<LabelValues>>()? {
+                            Some(LabelValues::One(value)) => {
+                                query.label.get_or_insert_with(Vec::new).push(value);
+                            }
+                            Some(LabelValues::Many(values)) => {
+                                query.label.get_or_insert_with(Vec::new).extend(values);
+                            }
+                            None => {}
+                        },
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(query)
+            }
+        }
+
+        deserializer.deserialize_map(QueryVisitor)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2896,6 +3016,12 @@ pub struct SessionHistoryQuery {
 
 /// Session response — canonical wire type from contracts.
 pub type SessionResponse = meerkat_contracts::WireRunResult;
+
+/// What `POST /sessions` and `POST /sessions/{id}/messages` answer: the
+/// [`SessionResponse`] and, beside it, the skills the session's build left
+/// out, on the answers of the first turn after that build. With nothing
+/// left out it is the [`SessionResponse`]'s own JSON.
+pub type SessionAnswer = meerkat_contracts::WireRunAnswer;
 
 /// Usage response — re-export from contracts.
 pub type UsageResponse = meerkat_contracts::WireUsage;
@@ -2915,7 +3041,7 @@ pub struct ErrorResponse {
     pub details: Option<Value>,
 }
 
-fn workgraph_observability_router() -> Router<AppState> {
+fn workgraph_router() -> Router<AppState> {
     meerkat::workgraph_rest_path_catalog()
         .iter()
         .fold(Router::new(), |router, descriptor| match descriptor.route {
@@ -2939,6 +3065,9 @@ fn workgraph_observability_router() -> Router<AppState> {
             }
             meerkat::WorkGraphRestRoute::AttentionList => {
                 router.route(descriptor.path, post(workgraph_attention_list))
+            }
+            meerkat::WorkGraphRestRoute::RegisterInput => {
+                router.route(descriptor.path, post(workgraph_register_input))
             }
         })
 }
@@ -2967,24 +3096,10 @@ pub fn router(state: AppState) -> Router {
         .route("/sessions/{id}/system_context", post(append_system_context))
         .route("/sessions/{id}/system_prompt", post(update_system_prompt))
         .route("/sessions/{id}/messages", post(continue_session))
-        .route(
-            "/sessions/{id}/external-events",
-            post(post_external_event).route_layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                webhook_secret_before_body,
-            )),
-        )
-        .route(
-            "/sessions/{id}/peer-response-terminal",
-            post(post_peer_response_terminal).route_layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                webhook_secret_before_body,
-            )),
-        )
         .route("/sessions/{id}/events", get(session_events))
         .route("/schedule/tools", get(schedule_tools))
         .route("/schedule/call", post(schedule_call))
-        .merge(workgraph_observability_router())
+        .merge(workgraph_router())
         .route("/schedules", get(list_schedules).post(create_schedule))
         .route(
             "/schedules/{id}",
@@ -3115,9 +3230,43 @@ pub fn router(state: AppState) -> Router {
 
     // Every route, and the answers to a path or a method the router does not
     // know, pass the caller checks: they are layers over the finished router.
+    // Inside them, one layer reads a request's body once and refuses a
+    // request that uses a reserved JSON key before any handler parses it.
+    //
+    // The two webhook routes are added behind that layer, which wraps the
+    // routes it finds, and carry the same walk themselves, inside their
+    // secret check: where a secret is configured, a webhook `POST` without
+    // it is answered `401` with its body unread, whatever the body holds.
+    let r = r
+        .layer(axum::middleware::from_fn(
+            reserved_json_keys::refuse_reserved_json_keys,
+        ))
+        .route(
+            "/sessions/{id}/external-events",
+            post(post_external_event)
+                .route_layer(axum::middleware::from_fn(
+                    reserved_json_keys::refuse_reserved_json_keys,
+                ))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    webhook_secret_before_body,
+                )),
+        )
+        .route(
+            "/sessions/{id}/peer-response-terminal",
+            post(post_peer_response_terminal)
+                .route_layer(axum::middleware::from_fn(
+                    reserved_json_keys::refuse_reserved_json_keys,
+                ))
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    webhook_secret_before_body,
+                )),
+        );
     let origins = state.rest_allowed_origins.clone();
     let hosts = state.rest_served_hosts.clone();
-    allowed_origins::answering_allowed_origins_only(r.with_state(state), origins).layer(
+    let r = r.with_state(state);
+    allowed_origins::answering_allowed_origins_only(r, origins).layer(
         axum::middleware::from_fn_with_state(hosts, served_hosts::refuse_host_not_served),
     )
 }
@@ -3188,11 +3337,11 @@ async fn authoritative_session_archived_response(
         })
 }
 
-fn session_metadata_marks_mob_member(session: &Session) -> bool {
-    session
-        .session_metadata()
+fn session_metadata_marks_mob_member(session: &Session) -> Result<bool, SessionError> {
+    Ok(session
+        .restored_metadata()?
         .and_then(|metadata| metadata.peer_meta)
-        .is_some_and(|peer_meta| peer_meta.labels.contains_key("mob_id"))
+        .is_some_and(|peer_meta| peer_meta.labels.contains_key("mob_id")))
 }
 
 fn runtime_state_to_wire(
@@ -4651,6 +4800,9 @@ async fn admit_runtime_input_via_webhook(
                         )
                             .into_response());
                     }
+                    if let Some(rejected) = session_restore_rejected_api_error(&err) {
+                        return Err(rejected.into_response());
+                    }
                     return Err((
                         StatusCode::CONFLICT,
                         Json(json!({"error": err.to_string()})),
@@ -4720,7 +4872,7 @@ async fn admit_runtime_input_via_webhook(
                     state,
                     session_id,
                     runtime_was_registered,
-                    runtime_executor_attach_error_to_api(error),
+                    error.into_api_error(),
                 )
                 .await;
                 drop(runtime_registration_guard);
@@ -4858,6 +5010,9 @@ async fn admit_runtime_input_via_webhook(
             })),
         )
             .into_response()),
+        Err(error @ meerkat_runtime::RuntimeDriverError::BuildReleasePending { .. }) => {
+            Err(runtime_input_error_to_api(error).into_response())
+        }
         Err(meerkat_runtime::RuntimeDriverError::NotReady { state }) => Err((
             StatusCode::CONFLICT,
             Json(json!({
@@ -5372,6 +5527,22 @@ fn validate_config_for_commit_with_roots(
         .skills
         .build_source_identity_registry()
         .map_err(|e| ApiError::BadRequest(format!("Invalid skills source-identity config: {e}")))?;
+    // A skill resource declaration that is wrong without a look at the
+    // file system is refused here; nothing was written. The refusal's
+    // details name the configuration key and the reason code, as the data
+    // of the same refusal does on JSON-RPC.
+    meerkat::validate_skill_resource_declarations(config).map_err(|refused| {
+        match serde_json::to_value(refused.wire()) {
+            Ok(details) => ApiError::BadRequestWithData {
+                message: format!("Invalid config: {refused}"),
+                code: "CONFIG_WRITE_REFUSED".to_string(),
+                details,
+            },
+            Err(serialize_error) => ApiError::Internal(format!(
+                "failed to serialize config refusal details: {serialize_error}"
+            )),
+        }
+    })?;
     Ok(())
 }
 
@@ -5431,6 +5602,43 @@ fn run_result_to_response(
     let mut response: SessionResponse = result.into();
     response.session_ref = Some(format_session_ref(realm, &response.session_id));
     response
+}
+
+/// The answer of a session create or a continued session: the run result
+/// and, beside it, the skills the session's build left out.
+fn run_result_to_answer(
+    result: meerkat_core::types::RunResult,
+    skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
+    realm: &meerkat_core::RealmId,
+) -> SessionAnswer {
+    SessionAnswer::new(
+        run_result_to_response(result, realm),
+        skill_resolution_failures
+            .into_iter()
+            .map(Into::into)
+            .collect(),
+    )
+}
+
+/// The skills the session's build left out, for the answer of the request
+/// whose runtime input `outcome` names: the list when the first turn after
+/// that build applied the input, and none otherwise. It is read by the
+/// input, so every request a first turn applied reads it and a request a
+/// later turn applied reads none, whichever answer is written first.
+async fn build_skill_resolution_failures_for_outcome(
+    state: &AppState,
+    session_id: &SessionId,
+    outcome: &meerkat_runtime::AcceptOutcome,
+) -> Vec<meerkat_core::SkillResolutionFailure> {
+    let input_id = match outcome {
+        meerkat_runtime::AcceptOutcome::Accepted { input_id, .. } => input_id,
+        meerkat_runtime::AcceptOutcome::Deduplicated { existing_id, .. } => existing_id,
+        _ => return Vec::new(),
+    };
+    state
+        .session_service
+        .build_skill_resolution_failures_for_input(session_id, input_id)
+        .await
 }
 
 fn callback_pending_api_error(
@@ -5821,6 +6029,41 @@ async fn completion_handle_to_api_result(
     completion_outcome_to_api_result(completion, session_id, realm, session_created)
 }
 
+/// [`completion_handle_to_api_result`] with, beside a run result, the skills
+/// the session's build left out, when the turn that applied this request's
+/// input was the first one after that build (see
+/// [`build_skill_resolution_failures_for_outcome`]). The answer is all a
+/// REST caller reads, so it names them.
+async fn completion_handle_to_api_answer(
+    request_kind: &'static str,
+    state: &AppState,
+    outcome: &meerkat_runtime::AcceptOutcome,
+    handle: Option<meerkat_runtime::completion::CompletionHandle>,
+    session_id: &SessionId,
+    realm: &meerkat_core::RealmId,
+    session_created: bool,
+) -> Result<
+    (
+        meerkat_core::types::RunResult,
+        Vec<meerkat_core::SkillResolutionFailure>,
+    ),
+    ApiError,
+> {
+    let result = completion_handle_to_api_result(
+        request_kind,
+        state,
+        outcome,
+        handle,
+        session_id,
+        realm,
+        session_created,
+    )
+    .await?;
+    let skill_resolution_failures =
+        build_skill_resolution_failures_for_outcome(state, session_id, outcome).await;
+    Ok((result, skill_resolution_failures))
+}
+
 fn resolve_session_id_for_state(input: &str, state: &AppState) -> Result<SessionId, ApiError> {
     let locator = SessionLocator::parse(input)
         .map_err(|e| ApiError::BadRequest(format!("Invalid session locator '{input}': {e}")))?;
@@ -5867,7 +6110,7 @@ async fn interrupt_noop_target(
             {
                 return Ok(InterruptNoopTarget::Missing);
             }
-            if session_metadata_marks_mob_member(&session) {
+            if session_metadata_marks_mob_member(&session).map_err(create_session_error_to_api)? {
                 #[cfg(feature = "mob")]
                 {
                     let owns_mob_session =
@@ -5885,6 +6128,7 @@ async fn interrupt_noop_target(
         }
         Ok(_) => {}
         Err(SessionError::NotFound { .. }) => {}
+        Err(err) if err.is_restore_rejected() => return Err(create_session_error_to_api(err)),
         Err(err) => {
             return Err(ApiError::Internal(format!(
                 "Failed to load session before interrupt no-op: {err}"
@@ -5904,6 +6148,7 @@ async fn interrupt_noop_target(
                 return Ok(interrupt_noop_target_for_presence(true));
             }
             Err(SessionError::NotFound { .. }) => {}
+            Err(err) if err.is_restore_rejected() => return Err(create_session_error_to_api(err)),
             Err(err) => {
                 return Err(ApiError::Internal(format!(
                     "Failed to inspect mob session before interrupt no-op: {err}"
@@ -5917,6 +6162,7 @@ async fn interrupt_noop_target(
             return Ok(interrupt_noop_target_for_presence(true));
         }
         Err(SessionError::NotFound { .. }) => {}
+        Err(err) if err.is_restore_rejected() => return Err(create_session_error_to_api(err)),
         Err(err) => {
             return Err(ApiError::Internal(format!(
                 "Failed to inspect session before interrupt no-op: {err}"
@@ -6173,11 +6419,11 @@ async fn install_exact_rest_input_cancel(
 /// response is returned; if cancel arrived first, the cancellation response
 /// wins. `RespondWithoutPublish(val)` routes through `finish_unpublished` so
 /// any late cancel that arrived first still supersedes the response.
-async fn with_request_lifecycle(
+async fn with_request_lifecycle<T>(
     executor: &SurfaceRequestExecutor,
     ctx: Option<RequestContext>,
-    outcome: RequestTerminal<Result<Json<SessionResponse>, ApiError>>,
-) -> Result<Json<SessionResponse>, ApiError> {
+    outcome: RequestTerminal<Result<Json<T>, ApiError>>,
+) -> Result<Json<T>, ApiError> {
     let request_key = ctx.as_ref().map(|ctx| ctx.key().to_string());
     match executor
         .resolve_terminal(request_key.as_deref(), outcome)
@@ -6199,7 +6445,7 @@ async fn create_session(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(req): Json<CreateSessionRequest>,
-) -> Result<Json<SessionResponse>, ApiError> {
+) -> Result<Json<SessionAnswer>, ApiError> {
     let req_ctx = extract_request_context(&headers, &state.request_executor)?;
     let executor = state.request_executor.clone();
     let outcome = Box::pin(create_session_inner(&state, req, req_ctx.clone(), None)).await;
@@ -6225,6 +6471,16 @@ async fn help(
         Some((help.tools, help.tool_access_policy)),
     ))
     .await;
+    // A help session preloads no skill, so its answer is the run result.
+    let run_result = |answer: Result<Json<SessionAnswer>, ApiError>| {
+        answer.map(|Json(answer)| Json(answer.result))
+    };
+    let outcome = match outcome {
+        RequestTerminal::Publish(answer) => RequestTerminal::Publish(run_result(answer)),
+        RequestTerminal::RespondWithoutPublish(answer) => {
+            RequestTerminal::RespondWithoutPublish(run_result(answer))
+        }
+    };
     with_request_lifecycle(&executor, req_ctx, outcome).await
 }
 
@@ -6281,6 +6537,9 @@ fn help_request_to_create_session(
 }
 
 fn create_session_error_to_api(err: SessionError) -> ApiError {
+    if let Some(rejected) = session_restore_rejected_api_error(&err) {
+        return rejected;
+    }
     if let Some(unavailable) = session_runtime_unavailable_api_error(&err) {
         return unavailable;
     }
@@ -6330,7 +6589,7 @@ async fn create_session_inner(
         Arc<dyn meerkat_core::AgentToolDispatcher>,
         meerkat_core::ops::ToolAccessPolicy,
     )>,
-) -> RequestTerminal<Result<Json<SessionResponse>, ApiError>> {
+) -> RequestTerminal<Result<Json<SessionAnswer>, ApiError>> {
     // --- Validation (pre-stateful work) ---
     if let Err(e) = validate_public_peer_meta(req.peer_meta.as_ref()) {
         return RequestTerminal::RespondWithoutPublish(Err(e));
@@ -6491,6 +6750,8 @@ async fn create_session_inner(
         model_fallback: None,
         tool_access_policy: help_tool_access_policy,
         declared_tool_restriction: None,
+        // No tool discovery choice: the build does what it did before.
+        tool_discovery: Default::default(),
         tool_dispatch_admission: None,
         application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
         tool_consequence_policy_registry: None,
@@ -6763,7 +7024,7 @@ async fn create_session_inner(
     let handle = handle.map(|handle| {
         wrap_rest_runtime_completion_cleanup(state.clone(), session_id.clone(), handle)
     });
-    let result = completion_handle_to_api_result(
+    let result = completion_handle_to_api_answer(
         "create",
         state,
         &outcome,
@@ -6779,9 +7040,9 @@ async fn create_session_inner(
     drain_event_forwarder(&session_id, forward_task).await;
 
     match result {
-        Ok(run_result) => {
-            RequestTerminal::Publish(Ok(Json(run_result_to_response(run_result, &state.realm))))
-        }
+        Ok((run_result, skill_resolution_failures)) => RequestTerminal::Publish(Ok(Json(
+            run_result_to_answer(run_result, skill_resolution_failures, &state.realm),
+        ))),
         Err(err) => {
             // SESSION_CREATED_WITH_TURN_FAILURE: session exists and is preserved
             // for resumption. Do NOT tear down MCP or comms sidecars — they belong
@@ -6803,7 +7064,10 @@ async fn create_session_inner(
 
 /// Parse repeatable `label` query params into a `BTreeMap`.
 ///
-/// Each param is expected as `key=value`. Returns an error for params without `=`.
+/// Each param is `key=value`, split at its first `=`: a value may hold `=`
+/// and may be empty. A param without `=` is refused. The filter returns the
+/// sessions that carry every pair, so a key named with two different values
+/// can match none and is refused too; the same pair named twice is one pair.
 fn parse_label_filters(
     raw: Option<Vec<String>>,
 ) -> Result<Option<BTreeMap<String, String>>, String> {
@@ -6811,12 +7075,22 @@ fn parse_label_filters(
         Some(l) if !l.is_empty() => l,
         _ => return Ok(None),
     };
-    let mut map = BTreeMap::new();
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
     for s in labels {
         let (k, v) = s
             .split_once('=')
             .ok_or_else(|| format!("malformed label filter, expected key=value: {s}"))?;
-        map.insert(k.to_string(), v.to_string());
+        match map.get(k) {
+            Some(first) if first.as_str() != v => {
+                return Err(format!(
+                    "malformed label filter, `{k}` is named with two values: {first} and {v}"
+                ));
+            }
+            Some(_) => {}
+            None => {
+                map.insert(k.to_string(), v.to_string());
+            }
+        }
     }
     Ok(if map.is_empty() { None } else { Some(map) })
 }
@@ -6985,6 +7259,77 @@ async fn workgraph_events(
         .await
         .map(Json)
         .map_err(workgraph_error_to_api)
+}
+
+// Private so an unrelated Extension<WorkRegisterService> or AppState
+// shared by every caller cannot confer register write access.
+#[derive(Clone)]
+struct RegisterInputAuthority(meerkat::WorkRegisterService);
+
+/// Called by trusted host middleware after authenticating and authorizing
+/// this individual request. Supply the participant's bound service with
+/// host facts that fence this caller's authorization through commit.
+/// Never derive the binding from the request body. No stock route or
+/// shared application state installs this authority.
+#[cfg(feature = "workgraph")]
+pub fn authorize_work_register_input(
+    request: &mut axum::extract::Request,
+    service: meerkat::WorkRegisterService,
+) {
+    request
+        .extensions_mut()
+        .insert(RegisterInputAuthority(service.with_commit_fence()));
+}
+
+fn register_refusal(refusal: meerkat::WorkRegisterRefusal) -> Response {
+    use meerkat_contracts::wire::{RestWorkRegisterError, RestWorkRegisterErrorDetails};
+    use meerkat_contracts::{WireWorkRegisterRefusal, WorkRegisterErrorData};
+
+    let message = refusal.to_string();
+    let Ok(wire) = WireWorkRegisterRefusal::try_from(refusal) else {
+        return ApiError::Internal("register refusal unavailable".into()).into_response();
+    };
+    let status = match wire {
+        WireWorkRegisterRefusal::ResponsibilityNotFound => StatusCode::NOT_FOUND,
+        WireWorkRegisterRefusal::StaleRegisterVersion { .. }
+        | WireWorkRegisterRefusal::ResponsibilityExists
+        | WireWorkRegisterRefusal::ParticipantExists
+        | WireWorkRegisterRefusal::ProposalNotOpen
+        | WireWorkRegisterRefusal::RulingNotOperative => StatusCode::CONFLICT,
+        WireWorkRegisterRefusal::AuthorityNotKnown => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::FORBIDDEN,
+    };
+    let code = wire.code().to_string();
+    let details = RestWorkRegisterErrorDetails::Refusal(WorkRegisterErrorData::new(wire));
+    (
+        status,
+        Json(RestWorkRegisterError {
+            error: message,
+            code,
+            details: Some(details),
+        }),
+    )
+        .into_response()
+}
+
+async fn workgraph_register_input(mut request: axum::extract::Request) -> Response {
+    use axum::extract::FromRequest;
+    use meerkat_contracts::WorkRegisterInputParams;
+
+    let Some(RegisterInputAuthority(service)) = request.extensions_mut().remove() else {
+        return register_refusal(meerkat::WorkRegisterRefusal::ActorRequired);
+    };
+    let Ok(Json(params)) = Json::<WorkRegisterInputParams>::from_request(request, &()).await else {
+        return ApiError::BadRequest("invalid register input".into()).into_response();
+    };
+    match service.input(params.into()).await {
+        Ok(outcome) => Json(outcome).into_response(),
+        Err(meerkat::WorkRegisterError::Refused(reason)) => register_refusal(reason),
+        Err(meerkat::WorkRegisterError::Graph(error)) => {
+            workgraph_error_to_api(error).into_response()
+        }
+        Err(_) => ApiError::Internal("register input unavailable".into()).into_response(),
+    }
 }
 
 async fn workgraph_goal_status(
@@ -7205,10 +7550,7 @@ async fn get_session(
         .session_service
         .read(&session_id)
         .await
-        .map_err(|e| match e {
-            SessionError::NotFound { .. } => ApiError::NotFound(format!("Session not found: {id}")),
-            _ => ApiError::Internal(format!("{e}")),
-        })?;
+        .map_err(|error| read_session_error_to_api(&id, error))?;
 
     let created_at: DateTime<Utc> = view.state.created_at.into();
     let updated_at: DateTime<Utc> = view.state.updated_at.into();
@@ -7605,11 +7947,23 @@ async fn continue_session(
     Path(id): Path<String>,
     headers: axum::http::HeaderMap,
     Json(req): Json<ContinueSessionRequest>,
-) -> Result<Json<SessionResponse>, ApiError> {
+) -> Result<Json<SessionAnswer>, ApiError> {
     let req_ctx = extract_request_context(&headers, &state.request_executor)?;
     let executor = state.request_executor.clone();
     let outcome = Box::pin(continue_session_inner(&state, &id, req, req_ctx.clone())).await;
     with_request_lifecycle(&executor, req_ctx, outcome).await
+}
+
+/// Both continue paths use the defaults of the snapshot selected under
+/// the registration lock. Check it before reserving an admission.
+fn rest_session_defaults(
+    session: &Session,
+) -> Result<meerkat_core::session_recovery::SessionDefaults, ApiError> {
+    session
+        .validate_for_resume()
+        .map_err(create_session_error_to_api)?;
+    meerkat_core::session_recovery::SessionDefaults::from_session(session)
+        .map_err(|error| ApiError::Internal(error.to_string()))
 }
 
 /// Continue an existing session (typed-terminal inner body).
@@ -7618,7 +7972,7 @@ async fn continue_session_inner(
     id: &str,
     req: ContinueSessionRequest,
     req_ctx: Option<RequestContext>,
-) -> RequestTerminal<Result<Json<SessionResponse>, ApiError>> {
+) -> RequestTerminal<Result<Json<SessionAnswer>, ApiError>> {
     if let Err(e) = validate_public_peer_meta(req.peer_meta.as_ref()) {
         return RequestTerminal::RespondWithoutPublish(Err(e));
     }
@@ -7815,22 +8169,21 @@ async fn continue_session_inner(
                 return RequestTerminal::RespondWithoutPublish(Err(error));
             }
         };
-        let session_defaults =
-            match meerkat_core::session_recovery::SessionDefaults::from_session(&session) {
-                Ok(defaults) => defaults,
-                Err(error) => {
-                    let error = unregister_rest_runtime_after_api_error_locked(
-                        state,
-                        &session_id,
-                        runtime_was_registered,
-                        ApiError::Internal(error.to_string()),
-                    )
-                    .await;
-                    drop(caller_event_tx);
-                    drain_event_forwarder(&session_id, forward_task).await;
-                    return RequestTerminal::RespondWithoutPublish(Err(error));
-                }
-            };
+        let session_defaults = match rest_session_defaults(&session) {
+            Ok(defaults) => defaults,
+            Err(error) => {
+                let error = unregister_rest_runtime_after_api_error_locked(
+                    state,
+                    &session_id,
+                    runtime_was_registered,
+                    error,
+                )
+                .await;
+                drop(caller_event_tx);
+                drain_event_forwarder(&session_id, forward_task).await;
+                return RequestTerminal::RespondWithoutPublish(Err(error));
+            }
+        };
         let stored_metadata = session_defaults.metadata.clone();
         let keep_alive = match keep_alive_override {
             Some(val) => val,
@@ -7877,8 +8230,8 @@ async fn continue_session_inner(
             Err(err) => {
                 drop(caller_event_tx);
                 drain_event_forwarder(&session_id, forward_task).await;
-                return RequestTerminal::RespondWithoutPublish(Err(ApiError::Conflict(
-                    err.to_string(),
+                return RequestTerminal::RespondWithoutPublish(Err(turn_admission_error_to_api(
+                    err,
                 )));
             }
         };
@@ -7947,6 +8300,8 @@ async fn continue_session_inner(
             model_fallback: None,
             tool_access_policy: None,
             declared_tool_restriction: None,
+            // No tool discovery choice: the build does what it did before.
+            tool_discovery: Default::default(),
             tool_dispatch_admission: None,
             application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
             tool_consequence_policy_registry: None,
@@ -8128,7 +8483,8 @@ async fn continue_session_inner(
                 // rebuild that provider authentication prevented keeps the
                 // answer it had (HTTP 500 `INTERNAL_ERROR`) and carries the
                 // typed failure as details.
-                let rebuild_error = reasoning_effort_refused_api_error(&e)
+                let rebuild_error = session_restore_rejected_api_error(&e)
+                    .or_else(|| reasoning_effort_refused_api_error(&e))
                     .or_else(|| account_model_refused_api_error(&e))
                     .unwrap_or_else(|| {
                         let message = format!("Failed to rebuild session: {e}");
@@ -8276,7 +8632,7 @@ async fn continue_session_inner(
                     state,
                     &session_id,
                     runtime_was_registered,
-                    ApiError::Internal(err.to_string()),
+                    runtime_input_error_to_api(err),
                 )
                 .await;
                 drop(caller_event_tx);
@@ -8324,7 +8680,7 @@ async fn continue_session_inner(
                 .map_err(|error| rest_completion_cleanup_error(&cleanup_session_id, error))
             })
         });
-        completion_handle_to_api_result(
+        completion_handle_to_api_answer(
             "continue_rebuild",
             state,
             &outcome,
@@ -8393,22 +8749,21 @@ async fn continue_session_inner(
                 ))));
             }
         };
-        let session_defaults =
-            match meerkat_core::session_recovery::SessionDefaults::from_session(&session) {
-                Ok(defaults) => defaults,
-                Err(error) => {
-                    let error = unregister_rest_runtime_after_api_error_locked(
-                        state,
-                        &session_id,
-                        runtime_was_registered,
-                        ApiError::Internal(error.to_string()),
-                    )
-                    .await;
-                    drop(caller_event_tx);
-                    drain_event_forwarder(&session_id, forward_task).await;
-                    return RequestTerminal::RespondWithoutPublish(Err(error));
-                }
-            };
+        let session_defaults = match rest_session_defaults(&session) {
+            Ok(defaults) => defaults,
+            Err(error) => {
+                let error = unregister_rest_runtime_after_api_error_locked(
+                    state,
+                    &session_id,
+                    runtime_was_registered,
+                    error,
+                )
+                .await;
+                drop(caller_event_tx);
+                drain_event_forwarder(&session_id, forward_task).await;
+                return RequestTerminal::RespondWithoutPublish(Err(error));
+            }
+        };
         let stored_metadata = session_defaults.metadata;
         let keep_alive = match keep_alive_override {
             Some(val) => val,
@@ -8511,7 +8866,7 @@ async fn continue_session_inner(
                         state,
                         &session_id,
                         runtime_was_registered,
-                        ApiError::Conflict(err.to_string()),
+                        turn_admission_error_to_api(err),
                     )
                     .await;
                     drop(caller_event_tx);
@@ -8647,7 +9002,7 @@ async fn continue_session_inner(
                 state,
                 &session_id,
                 runtime_was_registered,
-                runtime_executor_attach_error_to_api(error),
+                error.into_api_error(),
             )
             .await;
             drop(caller_event_tx);
@@ -8766,7 +9121,7 @@ async fn continue_session_inner(
                     state,
                     &session_id,
                     runtime_was_registered,
-                    ApiError::Internal(err.to_string()),
+                    runtime_input_error_to_api(err),
                 )
                 .await;
                 drop(caller_event_tx);
@@ -8871,7 +9226,7 @@ async fn continue_session_inner(
         drop(runtime_registration_guard);
         drop(runtime_registration_lock);
 
-        completion_handle_to_api_result(
+        completion_handle_to_api_answer(
             "continue",
             state,
             &outcome,
@@ -8888,9 +9243,9 @@ async fn continue_session_inner(
     drain_event_forwarder(&session_id, forward_task).await;
 
     match final_result {
-        Ok(run_result) => {
-            RequestTerminal::Publish(Ok(Json(run_result_to_response(run_result, &state.realm))))
-        }
+        Ok((run_result, skill_resolution_failures)) => RequestTerminal::Publish(Ok(Json(
+            run_result_to_answer(run_result, skill_resolution_failures, &state.realm),
+        ))),
         Err(err) => {
             // Body-free: a failed run may keep its provisional tail, and a
             // body read would replace the run's error with the tail's
@@ -9895,6 +10250,33 @@ fn reasoning_effort_refused_turn_api_error(
     })
 }
 
+/// Only the Core restore record is public. Settlement diagnostics that
+/// might wrap it are outside this response.
+fn session_restore_rejected_api_error(error: &SessionError) -> Option<ApiError> {
+    let error = error.primary_error();
+    if !error.is_restore_rejected() {
+        return None;
+    }
+    Some(ApiError::InternalWithData {
+        message: error.to_string(),
+        code: "INTERNAL_ERROR".to_string(),
+        details: meerkat_contracts::error::session_error_details(error)?,
+    })
+}
+
+fn turn_admission_error_to_api(error: SessionError) -> ApiError {
+    session_restore_rejected_api_error(&error)
+        .unwrap_or_else(|| ApiError::Conflict(error.to_string()))
+}
+
+fn read_session_error_to_api(id: &str, error: SessionError) -> ApiError {
+    match error {
+        SessionError::NotFound { .. } => ApiError::NotFound(format!("Session not found: {id}")),
+        other => session_restore_rejected_api_error(&other)
+            .unwrap_or_else(|| ApiError::Internal(other.to_string())),
+    }
+}
+
 fn session_busy_api_error(error: &SessionError) -> Option<ApiError> {
     match error.primary_error() {
         SessionError::FailedWithData { message, data }
@@ -10118,11 +10500,14 @@ mod tests {
 
     mod allowed_origins_tests;
     pub(crate) mod committed_reads_tests;
+    mod compaction_near_notice_config_tests;
     mod config_patch_body_tests;
     mod config_set_body_tests;
     mod copilot_sign_in_at_the_door_tests;
     mod default_context_root_tests;
+    mod preload_skill_left_out_tests;
     mod served_hosts_tests;
+    mod skill_resources_config_tests;
     mod webhook_secret_order_tests;
     use futures::stream;
     use meerkat::{OccurrenceFailureClass, OccurrencePhase, ScheduleId};
@@ -10137,6 +10522,30 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn build_release_pending_is_a_retryable_session_busy_error() {
+        let busy =
+            runtime_input_error_to_api(meerkat_runtime::RuntimeDriverError::BuildReleasePending {
+                state: meerkat_runtime::RuntimeState::Running,
+            })
+            .into_response();
+        assert_eq!(busy.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(busy.into_body(), 4096).await.unwrap();
+        let answer: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(answer["code"], "SESSION_BUSY");
+        assert_eq!(
+            answer["details"],
+            json!({
+                "kind": "build_release_pending",
+                "retryable": true,
+            })
+        );
+        assert!(matches!(
+            runtime_input_error_to_api(meerkat_runtime::RuntimeDriverError::Destroyed),
+            ApiError::Internal(_)
+        ));
+    }
 
     /// A WorkGraph write whose attention mark could not be made is answered
     /// with the service's own text and nothing of this door's: an internal
@@ -10184,6 +10593,52 @@ mod tests {
                 "audited_endpoint_divergence",
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn restore_rejected_read_create_and_attach_return_only_the_core_details() {
+        let rejection = || {
+            SessionError::restore_rejected(meerkat_core::service::SessionRestoreRecord::Metadata)
+        };
+        for error in [
+            read_session_error_to_api("private session id", rejection()),
+            create_session_error_to_api(rejection()),
+            turn_admission_error_to_api(rejection()),
+            RestAttachError::from(rejection()).into_api_error(),
+        ] {
+            let (status, payload) = api_error_status_and_payload(error).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                payload,
+                json!({
+                    "code": "INTERNAL_ERROR",
+                    "error": "Stored session settings could not be restored.",
+                    "details": {
+                        "kind": "session_restore_rejected",
+                        "record": "metadata",
+                        "retryable": false,
+                    },
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn restore_rejected_mapping_preserves_absence_and_other_read_failures() {
+        let session = Session::new();
+        assert!(!session_metadata_marks_mob_member(&session).unwrap());
+        assert!(matches!(
+            read_session_error_to_api("missing", SessionError::NotFound { id: session.id().clone() }),
+            ApiError::NotFound(message) if message == "Session not found: missing"
+        ));
+        let unrelated = SessionError::FailedWithData {
+            message: "other failure".into(),
+            data: json!({"kind": "other"}),
+        };
+        assert!(matches!(
+            read_session_error_to_api("example", unrelated),
+            ApiError::Internal(message) if message == "other failure"
+        ));
     }
 
     /// REST's answer for a session withheld from resume by a durable hold:
@@ -14150,6 +14605,32 @@ mod tests {
         // runtime_adapter is always present (non-optional)
     }
 
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm. On this host that is the realm the state was loaded for: the
+    /// schedule service states it, and it is the realm this host's schedule
+    /// session host builds a session in when a create spec names none
+    /// (`scheduled_session_build_names_the_hosts_realm_for_a_spec_that_names_none`).
+    /// The service is the one the host's persistence gives. It commissions
+    /// its schedules for no agent: this host starts on no governed realm
+    /// (`rest_startup_refuses_a_governed_realm`), and every other realm's
+    /// service records none.
+    #[tokio::test]
+    async fn the_schedule_service_stands_in_the_realm_this_host_was_loaded_for() {
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.schedule_service.realm(),
+            Some(state.realm.clone()),
+            "the schedule service states the realm the state was loaded for"
+        );
+        assert!(
+            state.schedule_service.commissioning_agent().is_none(),
+            "the schedule service commissions its schedules for no agent"
+        );
+    }
+
     /// A pre-0.8.37 `[model_fallback] enabled = true` document (no chain)
     /// loads with fallback disabled instead of refusing startup, and loading
     /// never rewrites it. Writes stay strict
@@ -14385,7 +14866,7 @@ mod tests {
         config.agent.model = "claude-opus-4-7".to_string();
         config.models.anthropic = "claude-sonnet-4-6".to_string();
 
-        let resolved = resolve_rest_create_session_model(&config, None, None, None)
+        let resolved = resolve_rest_create_session_model(&config, None, None, None, None)
             .expect("REST lowers through shared resolver");
         assert_eq!(resolved.model, "claude-opus-4-7");
         assert_eq!(resolved.provider, Provider::Anthropic);
@@ -14394,7 +14875,7 @@ mod tests {
     #[test]
     fn rest_create_session_resolution_preserves_inherited_binding_owner() {
         let (config, binding) = rest_inherited_gemini_binding();
-        let resolved = resolve_rest_create_session_model(&config, None, None, Some(binding))
+        let resolved = resolve_rest_create_session_model(&config, None, None, Some(binding), None)
             .expect("REST resolves inherited binding");
 
         assert_eq!(resolved.model, "gemini-3.1-flash-lite-preview");
@@ -14417,6 +14898,7 @@ mod tests {
             Some("gpt-5.5".to_string()),
             None,
             Some(binding),
+            None,
         )
         .expect_err("known model owner must match binding provider");
 
@@ -15170,6 +15652,224 @@ auth_profile = "openai_key"
         .expect("the host loads");
         state.llm_client_override = Some(Arc::new(CallScriptLlmClient));
         state
+    }
+
+    /// A REST host over `root` in the realm `realm_id`, whose own
+    /// configuration is `config_toml`. The scripted model resolves no
+    /// credential.
+    async fn rest_host_in_realm(
+        root: &std::path::Path,
+        realm_id: &str,
+        config_toml: &str,
+    ) -> AppState {
+        let realms_root = root.join("realms");
+        let realm_root = realms_root.join(realm_id);
+        tokio::fs::create_dir_all(&realm_root).await.unwrap();
+        tokio::fs::write(realm_root.join("config.toml"), config_toml)
+            .await
+            .unwrap();
+        let mut bootstrap = RuntimeBootstrap::default();
+        bootstrap.realm.state_root = Some(realms_root);
+        bootstrap.realm.selection = meerkat_core::RealmSelection::Explicit {
+            realm_id: realm_id.to_string(),
+        };
+        bootstrap.context.context_root = Some(root.to_path_buf());
+        bootstrap.context.user_config_root = Some(root.join("user"));
+        let mut state = AppState::load_from_with_bootstrap(
+            root.to_path_buf(),
+            bootstrap,
+            false,
+            test_credential_store(root),
+        )
+        .await
+        .expect("the host loads");
+        state.llm_client_override = Some(Arc::new(CallScriptLlmClient));
+        state
+    }
+
+    /// A host in a realm whose only OpenAI binding is a GitHub Copilot route,
+    /// while the reserved `global` realm holds no route. At both places the
+    /// host resolves a session's model, the create path and the path that
+    /// rebuilds a session given no model, a request that names no model
+    /// takes the Copilot route's default: the model a request that names
+    /// that route takes.
+    #[tokio::test]
+    async fn rest_resolves_a_session_model_in_the_host_realm() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = rest_host_in_realm(
+            temp.path(),
+            "rest-route-default-test",
+            r#"
+[realm.rest-route-default-test.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.rest-route-default-test.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "COPILOT_GITHUB_TOKEN", fallback = ["GH_TOKEN", "GITHUB_TOKEN"] }
+[realm.rest-route-default-test.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#,
+        )
+        .await;
+        let route = meerkat_core::AuthBindingRef {
+            realm: state.realm.clone(),
+            binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+            profile: None,
+            origin: meerkat_core::BindingOrigin::Configured,
+        };
+        let named = resolve_rest_create_session_model_for_state(&state, None, None, Some(route))
+            .await
+            .map_err(|_| "a request that names the route")
+            .unwrap();
+        assert_eq!(
+            named.model,
+            meerkat_models::openai_route_default_model(
+                meerkat_core::provider_matrix::OpenAiBackendKind::Copilot
+            )
+        );
+
+        let created = resolve_rest_create_session_model_for_state(&state, None, None, None)
+            .await
+            .map_err(|_| "the create path")
+            .unwrap();
+        assert_eq!(created.model, named.model);
+        assert_eq!(created.provider, Provider::OpenAI);
+        assert_eq!(created.auth_binding, None);
+
+        let rebuilt = resolve_default_model(&state)
+            .await
+            .map_err(|_| "the rebuild path")
+            .unwrap();
+        assert_eq!(rebuilt, named.model);
+    }
+
+    /// No production source of this crate resolves a session model outside
+    /// the realm the host serves. None calls the facade's realm-less
+    /// resolver, which reads the routes of the reserved `global` realm. The
+    /// realm-taking resolver is called in one place, the wrapper
+    /// `resolve_rest_create_session_model`. The wrapper is called in two
+    /// places, by the helper of the create path and by the helper of the
+    /// rebuild path, each on one line that ends with the host's realm. A
+    /// file's production text is its text outside every inline test module,
+    /// which starts at a column 0 line that opens a module below a
+    /// `#[cfg(test)]` or `#[cfg(all(test, ...))]` attribute and ends at the
+    /// next line that is exactly `}`. Test files (`tests.rs`, `*_tests.rs`)
+    /// and test directories (`tests`, `*_tests`) are not read.
+    #[test]
+    fn no_production_source_resolves_a_session_model_outside_the_host_realm() {
+        // The text of a file outside its inline test modules.
+        fn production_text(text: &str) -> String {
+            let mut production = String::new();
+            let mut test_gated = false;
+            let mut in_test_module = false;
+            for line in text.lines() {
+                if in_test_module {
+                    in_test_module = line != "}";
+                    continue;
+                }
+                let declares_module =
+                    line.starts_with("mod ") || (line.starts_with("pub") && line.contains(" mod "));
+                if test_gated && declares_module && line.ends_with('{') {
+                    test_gated = false;
+                    in_test_module = true;
+                    continue;
+                }
+                if line == "#[cfg(test)]" || line.starts_with("#[cfg(all(test,") {
+                    test_gated = true;
+                } else if !line.starts_with("#[") && !line.starts_with("//") {
+                    test_gated = false;
+                }
+                production.push_str(line);
+                production.push('\n');
+            }
+            production
+        }
+        // For each file under `directory` whose production text calls a
+        // resolver, its calls of the facade's realm-less resolver, of the
+        // facade's realm-taking resolver and of the wrapper, and its lines
+        // that call the wrapper and end with the host's realm.
+        fn visit(
+            directory: &std::path::Path,
+            needles: &[String; 5],
+            found: &mut Vec<(String, [usize; 4])>,
+        ) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if path.is_dir() {
+                    if name != "tests" && !name.ends_with("_tests") {
+                        visit(&path, needles, found);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                    continue;
+                }
+                let text = production_text(&std::fs::read_to_string(&path).unwrap());
+                let occurrences = |index: usize| text.matches(needles[index].as_str()).count();
+                let with_the_host_realm = text
+                    .lines()
+                    .filter(|line| line.contains(needles[2].as_str()))
+                    .filter(|line| line.ends_with(needles[4].as_str()))
+                    .count();
+                // A definition holds the text of a call once and is no call.
+                let calls = [
+                    occurrences(0),
+                    occurrences(1),
+                    occurrences(2) - occurrences(3),
+                    with_the_host_realm,
+                ];
+                if calls != [0; 4] {
+                    found.push((path.display().to_string(), calls));
+                }
+            }
+        }
+        // Each name is spelled in parts so that the text of this row holds
+        // none of the calls it counts.
+        let wrapper = ["resolve_rest_create_session", "_model"].concat();
+        let needles = [
+            ["resolve_create_session_model", "("].concat(),
+            ["resolve_create_session_model", "_in_realm", "("].concat(),
+            format!("{wrapper}("),
+            format!("fn {wrapper}("),
+            ["Some(&state", ".realm))"].concat(),
+        ];
+        // Read when the test runs: cargo and nextest (also from an archive)
+        // set CARGO_MANIFEST_DIR for the test process, so an archived test
+        // binary never carries the builder's path.
+        let source = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR")
+                .expect("CARGO_MANIFEST_DIR is set for test processes"),
+        )
+        .join("src");
+        let mut found = Vec::new();
+        visit(&source, &needles, &mut found);
+        found.sort();
+        let mut total = [0usize; 4];
+        for (_, calls) in &found {
+            for (sum, count) in total.iter_mut().zip(calls) {
+                *sum += count;
+            }
+        }
+        assert_eq!(
+            total,
+            [0, 1, 2, 2],
+            "calls that resolve a session model in the production text of this crate, as \
+             [realm-less facade calls, realm-taking facade calls, wrapper calls, wrapper calls \
+             on a line that ends with the host's realm] by file: {found:?}. A session's model \
+             is resolved through `resolve_rest_create_session_model_for_state` or \
+             `resolve_default_model`, which hand the facade the realm the host builds its \
+             sessions in. A new call site calls one of them. If it needs a wrapper call of its \
+             own, that call passes the host's realm on its line, and then the expected counts \
+             in this row move."
+        );
     }
 
     /// One `POST` with a JSON body on `app`: the status and the JSON answer.
@@ -19169,7 +19869,7 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         async fn continue_turn(
             &self,
             prompt: &str,
-        ) -> RequestTerminal<Result<Json<SessionResponse>, ApiError>> {
+        ) -> RequestTerminal<Result<Json<SessionAnswer>, ApiError>> {
             let session_id = self.session_id.to_string();
             Box::pin(continue_session_inner(
                 &self.state,
@@ -20812,6 +21512,317 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(payload["session_id"].is_string());
         assert_eq!(payload["text"], "ok");
+    }
+
+    /// A session created with labels keeps them: the list answers them after
+    /// its first turn has run, a label filter returns it, a filter on another
+    /// value does not, and its details answer them. A host loaded again over
+    /// the same directory answers the same, and continuing the session there,
+    /// which names no labels, leaves them as they are.
+    #[tokio::test]
+    async fn test_list_sessions_label_filter_returns_a_session_that_has_run() {
+        async fn get(app: &Router, uri: &str) -> (StatusCode, Value) {
+            use axum::body::Body;
+            use http_body_util::BodyExt;
+            use tower::ServiceExt;
+
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let payload = serde_json::from_slice(&body)
+                .unwrap_or_else(|_| json!(String::from_utf8_lossy(&body)));
+            (status, payload)
+        }
+
+        /// The list, the label filters and the details of `session_id` all
+        /// answer `labels`, and a filter on another value does not return it.
+        async fn assert_answers(app: &Router, session_id: &str, labels: &Value, stage: &str) {
+            let (status, all) = get(app, "/sessions").await;
+            assert_eq!(status, StatusCode::OK, "{stage}: {all}");
+            let listed = |payload: &Value| {
+                payload["sessions"].as_array().and_then(|sessions| {
+                    sessions
+                        .iter()
+                        .find(|session| session["session_id"] == session_id)
+                        .map(|session| session["labels"].clone())
+                })
+            };
+            assert_eq!(
+                listed(&all).as_ref(),
+                Some(labels),
+                "{stage}: the list answers the session's labels: {all}"
+            );
+            for filter in ["label=env%3Dtest", "label=team%3Dinfra"] {
+                let (status, filtered) = get(app, &format!("/sessions?{filter}")).await;
+                assert_eq!(status, StatusCode::OK, "{stage}: {filter}: {filtered}");
+                assert_eq!(
+                    listed(&filtered).as_ref(),
+                    Some(labels),
+                    "{stage}: {filter} returns the session: {filtered}"
+                );
+            }
+            let (status, other) = get(app, "/sessions?label=env%3Dprod").await;
+            assert_eq!(status, StatusCode::OK, "{stage}: {other}");
+            assert_eq!(
+                listed(&other),
+                None,
+                "{stage}: a filter on another value does not return the session: {other}"
+            );
+            let (status, details) = get(app, &format!("/sessions/{session_id}")).await;
+            assert_eq!(status, StatusCode::OK, "{stage}: {details}");
+            assert_eq!(
+                &details["labels"], labels,
+                "{stage}: the session's details answer its labels: {details}"
+            );
+        }
+
+        let temp = TempDir::new().unwrap();
+        let labels = json!({"env": "test", "team": "infra"});
+        // Both hosts are loaded in one named realm, so the second reads what
+        // the first stored.
+        let mut bootstrap = RuntimeBootstrap::default();
+        bootstrap.realm.selection = RealmSelection::Explicit {
+            realm_id: "session-labels".to_string(),
+        };
+        bootstrap.realm.state_root = Some(temp.path().join("realms"));
+        bootstrap.context.context_root = Some(temp.path().to_path_buf());
+        bootstrap.context.user_config_root = Some(temp.path().join("user"));
+
+        let mut first = AppState::load_from_with_bootstrap(
+            temp.path().to_path_buf(),
+            bootstrap.clone(),
+            false,
+            test_credential_store(temp.path()),
+        )
+        .await
+        .unwrap();
+        first.llm_client_override = Some(Arc::new(MockLlmClient));
+        let app = router(first.clone());
+        let (status, created) = rest_post(
+            &app,
+            "/sessions",
+            json!({"prompt": "Reply briefly.", "labels": labels}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the create failed: {created}");
+        assert_eq!(created["text"], "ok", "the create ran its first turn");
+        let session_id = created["session_id"].as_str().unwrap().to_string();
+        assert_answers(&app, &session_id, &labels, "after the first turn").await;
+
+        drop(app);
+        first.shutdown_schedule_host().await;
+        unregister_runtime_sessions_for_shutdown(&first).await;
+        drop(first);
+
+        let mut second = AppState::load_from_with_bootstrap(
+            temp.path().to_path_buf(),
+            bootstrap,
+            false,
+            test_credential_store(temp.path()),
+        )
+        .await
+        .unwrap();
+        second.llm_client_override = Some(Arc::new(MockLlmClient));
+        let app = router(second.clone());
+        assert_answers(&app, &session_id, &labels, "a host loaded again").await;
+
+        // A continue names no labels: the session built again from its
+        // stored record keeps the labels it was created with.
+        let (status, continued) = rest_post(
+            &app,
+            &format!("/sessions/{session_id}/messages"),
+            json!({"session_id": session_id, "prompt": "And once more."}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the continue failed: {continued}");
+        assert_answers(&app, &session_id, &labels, "continued after the restart").await;
+    }
+
+    /// The list reads its `label` query as the repeatable filter it is
+    /// documented as: no pair, one pair, two pairs. A value without `=` is
+    /// the caller's mistake and answers 400.
+    #[tokio::test]
+    async fn test_list_sessions_reads_its_label_query() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let app = router(state.clone());
+
+        for (uri, expected) in [
+            ("/sessions", StatusCode::OK),
+            ("/sessions?label=env%3Dprod", StatusCode::OK),
+            (
+                "/sessions?label=env%3Dprod&label=team%3Dinfra",
+                StatusCode::OK,
+            ),
+            (
+                "/sessions?limit=5&label=env%3Dprod&offset=0",
+                StatusCode::OK,
+            ),
+            ("/sessions?label=env", StatusCode::BAD_REQUEST),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(status, expected, "{uri}: {text}");
+            if expected == StatusCode::OK {
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["sessions"], json!([]), "{uri}: an empty realm");
+            } else {
+                assert!(
+                    text.contains("malformed label filter"),
+                    "{uri}: the refusal names the malformed filter: {text}"
+                );
+            }
+        }
+    }
+
+    /// `limit` and `offset` are read at most once each, as before the query
+    /// was read by hand: a second `limit` or a second `offset` answers 400.
+    /// A query key the list does not know is ignored.
+    #[tokio::test]
+    async fn test_list_sessions_reads_limit_and_offset_once_and_ignores_other_keys() {
+        use axum::body::Body;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let temp = TempDir::new().unwrap();
+        let state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        let app = router(state.clone());
+
+        for (uri, expected) in [
+            ("/sessions?limit=1&limit=2", StatusCode::BAD_REQUEST),
+            ("/sessions?offset=0&offset=1", StatusCode::BAD_REQUEST),
+            ("/sessions?limit=5&anything=x", StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(status, expected, "{uri}: {text}");
+            if expected == StatusCode::OK {
+                let payload: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload["sessions"], json!([]), "{uri}: an empty realm");
+            }
+        }
+    }
+
+    /// The values a `label` pair may take. A pair is split at its first `=`,
+    /// so a value may hold `=`; a value may be empty; an empty key names a
+    /// label with an empty key. The same pair named twice is one pair. The
+    /// list returns the sessions that carry every pair, so a key named with
+    /// two different values can match none and answers 400.
+    #[tokio::test]
+    async fn test_list_sessions_label_filter_edge_values() {
+        let temp = TempDir::new().unwrap();
+        let mut state = AppState::load_from(temp.path().to_path_buf())
+            .await
+            .unwrap();
+        state.llm_client_override = Some(Arc::new(MockLlmClient));
+        let app = router(state.clone());
+
+        let mut created = Vec::new();
+        for (name, labels) in [
+            ("expression", json!({"env": "test", "expr": "a=b"})),
+            ("blank", json!({"env": "test", "blank": ""})),
+            ("plain", json!({"env": "test"})),
+        ] {
+            let (status, answer) = rest_post(
+                &app,
+                "/sessions",
+                json!({"prompt": "Reply briefly.", "labels": labels}),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "the create of {name} failed: {answer}"
+            );
+            created.push((name, answer["session_id"].as_str().unwrap().to_string()));
+        }
+        // The names of the created sessions a list returns, in name order.
+        let returned = |payload: &Value| {
+            let mut names: Vec<&str> = created
+                .iter()
+                .filter(|(_, id)| {
+                    payload["sessions"].as_array().is_some_and(|sessions| {
+                        sessions
+                            .iter()
+                            .any(|session| session["session_id"] == id.as_str())
+                    })
+                })
+                .map(|(name, _)| *name)
+                .collect();
+            names.sort_unstable();
+            names
+        };
+
+        for (query, expected) in [
+            ("label=expr%3Da%3Db", vec!["expression"]),
+            ("label=blank%3D", vec!["blank"]),
+            ("label=%3Dv", vec![]),
+            (
+                "label=env%3Dtest&label=env%3Dtest",
+                vec!["blank", "expression", "plain"],
+            ),
+            ("label=env%3Dtest&label=expr%3Da%3Db", vec!["expression"]),
+        ] {
+            let (status, payload) = rest_request(&app, "GET", &format!("/sessions?{query}")).await;
+            assert_eq!(status, StatusCode::OK, "{query}: {payload}");
+            assert_eq!(returned(&payload), expected, "{query}: {payload}");
+        }
+
+        for query in [
+            "label=env%3Dtest&label=env%3Dprod",
+            "label=env%3Dprod&label=expr%3Da%3Db&label=env%3Dtest",
+        ] {
+            let (status, payload) = rest_request(&app, "GET", &format!("/sessions?{query}")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {payload}");
+            assert!(
+                payload
+                    .to_string()
+                    .contains("`env` is named with two values"),
+                "{query}: the refusal names the key: {payload}"
+            );
+        }
     }
 
     /// A `POST /sessions` whose reasoning effort level the route does not
@@ -23509,6 +24520,189 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
         assert_eq!(payload["details"]["resumable"], json!(true));
     }
 
+    /// A running session's turn that ended because its credential needs a
+    /// new sign-in keeps the failed turn's answer (HTTP 500, `TURN_ABANDONED`)
+    /// and hands its turn error on unchanged: the reason names the binding
+    /// to sign in to. So does the first turn of the request that created the
+    /// session (`SESSION_CREATED_WITH_TURN_FAILURE`), in both places that
+    /// answer carries the turn error. The answers for the bare
+    /// `llm_auth_error` are pinned by the row above: the two rows together
+    /// say that nothing but the reason differs.
+    #[tokio::test]
+    async fn a_failed_turn_that_needs_a_new_sign_in_names_the_binding_in_its_details() {
+        let session_id = SessionId::new();
+        let realm = meerkat_core::RealmId::parse("test-realm").expect("valid test realm id");
+        let reason = json!({
+            "reason_type": "auth_reauth_required",
+            "binding_key": "global/copilot_openai",
+            "message": "provider authentication failed: provider=openai \
+                        kind=user_reauth_required binding=global/copilot_openai",
+        });
+        let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+            meerkat_core::TurnTerminalCauseKind::LlmFailure,
+            meerkat_core::TurnTerminalOutcome::Failed,
+            "the failure's sentence",
+        );
+        turn_error.provider = Some("openai".to_string());
+        turn_error.retryable = Some(false);
+        turn_error.reason =
+            Some(serde_json::from_value(reason.clone()).expect("the reason is a released one"));
+
+        let failed = completion_outcome_to_api_result(
+            meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                reason: "LLM failure terminal turn".to_string(),
+                error: turn_error.clone(),
+            },
+            &session_id,
+            &realm,
+            false,
+        )
+        .expect_err("a failed turn is an API error");
+        let (status, payload) = api_error_status_and_payload(failed).await;
+        println!("REST, a running turn that needs a new sign-in: {status} {payload}");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(payload["code"], json!("TURN_ABANDONED"));
+        assert_eq!(payload["details"], json!({ "error": turn_error }));
+        assert_eq!(payload["details"]["error"]["kind"], json!("llm_failure"));
+        assert_eq!(payload["details"]["error"]["reason"], reason);
+
+        // The first turn of the request that created the session.
+        let first_turn = completion_outcome_to_api_result(
+            meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                reason: "LLM failure terminal turn".to_string(),
+                error: turn_error,
+            },
+            &session_id,
+            &realm,
+            true,
+        )
+        .expect_err("a failed first turn is an API error");
+        let (status, payload) = api_error_status_and_payload(first_turn).await;
+        println!(
+            "REST, a created session's first turn that needs a new sign-in: {status} {payload}"
+        );
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(payload["code"], json!("SESSION_CREATED_WITH_TURN_FAILURE"));
+        assert_eq!(
+            payload["details"]["turn_error_code"],
+            json!("TURN_ABANDONED")
+        );
+        assert_eq!(payload["details"]["error"]["reason"], reason);
+        assert_eq!(
+            payload["details"]["turn_error_details"]["error"]["reason"],
+            reason
+        );
+    }
+
+    /// A required sign-in reads alike wherever it is met. The turn error of
+    /// a session's own binding and the one of its model fallback target get
+    /// the same answer: the two differ in the binding they name and its
+    /// provider, nowhere else. A turn held on a fallback target that has no
+    /// usable credential keeps the failed turn's answer too, with its own
+    /// typed reason in the details.
+    #[tokio::test]
+    async fn a_required_sign_in_reads_alike_for_an_own_binding_and_a_fallback_target() {
+        let session_id = SessionId::new();
+        let realm = meerkat_core::RealmId::parse("test-realm").expect("valid test realm id");
+        let answer_for = |reason: &str, turn_error: meerkat_core::TurnErrorMetadata| {
+            completion_outcome_to_api_result(
+                meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                    reason: reason.to_string(),
+                    error: turn_error,
+                },
+                &session_id,
+                &realm,
+                false,
+            )
+            .expect_err("a failed turn is an API error")
+        };
+        let sign_in_required = |provider: &str, binding: &str| {
+            let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+                meerkat_core::TurnTerminalCauseKind::LlmFailure,
+                meerkat_core::TurnTerminalOutcome::Failed,
+                format!("LLM error ({provider}): Authentication failed: user reauth required"),
+            );
+            turn_error.provider = Some(provider.to_string());
+            turn_error.retryable = Some(false);
+            turn_error.reason = Some(
+                serde_json::from_value(json!({
+                    "reason_type": "auth_reauth_required",
+                    "binding_key": format!("global/{binding}"),
+                    "message": format!(
+                        "provider authentication failed: provider={provider} \
+                         kind=user_reauth_required binding=global/{binding}"
+                    ),
+                }))
+                .expect("the reason is a released one"),
+            );
+            turn_error
+        };
+
+        let failed = "LLM failure terminal turn";
+        let own_answer = answer_for(failed, sign_in_required("openai", "own_sign_in"));
+        let (own_status, own) = api_error_status_and_payload(own_answer).await;
+        let target_answer = answer_for(failed, sign_in_required("anthropic", "fallback_key"));
+        let (target_status, target) = api_error_status_and_payload(target_answer).await;
+        println!("REST, a fallback target that needs a new sign-in: {target_status} {target}");
+        assert_eq!(
+            (own_status, target_status),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::INTERNAL_SERVER_ERROR
+            )
+        );
+        assert_eq!(target["code"], json!("TURN_ABANDONED"));
+        assert_eq!(
+            target["details"]["error"]["reason"]["binding_key"],
+            json!("global/fallback_key"),
+            "the target's answer names the target's binding: {target}"
+        );
+        let renamed: serde_json::Value = serde_json::from_str(
+            &target
+                .to_string()
+                .replace("fallback_key", "own_sign_in")
+                .replace("anthropic", "openai"),
+        )
+        .expect("the renamed answer is JSON");
+        assert_eq!(
+            renamed, own,
+            "the two answers differ in the binding and its provider only"
+        );
+
+        let mut held = meerkat_core::TurnErrorMetadata::terminal(
+            meerkat_core::TurnTerminalCauseKind::FatalFailure,
+            meerkat_core::TurnTerminalOutcome::Failed,
+            "fallback-origin session requires explicit model reconfiguration",
+        );
+        held.provider = Some("anthropic".to_string());
+        held.model = Some("claude-sonnet-4-5".to_string());
+        held.retryable = Some(false);
+        held.reason = Some(
+            serde_json::from_value(json!({
+                "reason_type": "model_fallback_resume_held",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-5",
+                "reason": "auth_unavailable",
+            }))
+            .expect("the reason is a released one"),
+        );
+        let held_answer = answer_for("fatal turn failure", held);
+        let (held_status, held) = api_error_status_and_payload(held_answer).await;
+        println!("REST, a turn held on a fallback target: {held_status} {held}");
+        assert_eq!(held_status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(held["code"], json!("TURN_ABANDONED"));
+        assert_eq!(
+            held["details"]["error"]["kind"],
+            json!("fatal_failure"),
+            "{held}"
+        );
+        assert_eq!(
+            held["details"]["error"]["reason"]["reason_type"],
+            json!("model_fallback_resume_held"),
+            "{held}"
+        );
+    }
+
     #[test]
     fn create_session_error_to_api_surfaces_cancelled_as_request_cancelled() {
         let err = create_session_error_to_api(SessionError::Agent(
@@ -25050,7 +26244,7 @@ matching the required schema. Output ONLY the JSON, no additional text or markdo
                 meerkat::surface::CancelOutcome::Cancelled
             );
 
-            let result = with_request_lifecycle(
+            let result = with_request_lifecycle::<SessionAnswer>(
                 &executor,
                 Some(ctx),
                 RequestTerminal::Publish(Err(ApiError::Internal(

@@ -131,12 +131,12 @@ it("loads each agent's day into the ledger, the retired member's included", asyn
   // The ledger pairs the history's run ends: the turns are spans in the
   // day lanes, though no live frame ever showed them.
   await vi.waitFor(() => {
-    expect(document.querySelector(`[data-testid="timeline-span:${RUN}"]`)).not.toBeNull();
-    expect(document.querySelector(`[data-testid="timeline-span:${RETIRED_RUN}"]`)).not.toBeNull();
+    expect(document.querySelector(`[data-testid="timeline-span:run:billing:${RUN}"]`)).not.toBeNull();
+    expect(document.querySelector(`[data-testid="timeline-span:run:weekend-cover:${RETIRED_RUN}"]`)).not.toBeNull();
   }, { timeout: 3_000 });
   expect(document.querySelector('[data-testid="timeline-lane:weekend-cover"]')).not.toBeNull();
-  expect(document.querySelector(`[data-testid="timeline-span:${RUN}"]`)?.getAttribute("data-state")).toBe("done");
-  expect(document.querySelector(`[data-testid="timeline-span:${RETIRED_RUN}"]`)?.getAttribute("data-state")).toBe("cancelled");
+  expect(document.querySelector(`[data-testid="timeline-span:run:billing:${RUN}"]`)?.getAttribute("data-state")).toBe("done");
+  expect(document.querySelector(`[data-testid="timeline-span:run:weekend-cover:${RETIRED_RUN}"]`)?.getAttribute("data-state")).toBe("cancelled");
 
   // The retire row reads as a sentence, and the turn as one row.
   const story = screen.getByRole("list", { name: "The day's events, newest first" });

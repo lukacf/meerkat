@@ -54,7 +54,7 @@ name: Meta CI
 #                              request also runs the bin tests and
 #                              meta-extension-state's suite)
 #   rust-conformance         - pull requests: meta-store-conformance's suite
-#   rust-integration (x4)    - pull requests: Meta's integration tests,
+#   rust-integration (x6)    - pull requests: Meta's integration tests,
 #                              sharded by test target name
 #   rust-features-check      - the no-default-features check
 #   rust-extension-state     - the extension-state feature's integration
@@ -64,8 +64,8 @@ name: Meta CI
 #   rust-voice               - the openai-live feature's voice integration
 #                              cases (a pull request also runs the gateway
 #                              binaries' voice cases)
-#   rust-voice-lib           - pull requests: that feature's lib voice cases,
-#                              a part of the unit-test build per leg (x3)
+#   rust-voice-lib           - pull requests: that feature's lib voice cases
+#                              in one verified part or all three unit parts
 #   console-backends         - the five acceptance backends and the incident
 #                              pack's two binaries, built once for the
 #                              console, console-browser and
@@ -167,7 +167,8 @@ jobs:
   # Meta's runs none: meta=false, and every other job is skipped.
   changes:
     name: changes
-    runs-on: ubuntu-24.04
+    # Queue the two classifiers together before the first wave of Cargo jobs.
+    runs-on: "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release Core and Meta ') && contains(github.event.head_commit.message, 'CI-Plan: workspace') && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}"
     timeout-minutes: 10
     outputs:
       rust: ${{ steps.classify.outputs.rust }}
@@ -179,6 +180,7 @@ jobs:
       console_perf: ${{ steps.classify.outputs.console_perf }}
       flow_editor: ${{ steps.classify.outputs.flow_editor }}
       meta: ${{ steps.classify.outputs.meta }}
+      voice_eligible: ${{ steps.voice.outputs.eligible }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -231,6 +233,26 @@ jobs:
           else
             grep -Ex "(${lanes// /|})=(true|false)" "${result}" >> "${GITHUB_OUTPUT}"
           fi
+      # The base classifier alone selects lanes. This check can only choose
+      # the layout of the PR voice lib job. Missing or inconclusive evidence
+      # keeps all three numbered parts.
+      - id: voice
+        working-directory: .
+        env:
+          EVENT: ${{ github.event_name }}
+          VOICE: ${{ steps.classify.outputs.voice }}
+        run: |
+          set -o pipefail
+          eligible=false
+          # A PR changing the selector or the inventory must run all
+          # numbered parts. Only execute the selector from the base here.
+          if [[ "${EVENT}" == pull_request && "${VOICE}" == true ]] &&
+             git show HEAD^1:scripts/unit-test-parts.py | cmp -s - scripts/unit-test-parts.py &&
+             git show HEAD^1:scripts/unit-voice-tests.json | cmp -s - scripts/unit-voice-tests.json &&
+             python3 -I scripts/unit-test-parts.py voice-eligible; then
+            eligible=true
+          fi
+          echo "eligible=${eligible}" >> "${GITHUB_OUTPUT}"
 
   # The checks that compile nothing: the repository contract tests, the
   # classifier and workflow contracts, version parity, publication and
@@ -253,6 +275,8 @@ jobs:
       - run: scripts/verify-version-parity.sh
       - run: python3 scripts/verify-runtime-options-reachable.py
       - run: python3 scripts/verify-decorator-authority.py
+      - run: python3 scripts/approval-contract.py
+      - run: python3 scripts/test_approval_contract.py
       - run: python3 scripts/verify-session-service-decorators.py
       - run: python3 scripts/test_verify_session_service_decorators.py
       - run: python3 scripts/test_ci_workflow.py
@@ -266,6 +290,7 @@ jobs:
       - run: python3 scripts/test_installer_publish_dispatch.py
       - run: python3 scripts/test_verify_published_registries.py
       - run: python3 scripts/test_verify_release_assets.py
+      - run: python3 scripts/test_verify_colony_release.py
       - run: python3 scripts/verify-crate-publication.py
       - run: python3 scripts/test_verify_crate_publication.py
       - run: python3 scripts/verify-crate-package-files.py
@@ -380,6 +405,8 @@ jobs:
         with:
           tool: nextest
       - run: python -m pip install 'sdk/python[dev]'
+      # Local channel fixtures for the joint shared-files tests.
+      - run: python -m pip install 'python-telegram-bot==22.7' 'httpx>=0.28.1,<0.29' 'anyio>=4.13,<5'
       # Gateway-backed structural tests materialize OpenAI profiles but never
       # issue provider requests. Meerkat resolves auth during construction, so
       # give those tests an explicit non-secret bootstrap credential instead of
@@ -388,11 +415,13 @@ jobs:
       - run: make test-python CARGO=../scripts/repo-cargo
         env:
           OPENAI_API_KEY: meta-ci-bootstrap-only-not-a-secret
+          META_TEST_SHARED_FILES: "1"
       # The SDK productization row: one ignored test of the integration
       # target sdk_productization. After TypeScript validate, it runs the
-      # named keyless SQLite memory and work-order cases and both SDKs'
-      # parity and productization scripts against the rpc_gateway the test
-      # build links (the Python SDK installed into a
+      # named keyless cases (the titles that runGatewayCases lists in
+      # meta/sdk/typescript/scripts/productization.cjs) and
+      # both SDKs' parity and productization scripts against the
+      # rpc_gateway the test build links (the Python SDK installed into a
       # fresh venv), and asserts each script's summary: nothing failed and
       # exactly the listed check names. No other lane runs it, since it is
       # ignored, so it runs here when this job runs on a push or on a
@@ -400,7 +429,8 @@ jobs:
       # nothing is a failure.
       # The step then reads its own output and fails unless it holds the
       # row's PASS line once, the summary line of one test run and passed,
-      # the six named TypeScript gateway passes, and the four parity and
+      # the receipt of the named TypeScript gateway cases with their count,
+      # and the four parity and
       # productization summaries (with counts and names). The target
       # holds this one test: a second test in it changes the summary line
       # and fails the step until the step names it. The step sets no
@@ -442,7 +472,7 @@ jobs:
           }
           need 1 "^ +PASS \\[[^]]*\\] +(\\([0-9]+/[0-9]+\\) +)?meerkat-meta::sdk_productization ${row}\$"
           need 1 '^ +Summary \[[^]]*\] 1 test run: 1 passed( \(1 slow\))?, 0 skipped$'
-          need 1 '^ *TypeScript gateway acceptance: 6 named cases passed$'
+          need 1 '^ *TypeScript gateway acceptance: 87 named cases passed$'
           need 1 '^ *SDK SUMMARY typescript parity: 8 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY typescript productization: 12 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY python parity: 8 passed, 0 failed: .+'
@@ -488,7 +518,15 @@ jobs:
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
-    timeout-minutes: 90
+    # A leg compiles this workspace's own crates and then its part of the
+    # harness, and reads neither from the compile cache. On a pull request
+    # whose external crates all came from the cache (run 48753255540, 11
+    # December 2026) the three legs took 61, 65 and 80 minutes; the longest
+    # spent 31 minutes before Meta's own crate and 48 on its part of the
+    # harness. A version bump's pull request is the same build. The limit is
+    # the 150 minutes of the two lib jobs, which build the same way
+    # (test_the_three_jobs_that_build_a_lib_harness_on_a_pull_request_have_150_minutes).
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -1006,9 +1044,12 @@ jobs:
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A cold pull request round compiled Core's crates twice here, once for
     # the examples (dev) and once for the bins' tests (the test profile): PR
-    # #2011's run was cut at 60 minutes in the second build. The limit stays
-    # as it was: no cold round with one profile has been measured.
-    timeout-minutes: 90
+    # #2011's run was cut at 60 minutes in the second build. No cold pull
+    # request round with one profile has been measured.
+    # 150 minutes, for the reason given at rust-voice: this job's time on a
+    # push that moved Core is the build of Meta's library (84.0 and 78.1
+    # minutes on the two pushes measured there, of the 90 it had).
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -1056,8 +1097,8 @@ jobs:
         env:
           RUST_MIN_STACK: "16777216"
         run: |
-          ./scripts/repo-cargo nextest run -p meerkat-meta --bins --no-fail-fast
-          ./scripts/repo-cargo nextest run -p meta-extension-state --no-fail-fast
+          ./scripts/repo-cargo nextest run -p meerkat-meta --bins --no-tests=fail --no-fail-fast
+          ./scripts/repo-cargo nextest run -p meta-extension-state --no-tests=fail --no-fail-fast
 
   # meta-store-conformance's suite, on a pull request that reaches the rust
   # lane (the root CI runs it on the push). Selected alone, as the root CI's
@@ -1108,17 +1149,18 @@ jobs:
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
-        run: ./scripts/repo-cargo nextest run -p meta-store-conformance --no-fail-fast
+        run: ./scripts/repo-cargo nextest run -p meta-store-conformance --no-tests=fail --no-fail-fast
 
   # meerkat-meta's integration tests with default features, on a pull
   # request that reaches the integration lane (the root CI's closure-tests
-  # rows run them on the push), in four shards by test target name: each
-  # shard compiles the meerkat-meta library (337 s on 4 CPUs of the machine
-  # the budget was sized on) and its own targets, so the shards split the
-  # link time as well as the run time. Each class holds about a quarter of
-  # the targets' measured build and test time (170 targets: 1092 s of builds
-  # and 1017 s of tests, four at a time); identity_first_* alone held a
-  # third, so its targets are split in two. Selecting meerkat-meta alone, as
+  # rows run them on the push), in six shards by test target name. Each
+  # shard builds the library and links only its own targets. In run
+  # 52181188869, shard 1 built 43 binaries in 86 minutes and hit the
+  # job limit during tests. Spread its cross-mob and identity targets
+  # across shards 2 and 6, which finished in 62 and 56 minutes.
+  # Keep meta_machines and decision_notice_at_opening together on shard 4
+  # for the checker and the SDK seeds.
+  # Selecting meerkat-meta alone, as
   # rust-unit does, keeps Core's crates the root CI's sccache objects. Every
   # integration test target of meerkat-meta matches exactly one pattern
   # (scripts/test_ci_workflow.py checks it). The idle CPU gate asserts an
@@ -1126,7 +1168,7 @@ jobs:
   # runners cannot meet (HOSTED_RUNNER_EXCLUDED_BINARIES in the root plan);
   # it runs locally and in the release-gate protocol.
   rust-integration:
-    name: rust-integration (${{ matrix.shard }}/4)
+    name: rust-integration (${{ matrix.shard }}/6)
     needs: changes
     if: needs.changes.outputs.integration == 'true' && github.event_name == 'pull_request'
     strategy:
@@ -1134,13 +1176,17 @@ jobs:
       matrix:
         include:
           - shard: 1
-            tests: "identity_first_[a-h]* [ejkqt]*"
+            tests: "idle* in* identity_r* identity_first_[d-z]*"
           - shard: 2
-            tests: "[bcglnv]*"
+            tests: "gateway_[!ah]* gating* go* cr*"
           - shard: 3
-            tests: "identity_first_[i-z]* identity_reset_* idle* i[!d]* [afhpuxyz]*"
+            tests: "[abfhlnsuvxyz]* gateway_a*"
           - shard: 4
-            tests: "[dmorsw]*"
+            tests: "[dor]* gateway_h* m[!e]* me[!t]* meta_[j-z]*"
+          - shard: 5
+            tests: "c[!r]* meta_[a-i]* [ejkpqt]*"
+          - shard: 6
+            tests: "w* identity_first_[a-c]*"
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
@@ -1186,7 +1232,7 @@ jobs:
         uses: ./.github/actions/setup-cargo-tool-ci
         with:
           tool: nextest
-      # The runtimes of the SDK step that ends this shard (the SDK jobs' own
+      # The runtimes of the SDK step on shard 4 (the SDK jobs' own
       # versions), set up BEFORE the shard's build: a setup action exports
       # variables, and one that a build script tracks would make the SDK
       # step's Cargo calls rebuild from that crate up if it changed between
@@ -1200,18 +1246,23 @@ jobs:
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "20"
+      # meta_machines checks the same declarations as production. Only
+      # its shard needs the pinned model checker and a JDK.
+      - if: matrix.shard == 4
+        uses: ./.github/actions/setup-tlc-ci
       # One --test per pattern; read splits the list without expanding the
       # globs against the checkout.
       - name: Integration tests
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
+          META_MACHINE_TLC: "1"
           TESTS: ${{ matrix.tests }}
         run: |
           read -r -a patterns <<< "${TESTS}"
           tests=()
           for pattern in "${patterns[@]}"; do tests+=(--test "${pattern}"); done
-          ./scripts/repo-cargo nextest run -p meerkat-meta "${tests[@]}" -E 'not test(converged_idle_gateway_consumes_near_zero_cpu)' --no-fail-fast
+          ./scripts/repo-cargo nextest run -p meerkat-meta "${tests[@]}" --timings -E 'not test(converged_idle_gateway_consumes_near_zero_cpu)' --no-tests=fail --no-fail-fast
       # The held-question rows of the two SDKs (three each) need a question
       # set that is pending before a gateway starts, which no SDK call opens,
       # so test-python and test-typescript skip them. They run here, in the
@@ -1230,6 +1281,39 @@ jobs:
           python -m pip install 'sdk/python[dev]'
           npm --prefix sdk/typescript ci --silent --no-fund --no-audit
           PYTHON=python scripts/run-sdk-held-question-rows.sh --built-already
+      # One compile per shard. Keep only its canonical report, even after a
+      # test failure. As in rust-unit-build, withhold the cache's name.
+      - name: Stage the integration shard's Cargo timing report
+        id: timings
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          python3 -I - <<'PY'
+          import os
+          from pathlib import Path
+
+          target = Path(os.environ["CARGO_TARGET_DIR"])
+          report = target / "cargo-timings" / "cargo-timing.html"
+          if any(path.is_symlink() for path in (target, report.parent, report)) or not report.is_file():
+              raise SystemExit
+          data = report.read_bytes()
+          bucket = os.environ.get("SCCACHE_GCS_BUCKET_NAME", "").encode()
+          if not data or (bucket and bucket in data):
+              raise SystemExit
+          with (Path(os.environ["RUNNER_TEMP"]) / report.name).open("xb") as staged:
+              staged.write(data)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("ready=true", file=output)
+          PY
+      - name: Retain the integration shard's Cargo timing report
+        if: ${{ !cancelled() && steps.timings.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: meta-ci-timings-${{ github.job }}-shard${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cargo-timing.html
+          if-no-files-found: ignore
+          retention-days: 7
 
   # meerkat-meta without its default features, which no other lane
   # compiles (a check). Not a duplicate of the push's root rows, so it runs
@@ -1285,7 +1369,10 @@ jobs:
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
-    timeout-minutes: 90
+    # 150 minutes, for the reason given at rust-voice: this job's time on a
+    # push that moved Core is the build of Meta's library (78.8 and 80.7
+    # minutes on the two pushes measured there, of the 90 it had).
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -1342,7 +1429,15 @@ jobs:
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
-    timeout-minutes: 90
+    # A leg compiles this workspace's own crates and then its part of the
+    # harness, and reads neither from the compile cache. On a pull request
+    # whose external crates all came from the cache (run 48753255540, 11
+    # December 2026) the three legs took 83, 84 and 85 minutes; the second
+    # spent 35 minutes before Meta's own crate and 49 on its part of the
+    # harness. A version bump's pull request is the same build. The limit is
+    # 150 minutes, as for rust-voice-lib and rust-unit-build
+    # (test_the_three_jobs_that_build_a_lib_harness_on_a_pull_request_have_150_minutes).
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -1658,7 +1753,7 @@ jobs:
       # two words), in nextest: its filter can also keep a part after the
       # first to the tests under its own modules, which Cargo's name filters
       # cannot, so a case in an ungated module runs in the first part only.
-      # A part that holds none of the cases passes.
+      # Each numbered part owns matching tests. Fail if it runs none.
       - name: Extension-state lib tests
         working-directory: .
         env:
@@ -1668,7 +1763,7 @@ jobs:
           cases='test(extension_) | test(document_mcp_child_supply)'
           own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
           if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
-          ./scripts/repo-cargo nextest run -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,unit-part-${PART}" --lib -E "${cases}" --no-tests=pass --no-fail-fast
+          ./scripts/repo-cargo nextest run -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,unit-part-${PART}" --lib -E "${cases}" --no-tests=fail --no-fail-fast
       # The reports Cargo wrote for the compile (--timings), as evidence
       # beside the lines above. Never a reason to fail the job.
       - name: Retain the Cargo timing reports
@@ -1693,7 +1788,18 @@ jobs:
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
-    timeout-minutes: 90
+    # Since then the build of Meta's library, most of it one compiler thread,
+    # grew to within minutes of the 90 this job and five others had. On two
+    # consecutive pushes that moved Core (runs 48358054162 and 48390316808)
+    # rust-examples took 84.0 and 78.1 minutes, rust-extension-state 78.8 and
+    # 80.7, console-backends 88.5 and 79.9, console-fixtures 76.6 and 77.0,
+    # flow-editor 76.7 and 76.0, and this job 84.9 minutes and then a cut at
+    # 90, in its build step after 89 min 37 s: no test had started, and the
+    # gate failed the run on the cut. Which of the six is slowest depends on
+    # the runner (the five others moved by -10 to +2 per cent between the two
+    # runs, while this job's build took 84 min 2 s in the first), so all six
+    # get 150 minutes.
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
@@ -1751,25 +1857,36 @@ jobs:
   # runner this job alone can pass the budget, and it runs only for a pull
   # request that changes the feature's own inputs.
   rust-voice-lib:
-    name: rust-voice-lib (part ${{ matrix.part }}/3)
+    name: rust-voice-lib (part ${{ matrix.part == 'voice' && 'voice' || format('{0}/3', matrix.part) }})
     needs: changes
     if: needs.changes.outputs.voice == 'true' && github.event_name == 'pull_request'
-    # The harness compiles in parts, a leg per part, as rust-unit-build's
-    # does and for the same reason; each of the job's cases runs in one leg.
+    # Only a positive eligibility result selects the dedicated harness.
+    # Keep the two possible matrices literal, independent of script output.
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3]
+        part: ${{ fromJSON(needs.changes.outputs.voice_eligible == 'true' && '["voice"]' || '[1,2,3]') }}
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
-    timeout-minutes: 90
+    # A leg compiles this workspace's own crates and then its part of the
+    # harness, and reads neither from the compile cache. On a pull request
+    # whose external crates all came from the cache (run 48753255540, 11
+    # December 2026) the second leg took 87 minutes, 35 before Meta's own
+    # crate and 51 on its part of the harness, and the first and the third
+    # were cut at the 90 minutes this limit was, each with its part of the
+    # harness still compiling after 54 minutes. A version bump's pull
+    # request is the same build. 150 minutes leave room for a part of the
+    # harness that takes twice the 51 minutes measured
+    # (test_the_three_jobs_that_build_a_lib_harness_on_a_pull_request_have_150_minutes).
+    timeout-minutes: 150
     permissions:
       contents: read
       # The sccache bucket's workload identity, as in the root CI.
       id-token: write
     env:
       RUSTC_WRAPPER: sccache
+      VOICE_FEATURE: ${{ matrix.part == 'voice' && 'unit-voice' || format('unit-part-{0}', matrix.part) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -1831,7 +1948,7 @@ jobs:
         env:
           RUST_MIN_STACK: "16777216"
           PART: ${{ matrix.part }}
-        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo test -p meerkat-meta --features "openai-live,unit-split,unit-part-${PART}" --lib --timings --no-run
+        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo test -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --lib --timings --no-run
       # Measurement only: the difference of the compiler cache's counters
       # across the compile, and the timing report Cargo wrote. Every figure
       # is one the tool states; what cannot be read is printed as "unknown".
@@ -1843,7 +1960,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          INSTR_SELECTION: "meerkat-meta lib test, features openai-live, filters console_voice and gateway_openai_live_registration, unit part ${{ matrix.part }} of 3"
+          INSTR_SELECTION: "meerkat-meta lib test, features openai-live, filters console_voice and gateway_openai_live_registration, unit part ${{ matrix.part == 'voice' && 'voice' || format('{0} of 3', matrix.part) }}"
           INSTR_PACKAGE: meerkat-meta
         run: |
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-after.json" 2>/dev/null || true
@@ -2075,11 +2192,11 @@ jobs:
               except Exception as error:
                   say(f"unknown (a part of the report failed: {type(error).__name__})")
           PY
-      # The tests, on the build of the step above: the same package, feature
-      # and stack, and the job's two cases (a test whose name holds one of
-      # the two words), in nextest, whose filter keeps a part after the first
-      # to the tests under its own modules (see rust-extension-state-lib). A
-      # part that holds none of the cases passes.
+      # Check the dedicated harness's actual nextest inventory before
+      # running the same filter. A discrepancy or an empty selection fails.
+      # Each numbered part must also run cases under its ownership filter.
+      # Keep its list with the timing reports. A failed listing must neither
+      # publish a partial file nor skip the numbered tests.
       - name: Voice lib cases
         working-directory: .
         env:
@@ -2087,9 +2204,22 @@ jobs:
           PART: ${{ matrix.part }}
         run: |
           cases='test(console_voice) | test(gateway_openai_live_registration)'
-          own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
-          if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
-          ./scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,unit-part-${PART}" --lib -E "${cases}" --no-tests=pass --no-fail-fast
+          inventory="${RUNNER_TEMP}/voice-nextest-list.json"
+          list_voice() {
+            ./scripts/repo-cargo nextest list -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --message-format json --lib -E "${cases}" > "${inventory}"
+          }
+          if [[ "${PART}" == voice ]]; then
+            list_voice
+            python3 -I scripts/unit-test-parts.py voice-verify "${inventory}"
+          else
+            own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
+            if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
+            report="${CARGO_TARGET_DIR}/cargo-timings/voice-${GITHUB_SHA}-part${PART}.json"
+            if ! list_voice || ! test -s "${inventory}" || ! mv "${inventory}" "${report}"; then
+              echo "::warning::Could not retain voice inventory for part ${PART}"
+            fi
+          fi
+          ./scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --lib -E "${cases}" --no-tests=fail --no-fail-fast
       # The reports Cargo wrote for the compile (--timings), as evidence
       # beside the lines above. Never a reason to fail the job.
       - name: Retain the Cargo timing reports
@@ -2120,7 +2250,10 @@ jobs:
     if: needs.changes.outputs.console == 'true'
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
     # A build with compiler-cache misses took 52 to 59 minutes; packing and retaining the archive come after it.
-    timeout-minutes: 90
+    # 150 minutes, for the reason given at rust-voice: this job's time on a
+    # push that moved Core is the build of Meta's library (88.5 and 79.9
+    # minutes on the two pushes measured there, of the 90 it had).
+    timeout-minutes: 150
     permissions:
       contents: read
       id-token: write
@@ -2607,13 +2740,16 @@ jobs:
   # npm script's cargo test then finds both fresh).
   # Cold after a release version bump the job was cancelled at the old 60
   # minutes (push run 47526839788; its second attempt, warm, took 4 minutes),
-  # so it gets the 90 minutes of the Rust lanes.
+  # so it got the 90 minutes of the Rust lanes. It now has 150, for the
+  # reason given at rust-voice: its time on a push that moved Core is the
+  # build of Meta's library (76.6 and 77.0 minutes on the two pushes measured
+  # there).
   console-fixtures:
     name: console-fixtures
     needs: changes
     if: needs.changes.outputs.console == 'true'
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
       id-token: write
@@ -2798,7 +2934,7 @@ jobs:
   # host (flow-editor/test/flow-editor-binary.cjs finds it under
   # CARGO_TARGET_DIR).
   #
-  # Its limit is 90 minutes, as Meta's other compile lanes have, from this
+  # Its limit was 90 minutes, as Meta's other compile lanes had, from this
   # job's 41 runs on 100 consecutive pushes to main. The build step took
   # 1 min 42 s to 2 min 36 s in 23 of them, 25 min 9 s to 40 min 56 s in 16,
   # and 52 min 58 s and 58 min 33 s in two. The last was a push that moved
@@ -2808,7 +2944,11 @@ jobs:
   # before the build take about 1 min 15 s and the two browser checks about
   # 15 s together. How much of those builds the compiler cache served is
   # not known: the job printed the cache's counters only before the build.
-  # The build step's own limit sits under the job's, because a
+  # It now has 150 minutes, for the reason given at rust-voice: on the two
+  # pushes measured there the job took 76.7 and 76.0 minutes, the build step
+  # 74 min 28 s of the second.
+  # The build step's own limit sits under the job's (145 minutes under 150,
+  # the five minutes it had under 90), because a
   # step cut at the job's limit ends the job with no later step run, and the
   # counters after the build would not print. A build cut at its own limit
   # ends the job as failed, where a cut at the job's limit ended it as
@@ -2818,7 +2958,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.flow_editor == 'true'
     runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
       id-token: write
@@ -2855,7 +2995,7 @@ jobs:
       - run: npm --prefix flow-editor exec -- playwright install --with-deps chromium
       - name: Build the flow editor host
         working-directory: .
-        timeout-minutes: 85
+        timeout-minutes: 145
         run: ./scripts/repo-cargo build -p meerkat-meta --bin meta_flow_editor
       # The compiler cache's counters after the build, as in the warm-cache
       # job and with its text: whether the cache served a slow or cut build.
@@ -3208,7 +3348,7 @@ jobs:
           for entry in os.environ.get("GUARD_LANE_JOBS", "").split(","):
               lane_id, _, job_name = entry.partition("=")
               if lane_id and job_name:
-                  guard_jobs[lane_id] = job_name
+                  guard_jobs[lane_id] = job_name.split("|")
           exempt = {}
           if enforce:
               raw_reasons = os.environ.get("GUARD_LANE_REASONS", "")
@@ -3230,7 +3370,8 @@ jobs:
                       )
                       sys.exit(1)
                   if reasons and set(reasons) <= EXEMPT_REASONS:
-                      exempt[guard_jobs[lane_id]] = reasons
+                      for name in guard_jobs[lane_id]:
+                          exempt[name] = reasons
 
           def collect_lanes():
               # Start of every attempt so far; a carried-over job belongs to the

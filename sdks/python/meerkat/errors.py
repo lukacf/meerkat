@@ -347,6 +347,53 @@ def mob_quarantined(error: BaseException) -> MobQuarantinedRefusal | None:
     )
 
 
+AUTH_REAUTH_REQUIRED_REASON = "auth_reauth_required"
+"""``reason_type`` of a failed turn whose sign-in must be made again (see
+:func:`sign_in_required`)."""
+
+
+@_dataclass(frozen=True)
+class SignInRequired:
+    """A turn failed because its binding's sign-in must be made again.
+
+    ``binding_key`` names the binding the session runs on, as
+    ``<realm>/<binding>``: sign in again for it (``rkat auth login``, or the
+    host's own login flow), then send the turn again. ``message`` states the
+    same facts in one line; it holds none of the provider's own words.
+    """
+
+    binding_key: str
+    message: str
+
+
+def sign_in_required(error: BaseException) -> SignInRequired | None:
+    """The binding whose sign-in must be made again, for a failed turn.
+
+    A turn that ends because the runtime holds that its credential requires
+    a new sign-in fails with the provider failure code (JSON-RPC ``-32010``)
+    and ``error.data`` ``{"error": {"kind": "llm_failure", "reason":
+    {"reason_type": "auth_reauth_required", "binding_key", "message"}, ...}}``,
+    which the SDK keeps as ``MeerkatError.details``. Branch on it, never on
+    the error text. ``None`` for any other error: a credential the provider
+    refuses while the runtime requires no new sign-in keeps the reason
+    ``llm_auth_error``.
+    """
+    details = getattr(error, "details", None)
+    if not isinstance(details, dict):
+        return None
+    turn_error = details.get("error")
+    if not isinstance(turn_error, dict):
+        return None
+    reason = turn_error.get("reason")
+    if not isinstance(reason, dict) or reason.get("reason_type") != AUTH_REAUTH_REQUIRED_REASON:
+        return None
+    binding_key = reason.get("binding_key")
+    message = reason.get("message")
+    if not isinstance(binding_key, str) or not isinstance(message, str):
+        return None
+    return SignInRequired(binding_key=binding_key, message=message)
+
+
 class BinaryIntegrityError(MeerkatError):
     """A downloaded or cached ``rkat-rpc`` does not match its release digest.
 

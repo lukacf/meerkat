@@ -219,7 +219,17 @@ async fn builder_refuses_a_state_directory_another_runtime_holds() {
                 .build(),
         )
     };
+    let persisted_authority = || {
+        let bytes = std::fs::read(state.join("topology-control.json")).expect("read topology");
+        let topology: Value = serde_json::from_slice(&bytes).expect("persisted topology JSON");
+        topology["authority"]
+            .as_str()
+            .expect("bound authority")
+            .to_owned()
+    };
     let first = build().await.expect("first runtime");
+    let authority = first.mob_id();
+    assert_eq!(persisted_authority(), authority);
     let Err(refused) = build().await else {
         panic!("a second runtime on a held state directory must be refused");
     };
@@ -247,7 +257,58 @@ async fn builder_refuses_a_state_directory_another_runtime_holds() {
     let again = build()
         .await
         .expect("the same mob builds on the directory once the first runtime is gone");
+    assert_eq!(again.mob_id(), authority);
+    assert_eq!(persisted_authority(), authority);
     again.shutdown().await;
+}
+
+/// The startup scan runs while the runtime still holds its directory claim.
+/// Only the empty claim file is special. A second lock file that cannot be
+/// read must still stop startup and identify the offending file.
+#[tokio::test]
+async fn startup_under_claim_still_refuses_an_unreadable_neighbor() {
+    use meerkat_meta::native_startup::refuse_unready_state_dir;
+    use meerkat_meta::state_dir_claim::StateDirClaim;
+    use meerkat_meta::storage_layout::StorageLayoutError;
+    use meerkat_meta::storage_migrate_native::{NativeLayoutReason, NativeLayoutStatus};
+
+    let tmp = TempDir::new().expect("temp dir");
+    let claim = StateDirClaim::acquire(tmp.path()).expect("exclusive state directory claim");
+    let state = claim.state_dir();
+    refuse_unready_state_dir(state, None)
+        .await
+        .expect("startup under the directory's own claim");
+
+    let neighbor = state.join("other.lock");
+    #[cfg(windows)]
+    let _held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&neighbor)
+            .expect("hold an unrelated empty file against reads")
+    };
+    #[cfg(not(windows))]
+    {
+        // A malformed SQLite file fails even when the test runs as root.
+        let mut broken = b"SQLite format 3\0".to_vec();
+        broken.extend_from_slice(&[0xff; 512]);
+        std::fs::write(&neighbor, broken).expect("write an unreadable database");
+    }
+    let refused = refuse_unready_state_dir(state, None)
+        .await
+        .expect_err("the unrelated file must be probed");
+    assert!(
+        matches!(
+            &refused,
+            StorageLayoutError::NativeStorageMigrationRequired {
+                status: NativeLayoutStatus::NeedsMigration { reasons }, ..
+            } if matches!(reasons.as_slice(), [NativeLayoutReason::Unreadable { file, .. }] if file == "other.lock")
+        ),
+        "{refused}"
+    );
 }
 
 /// The builder claims its state directory only once the configuration is
@@ -1809,6 +1870,104 @@ impl MemberRouteGateway {
             self.log()
         );
     }
+}
+
+/// A held item can outlive both the connection outage and the host that
+/// observed it. Exercise each recovery step under a fresh store claim.
+#[test]
+fn rpc_gateway_recovers_a_manual_workgraph_hold_across_restarts() {
+    let scratch = TempDir::new().unwrap();
+    let init = json!({
+        "persistent_state": scratch.path().join("state"),
+        "mob_config": rpc_mob_config(),
+        "runtime_options": { "workgraph": true },
+    });
+    let start = |name| {
+        let mut gateway = MemberRouteGateway::launch(scratch.path(), name, &[]);
+        gateway.call_ok("meta/init", init.clone());
+        gateway
+    };
+
+    let mut host = start("block");
+    let created = host.call_ok(
+        "meta/workgraph/create",
+        json!({"title": "Publish candidate"}),
+    );
+    let id = created["item"]["id"].as_str().unwrap();
+    let get = |host: &mut MemberRouteGateway| {
+        host.call_ok("meta/workgraph/get", json!({"id": id}))["item"].clone()
+    };
+    let claim = |revision: u64| {
+        json!({
+            "id": id, "expected_revision": revision,
+            "owner": {"key": {"kind": "agent", "id": "worker"}},
+        })
+    };
+    let evidence = |revision: u64, note: &str| {
+        json!({
+            "id": id, "expected_revision": revision,
+            "evidence": {"kind": "finding", "id": note},
+        })
+    };
+    host.call_ok("meta/workgraph/claim", claim(1));
+    host.call_ok("meta/workgraph/evidence/add", evidence(2, "offline"));
+    host.call_ok(
+        "meta/workgraph/block",
+        json!({"id": id, "expected_revision": 3}),
+    );
+    let refused = host.call("meta/workgraph/claim", claim(4));
+    assert_eq!(refused["error"]["data"]["kind"], "workgraph_error");
+    host.call_ok("meta/workgraph/evidence/add", evidence(4, "claim-refused"));
+    host.call_ok("meta/workgraph/evidence/add", evidence(5, "online"));
+    let before = get(&mut host);
+    let events = host.call_ok("meta/workgraph/events", json!({}));
+    assert_eq!(before["revision"], 6);
+    assert_eq!(before["status"], "blocked");
+    assert_eq!(before["evidence_refs"].as_array().unwrap().len(), 3);
+    assert_eq!(events["events"].as_array().unwrap().len(), 6);
+    host.finish();
+
+    let mut host = start("unblock");
+    assert_eq!(get(&mut host), before);
+    assert_eq!(
+        host.call_ok("meta/workgraph/ready", json!({}))["items"],
+        json!([])
+    );
+    let stale = host.call(
+        "meta/workgraph/unblock",
+        json!({"id": id, "expected_revision": 4}),
+    );
+    assert_eq!(stale["error"]["code"], -32042);
+    host.call_ok(
+        "meta/workgraph/unblock",
+        json!({"id": id, "expected_revision": 6}),
+    );
+    host.finish();
+
+    let mut host = start("reclaim");
+    let open = get(&mut host);
+    assert_eq!(open["status"], "open");
+    assert_eq!(open["revision"], 7);
+    assert!(open["claim"].is_null());
+    assert_eq!(
+        host.call_ok("meta/workgraph/ready", json!({}))["items"][0]["id"],
+        id
+    );
+    host.call_ok("meta/workgraph/claim", claim(7));
+    host.finish();
+
+    let mut host = start("verify");
+    let recovered = get(&mut host);
+    assert_eq!(recovered["revision"], 8);
+    assert_eq!(recovered["claim"]["owner"]["key"]["id"], "worker");
+    assert_eq!(recovered["evidence_refs"], before["evidence_refs"]);
+    let history = host.call_ok("meta/workgraph/events", json!({}));
+    let rows = history["events"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(&rows[..6], events["events"].as_array().unwrap());
+    assert_eq!(rows[6]["kind"], "unblocked");
+    assert_eq!(rows[7]["kind"], "claimed");
+    host.finish();
 }
 
 /// One member session's own record of how its member was built.

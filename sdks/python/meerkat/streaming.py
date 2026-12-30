@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, AsyncIterator, Callable
 
 from .consent import CONSENT_NOTICE_NOTIFICATION
@@ -20,12 +20,12 @@ from .errors import (
     MeerkatError,
     meerkat_error_from_jsonrpc_code,
 )
-from .events import Event, StreamTruncated, TextDelta
+from .events import Event, SkillResolutionFailed, StreamTruncated, TextDelta
 from .tools import ToolCallDedupeKey, ToolCallRequester
 
 if TYPE_CHECKING:
     from .session import Session
-    from .types import RunResult
+    from .types import RunResult, SkillResolutionFailure
 
 RPC_STDOUT_LIMIT_BYTES = 64 * 1024 * 1024
 # The notification a stdio connection shows its operator a durable decision
@@ -537,6 +537,9 @@ class EventStream:
         self._dispatcher = dispatcher
         self._parse_result = parse_result
         self._result: RunResult | None = None
+        # The skills the `skill_resolution_failed` events of this stream
+        # named, for the result's `skill_resolution_failures`.
+        self._skill_resolution_failures: list[SkillResolutionFailure] = []
         self._pending_send = pending_send
         self._session = session
         self._pending_request_id = pending_request_id
@@ -583,7 +586,7 @@ class EventStream:
                         raw = self._event_queue.get_nowait()
                         if raw is None:
                             break
-                        yield parse_agent_event_envelope(raw).payload
+                        yield self._observed(raw)
                     self._finalise(await response_task)
                     return
 
@@ -601,13 +604,36 @@ class EventStream:
                     if raw is None:
                         self._finalise(await response_task)
                         return
-                    yield parse_agent_event_envelope(raw).payload
+                    yield self._observed(raw)
         finally:
             if queue_get is not None and not queue_get.done():
                 queue_get.cancel()
 
+    def _observed(self, raw: dict[str, Any]) -> Event:
+        """One raw event of this stream as its typed event.
+
+        A ``skill_resolution_failed`` event is also kept for the result: a
+        streaming call's answer does not repeat what its events said.
+        """
+        event = parse_agent_event_envelope(raw).payload
+        if isinstance(event, SkillResolutionFailed):
+            from .types import SkillResolutionFailure
+
+            self._skill_resolution_failures.append(
+                SkillResolutionFailure(skill_key=event.skill_key, reason=event.reason)
+            )
+        return event
+
     def _finalise(self, raw_result: dict[str, Any]) -> None:
-        self._result = self._parse_result(raw_result)
+        result = self._parse_result(raw_result)
+        # The developer reads the skills a build left out in one place, the
+        # result. An answer that names them itself is taken as it is; where
+        # it does not, the list is the one this stream's events named.
+        if result.skill_resolution_failures is None and self._skill_resolution_failures:
+            result = replace(
+                result, skill_resolution_failures=list(self._skill_resolution_failures)
+            )
+        self._result = result
         if not self._session_id:
             self._session_id = self._result.session_id
         if self._session is not None:

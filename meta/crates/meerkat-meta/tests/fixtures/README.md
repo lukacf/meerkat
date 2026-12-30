@@ -366,3 +366,16 @@ only to the released corpora.
   the script writes exactly that tree (apart from each blob's write time).
   To rewrite them after an intended format change, run the script on
   `blobs.jsonl` into a fresh directory and copy its `blobs/` here.
+
+- released_0_9_21_first_start/ - the state directory the published Meta
+  0.9.21 `rpc_gateway` left after its first start and a clean stop, packed
+  as `state.tar.gz` (40 files, 39,348 bytes; its README has the binary's
+  and the archive's digests, what the archive holds and how
+  `mint_released_0_9_21_first_start.py` made it). A synthetic mob of one
+  member; agent memory and mob announcements were off, so the directory
+  holds neither store, and the gateway's signing key file is left out.
+  Excluded from the published crate. Used by
+  `a_candidate_launch_over_a_published_first_start_makes_no_store_and_changes_no_row`
+  in `tests/mob_announcements_delivery_process.rs`: a candidate launch of
+  the build under test, with both stores enabled, changes the sidecar files
+  of the directory's SQLite stores and nothing else.

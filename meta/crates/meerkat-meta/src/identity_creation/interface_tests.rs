@@ -1418,19 +1418,16 @@ fn the_closed_vocabularies_list_every_wire_token() {
 }
 
 /// A directory entry writes its verdict flat: `verdict`, with `lines` for
-/// a decision and `reason` for a refusal when the host's rule gives one.
+/// a decision and `reason` for a refusal when the host's rule gives one. A
+/// page that does not say who asks, and a refused profile without a cause,
+/// write neither member.
 #[test]
 fn a_directory_entry_writes_its_verdict_flat() {
     let page = DirectoryPage {
+        requester: None,
         profiles: vec![
-            DirectoryProfile {
-                profile: "worker".to_owned(),
-                verdict: DirectoryVerdict::Allowed,
-            },
-            DirectoryProfile {
-                profile: "lead".to_owned(),
-                verdict: DirectoryVerdict::NotAllowed { reason: None },
-            },
+            DirectoryProfile::new("worker", DirectoryVerdict::Allowed),
+            DirectoryProfile::new("lead", DirectoryVerdict::NotAllowed { reason: None }),
         ],
         peers: vec![
             DirectoryPeer {
@@ -1479,6 +1476,76 @@ fn a_directory_entry_writes_its_verdict_flat() {
             "next": "warden",
         })
     );
+}
+
+/// A profile's entry that is not allowed writes why flat beside its
+/// verdict, as `cause`, and a page writes who the caller is for the host's
+/// rules, as `requester`: the kind, and the surface for the host alone.
+#[test]
+fn a_directory_page_writes_the_cause_of_a_refused_profile_and_who_asks() {
+    let causes = [
+        (DirectoryCause::NoRule, "no_rule"),
+        (DirectoryCause::RuleDenies, "rule_denies"),
+        (DirectoryCause::ApprovalUnavailable, "approval_unavailable"),
+        (DirectoryCause::NoPolicy, "no_policy"),
+    ];
+    let page = DirectoryPage {
+        requester: Some(DirectoryRequester::of(&Requester::Host {
+            surface: CONSOLE_SURFACE.to_owned(),
+        })),
+        profiles: causes
+            .iter()
+            .map(|(cause, token)| DirectoryProfile::not_allowed(*token, *cause))
+            .chain([DirectoryProfile::new("worker", DirectoryVerdict::Allowed)])
+            .collect(),
+        peers: Vec::new(),
+        next: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&page).expect("a directory page"),
+        json!({
+            "requester": {"kind": "host", "surface": "console"},
+            "profiles": [
+                {"profile": "no_rule", "verdict": "not_allowed", "cause": "no_rule"},
+                {"profile": "rule_denies", "verdict": "not_allowed", "cause": "rule_denies"},
+                {
+                    "profile": "approval_unavailable",
+                    "verdict": "not_allowed",
+                    "cause": "approval_unavailable",
+                },
+                {"profile": "no_policy", "verdict": "not_allowed", "cause": "no_policy"},
+                {"profile": "worker", "verdict": "allowed"},
+            ],
+            "peers": [],
+        })
+    );
+    // An agent and a person are named by their kind alone: the page names
+    // neither the agent nor the person.
+    for (requester, written) in [
+        (
+            Requester::Agent {
+                identity: "desk".to_owned(),
+            },
+            json!({"kind": "agent"}),
+        ),
+        (
+            Requester::Human {
+                principal: "principal:dana".to_owned(),
+            },
+            json!({"kind": "human"}),
+        ),
+        (
+            Requester::Host {
+                surface: "rpc".to_owned(),
+            },
+            json!({"kind": "host", "surface": "rpc"}),
+        ),
+    ] {
+        assert_eq!(
+            serde_json::to_value(DirectoryRequester::of(&requester)).expect("a requester"),
+            written
+        );
+    }
 }
 
 /// No action's rendering shows the spec digest the requester read, so two

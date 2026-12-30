@@ -170,9 +170,9 @@ export function agentNowLine(agent: ConsoleAgent, activity: AgentActivity, nowMs
   // names the two as what may be needed.
   if (health.kind === "broken") return { text: "Broken: it may need a respawn or a reset", live: false };
   if (health.kind === "stalled") {
-    return { text: lastProgress ? `No progress for ${shortSpan(nowMs - lastProgress)}, its run still open` : "No progress, its run still open", live: false };
+    return { text: lastProgress ? `No progress for ${shortSpan(nowMs - lastProgress)} · run still open` : "No progress · run still open", live: false };
   }
-  if (health.kind === "needs_repair") return { text: "Its saved session waits for a repair", live: false };
+  if (health.kind === "needs_repair") return { text: "Its saved session needs repair", live: false };
   if (agentWorking(agent, activity)) {
     const tool = activity.live.openTool;
     const run = activity.live.openRun;

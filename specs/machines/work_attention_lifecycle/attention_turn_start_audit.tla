@@ -75,6 +75,20 @@
 \*   - a mark reopens nothing and brings nothing into being: it is refused
 \*     with no record, on an unresolved or started record and on a record
 \*     baselined or weighed at the item's revision;
+\*   - a dependency release at the same item revision may instead
+\*     reconsider a settled record on a copy. AuditDependencyOnCopy
+\*     checks the generated arm's enabledness and its entire result.
+\*     This is an observation before an ordinary start decision, never
+\*     a committed mark or a start in AuditNext. The store owns the
+\*     sequence positions, the live dependency and writer observations,
+\*     and discarding the copy when no start commits. The audit checks
+\*     the arm given those facts, not the store or a history of closes.
+\*   - when a dependency start is withdrawn or the run staged nothing,
+\*     the store can supply the saved record of that very attempt to
+\*     restore it in the same transaction. AuditDependencyRestoration
+\*     checks the second arm given this evidence. It cannot establish
+\*     the origin of the saved record or the uninterrupted own writes.
+\*     Restoration must leave a later ordinary write owed even off Active.
 \*   - a completion counts only for the revision its turn was started at and
 \*     only for its own start (the count is its offer's plus one), never
 \*     moves the count, and is taken in every phase of the binding; it
@@ -141,8 +155,10 @@
 \* its own claimed_at and a lease end of none or AuditLeaseEnd) or claimed
 \* under another key; a clock that only moves forward; a switch the host
 \* turns on and off; and a ledger whose epoch may be raised and whose row may
-\* come to name another binding. Every observation handed to a generated arm
-\* is read from them. The audit states "the claim stands" and "the record is
+\* come to name another binding. The dependency probes also supply
+\* hypothetical sequence, revision and saved record inputs, including
+\* stale or inconsistent ones, without committing an audit step.
+\* The audit states "the claim stands" and "the record is
 \* trusted" in its own words below, not through the generated helpers and
 \* guards, so a wrong one is refused.
 \*
@@ -150,7 +166,7 @@
 \* reopen: that a record is read back as written, that a missing row reads as
 \* no record, and that the first record is written with its binding and by
 \* nothing else are held by the meerkat-workgraph rows, not here. Its
-\* observations come from one item and one binding, and they are never
+\* claim observations come from one item and one binding and are never
 \* contradictory (the target's claim and another owner's at once): the
 \* generated model's own check, which draws every input freely, covers that.
 \*
@@ -570,9 +586,8 @@
 \* of those (AuditAttemptVerdictExactlyOne,
 \* AuditContinuityAnswersTheComparison and the three on the store's part
 \* of the continuity answer); the second checks every other
-\* invariant, the fourteen on what the machine takes. What one run checks
-\* the others do not, and nothing is checked in none: the runner's lists
-\* say which.
+\* invariant, including the copy made for a released dependency.
+\* The runner lists each obligation for exactly one whole-space run.
 \* The run one machine step past the bound inside AuditQuietWorld checks
 \* every property and every invariant in one run, without the view.
 \*
@@ -946,6 +961,127 @@ AuditRecordTrusted ==
     /\ audit_row_epoch = audit_ledger_epoch
     /\ audit_row_names_binding
     /\ weighed_item_revision <= audit_item_revision
+
+\* The generated arm is asked about a copy. A fresh external release
+\* may recur even after a completed start at this same item revision.
+\* Keep both counts, claims and binding untouched. Only the two record
+\* fields below change, apart from the model's step counter.
+AuditDependencyResult(record, item) ==
+    /\ weighing_record' = record
+    /\ weighed_item_revision' = item
+    /\ model_step_count' = model_step_count + 1
+    /\ UNCHANGED <<phase, revision, paused_until_utc_ms, superseded_by_binding_key,
+                   terminal_at_utc_ms, bound_claimed_at_utc_ms, weighing_starts,
+                   started_claimed_at_utc_ms, incomplete_end_starts, marked_item_revision,
+                   started_over_record, started_over_item_revision, own_writes_through_item_revision>>
+
+AuditDependencyCopyResult == AuditDependencyResult("NeverWeighed", 0)
+
+AuditDependency(expected, item, carried, pursuing, ready, latest, covered, started) ==
+    ReconsiderReleasedDependency(expected, item, audit_row_epoch, audit_ledger_epoch,
+                                 audit_row_names_binding, carried, audit_enabled, pursuing,
+                                 ready, latest, covered, started)
+
+AuditDependencyFresh(latest, covered) ==
+    AuditDependency(revision, audit_item_revision, TRUE, TRUE, TRUE, latest, covered, 0)
+
+AuditDependencyCanReopen ==
+    /\ phase = "Active"
+    /\ audit_enabled
+    /\ AuditRecordTrusted
+    /\ weighing_record \in {"Baselined", "Weighed"}
+    /\ weighed_item_revision = audit_item_revision
+    /\ incomplete_end_starts = 0
+    /\ marked_item_revision = 0
+
+\* Ask about a new close in every state, even off Active, behind the
+\* item, under a marker, with an untrusted row, or with the switch off.
+\* The live item is normally past a kept mark's baseline. Offer the old
+\* projection too, so equality of revisions cannot hide a missing guard
+\* against erasing that mark. Where a close should reopen, vary each
+\* remaining input separately with the others permissive. Check both
+\* existence and absence of any wrong successor for each positive case.
+AuditDependencyOnCopy ==
+    /\ (ENABLED AuditDependencyFresh(1, 0)) = AuditDependencyCanReopen
+    /\ (marked_item_revision # 0 =>
+         ~ENABLED AuditDependency(revision, weighed_item_revision, TRUE, TRUE, TRUE, 1, 0, 0))
+    /\ (AuditDependencyCanReopen =>
+         /\ ~ENABLED (AuditDependencyFresh(1, 0) /\ ~AuditDependencyCopyResult)
+         /\ \A nextClose \in {2, 3} :
+              /\ ENABLED AuditDependencyFresh(nextClose, 1)
+              /\ ~ENABLED (AuditDependencyFresh(nextClose, 1) /\ ~AuditDependencyCopyResult)
+         /\ ~ENABLED AuditDependencyFresh(0, 0)
+         /\ ~ENABLED AuditDependencyFresh(1, 1)
+         /\ ~ENABLED AuditDependencyFresh(1, 2)
+         /\ ~ENABLED AuditDependency(revision - 1, audit_item_revision, TRUE, TRUE, TRUE, 1, 0, 0)
+         /\ ~ENABLED AuditDependency(revision + 1, audit_item_revision, TRUE, TRUE, TRUE, 1, 0, 0)
+         /\ ~ENABLED AuditDependency(revision, audit_item_revision, FALSE, TRUE, TRUE, 1, 0, 0)
+         /\ ~ENABLED AuditDependency(revision, audit_item_revision, TRUE, FALSE, TRUE, 1, 0, 0)
+         /\ ~ENABLED AuditDependency(revision, audit_item_revision, TRUE, TRUE, FALSE, 1, 0, 0)
+         /\ ~ENABLED AuditDependency(revision, audit_item_revision, TRUE, TRUE, TRUE, 1, 0, 1)
+         /\ ~ENABLED AuditDependency(revision, audit_item_revision, TRUE, TRUE, TRUE, 2, 0, 1))
+
+\* The first arm (withdrawal or end without staging) has already
+\* spent the count. Probe the generated second arm on the resulting
+\* record, without giving it a separate committed step. The runner
+\* checks the phase guard of each copy before this case split.
+AuditRestoreThrough(at, own, count, prior, captured, covered, latest, carried) ==
+    CASE phase = "Active" ->
+           RestoreReleasedDependencyActive(at, own, audit_item_revision, count, prior, captured, covered,
+               latest, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, carried)
+      [] phase = "Paused" ->
+           RestoreReleasedDependencyPaused(at, own, audit_item_revision, count, prior, captured, covered,
+               latest, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, carried)
+      [] phase = "Superseded" ->
+           RestoreReleasedDependencySuperseded(at, own, audit_item_revision, count, prior, captured, covered,
+               latest, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, carried)
+      [] phase = "Stopped" ->
+           RestoreReleasedDependencyStopped(at, own, audit_item_revision, count, prior, captured, covered,
+               latest, audit_row_epoch, audit_ledger_epoch, audit_row_names_binding, carried)
+
+AuditRestoreDependency(at, count, prior, captured, covered, latest, carried) ==
+    AuditRestoreThrough(at, 0, count, prior, captured, covered, latest, carried)
+
+AuditDependencyCanRestore ==
+    /\ weighing_record = "NeverWeighed"
+    /\ weighing_starts > 0
+    /\ audit_row_names_binding
+    /\ audit_row_epoch = audit_ledger_epoch
+    /\ incomplete_end_starts = 0
+    /\ marked_item_revision = 0
+
+\* The captured release need not be the latest. A later release remains
+\* outstanding. Restore through exactly the store's contiguous own writes,
+\* leaving every revision after that owed. The phase, claims and counts stay
+\* unchanged.
+AuditDependencyRestoration ==
+    /\ (ENABLED AuditRestoreDependency(audit_item_revision, weighing_starts, "Baselined",
+                                       1, 0, 1, TRUE)) = AuditDependencyCanRestore
+    /\ (AuditDependencyCanRestore =>
+         /\ \A prior \in {"Baselined", "Weighed"} :
+              /\ ENABLED AuditRestoreDependency(1, weighing_starts, prior, 2, 1, 3, TRUE)
+              /\ ~ENABLED (AuditRestoreDependency(1, weighing_starts, prior, 2, 1, 3, TRUE)
+                           /\ ~AuditDependencyResult(prior, 1))
+              /\ ENABLED AuditRestoreDependency(audit_item_revision, weighing_starts, prior, 1, 0, 1, TRUE)
+              /\ ~ENABLED (AuditRestoreDependency(audit_item_revision, weighing_starts, prior, 1, 0, 1, TRUE)
+                           /\ ~AuditDependencyResult(prior, audit_item_revision))
+              /\ ~ENABLED AuditRestoreThrough(1, 1, weighing_starts, prior, 1, 0, 1, TRUE)
+              /\ ~ENABLED AuditRestoreThrough(1, audit_item_revision + 1, weighing_starts, prior, 1, 0, 1, TRUE)
+              /\ (audit_item_revision >= 2 =>
+                   /\ ~ENABLED AuditRestoreThrough(2, 1, weighing_starts, prior, 1, 0, 1, TRUE)
+                   /\ ENABLED AuditRestoreThrough(1, 2, weighing_starts, prior, 1, 0, 1, TRUE)
+                   /\ ~ENABLED (AuditRestoreThrough(1, 2, weighing_starts, prior, 1, 0, 1, TRUE)
+                                /\ ~AuditDependencyResult(prior, 2)))
+         /\ \A prior \in AttentionWeighingRecordValues \ {"Baselined", "Weighed"} :
+              ~ENABLED AuditRestoreDependency(1, weighing_starts, prior, 1, 0, 1, TRUE)
+         /\ ~ENABLED AuditRestoreDependency(0, weighing_starts, "Weighed", 1, 0, 1, TRUE)
+         /\ ~ENABLED AuditRestoreDependency(audit_item_revision + 1, weighing_starts, "Weighed", 1, 0, 1, TRUE)
+         /\ ~ENABLED AuditRestoreDependency(1, weighing_starts + 1, "Weighed", 1, 0, 1, TRUE)
+         /\ ~ENABLED AuditRestoreDependency(1, weighing_starts - 1, "Weighed", 1, 0, 1, TRUE)
+         /\ ~ENABLED AuditRestoreDependency(1, weighing_starts, "Weighed", 1, 0, 1, FALSE)
+         /\ ~ENABLED AuditRestoreDependency(1, weighing_starts, "Weighed", 1, 1, 1, TRUE)
+         /\ ~ENABLED AuditRestoreDependency(1, weighing_starts, "Weighed", 1, 2, 2, TRUE)
+         /\ ~ENABLED AuditRestoreDependency(1, weighing_starts, "Weighed", 2, 0, 1, TRUE))
 
 \* The item's steps. None of them is a machine step.
 
@@ -3619,4 +3755,28 @@ AuditWitnessLastLinkOfAChainStarts ==
          /\ ~AuditStartEnabledAtDepth(offered, AuditExchangeLimit + 1)
 
 NotAuditWitnessLastLinkOfAChainStarts == ~AuditWitnessLastLinkOfAChainStarts
+
+\* Both settled records can be reconsidered. Ordinary start and mark
+\* still cannot reopen this unchanged revision.
+AuditWitnessDependencyReopens(record) ==
+    /\ weighing_record = record
+    /\ AuditDependencyCanReopen
+    /\ ~AuditMarkEnabled
+    /\ ~AuditSomeStartEnabledWith("carried")
+    /\ ENABLED (AuditDependencyFresh(3, 1) /\ AuditDependencyCopyResult)
+NotAuditWitnessDependencyReopensBaseline ==
+    ~AuditWitnessDependencyReopens("Baselined")
+NotAuditWitnessDependencyReopensWeighed ==
+    ~(weighing_starts > 0 /\ AuditWitnessDependencyReopens("Weighed"))
+\* Reach both entry paths. The count is spent, the ordinary arm has
+\* left the record never weighed and the next arm can restore it.
+NotAuditWitnessDependencyRestoresAfterWithdrawal ==
+    ~(/\ audit_withdrawn_revision = audit_item_revision
+      /\ AuditDependencyCanRestore
+      /\ ENABLED AuditRestoreDependency(audit_item_revision, weighing_starts, "Baselined", 1, 0, 1, TRUE))
+NotAuditWitnessDependencyRestoresAfterNoStage ==
+    ~(/\ audit_end_revision = audit_item_revision
+      /\ audit_end_staged = 0
+      /\ AuditDependencyCanRestore
+      /\ ENABLED AuditRestoreDependency(audit_item_revision, weighing_starts, "Weighed", 2, 1, 3, TRUE))
 ====

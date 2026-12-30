@@ -9,11 +9,13 @@ import {
   SCHEDULE_RUN_CAP,
   countRuns,
   countRunsBetween,
+  createScheduleWeek,
   formatRunTime,
   isKnownTimeZone,
   nextPlannedRun,
   planScheduleRuns,
   runsPerHour,
+  scheduleRunBars,
   scheduleKind,
   scheduleKindWords,
   shortIntervalWords,
@@ -299,6 +301,65 @@ describe("schedule plans", () => {
     expect(rows[1].hours[14]).toBe(1);
     expect(rows.slice(1).every((row) => row.hours[23] === 1)).toBe(true);
     expect(rows.reduce((sum, row) => sum + row.hours.reduce((a, b) => a + b, 0), 0)).toBe(14);
+  });
+
+  it("explains an hour using the same uncapped counts after searches and refreshes", () => {
+    const start = new Date(2026, 4, 4).getTime();
+    const planned = (id: string, seconds: number) => planScheduleRuns(schedule({
+      type: "interval", start_at_utc: new Date(start).toISOString(), every_seconds: seconds,
+    }, { scheduleId: id }), start);
+    const fast = planned("scan", 1);
+    const slow = planned("digest", 900);
+    const due = new Date(start + 9 * HOUR).toISOString();
+    const one = planScheduleRuns(schedule({ type: "once", due_at_utc: due }), start, HOUR);
+    const paused = planScheduleRuns(schedule({ type: "once", due_at_utc: due }, { phase: "paused" }), start);
+    const project = createScheduleWeek(start);
+    const full = project([one, slow, fast, paused]);
+    expect(full.rows[0].hours[9]).toBe(3605);
+    expect(full.at(start, 9)).toEqual([
+      { plan: fast, count: 3600 }, { plan: slow, count: 4 }, { plan: one, count: 1 },
+    ]);
+    expect(full.at(start, 0).map(item => item.count)).toEqual([3599, 3]);
+    expect(project([slow]).at(start, 9)).toEqual([{ plan: slow, count: 4 }]);
+    expect(project([planned("digest", 600)]).rows[0].hours[9]).toBe(6);
+    expect(full.at(start, 9)).toHaveLength(3);
+    expect(full.at(start - DAY, 9)).toEqual([]);
+    expect(full.at(start, 24)).toEqual([]);
+  });
+
+  it("keeps hour details accurate beyond the plan cap and across local clock changes", () => {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    for (const month of [2, 9, 10]) {
+      const start = new Date(2026, month, month === 2 ? 28 : month === 9 ? 24 : 1).getTime();
+      const plan = planScheduleRuns(schedule(calendar(zone, null, null)), start);
+      expect(plan.truncated).toBe(true);
+      const week = createScheduleWeek(start, 2)([plan]);
+      for (const row of week.rows) {
+        const date = new Date(row.start);
+        const hourStart = (hour: number) => new Date(date.getFullYear(), date.getMonth(), date.getDate(), hour).getTime();
+        row.hours.forEach((value, hour) => {
+          const minutes = (hourStart(hour + 1) - hourStart(hour)) / 60_000;
+          expect(value).toBe(minutes - Number(row.start === start && hour === 0));
+          expect(week.at(row.start, hour).map(item => item.count)).toEqual(value ? [value] : []);
+        });
+      }
+    }
+  });
+
+  it("counts the entire seven-day window once across six-hour boundaries", () => {
+    const plans = [
+      schedule({ type: "interval", start_at_utc: "2026-05-04T00:00:00Z", every_seconds: 600 }),
+      schedule({ type: "once", due_at_utc: new Date(now + 6 * HOUR).toISOString() }),
+      schedule({ type: "once", due_at_utc: new Date(now + 6 * HOUR + 1).toISOString() }),
+      schedule({ type: "once", due_at_utc: new Date(now + 7 * DAY).toISOString() }),
+      schedule(calendar("UTC", 12, 0), { phase: "paused" }),
+    ].map(entry => planScheduleRuns(entry, now));
+    const counts = scheduleRunBars(plans, now);
+    expect(counts).toHaveLength(28);
+    expect(counts.slice(0, 3)).toEqual([37, 37, 36]);
+    expect(counts.at(-1)).toBe(37);
+    expect(counts.reduce((sum, value) => sum + value, 0)).toBe(1011);
+    expect(countRunsBetween(plans, now, now + 7 * DAY)).toBe(1011);
   });
 
   it("counts a dense repeat beyond the drawing cap", () => {

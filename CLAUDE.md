@@ -139,11 +139,22 @@ with no build step. It is where an operation is actually run from.
 - **The runtime tells the model the truth about interrupted work.** A durable
   session commits twice per tool round. After `kill -9` in the middle of a
   tool batch the same run continues under the same run id. Every tool call
-  carries an idempotency key. A call that cannot safely be repeated, such as
-  a shell command that may already have run, is neither re-run silently nor
-  assumed finished: the model is told a restart interrupted it and the
-  outcome is uncertain, which hands the judgment to the party that can make
-  it. A deploy suspends a running turn and continues it.
+  carries an idempotency key, and a call of the interrupted round is made
+  again under the same key, so a tool whose effect must not happen twice
+  deduplicates on it. Three kinds of call are not made again, because no key
+  would make the repeat safe: a call whose process may have run, such as a
+  shell command; a message to another agent; and a detached job whose runner
+  cannot resume. The model is told that a restart interrupted them and that
+  their outcome is uncertain, which hands the judgment to the party that can
+  make it. Whether a process may have run is known from process custody
+  records, which Core keeps on Linux and macOS on a host whose agent factory
+  has a runtime root (the CLI, the RPC, REST and MCP servers, and Meerkat
+  Meta's HTTP and stdio gateways); a host without them (Windows, and a Rust
+  embedding that sets no runtime root, of which Meerkat Meta's library
+  runtime is one) makes an interrupted foreground shell command again. A
+  stdio gateway launched without a state directory keeps none either, and
+  continues no run after a restart. A deploy suspends a running turn and
+  continues it.
   `docs/guides/durable-runs.mdx`
 - **Standing members and teams.** An `AgentIdentity` survives restarts,
   redeploys and moves between hosts. Teams have role profiles, a wiring graph,
@@ -197,7 +208,8 @@ Follow one day through all four layers.
    answer this agent is allowed to see. *(Reach)*
 5. **A host dies in the middle of a tool batch.** The run continues under the
    same run id; the one shell command that may already have run is reported as
-   uncertain, not repeated. *(Run)*
+   uncertain, not repeated, because the host keeps process custody records.
+   *(Run)*
 6. **One finding calls for a change to a production setting.** The operation
    is held. *(Run)*
 7. **08:30, the on-call engineer opens the console.** "Needs you" shows the
@@ -239,8 +251,10 @@ parent's approval on their phone.
   whether their content is trusted.
 - The state of shared work is a ledger you read, not something you reconstruct
   from chat history.
-- A crash does not cost you the run, and you are told exactly which of your
-  calls has an uncertain outcome.
+- A crash does not cost you the run. A call that may already have run and
+  cannot safely be repeated is reported to you as uncertain (a shell command
+  where the host keeps process custody records); the other calls of the
+  interrupted round are made again under the same key.
 - What you may do is explicit, and a person's decision is a recorded fact.
 - If the work needs another standing colleague, you can ask for one.
 
@@ -508,6 +522,7 @@ meerkat-comms     → Inter-agent communication (Ed25519-signed messaging, trans
 meerkat-capabilities → Typed capability vocabulary and feature-owned declaration collection
 meerkat-authorization-contracts → Portable host-trusted authorization contracts
 meerkat-authorization → Process-local generated grant authority
+meerkat-files     → Versioned file storage and revision-scoped grants
 meerkat-sandbox   → OS enforcement of process confinement requirements
 meerkat-contracts → Wire types, error codes, generated schemas, supervisor bridge protocol
                      (canonical over all surfaces; BridgeCommand/BridgeReply for mob↔runtime boundary)
@@ -697,6 +712,9 @@ workflow file that fails the lint cannot merge) and checks formatting
 a push to `main` it also compiles the library and binary targets of each
 product (`cargo check`, one job per product: Core, Meta, Connect), so a
 change that breaks the build shows as a failed run on `main` after its merge.
+A push that only edits Meta pages or their mirror can reuse the last
+successful full Builder compile if every intervening change was also such
+an edit. Missing evidence keeps the full build.
 Two rulesets apply to `main`. `Protect MAIN` requires a pull request (no
 approving review) and the status check `Builder check`, and refuses the
 deletion of `main` and force pushes to it. `Governance paths: owner review,
@@ -849,20 +867,27 @@ release's product does not depend on (`require_ci_green`):
   undeclared input of a local action or a reusable workflow, a
   configuration variable `.github/actionlint.yaml` does not list (a pull
   request that adds a `vars.` name to a workflow adds it to that list), a
-  `uses:` of a local path that is no action or workflow of the tree (the
-  linter itself skips such a step without a word), and
+  step whose local action the linter looked up and did not find, however the
+  step is written (the linter itself skips such a step without a word; the
+  lint reads what the linter looked up from its debug output), a `uses`
+  that holds an expression (the linter looks nothing up for one and says
+  nothing of the step, so the lint reads this from the file's lines: the
+  key at the start of a line or inside a flow collection; an expression in
+  a `uses` written otherwise passes unread, and
+  `scripts/workflow-lint.sh` names those forms), and
   a workflow whose `on:` names `pull_request_target` (GitHub blocks that
   event by default in a public repository with no Actions policy that allows
   it, so each run ends as a startup failure with no job; `pull_request` is
-  the event to use; the one workflow still started by it is the lint's one
-  named exception). That configuration may hold no ignore: the lint fails
+  the event to use). That configuration may hold no ignore: the lint fails
   on a `paths` or `ignore` entry in it, and a finding is settled in the
-  workflow file. The lint's own checks read lines, so each reads one
-  spelling and fails the others a workflow is written with: a step's
-  `uses: <target>` on one line (not flow style, not with the value on the
-  next line), an event as a plain name, a configuration line as a plain key
-  or item. A file written to be misread is not caught (a `uses` key spelled
-  with a YAML escape, say; the script's header names the forms). The
+  workflow file. The events of `on:` and the configuration are read as
+  lines, so each has one spelling and any other fails: an event as a plain
+  name, a configuration line as a plain key or item. A step through the
+  tooling checkout is written as `uses: ./.release-tooling/<path>` on one
+  line: only that form is read against the tree's action, and another
+  fails. A job that calls a workflow file through that prefix is read as
+  written and fails: GitHub reads such a call from the repository's own
+  tree. The
   same command must first fail on each fixture defect
   under `scripts/tests/fixtures/workflow-lint`. It does not read the steps
   inside a composite action, the `run:` scripts, the inputs of another
@@ -918,6 +943,19 @@ release's product does not depend on (`require_ci_green`):
   `CARGO_INCREMENTAL` says: without its dependency graph rustc numbers every
   task of that compilation afresh, and Clippy over that target passes a
   32-bit limit about an hour in (`assertion failed: value <= 0xFFFF_FF00`).
+  So the wrapper stays when a Clippy job is left without sccache (the
+  release could not be downloaded, or its server did not start): the setup
+  action empties `RUSTC_WRAPPER` only for a job whose wrapper is sccache
+  itself, and gives a job with a wrapper of its own a pass-through at
+  `SCCACHE_PATH` that runs each compiler command. The jobs that run the
+  planner's rows over its packages (`unit`, `integration`, `main-unit`,
+  `main-unit-rest`, `main-unit-archive-build`, `closure-check`) take the
+  same wrapper: it gives a build or a check of `meerkat-meta`'s library test
+  target rustc's dependency graph (`-C incremental`), without which that one
+  compilation passes the compiler's 32-bit task limit, and hands every other
+  crate to sccache unchanged. `meta-ci.yml`'s three unit part jobs (pull
+  requests only, hosted runners) keep sccache itself: that compilation with
+  the graph needs about 15 GiB.
 - `unit`: `nextest --lib --bins --profile ci-pr` (`fast` plus a 4-minute hung-test kill; a
   row names only the target kinds its packages have, so the binary-only
   rkat and surface-build-fixtures run `--bins`) for
@@ -1019,8 +1057,10 @@ release's product does not depend on (`require_ci_green`):
   row that would select no test of its own. `scripts/affected-tests.mjs`
   prints the same part rows for a local run. A row of this lane
   whose packages name meerkat-meta
-  gets the unit jobs' steps for such a row: swap before the build, one
-  build job, the memory readings after it. In-crate documentation the
+  gets the unit jobs' steps for such a row: swap before the build, the
+  unit jobs' build-job count (one on a runner with less than 48 GiB of
+  memory, eight from there on), the memory readings after it. In-crate
+  documentation the
   crate compiles in (`include_str!` of
   its `skills/*/SKILL.md`) is a build input of that crate.
   The unit lanes run `--lib --bins` only; `closure-tests` runs the
@@ -1148,17 +1188,20 @@ release's product does not depend on (`require_ci_green`):
   and `wasm-timers` to the push (`example_web_wasm` false, named in
   `deferred_to_push`): the cold wasm build of the runtime's closure alone
   took about 20 minutes. On a push or dispatch `example-web` gets 100 minutes,
-  `integration` 110, `mcp-confinement-positive` 50 and `published-floor` 180
+  `integration` 150, `mcp-confinement-positive` 50 and `published-floor` 180
   (a pull request keeps 25, 30, 40 and 60), `feature-check` 120,
   `closure-check` 90 (120 for a
-  product's all-target part), `clippy` and
-  `closure-tests` 120 (a pull request's Clippy 90; a Clippy row that names
-  meerkat-meta and lints every target 300 on every event) and `main-unit`
+  product's all-target part), `rustdoc` 90, `clippy` 120 (a pull request's
+  Clippy 90; a Clippy row that names
+  meerkat-meta and lints every target 300 on every event), `closure-tests`
+  180 and `main-unit`
   300:
   caps sized from cold runs after a meerkat-core change or a release
-  version bump, which recompiles every workspace crate, and the published
-  floor's from the first push after a Core release, when no cache holds the
-  registry copies of the new version yet.
+  version bump, which recompiles every workspace crate, the published
+  floor's for the first push after a Core release, when no cache holds the
+  registry copies of the new version yet, and the rustdoc job's for a
+  product's row, which compiles the product's whole dependency graph
+  (55m57s on one push, cancelled at 60 minutes on the next).
 - `push: main` only (no budget): `main-unit` over the whole workspace (the
   unit lane's rows verbatim, then the rest of the workspace in packed
   shards; meerkat-mob's own lanes, its feature suites' included, are no rows
@@ -1203,8 +1246,10 @@ release's product does not depend on (`require_ci_green`):
   `product_evidence` lists each job of the attempt with its conclusion and
   product (the planner's `row_products` for matrix rows, a fixed table in
   `scripts/ci-product-evidence.mjs` for the other jobs, the gate's flagged
-  lanes and plan errors), so a release whose product depends on none of the
-  rows that did not succeed can still use a failed run, or one that
+  lanes and plan errors), and each row of the plan that the attempt's job
+  listing lacks as a row that did not run, so a release whose product
+  depends on none of the rows that did not succeed or did not run can still
+  use a failed run, or one that
   concluded cancelled at a row's time cap (see `require_ci_green` below). A
   release gate judges that evidence with the release commit's first parent's
   copy of the script, told the commit's changes against that parent (`git
@@ -1254,14 +1299,19 @@ actions in the digest-pinned `MEERKAT_BUILDBUDDY_CI_IMAGE` and the next run is
 warm. Every change of `MEERKAT_BUILDBUDDY_CI_IMAGE` starts that cache cold
 again: the image digest is part of the platform's action keys. The full
 nightly set is:
-`workspace-unit` (`make test-unit`), `workspace-int` (the integration-fast
+`workspace-unit` (`make test-unit` with one Cargo job, through
+`scripts/run-memory-limited`), `workspace-int` (the integration-fast
 tests of `make test-int` as rows, planned by `workspace-int-plan` and
 accounted for by `workspace-int-aggregate`),
 `e2e-fast`, `dense-topology` (`mob-dense-topology.yml`),
 `machine-verify` (bounded TLC, including every non-skipped composition
-witness with its completion proof), `machine-verify-deep` (`make
+witness with its completion proof, under a 2400 s per-run cap,
+`TLC_RUN_CAP_SECS`, and a 150-minute job limit; the manual job of
+`cargo.yml` has the same two values, and the xtask row
+`cargo_diagnostic_workflow_preserves_the_full_gate_set` holds them equal),
+`machine-verify-deep` (`make
 machine-verify-deep-compositions`: Deep TLC over the compositions that fit
-the 900 s per-run cap; a capped run fails as TLC INCOMPLETE; then the
+the 900 s per-run cap, xtask's default; a capped run fails as TLC INCOMPLETE; then the
 AuthMachine source-credential publication audit with `--whole-domain`, over
 the whole domains of the restore inputs its CI profile samples),
 `machine-verify-exclusivity` (`make machine-verify-exclusivity`, a lane apart
@@ -1278,11 +1328,17 @@ ignored real-shell rows against the one Nushell release
 row that needs Nushell and finds no `nu` fails; no gate reads its result),
 `gcp-buildbuddy`
 (`buildbuddy.yml` in `full-fresh` mode: the whole Bazel graph), plus the
-existing `lint` (clippy `--all-targets`), `lint-feature-matrix`,
+existing `lint` (clippy `--all-targets`, with two Cargo jobs, through
+`scripts/run-memory-limited`), `lint-feature-matrix`,
 `test-feature-matrix`, `test-minimal`, `test-surface-modularity`,
 `stack-budget-release`, `e2e-system`, `test-sdk-web`, `wasm-contract`,
-`check-rust-release-packaging`, the cargo-deny sweep, the Meta docs mirror
-lag check (`meta-docs-lag`), and two jobs no gate reads: `example-standalone`
+`check-rust-release-packaging` (through `scripts/run-memory-limited`, with
+`CARGO_TARGET_DIR` unset: the check then builds under a temporary directory
+of its own and removes each crate's build output once its archive is
+written; with a caller's `CARGO_TARGET_DIR` that removal does not run), the
+cargo-deny sweep, the Meta docs mirror
+lag check (`meta-docs-lag`: it reads main's tree, and while the publication
+workflow is disabled it reports the lag as a notice and passes), and two jobs no gate reads: `example-standalone`
 (the standalone example workspaces 034 and 035) and `meta-example-006` (Meta
 example pack 006's keyless script).
 
@@ -1333,7 +1389,13 @@ their lane passes; the trailing ones are added afterwards, add-only, with the
 complete manifest and the Homebrew formula.
 The Windows cross-build takes one Cargo job per 7 GiB of the runner's memory
 (two on a 16 GB hosted runner) and runs through `scripts/run-memory-limited`,
-as the published-floor builds of the Meta and Connect release workflows do:
+as the published-floor builds of the Meta and Connect release workflows and
+three nightly jobs do (`workspace-unit`, `lint` and
+`check-rust-release-packaging`, each after `sccache --stop-server`, so that
+no compile runs in a server outside the limit; the xtask row
+`nightly_memory_limited_lanes_stop_sccache_first_and_cannot_fail_softly`
+holds that line, and that none of the three steps or their jobs continues
+on error):
 the script tops swap up to 16 GiB, moves the build into a control group that
 may hold the machine's memory less 2 GiB, so that a build that outgrows the
 runner pages or fails with its log and does not take the runner with it, and
@@ -1366,15 +1428,15 @@ or from the release branch of the tag's version; PR and manual artifacts are pre
 | `release_validate_gate` | Tags and full/package dispatches | On tags require exact-tree CI plus the full BuildBuddy graph (graph on), or with the graph off pass on a verified attestation that covers the Cargo validation lanes (`release_validate_cargo` otherwise); on manual dispatches accept the selected validation lane; Web-only and asset-only recovery skip it |
 | `release_semver_gate` | Tags and full/package dispatches | After `require_ci_green`, verifies unexpired exact-tree, exact-version push readiness evidence (from `main`, or from the release branch of the tag's version for a maintenance release) on the normal tag/explicit-tag path; narrower manual measurement/recovery exceptions are described in the release guide |
 | `release_prebuild` | Tag runs | Finds a usable pre-tag prebuild for the tag commit (`scripts/release-find-prebuild`: a `release.yml` dispatch on main at that commit or, failing a usable one, at an ancestor whose prebuild serves it, every path changed since being a non-input of Core's release artifacts per `scripts/release-prebuild-equivalent` (another product's root other than its `Cargo.toml` files, a product changelog, or a short list of CI-only files); whose `Release prebuild gate` succeeded, so its critical binaries and Web SDK package are ready while its trailing lanes may still run, and whose critical artifacts have not expired; a gate that has not concluded is waited for, unless a job it needs already failed, timed out or was cancelled; a run of exactly the tag commit still under way is waited for before an earlier commit's is taken, and an earlier commit's run whose trailing lanes or full binary build gate failed is never taken); when found, the build jobs below are skipped and the publishers use that run's artifacts, after checking the commit again |
-| `build_binaries` / `build_binaries_buildbuddy` / `verify_critical_native_binaries` / `build_binaries_critical_gate` | Tags without a prebuild, manual asset recovery, or a prebuild dispatch | The selected BuildBuddy or GitHub-hosted lane builds the critical platforms (Linux x86_64 and aarch64, macOS arm64); each target packages 4 binaries (`rkat`, `rkat-rpc`, `rkat-rest`, `rkat-mcp`); every binary a runner can run is asked for its link-time registrations (`scripts/check-release-binary-registrations`: the capability ids the source registers, the built-in skills that require no capability, a project skill that requires `sessions`, and on `rkat-rpc` the `mob-communication` skill of a mob member it spawns), and the BuildBuddy lane's Linux aarch64 and macOS arm64 binaries, packaged on an x86_64 Linux runner, are run by `verify_critical_native_binaries` on runners of their own; the critical gate requires the selected lane and, for BuildBuddy, that job (or, when the archives come from a prebuild or `assets_run_id`, that every build job was skipped) |
+| `build_binaries` / `build_binaries_buildbuddy` / `verify_critical_native_binaries` / `build_binaries_critical_gate` | Tags without a prebuild, manual asset recovery, or a prebuild dispatch | The selected BuildBuddy or GitHub-hosted lane builds the critical platforms (Linux x86_64 and aarch64, macOS arm64); each target packages 4 binaries (`rkat`, `rkat-rpc`, `rkat-rest`, `rkat-mcp`); every binary a runner can run is asked for its link-time registrations (`scripts/check-release-binary-registrations`: the capability ids the source registers, the built-in skills that require no capability, a project skill that requires `sessions`, and on `rkat-rpc` the `mob-communication-core` skill of the comms-only mob member it spawns), and the BuildBuddy lane's Linux aarch64 and macOS arm64 binaries, packaged on an x86_64 Linux runner, are run by `verify_critical_native_binaries` on runners of their own; every build job, these and the trailing ones below, reads each archive back in the step that packs it, before it is stamped, attested or uploaded (`scripts/check-release-archive-shape`, with the SDKs' own reader: the one binary and nothing else, since a published archive is never replaced and the SDK packages pin its digest), and the jobs that can pack on a macOS runner pack through `scripts/release-pack-archive` (plain ustar, no AppleDouble member); the critical gate requires the selected lane and, for BuildBuddy, that job (or, when the archives come from a prebuild or `assets_run_id`, that every build job was skipped) |
 | `build_binaries_windows_cross` / `verify_windows_binaries` / `build_binaries_buildbuddy_macos_x86` / `verify_macos_x86_binaries` / `build_binaries_macos_x86_cross` / `build_binaries_gate` | Same | The trailing platforms: Windows cross-compiled from Linux with cargo-xwin and run on windows-2025-vs2026 (either backend); Intel macOS on BuildBuddy (`release-build-macos-x86`, macOS 11.0) and then run and inspected on Apple silicon (`macos-15`) on the BuildBuddy backend, or cross-compiled on Apple silicon (`macos-15`) on the GitHub-hosted backend; the full gate requires the selected critical lane plus every trailing job of that backend; the critical gate and publisher wait for none of them |
 | `build_web_sdk_package` | Tags without a prebuild, package/Web recovery without a reused artifact, or a prebuild dispatch | After `require_ci_green`, beside the release validation and the semver gate, builds the `@rkat/web` package artifact, stamps it with its commit, package and tarball digest, and attests it; Cargo runs one job and no rustc wrapper, so no rustc runs beside another (`scripts/release-web-sdk-rustc-wrapper`, behind which this step once ran four jobs, stays in the tree and has no caller) |
 | `release_prebuild_gate` | Prebuild dispatches | Passes once the critical binary build gate and the Web SDK package succeeded (the run's trailing lanes continue); the marker `release_prebuild` requires of a prebuild run |
-| `publish_critical_release_assets` | Tags | As soon as the critical gate passes, verifies and publishes exactly the Linux and macOS arm64 archives (add-only, no manifest); waits for no trailing job |
-| `publish_github_release` | Tags or manual asset recovery | The trailing publisher: after exact-commit CI (`require_ci_green`) and the full gate, downloads artifacts (a prebuild's once that run's full binary build gate passed, verified exactly like an `assets_run_id` recovery), adds the archives not yet on the release (never replacing one), then writes the complete `checksums.sha256` + `index.json` once (refusing to change a published one) |
+| `publish_critical_release_assets` | Tags | As soon as the critical gate passes, verifies and publishes exactly the Linux and macOS arm64 archives (add-only, no manifest), reading each with the SDKs' own reader in the step right before the upload (`scripts/check-release-archive-shape`: a prebuild's archives were packed by another run); waits for no trailing job |
+| `publish_github_release` | Tags or manual asset recovery | The trailing publisher: after exact-commit CI (`require_ci_green`) and the full gate, downloads artifacts (a prebuild's once that run's full binary build gate passed, verified exactly like an `assets_run_id` recovery), reads every archive of the complete set with the SDKs' own reader in the step right before the upload (for an `assets_run_id` run from before the build jobs read their archives, the only read before publication), adds the archives not yet on the release (never replacing one), then writes the complete `checksums.sha256` + `index.json` once (refusing to change a published one) |
 | `update_homebrew` | After the trailing publisher | Updates the Homebrew tap formula from the complete release's published checksums |
 | `publish_semver_baseline` / `attach_semver_baseline` | Tags or asset recovery, alongside publication | `publish_semver_baseline` generates rustdoc JSON for every publishable library crate on the release tag as soon as `require_ci_green` passes; `attach_semver_baseline` attaches it as `semver-rustdoc-<version>.tar.zst` once the GitHub release is published (add-only: a baseline already attached stays). It is the baseline the next release's semver gate compares against; no job waits for either |
-| `publish_registries` | Tags or manual `publish_release_packages=true` | Publishes 47 Rust crates → crates.io by dependency level (concurrently within a level), Python SDK → PyPI, TypeScript SDK → npm; before the SDK packages build, it waits for the release's complete manifest (`scripts/release-await-binary-manifest`), verifies each `rkat-rpc` archive's build attestation and stamps the archive and binary digests into both (`scripts/release-stamp-sdk-binary-digests`), and each publish step refuses a package that does not pin them for its version |
+| `publish_registries` | Tags or manual `publish_release_packages=true` | Publishes 48 Rust crates → crates.io by dependency level (concurrently within a level), Python SDK → PyPI, TypeScript SDK → npm; before the SDK packages build, it waits for the release's complete manifest (`scripts/release-await-binary-manifest`), verifies each `rkat-rpc` archive's build attestation and stamps the archive and binary digests into both (`scripts/release-stamp-sdk-binary-digests`), and each publish step refuses a package that does not pin them for its version |
 | `publish_web_sdk` | Tags or manual package/Web recovery | After `require_ci_green`, `release_validate_gate` and `release_semver_gate` (both skipped only on Web-only recovery), the registry credential preflight and the build (or a found prebuild), checks the artifact's stamp against the release commit (or a prebuild's commit, bound through `scripts/release-prebuild-equivalent`, and a reused artifact's source run), verifies a prebuild's package attestation and version, then publishes `@rkat/web` → npm |
 
 **Build matrix:**
@@ -1439,6 +1501,7 @@ Installed via `make install-hooks`. Two stages:
 
 **On commit** (`pre-commit`):
 - `repo-cargo fmt --all`
+- `node scripts/fmt-included-sources.mjs` (rustfmt of the Rust sources a crate mounts with `include!`, which `cargo fmt` never visits: it goes from each crate's root through `mod` declarations only. The script names those sources and stops, before it formats anything, when a mounted source is missing from its list or a listed one is mounted no more. It runs when the commit touches a Rust source, the root `Cargo.toml` or the script; `make fmt` runs it too)
 - `node scripts/precommit-build-hook.mjs` (runs `scripts/generate-bazel-rust-builds.mjs` to regenerate Bazel rust build metadata when the staged changes, deletions included, touch Cargo metadata, a Rust source under `crates/` or `tests/`, or a generator input; about 5 s. It refuses the commit while a Rust file under `crates/` or `tests/` is not in the index, since the generator would read it from disk)
 - `scripts/sync-meerkat-dogma-skill-docs.sh` (syncs dogma docs into the skill)
 - `scripts/gpt-live-scrub-provider-stream check` (on a staged `tests/integration/fixtures/gpt_live_replay/*.jsonl`: a recorded gpt-live provider stream must be scrubbed of credentials, SDP, host details and voice audio)
@@ -1448,15 +1511,16 @@ duplicated is the authority; heavy lanes are CI's, below):
 - Secret detection (gitleaks)
 - Trailing whitespace, end-of-file, YAML/TOML validation, merge conflict check, large file check
 - `repo-cargo fmt --all -- --check`
+- `node scripts/fmt-included-sources.mjs --check` (the same check for the Rust sources mounted with `include!`, on a push that touches a Rust source, the root `Cargo.toml` or the script; `make fmt-check` runs it too, and `scripts/fmt-included-sources-selftest.mjs`, in `make ci-lanes-selftest`, holds the script's list check to its contract)
 - `scripts/sync-meerkat-dogma-skill-docs.sh --check` (verify-only, on every push: a skill copy of the dogma docs that differs from the canonical ones fails the push)
 - `scripts/pre-push-audit-generated-headers.sh`
 - `scripts/pre-push-bridge-no-responsestatus.sh` (thin wrapper over `xtask bridge-classifier`)
 - `scripts/pre-push-bazel-locks.sh` (generated BUILD freshness, offline MODULE.bazel.lock recorded-input check, the release test-code gate `scripts/check-bazel-release-features.py` (every Bazel release build passes `--define=meerkat_release_build=1`, under which no target the shipped binaries link enables a feature from `scripts/non-shipping-features.json`, and no crate_universe repository of an external crate listed there under `external_crate_features` enables one of its listed features: tokio's `test-util`, which `tools/third-party/patches/rules_rust-release-stripped-crate-features.patch` moves behind the release select), `bb mod deps --lockfile_mode=error` when the pinned CLI is present; `--require-bb` makes that last gate mandatory and the release preflight passes it)
 - `scripts/test-lock-consistency-gate.sh`, `scripts/test-bazel-module-lock-gate.sh`, `scripts/test-crate-enumeration-gate.sh`, `scripts/test-crate-license-files-gate.sh` (contract tests: each new release-infra gate must still fail on the defect it was written for; the lock gate's test also runs `scripts/test_example_locks.py`: the contracts of the lock files the standalone example workspaces 034 and 035 keep, and a row that fails when one of their manifests lacks a setting of the root's dev or test profile, package overrides included, or gives it another value)
-- `scripts/test_release_stamp_sdk_binary_digests.py` (synthetic releases and a stubbed `gh`, no network; runs when the stamp, wait or SDK client files change: the SDK binary digest stamp writes nothing unless the release manifest is complete for the tag, every `rkat-rpc` archive is within the SDKs' 256 MiB cap, re-hashes to its entry, carries a build attestation from the release workflow and holds exactly one root binary, and both SDK packages carry the tag's version; `verify`, the publish steps' gate, refuses an unstamped, wrong-version, incomplete or different table; the committed digest modules are the unstamped rendering; `scripts/release-await-binary-manifest` fails at once on a failed publisher and counts a failed API call as not yet)
+- `scripts/test_release_stamp_sdk_binary_digests.py` (synthetic releases and a stubbed `gh`, no network; runs when the stamp, wait, archive check, packing script, SDK client or SDK archive reader files, the SDKs' installer test files, the shared archive fixtures, the Linux portability gate, the release workflow or the installer rows workflow change: the SDK binary digest stamp writes nothing unless the release manifest is complete for the tag, every `rkat-rpc` archive is within the SDKs' 256 MiB cap, re-hashes to its entry, carries a build attestation from the release workflow and is an archive the SDKs install from (read with the SDKs' own reader: exactly one root binary and nothing else, within the SDKs' 1 GiB binary cap, with the verdict the SDK suites reach on every archive of `sdks/test-fixtures/release-archives`), and both SDK packages carry the tag's version; `scripts/check-release-archive-shape`, which the release build jobs run on each archive they pack and the stamp reads through, fails an archive with an extra member or an extension header; `scripts/release-pack-archive` packs one plain ustar member the check takes; each build job's sparse checkout of the workflow's own commit holds what the job runs from it; each publisher's read of its archives, the step right before its upload run as the workflow has it, reads the whole set and stops at an archive the SDKs refuse and at an empty set; the `paths` filter of `sdk-installer-rows.yml` is the list a row holds: the files the two SDKs' installers are written in and the rows' own files, not every module the packages import; the glibc floor below which the SDKs refuse a Linux host equals the one `scripts/check-linux-release-binary-portability.sh` holds the release's Linux binaries to; `verify`, the publish steps' gate, refuses an unstamped, wrong-version, incomplete or different table; the committed digest modules are the unstamped rendering; `scripts/release-await-binary-manifest` fails at once on a failed publisher and counts a failed API call as not yet)
 - `scripts/test-gcp-buildbuddy-workflow-gate.sh` (plans nightly, release and `buildbuddy.yml` jobs with `MEERKAT_GCP_BUILDBUDDY_ENABLED` unset and `true`: unset starts nothing in GCP and tags validate on an exact-tree CI attestation that covers the Cargo validation lanes, with Cargo otherwise; `true` keeps the full-graph route)
-- `scripts/test-gcp-buildbuddy-hardening.sh` (stubbed `gcloud`/`bb`, no network: the self-hosted control plane renders authenticated, TLS-only, executor-authorized config and installs exactly it; `ensure` creates only IAP/executor allows behind an explicit deny, never edits or re-enables a firewall rule, and refuses open, legacy, disabled or drifted rules, VMs, disks and digest-less images; executors get per-secret IAM and gRPCS only; the wrapper never sends an API key to a non-TLS endpoint, and the self-hosted path never uses the BuildBuddy Cloud key)
-- The hook harness contracts: `scripts/test-pre-push-lane-retention.sh`, `scripts/test-pre-push-machines.sh`, `scripts/test-release-packaging-isolation.sh`, `scripts/test-ci-nextest-archive.sh` on every push, and the two slow ones only when a push changes what they exercise: `scripts/test-pre-push-dispatch.sh` (the dispatcher and the hook config) and `scripts/test-pre-push-unit-status.sh` (the deterministic gate, the release-projection and harness-only classifiers, and the CI planner's path collection and hook coverage for fixture commits)
+- `scripts/test-gcp-buildbuddy-hardening.sh` (stubbed `gcloud`/`bb`, no network: the self-hosted control plane renders authenticated, TLS-only, executor-authorized config and installs exactly it; `ensure` creates only IAP/executor allows behind an explicit deny, never edits or re-enables a firewall rule, and refuses open, legacy, disabled or drifted rules, VMs, disks and digest-less images; executors get per-secret IAM and gRPCS only; the wrapper never sends an API key to a non-TLS endpoint, gives Bazel its remote headers only through a credential helper (no key in the client's or Bazel's arguments; a repository that holds a `bb login` key is refused) and runs the client with its sidecar off, with the repository's rc file alone (`--nohome_rc --nosystem_rc --noworkspace_rc`, before the command, for every backend and for the cache repair's start: the endpoint scan reads no other) and with no bb client plugins (`IS_BB_PLUGIN=1`: a developer's `buildbuddy.yaml` is left alone, and the plugins it names are not loaded), and the self-hosted path never uses the BuildBuddy Cloud key)
+- The hook harness contracts: `scripts/test-pre-push-lane-retention.sh`, `scripts/test-pre-push-machines.sh`, `scripts/test-release-packaging-isolation.sh`, `scripts/test-ci-nextest-archive.sh` on every push, and three only when a push changes what they exercise: the two slow ones, `scripts/test-pre-push-dispatch.sh` (the dispatcher and the hook config) and `scripts/test-pre-push-unit-status.sh` (the deterministic gate, the release-projection and harness-only classifiers, and the CI planner's path collection and hook coverage for fixture commits), and `scripts/test-pre-push-lane-retention-shared-host.sh` (the retention contract test in a shell that holds the pruner's two settings and twice at once, since it runs in whatever shell pushes and beside other pushes on the host; it takes neither setting from its caller and names its lanes for its own run)
 - `scripts/pre-push-prune-lanes.sh` (runs from the dispatcher only after a PASSED gate: keeps at most `MEERKAT_PRE_PUSH_KEEP_LANES` (default 2) `pre-push-<hash>` hook worktrees and Cargo target lanes per repo, never touching the current lane, a lane whose dispatcher lock is live, a lane referenced by any live process, a lane with any file activity inside `MEERKAT_PRE_PUSH_LANE_IDLE_SECS` (default 21600), or any non-lane name; logs one `kept:`/`pruned:` line per lane with its reason; `MEERKAT_PRE_PUSH_KEEP_LANES=all` disables it)
 
 **Manual** (`pre-commit run --hook-stage manual <id> --from-ref <base> --to-ref HEAD`):
@@ -1468,7 +1532,7 @@ the deterministic gate's lib tests under
 the workspace's unified features, which only nightly's workspace unit lane runs:
 - `machine-codegen-drift` / `machine-codegen-verify`: `scripts/pre-push-machines.sh --codegen-only|--verify-only` (machine and protocol codegen under the clean-tree contract; the canonical TLC lane). CI: the `ratchets` job's `machine-check-drift`/`protocol-check-drift` and the `tlc-audits` shards on a machine-authority change; the `machine-verify --all` sweep nightly and on the release gate
 - `cargo-test`: `scripts/pre-push-unit.sh` (deterministic Cargo/nextest gate: when fresh execution is needed, runs workspace unit, integration-fast, HeadCanonical cold-restart, and `e2e-fast` lanes; serializes identical source evidence and retries a timed-out lane once. `MEERKAT_BUILDBUDDY` does not switch this hook's backend). CI: the pull request's unit lanes for the changed packages, the push's `main-unit` and `closure-tests` rows, nightly's workspace unit lane
-- `release-test-code-guards-contract`, `release-doctor-workflow-contract`, `release-find-prebuild-contract`, `release-standalone-gate-contract`, `macos-x86-release-binary-check-contract`, `release-sqlite-profile-check-contract`, `release-registration-check-contract`, `release-asset-provenance-contract`: CI's `Format + governance` job runs these on every pull request (the registration check's contract test as a section of `scripts/test-release-doctor-workflow-contract.sh`, not as a step of its own; another section of it runs `scripts/test_run_memory_limited.py`, the contract of `scripts/run-memory-limited`, through which the Windows cross-build and the published-floor builds of Meta and Connect run)
+- `release-test-code-guards-contract`, `release-doctor-workflow-contract`, `release-find-prebuild-contract`, `release-standalone-gate-contract`, `macos-x86-release-binary-check-contract`, `release-sqlite-profile-check-contract`, `release-registration-check-contract`, `release-asset-provenance-contract`: CI's `Format + governance` job runs these on every pull request (the registration check's contract test as a section of `scripts/test-release-doctor-workflow-contract.sh`, not as a step of its own; another section of it runs `scripts/test_run_memory_limited.py`, the contract of `scripts/run-memory-limited`, through which the Windows cross-build, the published-floor builds of Meta and Connect and three nightly jobs run)
 
 The manual deterministic gate's source-test cache uses a source fingerprint that excludes
 root `Cargo.lock` and `MODULE.bazel.lock`. On a lock-only cache hit, the current
@@ -1556,9 +1620,9 @@ Six files must agree on the same version:
 | `sdks/web/package.json` | `version` |
 | `artifacts/schemas/version.json` | `contract_version` |
 
-Additionally, all internal crate dependencies in `Cargo.toml` (47 path deps) must require the workspace version exactly (`version = "=X.Y.Z"`; cargo-release keeps the `=` when it bumps). 0.x patch releases may break API, so every requirement a release crate publishes on a workspace crate is exact; `make check-rust-release-config` checks the manifests and `make check-rust-release-packaging` the packaged archives.
+The 48 path dependencies for published Core crates in `Cargo.toml` must require the workspace version exactly (`version = "=X.Y.Z"`; cargo-release keeps the `=` when it bumps). 0.x patch releases may break API, so every requirement a release crate publishes on a workspace crate is exact; `make check-rust-release-config` checks the manifests and `make check-rust-release-packaging` the packaged archives.
 
-**`make verify-version-parity`** runs in CI and fails on any drift. It also refuses an in-repo product pinned below its version in this tree (`scripts/check_inrepo_version_pins.py`; upgrade fixtures and recorded history are allowed with their reasons in `ci/inrepo-version-pins.json`), and the release hook moves the other products' pins on Core's packages with the check's `--write` (see the [release guide](docs/guides/cd-and-distribution.md#in-repo-products)). After changing versions or wire types:
+**`make verify-version-parity`** runs in CI and fails on any drift. It also refuses an in-repo product pinned below its version in this tree (`scripts/check_inrepo_version_pins.py`; upgrade fixtures and recorded history are allowed with their reasons in `ci/inrepo-version-pins.json`), and the release hook moves the other products' pins on Core's packages with the check's `--write` (see the [release guide](docs/guides/cd-and-distribution.md#in-repo-products)). A file that records a published release (`published_release_inputs` in that configuration) may name the version in this tree or the release before it, read from the product's own changelog; one that is further behind fails the check, and only a refresh from a published release moves it (`--write` moves none). After changing versions or wire types:
 
 ```bash
 make regen-schemas           # Re-emit schemas + regenerate SDK types
@@ -1661,7 +1725,7 @@ After publication merge the tag into `main` by pull request; never set
 ### Dry-run Publishing
 
 ```bash
-make publish-dry-run              # Parallel dry-run for all 47 publishable Rust crates
+make publish-dry-run              # Parallel dry-run for all 48 publishable Rust crates
 make publish-dry-run-python       # Build + twine check (no upload)
 make publish-dry-run-typescript   # npm publish --dry-run
 make release-dry-run              # Full preflight + all registry dry-runs
@@ -1677,8 +1741,8 @@ Required GitHub Actions secrets for full release:
 
 ### Crate Publish Order
 
-The canonical publish order lives in `scripts/release-rust-crates.sh` (47 crates, dependency order):
-`meerkat-sqlite` → `meerkat-machine-derive` → `meerkat-machine-dsl-core` → `meerkat-agent-build-authority` → `meerkat-core` → `meerkat-sandbox` → `meerkat-authorization-contracts` → `meerkat-atif` → `meerkat-store-conformance` → `meerkat-models` → `meerkat-capabilities` → `meerkat-machine-dsl` → `meerkat-machine-schema` → `meerkat-machine-codegen` → `meerkat-authorization` → `meerkat-machine-kernels` → `meerkat-skills` → `meerkat-schedule` → `meerkat-jobs` → `meerkat-workgraph` → `meerkat-contracts` → `meerkat-store` → `meerkat-llm-core` → `meerkat-live` → `meerkat-auth-core` → `meerkat-memory` → `meerkat-mcp` → `meerkat-hooks` → `meerkat-comms` → `meerkat-runtime` → `meerkat-copilot` → `meerkat-anthropic` → `meerkat-openai` → `meerkat-gemini` → `meerkat-providers` → `meerkat-tools` → `meerkat-session` → `meerkat-client` → `meerkat` → `meerkat-mob` → `meerkat-mob-adaptive` → `meerkat-mob-mcp` → `meerkat-mob-pack` → `meerkat-mcp-server` → `meerkat-rpc` → `meerkat-rest` → `rkat`
+The canonical publish order lives in `scripts/release-rust-crates.sh` (48 crates, dependency order):
+`meerkat-sqlite` → `meerkat-machine-derive` → `meerkat-machine-dsl-core` → `meerkat-agent-build-authority` → `meerkat-core` → `meerkat-sandbox` → `meerkat-authorization-contracts` → `meerkat-atif` → `meerkat-store-conformance` → `meerkat-models` → `meerkat-capabilities` → `meerkat-machine-dsl` → `meerkat-machine-schema` → `meerkat-machine-codegen` → `meerkat-authorization` → `meerkat-machine-kernels` → `meerkat-skills` → `meerkat-schedule` → `meerkat-jobs` → `meerkat-workgraph` → `meerkat-contracts` → `meerkat-files` → `meerkat-store` → `meerkat-llm-core` → `meerkat-live` → `meerkat-auth-core` → `meerkat-memory` → `meerkat-mcp` → `meerkat-hooks` → `meerkat-comms` → `meerkat-runtime` → `meerkat-copilot` → `meerkat-anthropic` → `meerkat-openai` → `meerkat-gemini` → `meerkat-providers` → `meerkat-tools` → `meerkat-session` → `meerkat-client` → `meerkat` → `meerkat-mob` → `meerkat-mob-adaptive` → `meerkat-mob-mcp` → `meerkat-mob-pack` → `meerkat-mcp-server` → `meerkat-rpc` → `meerkat-rest` → `rkat`
 
 Publication walks the dependency levels derived from this order and
 `cargo metadata` (`scripts/release-rust-crates.sh --levels`, computed by
@@ -1715,7 +1779,7 @@ despite the error is skipped as published.
 - **Never hand-maintain a second list of workspace crates** - `scripts/release-rust-crates.sh` is the one hand-ordered enumeration; the patch config derives from it and `make check-rust-release-config` fails when the documented order, count, or patch map disagrees
 - **Never write a bare crate count in this file that nothing derives** - `make check-rust-release-config` rejects any `N crates` / `N path deps` claim it cannot bind to a computed quantity. Register the new claim in `documented_count_claim_errors` (`scripts/check_rust_release_packaging.py`) alongside the artifact that owns the number, or write it as an approximation with a leading `~`. Release crate count and internal path-dep count are different facts with different owners; they are not interchangeable even when they happen to be equal
 - **Never size a thread stack in a host binary or bypass the budget with `#[tokio::main]`** - every Core host binary and meerkat-connect's main run through `meerkat_runtime::host_stack::run_host` on the one documented 8 MiB default budget (`HOST_WORKER_STACK_BUDGET`); `rkat-rpc` makes the same budget call itself (`HostStackBudget::from_env(..).run(..)`), so that it also reads its legacy variable `RKAT_RPC_WORKER_STACK_BYTES`. A deep frame is fixed with `meerkat_runtime::stack_relief`, not a bigger stack. The debug canary `rpc_dispatch_path_fits_debug_worker_stack_budget` (4 MiB) and nightly `make stack-budget-release` (1 MiB release) pin the numbers. Off that budget as the tree stands, which is a fact of the tree and no ground for another: Meta's two gateways and Connect's toolkit gateway build their own multi-thread runtime with a 16 MiB thread stack (`gateway_tokio_runtime` in `meta/crates/meerkat-meta/src/gateway_composition.rs`) and mark its threads themselves
-- **A host that builds its own multi-thread tokio runtime passes `meerkat_runtime::host_stack::mark_runtime_thread` as the builder's `on_thread_start`** - a thread that waits for a durable write of an operations registry hands its worker back to the runtime only where the runtime's threads carry that mark; `meerkat_runtime::host_stack::run_host`, the two internal runtimes (the runtime-loop serving runtime and the machine cleanup runtime) and Meta's gateways set it themselves, and without it each such wait keeps its worker and Meerkat logs one warning the first time that happens
+- **A host that builds its own multi-thread tokio runtime passes `meerkat_runtime::host_stack::mark_runtime_thread` as the builder's `on_thread_start`** - a thread that waits for a durable write of an operations registry hands its worker back to the runtime only where the runtime's threads carry that mark; `meerkat_runtime::host_stack::run_host`, the two internal runtimes (the runtime-loop serving runtime and the machine cleanup runtime) and Meta's gateways set it themselves (Connect's toolkit gateway too, through the builder of Meta's gateways), and without it each such wait keeps its worker and Meerkat logs one warning the first time that happens
 - **Use cargo-release for releases** - the configured `./scripts/repo-cargo release patch --execute` flow handles version projections, changelog stamping, schema/codegen refresh, BuildBuddy metadata, and parity verification through the release hook. Never manually bump versions or create tags; also satisfy the exact-tree CI and semver-readiness prerequisites above
 
 ## Testing with Multiple Providers
@@ -1724,9 +1788,9 @@ When running tests or demos that involve multiple LLM providers/models, use thes
 
 | Provider | Model Name |
 |----------|------------|
-| OpenAI | `gpt-6-astra` or `gpt-6-sol` or `gpt-6.1-sol` or `gpt-6.1-terra` or `gpt-6.2-astra` or `gpt-6.2-sol` or `gpt-6-luna` or `gpt-5.6-sol` or `gpt-5.6-terra` or `gpt-5.6-luna` or `gpt-5.6` or `gpt-5.5` or `gpt-5.5-pro` or `gpt-5.4` or `gpt-5.4-mini` or `gpt-5.3-codex` |
-| Gemini | `gemini-4-carbon` (paid Gemini API tier) or `gemini-4-argon` (paid Gemini API tier) or `gemini-4-hydrogen` or `gemini-4-neon` (paid Gemini API tier; low/medium/high only) or `gemini-3.8-flash` or `gemini-3.7-flash` (deprecated by Google, which routes it to `gemini-3.8-flash`) or `gemini-3.6-flash` or `gemini-3.5-flash` (deprecated by Google, which routes it to `gemini-3.6-flash`) or `gemini-3.5-flash-lite` or `gemini-3.1-pro-preview` or `gemini-3.1-flash-lite` or `gemini-3.1-flash-lite-preview` |
-| Anthropic | `claude-fable-5-2` or `claude-fable-5-1` or `claude-fable-5` or `claude-opus-5-5` or `claude-opus-5` or `claude-opus-4-8` or `claude-opus-4-7` or `claude-sonnet-5-5` or `claude-sonnet-5` (legacy, still available) or `claude-sonnet-4-6` or `claude-sonnet-4-5` or `claude-haiku-5-5` or `claude-haiku-4-5-20251001` or `claude-haiku-4-5` or `claude-opus-4-5` |
+| OpenAI | `gpt-6-astra` or `gpt-6-sol` or `gpt-6.1-sol` or `gpt-6.1-terra` or `gpt-6.2-astra` or `gpt-6.2-sol` or `gpt-6.3-astra` or `gpt-6-luna` or `gpt-5.6-sol` or `gpt-5.6-terra` or `gpt-5.6-luna` or `gpt-5.6` or `gpt-5.5` or `gpt-5.5-pro` or `gpt-5.4` or `gpt-5.4-mini` or `gpt-5.3-codex` |
+| Gemini | `gemini-4-carbon` (paid Gemini API tier) or `gemini-4-argon` (paid Gemini API tier) or `gemini-4-hydrogen` or `gemini-helium` (native Gemini API) or `gemini-4-neon` (paid Gemini API tier; low/medium/high only) or `gemini-3.8-flash` or `gemini-3.7-flash` (deprecated by Google, which routes it to `gemini-3.8-flash`) or `gemini-3.6-flash` or `gemini-3.5-flash` (deprecated by Google, which routes it to `gemini-3.6-flash`) or `gemini-3.5-flash-lite` or `gemini-3.1-pro-preview` or `gemini-3.1-flash-lite` or `gemini-3.1-flash-lite-preview` |
+| Anthropic | `claude-opus-5-6` or `claude-sonnet-5-6` or `claude-fable-5-2` or `claude-fable-5-1` or `claude-fable-5` or `claude-opus-5-5` or `claude-opus-5` or `claude-opus-4-8` or `claude-opus-4-7` or `claude-sonnet-5-5` or `claude-sonnet-5` (legacy, still available) or `claude-sonnet-4-6` or `claude-sonnet-4-5` or `claude-haiku-5-5` or `claude-haiku-4-5-20251001` or `claude-haiku-4-5` or `claude-opus-4-5` |
 
 These are catalog text-model ids (`meerkat-models` is the source of truth; `rkat models` prints the live list); models outside the catalog require a config `[models.<id>]` entry.
 GPT-5.6 is a limited preview; use `gpt-5.5` for generally runnable OpenAI

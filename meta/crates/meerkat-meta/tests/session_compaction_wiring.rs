@@ -255,6 +255,210 @@ async fn host_compaction_policy_pins_the_trigger() {
     );
 }
 
+/// The compaction trigger of the near-compaction rows, and the input tokens
+/// their model reports: over three quarters of the trigger and under it, so
+/// the member's context is close to a compaction and nothing compacts.
+const NEAR_NOTICE_THRESHOLD: u64 = 200_000;
+const NEAR_NOTICE_INPUT_TOKENS: u64 = 170_000;
+/// The tool the near-compaction notice names.
+const HANDOVER_TOOL: &str = "memory_handover";
+
+/// What one model request of a near-compaction row showed.
+#[derive(Debug, Clone)]
+struct NearNoticeRequest {
+    /// The names of the tools the request offered.
+    offered: Vec<String>,
+    /// How many near-compaction notices its messages held.
+    notices: usize,
+}
+
+/// Answers every request `ok`, reports [`NEAR_NOTICE_INPUT_TOKENS`], and
+/// keeps what each request showed.
+struct NearNoticeClient {
+    requests: std::sync::Mutex<Vec<NearNoticeRequest>>,
+}
+
+#[async_trait::async_trait]
+impl meerkat_client::LlmClient for NearNoticeClient {
+    fn project_replay_messages(
+        &self,
+        messages: &[meerkat_core::Message],
+    ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a meerkat_client::LlmRequest,
+    ) -> std::pin::Pin<
+        Box<dyn futures::Stream<Item = Result<LlmEvent, meerkat_client::LlmError>> + Send + 'a>,
+    > {
+        let notices = request
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                meerkat_core::Message::SystemNotice(notice) => Some(notice),
+                _ => None,
+            })
+            .flat_map(|notice| notice.blocks.iter())
+            .filter(|block| {
+                matches!(
+                    block,
+                    meerkat_core::types::SystemNoticeBlock::RuntimeNotice { category, .. }
+                        if category == "compaction_near"
+                )
+            })
+            .count();
+        self.requests
+            .lock()
+            .expect("requests")
+            .push(NearNoticeRequest {
+                offered: request
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.to_string())
+                    .collect(),
+                notices,
+            });
+        let events = vec![
+            LlmEvent::TextDelta {
+                delta: "ok".to_string(),
+                meta: None,
+            },
+            LlmEvent::UsageUpdate {
+                usage: llm_usage::turn_usage(
+                    FIXTURE_MODEL,
+                    meerkat_core::Provider::Other,
+                    Usage {
+                        input_tokens: NEAR_NOTICE_INPUT_TOKENS,
+                        output_tokens: 1,
+                        ..Default::default()
+                    },
+                ),
+            },
+            LlmEvent::Done {
+                outcome: LlmDoneOutcome::success(StopReason::EndTurn),
+            },
+        ];
+        Box::pin(futures::stream::iter(events.into_iter().map(Ok)))
+    }
+
+    fn provider(&self) -> meerkat_core::Provider {
+        meerkat_core::Provider::Other
+    }
+
+    async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+        Ok(())
+    }
+}
+
+/// Three member turns whose context is close to a compaction, under a host
+/// compaction policy that is the JSON a host declares: the trigger, and the
+/// near-compaction switch when `near_notice` states one. What each model
+/// request showed, in order.
+async fn near_compaction_turns(mob_id: &str, near_notice: Option<bool>) -> Vec<NearNoticeRequest> {
+    let mut declared = serde_json::json!({ "auto_compact_threshold": NEAR_NOTICE_THRESHOLD });
+    if let Some(told) = near_notice {
+        declared["near_notice"] = serde_json::Value::Bool(told);
+    }
+    let policy: meerkat_core::config::CompactionRuntimeConfig =
+        serde_json::from_value(declared).expect("the host's declaration is read");
+    let client = Arc::new(NearNoticeClient {
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let runtime = Box::pin(
+        UnifiedRuntime::builder()
+            .definition(definition(mob_id))
+            .default_llm_client(client.clone())
+            .compaction(policy)
+            .max_sessions(4)
+            .build(),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("runtime builds: {error}"));
+    runtime
+        .spawn(SpawnMemberSpec::from_wire(
+            "worker".to_string(),
+            MEMBER_ALIAS.to_string(),
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("member spawns: {error}"));
+    for prompt in ["first", "second", "third"] {
+        let admission = runtime
+            .start_member_turn(
+                MEMBER_ALIAS,
+                ContentInput::Text(prompt.to_string()),
+                HandlingMode::Queue,
+                MemberTurnOptions::new(),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("turn '{prompt}' must be admitted: {error}"));
+        tokio::time::timeout(TURN_TIMEOUT, admission.turn.wait())
+            .await
+            .unwrap_or_else(|error| panic!("turn '{prompt}' timed out: {error}"))
+            .unwrap_or_else(|error| panic!("turn '{prompt}' failed: {error}"));
+    }
+    runtime.shutdown().await;
+    client.requests.lock().expect("requests").clone()
+}
+
+/// A member whose context nears a compaction is told so under a host policy
+/// that states nothing about the notice, and under one that states it on:
+/// the first turn's answer reports a context close to the trigger, the
+/// second turn's request holds one notice, the third holds no second one,
+/// and every request offers the handover tool the notice names.
+#[tokio::test]
+async fn a_member_whose_context_nears_a_compaction_is_told_once_by_default() {
+    for (mob_id, near_notice) in [
+        ("near-notice-unstated", None),
+        ("near-notice-stated-on", Some(true)),
+    ] {
+        let requests = near_compaction_turns(mob_id, near_notice).await;
+        assert_eq!(requests.len(), 3, "one model request a turn: {requests:?}");
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.offered.iter().any(|tool| tool == HANDOVER_TOOL)),
+            "the member is offered the handover tool: {requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.notices)
+                .collect::<Vec<_>>(),
+            [0, 1, 1],
+            "{mob_id}: the member is told once, at the turn after its context came close"
+        );
+    }
+}
+
+/// A host whose compaction policy switches the near-compaction notice off:
+/// no request of the member holds a notice, and every request still offers
+/// the handover tool.
+#[tokio::test]
+async fn a_host_policy_that_switches_the_near_notice_off_tells_no_member() {
+    let requests = near_compaction_turns("near-notice-off", Some(false)).await;
+    assert_eq!(requests.len(), 3, "one model request a turn: {requests:?}");
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.offered.iter().any(|tool| tool == HANDOVER_TOOL)),
+        "the member is still offered the handover tool: {requests:?}"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.notices)
+            .collect::<Vec<_>>(),
+        [0, 0, 0],
+        "a member of a host that switches the notice off is told nothing"
+    );
+}
+
 /// Provider input tokens one long-turn boundary reports: over [`LONG_TURN_THRESHOLD`].
 const LONG_TURN_INPUT_TOKENS: u64 = 60_000;
 const LONG_TURN_THRESHOLD: u64 = 50_000;

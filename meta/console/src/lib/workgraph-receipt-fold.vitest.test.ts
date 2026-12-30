@@ -187,6 +187,12 @@ describe("a work card folds a mutation's receipt", () => {
     expect(cardAfter(WRITES.slice(0, 5)).status).toBe("blocked");
   });
 
+  test("an unblock receipt returns the same row to open without claiming it", () => {
+    const row = rowAfter([...WRITES.slice(0, 5), write("workgraph_unblock", 6, "open", { kind: "unblocked" })]);
+    expect(row).toMatchObject({ status: "open", blocked: false, ownerLabel: null, revision: 6 });
+    expect(row.evidence).toEqual(["finding e1"]);
+  });
+
   test("a close's receipt closes the row and the card", () => {
     const card = cardAfter(WRITES);
     const row = rowAfter(WRITES);

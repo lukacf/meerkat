@@ -182,6 +182,24 @@ currently advertise the skill-discovery tool set. Use typed RPC/SDK preload
 fields when a host must address a source UUID directly.
 </Warning>
 
+A `--skill` name that no builtin skill has does not stop the run. The session
+starts without that skill, the run goes on and exits 0, and from 0.9.23 the
+command says on stderr which skill it left out, with one of two lines for
+each skill:
+
+- A run that streams (`--stream`, or the text output on a terminal, which
+  streams by default) shows the stream's own line, after a warning sign:
+  `skill failed: <source-uuid>/<name>: <reason>`.
+- A run that does not stream (`--no-stream`, or a stdout that is not a
+  terminal) prints, after the run:
+  `Warning: preloaded skill <source-uuid>/<name> was left out, the run went on without it: <reason>`.
+
+With `--output json` the printed answer carries the member
+`skill_resolution_failures`, with or without `--stream`, and the second line
+is not printed. `rkat run --resume` reports a skill its rebuilt session leaves
+out in the same way. See
+[A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
+
 ### Tool presets
 
 `rkat` uses presets instead of many enable/disable booleans.
@@ -208,9 +226,9 @@ the preset does not globally deny their use.
 A realm's schedules are delivered by a schedule host. An `rkat run` whose mob
 tools are on (`--tools full`, or `tools.mob_enabled` in the realm's config)
 starts one for the realm, for as long as the command runs. A run without the
-mob tools and `rkat resume` start none: a schedule that falls due while only
-such a command runs is not delivered by it. The servers (`rkat-rpc`,
-`rkat-rest`, `rkat-mcp`) host schedules for as long as they run.
+mob tools and a resumed run (`rkat run --resume`) start none: a schedule that
+falls due while only such a command runs is not delivered by it. The servers
+(`rkat-rpc`, `rkat-rest`, `rkat-mcp`) host schedules for as long as they run.
 
 While such a run's schedule host is up, a fire for a session target
 (`exact_session`, `resumable_session`) is delivered:
@@ -218,12 +236,13 @@ While such a run's schedule host is up, a fire for a session target
 - into the run's own session, when that session is the target: the run's live
   session takes the scheduled input, and no second live copy of it is built;
 - into any other stored session of the realm, by making it live in this
-  process. The session is composed as `rkat resume <id>` composes it with no
-  flag: its stored tool flags, the realm's MCP servers and mob tools, its
-  bindings. Nothing is added to the session but the scheduled input. As with
-  `rkat resume` without `--wait-for-mcp`, the scheduled turn can start before
-  the realm's MCP servers have connected. The session stays
-  live until the process ends, and a later fire for it is delivered into it.
+  process. The session is composed as `rkat run --resume <id>` composes it
+  with no other flag: its stored tool flags, the realm's MCP servers and mob
+  tools, its bindings. Nothing is added to the session but the scheduled
+  input. As with `rkat run --resume` without `--wait-for-mcp`, the scheduled
+  turn can start before the realm's MCP servers have connected. The session
+  stays live until the process ends, and a later fire for it is delivered
+  into it.
 
 Before the host loads or builds anything for a stored session, it takes the
 realm's hosting claim for it: an OS lock per session, held by the process
@@ -294,11 +313,11 @@ While such a run's schedule host is up:
   reads as `undeliverable` and is not delivered.
 
 The limit of `rkat` as a wait host: only such a run hosts waits. A run
-without the mob tools, `rkat resume` and the other commands lend no timer and
-deliver no wake, and a run's host ends with the run. A wait is not lost by
-that: its record and its owed wakes are in the realm's store, and the next
-host that serves the store (a later run with the mob tools, or a server on
-the realm) takes them up as the
+without the mob tools, a resumed run (`rkat run --resume`) and the other
+commands lend no timer and deliver no wake, and a run's host ends with the
+run. A wait is not lost by that: its record and its owed wakes are in the
+realm's store, and the next host that serves the store (a later run with the
+mob tools, or a server on the realm) takes them up as the
 [reference](/reference/workgraph-reference#waits) describes.
 
 Three stated limits of what `rkat` says about a stored session it never
@@ -338,12 +357,13 @@ the provider's own field; a level the model or route does not accept is
 refused before any provider request with
 [exit status 2](/cli/configuration#reasoning-effort-refusal). It composes with
 tools, `--schema` and `--stream`, and `--output json` reports what was sent in
-the result's `reasoning_effort` block:
+the result's `reasoning_effort` block. For the second command, save your
+JSON Schema as `plan.schema.json` in the current directory first:
 
 ```bash
-rkat run -m gpt-5.5 --reasoning-effort high "plan the migration"
-rkat run -m gpt-5.5 --reasoning-effort high -t workspace \
-  --schema ./plan.schema.json --stream --output json "plan the migration"
+rkat run -m gpt-6.3-astra --reasoning-effort high "plan the migration"
+rkat run -m gpt-6.3-astra --reasoning-effort high -t workspace \
+  --schema ./plan.schema.json --output json "plan the migration"
 ```
 
 On `--resume` the flag changes the session's level from that turn on,
@@ -483,7 +503,7 @@ When `--resume` is followed by the run's only positional argument, that
 argument is the prompt and the session is `last`. A lone argument that names a
 session (a UUID, `<realm>:<uuid>`, a hexadecimal handle of 8 to 36 characters,
 `last`, `~`, or `~N`) is read as the session instead, and the prompt is still
-required. Option values, such as `gpt-5.5` in `-m gpt-5.5`, are not
+required. Option values, such as `gpt-6.3-astra` in `-m gpt-6.3-astra`, are not
 positional arguments.
 
 The CLI displays short handles as the final eight UUID characters. Ambiguous
@@ -493,6 +513,9 @@ Relative aliases and short-handle lookup require `session-store` support.
 Quote tilde aliases so the shell does not expand them.
 
 Resume supports the same stdin model as `run`, plus per-turn tool overlays and provider params.
+
+`--label <KEY=VALUE>` on a resume replaces the session's stored labels with the
+labels named (the whole set, not a merge). A resume without `--label` keeps them.
 
 Self-hosted aliases work the same way:
 
@@ -649,6 +672,8 @@ The positional argument is always a file path; inline payloads use `--json` (or 
 
 `rkat config patch` takes a JSON merge patch of the config, which is a JSON object. A patch that is not one (it would replace the whole config) and a patch that names a top-level key the config does not hold are refused, and nothing is written. A `null` for such a key is still applied: it removes a stale key from the document. One limit stands: `rkat config patch` reads its JSON into a value in which the last of a repeated member is kept, so a patch that names a member twice is not refused here, and the last one is applied.
 
+Both writes are refused, and nothing is written, while the config they would store holds a skill resource declaration (`skills.resources`) that is wrong without a look at the file system, whether or not the write states it: the check reads the whole config the write would store. The refusal prints the declaration's configuration key and a reason code; take the declaration out, with a write or by hand, and writes go through again (see [Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration)).
+
 `rkat config get` shows `<redacted>` in place of each stored secret value, in every format; the realm's document file holds the values. A document written back with `<redacted>` in a place keeps the value stored there (see [Secret values in config answers](/concepts/configuration#secret-values-in-config-answers)).
 
 Examples:
@@ -656,7 +681,7 @@ Examples:
 ```bash
 rkat config get --format toml
 rkat config set ./.rkat/config.toml
-rkat config patch --json '{"agent":{"model":"gpt-5.5"}}'
+rkat config patch --json '{"agent":{"model":"gpt-6.3-astra"}}'
 rkat config patch --json '{"self_hosted":{"servers":{"ollama":{"transport":"openai_compatible","base_url":"http://127.0.0.1:11434","api_style":"chat_completions"}}}}'
 ```
 
@@ -830,9 +855,14 @@ means no error-severity findings; exit 1 means errors were found.
 rkat storage migrate [--apply] [--bridge-pre-0-8-10] [--json] [--root PATH]... [--adopt-root PATH] [--fence-wait-secs SECS]
 ```
 
-`migrate` is dry-run by default, offline, resumable, and fail-closed. It
-sweeps the same roots (and honors the same `--realm` filter) as `storage
-doctor`. The dry run reads each realm's schema-ledger baseline read-only —
+`migrate` is dry-run by default, offline, resumable, and fail-closed.
+Unlike `storage doctor`, it does not search parent directories by default.
+If the doctor found a realm in a parent project, pass the parent project's
+`.rkat/realms` directory with `--root` for both the dry run and `--apply`.
+`--realm` filters the realms in the selected roots; it does not add any roots.
+See [Select roots and realms](/guides/storage-operations#select-roots-and-realms).
+
+The dry run reads each realm's schema-ledger baseline read-only —
 no fence, no store opens, no mutation. `--apply` acquires the realm's
 exclusive maintenance fence (`--fence-wait-secs`, default 10, bounds the
 wait for in-flight store operations to drain and kept connections to close),
@@ -1029,7 +1059,7 @@ rkat mob revoke-grant <MOB_ID> <PRINCIPAL> [--scope <SCOPE>...]
 rkat mob grants <MOB_ID> [--json]
 rkat mob respawn <MOB_ID> <AGENT_IDENTITY> [--initial-message <MESSAGE>]
 rkat mob wait-kickoff <MOB_ID> [--member <AGENT_IDENTITY>...] [--timeout-ms <MS>] [--json]
-rkat mob host [--listen-tcp <ADDR>] [--advertise-tcp <ADDR>] [--live-ws <ADDR> --live-ws-advertise <URL>] [--identity-dir <DIR>] [--descriptor-out <FILE>] [--allow-remote] [--pairing-password-env <ENV>|--pairing-password-file <PATH>|--pairing-password <PASSWORD>]
+rkat mob host [--listen-tcp <ADDR>] [--advertise-tcp <ADDR>] [--live-ws <ADDR> --live-ws-advertise <URL>] [--identity-dir <DIR>] [--descriptor-out <FILE>] [--allow-remote] [--member-work-orders] [--pairing-password-env <ENV>|--pairing-password-file <PATH>|--pairing-password <PASSWORD>]
 rkat mob bind-host <MOB_ID> --descriptor <DESCRIPTOR.json>
 rkat mob revoke-host <MOB_ID> <HOST_ID>
 rkat mob hosts <MOB_ID> [--json]
@@ -1054,10 +1084,29 @@ Multi-host notes:
   Pairing is accepted only on an IP loopback listener because it returns the
   one-time binding descriptor over the plaintext comms transport. Use the 0600
   descriptor out-of-band for remote hosts, or tunnel a loopback listener.
+- `--member-work-orders` makes the host declare the `member_work_orders`
+  capability in its capability record. It is off unless given, no
+  `[mob_host]` key sets it, and a host started without it answers as before.
+  The mob admits a placed member that requires member work orders only on a
+  host that declares them, and that host must go on declaring them while the
+  member is placed there: a bind, a supervisor rotation or a status poll that
+  finds the declaration gone names `member_work_orders` as the missing
+  capability. Retire such members before starting the host without the flag.
+  Before the host goes back to an earlier release, start it once on this
+  release without the flag and bind it anew (`rkat mob revoke-host`, then
+  `rkat mob bind-host`) or rotate the supervisor, so that its stored binding
+  record no longer names the declaration: a 0.9.22 `rkat mob host` reads
+  every stored binding record when it starts and stops on one it cannot
+  read.
 - `rkat mob bind-host` consumes the descriptor JSON written by
   `rkat mob host --descriptor-out`; the 0600 descriptor carries a single-use
   bootstrap token, and the bind report (host id, authority epoch, capability
   record) prints as JSON.
+- `rkat mob revoke-host` works on a running and on a stopped mob. A completed
+  mob refuses it (`invalid state transition: Completed -> Running`) before
+  anything is recorded or sent. Free a completed mob's host by destroying the
+  mob, which revokes its bound hosts itself, or reset the mob and revoke the
+  host then.
 - `grant`, `revoke-grant`, and `grants` manage the closed control-scope set:
   `list`, `read_history`, `subscribe_events`, `send_command`, `cancel`,
   `retire`, `wire_topology`, `live`, `admin_host`, and `admin_grants`.

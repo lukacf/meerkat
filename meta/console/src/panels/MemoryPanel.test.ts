@@ -317,14 +317,14 @@ test("record utility flags dead weight and approximates bytes spent", () => {
   assert.equal(dead.ratio, 0);
 
   const useful = recordUtility({
-    usage: { injected_count: 4, judged_useful_count: 2 },
+    usage: { injected_count: 4, judged_useful_count: 2, explicit_recall_count: 0 },
     body_bytes: 100,
   });
   assert.equal(useful.dead, false);
   assert.equal(useful.ratio, 0.5);
 
   const fresh = recordUtility({ usage: undefined, body_bytes: 100 });
-  assert.equal(fresh.dead, false);
+  assert.equal(fresh.dead, null);
   assert.equal(fresh.ratio, null);
 });
 
@@ -333,7 +333,7 @@ test("utility sort leads with dead weight, then ascending usefulness", () => {
     record({
       id,
       scope: { scope: "realm", realm: "default" },
-      usage: { injected_count: injected, judged_useful_count: useful },
+      usage: { injected_count: injected, judged_useful_count: useful, explicit_recall_count: 0 },
       body_bytes: bytes,
     });
   const sorted = sortRecordsByUtility([
@@ -637,9 +637,10 @@ test("lattice tile reports violations and a partial walk honestly", () => {
     },
   }).find((tile) => tile.id === "lattice");
   assert.equal(capped?.status, "violated");
-  assert.equal(capped?.summary, "1 record breaks the trust rules in the first 2000");
+  const limit = (2_000).toLocaleString();
+  assert.equal(capped?.summary, `1 record breaks the trust rules in the first ${limit}`);
   assert.ok(
-    capped?.lines.includes("Checked the first 2000 records; the check stops at 2000."),
+    capped?.lines.includes(`Checked the first ${limit} records. The limit is ${limit}.`),
     JSON.stringify(capped?.lines),
   );
 });
@@ -728,6 +729,33 @@ test("lattice fingerprint is stable across content-identical refreshes", () => {
   );
 });
 
+test("missing counters never earn a utility rank or a verdict of zero use", () => {
+  const scope = { scope: "realm" as const, realm: "default" };
+  const missing = [
+    record({ id: "fault", scope, usage: { status: "unreadable" } }),
+    record({ id: "absent", scope, usage: { status: "unmeasured" } }),
+    record({ id: "partial", scope, usage: { injected_count: 20 } }),
+    record({ id: "legacy", scope }),
+  ];
+  for (const row of missing) {
+    assert.equal(recordUtility(row).dead, null);
+    assert.equal(recordUtility(row).bytesSpent, null);
+    assert.equal(utilityLine(row), "Usage unavailable");
+    assert.equal(utilityDisplay(row), "Usage unavailable");
+  }
+  const dead = record({ id: "measured", scope, usage: { injected_count: 5, judged_useful_count: 0, explicit_recall_count: 0 } });
+  const all = [...missing, dead];
+  assert.deepEqual(sortRecordsByUtility(all), [dead, ...missing]);
+  assert.deepEqual(v2.kindClusters(all)[0].top.map((row) => row.id), ["measured"]);
+  const tile = (records: MemoryPanelRecord[]) =>
+    computeVerdictTiles({ ...emptyVerdictInputs, records }).find((row) => row.id === "recall");
+  assert.equal(tile(missing)?.status, "unverifiable");
+  assert.equal(tile(missing)?.summary, "Usage unavailable for 4 records");
+  assert.equal(tile(all)?.status, "degraded");
+  assert.equal(tile(all)?.summary, "1 of 1 measured record never helps");
+  assert.ok(tile(all)?.lines.includes("Usage unavailable for 4 records."));
+});
+
 test("recall and dreams tiles compute from loaded usage and dream recency", () => {
   const now = 4_000_000_000_000;
   const tiles = computeVerdictTiles({
@@ -735,10 +763,10 @@ test("recall and dreams tiles compute from loaded usage and dream recency", () =
       record({
         id: "dead",
         scope: { scope: "realm", realm: "default" },
-        usage: { injected_count: 9, judged_useful_count: 0 },
+        usage: { injected_count: 9, judged_useful_count: 0, explicit_recall_count: 0 },
         body_bytes: 100,
       }),
-      record({ id: "fine", scope: { scope: "realm", realm: "default" } }),
+      record({ id: "fine", scope: { scope: "realm", realm: "default" }, usage: { injected_count: 0, judged_useful_count: 0, explicit_recall_count: 0 } }),
     ],
     recordsDenied: false,
     dreams: [
@@ -771,7 +799,7 @@ test("recall and dreams tiles compute from loaded usage and dream recency", () =
 
   const healthy = computeVerdictTiles({
     ...emptyVerdictInputs,
-    records: [record({ id: "fine", scope: { scope: "realm", realm: "default" } })],
+    records: [record({ id: "fine", scope: { scope: "realm", realm: "default" }, usage: { injected_count: 0, judged_useful_count: 0, explicit_recall_count: 0 } })],
   }).find((tile) => tile.id === "recall");
   assert.equal(healthy?.status, "holding");
   assert.equal(healthy?.summary, "No record is given to agents without helping");
@@ -1405,6 +1433,40 @@ test("dream run detail degrades to raw text when the stored JSON did not parse",
   assert.deepEqual(partial.phases, [["solo", ""]]);
 });
 
+test("a replacement filter owns the next cursor even while pending or after a failure", async () => {
+  const calls: unknown[] = [];
+  const problems: Array<string | null> = [];
+  let reject!: (reason: Error) => void;
+  const pager = createMemoryRecordsPager({
+    query: params => {
+      calls.push(params);
+      if (params.cursor) return Promise.resolve(null);
+      return new Promise((_, fail) => { reject = fail; });
+    },
+    setLoading: () => undefined,
+    setPaged: () => undefined,
+    setProblem: problem => problems.push(problem?.message ?? null),
+  });
+  const filter = { status: "active" } as const;
+  const previous = { filter, paged: null, baseRecords: [], baseCursor: "previous" };
+  const page = pager.applyFilter(filter);
+  await pager.loadMore(previous);
+  assert.deepEqual(calls, [{ status: "active" }]);
+  reject(new Error("try later"));
+  await page;
+  assert.equal(problems.at(-1), "try later");
+  await pager.loadMore(previous);
+  assert.equal(calls.length, 1);
+  const retry = pager.applyFilter(filter);
+  await pager.applyFilter({});
+  reject(new Error("superseded"));
+  await retry;
+  assert.equal(problems.at(-1), null);
+  // A changed but unsubmitted name must not carry the base cursor.
+  await pager.loadMore({ ...previous, filter: { key: "ops" } });
+  assert.equal(calls.length, 2);
+});
+
 test("a non-denial query error keeps the prior page instead of clobbering it", async () => {
   const state: {
     paged: { records: MemoryPanelRecord[]; nextCursor: string | null; denied?: boolean } | null;
@@ -1701,7 +1763,8 @@ test("authors, evidence and injections name people, not keys", () => {
     }),
     "Given to agents 6 times · recalled 1 time · judged useful 0 times · about 5.9 KB spent",
   );
-  assert.equal(utilityDisplay({ usage: undefined, body_bytes: 10 }), "Never given to agents or recalled");
+  assert.equal(utilityDisplay({ usage: undefined, body_bytes: 10 }), "Usage unavailable");
+  assert.equal(utilityDisplay({ usage: { injected_count: 0, judged_useful_count: 0, explicit_recall_count: 0 }, body_bytes: 10 }), "Never given to agents or recalled");
   assert.equal(reviewVerdictLabel("dead_weight"), "Never useful");
   assert.equal(reviewVerdictLabel("needs_correction"), "Needs correction");
 });
@@ -1979,8 +2042,8 @@ test("the Records timeline groups by local day under Today, Yesterday and dates"
 test("kind clusters count each kind, spread it over trust and name the most used", () => {
   const scope = { scope: "realm" as const, realm: "default" };
   const clusters = v2.kindClusters([
-    record({ id: "f1", scope, kind: "fact", trust: "agent_observed", usage: { injected_count: 1 } }),
-    record({ id: "f2", scope, kind: "fact", trust: "operator", usage: { injected_count: 5, judged_useful_count: 2 } }),
+    record({ id: "f1", scope, kind: "fact", trust: "agent_observed", usage: { injected_count: 1, judged_useful_count: 0, explicit_recall_count: 0 } }),
+    record({ id: "f2", scope, kind: "fact", trust: "operator", usage: { injected_count: 5, judged_useful_count: 2, explicit_recall_count: 0 } }),
     record({ id: "g1", scope, kind: "gotcha", status: { status: "quarantined" } }),
   ]);
   assert.deepEqual(clusters.map((cluster) => cluster.kind), [
@@ -2106,6 +2169,26 @@ test("the dream week puts each run on its day; sheets and audit runs of one run 
   assert.equal(bar.start, now - 2 * hour);
   assert.ok(bar.x0 > 0.98 && bar.x1 <= 1);
   assert.equal(week.rows[1].bars[0].sheet, false);
+});
+
+test("dream run targets stay within the measured axis and keep every run accessible", () => {
+  const now = 1_800_000_000_000;
+  const sheets = Array.from({ length: 61 }, (_, i) => ({
+    run_id: String(i), realm: "ops", started_at_ms: now - (i - 1) * 2 * 3600000,
+    completed_at_ms: now - (i - 2) * 2 * 3600000,
+  }));
+  const bars = v2.dreamTimeline(sheets, [], now).rows[0].bars;
+  for (const width of [112, 288, 640, 1220]) {
+    const groups = v2.groupDreamBars(bars, width);
+    assert.deepEqual(groups.flatMap(group => group.bars), bars);
+    let next = 0;
+    for (const { left, right, inkLeft, inkRight } of groups) {
+      assert.ok(left >= next && right <= width);
+      assert.ok(left <= inkLeft && inkLeft < inkRight && inkRight <= right);
+      assert.ok(right - left >= 53);
+      next = right + 4;
+    }
+  }
 });
 
 test("records refine by text over titles, descriptions and tags, by kind and by trust", () => {

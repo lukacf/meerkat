@@ -446,17 +446,24 @@ impl std::io::Write for SharedBuf {
 }
 
 /// Capture this thread's log lines from debug upward, without their times.
-pub(super) fn capture_logs() -> (Arc<StdMutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture_logs() -> (
+    Arc<StdMutex<Vec<u8>>>,
+    (tracing::subscriber::DefaultGuard, tracing::Dispatch),
+) {
     let buf = Arc::new(StdMutex::new(Vec::new()));
-    let writer_buf = SharedBuf(Arc::clone(&buf));
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::DEBUG)
-        .with_ansi(false)
-        .without_time()
-        .with_writer(move || writer_buf.clone())
-        .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
-    (buf, guard)
+    let subscriber = |writer_buf: SharedBuf| {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer_buf.clone())
+            .finish()
+    };
+    // Keep a second subscriber of the same type registered through capture,
+    // including when another thread reaches a shared callsite without one.
+    let anchor = tracing::Dispatch::new(subscriber(SharedBuf(Arc::new(StdMutex::new(Vec::new())))));
+    let guard = tracing::subscriber::set_default(subscriber(SharedBuf(Arc::clone(&buf))));
+    (buf, (guard, anchor))
 }
 
 /// The captured log lines that speak of a peer attachment.
@@ -467,6 +474,28 @@ fn attachment_log_lines(buf: &Arc<StdMutex<Vec<u8>>>) -> Vec<String> {
         .filter(|line| line.contains("peer attachment"))
         .map(str::to_string)
         .collect()
+}
+
+#[test]
+fn debug_capture_survives_registration_on_an_unsubscribed_thread() {
+    fn emit(origin: &str) {
+        tracing::debug!(origin, "peer attachment capture control");
+    }
+
+    let (buf, _capture) = capture_logs();
+    std::thread::spawn(|| {
+        tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
+            emit("outside capture");
+            tracing::callsite::rebuild_interest_cache();
+        });
+    })
+    .join()
+    .expect("the unsubscribed emitter ends");
+    emit("inside capture");
+    let logged = attachment_log_lines(&buf);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(logged[0].contains("inside capture"), "{logged:?}");
+    assert!(!logged[0].contains("outside capture"), "{logged:?}");
 }
 
 /// A blob this host's store does not hold, a blob its store cannot read, a
@@ -537,5 +566,87 @@ async fn a_blob_this_host_does_not_hold_and_one_it_cannot_read_are_shown_and_log
     for (case, shown, logged) in &seen[1..] {
         assert_eq!(shown, first_shown, "shown alike: {case}");
         assert_eq!(logged, first_logged, "logged alike: {case}");
+    }
+}
+
+#[tokio::test]
+async fn the_drain_rechecks_current_rights_and_shows_only_receiver_metadata() {
+    use meerkat_core::artifact::{FileRevision, FileRight};
+    use meerkat_core::comms::{PeerFileAccess, PeerFileMetadata, PeerFileRefusal, PeerId};
+
+    struct Host {
+        revoked: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl PeerFileAccess for Host {
+        async fn stat(
+            &self,
+            peer: &PeerId,
+            file: &FileRevision,
+        ) -> Result<PeerFileMetadata, PeerFileRefusal> {
+            let recipient = *peer == PeerId(uuid::Uuid::from_u128(77));
+            if self.revoked && recipient || file.revision.get() != 4 {
+                return Err(PeerFileRefusal::NotReadable);
+            }
+            Ok(PeerFileMetadata {
+                filename: "private.csv".into(),
+                media_type: "text/csv".into(),
+                size_bytes: 100 << 20,
+                rights: if recipient {
+                    vec![FileRight::Read]
+                } else {
+                    vec![FileRight::Read, FileRight::Reshare]
+                },
+            })
+        }
+    }
+
+    let pin: FileRevision = serde_json::from_value(serde_json::json!({
+        "realm": "team", "artifact_id": "report", "revision": 4
+    }))
+    .unwrap();
+    let marks = PeerMessageMarks::default().with_files(vec![pin.clone()]);
+    let machine = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::new(
+            crate::store::InMemoryRuntimeStore::new(),
+        ))
+        .unwrap(),
+    );
+    for (revoked, auth, shown) in [
+        (false, PeerIngressSenderAuthentication::InProcess, true),
+        (true, PeerIngressSenderAuthentication::InProcess, false),
+        (
+            false,
+            PeerIngressSenderAuthentication::SignatureVerified,
+            false,
+        ),
+    ] {
+        let host: Arc<dyn PeerFileAccess> = Arc::new(Host { revoked });
+        machine.set_peer_file_access(Arc::downgrade(&host));
+        let session = SessionId::new();
+        machine.register_session(session.clone()).await.unwrap();
+        let id = accept_one_marked_message(&machine, &session, auth, marks.clone()).await;
+        let accepted = row(&machine, &session, &id).await;
+        let lines = shown_before_the_message(&accepted);
+        if shown {
+            assert_eq!(lines.len(), 1);
+            let projection: serde_json::Value = serde_json::from_str(
+                lines[0]
+                    .strip_prefix("Peer file (untrusted labels): ")
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                projection,
+                serde_json::json!({
+                    "file":pin, "metadata": {
+                        "filename":"private.csv", "media_type":"text/csv", "size_bytes":104857600, "rights":["read"]
+                    }
+                })
+            );
+        } else {
+            assert_eq!(lines, ["[required peer file unavailable]"]);
+        }
     }
 }

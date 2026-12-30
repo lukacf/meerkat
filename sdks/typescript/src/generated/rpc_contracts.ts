@@ -323,6 +323,7 @@ import type {
   WireProvisionApiKeyResult,
   WireRealmConnectionSet,
   WireRealmList,
+  WireRunAnswer,
   WireRunResult,
   WireSessionHistory,
   WireSessionInfo,
@@ -340,6 +341,10 @@ import type {
   WorkOrderIdParams,
   WorkOrderRead,
   WorkOrdersResult,
+  WorkRegisterCitation,
+  WorkRegisterCiteParams,
+  WorkRegisterInputParams,
+  WorkRegisterOutcome,
   WorkRegisterReadParams,
   WorkRegisterReadback,
   WorkWaitStatusPage,
@@ -425,7 +430,7 @@ export interface RpcMethodContracts {
   };
   "session/create": {
     params: Record<string, unknown>;
-    result: (WireRunResult | DeferredCreateResult) & Record<string, unknown>;
+    result: (WireRunAnswer | DeferredCreateResult) & Record<string, unknown>;
   };
   "session/list": {
     params: ListSessionsParams;
@@ -497,7 +502,7 @@ export interface RpcMethodContracts {
   };
   "turn/start": {
     params: Record<string, unknown>;
-    result: (WireRunResult) & Record<string, unknown>;
+    result: (WireRunAnswer) & Record<string, unknown>;
   };
   "turn/interrupt": {
     params: InterruptParams;
@@ -1174,6 +1179,14 @@ export interface RpcMethodContracts {
   "session/guidance_status": {
     params: SessionGuidanceStatusParams;
     result: (SessionGuidanceStatusResult) & Record<string, unknown>;
+  };
+  "workgraph/register/cite": {
+    params: WorkRegisterCiteParams;
+    result: (WorkRegisterCitation) & Record<string, unknown>;
+  };
+  "workgraph/register/input": {
+    params: WorkRegisterInputParams;
+    result: (WorkRegisterOutcome) & Record<string, unknown>;
   };
 }
 

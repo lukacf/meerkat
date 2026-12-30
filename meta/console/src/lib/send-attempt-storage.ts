@@ -76,7 +76,7 @@ function removeKeysWithPrefixes(storage: ConsoleEnumerableStorage | null, prefix
 /**
  * Signing out: removes what this browser keeps for one user's console scope,
  * the queued messages of every agent (this console's and the predecessor
- * console's keys) from `local`, and the composer drafts from this tab's
+ * console's keys) from `local`, and drafts and pending file handoffs from this tab's
  * `session` storage. Preferences stay. The storage removals are done when it
  * returns; the promise settles once the storage lock's records of the queues
  * are gone too.
@@ -85,7 +85,9 @@ export function purgeConsoleSendScope(local: ConsoleEnumerableStorage | null, se
   const scope = encodeURIComponent(namespace);
   const queues = [`meta-send-attempts:v1:${scope}:`, `mobkit-send-attempts:v1:${scope}:`];
   removeKeysWithPrefixes(local, queues);
-  removeKeysWithPrefixes(session, [`meta-composer-draft:v1:${scope}:`, `meta-composer-draft:v2:${scope}:`]);
+  removeKeysWithPrefixes(session, [
+    `meta-composer-draft:v1:${scope}:`, `meta-composer-draft:v2:${scope}:`, `meta-file-send:v1:${scope}:`,
+  ]);
   return forgetConsoleQueueLockRecords([], queues);
 }
 

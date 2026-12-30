@@ -135,6 +135,16 @@ pub struct ToolConfig {
     // deny entry instead of running the mob without the restriction.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny: Vec<String>,
+    /// What this profile says about tool discovery for its members: the
+    /// `[profiles.<name>.tools.discovery]` sub-table (see
+    /// [`ToolDiscoveryConfig`]). It is the role's: the mob's member build
+    /// reads it at every build, a resume included, from the member's role
+    /// as the definition holds it then, whatever profile the build runs on,
+    /// and hands it to the build as its `tool_discovery`. Omitted when it
+    /// states nothing, so a profile without the sub-table keeps its
+    /// serialized bytes.
+    #[serde(default, skip_serializing_if = "ToolDiscoveryConfig::is_unset")]
+    pub discovery: ToolDiscoveryConfig,
     /// MCP server names this profile connects to.
     #[serde(default)]
     pub mcp: Vec<String>,
@@ -196,6 +206,30 @@ pub struct ToolConfig {
         skip_serializing_if = "meerkat_core::tool_grant::GrantGatedTools::is_empty"
     )]
     pub grant_gated: meerkat_core::tool_grant::GrantGatedTools,
+    /// Give the members of this profile that are placed on another host the
+    /// four work order tools of a placed member (`workgraph_order_pending`,
+    /// `workgraph_order_get`, `workgraph_order_accept` and
+    /// `workgraph_order_decline`).
+    ///
+    /// It is the definition's way to make the choice a Rust host makes with
+    /// [`crate::MobBuilder::with_placed_member_work_order_tools`], and the
+    /// two add up: a placed member is given the tools when either names its
+    /// profile. The key is the role's: each placed spawn reads it from the
+    /// role's profile, an inline profile as the definition the mob was
+    /// created or resumed with states it, a realm profile the role names as
+    /// the realm holds it at that spawn. A spawn's own profile is not asked:
+    /// it can switch the tools neither on nor off, and no member states the
+    /// key.
+    ///
+    /// It changes nothing for a member on the controlling host, whose
+    /// WorkGraph tools are [`Self::workgraph`], and it does not lift the
+    /// refusal of a placement for a profile that enables `workgraph`. The
+    /// member host has to serve the tools as well, and the mob needs a
+    /// WorkGraph service: without one the placed spawn is refused before
+    /// anything is sent. Omitted when false, so a profile that does not
+    /// state it keeps its serialized bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placed_work_orders: bool,
 }
 
 impl ToolConfig {
@@ -221,12 +255,89 @@ impl ToolConfig {
         "web_search",
         "read_only",
         "deny",
+        "discovery",
         "mcp",
         "mcp_servers",
         "rust_bundles",
         "bundles",
         "grant_gated",
+        "placed_work_orders",
     ];
+}
+
+/// A profile's `tools.discovery` sub-table: what the profile says about
+/// tool discovery for its members.
+///
+/// A member's tools reach its model in one of two ways: with every
+/// request, or behind the deferred tool catalog, where the model finds a
+/// tool with `tool_catalog_search` and loads it with `tool_catalog_load`
+/// before it can call it. The sub-table is the profile's word on that:
+///
+/// - `mode = "inline"`: nothing waits. Every tool a member may use is sent
+///   with every request and no catalog control tool is mounted, whatever
+///   the member's tool sources report.
+/// - `inline = [...]`: the named tools are sent with every request. The
+///   rest of the tools that may wait are left to the catalog's own rule,
+///   which defers them when two or more could wait or what could wait
+///   is large enough.
+/// - `mode = "deferred"`: the profile asks for the deferred catalog. A
+///   member whose tool sources all report an exact catalog has one
+///   without it.
+///
+/// It decides how a tool is offered and nothing about who may use it: a
+/// tool that [`ToolConfig::deny`], [`ToolConfig::read_only`], the grant
+/// gate or a spawn's policy hides or refuses stays hidden and refused.
+///
+/// The table is the role's. The mob's member build reads it at every
+/// build, a resume included, from the member's role as the definition
+/// holds it then, whatever profile the build runs on (a member's recorded
+/// profile, the portable form an adopted identity is sealed in), and hands
+/// it to the build as [`meerkat_core::ToolDiscovery`]. Only a build whose
+/// role no longer resolves reads the profile it runs on.
+///
+/// It is a host's declaration, and nothing an agent writes sets it: the
+/// public profile input refuses the key, an inline profile of an adaptive
+/// layer decision that carries it is refused, and the wire view of a
+/// profile does not show it. A profile that leaves its definition for
+/// another host does not carry it either, so a member placed on another
+/// host is built there without it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct ToolDiscoveryConfig {
+    /// The mode the profile chose; absent when it makes no choice. A word
+    /// this release does not know refuses the definition: it is never read
+    /// as no choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<meerkat_core::ToolDiscoveryMode>,
+    /// Names of the tools the profile pins inline. A name that no tool of
+    /// a member carries pins nothing and is no error, since an MCP server's
+    /// tools appear only once the server has connected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline: Vec<String>,
+}
+
+impl ToolDiscoveryConfig {
+    /// Every key a `[profiles.<name>.tools.discovery]` table may declare,
+    /// in declaration order, exactly as the serde derive reads them.
+    /// `MobDefinition::from_toml` reports any other key of the table, as it
+    /// does under `tools`, so a typo such as `modes = "deferred"` is said
+    /// instead of silently leaving the profile without its choice.
+    pub const FIELD_NAMES: &'static [&'static str] = &["mode", "inline"];
+
+    /// Whether the table states nothing: no mode and no pinned name.
+    #[must_use]
+    pub fn is_unset(&self) -> bool {
+        self.mode.is_none() && self.inline.is_empty()
+    }
+
+    /// The table as the value a member's build carries.
+    #[must_use]
+    pub fn to_build(&self) -> meerkat_core::ToolDiscovery {
+        let mut discovery = meerkat_core::ToolDiscovery::with_mode(self.mode);
+        discovery.inline = self.inline.iter().cloned().collect();
+        discovery
+    }
 }
 
 /// Binding for a profile in a mob definition.
@@ -721,6 +832,57 @@ mod tests {
     }
 
     #[test]
+    fn tool_discovery_config_field_names_match_serde_derive() {
+        assert_eq!(
+            derive_field_names::<ToolDiscoveryConfig>(),
+            Some(ToolDiscoveryConfig::FIELD_NAMES),
+            "ToolDiscoveryConfig::FIELD_NAMES drifted from the serde derive's field list \
+             (None means the derive never entered deserialize_struct)"
+        );
+    }
+
+    /// The sub-table as the value a member's build carries: the mode as
+    /// written, the pinned names as a set, and the default, which states
+    /// nothing, for a profile without the sub-table.
+    #[test]
+    fn a_discovery_sub_table_is_the_tool_discovery_a_build_carries() {
+        let unset = ToolDiscoveryConfig::default();
+        assert!(unset.is_unset());
+        assert_eq!(unset.to_build(), meerkat_core::ToolDiscovery::default());
+        assert!(unset.to_build().is_unset());
+
+        let deferred = ToolDiscoveryConfig {
+            mode: Some(meerkat_core::ToolDiscoveryMode::Deferred),
+            inline: vec!["orders_lookup".to_string(), "orders_lookup".to_string()],
+        };
+        assert!(!deferred.is_unset());
+        let build = deferred.to_build();
+        assert!(build.asks_for_deferral());
+        assert!(!build.keeps_every_tool_inline());
+        assert!(build.inline.contains("orders_lookup"));
+        assert_eq!(build.inline.0.len(), 1, "a name written twice is one pin");
+
+        let inline = ToolDiscoveryConfig {
+            mode: Some(meerkat_core::ToolDiscoveryMode::Inline),
+            inline: Vec::new(),
+        };
+        assert!(!inline.is_unset());
+        assert!(inline.to_build().keeps_every_tool_inline());
+        assert!(!inline.to_build().asks_for_deferral());
+
+        // A pin alone is a statement, and it is no mode.
+        let pinned = ToolDiscoveryConfig {
+            mode: None,
+            inline: vec!["stock_count".to_string()],
+        };
+        assert!(!pinned.is_unset());
+        let build = pinned.to_build();
+        assert!(!build.asks_for_deferral());
+        assert!(!build.keeps_every_tool_inline());
+        assert!(build.inline.contains("stock_count"));
+    }
+
+    #[test]
     fn realm_ref_field_names_match_the_serialized_binding() {
         // The untagged enum never enters `deserialize_struct` for the variant,
         // so the drift check runs serializer-side: the keys a `RealmRef`
@@ -804,11 +966,13 @@ mod tests {
             web_search: None,
             read_only: false,
             deny: Vec::new(),
+            discovery: Default::default(),
             mcp: vec!["server-a".to_string(), "server-b".to_string()],
             mcp_servers: vec![],
             rust_bundles: vec!["custom-tools".to_string()],
             bundles: Vec::new(),
             grant_gated: Default::default(),
+            placed_work_orders: false,
         };
         let json = serde_json::to_string(&config).unwrap();
         let parsed: ToolConfig = serde_json::from_str(&json).unwrap();
@@ -829,11 +993,13 @@ mod tests {
             web_search: None,
             read_only: false,
             deny: Vec::new(),
+            discovery: Default::default(),
             mcp: vec!["mcp-server".to_string()],
             mcp_servers: vec![],
             rust_bundles: Vec::new(),
             bundles: Vec::new(),
             grant_gated: Default::default(),
+            placed_work_orders: false,
         };
         let toml_str = toml::to_string(&config).unwrap();
         let parsed: ToolConfig = toml::from_str(&toml_str).unwrap();
@@ -864,11 +1030,13 @@ mod tests {
                 web_search: None,
                 read_only: false,
                 deny: Vec::new(),
+                discovery: Default::default(),
                 mcp: vec![],
                 mcp_servers: vec![],
                 rust_bundles: vec![],
                 bundles: Vec::new(),
                 grant_gated: Default::default(),
+                placed_work_orders: false,
             },
             peer_description: "Orchestrates worker agents".to_string(),
             external_addressable: true,
@@ -908,11 +1076,13 @@ mod tests {
                 web_search: None,
                 read_only: false,
                 deny: Vec::new(),
+                discovery: Default::default(),
                 mcp: vec!["code-server".to_string()],
                 mcp_servers: vec![],
                 rust_bundles: vec!["custom".to_string()],
                 bundles: Vec::new(),
                 grant_gated: Default::default(),
+                placed_work_orders: false,
             },
             peer_description: "Writes code".to_string(),
             external_addressable: false,
@@ -1345,5 +1515,29 @@ provider_params = { thinking_budget = 8192, top_k = 20 }
         let json = serde_json::to_string(&tooling).unwrap();
         let parsed: SpawnTooling = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, tooling);
+    }
+
+    /// The definition's key for the work order tools of placed members: a
+    /// tool table that does not state it keeps its serialized bytes, one
+    /// that states it writes it and reads it back, and a TOML table states
+    /// it as any other key.
+    #[test]
+    fn placed_work_orders_is_written_only_when_set_and_read_from_toml() {
+        let plain = serde_json::to_value(ToolConfig::default()).unwrap();
+        assert!(plain.get("placed_work_orders").is_none(), "{plain}");
+
+        let set = ToolConfig {
+            placed_work_orders: true,
+            ..ToolConfig::default()
+        };
+        let written = serde_json::to_value(&set).unwrap();
+        assert_eq!(written["placed_work_orders"], serde_json::json!(true));
+        let read: ToolConfig = serde_json::from_value(written).unwrap();
+        assert_eq!(read, set);
+
+        let table: ToolConfig =
+            toml::from_str("comms = true\nplaced_work_orders = true\n").unwrap();
+        assert!(table.placed_work_orders);
+        assert!(ToolConfig::FIELD_NAMES.contains(&"placed_work_orders"));
     }
 }

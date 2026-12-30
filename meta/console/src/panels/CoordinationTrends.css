@@ -1,0 +1,49 @@
+.coordination-trends__agent {
+  max-width: 100%;
+}
+.coordination-trends__table {
+  table-layout: fixed;
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.coordination-trends .cc-field + .coordination-trends__table {
+  margin-top: 12px;
+}
+.coordination-trends__table :is(td, th) {
+  padding: 5px 2px;
+  vertical-align: top;
+  text-align: right;
+}
+.coordination-trends__table th:first-child {
+  width: 37%;
+  text-align: left;
+}
+.coordination-trends__table th[scope=row] {
+  font-weight: 400;
+  color: var(--_cc-foreground-muted);
+}
+.coordination-trends__table tbody {
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.coordination-trends__table strong {
+  font-size: 16px;
+}
+.coordination-trends__table .cc-minibar {
+  margin-top: 4px;
+}
+.coordination-trends__table small,
+.coordination-trends__note {
+  display: block;
+  font-weight: 400;
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.45;
+  color: var(--_cc-foreground-meta);
+}
+.coordination-trends__note {
+  margin: 8px 0 0;
+  overflow-wrap: anywhere;
+}

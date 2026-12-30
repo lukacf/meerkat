@@ -5,27 +5,58 @@ from "Hello World" to production-shaped multi-agent systems.
 
 ## Quick Start
 
-The quickest first run needs no build: the released Python SDK downloads the
-`rkat-rpc` runtime of its own version on first use and checks it against a
-digest pinned in the package (unless `MEERKAT_BIN_PATH` is set or an
-`rkat-rpc` is on `PATH`; such a binary is used as it is). From the repository
-root:
+For a single prompt, start with [Python](002-hello-meerkat-py/) below or
+[TypeScript](003-hello-meerkat-ts/). To keep an agent across restarts, use
+[Meta’s persistent agent example](../meta/examples/008-typescript-quickstart/).
+To set up a team in the browser instead, follow the separately packaged
+[Connect and Forge installation guide](../meta/docs/forge/quickstart.mdx#run-a-local-colony)
+for the supported Linux and macOS targets and verification steps.
+
+### Check your installation without a provider key
+
+From the repository root, with Python 3.10+ and internet access:
+
+Use the example file from this checkout. Older copies may ignore `--check`
+and send a paid prompt if credentials are available.
 
 ```bash
-# The quick-start examples (002, 003, 010) select an Anthropic model and need
-# only the Anthropic key.
-export ANTHROPIC_API_KEY=sk-...
-
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install meerkat-sdk
+python examples/002-hello-meerkat-py/main.py --check
+```
+
+Look for `Connected to rkat-rpc.` followed by a capability count and
+`No model called.` This starts the local runtime and checks the connection
+without sending a prompt. See [setup troubleshooting](002-hello-meerkat-py/#if-it-does-not-work) if it fails.
+
+On first use the released SDK downloads and verifies its matching `rkat-rpc`.
+If `MEERKAT_BIN_PATH` is set or `rkat-rpc` is on `PATH`, the SDK trusts that
+binary instead. Even a successful check does not prove the runtime version.
+[Check for an older binary](002-hello-meerkat-py/#which-runtime-am-i-using)
+before making a paid call if you already have Meerkat installed.
+To reproduce a release, use its tag `vX.Y.Z` and install `meerkat-sdk==X.Y.Z`.
+
+### Get a live answer
+
+Set `ANTHROPIC_API_KEY` in your environment using a secret manager or a
+hidden shell prompt. In the same virtual environment run:
+
+```bash
 python examples/002-hello-meerkat-py/main.py
 ```
 
-The TypeScript equivalent, with the released `@rkat/sdk` in a directory of
-its own, is in [003](003-hello-meerkat-ts/). The examples follow the main
-branch; if one uses something newer than the SDK you installed, run the copy
-at the release tag that matches your SDK's version.
+This sends a prompt to Claude Sonnet 5.6. **Provider charges may apply.**
+Expect a short answer about Rust ownership followed by session and token
+statistics. The input includes runtime instructions and tool descriptions,
+so even a short question can use thousands of tokens. These counts are not a
+price quote. If the check passed but the live run fails, verify your key,
+model access and billing. Claude 5.6 examples require a 0.9.30 or newer
+runtime. They select the model explicitly; the Anthropic default in 0.9.30
+is Opus 5.5. Before using Opus 5.6, check the
+[Claude API retention requirements](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#data-retention).
+
+### Build from source instead
 
 To run the examples against this checkout, which the shell and Rust examples
 need and which is the way to work on the repository itself, build the
@@ -34,7 +65,7 @@ no runtime digest and refuses to download one, so point it at the runtime you
 build:
 
 ```bash
-export ANTHROPIC_API_KEY=sk-...
+# Set ANTHROPIC_API_KEY in your environment for the live runs below.
 
 # Build the repo-local CLI/RPC binaries used by shell and SDK examples
 ./scripts/repo-cargo build -p rkat --bin rkat
@@ -65,7 +96,7 @@ npm --prefix sdks/typescript run build
 ```
 
 Setting an API key does not select its provider. The CLI examples 004 and 010
-pass `--model claude-sonnet-5-5` on every command that starts a session, so
+pass `--model claude-sonnet-5-6` on every command that starts a session, so
 they need the Anthropic key. A `rkat run` without `--model` on a fresh
 configuration selects the [CLI default](004-cli-one-liners-sh/README.md) and needs an OpenAI key. Both scripts keep
 their state, context and user-config roots under their own `.work/`
@@ -321,7 +352,7 @@ export MEERKAT_BIN_PATH="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_T
 
 ### API Keys
 ```bash
-export ANTHROPIC_API_KEY=sk-...     # Required for most examples
+# Set ANTHROPIC_API_KEY in your environment for the live runs below.     # Required for most examples
 export OPENAI_API_KEY=sk-...        # Required for 036 and 037; optional for 021, 034, 035 live suite
 export GEMINI_API_KEY=...           # Optional (examples 021, 034, 035 live suite)
 ```
@@ -373,7 +404,14 @@ The suffix indicates the primary language/surface:
 ## Model Names
 
 When choosing a model for an example, use the newest supported model in its
-line, such as `claude-sonnet-5-5`, `gpt-6.2-astra`, or `gemini-4-hydrogen`.
+line, such as `claude-sonnet-5-6`, `gpt-6.3-astra`, or `gemini-4-hydrogen`.
+
+A catalog entry does not guarantee access. For the Gemini API, use
+`gemini-4-carbon` instead of `gemini-4-argon` in older example configurations.
+[Google deprecated Argon on December 15, 2026](https://aistudio.google.com/docs/changelog#12-15-2026).
+New projects cannot call it. Existing projects route Argon requests to
+Carbon at Carbon rates.
+
 Some existing examples still name older models. After a catalog change,
 list those references:
 

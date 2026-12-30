@@ -140,6 +140,11 @@ WILDCARD = re.compile(r"[*?\[{]")
 # the reading file runs in them. A pair missing here is a new cross-area
 # read: decide its lanes in ci-changes.py and add it.
 CROSS_AREA_READS = {
+    # Both tests read the MCP tool inventory. The classifier itself names
+    # this file in AREA_FILES and its tests run in meta-checks.
+    ("console/", "docs/guides/console-mcp.mdx"): {"console"},
+    ("sdk/python/", "docs/guides/console-mcp.mdx"): {"python"},
+    ("scripts/", "docs/guides/console-mcp.mdx"): set(),
     # The console app imports sdk/typescript/src/live; console-perf bundles
     # the console sources and the flow editor's browser tests load them.
     ("console/", "sdk/typescript/"): CONSOLE_LANES,
@@ -261,6 +266,9 @@ CROSS_AREA_READS = {
     ("installer/", "console/"): set(),
     ("installer/", "packages/"): set(),
     ("installer/", "sdk/python/"): set(),
+    # The macOS and Slack harnesses call scripts/colony-macos-live.py.
+    # The Forge path test below checks each individual script they read.
+    ("installer/", "scripts/"): set(),
     ("installer/", "skippable"): set(),
     # A dependency's examples/* workspace metadata in Forge's lockfile names
     # examples but does not load this repository's example applications.
@@ -751,8 +759,13 @@ class CiChangesTests(unittest.TestCase):
             (("crates/meerkat-meta/src/memory/steward_prompt_v0.md",), text(voice), RUST_PR_LANES),
             (("crates/meerkat-meta/tests/fixtures/console_voice_v1.json",), text(""),
              RUST_PR_LANES | {"voice", "console"}),
-            # The bundles the backends embed run the browser lanes that serve them.
-            (("crates/meerkat-meta/console-dist/index.html",), no_gates, RUST_PR_LANES | {"console"}),
+            # The Live build reads the HTTP Console's embedded assets and the
+            # shared contract fixture even when no Rust source changes.
+            (("crates/meerkat-meta/console-dist/index.html",), no_gates, RUST_PR_LANES | {"console", "voice"}),
+            (("crates/meerkat-meta/console-dist/console-app.js",), no_gates, RUST_PR_LANES | {"console", "voice"}),
+            (("crates/meerkat-meta/assets/release-targets.json",), no_gates, RUST_PR_LANES | {"console", "voice"}),
+            (("crates/meerkat-meta/tests/fixtures/live_contracts_v1.json",), no_gates,
+             RUST_PR_LANES | {"python", "voice"}),
             (("crates/meerkat-meta/flow-editor-dist/index.html",), no_gates, RUST_PR_LANES | {"flow_editor"}),
         ):
             with self.subTest(paths=paths):
@@ -773,6 +786,8 @@ class CiChangesTests(unittest.TestCase):
             ("crates/meerkat-meta/src/rpc.rs", {"python", "flow_editor", "console"}),
             ("crates/meerkat-meta/src/rpc/mob_methods.rs", {"python"}),
             # Sources the console and flow editor contract tests read.
+            ("crates/meerkat-meta/src/ask_user/decide_field.rs", {"python", "console"}),
+            ("crates/meerkat-meta/src/identity_first/runtime/launch_preview.rs", {"python"}),
             ("crates/meerkat-meta/src/rpc/topology_methods.rs", {"python", "console"}),
             ("crates/meerkat-meta/src/unified_runtime/http.rs", {"flow_editor"}),
             ("crates/meerkat-meta/src/rpc_gateway.rs", {"python", "extension_state"}),
@@ -790,7 +805,9 @@ class CiChangesTests(unittest.TestCase):
                 self.assertEqual(self.lanes(path), RUST_PR_LANES | lanes)
         # Narrow: neighbours of a backend module are not its inputs.
         for path in ("crates/meerkat-meta/src/http_console_tests/mod.rs", "crates/meerkat-meta/src/rpc_types.rs",
-                     "crates/meerkat-meta/src/bin/meta_gateway.rs", "crates/meerkat-meta/src/mobpack_helpers.rs"):
+                     "crates/meerkat-meta/src/bin/meta_gateway.rs", "crates/meerkat-meta/src/mobpack_helpers.rs",
+                     "crates/meerkat-meta/src/ask_user/alerts.rs",
+                     "crates/meerkat-meta/src/identity_first/runtime/launch_preview_tests.rs"):
             with self.subTest(path=path):
                 self.assertEqual(self.lanes(path), RUST_PR_LANES)
 
@@ -818,8 +835,13 @@ class CiChangesTests(unittest.TestCase):
                       reads[("flow-editor/", "crates/")])
         self.assertIn("console/src/lib/voice-session.test.ts -> "
                       "crates/meerkat-meta/tests/fixtures/console_voice_v1.json", reads[("console/", "crates/")])
+        self.assertIn("console/src/lib/decision-field-vocabulary.vitest.test.ts -> "
+                      "crates/meerkat-meta/src/ask_user/decide_field.rs", reads[("console/", "crates/")])
         self.assertIn("sdk/python/tests/test_role_migrations.py -> "
                       "crates/meerkat-meta/tests/fixtures/role_migrations_init_params.json",
+                      reads[("sdk/python/", "crates/")])
+        self.assertIn("sdk/python/tests/test_identity_launch_preview.py -> "
+                      "crates/meerkat-meta/src/identity_first/runtime/launch_preview.rs",
                       reads[("sdk/python/", "crates/")])
         for (reader, area), found in sorted(reads.items()):
             required = CROSS_AREA_READS.get((reader, area), set())
@@ -962,6 +984,8 @@ class CiChangesTests(unittest.TestCase):
             with self.subTest(area=area):
                 self.assertLessEqual(required, set(ci_changes.path_lanes(area)))
         # The scan sees the reads that motivated the lanes.
+        self.assertIn(("console/", "docs/guides/console-mcp.mdx"), reads)
+        self.assertIn(("sdk/python/", "docs/guides/console-mcp.mdx"), reads)
         self.assertIn(("console/", "sdk/typescript/"), reads)
         self.assertIn(("crates/*/tests/", "sdk/python/"), reads)
         self.assertIn(("crates/*/tests/", "scripts/memory-evals"), reads)
@@ -977,6 +1001,7 @@ class CiChangesTests(unittest.TestCase):
         file or a directory above it."""
         patterns = forge_pull_request_paths(ROOT)
         self.assertIn("installer/**", patterns)
+        self.assertTrue(path_filter_matches(patterns, "scripts/colony-macos-live.py"))
         uncovered = set()
         for (reader, _), found in cross_area_reads(ROOT).items():
             if not reader.startswith("installer/"):
@@ -1158,6 +1183,7 @@ class MonorepoTests(unittest.TestCase):
             # The root files every Rust job runs, marked.
             ("scripts/repo-cargo", "//scripts/repo-cargo"),
             (".github/actions/setup-sccache-ci/action.yml", "//.github/actions/setup-sccache-ci/action.yml"),
+            (".github/actions/setup-tlc-ci/action.yml", "//.github/actions/setup-tlc-ci/action.yml"),
             # The release candidate declaration, marked like them.
             ("ci/release-candidate", "//ci/release-candidate"),
             # Nothing else: Core, Connect, the root CI, its scripts and docs.
@@ -1214,7 +1240,14 @@ class MonorepoTests(unittest.TestCase):
         self.assertEqual((meta, set(lanes), set(deferred)), (True, CONSOLE_LANES, set()))
         meta, lanes, deferred = self.classify("pull_request", "meta/crates/meerkat-meta/src/memory/steward_prompt_v0.md")
         self.assertEqual((meta, set(lanes), set(deferred)), (True, RUST_PR_LANES, set(ci_changes.RUST_DEFERRED_LANES)))
-        # A docs-only change of Meta's reaches Meta (its checks run) and no lane.
+        meta, lanes, deferred = self.classify("pull_request", "meta/crates/meerkat-meta/src/ask_user/decide_field.rs")
+        self.assertEqual((meta, set(lanes)), (True, RUST_PR_LANES | {"console", "python"}))
+        self.assertFalse({"console", "python"} & set(deferred))
+        # Only the Console MCP guide in this directory feeds both test suites.
+        self.assertEqual(self.classify("pull_request", "meta/docs/guides/console-mcp.mdx"),
+                         (True, frozenset({"console", "python"}), frozenset()))
+        self.assertEqual(self.classify("pull_request", "meta/docs/guides/console.mdx"),
+                         (True, frozenset(), frozenset()))
         self.assertEqual(self.classify("pull_request", "meta/docs/guide.mdx"), (True, frozenset(), frozenset()))
         # The root's build configuration is Meta's: the lanes that compile.
         for path in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml"):
@@ -1232,15 +1265,25 @@ class MonorepoTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.classify("pull_request", path), every)
         # A change that declares its head a release candidate reaches Meta
-        # with every lane, on the pull request and on the push, whatever else
-        # it changes: the Meta release requires meta-checks at that commit.
+        # with every lane on the push, whatever else it changes: the Meta
+        # release requires meta-checks at that commit. A pull request that
+        # changes the declaration and anything else does the same. A pull
+        # request that changes the declaration alone needs no lane: the push
+        # of its merge runs them all on the merged tree.
         candidate = ci_changes.MONOREPO_CANDIDATE_FILE
         self.assertTrue((MONOREPO / candidate).is_file(), f"{candidate} names nothing at the monorepo's root")
         self.assertFalse((ROOT / candidate).exists(), f"meta/{candidate} would share the root's name")
+        self.assertEqual(self.classify("pull_request", candidate), nothing)
+        self.assertEqual(self.classify("push", candidate), every)
         for event in ("pull_request", "push"):
-            with self.subTest(event=event, path=candidate):
-                self.assertEqual(self.classify(event, candidate), every)
-                self.assertEqual(self.classify(event, candidate, ".github/workflows/ci.yml"), every)
+            for other in (".github/workflows/ci.yml", "meta/docs/guide.mdx", "artifacts/schemas/version.json"):
+                with self.subTest(event=event, path=candidate, other=other):
+                    self.assertEqual(self.classify(event, candidate, other), every)
+                    self.assertEqual(self.classify(event, other, candidate), every)
+        # The version stamp is no path of Meta's: alone it reaches nothing.
+        for event in ("pull_request", "push"):
+            with self.subTest(event=event, path="artifacts/schemas/version.json"):
+                self.assertEqual(self.classify(event, "artifacts/schemas/version.json"), nothing)
         # A push that reaches Meta, a dispatch and an empty diff run every lane.
         self.assertEqual(self.classify("push", "meta/docs/guide.mdx"), every)
         self.assertEqual(self.classify("workflow_dispatch", "crates/meerkat-core/src/lib.rs"), every)
@@ -1261,6 +1304,18 @@ class MonorepoTests(unittest.TestCase):
         self.assertIn("console console_perf flow_editor: meta/console/x.tsx\n", printed.getvalue())
         self.assertIn("outside Meta, no lane: 2 path(s)\n", printed.getvalue())
         self.assertIn("meta=true\n", printed.getvalue())
+        # A pull request that only declares a candidate: every line false,
+        # and one line that says why instead of the lanes the path reaches.
+        candidate = ci_changes.MONOREPO_CANDIDATE_FILE
+        for event, meta in (("pull_request", False), ("push", True)):
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                ci_changes.main(["--monorepo", "--event", event, candidate])
+            said = f"no lane: a pull request that changes {candidate} alone" in printed.getvalue()
+            with self.subTest(event=event):
+                self.assertEqual(said, not meta, printed.getvalue())
+                self.assertIn(f"meta={'true' if meta else 'false'}\n", printed.getvalue())
+                self.assertEqual(f": {candidate}\n" in printed.getvalue(), meta, printed.getvalue())
 
     def test_a_monorepo_commit_is_classified_from_meta(self):
         """From git to verdict as meta-ci.yml runs it: the monorepo's diff,

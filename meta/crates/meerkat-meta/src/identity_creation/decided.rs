@@ -695,6 +695,17 @@ fn closed_refusal(row: &StoredDecision) -> IdentityRefusal {
                 .execution_refusal
                 .as_ref()
                 .map_or("refused", DecisionReference::as_str);
+            match token {
+                UPDATE_MODEL_DENIED => return super::model_choice::update_denied(false),
+                CLEAR_MODEL_DENIED => return super::model_choice::update_denied(true),
+                _ => {}
+            }
+            if let Some(index) = token
+                .strip_prefix(MODEL_DENIED_REFERENCE)
+                .and_then(|index| index.parse::<u8>().ok())
+            {
+                return super::model_choice::denied(usize::from(index));
+            }
             match execution_refusal_kind(token) {
                 Some(kind) => IdentityRefusal::new(kind),
                 // A decision ends this way only for a refusal the same
@@ -1258,9 +1269,12 @@ impl IdentityDecisions {
 
     /// Withdraw the change `request` names, whose decision is still held:
     /// by its requester, or by the host. Refused `decision_not_found` when
-    /// no decision holds the operation (or the requester is not the
-    /// decision's), and `decision_closed` with the decision's state once it
-    /// is no longer open.
+    /// no decision holds the operation, or when the decision is open and
+    /// the requester is not the decision's, and `decision_closed` with the
+    /// decision's state once it is no longer open, whoever asks: a decision
+    /// asks who withdraws only while it is open. The family therefore asks
+    /// whose the operation is before it calls this, and hands it another
+    /// requester's operation for the host's operator alone.
     pub fn withdraw(
         &self,
         mob: &MobHandle,
@@ -1364,6 +1378,12 @@ struct IdentityDecisionExecutor {
     decisions: IdentityDecisions,
 }
 
+// Only a numeric position travels in the reference. No model, agent
+// name or diagnostic text is copied to the decision's refusal token.
+const MODEL_DENIED_REFERENCE: &str = "change_denied:model:";
+const UPDATE_MODEL_DENIED: &str = "change_denied:set.model";
+const CLEAR_MODEL_DENIED: &str = "change_denied:set.clear_model";
+
 impl IdentityDecisionExecutor {
     fn refused(reason: &str) -> DecisionExecution {
         match DecisionReference::new(reason) {
@@ -1382,6 +1402,30 @@ impl IdentityDecisionExecutor {
         let lapsed = matches!(refusal.kind, IdentityRefusalKind::DecisionClosed { .. });
         if refusal.is_retryable() || lapsed {
             DecisionExecution::Released
+        } else if matches!(
+            refusal.kind,
+            IdentityRefusalKind::ChangeDenied {
+                change: super::ChangeClass::Create
+            }
+        ) && let Some(index) = refusal
+            .field
+            .as_deref()
+            .and_then(|path| path.strip_prefix("agents["))
+            .and_then(|path| path.strip_suffix("].model"))
+            .and_then(|index| index.parse::<u8>().ok())
+        {
+            Self::refused(&format!("{MODEL_DENIED_REFERENCE}{index}"))
+        } else if matches!(
+            refusal.kind,
+            IdentityRefusalKind::ChangeDenied {
+                change: super::ChangeClass::Capability
+            }
+        ) {
+            Self::refused(match refusal.field.as_deref() {
+                Some("set.model") => UPDATE_MODEL_DENIED,
+                Some("set.clear_model") => CLEAR_MODEL_DENIED,
+                _ => refusal.kind_token(),
+            })
         } else {
             Self::refused(refusal.kind_token())
         }

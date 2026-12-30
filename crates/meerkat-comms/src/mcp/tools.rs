@@ -100,12 +100,10 @@ pub struct SendMessageInput {
 struct SendMessageToolInput {
     #[serde(flatten)]
     released: SendMessageInput,
-    /// Optional. Files of your own blob store that this message attaches,
-    /// at most 16, with a "queue" message only. Each entry names a stored
-    /// blob by its id; the receiver is shown one line for each, with its
-    /// name, media type and size. An entry is a reference to the stored
-    /// file unless it sets inline, which carries an image in the message
-    /// itself.
+    /// Up to 16 attachments with "queue" only. Use {file: {realm,
+    /// artifact_id, revision}} for a required local file that both peers
+    /// can already read. This grants no access and assigns no work.
+    /// Use {blob_id} for a legacy blob, optionally inline for images.
     #[serde(default)]
     attachments: Option<Vec<SendAttachmentInput>>,
     /// Optional. Marks this message as your latest word on a topic for this
@@ -603,17 +601,17 @@ pub fn tools_list() -> Vec<Value> {
     vec![
         json!({
             "name": "send_message",
-            "description": format!("{}{}", "Send a fire-and-forget message to a peer. No response is expected.\n\nWhen to use: Use send_message for one-way collaboration - status updates, notifications, sharing results, or any case where you do not need the peer to reply with structured data. If you need a correlated reply, use send_request instead.\n\nhandling_mode:\n- \"queue\": The message is delivered at the peer's next turn boundary. Use for ordinary collaboration where you do not want to preempt the peer's current task.\n- \"steer\": The peer processes your message immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.\n\nattachments (optional): Files of your own blob store that the message attaches, each named by its blob id. The receiver is shown one line for each with its name, media type and size, and reads the file from the blob store it has, where it may not be readable. An image entry with \"inline\": true is carried in the message itself; an image larger than one message to that peer carries is left out, the message is still sent, the receiver is told its size and the limit, and this call's result lists it under attachments_left_out. Attachments travel with handling_mode \"queue\" only.\n\nResult: a message that carries a brief, or an attachment that is not an inline image carried in the message itself, answers marks_delivery: what the receiver said it took. {\"taken\": [...]} lists the marks it took (\"brief\", \"attachments\"); a mark you sent that is not listed was not taken. {} means the receiver named nothing, so you cannot tell whether it has the brief or the attachments. Taken means the receiver read what you attached (name, type, size), not that it can read the file. A result without marks_delivery carried no brief and no such attachment: an inline image carried in the message is part of the message.", "\n\nExamples:\n1. Fire-and-forget collaboration:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"FYI: the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Send a generated image without expecting a reply:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"Here is the generated mockup.\", \"blocks\": [{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:generated-image\",\"media_type\":\"image/png\"}], \"handling_mode\": \"queue\"}\n3. Urgent preemption:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"display_name\": \"reporter\", \"body\": \"Stop before editing section 3; the requirement changed.\", \"handling_mode\": \"steer\"}\n4. Attach a stored file by reference:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"The report is attached.\", \"attachments\": [{\"blob_id\": \"sha256:stored-report\", \"name\": \"report.pdf\"}], \"handling_mode\": \"queue\"}\n\nFailure handling:\n- peer_not_found_or_not_trusted: The peer_id does not match a trusted peer. Call peers first to pick a peer_id.\n- peer_unreachable: The peer exists but is offline or the transport failed. Retry after a delay or inform the user.\n- message_too_large: The message, with its images, is larger than the transport to that peer carries. Nothing was sent and the same message is refused again: send less, or send it in parts.\n- attachment_not_readable: A blob that an attachment names is not readable in your blob store. Nothing was sent: attach a blob your store holds.\n- invalid attachments: The attachments cannot be sent as given (with a \"steer\" message, more than 16, or \"inline\" on a file that is not an image). Nothing was sent; the message says what to change."),
+            "description": format!("{}{}", "Send a fire-and-forget message to a peer. No response is expected.\n\nWhen to use: Share a result, material change or concrete blocker. Skip unchanged status updates. An FYI assigns no work. For tracked delegation, reuse the existing order or use workgraph_order_offer when available. State the owner, start condition and expected result. Delivery does not prove acceptance or execution. Obtain any required approval explicitly before acting. If you need a correlated reply, use send_request instead.\n\nhandling_mode:\n- \"queue\": The message is delivered at the peer's next turn boundary. Use for ordinary collaboration where you do not want to preempt the peer's current task.\n- \"steer\": The peer processes your message immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.\n\nattachments (optional): Use {file: {realm, artifact_id, revision}} for a required local file revision. Both peers need read access before sending. No access or work assignment is created. A missing grant or unsupported route prevents the whole send. For a legacy blob, use its blob id. The receiver is shown one line for each with its name, media type and size, and reads the file from the blob store it has, where it may not be readable. An image entry with \"inline\": true is carried in the message itself; an image larger than one message to that peer carries is left out, the message is still sent, the receiver is told its size and the limit, and this call's result lists it under attachments_left_out. Attachments travel with handling_mode \"queue\" only.\n\nResult: a message that carries a brief, or an attachment that is not an inline image carried in the message itself, answers marks_delivery: what the receiver said it took. {\"taken\": [...]} lists the marks it took (\"brief\", \"attachments\", \"files\"); a mark you sent that is not listed was not taken. {} means the receiver named nothing, so you cannot tell whether it has the brief or the attachments. Taken means the receiver received the reference or attachment facts, not that it can read the file. A result without marks_delivery carried no brief and no such attachment: an inline image carried in the message is part of the message.", "\n\nExamples:\n1. Fire-and-forget collaboration:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"FYI: the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Send a generated image without expecting a reply:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"Here is the generated mockup.\", \"blocks\": [{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:generated-image\",\"media_type\":\"image/png\"}], \"handling_mode\": \"queue\"}\n3. Urgent preemption:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"display_name\": \"reporter\", \"body\": \"Stop before editing section 3; the requirement changed.\", \"handling_mode\": \"steer\"}\n4. Attach a stored file by reference:\n   {\"peer_id\": \"<peer-id-from-peers>\", \"body\": \"The report is attached.\", \"attachments\": [{\"blob_id\": \"sha256:stored-report\", \"name\": \"report.pdf\"}], \"handling_mode\": \"queue\"}\n\nFailure handling:\n- peer_not_found_or_not_trusted: The peer_id does not match a trusted peer. Call peers first to pick a peer_id.\n- peer_unreachable: The peer exists but is offline or the transport failed. Retry after a delay or inform the user.\n- message_too_large: The message, with its images, is larger than the transport to that peer carries. Nothing was sent and the same message is refused again: send less, or send it in parts.\n- attachment_not_readable: A blob that an attachment names is not readable in your blob store. Nothing was sent: attach a blob your store holds.\n- invalid attachments: The attachments cannot be sent as given (with a \"steer\" message, more than 16, or \"inline\" on a file that is not an image). Nothing was sent; the message says what to change."),
             "inputSchema": schema_for::<SendMessageToolInput>()
         }),
         json!({
             "name": "reply_to_peer",
-            "description": format!("{}{}", "Reply to a peer message delivered in the current turn: the one that started it, or one that joined it while it ran. The reply is pre-addressed: the runtime already knows which peer sent each delivered message, so you do not supply a peer_id.\n\nWhen to use: Use reply_to_peer to answer a peer message you received this turn. Use send_message with an explicit peer_id for unsolicited outreach, and use send_response only for typed request/response contracts (send_request traffic).\n\nreply_to (optional): Only needed when more than one peer message arrived in this turn. Each peer message notice shows its Delivery ID. On an ambiguous call the error lists the available delivery ids with their senders; retry with reply_to set to one of them.\n\nhandling_mode:\n- \"queue\": The reply is delivered at the peer's next turn boundary. Use for ordinary collaboration.\n- \"steer\": The peer processes your reply immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.\n\nattachments (optional): Same as send_message: files of your own blob store that the reply attaches, with handling_mode \"queue\" only. marks_delivery in the result reads as for send_message.", "\n\nExamples:\n1. Reply to the turn's peer message:\n   {\"body\": \"Done - the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Disambiguate between multiple deliveries in one turn:\n   {\"reply_to\": \"<delivery-id-from-ambiguous_reply-error>\", \"body\": \"Acknowledged.\", \"handling_mode\": \"queue\"}\n\nFailure handling:\n- no_reply_capability: No peer message was delivered in this turn; there is nothing to reply to. Use peers + send_message instead.\n- ambiguous_reply: Multiple peer messages arrived this turn, or the reply_to id belongs to messages from more than one peer. Nothing was sent. Retry with reply_to set to one of the listed delivery ids, or use send_message to answer a specific peer.\n- unknown_reply_to: The reply_to value does not match any of this turn's deliveries. Use one of the listed delivery ids.\n- peer_not_found_or_not_trusted / peer_unreachable: Same as send_message - the sending peer is no longer trusted or reachable.\n- message_too_large: Same as send_message. Nothing was sent: send less, or send it in parts.\n- attachment_not_readable / invalid attachments: Same as send_message. Nothing was sent."),
+            "description": format!("{}{}", "Reply to a peer message delivered in the current turn: the one that started it, or one that joined it while it ran. The reply is pre-addressed: the runtime already knows which peer sent each delivered message, so you do not supply a peer_id.\n\nWhen to use: Answer a peer message when a reply is needed. Honor explicit assignments, handoffs and requested replies within your authority. Skip routine replies to FYIs, status updates and acknowledgements. Use send_message with an explicit peer_id for unsolicited outreach, and use send_response only for typed request/response contracts (send_request traffic).\n\nreply_to (optional): Only needed when more than one peer message arrived in this turn. Each peer message notice shows its Delivery ID. On an ambiguous call the error lists the available delivery ids with their senders; retry with reply_to set to one of them.\n\nhandling_mode:\n- \"queue\": The reply is delivered at the peer's next turn boundary. Use for ordinary collaboration.\n- \"steer\": The peer processes your reply immediately, interrupting its current work. Use only for urgent or time-sensitive collaboration.\n\nattachments (optional): Same as send_message: exact local file revisions that both peers can read, or legacy blob references, with handling_mode \"queue\" only. marks_delivery in the result reads as for send_message.", "\n\nExamples:\n1. Reply to the turn's peer message:\n   {\"body\": \"Done - the database migration completed successfully.\", \"handling_mode\": \"queue\"}\n2. Disambiguate between multiple deliveries in one turn:\n   {\"reply_to\": \"<delivery-id-from-ambiguous_reply-error>\", \"body\": \"The check passed on the corrected file.\", \"handling_mode\": \"queue\"}\n\nFailure handling:\n- no_reply_capability: No peer message was delivered in this turn; there is nothing to reply to. Use peers + send_message instead.\n- ambiguous_reply: Multiple peer messages arrived this turn, or the reply_to id belongs to messages from more than one peer. Nothing was sent. Retry with reply_to set to one of the listed delivery ids, or use send_message to answer a specific peer.\n- unknown_reply_to: The reply_to value does not match any of this turn's deliveries. Use one of the listed delivery ids.\n- peer_not_found_or_not_trusted / peer_unreachable: Same as send_message - the sending peer is no longer trusted or reachable.\n- message_too_large: Same as send_message. Nothing was sent: send less, or send it in parts.\n- attachment_not_readable / invalid attachments: Same as send_message. Nothing was sent."),
             "inputSchema": reply_to_peer_schema()
         }),
         json!({
             "name": "send_request",
-            "description": format!("{}{}{}", "Send a typed structured request to a peer and expect a correlated response. The peer will reply using send_response with the same request ID.\n\nWhen to use: Use send_request for typed comms request contracts such as checksum_token or supervisor.bridge. The response will arrive as an incoming message with the original request ID in its in_reply_to field, so you can match it. If you just need to share information without expecting a reply, use send_message instead.\n\nhandling_mode:\n- \"queue\": The request is delivered at the peer's next turn boundary. Use when the peer can handle it after finishing its current task.\n- \"steer\": The peer processes your request immediately, interrupting its current work. Use only for requests that block your own progress.", SEND_REQUEST_CONTRACTS_DESCRIPTION, "\n\nExamples:\n1. checksum_token image review request:\n   {\"peer_id\":\"<peer-id-from-peers>\",\"display_name\":\"reviewer\",\"intent\":\"checksum_token\",\"params\":{\"subject\":\"image_receipt_check\"},\"blocks\":[{\"type\":\"text\",\"text\":\"Please inspect this generated image and return a receipt token with an image receipt.\"},{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:generated-image\",\"media_type\":\"image/png\"}],\"handling_mode\":\"queue\"}\n2. supervisor bridge request/reply:\n  {\"peer_id\": \"<peer-id-from-peers>\", \"display_name\": \"member\", \"intent\": \"supervisor.bridge\", \"params\": {\"command\": \"observe_member\", \"supervisor\": {\"name\": \"supervisor\", \"peer_id\": \"<supervisor-peer-id>\", \"address\": \"inproc://supervisor\", \"pubkey\": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}, \"epoch\": 1, \"protocol_version\": 2}, \"handling_mode\": \"queue\"}\n  The peer receives this and sends back with your peer_id:\n  {\"peer_id\": \"<your-peer-id>\", \"in_reply_to\": \"<request-id>\", \"status\": \"completed\", \"result\": {\"result\": \"ack\", \"ok\": true}}\n\nFailure handling:\n- peer_not_found_or_not_trusted: The peer_id does not match a trusted peer. Call peers first to pick a peer_id.\n- peer_unreachable: The peer exists but is offline or the transport failed. Retry after a delay or inform the user.\n- message_too_large: The message, with its images, is larger than the transport to that peer carries. Nothing was sent and the same message is refused again: send less, or send it in parts.\n- Missing response: There is no built-in timeout. If the peer does not respond, it may have failed or dropped the request. Re-send or check with the peer via send_message."),
+            "description": format!("{}{}{}", "Send a typed structured request to a peer and expect a correlated response. The peer will reply using send_response with the same request ID.\n\nWhen to use: Use send_request for typed comms request contracts such as checksum_token or supervisor.bridge. The response will arrive as an incoming message with the original request ID in its in_reply_to field, so you can match it. If you just need to share information without expecting a reply, use send_message instead.\n\nhandling_mode:\n- \"queue\": The request is delivered at the peer's next turn boundary. Use when the peer can handle it after finishing its current task.\n- \"steer\": The peer processes your request immediately, interrupting its current work. Use only for requests that block your own progress.", SEND_REQUEST_CONTRACTS_DESCRIPTION, "\n\nExamples:\n1. checksum_token image review request:\n   {\"peer_id\":\"<peer-id-from-peers>\",\"display_name\":\"reviewer\",\"intent\":\"checksum_token\",\"params\":{\"subject\":\"image_receipt_check\"},\"blocks\":[{\"type\":\"text\",\"text\":\"Please inspect this generated image and return a receipt token with an image receipt.\"},{\"type\":\"image_ref\",\"source\":\"blob\",\"blob_id\":\"sha256:generated-image\",\"media_type\":\"image/png\"}],\"handling_mode\":\"queue\"}\n2. supervisor bridge request/reply:\n  {\"peer_id\": \"<peer-id-from-peers>\", \"display_name\": \"member\", \"intent\": \"supervisor.bridge\", \"params\": {\"command\": \"observe_member\", \"supervisor\": {\"name\": \"supervisor\", \"peer_id\": \"<supervisor-peer-id>\", \"address\": \"inproc://supervisor\", \"pubkey\": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}, \"epoch\": 1, \"protocol_version\": 2}, \"handling_mode\": \"queue\"}\n  The peer receives this and sends back with your peer_id:\n  {\"peer_id\": \"<your-peer-id>\", \"in_reply_to\": \"<request-id>\", \"status\": \"completed\", \"result\": {\"result\": \"ack\", \"ok\": true}}\n\nFailure handling:\n- peer_not_found_or_not_trusted: The peer_id does not match a trusted peer. Call peers first to pick a peer_id.\n- peer_unreachable: The peer exists but is offline or the transport failed. Retry after a delay or inform the user.\n- message_too_large: The message, with its images, is larger than the transport to that peer carries. Nothing was sent and the same message is refused again: send less, or send it in parts.\n- Missing response: There is no built-in timeout. Silence does not imply failure or consent. If a decision depends on delivery, check send_status at a meaningful checkpoint before considering another request. Avoid duplicate work."),
             "inputSchema": schema_for::<SendRequestInput>()
         }),
         json!({
@@ -623,17 +621,17 @@ pub fn tools_list() -> Vec<Value> {
         }),
         json!({
             "name": "peers",
-            "description": "List all visible peers with connection info and optional metadata (description, labels, capabilities).\n\nAlways call peers before sending any message to pick the canonical peer_id. Names are display labels and may not be unique. The returned list includes:\n- peer_id: Unique cryptographic identity to use in send_message / send_request / send_response.\n- name: Display label only.\n- address: Transport address.\n- capabilities / meta: What the peer can do and its role description.\n\nExample output:\n{\"peers\": [{\"name\": \"helper-1\", \"peer_id\": \"018f...\", \"address\": \"tcp://...\", \"meta\": {\"description\": \"Code review helper\"}}]}",
+            "description": "List all visible peers with connection info and optional metadata (description, labels, capabilities).\n\nVerify the trusted peer's canonical peer_id and sendable_kinds here before addressing a send. Reuse a current lookup. Refresh it if the roster changes or the target is uncertain. Names are display labels and may not be unique. The returned list includes:\n- peer_id: Unique cryptographic identity to use in send_message / send_request / send_response.\n- name: Display label only.\n- address: Transport address.\n- capabilities / meta: What the peer can do and its role description.\n\nExample output:\n{\"peers\": [{\"name\": \"helper-1\", \"peer_id\": \"018f...\", \"address\": \"tcp://...\", \"meta\": {\"description\": \"Code review helper\"}}]}",
             "inputSchema": schema_for::<PeersInput>()
         }),
         json!({
             "name": ACKNOWLEDGE_ARRIVAL_TOOL,
-            "description": "Acknowledge an arrival you were shown, by its id, without replying to it. The id is the Delivery ID line of the arrival's notice. The acknowledgement is recorded for this session only: it sends nothing to the sender, starts no work and returns none of the arrival's content.\n\nWhen to use: Use acknowledge_arrival to record that you have seen a peer message or an operator's notice when no reply is needed. To answer a peer message use reply_to_peer. A peer request is answered with send_response and is not acknowledged by this tool.\n\nAnswers (kind):\n- arrival_acknowledged: Recorded now; acknowledged_at is the recorded time.\n- arrival_already_acknowledged: It was acknowledged before; acknowledged_at is the first time and nothing changed.\n- arrival_not_told: The session holds the arrival but no run of the session has taken it; nothing was recorded.\n- arrival_closed: The arrival's record has left the session's live state without an acknowledgement, which happens after its turn has ended; it can no longer be acknowledged and nothing was recorded. Reached for an operator's notice; a peer message the session has let go of answers no_acknowledgeable_arrival.\n- arrival_ambiguous: The id names more than one arrival of this session (more than one was sent under the same id); nothing was recorded, and none of them can be acknowledged by this id.\n- no_acknowledgeable_arrival: The id names no arrival of this session that can be acknowledged (for example a Request ID). Nothing was recorded. A peer message can be acknowledged from the turn that shows it until the session lets go of its record; after that its id names nothing here, also where it was acknowledged before.\n\nFailure handling:\n- acknowledgement_failed: session_not_ready: The session cannot take an acknowledgement now; nothing was recorded. Retry later.\n- acknowledgement_failed: record_failed: The session could not write its record; treat the arrival as not acknowledged.\n\nExample:\n{\"delivery_id\": \"<Delivery ID from the arrival's notice>\"}",
+            "description": "Acknowledge an arrival you were shown, by its id, without replying to it. The id is the Delivery ID line of the arrival's notice. The acknowledgement is recorded for this session only: it sends nothing to the sender, starts no work and returns none of the arrival's content.\n\nWhen to use: Record a requested or required receipt once. Read and acknowledge an urgent operator notice before other work. Skip routine acknowledgements of FYIs. A receipt does not grant consent or accept an assignment. To answer a peer message use reply_to_peer. A peer request is answered with send_response and is not acknowledged by this tool.\n\nAnswers (kind):\n- arrival_acknowledged: Recorded now; acknowledged_at is the recorded time.\n- arrival_already_acknowledged: It was acknowledged before; acknowledged_at is the first time and nothing changed.\n- arrival_not_told: The session holds the arrival but no run of the session has taken it; nothing was recorded.\n- arrival_closed: The arrival's record has left the session's live state without an acknowledgement, which happens after its turn has ended; it can no longer be acknowledged and nothing was recorded. Reached for an operator's notice; a peer message the session has let go of answers no_acknowledgeable_arrival.\n- arrival_ambiguous: The id names more than one arrival of this session (more than one was sent under the same id); nothing was recorded, and none of them can be acknowledged by this id.\n- no_acknowledgeable_arrival: The id names no arrival of this session that can be acknowledged (for example a Request ID). Nothing was recorded. A peer message can be acknowledged from the turn that shows it until the session lets go of its record; after that its id names nothing here, also where it was acknowledged before.\n\nFailure handling:\n- acknowledgement_failed: session_not_ready: The session cannot take an acknowledgement now; nothing was recorded. Retry later.\n- acknowledgement_failed: record_failed: The session could not write its record; treat the arrival as not acknowledged.\n\nExample:\n{\"delivery_id\": \"<Delivery ID from the arrival's notice>\"}",
             "inputSchema": schema_for::<AcknowledgeArrivalInput>()
         }),
         json!({
             "name": "send_status",
-            "description": "Read what became of a message or request you sent earlier, by the envelope id its send returned.\n\nWhen to use: Use send_status when you need to know whether a peer has got to something you sent: whether it is still waiting in the peer's queue and for how long, whether a run of the peer took it, finished with it or failed, or whether it ended without being run. It is a read of your own send. It sends the peer's agent nothing, does not wake it and does not interrupt it, so use it freely instead of asking the peer whether it saw your message.\n\nThe answer:\n- state: \"queued\" (accepted, no run has taken it), \"running\" (a run took it and has not finished), \"finished\" (a run took it and finished with it), \"run_failed\" (a run took it and failed), \"outcome_unknown\" (a run consumed it across a restart of the peer and what the run did for it is not known), \"ended_without_run\" (it ended before anything took it up, for example because the peer was retired or reset), \"ended_unfinished\" (it had been taken up and it ended before a run finished with it), \"superseded\" or \"coalesced\" (a later input replaced or absorbed it before a run took it), \"not_known_at_peer\" (the peer answered and holds nothing of yours under that id: it never received it, or keeps no record of it any more; last_recorded_state then carries what the peer reported earlier, if anything), or \"unknown\" (the peer did not answer and no earlier state is on record).\n- sent_at: when your send returned, by this host's clock.\n- queued_for_ms: while the state is \"queued\", how long the peer has held it, by the peer host's own clock.\n- peer_id: the peer the send went to.\n- answered_by: \"peer\" when the peer answered now; \"last_recorded\" when it did not, in which case state is the last one recorded for this send (from an earlier answer of the peer, or from the peer's own word that the input ended there before a run finished with it) and \"unanswered\" says why: \"peer_not_reachable\" (the peer is no longer wired to you, is not running, or its host did not take the connection in time) or \"peer_cannot_answer\" (the peer was reached and gave no answer, or none in time: it runs a release that does not serve this read, it does not answer this session, or it did not answer within the time a send waits for it).\n\nA send you did not make, one older than the last few hundred sends of this session, or one made before this session's runtime last started answers {\"state\": \"not_recorded\"} and nothing else. A send that returned an ambiguous delivery is on record: read it with the envelope_id its error named.\n\nExample:\n   {\"envelope_id\": \"<receipt.envelope_id of the send>\"}\n\nFailure handling:\n- Invalid arguments: envelope_id is not a UUID. Use the receipt.envelope_id of a send_message, reply_to_peer or send_request result.",
+            "description": "Read what became of a message or request you sent earlier, by the envelope id its send returned.\n\nWhen to use: Use send_status when you need to know whether a peer has got to something you sent: whether it is still waiting in the peer's queue and for how long, whether a run of the peer took it, finished with it or failed, or whether it ended without being run. It is a read of your own send. It sends the peer's agent nothing, does not wake it and does not interrupt it. Check only when delivery affects a decision. Avoid polling or asking peers if they saw a message. Delivery and run state do not establish ownership, completion of the task or consent.\n\nThe answer:\n- state: \"queued\" (accepted, no run has taken it), \"running\" (a run took it and has not finished), \"finished\" (a run took it and finished with it), \"run_failed\" (a run took it and failed), \"outcome_unknown\" (a run consumed it across a restart of the peer and what the run did for it is not known), \"ended_without_run\" (it ended before anything took it up, for example because the peer was retired or reset), \"ended_unfinished\" (it had been taken up and it ended before a run finished with it), \"superseded\" or \"coalesced\" (a later input replaced or absorbed it before a run took it), \"not_known_at_peer\" (the peer answered and holds nothing of yours under that id: it never received it, or keeps no record of it any more; last_recorded_state then carries what the peer reported earlier, if anything), or \"unknown\" (the peer did not answer and no earlier state is on record).\n- sent_at: when your send returned, by this host's clock.\n- queued_for_ms: while the state is \"queued\", how long the peer has held it, by the peer host's own clock.\n- peer_id: the peer the send went to.\n- answered_by: \"peer\" when the peer answered now; \"last_recorded\" when it did not, in which case state is the last one recorded for this send (from an earlier answer of the peer, or from the peer's own word that the input ended there before a run finished with it) and \"unanswered\" says why: \"peer_not_reachable\" (the peer is no longer wired to you, is not running, or its host did not take the connection in time) or \"peer_cannot_answer\" (the peer was reached and gave no answer, or none in time: it runs a release that does not serve this read, it does not answer this session, or it did not answer within the time a send waits for it).\n\nA send you did not make, one older than the last few hundred sends of this session, or one made before this session's runtime last started answers {\"state\": \"not_recorded\"} and nothing else. A send that returned an ambiguous delivery is on record: read it with the envelope_id its error named.\n\nExample:\n   {\"envelope_id\": \"<receipt.envelope_id of the send>\"}\n\nFailure handling:\n- Invalid arguments: envelope_id is not a UUID. Use the receipt.envelope_id of a send_message, reply_to_peer or send_request result.",
             "inputSchema": schema_for::<SendStatusInput>()
         }),
     ]
@@ -665,6 +663,9 @@ pub async fn handle_tools_call_with_context(
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CommsToolCallError {
+    /// Required file revisions were refused before delivery.
+    #[error(transparent)]
+    PeerFile(#[from] meerkat_core::comms::PeerFileRefusal),
     /// The arguments name a delivery the runtime refuses for this session:
     /// a `send_response` addressed to a peer that did not send the request
     /// (`invalid_arguments`).
@@ -679,6 +680,10 @@ impl CommsToolCallError {
     /// The refusal as the dispatcher of `tool_name` reports it.
     pub fn into_tool_error(self, tool_name: &str) -> ToolError {
         match self {
+            Self::PeerFile(error) => ToolError::execution_failed_with_data(
+                error.to_string(),
+                json!({"refusal":{"code":error.code()}, "sent":false}),
+            ),
             Self::InvalidArguments(reason) => ToolError::invalid_arguments(tool_name, reason),
             Self::Failed(message) => ToolError::ExecutionFailed { message },
         }
@@ -687,6 +692,7 @@ impl CommsToolCallError {
     /// The refusal's message, without its class.
     pub fn into_message(self) -> String {
         match self {
+            Self::PeerFile(error) => error.to_string(),
             Self::InvalidArguments(message) | Self::Failed(message) => message,
         }
     }
@@ -1492,6 +1498,7 @@ async fn dispatch_marked(
                 .map(|marked| (marked.receipt, Some(marked.marks_delivery)))
         };
         let (receipt, marks_delivery) = sent.map_err(|error| match error {
+            SendError::PeerFile(error) => CommsToolCallError::PeerFile(error),
             // The runtime refused a response addressed to a peer that did not
             // send the request: the call's `peer_id` is the invalid argument.
             error @ SendError::ResponseAddresseeNotRequester { .. } => {
@@ -1548,7 +1555,7 @@ async fn dispatch_marked(
         return Ok(sent_result(&cmd_kind, receipt, marks_delivery));
     }
 
-    Ok(dispatch_without_runtime(
+    dispatch_without_runtime(
         ctx,
         command,
         marks,
@@ -1556,7 +1563,7 @@ async fn dispatch_marked(
         cmd_kind,
         governed_origin,
     )
-    .await?)
+    .await
 }
 
 /// Transport-only dispatch for a tool context without runtime command
@@ -1568,7 +1575,7 @@ async fn dispatch_without_runtime(
     peer_for_errors: Option<String>,
     cmd_kind: String,
     governed_origin: Option<meerkat_core::GovernedSendOrigin>,
-) -> Result<Value, String> {
+) -> Result<Value, CommsToolCallError> {
     if !marks.is_empty()
         && !matches!(
             command,
@@ -1576,14 +1583,16 @@ async fn dispatch_without_runtime(
         )
     {
         return Err(
-            "invalid_command: delivery marks are carried by a peer message only".to_string(),
+            "invalid_command: delivery marks are carried by a peer message only"
+                .to_string()
+                .into(),
         );
     }
     if matches!(
         command,
         CommsCommand::PeerRequest { .. } | CommsCommand::PeerResponse { .. }
     ) {
-        return Err(runtime_command_authority_unavailable_message());
+        return Err(runtime_command_authority_unavailable_message().into());
     }
 
     // Fallback path (no runtime): dispatch directly through the router.
@@ -1601,12 +1610,16 @@ async fn dispatch_without_runtime(
         | CommsCommand::PeerRequest { to, .. }
         | CommsCommand::PeerResponse { to, .. } => to.peer_id,
         CommsCommand::Input { .. } => {
-            return Err("input command is not supported by MCP send".to_string());
+            return Err("input command is not supported by MCP send"
+                .to_string()
+                .into());
         }
     };
 
     match command {
-        CommsCommand::Input { .. } => Err("input command is not supported by MCP send".to_string()),
+        CommsCommand::Input { .. } => Err("input command is not supported by MCP send"
+            .to_string()
+            .into()),
         CommsCommand::PeerMessage {
             body,
             blocks,
@@ -1637,7 +1650,7 @@ async fn dispatch_without_runtime(
                     crate::signed_extras::SignedKindExtras::marks(marks.clone()),
                 )
                 .await
-                .map_err(|e| format_router_send_error(&dest_display, e))?;
+                .map_err(|e| router_tool_error(&dest_display, e))?;
             Ok(sent_result(
                 &cmd_kind,
                 SendReceipt::PeerMessageSent {
@@ -1675,7 +1688,7 @@ async fn dispatch_without_runtime(
                     crate::signed_extras::SignedKindExtras::marks(marks.clone()),
                 )
                 .await
-                .map_err(|e| format_router_send_error(&dest_display, e))?;
+                .map_err(|e| router_tool_error(&dest_display, e))?;
             Ok(sent_result(
                 &cmd_kind,
                 SendReceipt::PeerMessageSent {
@@ -1693,7 +1706,7 @@ async fn dispatch_without_runtime(
                     crate::types::MessageKind::Lifecycle { kind, params },
                 )
                 .await
-                .map_err(|e| format_router_send_error(&dest_display, e))?;
+                .map_err(|e| router_tool_error(&dest_display, e))?;
             Ok(sent_result(
                 &cmd_kind,
                 SendReceipt::PeerLifecycleSent {
@@ -1703,8 +1716,19 @@ async fn dispatch_without_runtime(
                 None,
             ))
         }
-        CommsCommand::PeerRequest { .. } => Err(runtime_command_authority_unavailable_message()),
-        CommsCommand::PeerResponse { .. } => Err(runtime_command_authority_unavailable_message()),
+        CommsCommand::PeerRequest { .. } => {
+            Err(runtime_command_authority_unavailable_message().into())
+        }
+        CommsCommand::PeerResponse { .. } => {
+            Err(runtime_command_authority_unavailable_message().into())
+        }
+    }
+}
+
+fn router_tool_error(peer: &str, error: crate::router::SendError) -> CommsToolCallError {
+    match error {
+        crate::router::SendError::PeerFile(error) => CommsToolCallError::PeerFile(error),
+        error => format_router_send_error(peer, error).into(),
     }
 }
 
@@ -1816,6 +1840,7 @@ fn message_too_large_message(
 
 fn format_router_send_error(peer_name: &str, error: crate::router::SendError) -> String {
     match error {
+        crate::router::SendError::PeerFile(error) => error.to_string(),
         crate::router::SendError::MessageTooLarge {
             limit_bytes,
             actual_bytes,
@@ -2534,6 +2559,45 @@ mod tests {
         assert!(names.contains(&"peers"));
         assert!(names.contains(&"acknowledge_arrival"));
         assert!(names.contains(&"send_status"));
+    }
+
+    #[test]
+    fn tool_descriptions_limit_repeated_checks_and_preserve_required_responses() {
+        let tools = tools_list();
+        let description = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .and_then(|tool| tool["description"].as_str())
+                .expect("tool description")
+        };
+        let peers = description("peers");
+        assert!(peers.contains("trusted peer's canonical peer_id and sendable_kinds"));
+        assert!(peers.contains("Reuse a current lookup"));
+        assert!(peers.contains("Refresh it if the roster changes or the target is uncertain"));
+        assert!(peers.contains("Names are display labels"));
+        let message = description("send_message");
+        assert!(message.contains("An FYI assigns no work"));
+        assert!(
+            message
+                .contains("reuse the existing order or use workgraph_order_offer when available")
+        );
+        assert!(message.contains("owner, start condition and expected result"));
+        assert!(message.contains("Delivery does not prove acceptance or execution"));
+        assert!(message.contains("Obtain any required approval explicitly"));
+        let reply = description("reply_to_peer");
+        assert!(reply.contains("Honor explicit assignments, handoffs and requested replies"));
+        assert!(reply.contains("Skip routine replies"));
+        assert!(description("send_request").contains("Silence does not imply failure or consent"));
+        let receipt = description(ACKNOWLEDGE_ARRIVAL_TOOL);
+        assert!(
+            receipt.contains("Read and acknowledge an urgent operator notice before other work")
+        );
+        assert!(receipt.contains("sends nothing to the sender"));
+        assert!(receipt.contains("A peer request is answered with send_response"));
+        let status = description("send_status");
+        assert!(status.contains("Avoid polling"));
+        assert!(status.contains("do not establish ownership, completion of the task or consent"));
     }
 
     #[test]

@@ -6,6 +6,8 @@ icon: "globe"
 
 Meerkat ships a REST server for running and managing agent sessions over HTTP. This is the best fit if you want a simple, language-agnostic API for the Meerkat core.
 
+**Example** · [Call the REST API from Python](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/022-rest-api-client-py) without the Meerkat SDK.
+
 ## Getting started
 
 <Steps>
@@ -173,6 +175,7 @@ This overview follows the generated OpenAPI artifact at
 | `GET` | `/workgraph/events` | Read WorkGraph event history |
 | `POST` | `/workgraph/goal/status` | Read goal and attention status |
 | `POST` | `/workgraph/attention/list` | List attention bindings |
+| `POST` | `/workgraph/register/input` | Submit one keyed register input with host authorization |
 | `POST` | `/sessions/{id}/mcp/add` | Stage live MCP server addition (mcp feature) |
 | `POST` | `/sessions/{id}/mcp/remove` | Stage live MCP server removal (mcp feature) |
 | `POST` | `/sessions/{id}/mcp/reload` | Reload MCP server(s) (mcp feature) |
@@ -228,6 +231,14 @@ exact-operation results with required `output`, `tokens_used`,
 `turns`, and `tool_calls`; `retirement_error` is present only when cleanup
 debt remains after the certified result was captured.
 
+No REST route takes a mob definition or a mob profile, and the portable
+profile of the identity adoption route has no such member, so a profile's
+`tools.placed_work_orders`
+([Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member))
+is not stated through this API. State it where a definition or a realm
+profile is written: JSON-RPC, the MCP tools, a mobpack's `definition.json`
+or an SDK's mob calls.
+
 <Note>
 Schedule endpoints return the same flattened public `Schedule` contract as
 JSON-RPC. Planning, labels, and created/updated timestamps are top-level;
@@ -270,6 +281,19 @@ live; the delivery gives the answer above.
 WorkGraph goal and attention mutation routes require trusted in-process
 host/session authority and are not part of the public REST catalog.
 
+`POST /workgraph/register/input` accepts the same `WorkRegisterInputParams`
+JSON object and returns the same `WorkRegisterOutcome` as
+[`workgraph/register/input`](/api/rpc#workgraph/register/input).
+Send the parameters directly, without a JSON-RPC envelope. Stock REST
+returns HTTP 403 with `actor_required`. A Rust host enables the operation
+for individual requests by calling
+`meerkat_rest::authorize_work_register_input(&mut request, service)` in
+middleware after authenticating the caller and authorizing this operation.
+Bind the service to that participant and supply host facts that hold
+the authorization through commit. Register refusals include
+`details.work_register_refusal`. A stale version returns HTTP 409.
+Grant declarations and succession records stay with the host.
+
 Approvals, durable jobs and monitors, stable artifact record/download methods,
 and low-latency live channels are not REST routes. Those operator surfaces are
 available through JSON-RPC and the generated SDKs. REST history can carry blob
@@ -303,8 +327,8 @@ reserved for callback and MCP-backed dispatchers.
 </Note>
 
 <Note>
-WorkGraph REST endpoints are observability/operator lookup, including
-goal-status and attention-list reads. Agents create, claim, update, link,
+WorkGraph item, goal and attention endpoints support observation and
+operator lookup. Agents create, claim, update, link,
 evidence, close, reassign attention, and escalate policy through WorkGraph tools
 inside sessions; goal and attention mutators stay on trusted in-process host
 authority.
@@ -323,7 +347,7 @@ method does.
 REST request cancellation is opt-in and request-ID based.
 
 <Warning>
-Known issue, noted 2026-11-13: in Meerkat 0.8.0 through 0.9.14, cancelling a request that is still waiting behind another turn can permanently destroy
+Fixed in 0.9.15; upgrading does not restore lost mobs. In Meerkat 0.8.0 through 0.9.14, cancelling a request that is still waiting behind another turn can permanently destroy
 the mobs of the session it was queued for. See
 the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14)
 for the affected releases, the cases and what to do.
@@ -597,11 +621,25 @@ Create and run a new session.
   Schema compatibility warnings per provider. Omitted when absent.
 </ResponseField>
 
+<ResponseField name="skill_resolution_failures" type="WireSkillResolutionFailure[] (optional)">
+  Since 0.9.23. The preloaded skills the session's build left out, each with
+  the `skill_key` that was asked for and the typed `reason` it did not
+  resolve. The session was created without them and the run went on, so the
+  answer is still a 200. Written only on the answers of the first turn after
+  a build that ends with a run result, and only when the build left a skill
+  out; a turn answered with an error does not use the list up. See
+  [A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
+</ResponseField>
+
 A successful response can contain committed `text` even if post-turn
 structured-output extraction fails. Inspect both `structured_output` and
 `extraction_error`; missing structured output does not prove extraction was
 never requested. These optional REST fields are omitted when absent, not
 filled with `null`.
+
+The answer type is `WireRunAnswer`: the members of `WireRunResult`, and
+`skill_resolution_failures` beside them. With nothing left out it is the JSON
+of `WireRunResult` itself.
 
 ### GET /sessions/\{id\}/history
 
@@ -685,7 +723,12 @@ owner and are rejected on this session route.
 
 ### GET /sessions
 
-List sessions. Supports optional label filters via query parameters.
+List sessions. The query takes `limit`, `offset` and a repeatable `label`
+filter: each `label` value is one `key=value` pair, URL-encoded
+(`?label=env%3Dprod&label=team%3Dinfra`), and the list returns the sessions
+that carry every pair. A pair is split at its first `=`, so a value may
+contain `=` and may be empty. A `label` value without `=`, and a key named
+with two different values, answer 400.
 
 ```json Response
 {
@@ -704,7 +747,9 @@ List sessions. Supports optional label filters via query parameters.
 
 Each row is a `WireSessionSummary`. `created_at` and `updated_at` are Unix
 seconds. `is_active` is the reported session activity flag, not a full
-runtime-state enum; use the status endpoint for runtime state. Optional
+runtime-state enum; use the status endpoint for runtime state. It is `true`
+while this process runs a turn of the session and `false` otherwise, also
+for a session that another process runs. Optional
 `session_ref` and non-empty `labels` may also be present. The separate
 `GET /sessions/{id}` detail response retains its RFC3339 timestamp strings.
 
@@ -767,7 +812,7 @@ Continue an existing session.
 </ParamField>
 
 <ParamField body="model" type="string | null" default="from session">
-  Model override for this turn. On materialized sessions this hot-swaps the LLM client for the remainder of the session. Known issue, noted 2026-11-13: in Meerkat 0.7.0 through 0.9.14, a turn that cannot be started can permanently destroy the mobs its session owns. See the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14) for the affected releases, the cases and what to do.
+  Model override for this turn. On materialized sessions this hot-swaps the LLM client for the remainder of the session. Fixed in 0.9.15; upgrading does not restore lost mobs. In Meerkat 0.7.0 through 0.9.14, a turn that cannot be started can permanently destroy the mobs its session owns. See the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14) for the affected releases, the cases and what to do.
 </ParamField>
 
 <ParamField body="provider" type="string | null" default="from session">
@@ -833,7 +878,10 @@ Continue an existing session.
 
 #### Response fields
 
-Same shape as `POST /sessions`.
+Same shape as `POST /sessions`. A message the server answers by building the
+session again (it does not hold the session live, for one) is the first turn
+after that build, so its answer carries `skill_resolution_failures` when the
+rebuild left a stored skill out.
 
 ### POST /sessions/\{id\}/interrupt
 
@@ -895,7 +943,7 @@ run of a mob member and returns `MobStopMemberRunResult`
 Cancel an uncommitted in-flight request that previously supplied `X-Meerkat-Request-Id`.
 
 <Warning>
-Known issue, noted 2026-11-13: in Meerkat 0.8.0 through 0.9.14, cancelling a request that is still waiting behind another turn can permanently destroy
+Fixed in 0.9.15; upgrading does not restore lost mobs. In Meerkat 0.8.0 through 0.9.14, cancelling a request that is still waiting behind another turn can permanently destroy
 the mobs of the session it was queued for. See
 the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14)
 for the affected releases, the cases and what to do.
@@ -1220,11 +1268,11 @@ Return the curated model catalog with provider profiles, capability metadata, an
 
 ```json Response (abbreviated)
 {
-  "contract_version": {"major": 0, "minor": 9, "patch": 21},
+  "contract_version": {"major": 0, "minor": 9, "patch": 41},
   "providers": [
     {
       "provider": "anthropic",
-      "default_model_id": "claude-opus-5-5",
+      "default_model_id": "claude-opus-5-6",
       "models": [
         {
           "id": "claude-opus-5",
@@ -1252,9 +1300,14 @@ The catalog is resolved from built-in model metadata plus config-backed provider
 
 Returns runtime capabilities with status resolved against config.
 
+On affected Linux x86_64 release archives through 0.9.14, an empty
+list can indicate a build defect rather than disabled features. See
+[affected versions and exceptions](/guides/skills#built-in-skills).
+The registration fix shipped in 0.9.15.
+
 ```json Response (abbreviated)
 {
-  "contract_version": {"major": 0, "minor": 9, "patch": 21},
+  "contract_version": {"major": 0, "minor": 9, "patch": 41},
   "capabilities": [
     {
       "id": "sessions",
@@ -1331,6 +1384,35 @@ for example `removing [realm.global] would change the [governance] section a rea
   "details": { "type": "confinement_administration_required" }
 }
 ```
+
+A `PUT` or `PATCH` after which the document would hold a skill resource
+declaration (`skills.resources`) which is wrong without a look at the file
+system returns `400` with the same code, and nothing is written. The check
+reads the whole document the write would store, so the write need not state
+the declaration: while a document holds one (written by hand, for example),
+every `PUT` and `PATCH` is refused, whatever it changes, until a write takes
+the declaration out or it is taken out of the document by hand. `details`
+names the declaration and the reason, as the `data` of the same refusal does
+on JSON-RPC:
+
+```json
+{
+  "error": "Invalid config: skills.resources.shared_documents[1]: plugin root 'plugins/team' of a shared document is refused: it must be an absolute path (plugin_root_not_absolute)",
+  "code": "CONFIG_WRITE_REFUSED",
+  "details": {
+    "type": "skill_resource_declaration_refused",
+    "key": "skills.resources.shared_documents[1]",
+    "reason": "plugin_root_not_absolute"
+  }
+}
+```
+
+`key` is the configuration key of the first refused declaration; the index
+counts from zero in the list the write would store. `reason` is one of
+`no_skill`, `plugin_root_not_absolute`, `document_path_refused`,
+`listing_name_taken` and `too_many_shared_documents`. More reasons can be
+added: read an unknown one as a refusal of the named key. See
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration).
 
 ### GET /auth/profiles
 
@@ -1824,7 +1906,7 @@ envelope:
 
 | HTTP Status | Code | When |
 |-------------|------|------|
-| 400 | `BAD_REQUEST` | Invalid parameters, session ID mismatch, keep_alive without comms |
+| 400 | `BAD_REQUEST` | Invalid parameters, session ID mismatch, keep_alive without comms. Also a request body in which an object uses a key that begins with `$serde_json::private::`, a namespace the JSON layer keeps for itself, or whose arrays and objects nest more than 96 deep, counted from the body's own root: the request is refused before any route reads its body. A body longer than its route takes is answered by the route as too large, as before, and is read no further; where a host raises the body limit over the router, such a key or such nesting anywhere in a longer body ends the reading of the body with an error, and the request is answered `400` in plain text, its handler not run. On the two webhook routes the secret is asked for first, so a request without it is answered `401` with its body unread |
 | 400 | `CONFIG_WRITE_REFUSED` | A config write would administer `[governance]` or `[confinement]`; `details.type` names the section |
 | 401 | `UNAUTHORIZED` | Missing or invalid webhook secret |
 | 403 | `ORIGIN_NOT_ALLOWED` | The request carries an `Origin` that the realm's `[rest] allowed_origins` does not list, or a browser marks it `Sec-Fetch-Site: cross-site` and it carries no `Origin`. A client that sends no `Origin` header never meets it |
@@ -1889,7 +1971,12 @@ session's client before the turn, so a turn's own error never carries this
 data. A turn of a session the server holds live that fails at its provider
 request's authorization on such an account is a failed turn: it answers
 `TURN_ABANDONED` with the typed turn error as `details.error`, whose
-`reason.reason_type` is `llm_auth_error` and whose `retryable` is `false`.
+`retryable` is `false` and whose `reason` names the binding to sign in to:
+`reason_type` `auth_reauth_required`, `binding_key` (the session's binding,
+as `<realm>/<binding>`) and `message`. Earlier releases answered
+`reason_type` `llm_auth_error` there; a credential the provider refuses
+while Meerkat still holds it as usable keeps that reason. The status and the
+code are unchanged.
 An input that is abandoned before its turn completes (the runtime's other
 abandoned outcome) answers `INTERNAL_ERROR` with the text
 `turn abandoned: <reason>` and no `details`: from that outcome's turn error

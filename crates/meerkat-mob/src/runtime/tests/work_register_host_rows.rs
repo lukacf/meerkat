@@ -41,7 +41,7 @@ const STEP: Duration = Duration::from_mins(1);
 /// How many rows of one kind the record of the rows' host may hold.
 const ROW_LIMIT: u64 = 64;
 
-/// The ten register tools, in catalog order.
+/// The register tools, in catalog order.
 const REGISTER_TOOL_NAMES: &[&str] = &[
     "workgraph_register_open",
     "workgraph_register_delegate",
@@ -53,6 +53,9 @@ const REGISTER_TOOL_NAMES: &[&str] = &[
     "workgraph_register_take_over",
     "workgraph_register_succession",
     "workgraph_register_read",
+    "workgraph_register_revoke",
+    "workgraph_register_spend",
+    "workgraph_register_delete",
 ];
 
 fn turn_driven(member: &AgentIdentity) -> SpawnMemberSpec {
@@ -169,7 +172,7 @@ impl HostRun {
 /// a mob: it keeps the record of declared rows, hands the declared rows
 /// machine what it reads and writes of it, and brings the mob's table to
 /// every image the machine states. It decides nothing itself.
-struct DeclaredHost {
+pub(super) struct DeclaredHost {
     /// The durable record: what the last write that landed wrote. It
     /// outlives a restart of the mob.
     record: std::sync::Mutex<WorkDeclaredRecordRead>,
@@ -208,7 +211,7 @@ impl MobWorkSuccessionUses for UseDoor {
 }
 
 impl DeclaredHost {
-    fn new(handle: &MobHandle) -> Self {
+    pub(super) fn new(handle: &MobHandle) -> Self {
         Self {
             record: std::sync::Mutex::new(WorkDeclaredRecordRead::NoDocument),
             run: std::sync::Mutex::new(HostRun::opened(handle)),
@@ -317,7 +320,7 @@ impl DeclaredHost {
     }
 
     /// The host reads its record and brings the load's table to the image.
-    fn reads_its_record(&self) {
+    pub(super) fn reads_its_record(&self) {
         let mut run = self.run();
         let read = self.record().clone();
         let speaking = run.speaking();
@@ -369,7 +372,7 @@ impl DeclaredHost {
     }
 
     /// The host declares: the row the record holds for the declaration.
-    fn declare(
+    pub(super) fn declare(
         &self,
         declaration: &WorkDeclaration,
     ) -> Result<WorkDeclaredRow, WorkDeclaredRowsRefusal> {
@@ -482,7 +485,7 @@ impl DeclaredHost {
     }
 }
 
-fn committed(
+pub(super) fn committed(
     step: &str,
     result: Result<WorkRegisterOutcome, WorkRegisterError>,
 ) -> WorkRegisterReceipt {
@@ -1247,7 +1250,7 @@ async fn work_register_member_surface_offers_no_register_tool_unless_the_host_as
         "the host's answers were not even asked for"
     );
 
-    // With the option: the ten tools, beside the item tools, and no order
+    // With the option: register tools beside the item tools, and no order
     // tool (that is another choice of the host).
     let asked = RegisterMob::new("register-tools-on").await;
     asked.spawn(&[&liaison]).await;
@@ -1749,6 +1752,75 @@ async fn work_register_members_build_the_register_and_a_successor_reads_what_sta
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn member_decision_digest_rechecks_disclosure_and_seat_after_read() {
+    use crate::work_register_host::{MemberDecisionDigest, MemberWorkRegisterTools};
+
+    let (mob, meanwhile) = watched_mob("digest-seat").await;
+    let (liaison, chair) = (member("liaison"), member("chair"));
+    mob.spawn(&[&liaison, &chair]).await;
+    let graph = mob.graph_of(&liaison);
+    let register = mob.register_of(&liaison);
+    let mut plan = Plan::opened(&mob, &liaison).await;
+    mob.declare("chair", &chair, &plan.work, &["release.cut"]);
+    plan.by("bind", &mob, &register, |id, v| {
+        WorkRegisterInput::bind_decider(id, v, mob.to(&chair), scope(&["release.cut"]))
+    })
+    .await;
+    let proposal = plan
+        .by("propose", &mob, &register, |id, v| {
+            WorkRegisterInput::propose(id, v, scope(&["release.cut"]), "Release?")
+        })
+        .await
+        .proposal_id
+        .unwrap();
+    plan.by("rule", &mob, &mob.register_of(&chair), |id, v| {
+        WorkRegisterInput::rule(id, v, proposal, WorkVerdict::Rejected, "Hold.")
+    })
+    .await;
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let policy = allowed.clone();
+    let session = meerkat_core::SessionId::new();
+    let input = meerkat_core::lifecycle::InputId::new();
+    let expected = (mob.key_of(&liaison), session.clone(), input.clone());
+    let digest = MemberDecisionDigest {
+        actor: graph.bound_actor().unwrap().clone(),
+        register: MemberWorkRegisterTools {
+            offer_tools: false,
+            store: mob.register.clone(),
+            facts: Arc::new(Watched {
+                own: mob.handle.work_register_host_facts(),
+                meanwhile: meanwhile.clone(),
+            }),
+            select: Some(Arc::new(move |member, session, input| {
+                assert_eq!(
+                    (member, session, input),
+                    (&expected.0, &expected.1, &expected.2)
+                );
+                policy.load(Ordering::SeqCst).then(|| {
+                    (
+                        plan.work.clone(),
+                        WorkDecisionTopic::new("release.cut").unwrap(),
+                    )
+                })
+            })),
+        },
+    };
+    assert!(digest.current(&graph, &session, &input).await.is_some());
+    let revoked = allowed.clone();
+    meanwhile.after_answer("seat", move || async move {
+        revoked.store(false, Ordering::SeqCst);
+    });
+    assert!(digest.current(&graph, &session, &input).await.is_none());
+    allowed.store(true, Ordering::SeqCst);
+    let handle = mob.handle.clone();
+    meanwhile.after_answer("seat", move || async move {
+        handle.respawn(liaison, None).await.unwrap();
+    });
+    assert!(digest.current(&graph, &session, &input).await.is_none());
+    assert!(digest.current(&graph, &session, &input).await.is_none());
+}
+
 /// Only the seat the mob seats now opens a responsibility: a member's
 /// service from a seat that ended opens nothing, and the seat the mob
 /// places the member in afterwards opens, as that party.
@@ -1809,6 +1881,95 @@ async fn work_register_only_the_seat_the_mob_seats_now_opens_a_responsibility() 
             first.readback(&opened.responsibility_id).await
         ),
         WorkRegisterRefusal::ResponsibilityNotFound
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_register_member_terms_survive_commit_and_once_is_spendable() {
+    use meerkat::{
+        WorkDecisionAuthority, WorkDecisionDuration, WorkDecisionSubject, WorkDecisionSubjectId,
+        WorkDecisionTerms,
+    };
+
+    let mob = RegisterMob::new("register-member-terms").await;
+    let (liaison, chair) = (member("liaison"), member("chair"));
+    mob.spawn(&[&liaison, &chair]).await;
+    let liaison_register = mob.register_of(&liaison);
+    let chair_register = mob.register_of(&chair);
+    let mut plan = Plan::opened(&mob, &liaison).await;
+    let terms = WorkDecisionTerms {
+        authority: WorkDecisionAuthority::DelegatedAgent {
+            grant_ends_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        },
+        subject: WorkDecisionSubject::Mob(WorkDecisionSubjectId::new(mob.mob()).expect("mob")),
+        duration: WorkDecisionDuration::Once,
+        expires_at: None,
+        review_at: None,
+    };
+    let grant = mob.grant_declaration("release-chair", &chair, &plan.work, &["release.cut"]);
+    let once = grant
+        .clone()
+        .with_terms(terms.clone())
+        .expect("finite delegation");
+    let row = mob.host.declare(&once).expect("declared");
+    assert_eq!(mob.host.declare(&once), Ok(row.clone()));
+    assert_eq!(
+        mob.host.declare(&grant),
+        Err(WorkDeclaredRowsRefusal::NameInUse)
+    );
+    let facts = mob.handle.work_register_host_facts();
+    let party = mob.party(&chair).await;
+    let cut = scope(&["release.cut"]);
+    // A host image with two overlapping rows cannot fall back to an earlier bare grant.
+    mob.declare("aaa", &chair, &plan.work, &["release.cut", "release.other"]);
+    assert_eq!(mob.standing(&row), MobWorkDeclaredRowStanding::NotKnown);
+    assert_eq!(
+        facts.decision_grant(&party, &plan.work, &cut).await,
+        WorkDecisionGrantAnswer::NotKnown
+    );
+    assert!(mob.withdraw_grant("aaa"));
+    plan.by("bind", &mob, &liaison_register, |id, v| {
+        WorkRegisterInput::bind_decider(id, v, mob.to(&chair), cut.clone())
+    })
+    .await;
+    let proposal = plan
+        .by("propose", &mob, &liaison_register, |id, v| {
+            WorkRegisterInput::propose(id, v, cut.clone(), "Cut on Friday?")
+        })
+        .await
+        .proposal_id
+        .expect("proposal");
+    let ruling = plan
+        .by("rule", &mob, &chair_register, |id, v| {
+            WorkRegisterInput::rule(id, v, proposal, WorkVerdict::Approved, "Cut on Friday.")
+        })
+        .await
+        .ruling_id
+        .expect("ruling");
+    plan.by("spend", &mob, &chair_register, |id, v| {
+        WorkRegisterInput::spend(id, v, ruling, "release-1")
+    })
+    .await;
+    let read = chair_register.readback(&plan.id).await.expect("readback");
+    assert_eq!(read.spent[0].ruling.grant.terms(), Some(&terms));
+
+    // A cold load can include historical conventions. They no longer grant a decision.
+    assert!(mob.withdraw_grant("release-chair"));
+    let expired = grant
+        .with_terms(WorkDecisionTerms {
+            authority: WorkDecisionAuthority::AgentConvention,
+            review_at: Some(chrono::Utc::now() - chrono::Duration::seconds(1)),
+            ..terms
+        })
+        .expect("historical");
+    let old = mob.host.declare(&expired).expect("row");
+    assert_eq!(
+        mob.standing(&old),
+        MobWorkDeclaredRowStanding::NotInForce(MobWorkDeclaredRowNotInForce::Expired)
+    );
+    assert_eq!(
+        facts.decision_grant(&party, &plan.work, &cut).await,
+        WorkDecisionGrantAnswer::NotGranted
     );
 }
 
@@ -4237,4 +4398,13 @@ async fn work_register_door_the_host_let_go_is_asked_nothing_and_the_use_is_not_
     assert_eq!(mob.host.uses_served(), 0, "the door is asked nothing");
     assert_eq!(mob.standing(&row), MobWorkDeclaredRowStanding::InForce);
     assert_eq!(mob.host.row_in(&slot), Some(row), "the record is as it was");
+}
+
+#[test]
+fn declared_row_reasons_keep_their_published_discriminants() {
+    use MobWorkDeclaredRowNotInForce as Reason;
+    assert_eq!(Reason::SeatEnded as isize, 0);
+    assert_eq!(Reason::MemberNotSeated as isize, 1);
+    assert_eq!(Reason::CandidateLaunch as isize, 2);
+    assert_eq!(Reason::Used as isize, 3);
 }

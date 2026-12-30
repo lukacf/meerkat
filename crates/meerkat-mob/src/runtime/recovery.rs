@@ -67,6 +67,176 @@ pub fn reconcile_run_state(run: &mut MobRun) -> Result<(), RestoreIncompatible> 
     Ok(())
 }
 
+/// Finish the scheduler effects of a durable step outcome, before ordinary
+/// custody-loss recovery. The live executor commits the frame outcome and
+/// output, then releases the slot, then registers any newly ready frame.
+/// A crash can expose either boundary. Never infer a release from a count.
+pub(super) async fn settle_interrupted_step(
+    run: &mut MobRun,
+    store: &dyn crate::store::MobRunStore,
+) -> Result<(), crate::error::MobError> {
+    use crate::error::MobError;
+    let failure = match reconcile_run_state(run) {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let incompatible = || {
+        MobError::Internal(format!(
+            "cannot resume flow run '{}': {failure}",
+            run.run_id
+        ))
+    };
+    if !matches!(failure, RestoreIncompatible::ProjectionMismatch { .. })
+        || run.status != MobRunStatus::Running
+    {
+        return Err(incompatible());
+    }
+    let StepSettlement {
+        frame_id,
+        next,
+        inputs,
+    } = plan_step_settlement(run, incompatible)?;
+    // The slot store operation fences both projections. A run-only CAS
+    // could release a still-running node because its scheduler state is
+    // identical immediately before and after committing the step output.
+    let frame = run.frames.get(&frame_id).ok_or_else(incompatible)?;
+    if !store
+        .cas_grant_node_slot_with_authority(
+            &run.run_id,
+            &run.flow_state,
+            next.flow_state,
+            &frame_id,
+            frame,
+            frame.clone(),
+            inputs,
+        )
+        .await?
+    {
+        return Err(incompatible());
+    }
+    let mut stored = store.get_run(&run.run_id).await?.ok_or_else(incompatible)?;
+    if stored.flow_authority_inputs != next.flow_authority_inputs {
+        return Err(incompatible());
+    }
+    reconcile_run_state(&mut stored).map_err(|_| incompatible())?;
+    *run = stored;
+    Ok(())
+}
+
+struct StepSettlement {
+    frame_id: FrameId,
+    next: MobRun,
+    inputs: Vec<crate::machines::mob_machine::MobMachineInput>,
+}
+
+fn plan_step_settlement(
+    run: &MobRun,
+    incompatible: impl Fn() -> crate::error::MobError + Copy,
+) -> Result<StepSettlement, crate::error::MobError> {
+    use crate::machines::mob_machine as dsl;
+    use crate::run::{
+        FlowAuthorityInputRecord as Record, FlowFrameReducerCommandRecord as FrameCommand,
+        FlowRunReducerCommandRecord as RunCommand, MobMachineFlowRunCommand as Command, flow_run,
+        project_flow_frame_authority_state_from_machine, project_flow_run_state_from_machine,
+    };
+
+    // The *actual* stored aggregate must first be an exact replay, including
+    // the original frame, run, loop and provenance projections.
+    run.validate_flow_authority_projection()?;
+    let (tail, release) = match run.flow_authority_inputs.as_slice() {
+        [
+            tail @ ..,
+            last @ Record::AuthorizeFlowRunReducerCommand {
+                command: RunCommand::NodeExecutionReleased,
+                ..
+            },
+        ] => (tail, Some(last)),
+        inputs => (inputs, None),
+    };
+    let [
+        prefix @ ..,
+        Record::AuthorizeFlowFrameReducerCommand {
+            frame_id,
+            node_id: Some(node_id),
+            command:
+                FrameCommand::CompleteNode
+                | FrameCommand::SkipNode
+                | FrameCommand::FailNode
+                | FrameCommand::CancelNode,
+            ..
+        },
+    ] = tail
+    else {
+        return Err(incompatible());
+    };
+    let frame_id = FrameId::from(frame_id.as_str());
+    let node_id = FlowNodeId::from(node_id.0.as_str());
+
+    // Prove that this exact step owned an execution slot immediately before
+    // the recorded transition. The prefix is a witness only, never stored.
+    let mut machine = dsl::MobMachineAuthority::new();
+    MobRun::replay_flow_authority_inputs_into(&mut machine, prefix, "step_settlement_prefix")?;
+    let mut witness = run.clone();
+    witness.flow_authority_inputs.truncate(prefix.len());
+    witness.flow_state = project_flow_run_state_from_machine(machine.state(), &run.run_id)?;
+    let before = project_flow_frame_authority_state_from_machine(machine.state(), &frame_id)?;
+    if before.node_kind.get(&node_id) != Some(&flow_frame::FlowNodeKind::Step)
+        || before.node_status.get(&node_id) != Some(&flow_frame::NodeRunStatus::Running)
+    {
+        return Err(incompatible());
+    }
+    witness
+        .frames
+        .get_mut(&frame_id)
+        .ok_or_else(incompatible)?
+        .kernel_state = before;
+    reconcile_run_state(&mut witness).map_err(|_| incompatible())?;
+
+    MobRun::replay_flow_authority_inputs_into(
+        &mut machine,
+        &run.flow_authority_inputs[prefix.len()..],
+        "step_settlement_tail",
+    )?;
+    let slot = Command::NodeExecutionReleased(flow_run::inputs::NodeExecutionReleased {
+        frame_id: frame_id.clone(),
+    })
+    .authority_input(&run.run_id);
+    let mut inputs = Vec::new();
+    if let Some(record) = release {
+        if record != &Record::from_machine_input(slot.clone())? {
+            return Err(incompatible());
+        }
+    } else {
+        dsl::MobMachineMutator::apply(&mut machine, slot.clone()).map_err(|_| incompatible())?;
+        inputs.push(slot);
+    }
+    if super::flow_frame_engine::machine_frame_has_ready_nodes(machine.state(), &frame_id)
+        && !super::flow_frame_engine::machine_run_ready_frame_registered(
+            machine.state(),
+            &run.run_id,
+            &frame_id,
+        )
+    {
+        let ready = Command::RegisterReadyFrame(flow_run::inputs::RegisterReadyFrame {
+            frame_id: frame_id.clone(),
+        })
+        .authority_input(&run.run_id);
+        dsl::MobMachineMutator::apply(&mut machine, ready.clone()).map_err(|_| incompatible())?;
+        inputs.push(ready);
+    }
+    // Preview the entire transaction. Only the machine projects scheduler
+    // state. A stale CAS or any other discrepancy stops recovery.
+    let mut next = run.clone();
+    next.flow_state = project_flow_run_state_from_machine(machine.state(), &run.run_id)?;
+    next.append_flow_authority_inputs(inputs.iter().cloned())?;
+    reconcile_run_state(&mut next).map_err(|_| incompatible())?;
+    Ok(StepSettlement {
+        frame_id,
+        next,
+        inputs,
+    })
+}
+
 /// Check the per-frame invariant: node_status[n] == Ready ↔ n ∈ ready_queue.
 fn check_frame_invariant(
     frame_id: &FrameId,

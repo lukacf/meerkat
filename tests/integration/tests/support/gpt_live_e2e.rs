@@ -1472,31 +1472,38 @@ pub fn is_assistant_output_event(event: &Value) -> bool {
         || event["type"] == "session.output_audio.delta"
 }
 
-/// Whether the assistant was audible as a spoken question began: decoded
-/// playback grew between the snapshot taken before the fixture played and
-/// the one at the question's first input transcript delta.
+/// What the playback probe saw by the first input transcript of a spoken
+/// question: whether decoded assistant playback grew between the snapshot
+/// taken before the fixture played and the one taken when the question's
+/// first input transcript delta arrived.
+///
+/// The transcript trails the speech it transcribes, so playback heard by
+/// then is as a rule the assistant's answer to the question. It does not
+/// show that the question was spoken over the assistant: it was heard at 55
+/// of the 56 questions that the red S99 gate runs of 1 to 8 December 2026
+/// recorded, each asked after the assistant had fallen quiet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum QuestionOnset {
-    Silent,
-    OverPlayback,
+pub enum PlaybackByFirstTranscript {
+    Quiet,
+    Heard,
     Unmeasured,
 }
 
-impl QuestionOnset {
+impl PlaybackByFirstTranscript {
     pub fn classify(before_play: PlaybackAudio, at_first_input: PlaybackAudio) -> Self {
         match (before_play, at_first_input) {
             (PlaybackAudio::Measured(before), PlaybackAudio::Measured(at)) if at > before => {
-                Self::OverPlayback
+                Self::Heard
             }
-            (PlaybackAudio::Measured(_), PlaybackAudio::Measured(_)) => Self::Silent,
+            (PlaybackAudio::Measured(_), PlaybackAudio::Measured(_)) => Self::Quiet,
             _ => Self::Unmeasured,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Silent => "false",
-            Self::OverPlayback => "true",
+            Self::Quiet => "false",
+            Self::Heard => "true",
             Self::Unmeasured => "unmeasured",
         }
     }
@@ -1505,8 +1512,8 @@ impl QuestionOnset {
 #[cfg(test)]
 mod assistant_quiet_tests {
     use super::{
-        AssistantQuiet, PlaybackAudio, PlaybackAudioPolicy, QuestionOnset, QuietObservation,
-        QuietPoll, QuietReport, QuietRestart,
+        AssistantQuiet, PlaybackAudio, PlaybackAudioPolicy, PlaybackByFirstTranscript,
+        QuietObservation, QuietPoll, QuietReport, QuietRestart,
     };
     use serde_json::{Value, json};
     use tokio::time::{Duration, Instant};
@@ -1783,21 +1790,30 @@ mod assistant_quiet_tests {
         assert!(PlaybackAudio::from_snapshot(&json!({"processor_supported": true})).is_err());
     }
 
-    /// R4: the onset compares the snapshot before the fixture played with
+    /// R4: the probe compares the snapshot before the fixture played with
     /// the one at the question's first input delta.
     #[test]
-    fn a_question_that_starts_over_playback_is_classified() {
+    fn playback_by_the_first_input_transcript_is_classified() {
         assert_eq!(
-            QuestionOnset::classify(PlaybackAudio::Measured(100), PlaybackAudio::Measured(900)),
-            QuestionOnset::OverPlayback
+            PlaybackByFirstTranscript::classify(
+                PlaybackAudio::Measured(100),
+                PlaybackAudio::Measured(900)
+            ),
+            PlaybackByFirstTranscript::Heard
         );
         assert_eq!(
-            QuestionOnset::classify(PlaybackAudio::Measured(900), PlaybackAudio::Measured(900)),
-            QuestionOnset::Silent
+            PlaybackByFirstTranscript::classify(
+                PlaybackAudio::Measured(900),
+                PlaybackAudio::Measured(900)
+            ),
+            PlaybackByFirstTranscript::Quiet
         );
         assert_eq!(
-            QuestionOnset::classify(PlaybackAudio::Unmeasured, PlaybackAudio::Measured(900)),
-            QuestionOnset::Unmeasured
+            PlaybackByFirstTranscript::classify(
+                PlaybackAudio::Unmeasured,
+                PlaybackAudio::Measured(900)
+            ),
+            PlaybackByFirstTranscript::Unmeasured
         );
     }
 

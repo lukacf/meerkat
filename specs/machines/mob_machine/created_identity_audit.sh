@@ -58,9 +58,10 @@
 # - admit: the admission of every change from every fact, over the only
 #   state it reads (the build seed's composition authority, the host's
 #   changes hold, a running and a stopped mob): exactly one arm answers
-#   every admission (AuditAdmitExactlyOne). The admission changes nothing,
-#   so the commit run leaves it out: there it added no state and 288
-#   self-loops to every state.
+#   every admission (AuditAdmitExactlyOne). A reviewed edit requires a
+#   current permit, grant and spec at commit (AuditReviewedEditCurrent).
+#   Admission leaves state unchanged. The commit run omits the resulting
+#   self-loops.
 # - commit: a worker member, a name reserved by its row or not, the record
 #   of either name from every request's facts, the host's changes hold, and
 #   a ladder under created custody, its dormant seat or its membership
@@ -75,7 +76,12 @@
 #   of the same change, the store-owned one's by its update: exactly one arm
 #   answers every update (AuditUpdateExactlyOne), and both answer the same
 #   verdict whenever their facts are the same, seated or not
-#   (AuditUpdateParity).
+#   (AuditUpdateParity). Interleave two wakes of the store-owned member
+#   and releases with same-profile edits. Check the member and work
+#   binding (AuditEditKeepsMember) and that neither the declaration nor
+#   a profile check changes residency (AuditEditLeavesResidency).
+#   A release fences new work only on the old, still live registration
+#   named by the update (AuditBuildDeliveryCurrent).
 # - removal: a roster-owned identity seated and removed through its
 #   retirement to its terminal (running or stopped) or ended by the mob's
 #   destroy with its mark; a store-owned one removed unseated with every
@@ -301,7 +307,7 @@ names_states=2880
 placed_states=198
 admit_states=12
 commit_states=7680
-update_states=70
+update_states=410
 removal_states=38976
 archive_states=2016
 preparation_states=2790
@@ -480,6 +486,17 @@ commit_covered_actions=(
 )
 
 update_covered_actions=(
+  ClassifyMemberBuildDeliveryPending
+  ClassifyMemberBuildDeliveryClear
+  ClassifyMemberReleaseRunning
+  ClassifyMemberReleaseStaleRunning
+  WakeMemberAuthorizedRunning
+  AuthorizeSpawnProfileSeatedRunning
+  RegisterMemberPeerRunning
+  ResolveMemberRevivalBoundRunning
+  ResolveMemberRevivalSucceededRunningLocal
+  ObserveRuntimeReady
+  ReleaseMemberMaterializationReleasedRunning
   DeclareIdentityEntryKept
   DeclareIdentityEntrySeatOwed
   DeclareIdentityEntryRuntimeModeRestamp
@@ -911,7 +928,7 @@ read -r step_index epoch_index life_resets_index life_ends_index <<<"${view_posi
 # invariants and the generated ones stay).
 write_cfg() {
   local run="$1" cfg="$2" invariants="$3" properties="$4" totality="${5:-}"
-  local spec run_properties run_invariants run_safety="" section_end
+  local spec run_properties run_invariants run_safety="" section_end max_attempts=1
   cp "${ci_cfg}" "${cfg}"
   case "${run}" in
     scan)
@@ -958,6 +975,8 @@ write_cfg() {
       run_properties=""
       run_invariants="
   AuditAdmitExactlyOne"
+      run_safety="
+  AuditReviewedEditCurrent"
       ;;
     commit)
       spec="CommitSpec"
@@ -970,12 +989,16 @@ write_cfg() {
       ;;
     update)
       spec="UpdateSpec"
-      run_properties=""
+      max_attempts=2
+      run_properties="
+  AuditEditLeavesResidency"
       run_invariants="
   AuditUpdateExactlyOne"
       # The parity is checked in its mutant runs too: its mutant keeps
       # exactly one arm per update.
       run_safety="
+  AuditBuildDeliveryCurrent
+  AuditEditKeepsMember
   AuditUpdateParity"
       ;;
     removal)
@@ -1125,7 +1148,7 @@ write_cfg() {
   AuditEpochIndex = ${epoch_index}
   AuditLifeResetsIndex = ${life_resets_index}
   AuditLifeEndsIndex = ${life_ends_index}
-  AuditMaxAttempts = 1" "${cfg}"
+  AuditMaxAttempts = ${max_attempts}" "${cfg}"
   replace_exact_line "SPECIFICATION Spec" "SPECIFICATION ${spec}" "${cfg}"
   replace_exact_line "INVARIANTS" "PROPERTIES${run_properties}${properties}
 INVARIANTS" "${cfg}"
@@ -1278,6 +1301,7 @@ for witness in \
   "commit:Action property:CommitHeldRefused" "commit:Action property:CommitWorkerRefused" \
   "commit:Action property:CommitCreatedSeat" "commit:Action property:CommitHeldCreated" \
   "update:Action property:UpdateMigrates" "update:Action property:UpdateRestamps" \
+  "update:Action property:UpdateLive" "update:Action property:UpdateRebuild" \
   "update:Action property:UpdateOfUnseated" \
   "removal:Action property:RemovalRetiring" "removal:Action property:RemovalEndsAtTerminal" \
   "removal:Action property:RemovalEndsAtStoppedTerminal" "removal:Action property:RemovalStoreOwnedEndsAtTerminal" \
@@ -1759,6 +1783,22 @@ PY
   # (its verdict guard dropped).
   mutate admit admit_two_answers "Invariant AuditAdmitExactlyOne" <<'PY'
 drop_guard("AdmitIdentityChangeStaleSpec", '"StaleSpec")')
+PY
+
+  # One verdict still answers a stale review, but the wrong one.
+  mutate admit stale_review_admitted "Invariant AuditReviewedEditCurrent" <<'PY'
+replace_text('(spec_current = FALSE) THEN "StaleSpec"', 'FALSE THEN "StaleSpec"')
+PY
+
+  # An outstanding release of an old registration blocks a replacement.
+  mutate update release_fences_successor "Invariant AuditBuildDeliveryCurrent" <<'PY'
+replace_in_arm("ClassifyMemberBuildDeliveryPending", "(registered = TRUE)", "TRUE")
+PY
+
+  # A check for a new build silently resets the standing profile.
+  mutate update profile_reset_on_build "Invariant AuditEditKeepsMember" <<'PY'
+update_var("AuthorizeSpawnProfileSeatedRunning", "member_profile_names",
+           '[member_profile_names EXCEPT ![agent_identity] = "profile_2"]')
 PY
 
   # The dormant seat seats an entry held for its creation (its

@@ -808,6 +808,20 @@ class ReceiptCheck(Fixture):
         # The file the check compares the scans' coverage exceptions with is committed beside it.
         self.assertTrue((release / EXCEPTIONS_NAME).is_file())
 
+    def test_committed_companion_policy_has_both_complete_platforms(self):
+        # Exercise the production reader in a temporary commit, independently of
+        # whether the source checkout is clean, staged or an exported archive.
+        tool = self.checkout(pins=None)
+        policy = release_file(tool, "colony/" + PINS_NAME)
+        policy.parent.mkdir()
+        shutil.copyfile(HERE.parent / "release" / "colony" / PINS_NAME, policy)
+        commit(tool.parent.parent)
+        reader = load("companion_policy", tool).Checkout(companion=True)
+        for target in (TARGET, OTHER_TARGET):
+            pins, digest, _ = reader.pins(target)
+            self.assertEqual(digest, sha256(policy.read_bytes()))
+            self.assertNotEqual(pins["detector_pinned_sha256"], pins["detector_current_sha256"])
+
     def test_the_empty_list_of_left_out_members_is_a_public_file_that_can_be_pinned(self):
         # A target that leaves nothing out is scanned and built with the empty list. That list names
         # nothing, so it is committed, a hosted job may hold it, and its digest is an ordinary pin.
@@ -1114,11 +1128,12 @@ class ReceiptWrite(Fixture):
         return run((self.tool if tool is None else tool).with_name(WRITE.name), "--target", target, "--privacy-report", privacy,
                    "--credential-report", credential, "--receipt", receipt, *version, *extra), receipt
 
-    def written_for(self, files, targets, version=VERSION, tool=None, extra=(), privacy_files=None):
+    def written_for(self, files, targets, version=VERSION, tool=None, extra=(), privacy_files=None, commit=COMMIT):
         """Run the writer once for one pair of reports over the files and for several targets, in pairs
         of --target and --receipt: (the run, {target: its receipt's path})."""
-        privacy = self.write("privacy-report", change(self.privacy(), "payload", self.payload(files if privacy_files is None else privacy_files)))
-        credential = self.write("credential-report", change(self.credential(), "payload", self.payload(files)))
+        privacy = self.write("privacy-report", {**self.privacy(), "tool_commit": commit,
+                                                "payload": self.payload(files if privacy_files is None else privacy_files)})
+        credential = self.write("credential-report", {**self.credential(), "tool_commit": commit, "payload": self.payload(files)})
         receipts, pairs = {}, []
         for target in targets:
             self.count += 1
@@ -1317,6 +1332,94 @@ class ReceiptWrite(Fixture):
         with open(self.files[1], "ab") as stream:
             stream.write(b"changed after the scans\n")
         self.refused(self.check(receipt), "receipt", "payload", self.files[1].name)
+
+    def companion_checkout(self):
+        tool = self.checkout()
+        pins = release_file(tool, "colony/" + PINS_NAME)
+        pins.parent.mkdir()
+        names = {target: [f"meerkat-connect-forge-<version>-{target}{suffix}"
+                          for suffix in (".tar.gz", "-index.json", ".tar.gz.sha256")]
+                 for target in (TARGET, OTHER_TARGET)}
+        pins.write_text(pins_text({target: section(PINS, patterns) for target, patterns in names.items()}))
+        commit(tool.parent.parent)
+        files = {target: self.named(*(name.replace("<version>", VERSION) for name in patterns))
+                 for target, patterns in names.items()}
+        return files, pins, dict(tool=tool, commit=git(tool.parent, "rev-parse", "HEAD"), extra=["--companion"])
+
+    def test_companion_receipts_are_specific_to_the_platform_and_release(self):
+        staged, pins, options = self.companion_checkout()
+        for target, other in ((TARGET, OTHER_TARGET), (OTHER_TARGET, TARGET)):
+            with self.subTest(target=target):
+                files = staged[target]
+                done, receipts = self.written_for(files, [target], **options)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                receipt = json.loads(receipts[target].read_text())
+                self.assertEqual(receipt["target"], "colony-" + target)
+                self.assertCountEqual(receipt["payload"], self.payload(files))
+                checked = self.check(receipts[target], files, target=target, **options)
+                self.passed(checked)
+                for result in (done, checked):
+                    self.assertIn("target=" + receipt["target"], result.stdout.split())
+                self.assertIn("pins=" + sha256(pins.read_bytes()), checked.stdout.split())
+                # Both sets of pins agree for Linux. Only the receipt target distinguishes the two modes.
+                standalone = {**options, "extra": []}
+                self.refused(self.check(receipt, files, target=target, **standalone), "receipt", "target")
+                plain = change(receipt, "target", target)
+                self.refused(self.check(plain, files, target=target, **options), "receipt", "target")
+                if target == TARGET:
+                    self.passed(self.check(plain, files, target=target, **standalone))
+                self.refused(self.check(receipt, files, target=other, **options), "receipt", "target")
+                self.none_written(*self.written_for(files, [other], **options), "payload")
+                # A receipt and --release-commit that agree on an earlier commit still fail.
+                for scan in ("privacy", "credential"):
+                    receipt[scan]["tool_commit"] = COMMIT
+                stale = {**options, "commit": COMMIT}
+                self.refused(self.check(receipt, files, target=target, **stale), "commit")
+                self.none_written(*self.written_for(files, [target], **stale), "tool_commit")
+
+    def test_companion_requires_all_three_files_of_just_one_platform(self):
+        staged, _, options = self.companion_checkout()
+        files = staged[TARGET]
+        self.none_written(*self.written_for(files + staged[OTHER_TARGET], [TARGET, OTHER_TARGET], **options), code=2)
+        done, receipts = self.written_for(files, [TARGET], **options)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        receipt = json.loads(receipts[TARGET].read_text())
+        # Both reports agree on the wrong set, and the receipt names exactly the files given.
+        parts = [files[:i] + files[i + 1:] for i in range(len(files))]
+        for batch in parts + [files + self.files[:1], files[1:] + self.files[:1], files + staged[OTHER_TARGET], staged[OTHER_TARGET]]:
+            with self.subTest(names=[path.name for path in batch]):
+                self.none_written(*self.written_for(batch, [TARGET], **options), "payload")
+                self.refused(self.check(change(receipt, "payload", self.payload(batch)), batch, **options), "files")
+        self.none_written(*self.written_for(files, [TARGET], version="1.2.4", **options), "payload")
+        self.refused(self.check(receipt, files, version="1.2.4", **options), "files")
+
+    def test_companion_uses_only_committed_colony_pins_and_matching_digests(self):
+        staged, pins, options = self.companion_checkout()
+        files = staged[TARGET]
+        done, receipts = self.written_for(files, [TARGET], **options)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        receipt = json.loads(receipts[TARGET].read_text())
+        for field in ("privacy.rules_sha256", "credential.detector_current_sha256", "payload.0.sha256"):
+            with self.subTest(field=field):
+                self.refused(self.check(change(receipt, field, "0" * 64), files, **options), field.split(".")[0])
+        good = json.loads(pins.read_text())
+        pins.write_text(pins.read_text() + " ")
+        for state in ("edited", "missing"):
+            with self.subTest(pins=state):
+                if state == "missing":
+                    pins.unlink()
+                self.none_written(*self.written_for(files, [TARGET], **options), "pins")
+                self.refused(self.check(receipt, files, **options), "pins")
+        # Even committed pins must cover both platforms and specify the exact names.
+        for field, value in ((OTHER_TARGET, DROP), (TARGET + ".names", HOLDS), (TARGET + ".rules_sha256", None)):
+            with self.subTest(field=field):
+                pins.write_text(json.dumps(change(good, "targets." + field, value)))
+                commit(options["tool"].parent.parent)
+                options["commit"] = git(options["tool"].parent, "rev-parse", "HEAD")
+                self.none_written(*self.written_for(files, [TARGET], **options), "pins")
+                for scan in ("privacy", "credential"):
+                    receipt[scan]["tool_commit"] = options["commit"]
+                self.refused(self.check(receipt, files, **options), "pins")
 
     def test_one_pair_of_reports_gives_the_receipt_of_every_target_of_a_staging_directory(self):
         # A release's staging directory: a platform's archives and its two evidence files, and the five

@@ -26,7 +26,7 @@
 //!   [`SettledGateWait`].
 //! - [`SessionMutationGate::try_lock`], which never waits.
 
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::tokio::sync::{Mutex, OwnedMutexGuard, TryLockError};
 
@@ -36,6 +36,9 @@ use super::durability_health::{DurabilityHealthHandle, DurabilityReloadRequired}
 /// the same gate; [`Self::same_gate`] compares incarnations.
 #[derive(Clone)]
 pub(crate) struct SessionMutationGate {
+    // A comparison key for pending work recovered outside the runtime.
+    // Neither a durable epoch nor a recycled address identifies one entry.
+    incarnation_id: uuid::Uuid,
     mutex: Arc<Mutex<()>>,
     /// The entry's durability health, whose degradation ends a live wait.
     /// `None` for a session without durable state, which never degrades.
@@ -45,15 +48,18 @@ pub(crate) struct SessionMutationGate {
     /// admission announces here while it holds the gate, before it answers
     /// its caller; the actor's runner keeps its boundary open meanwhile.
     pending_boundary_admissions: meerkat_core::PendingBoundaryAdmissions,
+    build_release: Arc<OnceLock<CommittedBuildRelease>>,
 }
 
 /// A copy of a [`SessionMutationGate`] that does not keep its entry
 /// incarnation's gate alive.
 #[derive(Clone)]
 pub(crate) struct WeakSessionMutationGate {
+    pub(super) incarnation_id: uuid::Uuid,
     mutex: Weak<Mutex<()>>,
     durability_health: Option<DurabilityHealthHandle>,
     pending_boundary_admissions: meerkat_core::PendingBoundaryAdmissions,
+    build_release: Arc<OnceLock<CommittedBuildRelease>>,
 }
 
 /// How a helper that serves both kinds of waiter takes the gate. Only the
@@ -99,14 +105,68 @@ pub(crate) enum SettledGateWait {
     TestFixture,
 }
 
+/// The registration owner's handoff of its committed release. A successor
+/// registration gets a new gate even when it reuses the same durable epoch.
+struct CommittedBuildRelease;
+
+/// Serializes the owner's build edit with input acceptance and registration
+/// replacement. Dropping this guard before commit leaves ingress unchanged.
+#[must_use]
+pub struct BuildReleaseIngressGuard {
+    _held: OwnedMutexGuard<()>,
+    release: Arc<OnceLock<CommittedBuildRelease>>,
+}
+
+impl BuildReleaseIngressGuard {
+    /// Publish the committed edit before admitting any later input. Further
+    /// edits to the same incarnation still await this one registration end.
+    pub fn commit(self) {
+        self.release.get_or_init(|| CommittedBuildRelease);
+    }
+}
+
+impl super::MeerkatMachine {
+    /// Before changing the build of a registered session, reserve the exact
+    /// registration the release will retire. Never wait for the mutation
+    /// gate from the owner's actor, which can itself be needed by live work.
+    /// A stale or busy registration must be re-evaluated before the edit.
+    pub async fn try_hold_build_release_ingress(
+        &self,
+        registration: &super::RuntimeSessionRegistrationWitness,
+    ) -> Option<BuildReleaseIngressGuard> {
+        if !registration.belongs_to(self) {
+            return None;
+        }
+        let sessions = self.sessions.read().await;
+        let entry = sessions.get(registration.session_id())?;
+        if !registration.matches_entry(entry) || &entry.epoch_id != registration.epoch_id() {
+            return None;
+        }
+        let gate = &entry.mutation_gate;
+        let held = gate.try_lock().ok()?;
+        entry.require_durability_ready().ok()?;
+        Some(BuildReleaseIngressGuard {
+            _held: held,
+            release: Arc::clone(&gate.build_release),
+        })
+    }
+}
+
 impl SessionMutationGate {
+    /// Read only under this session's mutation gate, before admission.
+    pub(super) fn has_committed_build_release(&self) -> bool {
+        self.build_release.get().is_some()
+    }
+
     /// A free gate for a new entry incarnation, carrying that entry's
     /// durability health.
     pub(crate) fn new(durability_health: Option<DurabilityHealthHandle>) -> Self {
         Self {
+            incarnation_id: uuid::Uuid::new_v4(),
             mutex: Arc::new(Mutex::new(())),
             durability_health,
             pending_boundary_admissions: meerkat_core::PendingBoundaryAdmissions::new(),
+            build_release: Arc::default(),
         }
     }
 
@@ -142,9 +202,11 @@ impl SessionMutationGate {
 
     pub(crate) fn downgrade(&self) -> WeakSessionMutationGate {
         WeakSessionMutationGate {
+            incarnation_id: self.incarnation_id,
             mutex: Arc::downgrade(&self.mutex),
             durability_health: self.durability_health.clone(),
             pending_boundary_admissions: self.pending_boundary_admissions.clone(),
+            build_release: Arc::clone(&self.build_release),
         }
     }
 
@@ -239,9 +301,11 @@ impl WeakSessionMutationGate {
     /// The gate, while its entry incarnation's gate is still alive.
     pub(crate) fn upgrade(&self) -> Option<SessionMutationGate> {
         Some(SessionMutationGate {
+            incarnation_id: self.incarnation_id,
             mutex: self.mutex.upgrade()?,
             durability_health: self.durability_health.clone(),
             pending_boundary_admissions: self.pending_boundary_admissions.clone(),
+            build_release: Arc::clone(&self.build_release),
         })
     }
 }

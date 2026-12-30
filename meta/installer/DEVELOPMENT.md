@@ -155,7 +155,8 @@ and where it ends:
   and the `backend` job must have run in it (see RELEASING.md): dispatch
   again, or rerun all jobs. A limit that remains, and is older than this
   rule: a release does not read which attempt the `agent-team-live` job ran
-  in, so a bound run can rest on that job's earlier attempt.
+  in, so a bound run can rest on that job's earlier attempt. The same holds
+  for the `cli-team-live` job.
 
 To run one shard's files as the workflow does (the first command also writes
 `installer-shard-identity.json` beside the list; both stay in the working
@@ -200,6 +201,38 @@ case exercises the installed SDK against a controlled transport that models a
 late correction. It does not establish a real native helper's execution past
 60 seconds. An unknown reply does not prove that native work stopped or
 authorize another helper.
+
+### Check a packaged Forge colony
+
+The download build runs the native deployment test on each extracted archive
+before writing its index and checksums. It uses the bundled Forge client,
+Python libraries and colony host in a fresh home. It checks service review,
+startup, reconnection, calendar confirmation and removal, then stops the host
+and reopens the saved plan. It runs without provider access. The desktop
+launcher and live workflow have separate checks.
+
+From `meta/installer`, set `MEERKAT_TEST_COLONY_HOST` to the absolute path of
+the verified bundle's `bin/meerkat-colony`. Run
+`python -m pytest -q tests/test_colony_native.py` to review, deploy, reconnect
+and stop in an isolated home. The default check sends no model requests.
+
+To also run a real workflow, set `MEERKAT_TEST_COLONY_LIVE_CONFIG` to an
+absolute path to a trusted test configuration for Claude Opus 5.5. The
+child starts with a fresh home and no inherited provider keys or stack
+overrides. The two members receive a synthetic launch briefing. Their
+model calls incur charges. The check follows the admitted run through
+completion, reads both outputs and verifies that the calendar is empty.
+
+The paid browser rehearsal in `tests/colony_macos_live.cjs` accepts
+`COLONY_RUNNING_SLACK_SETUP=1` with `COLONY_RUNNING_ADDITION=1` on a
+build with live account setup and restart support for new reads. Selecting
+`running_slack_setup` in the Live macOS colony workflow enables both. After
+the scheduled workflow, it uses a member’s result to add a new read,
+checks the Slack registration review, then restarts and confirms that
+the new read still requires protected setup. It uses example IDs in a
+disposable home and never enters a secret or signs in. This covers local
+setup and restart. Confirming real Slack access requires a separate
+operator-approved workspace, a registered app and a permitted test channel.
 
 ## Prepare a runnable product
 

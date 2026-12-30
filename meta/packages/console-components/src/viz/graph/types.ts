@@ -259,7 +259,27 @@ export interface GraphViewProps {
   layout: VizLayoutKind;
   /** Lanes, top to bottom. Nodes in no listed lane go to a last, unlabelled band. */
   lanes?: readonly VizLane[];
+  /** Clusters: follow a group selected on the map or in the host's picker. */
+  clusterFocus?: {
+    id?: string;
+    showAll: boolean;
+    onChange: (id: string | null) => void;
+  };
   frames?: readonly VizFrame[];
+  /**
+   * Layered: cards with no link to another card of their frame wrap into a
+   * grid at the view's width instead of stacking in one column.
+   */
+  wrapLoose?: boolean;
+  /** Layered: let adjacent small goal frames share a row on wide screens. */
+  wrapSmallFrames?: boolean;
+  /** Comfortable SVG cards: give long item titles a second line. */
+  wrapItemTitles?: boolean;
+  /**
+   * Layered: a link that skips ranks runs straight, and the cards of the
+   * ranks between leave its row free.
+   */
+  clearSkippedRows?: boolean;
   /** Radial: the node at the centre. */
   center?: string;
   density?: "comfortable" | "compact";
@@ -302,11 +322,16 @@ export interface GraphViewProps {
   controls?: boolean;
   /**
    * The mouse wheel. `always` (default): zooms at the pointer, Shift pans.
+   * `scroll`: scrolls the picture (down and up, sideways with Shift or a
+   * sideways wheel) and zooms only on a trackpad pinch or Ctrl/Cmd + wheel,
+   * for a picture that reads top to bottom like a page (WorkGraph).
+   * Card layouts show a scroll control for each overflowing axis. A
+   * plain wheel follows a wide chain when the whole height fits.
    * `pinch`: zooms only on a trackpad pinch or Ctrl/Cmd + wheel and leaves
    * plain scrolling to the page (a small graph inside a scrolling drawer).
    * `off`: leaves every wheel event to the page.
    */
-  wheelZoom?: "always" | "pinch" | "off";
+  wheelZoom?: "always" | "scroll" | "pinch" | "off";
   /**
    * Room the fit keeps clear on each side, in px: default 24 for layered,
    * 32 for the others. The bottom also clears the legend and the controls.
@@ -326,7 +351,7 @@ export interface GraphViewProps {
   cacheKey?: string;
 
   /** Extra SVG drawn inside a node's group, in node-local coordinates (origin at the centre). */
-  renderNodeDecor?: (node: VizNode, box: VizNodeBox) => ReactNode;
+  renderNodeDecor?: (node: VizNode, box: VizNodeBox, twoLines?: boolean, overview?: boolean) => ReactNode;
   classNames?: GraphClassNames;
 
   /** The graph's accessible name: its summary ("7 agents, 6 connections"). */
@@ -340,6 +365,8 @@ export interface GraphViewProps {
   /** Fixed height; else the view fills its container. */
   height?: number | string;
   onViewportChange?: (viewport: VizViewport) => void;
+  /** Scale needed to show the full layout, independent of the current pan or zoom. */
+  onFitScale?: (scale: number) => void;
   /** Called once, after the first frame is painted, with the milliseconds since mount. */
   onFirstRender?: (ms: number) => void;
 }
@@ -347,10 +374,17 @@ export interface GraphViewProps {
 /** Imperative handle (`ref`) for panels: return focus, reveal, fit. */
 export interface GraphViewHandle {
   fit(): void;
+  /**
+   * Shows the whole picture, however far that zooms out (down to the
+   * smallest zoom), and keeps it there: unlike `fit`, which a layered
+   * picture never takes below the scale its cards read at.
+   */
+  fitAll(): void;
   /** Zooms to show these nodes; a goal shows its whole frame (double-click a goal header). */
   fitTo(ids: readonly string[]): void;
   zoomBy(factor: number): void;
-  reveal(id: string): void;
+  /** A list opening in a scrollable card view can align its first row at the top. */
+  reveal(id: string, align?: "nearest" | "start"): void;
   /** Moves keyboard focus to the node (the drawer's Escape returns focus here). */
   focusNode(id: string): void;
   viewport(): VizViewport;

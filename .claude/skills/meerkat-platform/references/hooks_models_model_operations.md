@@ -133,11 +133,20 @@ recent_turn_budget = 4             # recent complete turns kept verbatim
 max_summary_tokens = 4096          # max_tokens of the summary call
 min_turns_between_compactions = 3  # model calls between token-triggered runs
 history_retained_rewrites = 4      # older pre-compaction bodies are retired
+# near_notice = false              # do not tell a session a compaction is near
 ```
 
 - Included in the stock `rkat`, `rkat-rpc`, `rkat-rest`, `rkat-mcp` and web
   runtime builds; Rust embedders need the `session-compaction` feature. All
   values must be greater than 0.
+- A session whose context nears a compaction is told once, by a system
+  notice that names `memory_handover`. `near_notice = false` switches that
+  notice off for a host that asks for the handover itself; the tool stays
+  offered and a recorded handover is still carried through every
+  compaction. This key is inherited by itself down a realm chain (the
+  section's other keys are replaced together), is read when a session's
+  agent is built, and is the host's: an agent, a mob profile and a mobpack
+  cannot set it.
 - Checked before every model call except a session's first, so it can run
   between tool rounds. It triggers when the last reported input tokens, the
   estimated history or the forecast request reaches the threshold, or when
@@ -334,12 +343,13 @@ multiplier = 2.0
   call_timeout`, else the catalog's `call_timeout_secs` (Claude Opus and Fable
   300s, Sonnet, `claude-haiku-5-5` and Gemini Flash 120s, Haiku 4.5 60s, most
   OpenAI models and `gemini-3.1-pro-preview` 600s, `gemini-4-carbon`,
-  `gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon` 900s;
+  `gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon` 900s,
+  `gemini-helium` 1200s;
   custom models: `[models.<id>] call_timeout_secs`). No per-request setting.
 - Stream watchdog: a stream silent for the window is aborted as a retryable
   stall. The window is `[retry] stream_inactivity_timeout`, else the model's
   own (`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon` 900s,
-  `gpt-5.5-pro` 7200s;
+  `gemini-helium` 1200s, `gpt-5.5-pro` 7200s;
   self-hosted models:
   `[self_hosted.models.<id>] stream_inactivity_timeout_secs`, at least 60),
   else 300s. It is resolved for each call, so a model switch or fallback uses
@@ -408,11 +418,22 @@ auth_binding = { realm = "global", binding = "openai_oauth" }
   (the target's route does not accept the session's `reasoning_effort`
   level; a target that accepts it keeps the level for the attempt and for
   later turns), `request_unsupported`, `admission_unavailable`.
+- A target the session's build already found unusable (another provider's
+  model without `cross_provider`, or no usable credential) is reported the
+  same way at the first failure that consults the chain, not at the build.
+  `auth_unavailable` covers every credential condition and does not say
+  which. Only the event stream says which targets were skipped: a turn's
+  result and a failed turn's error do not.
+- `rkat run -v` and `rkat run --stream` print one line per fallback event
+  (from 0.9.23), for example
+  `↪ Model fallback skipped: openai:gpt-5.5 (auth_unavailable)`.
 - A switch emits `model_fallback_staged` and `model_fallback_committed`, adds
   a `model_fallback` system notice (models, reason, limits, hidden tools) to
   the transcript, re-applies the output schema for the new provider, and runs
-  the retry on the new model. `model_fallback_target_failed` reports a later
-  failure of that target.
+  the retry on the new model. A staged target that is not switched to is
+  followed by `model_fallback_skipped` (from 0.9.23 also when the store
+  refused the switch: `admission_unavailable`). `model_fallback_target_failed`
+  reports a later failure of that target.
 - The switch is sticky: later turns stay on the fallback model; nothing
   switches back automatically. On resume the fallback target is re-checked;
   if it no longer fits or its credential is gone the run fails with
@@ -453,7 +474,8 @@ A `system_prompt` after the first turn, or `session/inject_context`, adds a
 System message mid-conversation. The catalog flag
 `supports_mid_conversation_system_messages` (`rkat models`) shows which
 models accept one: the OpenAI GPT text models and, among Anthropic models,
-only claude-fable-5-2, claude-fable-5-1, claude-fable-5, claude-opus-5-5,
+only claude-opus-5-6, claude-sonnet-5-6, claude-fable-5-2, claude-fable-5-1,
+claude-fable-5, claude-opus-5-5,
 claude-opus-5, claude-opus-4-8, claude-sonnet-5-5 and (0.9.1)
 claude-haiku-5-5. On Gemini and
 other Anthropic models

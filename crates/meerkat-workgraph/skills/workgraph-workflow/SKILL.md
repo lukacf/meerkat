@@ -27,13 +27,25 @@ scratch space and not semantic memory.
   has expired. A `blocks` edge keeps the dependent item `open`: it is not ready
   while that blocker is unresolved. A blocker completing removes only that
   gate; the item is claimable only when every other readiness condition also
-  holds (no other unresolved blocker, its child join satisfied, no future
-  `not_before`, not snoozed). `workgraph_block`
-  is different: it sets the item's status to `blocked`, which cannot be claimed,
-  and there is currently no transition back to `open` (an update keeps it
-  `blocked`). Use it only for work that should stay parked until it is closed.
-  A `blocked` item holds no claim and cannot be claimed, so do not try to
-  claim it first: when its outcome is known, add evidence that says why and
+  holds (other dependencies, child joins, `due_at`, `not_before`, `snoozed_until`).
+- Use `workgraph_block` for a manual stop. It drops the claim. For a timed
+  delay use `snoozed_until`. To be notified about another item use
+  `workgraph_wait` when available. Neither a wait nor lease expiry lifts a
+  manual block.
+- If claim fails with `GuardRejected`, read the item with `workgraph_get`.
+  Even with zero unresolved blockers, `blocked` requires an explicit decision.
+  When the reason has cleared, call `workgraph_unblock` with the same `id`,
+  current `expected_revision` and optional granted `namespace`. It requires
+  the same authority as block. It returns the item to `open` without an
+  owner, advances the revision by one and preserves history, metadata,
+  dependencies and other gates. Check `workgraph_ready`, then use
+  `workgraph_claim` separately with the current revision if eligible.
+  Verify you hold the claim before resuming. Check prior external effects
+  and current authorization. A fresh claim cannot revive an old work order.
+  In an attention-bound turn,
+  stop after the write and leave the next step for a fresh turn.
+- A `blocked` item holds no claim and cannot be claimed, so do not try to
+  claim it first. When the outcome is terminal, add evidence that says why and
   close it directly with `workgraph_close` and an explicit `status`.
 - Closing is not a way to unblock. `completed` needs the titled outcome to have
   actually happened. Cancelling, or replacing the work with a new item, must be a
@@ -44,7 +56,7 @@ scratch space and not semantic memory.
   or `workgraph_snapshot`, reconsider the current state, then retry only if the
   work still makes sense.
 - Every successful mutation advances the item revision. A write (create,
-  claim, release, update, policy escalate, block, close, add evidence) answers
+  claim, release, update, policy escalate, block, unblock, close, add evidence) answers
   a short receipt, not the item: the item's `id`, its `revision`, `status` and
   `owner` after the write, what `changed`, and `seq`, the write's place in the
   event history. A create or an update that changes the item's `finish_by`
@@ -175,7 +187,10 @@ scratch space and not semantic memory.
   `truncated: true` has more matching items (`total_items` counts them all);
   pass its `next_cursor` back as `cursor` to read the next page rather than
   raising `limit`. `workgraph_events` pages forward with `after_seq` set to
-  the previous page's `next_after_seq`.
+  the previous page's `next_after_seq`, until `truncated` is false. With
+  `exclude_own` or `labels` one call reads a bounded stretch of the history,
+  so a page can say `truncated: true` with fewer events than `limit`, or
+  with none: that is not the end of the feed.
 - `workgraph_list` and `workgraph_ready` answer one short row for each item,
   as `rows`: its `id`, `title`, `status`, `priority`, `owner`, `revision`,
   `due_at`, `finish_by` (when it has that target), labels, `evidence_count`
@@ -204,13 +219,15 @@ scratch space and not semantic memory.
 
 ## Boundaries
 
-- Use builtin `task_*` tools for private, local, lightweight scratch tracking.
+- If your tools include the builtin `task_*` tools, use them for private, local,
+  lightweight scratch tracking.
 - Use WorkGraph for shared durable commitments, dependencies, readiness, claims,
   and evidence.
-- Use Schedule for time-based wakeups and recurrence. A schedule can wake an
-  agent, but WorkGraph remains the live work state.
-- Use memory for knowledge retrieval and historical context. Memory does not
-  own live work state.
+- If your tools include the `meerkat_schedule_*` tools, use them for time-based
+  wakeups and recurrence. A schedule can wake an agent, but WorkGraph remains
+  the live work state.
+- If your tools include `memory_search`, use it for knowledge retrieval and
+  historical context. Memory does not own live work state.
 
 ## Typical Loop
 

@@ -48,6 +48,8 @@ pub mod client_compatible;
 mod continuity_issuer_replay_tests;
 #[cfg(test)]
 mod foreign_tool_call_id_request_tests;
+#[cfg(test)]
+mod gpt_6_3_astra_request_tests;
 #[cfg(all(not(target_arch = "wasm32"), feature = "experimental-gpt-live"))]
 pub mod gpt_live;
 #[cfg(all(
@@ -106,6 +108,7 @@ pub use live::OpenAiLiveClient;
 pub use public_live::{
     GPT_LIVE_MODEL_FAMILY, GptLiveProviderInputLatency, GptLiveProviderInputLatencyStatus,
     PublicLiveBootstrap, PublicLiveBrokerFactory, PublicLiveBrokerSession, PublicLiveOpenConfig,
+    PublicLivePreparedConnection, parse_connected_webhook, valid_automatic_session_id,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "copilot"))]
 pub use runtime::OpenAiCopilotChatCompletionsClientFactory;

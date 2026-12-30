@@ -10,6 +10,8 @@
 // helper only they use is unused in that build alone. Every other build
 // keeps the lints: a build without `unit-split`, and a build with every
 // feature (Clippy's), which compiles every part.
+// Where a file's last test module is another part's, only items follow an
+// earlier one in that build alone: `clippy::items_after_test_module` there.
 #![cfg_attr(
     all(
         feature = "unit-split",
@@ -19,7 +21,7 @@
             feature = "unit-part-3"
         ))
     ),
-    allow(unused_imports, dead_code)
+    allow(unused_imports, dead_code, clippy::items_after_test_module)
 )]
 
 pub(crate) mod boxed_future;
@@ -35,9 +37,13 @@ mod test_process_isolation;
 // files shared with the integration tests name it so.
 #[cfg(test)]
 extern crate self as meerkat_meta;
+#[cfg(test)]
+#[path = "../tests/support/state_directory.rs"]
+mod test_state_directory;
 
 pub mod access;
 pub mod actor_loop_health;
+pub(crate) mod approval_operations;
 pub mod ask_user;
 pub mod auth;
 pub mod baseline;
@@ -52,6 +58,7 @@ pub mod console_auth_config;
 pub mod console_config;
 pub mod console_contracts;
 pub mod console_governed_ingress;
+pub mod console_listed_gateways;
 pub(crate) mod console_member_ref;
 pub(crate) mod console_mob_listing;
 // Person-addressed delivery has no caller in this crate yet: outside tests
@@ -62,9 +69,12 @@ pub(crate) mod console_replies;
 pub(crate) mod console_schedules;
 pub(crate) mod console_spawn;
 pub mod console_voice;
+pub(crate) mod console_work_grants;
 pub mod contact_directory;
 pub mod council_wiring;
 pub(crate) mod cross_mob_source;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod decision_revisions;
 pub mod decisions;
 pub mod detached_completion;
 #[cfg(test)]
@@ -75,6 +85,9 @@ pub mod durable_decisions;
 #[cfg(feature = "extension-state")]
 pub mod extension_state;
 pub(crate) mod fallback_wake;
+pub(crate) mod file_host;
+mod file_tools;
+mod file_workspace;
 pub(crate) mod flow_role_targets;
 pub mod fork;
 pub mod gateway_composition;
@@ -84,13 +97,16 @@ pub mod gateway_wiring;
 pub(crate) mod gating_persistence;
 pub mod governance;
 pub(crate) mod host_blob_stores;
+mod host_human_admission;
 pub mod host_store;
 pub(crate) mod host_store_documents;
+pub(crate) mod host_tool_call;
 pub(crate) mod hosted_mob_state;
 pub mod http_auth;
 pub mod http_console;
 pub mod http_flow_editor;
 pub mod http_sse;
+mod instruction_archive;
 pub mod live_contracts;
 pub mod live_wiring;
 pub mod mcp_apps_sandbox;
@@ -119,11 +135,14 @@ pub mod mocks;
 pub(crate) mod native_realm;
 pub mod native_startup;
 pub(crate) mod operator_notice;
+pub(crate) mod peer_files;
 pub mod personal_accounts;
+pub(crate) mod placed_member_limits;
 pub(crate) mod private_owners;
 pub mod process;
 pub mod protocol;
 pub mod public_live_config;
+pub mod reserved_json_keys;
 pub mod rpc;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod rpc_gateway;
@@ -222,15 +241,20 @@ pub use console_aggregator::{
     ConsoleFrameSourceKind, ConsoleFrameStatus, ConsoleIdentityInspection, ConsoleIdentityRecord,
     ConsoleInteractionAccepted as ConsoleTimelineInteractionAccepted, ConsoleLogError,
     ConsoleLogResult, ConsoleLogStore, ConsoleReplayUnavailable, ConsoleRuntimeRegistration,
-    ConsoleSendDedupeDurability, ConsoleSendRequest, ConsoleSender, ConsoleTimelineEvent,
-    ConsoleTimelineMode, ConsoleTimelinePage, ConsoleTimelineQuery, ConsoleTimelineQueryError,
-    ConsoleTimelineQueryResult, ConsoleTimelineWindowPage, ConsoleTimelineWindowQuery,
-    ConsoleTurnOrigin, ConsoleVisibility, ConsoleVisibilityPolicy,
+    ConsoleSendCommit, ConsoleSendDedupeDurability, ConsoleSendRequest, ConsoleSender,
+    ConsoleTimelineEvent, ConsoleTimelineMode, ConsoleTimelinePage, ConsoleTimelineQuery,
+    ConsoleTimelineQueryError, ConsoleTimelineQueryResult, ConsoleTimelineWindowPage,
+    ConsoleTimelineWindowQuery, ConsoleTurnOrigin, ConsoleVisibility, ConsoleVisibilityPolicy,
     HideImplicitDelegateMembersConsoleVisibilityPolicy, InMemoryConsoleLogStore,
     MetaConsoleAggregator, NestedMobListing, NewConsoleFrame, ReplaySubscriptionEffect,
     ReplaySubscriptionState, ReplaySubscriptionTransition, SendEffect, SendState, SendTransition,
     SourceIngestionEffect, SourceIngestionState, SourceIngestionTransition, SqliteConsoleLogStore,
     stock_console_visibility_policy,
+};
+pub use console_aggregator::{
+    CONSOLE_LOG_PRUNED_FRAME_KIND, ConsoleLogPrune, ConsoleLogPruneMarker, ConsoleLogPruned,
+    ConsoleLogRetention, ConsoleLogRetentionError, ConsoleLogRetentionMode, ConsoleLogRetentionRun,
+    retention_keeps as console_log_retention_keeps,
 };
 pub use console_audit::ConsoleAuditLimits;
 pub use console_config::{
@@ -244,6 +268,10 @@ pub use console_config::{
 };
 pub use console_contracts::{
     ConsoleIdentityEventEnvelope, ConsoleInteractionRejectedError, ReplayUnavailableError,
+};
+pub use console_listed_gateways::{
+    ConsoleAllowedOrigins, ConsoleListedGateways, ConsoleListedGatewaysError, ConsoleOriginError,
+    ListedGateway,
 };
 pub use decisions::{
     AuthPolicy, AuthProvider, BigQueryNaming, ConsoleAccessRequest, ConsolePolicy,
@@ -294,7 +322,7 @@ pub use identity_first::{
     AgentMemoryOperatorScope, AgentMemoryPerTurnInjection, AgentMemoryProvider,
     AgentMemoryRecallFailurePolicy, AgentMemoryRecallRequest, AgentMemoryRecord,
     AgentMemoryRuntimeInjector, AgentMemorySelection, AuthoredWriteReceipt, MEMORY_TOOL_NAME,
-    NewAgentMemory,
+    NewAgentMemory, RecordReviewBy, ReviewByOutcome,
 };
 pub use live_contracts::{
     ActiveLiveChannelHandle, ExperimentalLiveChannelStatus, FeatureCapability,
@@ -314,17 +342,18 @@ pub use member_mcp_custody::{
 };
 pub use memory::{
     CompactionResetSink, ContentTrustConfig, DispatchTaintSlot, DistillCause, DistillerConfig,
-    DistillerEngine, DreamOutcome, DreamRun, HygieneCause, HygieneOutcome, HygienistConfig,
-    HygienistEngine, ManifestTier, MemberAgentEventSink, MemoryConflictBridge, MemoryEventSink,
-    MemoryGatingBridge, MemoryKind, MemoryPanelStore, MemoryRecord, MemoryScope,
+    DistillerEngine, DistillerOptions, DreamOutcome, DreamRun, HygieneCause, HygieneOutcome,
+    HygienistConfig, HygienistEngine, ManifestTier, MemberAgentEventSink, MemoryConflictBridge,
+    MemoryEventSink, MemoryGatingBridge, MemoryKind, MemoryPanelStore, MemoryRecord, MemoryScope,
     MemorySpawnCustomizer, MemoryTimelineEvent, MobPurposeSource, NewMemoryRecord,
-    PromotionGateResolver, QuarantineDecision, QuarantineReviewError, QuarantineReviewOutcome,
-    QuarantineReviewRefusal, QuarantineReviewRequest, QuarantineReviewer, RecordMeta,
-    ReviewDecision, ReviewedRecordReceipt, SessionStoreEvidenceResolver, SessionTaintTracker,
-    SqliteAgentMemoryStore, StagedMemoryStore, StagedMutationBatch, StagedOp, StewardConfig,
-    StewardEngine, StewardStore, StewardTriggers, StewardWriteScopes, TaintLlmWriteGate,
-    TaintObserverGuard, TaintableStore, TrustTier, spawn_member_event_observer,
-    spawn_taint_observer,
+    PendingMemoryPromotion, PendingMemoryPromotions, PendingPromotionGate, PendingPromotionSource,
+    PromotionGateResolver, PromotionSourceForm, QuarantineDecision, QuarantineReviewError,
+    QuarantineReviewOutcome, QuarantineReviewRefusal, QuarantineReviewRequest, QuarantineReviewer,
+    RecordMeta, ReviewDecision, ReviewedRecordReceipt, SessionStoreEvidenceResolver,
+    SessionTaintTracker, SqliteAgentMemoryStore, StageGuidance, StageGuidanceError,
+    StagedMemoryStore, StagedMutationBatch, StagedOp, StewardConfig, StewardEngine, StewardOptions,
+    StewardStore, StewardTriggers, StewardWriteScopes, TaintLlmWriteGate, TaintObserverGuard,
+    TaintableStore, TrustTier, spawn_member_event_observer, spawn_taint_observer,
 };
 pub use mob_handle_runtime::{
     AfterCreateHook, CapabilityFlags, MobBootstrapOptions, MobBootstrapSpec, MobRuntime,
@@ -348,12 +377,12 @@ pub use process::{ProcessBoundaryError, run_process_json_line};
 pub use protocol::{ProtocolParseError, parse_module_event_line, parse_unified_event_line};
 pub use rpc::{
     CAPABILITY_UNAVAILABLE_CODE, COMPOSITION_PROVENANCE_CODE,
-    CONSOLE_TIMELINE_REPLAY_UNAVAILABLE_CODE, INIT_IN_PROGRESS_CODE, IdentityFirstContext,
-    JsonRpcError, JsonRpcRequest, JsonRpcResponse, MEMORY_BACKEND_UNAVAILABLE_CODE,
-    MEMORY_QUARANTINE_REVIEW_REFUSED_CODE, META_CONTRACT_VERSION, MOB_EVENTS_STALE_CURSOR_CODE,
-    STORAGE_RESOLUTION_CODE, SerializedRpcResponseDelivery, handle_console_ingress_json,
-    handle_meta_rpc_json, handle_unified_rpc_json, handle_unified_rpc_json_arc,
-    handle_unified_rpc_json_with_live_arc_delivery,
+    CONSOLE_TIMELINE_REPLAY_UNAVAILABLE_CODE, EVENT_LOG_CURSOR_REFUSED_CODE, INIT_IN_PROGRESS_CODE,
+    IdentityFirstContext, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
+    MEMORY_BACKEND_UNAVAILABLE_CODE, MEMORY_QUARANTINE_REVIEW_REFUSED_CODE, META_CONTRACT_VERSION,
+    MOB_EVENTS_STALE_CURSOR_CODE, STORAGE_RESOLUTION_CODE, SerializedRpcResponseDelivery,
+    handle_console_ingress_json, handle_meta_rpc_json, handle_unified_rpc_json,
+    handle_unified_rpc_json_arc, handle_unified_rpc_json_with_live_arc_delivery,
 };
 pub use rpc::{RpcCapabilities, RpcCapabilitiesError, parse_rpc_capabilities};
 pub use runtime::{
@@ -362,29 +391,30 @@ pub use runtime::{
     BigQuerySessionStoreError, CONSOLE_HUMAN_TRUST_DOMAIN_PREFIX, ConfigResolutionError,
     ConsoleAgentLiveSnapshot, ConsoleHumanNotCurrent, ConsoleLiveSnapshot, ConsoleMob,
     ConsoleMobState, ConsoleModelCapabilities, ConsoleRestJsonRequest, ConsoleRestJsonResponse,
-    CurrentConsoleHumanEvidence, DecisionRuntimeError, GatingAuditEntry, GatingAuditPage,
-    GatingDecideError, GatingDecideRequest, GatingDecider, GatingDecision, GatingDecisionResult,
-    GatingEscalationRoutes, GatingEvaluateRequest, GatingEvaluateResult, GatingIdUnavailable,
-    GatingNoticeBatch, GatingOrigin, GatingOutcome, GatingPendingEntry, GatingRiskTier,
-    GatingStateRestoreError, GatingStateSnapshot, GatingWithdrawError, GatingWithdrawRequest,
-    GatingWithdrawResult, IdentityRotationIntent, IdentityToolRecord, InMemoryMetadataStore,
-    JsonFileSessionStore, JsonFileSessionStoreError, JsonStoreLockRecord, LifecycleEffectFailure,
-    LifecycleEffectFailureCause, LifecycleEffectIntent, LifecycleEffectKind, LifecycleEffectVerb,
-    LifecycleEvent, LifecycleIntentKey, LifecycleIntentSlot, LifecycleProjectionBacklog,
-    LifecycleProjectionCursor, LifecycleStage, LocalJsonMemoryBackendConfig,
-    LocalJsonMemoryStoreError, McpBoundaryError, MemberIdleRetireOverrideRecord, MemoryAssertion,
-    MemoryBackendConfig, MemoryConflictSignal, MemoryIndexError, MemoryIndexRequest,
-    MemoryIndexResult, MemoryQueryRequest, MemoryQueryResult, MemoryStoreInfo, MetaRuntimeError,
-    MetaRuntimeHandle, MetadataScope, MetadataStoreError, MobRecordsRelease, ModuleCleanupFailure,
-    ModuleCleanupObservation, ModuleCleanupOperation, ModuleCleanupPhase,
-    ModuleCleanupProcessObservation, ModuleCleanupReapedProcess, ModuleHealthState,
-    ModuleHealthTransition, ModuleRouteError, ModuleRouteRequest, ModuleRouteResponse,
-    NormalizationError, PersistentMetadataStore, RecordRetention, RpcRouteError, RpcRuntimeError,
-    RuntimeBoundaryError, RuntimeDecisionInputs, RuntimeDecisionState, RuntimeFromConfigError,
-    RuntimeMetadataTable, RuntimeMutationError, RuntimeOptions, RuntimeRoute,
-    RuntimeRouteMutationError, RuntimeShutdownReport, SessionPersistenceRow, SessionStoreContract,
-    SessionStoreKind, SqliteMetadataStore, SubscribeRequest, SubscribeResponse, SubscribeScope,
-    SupervisorReport, TrustedOidcRuntimeConfig, WILDCARD_ROUTE, build_runtime_decision_state,
+    CurrentConsoleHumanEvidence, DecisionRuntimeError, DeliverySettlement, GatingAuditEntry,
+    GatingAuditPage, GatingDecideError, GatingDecideRequest, GatingDecider, GatingDecision,
+    GatingDecisionResult, GatingEscalationRoutes, GatingEvaluateRequest, GatingEvaluateResult,
+    GatingIdUnavailable, GatingNoticeBatch, GatingOrigin, GatingOutcome, GatingPendingEntry,
+    GatingRiskTier, GatingStateRestoreError, GatingStateSnapshot, GatingWithdrawError,
+    GatingWithdrawRequest, GatingWithdrawResult, IdentityRotationIntent, IdentityToolRecord,
+    InMemoryMetadataStore, JsonFileSessionStore, JsonFileSessionStoreError, JsonStoreLockRecord,
+    LifecycleEffectFailure, LifecycleEffectFailureCause, LifecycleEffectIntent,
+    LifecycleEffectKind, LifecycleEffectVerb, LifecycleEvent, LifecycleIntentKey,
+    LifecycleIntentSlot, LifecycleProjectionBacklog, LifecycleProjectionCursor, LifecycleStage,
+    LocalJsonMemoryBackendConfig, LocalJsonMemoryStoreError, McpBoundaryError,
+    MemberIdleRetireOverrideRecord, MemoryAssertion, MemoryBackendConfig, MemoryConflictSignal,
+    MemoryIndexError, MemoryIndexRequest, MemoryIndexResult, MemoryQueryRequest, MemoryQueryResult,
+    MemoryStoreInfo, MetaRuntimeError, MetaRuntimeHandle, MetadataScope, MetadataStoreError,
+    MobRecordsRelease, ModuleCleanupFailure, ModuleCleanupObservation, ModuleCleanupOperation,
+    ModuleCleanupPhase, ModuleCleanupProcessObservation, ModuleCleanupReapedProcess,
+    ModuleHealthState, ModuleHealthTransition, ModuleRouteError, ModuleRouteRequest,
+    ModuleRouteResponse, NormalizationError, PersistentMetadataStore, RecordRetention,
+    RpcRouteError, RpcRuntimeError, RuntimeBoundaryError, RuntimeDecisionInputs,
+    RuntimeDecisionState, RuntimeFromConfigError, RuntimeMetadataTable, RuntimeMutationError,
+    RuntimeOptions, RuntimeRoute, RuntimeRouteMutationError, RuntimeShutdownReport,
+    SessionPersistenceRow, SessionStoreContract, SessionStoreKind, SqliteMetadataStore,
+    SubscribeRequest, SubscribeResponse, SubscribeScope, SupervisorReport,
+    TrustedOidcRuntimeConfig, WILDCARD_ROUTE, build_runtime_decision_state,
     handle_console_rest_json_route, handle_console_rest_json_route_with_snapshot,
     handle_console_rest_json_route_with_snapshot_and_access, materialize_latest_session_rows,
     materialize_live_session_rows, normalize_event_line, route_module_call,
@@ -393,6 +423,10 @@ pub use runtime::{
     run_rpc_capabilities_boundary_once, session_store_contracts, start_meta_runtime,
     start_meta_runtime_with_options, validate_trusted_oidc_runtime_config,
 };
+
+// On a line of its own: one more name in the list above would re-wrap all of it.
+pub use runtime::CompactionFloorRecord;
+
 pub use storage_doctor::{
     DoctorOptions, MetaStorageMigrator, diagnose_state_dir, diagnose_state_dir_blocking,
     diagnose_state_dir_blocking_with_options, diagnose_state_dir_with_options,
@@ -441,12 +475,13 @@ pub use unified_runtime::{
     BootstrapCompletionRefused, BootstrapCompletionUnavailable, CompactionPreservedHistoryFit,
     DEFAULT_REFERENCE_APP_MAX_CONCURRENT_REQUESTS, DesiredPeerEdge, DesiredPeerEdgeError,
     Discovery, EdgeDiscovery, EdgeReconcileFailure, ErrorEvent, ErrorHook, EventLogConfig,
-    EventLogStore, EventQuery, HeldIdentityCompletion, IdentityAuthorityReleaseOutcome,
+    EventLogCursorRefusal, EventLogCursorRefusalKind, EventLogRetention, EventLogStore, EventQuery,
+    EventQueryOptions, HeldIdentityCompletion, IdentityAuthorityReleaseOutcome,
     IdentityBootstrapMode, InFlightDrainOutcome, InFlightDrainReport, MOB_STOP_FLOW_SETTLE_BUDGET,
     McpCloseUnsettledClass, MemberMcpSettlement, MemberMcpUnsettled, MemberRestore,
-    MemberTurnAdmission, MobStopFlowRunsUnsettled, MobStopOutcome, MobTerminalShutdownOutcome,
-    PersistedEvent, PostReconcileHook, PostSpawnHook, PreSpawnContext, PreSpawnHook,
-    RediscoverReport, RuntimeBootstrapCompleted, ShutdownDrainReport, UnifiedRuntime,
+    MemberTurnAdmission, MemoryEventLogStore, MobStopFlowRunsUnsettled, MobStopOutcome,
+    MobTerminalShutdownOutcome, PersistedEvent, PostReconcileHook, PostSpawnHook, PreSpawnContext,
+    PreSpawnHook, RediscoverReport, RuntimeBootstrapCompleted, ShutdownDrainReport, UnifiedRuntime,
     UnifiedRuntimeBootstrapError, UnifiedRuntimeBootstrapPhase,
     UnifiedRuntimeBootstrapPhaseObserver, UnifiedRuntimeBuilder, UnifiedRuntimeBuilderError,
     UnifiedRuntimeBuilderField, UnifiedRuntimeError, UnifiedRuntimeReconcileEdgesReport,

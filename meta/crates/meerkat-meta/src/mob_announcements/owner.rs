@@ -19,17 +19,20 @@ use serde_json::Value;
 use tokio::sync::{Mutex, Notify};
 
 use super::availability::{EvidenceClass, SuspendCause, SuspendMarker};
+use super::batch_machine::BatchInput;
+use super::decision::Dispatch;
 use super::escalations::{
     Escalation, EscalationEvent, EscalationEventKind, EscalationNotice, EscalationPass,
     EscalationSubject, MemberRead, StatusCounts,
 };
-use super::handling::{BatchHandling, Classified, HandlingRead, MAX_FOLLOW, classify};
+use super::handling::{BatchHandling, HandlingProbe, HandlingRead, InputReading, Probe};
 pub use super::native::AdmittedInput;
 use super::native::{
     MemberMobScan, MemberProblem, MemberRoute, MobOrigin, MobPresence, NativeDelivery,
     NativeStatus, NativeStatusError, NativeSubmitError, OwnerRefusal, PrepareError,
     route_contradiction,
 };
+use super::registration::DirectPut;
 use super::sources::{
     AdvanceSource, AnnouncementSource, AuditQuery, AuditRow, Coverage, MemberFacts, MemberPerson,
     PutSource, RecordSourceFailure, RosterFacts, SourceAdvance, SourceChange, SourceQuery,
@@ -37,13 +40,13 @@ use super::sources::{
 };
 use super::store::{AnnouncementStore, SubmissionCheck};
 use super::types::{
-    AnnounceOutcome, AnnounceRequest, Announcement, AnnouncementStoreError, Announcer, Batch,
-    BatchEvent, BatchGap, BatchId, BatchPosition, BatchQuery, BatchState, BatchStateTag,
+    AfterCommit, AnnounceOutcome, AnnounceRequest, Announcement, AnnouncementStoreError, Announcer,
+    Batch, BatchEvent, BatchGap, BatchId, BatchPosition, BatchQuery, BatchState, BatchStateTag,
     ChildMemberLimits, GapReason, LateOutcome, MAX_PAGE, Member, MemberRouteRecord, MobId,
     MobIncarnation, MobLineage, NativeReceipt, OperationId, PutSubscription, SealingPolicy,
     SourceId, SourceKey, Subscription, SubscriptionChange, SubscriptionChangeOutcome,
-    SubscriptionEnd, SubscriptionId, SubscriptionState, SuccessorBatch, Topic, merge_gaps,
-    render_item, successor_batch_with_notice, wire_budget,
+    SubscriptionEnd, SubscriptionId, SuccessorBatch, Topic, merge_gaps, render_item,
+    successor_batch_with_notice, wire_budget,
 };
 
 #[path = "owner_declarations.rs"]
@@ -505,6 +508,8 @@ pub enum NativeObservation {
 pub struct DeliveryObservation {
     pub batch: Batch,
     pub native: NativeObservation,
+    /// Read-only presentation of the native observation. The handling
+    /// owner consumes the typed reading directly.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<Value>,
     pub handling: Option<BatchHandling>,
@@ -539,6 +544,9 @@ enum Interest {
     Paused,
     None,
 }
+
+/// Consumed once, after a successful fenced write.
+struct Permit(Batch);
 
 fn system_clock() -> u64 {
     std::time::SystemTime::now()
@@ -2021,7 +2029,9 @@ impl AnnouncementService {
         operation: &OperationId,
         request: PutSubscription,
     ) -> Result<Subscription, AnnouncementError> {
-        let (subscription, mobs) = self.put_subscription_record(operation, request).await?;
+        let (subscription, mobs) = self
+            .put_subscription_record(operation, request, DirectPut::Runtime)
+            .await?;
         self.after_subscription_put(&mobs).await;
         Ok(subscription)
     }
@@ -2033,6 +2043,7 @@ impl AnnouncementService {
         &self,
         operation: &OperationId,
         mut request: PutSubscription,
+        writer: DirectPut,
     ) -> Result<(Subscription, BTreeSet<MobId>), AnnouncementError> {
         self.ensure_authoritative()?;
         let route = self.member_route(&request.member).await?;
@@ -2103,9 +2114,18 @@ impl AnnouncementService {
         let (operation, now) = (operation.clone(), self.now());
         let subscription = self
             .stored("put_subscription_with_roster", move |store| async move {
-                store
-                    .put_subscription_with_roster(&operation, request, &facts, now)
-                    .await
+                match writer {
+                    DirectPut::Runtime => {
+                        store
+                            .put_subscription_with_roster(&operation, request, &facts, now)
+                            .await
+                    }
+                    DirectPut::Declaration => {
+                        store
+                            .put_declared_subscription(&operation, request, &facts, now)
+                            .await
+                    }
+                }
             })
             .await
             .map_err(|error| match error {
@@ -2563,10 +2583,7 @@ impl AnnouncementService {
             let ended = page.len() < MAX_PAGE;
             after = page.last().map(|subscription| subscription.id.clone());
             for subscription in page {
-                if !matches!(
-                    subscription.state,
-                    SubscriptionState::Active | SubscriptionState::Paused
-                ) {
+                if !subscription.state.is_live() {
                     continue;
                 }
                 let of_private_member =
@@ -2801,7 +2818,7 @@ impl AnnouncementService {
                 input_id,
                 ..
             } => match self.inner.native.input(&batch, session_id, input_id).await {
-                Ok(input) => input,
+                Ok(input) => input.map(InputReading::into_frame),
                 Err(error) => Some(serde_json::json!({ "unavailable": error.0 })),
             },
             _ => None,
@@ -3382,7 +3399,7 @@ impl AnnouncementService {
             match self
                 .inner
                 .store
-                .check_before_submission(&batch.id, batch.state.tag(), facts, may_cancel, now)
+                .check_before_submission(&batch.id, batch.version(), facts, may_cancel, now)
                 .await?
             {
                 SubmissionCheck::Passed => LastCheck::Passed,
@@ -3666,16 +3683,16 @@ impl AnnouncementService {
             .collect::<BTreeSet<_>>();
         let mut interest = Interest::None;
         for id in subscriptions {
-            match self
-                .inner
-                .store
-                .subscription(&id)
-                .await?
-                .map(|subscription| subscription.state)
-            {
-                Some(SubscriptionState::Active) => return Ok(Interest::Active),
-                Some(SubscriptionState::Paused) => interest = Interest::Paused,
-                Some(SubscriptionState::Cancelled | SubscriptionState::Ended) | None => {}
+            let Some(subscription) = self.inner.store.subscription(&id).await? else {
+                continue;
+            };
+            use super::registration::{
+                Interest as RegistrationInterest, interest as registration_interest,
+            };
+            match registration_interest(&subscription)? {
+                RegistrationInterest::Active => return Ok(Interest::Active),
+                RegistrationInterest::Paused => interest = Interest::Paused,
+                RegistrationInterest::Gone(_) => {}
             }
         }
         Ok(interest)
@@ -3885,7 +3902,7 @@ impl AnnouncementService {
         if self.route_refusal(batch).is_some() {
             self.inner
                 .store
-                .record_late_read(&batch.id, None, None)
+                .record_late_read(&batch.id, batch.version(), None, None)
                 .await?;
             return Ok(());
         }
@@ -3923,7 +3940,7 @@ impl AnnouncementService {
         };
         self.inner
             .store
-            .record_late_read(&batch.id, late, next)
+            .record_late_read(&batch.id, batch.version(), late, next)
             .await?;
         Ok(())
     }
@@ -3953,12 +3970,7 @@ impl AnnouncementService {
         else {
             return Ok(());
         };
-        // A route that contradicts its member is never read.
-        let read = if self.route_refusal(batch).is_some() {
-            HandlingRead::Unknown
-        } else {
-            self.handling_read(batch, session_id, input_id, now).await
-        };
+        let read = self.handling_read(batch, session_id, input_id, now).await?;
         self.inner
             .store
             .record_handling(&batch.id, read, self.inner.config.on_unhandled, now)
@@ -3977,40 +3989,31 @@ impl AnnouncementService {
         session_id: &str,
         input_id: &str,
         now: u64,
-    ) -> HandlingRead {
+    ) -> Result<HandlingRead, AnnouncementError> {
         let expired = now.saturating_sub(batch.updated_at_ms) > self.inner.config.retention_ms;
-        let again = if expired {
-            HandlingRead::Unknown
-        } else {
-            HandlingRead::Again {
-                next_read_at_ms: now.saturating_add(self.settle_pause_ms(batch, now)),
-            }
-        };
-        let mut input_id = input_id.to_string();
-        for _ in 0..=MAX_FOLLOW {
-            let reading = match self.inner.native.input(batch, session_id, &input_id).await {
-                Ok(Some(reading)) => reading,
-                Ok(None) | Err(_) => return again,
+        let next = now.saturating_add(self.settle_pause_ms(batch, now));
+        let peer = batch.route == MemberRoute::Peer;
+        let mut input_id = input_id.to_owned();
+        let mut probe = HandlingProbe::begin(peer, expired, next)?;
+        loop {
+            let reading = if self.route_refusal(batch).is_some() {
+                InputReading::unsupported()
+            } else {
+                self.inner
+                    .native
+                    .input(batch, session_id, &input_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(InputReading::unavailable)
             };
-            match classify(&reading) {
-                Classified::Pending | Classified::Unreadable => return again,
-                Classified::Handled => return HandlingRead::Handled,
-                Classified::HandledUnverified => return HandlingRead::HandledUnverified,
-                Classified::Unhandled { cause, held } => {
-                    return HandlingRead::Unhandled { cause, held };
-                }
-                Classified::Unknown => return HandlingRead::Unknown,
-                Classified::Follow { input_id: next } => {
-                    // A peer answers for the batch's own input only: the
-                    // input that absorbed it is not readable there.
-                    if batch.route == MemberRoute::Peer {
-                        return HandlingRead::Unknown;
-                    }
-                    input_id = next;
+            match probe.observe(&reading)? {
+                Probe::Record(read) => return Ok(read),
+                Probe::Follow(id) => {
+                    input_id = id.to_string();
                 }
             }
         }
-        HandlingRead::Unknown
     }
 
     fn settle_pause_ms(&self, batch: &Batch, now: u64) -> u64 {
@@ -4027,16 +4030,57 @@ impl AnnouncementService {
         event: BatchEvent,
         now: u64,
     ) -> Result<Batch, AnnouncementError> {
-        let admitted = matches!(event, BatchEvent::NativeApplied { .. });
-        let next = self
+        let committed = self
             .inner
             .store
-            .transition_batch(&batch.id, batch.state.tag(), event, now)
+            .advance_batch(&batch.id, batch.version(), event, now)
             .await?;
-        if admitted {
-            self.audit_delivered_across_revocation(&next, now).await;
+        match committed.after {
+            AfterCommit::AuditAdmission => {
+                self.audit_delivered_across_revocation(&committed.batch, now)
+                    .await;
+            }
+            AfterCommit::Observe => {}
+            AfterCommit::Submit => {
+                return Err(
+                    AnnouncementStoreError::Invalid("submission requires a permit".into()).into(),
+                );
+            }
         }
-        Ok(next)
+        Ok(committed.batch)
+    }
+
+    async fn begin(&self, batch: &Batch, event: BatchEvent) -> Result<Permit, AnnouncementError> {
+        let step = self
+            .inner
+            .store
+            .advance_batch(&batch.id, batch.version(), event, self.now())
+            .await?;
+        if step.after != AfterCommit::Submit {
+            return Err(AnnouncementStoreError::Invalid(
+                "batch did not authorize submission".into(),
+            )
+            .into());
+        }
+        Ok(Permit(step.batch))
+    }
+
+    async fn next_dispatch(
+        &self,
+        batch: &Batch,
+        now: u64,
+        attempted: bool,
+    ) -> Result<(Dispatch, Expiry), AnnouncementError> {
+        let interest = self.interest(batch).await?;
+        let expiry = self.expiry(batch, now);
+        let action = batch.state.dispatch(BatchInput::Check {
+            wanted: interest != Interest::None,
+            paused: interest == Interest::Paused,
+            due: expiry != Expiry::NotYet,
+            quiet: expiry == Expiry::Now,
+            attempted,
+        })?;
+        Ok((action, expiry))
     }
 
     /// Advance one batch as far as native evidence allows now. Returns when
@@ -4066,28 +4110,23 @@ impl AnnouncementService {
             let retry_at = Some(now.saturating_add(self.settle_pause_ms(&batch, now)));
             match batch.state.clone() {
                 BatchState::Sealed => {
-                    let interest = self.interest(&batch).await?;
-                    if interest == Interest::None {
-                        batch = self.apply(&batch, BatchEvent::Cancel, now).await?;
-                        continue;
-                    }
-                    // Nothing native holds a sealed batch: one owed past the
-                    // retention window expires, paused or not, and the next
-                    // batch reports its announcements.
-                    match self.expiry(&batch, now) {
-                        Expiry::NotYet => {}
-                        Expiry::Now => {
+                    match self
+                        .next_dispatch(&batch, now, submitted_this_round)
+                        .await?
+                    {
+                        (Dispatch::Cancel, _) => {
+                            batch = self.apply(&batch, BatchEvent::Cancel, now).await?;
+                            continue;
+                        }
+                        (Dispatch::Expire, _) => {
                             batch = self.apply(&batch, BatchEvent::Expire, now).await?;
                             continue;
                         }
-                        Expiry::AfterQuietWindow(due) => return Ok(Some(due)),
-                    }
-                    // A resume wakes the dispatcher; no timer needed.
-                    if interest == Interest::Paused {
-                        return Ok(None);
-                    }
-                    if submitted_this_round {
-                        return Ok(owed_at);
+                        (Dispatch::Quiet, Expiry::AfterQuietWindow(due)) => return Ok(Some(due)),
+                        (Dispatch::Quiet, _) => return Ok(retry_at),
+                        (Dispatch::Pause, _) => return Ok(None),
+                        (Dispatch::NextRound, _) => return Ok(owed_at),
+                        (Dispatch::Prepare, _) => {}
                     }
                     if batch.route == MemberRoute::Child
                         && self.addressed_member_mob_ended(&batch.member, now).await?
@@ -4137,7 +4176,7 @@ impl AnnouncementService {
                             // from what the native owner holds.
                             Ok(status) => {
                                 batch = self
-                                    .apply(&batch, BatchEvent::BeginSubmit, self.now())
+                                    .apply(&batch, BatchEvent::ResumeEvidence, self.now())
                                     .await?;
                                 batch = self.settle_from(&batch, status, now).await?;
                                 continue;
@@ -4147,12 +4186,10 @@ impl AnnouncementService {
                     }
                     // Stamped when the request is issued, not when the
                     // round began: a peer's window runs from the issue.
-                    batch = self
-                        .apply(&batch, BatchEvent::BeginSubmit, self.now())
-                        .await?;
+                    let permit = self.begin(&batch, BatchEvent::BeginSubmit).await?;
                     super::faults::after_begin_submit();
                     submitted_this_round = true;
-                    match self.submit(&batch, now).await? {
+                    match self.submit(permit, now).await? {
                         SubmitStep::Moved(next) => batch = *next,
                         SubmitStep::ReadStatus => return Ok(retry_at),
                         SubmitStep::Owed => return Ok(owed_at),
@@ -4183,34 +4220,29 @@ impl AnnouncementService {
                     };
                     match status {
                         NativeStatus::NotCommitted => {
-                            let interest = self.interest(&batch).await?;
-                            if interest == Interest::None {
-                                batch = self
-                                    .apply(&batch, BatchEvent::CancelNotCommitted, now)
-                                    .await?;
-                                continue;
-                            }
-                            // Nothing native holds it and it waited longer than
-                            // the retention window: its announcements expire,
-                            // paused or not, and the next batch reports them.
-                            match self.expiry(&batch, now) {
-                                Expiry::NotYet => {}
-                                Expiry::Now => {
+                            match self
+                                .next_dispatch(&batch, now, submitted_this_round)
+                                .await?
+                            {
+                                (Dispatch::Cancel, _) => {
+                                    batch = self
+                                        .apply(&batch, BatchEvent::CancelNotCommitted, now)
+                                        .await?;
+                                    continue;
+                                }
+                                (Dispatch::Expire, _) => {
                                     batch = self
                                         .apply(&batch, BatchEvent::ExpireNotCommitted, now)
                                         .await?;
                                     continue;
                                 }
-                                // A peer's request may still be in flight: no
-                                // further attempt, and the expiry waits until
-                                // the peer would refuse it as stale.
-                                Expiry::AfterQuietWindow(due) => return Ok(Some(due)),
-                            }
-                            if interest == Interest::Paused {
-                                return Ok(None);
-                            }
-                            if submitted_this_round {
-                                return Ok(retry_at);
+                                (Dispatch::Quiet, Expiry::AfterQuietWindow(due)) => {
+                                    return Ok(Some(due));
+                                }
+                                (Dispatch::Quiet, _) => return Ok(retry_at),
+                                (Dispatch::Pause, _) => return Ok(None),
+                                (Dispatch::NextRound, _) => return Ok(retry_at),
+                                (Dispatch::Prepare, _) => {}
                             }
                             if batch.route == MemberRoute::Child
                                 && self.addressed_member_mob_ended(&batch.member, now).await?
@@ -4244,11 +4276,9 @@ impl AnnouncementService {
                                     ));
                                 }
                             }
-                            batch = self
-                                .apply(&batch, BatchEvent::RetryNotCommitted, self.now())
-                                .await?;
+                            let permit = self.begin(&batch, BatchEvent::RetryNotCommitted).await?;
                             submitted_this_round = true;
-                            match self.submit(&batch, now).await? {
+                            match self.submit(permit, now).await? {
                                 SubmitStep::Moved(next) => batch = *next,
                                 SubmitStep::ReadStatus => return Ok(retry_at),
                                 SubmitStep::Owed => return Ok(owed_at),
@@ -4508,10 +4538,16 @@ impl AnnouncementService {
                 reason,
                 receipt: Some(receipt),
             },
-            NativeStatus::Stranded { receipt } => BatchEvent::NativeStranded {
-                receipt,
-                successor: self.successor_for(batch).await?,
-            },
+            NativeStatus::Stranded { receipt } => {
+                // Avoid rendering or fetching the body when the generated
+                // transition will reject the proposed successor.
+                let successor = if batch.state.other_delivery(&receipt).is_none() {
+                    self.successor_for(batch).await?
+                } else {
+                    None
+                };
+                BatchEvent::NativeStranded { receipt, successor }
+            }
         };
         self.apply(batch, event, now).await
     }
@@ -4520,7 +4556,8 @@ impl AnnouncementService {
     /// about the commit: committed, nothing committed (the batch is owed
     /// again), unknown (its status settles it), ruled out, or the member
     /// gone for good.
-    async fn submit(&self, batch: &Batch, now: u64) -> Result<SubmitStep, AnnouncementError> {
+    async fn submit(&self, permit: Permit, now: u64) -> Result<SubmitStep, AnnouncementError> {
+        let batch = &permit.0;
         let event = match self.inner.native.submit(batch, now).await {
             Ok(receipt) => {
                 self.unmark(&batch.member).await;

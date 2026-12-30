@@ -164,6 +164,42 @@ describe("the reasoning effort event in the Console's chat", () => {
     expect(text.includes(EFFORT_EVENT)).toBe(false);
   }, ROW_BOUND_MS);
 
+  it.each(["compaction_completed", "compaction_failed"])("hides unowned summary chunks during live compaction, then resumes after %s", async terminal => {
+    const t = Date.now() - 60_000;
+    const live = (event: string, delta: number, data: Record<string, unknown> = {}) =>
+      frame(`live-${delta}`, event, data, { timestampMs: t + delta, sessionId: "session-1", interactionId: "turn-1", runId: "run-1", sourceKind: "console_event" });
+    const transport = gateway([
+      frame("ask", "user_input", { content: "Plan the release." }, { timestampMs: t, sessionId: "session-1", interactionId: "turn-1", sourceKind: "send" }),
+    ]);
+    render(<ConsoleApp baseUrl="" transport={transport.fake} />);
+    await drawn("Plan the release.");
+    await act(async () => transport.stream([
+      live("compaction_started", 5),
+      live("text_delta", 10, { delta: "Temporary summary text" }),
+      live(terminal, 15),
+      live("text_delta", 20, { delta: "The next release is ready." }),
+    ]));
+    await drawn("The next release is ready.");
+    expect(chatText()).not.toContain("Temporary summary text");
+  }, ROW_BOUND_MS);
+
+  it.each(["turn_started", "retrying"])("replaces a live draft for the same session and assistant message on %s", async boundary => {
+    const t = Date.now() - 60_000;
+    const live = (event: string, offset: number, delta?: string) =>
+      frame(`live-${offset}`, event, { assistant_message_id: "01920000-0000-7000-8000-000000000001", delta },
+        { timestampMs: t + offset, sessionId: "session-1", interactionId: "turn-1", runId: "run-1", sourceKind: "console_event" });
+    const transport = gateway([
+      frame("ask", "user_input", { content: "Check version." }, { timestampMs: t, sessionId: "session-1", interactionId: "turn-1", sourceKind: "send" }),
+    ]);
+    render(<ConsoleApp baseUrl="" transport={transport.fake} />);
+    await drawn("Check version.");
+    await act(async () => transport.stream([live("turn_started", 10), live("text_delta", 20, "Discarded draft")]));
+    await drawn("Discarded draft");
+    await act(async () => transport.stream([live(boundary, 30), live("text_delta", 40, "Updated version")]));
+    await drawn("Updated version");
+    expect(chatText()).not.toContain("Discarded draft");
+  }, ROW_BOUND_MS);
+
   it("live: the event on the open stream draws no line, and the other event after it draws its own", async () => {
     const t = Date.now() - 600_000;
     const gatewayOf = gateway([

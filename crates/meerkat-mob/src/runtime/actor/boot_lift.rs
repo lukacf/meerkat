@@ -65,6 +65,19 @@
 //! meanwhile reads its durable session in its own wake. A start of a
 //! running mob plans before the actor exists and restores its boot set at
 //! the same bound (`restore_resumed_members`).
+//!
+//! A seat whose session is unborn is reached last: the plan applies nothing
+//! to it while a member with a born session is still queued, being prepared
+//! or open. Its first build creates its session at once, and so could take a
+//! place (a comms key, an address) that a member holds by its record before
+//! that member is restored, so the members with a born session are restored
+//! first, whichever path realizes them. Until then the seat is a member the
+//! plan has not reached: Dormant, with no wake attempt, and a delivery wakes
+//! it at once through a wake of its own. Nothing else is held back: a seat
+//! does not wait for a seat, and a plan without an unborn seat is dispatched
+//! as it always was. A start of a running mob orders its boot set the same
+//! way: its members with a born session are restored and applied before the
+//! restore of a seat starts (`unborn_seats_after_born_members`).
 
 use super::*;
 
@@ -143,6 +156,10 @@ pub(in crate::runtime) struct ExplicitResumeBootDispatch {
     /// The members Dormant when the plan started, in identity order with each
     /// fork after the member it was forked from, that it has not reached yet.
     queue: VecDeque<mob_dsl::AgentIdentity>,
+    /// Following forks whose source publishes its overlay at acceptance,
+    /// not at preparation. An ordering edge only: the source's open wake
+    /// decides whether the fork must wait, never the old model choice.
+    overlay_sources: BTreeMap<mob_dsl::AgentIdentity, mob_dsl::AgentIdentity>,
     /// The wakes the plan counts against its bound, by member, with their
     /// attempts: its own, and the ones it watches (`watched`).
     open: BTreeMap<mob_dsl::AgentIdentity, u64>,
@@ -204,6 +221,32 @@ fn lift_rebuilds_member(
         && state.member_peer_endpoints.contains_key(identity)
 }
 
+/// Whether a member with a born session is still in the lift's plan: queued,
+/// or open (a wake of the plan's own, the members being prepared for the
+/// explicit-resume work path among them, or one the plan watches).
+fn lift_plan_holds_born_member(
+    dispatch: &ExplicitResumeBootDispatch,
+    state: &mob_dsl::MobMachineState,
+) -> bool {
+    let born =
+        |identity: &mob_dsl::AgentIdentity| !state.member_seat_session_unborn.contains(identity);
+    dispatch.queue.iter().any(born) || dispatch.open.keys().any(born)
+}
+
+/// Whether the lift holds `identity` back in this dispatch: it is a seat
+/// whose session is unborn, and a member with a born session is still in the
+/// plan (see the module documentation). Such a member is not only one the
+/// lift rebuilds: a born member with no durable endpoint is realized by the
+/// actor's wake path and is waited for too.
+fn lift_holds_unborn_seat(
+    dispatch: &ExplicitResumeBootDispatch,
+    state: &mob_dsl::MobMachineState,
+    identity: &mob_dsl::AgentIdentity,
+) -> bool {
+    state.member_seat_session_unborn.contains(identity)
+        && lift_plan_holds_born_member(dispatch, state)
+}
+
 impl MobActor {
     /// Start the lift's member plan on the live authority, at most the
     /// restore concurrency of its wakes open at once (see the module
@@ -259,6 +302,7 @@ impl MobActor {
         // A fork is reached after the member it was forked from, so when the
         // plan materializes both the source is rebuilt first and the fork
         // follows the overlay its source is rebuilt with.
+        let mut overlay_sources = BTreeMap::<mob_dsl::AgentIdentity, mob_dsl::AgentIdentity>::new();
         let queue: VecDeque<mob_dsl::AgentIdentity> = {
             let roster = self.roster.read().await;
             let mut seated = Vec::new();
@@ -274,6 +318,35 @@ impl MobActor {
                 &self.definition.id,
                 |member| &member.1,
             );
+            // Even after its session has been restamped, this generation
+            // publishes its proposed overlay only if it really provisions.
+            // A following fork cannot choose between that proposal and the
+            // retained overlay until the source's wake has closed. Carry
+            // the same ordering through a chain of following forks.
+            for (identity, entry) in &seated {
+                if entry.fork_source.is_none() {
+                    continue;
+                }
+                let super::super::fork_build::ForkOverlayRule::FollowSource(source) =
+                    super::super::fork_build::fork_overlay_rule(
+                        entry,
+                        &self.definition.id,
+                        |id| roster.get(id),
+                        self.dsl_authority.state(),
+                    )
+                else {
+                    continue;
+                };
+                let source_id = mob_dsl::AgentIdentity::from_domain(&source);
+                if let Some(ancestor) = overlay_sources.get(&source_id).cloned() {
+                    overlay_sources.insert(identity.clone(), ancestor);
+                } else if roster
+                    .next_build(&source)
+                    .is_some_and(|seat| seat.inputs.model_reset.is_some())
+                {
+                    overlay_sources.insert(identity.clone(), source_id);
+                }
+            }
             seated
                 .into_iter()
                 .map(|(identity, _)| identity)
@@ -286,6 +359,7 @@ impl MobActor {
             obligations,
             notified,
             queue,
+            overlay_sources,
             open: BTreeMap::new(),
             watched: BTreeSet::new(),
             preparing: BTreeSet::new(),
@@ -340,59 +414,92 @@ impl MobActor {
         let mut planned = Vec::new();
         let mut rebuilt = Vec::new();
         let mut watching = Vec::new();
-        while dispatch.open.len() < dispatch.bound {
-            let Some(identity) = dispatch.queue.pop_front() else {
-                break;
-            };
-            let state = self.dsl_authority.state();
-            if !super::super::boot_plan::member_is_dormant(state, &identity) {
-                // A delivery woke the member first. While that wake runs the
-                // plan applies nothing to it, and watches it instead; a member
-                // Live or Broken is left as it is.
-                let waking = matches!(
-                    super::super::boot_plan::member_materialization_phase(state, &identity),
-                    Some(mob_dsl::MemberMaterializationPhase::Waking)
-                );
-                if waking && let Some(attempt) = state.member_wake_attempts.get(&identity).copied()
+        loop {
+            // Unborn seats and forks waiting on an overlay, in queue order.
+            let mut held = Vec::new();
+            while dispatch.open.len() < dispatch.bound {
+                let Some(identity) = dispatch.queue.pop_front() else {
+                    break;
+                };
+                let state = self.dsl_authority.state();
+                if !super::super::boot_plan::member_is_dormant(state, &identity) {
+                    // A delivery woke the member first. While that wake runs
+                    // the plan applies nothing to it, and watches it instead;
+                    // a member Live or Broken is left as it is.
+                    let waking = matches!(
+                        super::super::boot_plan::member_materialization_phase(state, &identity),
+                        Some(mob_dsl::MemberMaterializationPhase::Waking)
+                    );
+                    if waking
+                        && let Some(attempt) = state.member_wake_attempts.get(&identity).copied()
+                    {
+                        dispatch.open.insert(identity.clone(), attempt);
+                        dispatch.watched.insert(identity.clone());
+                        watching.push((identity, attempt));
+                    }
+                    continue;
+                }
+                if lift_holds_unborn_seat(&dispatch, state, &identity)
+                    || dispatch
+                        .overlay_sources
+                        .get(&identity)
+                        .is_some_and(|source| dispatch.open.contains_key(source))
                 {
-                    dispatch.open.insert(identity.clone(), attempt);
-                    dispatch.watched.insert(identity.clone());
-                    watching.push((identity, attempt));
+                    // Nothing is applied to it: it holds no wake attempt, and
+                    // it goes back to its place in the queue below.
+                    held.push(identity);
+                    continue;
                 }
-                continue;
-            }
-            let input = super::super::boot_plan::boot_materialization_input(
-                &identity,
-                &dispatch.obligations,
-                &self.member_residency.host_required,
-                &dispatch.notified,
-            );
-            let transition = self.apply_dsl_input_collect_transition(
-                input,
-                "explicit_resume_plan_boot_materialization",
-            )?;
-            for effect in transition.effects() {
-                match effect {
-                    mob_dsl::MobMachineEffect::MaterializeMember {
-                        agent_identity,
-                        attempt,
-                        ..
-                    } => {
-                        dispatch.open.insert(agent_identity.clone(), *attempt);
-                        if lift_rebuilds_member(self.dsl_authority.state(), agent_identity) {
-                            dispatch.preparing.insert(agent_identity.clone());
-                            rebuilt.push((agent_identity.clone(), *attempt));
-                        } else {
-                            planned.push((agent_identity.clone(), *attempt));
+                let input = super::super::boot_plan::boot_materialization_input(
+                    &identity,
+                    &dispatch.obligations,
+                    &self.member_residency.host_required,
+                    &dispatch.notified,
+                );
+                let transition = self.apply_dsl_input_collect_transition(
+                    input,
+                    "explicit_resume_plan_boot_materialization",
+                )?;
+                for effect in transition.effects() {
+                    match effect {
+                        mob_dsl::MobMachineEffect::MaterializeMember {
+                            agent_identity,
+                            attempt,
+                            ..
+                        } => {
+                            dispatch.open.insert(agent_identity.clone(), *attempt);
+                            if lift_rebuilds_member(self.dsl_authority.state(), agent_identity) {
+                                dispatch.preparing.insert(agent_identity.clone());
+                                rebuilt.push((agent_identity.clone(), *attempt));
+                            } else {
+                                planned.push((agent_identity.clone(), *attempt));
+                            }
                         }
+                        mob_dsl::MobMachineEffect::VerifyMember { agent_identity } => {
+                            dispatch
+                                .verify
+                                .insert(AgentIdentity::from(agent_identity.0.as_str()));
+                        }
+                        _ => {}
                     }
-                    mob_dsl::MobMachineEffect::VerifyMember { agent_identity } => {
-                        dispatch
-                            .verify
-                            .insert(AgentIdentity::from(agent_identity.0.as_str()));
-                    }
-                    _ => {}
                 }
+            }
+            if held.is_empty() {
+                break;
+            }
+            for identity in held.into_iter().rev() {
+                dispatch.queue.push_front(identity);
+            }
+            // The held seats wait for a later dispatch while a member with a
+            // born session is still in the plan: the close of its wake
+            // dispatches again. When none is left (the pass skipped, or only
+            // verified, the born members it reached) nothing would dispatch
+            // again, so the seats are reached now, in one more pass, which
+            // holds nothing.
+            if dispatch.open.len() >= dispatch.bound
+                || lift_plan_holds_born_member(&dispatch, self.dsl_authority.state())
+            {
+                break;
             }
         }
         if !rebuilt.is_empty() {
@@ -1192,7 +1299,13 @@ impl MobActor {
                 // the host asked for no retry of its own, so none is
                 // recorded.
                 Err(ExplicitResumeBootMemberUnprepared::HostUnanswered(reason)) => {
-                    self.end_explicit_resume_boot_member_retryable(&identity, attempt, &reason);
+                    self.end_explicit_resume_boot_member_retryable(
+                        &identity,
+                        attempt,
+                        "RestoreUnavailable",
+                        &reason,
+                        false,
+                    );
                 }
                 Err(ExplicitResumeBootMemberUnprepared::HostRefused(reason)) => {
                     let reason =
@@ -1481,11 +1594,21 @@ impl MobActor {
     /// cannot serve it now, a host that did not answer its build preparation
     /// in time): the member is Dormant with its boot obligation owed and its
     /// retry armed. That is the member's own outcome.
+    ///
+    /// The member is not recorded broken for such a cause, so the line
+    /// written here is where its host reads it: a warning each time, with
+    /// the member, the cause's name (`cause_name`, as a wake and a start
+    /// write it) and the error's text. With `poisoned_scope` the cause is a
+    /// host store that refuses the member's session for a poisoned scope:
+    /// that is written once, however many restores meet it
+    /// ([`super::member_status_lane::warn_poisoned_scope_retry_once`]).
     fn end_explicit_resume_boot_member_retryable(
         &mut self,
         identity: &AgentIdentity,
         attempt: u64,
+        cause_name: &'static str,
         cause: &dyn std::fmt::Display,
+        poisoned_scope: bool,
     ) {
         match self.apply_dsl_signal_collect_transition(
             mob_dsl::MobMachineSignal::ResolveMemberRevivalRetryable {
@@ -1496,12 +1619,25 @@ impl MobActor {
             "resolve_retryable_explicit_resume_boot_member",
         ) {
             Ok(_) => {
-                tracing::info!(
-                    mob_id = %self.definition.id,
-                    agent_identity = %identity,
-                    error = %cause,
-                    "a planned member's rebuild waits on work in flight, an unavailable store or its host; its owed retry is armed"
-                );
+                if poisoned_scope {
+                    super::member_status_lane::warn_poisoned_scope_retry_once(
+                        &self.member_status_view_reads,
+                        self.dsl_authority.state(),
+                        &self.definition.id,
+                        identity,
+                        cause,
+                    );
+                } else {
+                    tracing::warn!(
+                        mob_id = %self.definition.id,
+                        agent_identity = %identity,
+                        cause = cause_name,
+                        error = %cause,
+                        "a planned member's rebuild could not finish now (work in flight, an \
+                         unavailable store or its host): its owed retry is armed and the member \
+                         stays dormant, not broken"
+                    );
+                }
                 self.schedule_owed_member_wake_retry(identity);
             }
             Err(refused) => {
@@ -1525,7 +1661,13 @@ impl MobActor {
         error: MobError,
     ) {
         if crate::runtime::builder::restore_error_is_retryable(&error) {
-            self.end_explicit_resume_boot_member_retryable(identity, attempt, &error);
+            self.end_explicit_resume_boot_member_retryable(
+                identity,
+                attempt,
+                crate::runtime::builder::retryable_restore_cause_name(&error),
+                &error,
+                crate::runtime::builder::restore_error_is_poisoned_scope(&error),
+            );
             return;
         }
         let registration_refusal = match &error {

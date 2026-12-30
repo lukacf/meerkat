@@ -60,8 +60,8 @@ verify a new upstream revision and both file identities before updating the pin.
 ```
 Browser Tab
 ├── Meerkat Mob (4 agents, comms-wired)
-│   ├── Alpha Meerkat (orchestrator) → claude-opus-5-5
-│   ├── Planner → gpt-6.2-astra
+│   ├── Alpha Meerkat (orchestrator) → claude-opus-5-6
+│   ├── Planner → gpt-6.3-astra
 │   ├── Coder → gpt-5.3-codex
 │   └── Reviewer → gemini-4-hydrogen
 ├── meerkat-web-runtime (Rust WASM)

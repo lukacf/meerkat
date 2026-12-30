@@ -70,6 +70,7 @@ test("conflict refresh planning declines when the failed params name no entity",
 
 test("operator-result frames stamp the real RPC method behind each console command", () => {
   assert.equal(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphClaim), "meta/workgraph/claim");
+  assert.equal(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphUnblock), "meta/workgraph/unblock");
   assert.equal(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphGet), "meta/workgraph/get");
   assert.equal(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphGoalStatus), "meta/workgraph/goal/status");
   assert.equal(

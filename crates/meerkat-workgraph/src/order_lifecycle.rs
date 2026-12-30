@@ -221,6 +221,7 @@ pub(crate) fn close_kind(outcome: WorkOrderCloseOutcome) -> Result<CloseKind, Wo
 pub(crate) fn subject_facts(
     item: &WorkItem,
     holder: &WorkOwnerKey,
+    subject: &WorkOrderSubject,
     terminal: bool,
 ) -> (SubjectItem, SubjectClaim, Option<u64>, u64) {
     let status = if terminal {
@@ -234,7 +235,15 @@ pub(crate) fn subject_facts(
         None => (status, SubjectClaim::NoClaim, None, item.revision),
         Some(claim) => (
             status,
-            if &claim.owner.key == holder {
+            // Acceptance pins the claim transition, not just the principal.
+            // Edits advance the item revision but never this witness. Old
+            // claims predate it and keep the original owner comparison.
+            if &claim.owner.key == holder
+                && claim.claim_revision.is_none_or(|revision| {
+                    matches!(subject, WorkOrderSubject::Item { item_id, item_revision }
+                        if item_id == &item.id && *item_revision == revision)
+                })
+            {
                 SubjectClaim::Holder
             } else {
                 SubjectClaim::Another
@@ -264,7 +273,7 @@ pub(crate) fn classify_standing(
     let (subject_item, subject_claim, claim_lease_expires_at_utc_ms) =
         match (order.acceptor.owner_key(), subject) {
             (Some(holder), Some((item, ended))) => {
-                let (status, claim, lease, _) = subject_facts(item, holder, ended);
+                let (status, claim, lease, _) = subject_facts(item, holder, &order.subject, ended);
                 (status, claim, lease)
             }
             _ => (SubjectItem::NotRead, SubjectClaim::NoClaim, None),

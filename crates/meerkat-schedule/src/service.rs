@@ -85,6 +85,13 @@ pub struct ScheduleService {
     /// The host runnable names whose schedules are the host's own objects
     /// ([`Self::reserve_host_owned_runnable`]). Shared by every clone.
     host_owned_runnables: Arc<std::sync::Mutex<BTreeSet<crate::HostRunnableName>>>,
+    /// The realm this service's schedules stand in
+    /// ([`Self::stand_in_realm`]). Shared by every clone.
+    realm: Arc<std::sync::Mutex<Option<meerkat_core::RealmId>>>,
+    /// The session label keys the host keeps for itself
+    /// ([`Self::reserve_session_label`]), in lower case. Shared by every
+    /// clone.
+    reserved_session_labels: Arc<std::sync::Mutex<BTreeSet<String>>>,
 }
 
 /// The refusal of a caller's schedule on a host runnable the host keeps for
@@ -431,6 +438,102 @@ impl LatestOnlyPlanning {
 /// occurrences may have fired.
 const FIRST_SCHEDULE_REVISION: ScheduleRevision = ScheduleRevision(1);
 
+/// A named operation follows the id through concurrent edits. A change
+/// that follows an agent instead depends on the target and the routing
+/// labels observed when the schedule was selected. A decision made on
+/// the whole row must still match it, even for an edit that leaves the
+/// schedule revision unchanged.
+#[derive(Clone, Copy)]
+enum ScheduleSelection<'a> {
+    ById(&'a ScheduleId),
+    ForTarget(&'a Schedule),
+    AsRead(&'a Schedule),
+}
+
+impl<'a> ScheduleSelection<'a> {
+    fn id(self) -> &'a ScheduleId {
+        match self {
+            Self::ById(id) => id,
+            Self::ForTarget(observed) | Self::AsRead(observed) => &observed.schedule_id,
+        }
+    }
+
+    fn check(self, current: &Schedule) -> Result<(), ScheduleStoreError> {
+        let matches = match self {
+            Self::ById(_) => true,
+            Self::ForTarget(observed) => {
+                observed.target == current.target && observed.config.labels == current.config.labels
+            }
+            Self::AsRead(observed) => observed == current,
+        };
+        if !matches {
+            return Err(ScheduleStoreError::Concurrency(format!(
+                "schedule {} no longer matches the selection",
+                current.schedule_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A schedule operation with a precondition on the row read by the
+/// caller. Every attempt rechecks it, including after a lost commit race.
+/// On [`ScheduleStoreError::Concurrency`] the caller can select again.
+#[derive(Clone, Copy)]
+pub struct SelectedSchedule<'a> {
+    service: &'a ScheduleService,
+    selection: ScheduleSelection<'a>,
+}
+
+impl SelectedSchedule<'_> {
+    /// [`ScheduleService::pause_for_target`] with the selection precondition.
+    pub async fn pause_for_target(self) -> Result<(Schedule, bool), ScheduleDomainError> {
+        self.service.pause_for_target_selected(self.selection).await
+    }
+
+    /// [`ScheduleService::resume_for_target`] with the selection precondition.
+    pub async fn resume_for_target(self) -> Result<(Schedule, bool), ScheduleDomainError> {
+        self.service
+            .resume_for_target_selected(self.selection)
+            .await
+    }
+
+    /// [`ScheduleService::delete`] with the selection precondition.
+    pub async fn delete(self) -> Result<Schedule, ScheduleDomainError> {
+        self.service.delete_selected(self.selection).await
+    }
+
+    /// [`ScheduleService::resume`] with the selection precondition.
+    pub async fn resume(self) -> Result<Schedule, ScheduleDomainError> {
+        self.service.resume_selected(self.selection).await
+    }
+
+    /// [`ScheduleService::update`] with the selection precondition.
+    pub async fn update(
+        self,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        self.service
+            .update_through(
+                self.selection,
+                request,
+                &crate::ScheduleDefinitionOptions::default(),
+                false,
+            )
+            .await
+    }
+
+    /// [`ScheduleService::update_and_resume`] with the selection precondition.
+    pub async fn update_and_resume(
+        self,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        self.service
+            .update_and_resume_selected(self.selection, request)
+            .await
+    }
+}
+
 /// What an attempt of [`ScheduleService::act_on_the_schedule_as_it_is`]
 /// reads from the store before it applies its operation.
 #[derive(Clone, Copy)]
@@ -640,6 +743,122 @@ impl ScheduleService {
                     .chain(kept(WORKGRAPH_WAIT_CARRIER_RUNNABLE))
                     .collect(),
             )),
+            realm: Arc::new(std::sync::Mutex::new(None)),
+            reserved_session_labels: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+        }
+    }
+
+    /// Say which realm this service's schedules stand in: the realm of the
+    /// host that fires them. A host states it from its own persistence,
+    /// never from a request. A create spec that names another realm is
+    /// refused when it is written through this service or through the
+    /// schedule tools over it
+    /// ([`crate::SessionMaterializationSpec::realm_refusal`]), and one
+    /// stored before is not built at the fire
+    /// ([`crate::SessionMaterializationSpec::fire_refusal`]); where a host
+    /// states none, a spec that names any realm is refused and not built.
+    /// A spec that names no realm is not judged by it: the fire hands the
+    /// spec to the host's session host as it is stored, and that host
+    /// places the session.
+    pub fn stand_in_realm(&self, realm: Option<meerkat_core::RealmId>) {
+        *self
+            .realm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = realm;
+    }
+
+    /// The realm this service's schedules stand in
+    /// ([`Self::stand_in_realm`]), when its host stated one.
+    pub fn realm(&self) -> Option<meerkat_core::RealmId> {
+        self.realm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Keep the session label `key` for the host: a label the host itself
+    /// writes on a session and reads as a fact about it. From now on no
+    /// schedule of this service carries it in the create spec of a session
+    /// created on demand, as a label or as a label of the session's peer
+    /// metadata, in any letter case. A create and an update through this
+    /// service refuse such a target as an invalid schedule, the schedule
+    /// tools over it refuse it from a session's turn, and the fire of a
+    /// schedule that holds one builds no session
+    /// ([`Self::reserved_session_label_in`]). Every clone of this service
+    /// shares the list. It holds exactly the keys handed in, beside the
+    /// keys every host reserves
+    /// ([`crate::SessionMaterializationSpec::reserved_member`]).
+    pub fn reserve_session_label(&self, key: impl Into<String>) {
+        self.reserved_session_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.into().to_ascii_lowercase());
+    }
+
+    /// The keys a host kept ([`Self::reserve_session_label`]), in lower
+    /// case and in order.
+    pub fn reserved_session_labels(&self) -> Vec<String> {
+        self.reserved_session_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// The refusal of `create` when it carries a label the host keeps for
+    /// itself ([`Self::reserve_session_label`]), among its labels or among
+    /// the labels of its peer metadata, in any letter case. It names the
+    /// key as the spec writes it.
+    pub fn reserved_session_label_in(
+        &self,
+        create: &crate::SessionMaterializationSpec,
+    ) -> Option<crate::SessionSpecRefusal> {
+        let kept = self
+            .reserved_session_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.is_empty() {
+            return None;
+        }
+        let kept_key = |labels: &std::collections::BTreeMap<String, String>| {
+            labels
+                .keys()
+                .find(|key| kept.contains(&key.to_ascii_lowercase()))
+                .cloned()
+        };
+        if let Some(key) = kept_key(&create.labels) {
+            return Some(crate::SessionSpecRefusal::ReservedLabel { key });
+        }
+        create
+            .peer_meta
+            .as_ref()
+            .and_then(|peer_meta| kept_key(&peer_meta.labels))
+            .map(|key| crate::SessionSpecRefusal::ReservedPeerMetaLabel { key })
+    }
+
+    /// Refuse a target whose create spec this host builds no session from
+    /// for a reason of its own: a realm that is not the realm this service
+    /// stands in ([`crate::SessionMaterializationSpec::realm_refusal`]), so
+    /// that no schedule is stored whose fire could never build its session,
+    /// or a label the host keeps for itself
+    /// ([`Self::reserved_session_label_in`]). What every host refuses is
+    /// the request's own validation
+    /// ([`crate::TargetBinding::validate_public_api`]). A target that
+    /// creates no session, and an update that writes no target, pass.
+    fn refuse_create_spec_the_host_does_not_build(
+        &self,
+        target: Option<&TargetBinding>,
+    ) -> Result<(), ScheduleDomainError> {
+        let Some(create) = target.and_then(TargetBinding::session_creation_spec) else {
+            return Ok(());
+        };
+        match create
+            .realm_refusal(self.realm().as_ref())
+            .or_else(|| self.reserved_session_label_in(create))
+        {
+            Some(refusal) => Err(ScheduleDomainError::InvalidSchedule(refusal.to_string())),
+            None => Ok(()),
         }
     }
 
@@ -1185,6 +1404,7 @@ impl ScheduleService {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
+        self.refuse_create_spec_the_host_does_not_build(Some(&request.target))?;
         refuse_unwritable_references(options)?;
         self.refuse_unregistered_condition(options)?;
         self.refuse_unknown_successor(options, None).await?;
@@ -1219,13 +1439,18 @@ impl ScheduleService {
     }
 
     pub async fn get(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
-        self.store
-            .get_schedule(schedule_id)
-            .await?
-            .ok_or_else(|| ScheduleStoreError::ScheduleNotFound {
+        let schedule = self.store.get_schedule(schedule_id).await?.ok_or_else(|| {
+            ScheduleStoreError::ScheduleNotFound {
                 schedule_id: schedule_id.clone(),
-            })
-            .map_err(Into::into)
+            }
+        })?;
+        if &schedule.schedule_id != schedule_id {
+            return Err(ScheduleStoreError::Internal(
+                "schedule store returned a different schedule".into(),
+            )
+            .into());
+        }
+        Ok(schedule)
     }
 
     pub async fn list(&self) -> Result<Vec<Schedule>, ScheduleDomainError> {
@@ -1259,6 +1484,24 @@ impl ScheduleService {
         self.store.list_schedules(filter).await.map_err(Into::into)
     }
 
+    /// Follow the target and labels the caller selected. A rename or
+    /// planning progress alone does not invalidate this selection.
+    pub fn selected_by_target<'a>(&'a self, observed: &'a Schedule) -> SelectedSchedule<'a> {
+        SelectedSchedule {
+            service: self,
+            selection: ScheduleSelection::ForTarget(observed),
+        }
+    }
+
+    /// Select only the exact row observed by the caller. Use this when
+    /// fields beyond target and labels (e.g. cadence or phase) matter.
+    pub fn as_observed<'a>(&'a self, observed: &'a Schedule) -> SelectedSchedule<'a> {
+        SelectedSchedule {
+            service: self,
+            selection: ScheduleSelection::AsRead(observed),
+        }
+    }
+
     /// Update the schedule. An update whose commit another writer overtook
     /// (the store refuses it as a concurrent write) is applied again from a
     /// new read of the schedule, a small bounded number of times, and the
@@ -1275,7 +1518,7 @@ impl ScheduleService {
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
         self.update_through(
-            schedule_id,
+            ScheduleSelection::ById(schedule_id),
             request,
             &crate::ScheduleDefinitionOptions::default(),
             false,
@@ -1296,8 +1539,13 @@ impl ScheduleService {
         request: UpdateScheduleRequest,
         options: &crate::ScheduleDefinitionOptions,
     ) -> Result<Schedule, ScheduleDomainError> {
-        self.update_through(schedule_id, request, options, false)
-            .await
+        self.update_through(
+            ScheduleSelection::ById(schedule_id),
+            request,
+            options,
+            false,
+        )
+        .await
     }
 
     /// [`Self::update`] as a caller's door asks it: a schedule the host
@@ -1316,7 +1564,7 @@ impl ScheduleService {
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
         self.update_through(
-            schedule_id,
+            ScheduleSelection::ById(schedule_id),
             request,
             &crate::ScheduleDefinitionOptions::default(),
             true,
@@ -1338,20 +1586,22 @@ impl ScheduleService {
         request: UpdateScheduleRequest,
         options: &crate::ScheduleDefinitionOptions,
     ) -> Result<Schedule, ScheduleDomainError> {
-        self.update_through(schedule_id, request, options, true)
+        self.update_through(ScheduleSelection::ById(schedule_id), request, options, true)
             .await
     }
 
     async fn update_through(
         &self,
-        schedule_id: &ScheduleId,
+        selected: ScheduleSelection<'_>,
         request: UpdateScheduleRequest,
         options: &crate::ScheduleDefinitionOptions,
         callers_door: bool,
     ) -> Result<Schedule, ScheduleDomainError> {
+        let schedule_id = selected.id();
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
+        self.refuse_create_spec_the_host_does_not_build(request.target.as_ref())?;
         refuse_unwritable_references(options)?;
         self.refuse_unregistered_condition(options)?;
         self.refuse_unknown_successor(options, Some(schedule_id))
@@ -1361,7 +1611,7 @@ impl ScheduleService {
         }
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "update",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
             |read| {
@@ -1446,15 +1696,25 @@ impl ScheduleService {
         schedule_id: &ScheduleId,
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
+        self.update_and_resume_selected(ScheduleSelection::ById(schedule_id), request)
+            .await
+    }
+
+    async fn update_and_resume_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
+        self.refuse_create_spec_the_host_does_not_build(request.target.as_ref())?;
         if let Some(target) = &request.target {
             self.refuse_undeliverable_identity_target(target).await?;
         }
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "update and resume",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
             |read| self.update_and_resume_once(read.schedule, read.pending, request.clone()),
@@ -1521,8 +1781,10 @@ impl ScheduleService {
 
     /// Run an operation that acts on the schedule as it is: a pause, a
     /// resume or a delete, by name or for the schedule's target. Such an
-    /// operation names no revision, so it has no state of the schedule to
-    /// lose. Its commit carries the state the schedule had when the
+    /// operation by id follows edits. A selection made from a prior read
+    /// must still hold on each attempt, before the lifecycle runs. A
+    /// failed selection returns directly to the caller for reselection.
+    /// The commit carries the state the schedule had when the
     /// operation read it, and a store that finds another writer's commit in
     /// between refuses the write ([`ScheduleStoreError::Concurrency`]). The
     /// refusal is then not the caller's answer: `attempt` runs again, from
@@ -1589,7 +1851,7 @@ impl ScheduleService {
     /// repeat of the call would cure.
     async fn act_on_the_schedule_as_it_is<T, Attempt, Running>(
         &self,
-        schedule_id: &ScheduleId,
+        selected: ScheduleSelection<'_>,
         operation: &'static str,
         reads: AttemptReads,
         mut attempt: Attempt,
@@ -1598,7 +1860,7 @@ impl ScheduleService {
         Attempt: FnMut(ReadForAnAttempt) -> Running,
         Running: std::future::Future<Output = Result<T, ScheduleDomainError>>,
     {
-        let mut read = self.read_for_an_attempt(schedule_id, reads).await?;
+        let mut read = self.read_for_an_attempt(selected, reads).await?;
         let mut overtaken = 0usize;
         loop {
             let refusal = match attempt(read.clone()).await {
@@ -1607,7 +1869,7 @@ impl ScheduleService {
                 }
                 answer => return answer,
             };
-            let left_by_others = self.read_for_an_attempt(schedule_id, reads).await?;
+            let left_by_others = self.read_for_an_attempt(selected, reads).await?;
             if left_by_others == read {
                 return Err(ScheduleDomainError::Internal(format!(
                     "the schedule store refused the write of this {operation} although no other writer changed the schedule or its pending occurrences after they were read, so applying it again cannot succeed: {refusal}"
@@ -1618,7 +1880,7 @@ impl ScheduleService {
             }
             overtaken += 1;
             tracing::debug!(
-                schedule_id = %schedule_id,
+                schedule_id = %selected.id(),
                 operation,
                 overtaken,
                 refusal = %refusal,
@@ -1631,10 +1893,14 @@ impl ScheduleService {
     /// Read what an attempt applies its operation to.
     async fn read_for_an_attempt(
         &self,
-        schedule_id: &ScheduleId,
+        selected: ScheduleSelection<'_>,
         reads: AttemptReads,
     ) -> Result<ReadForAnAttempt, ScheduleDomainError> {
+        let schedule_id = selected.id();
         let schedule = self.get(schedule_id).await?;
+        // A changed row can invalidate the selection itself. Return the
+        // precondition failure directly, outside the commit retry loop.
+        selected.check(&schedule)?;
         let pending = match reads {
             AttemptReads::TheSchedule => Vec::new(),
             AttemptReads::TheScheduleAndItsPendingOccurrences => {
@@ -1651,9 +1917,12 @@ impl ScheduleService {
     /// schedule does. Only a refusal of the last time is the answer.
     pub async fn pause(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        self.act_on_the_schedule_as_it_is(schedule_id, "pause", AttemptReads::TheSchedule, |read| {
-            self.pause_once(read.schedule)
-        })
+        self.act_on_the_schedule_as_it_is(
+            ScheduleSelection::ById(schedule_id),
+            "pause",
+            AttemptReads::TheSchedule,
+            |read| self.pause_once(read.schedule),
+        )
         .await
     }
 
@@ -1680,9 +1949,17 @@ impl ScheduleService {
     /// a small bounded number of times, for the schedule that writer left.
     /// Only a refusal of the last time is the answer.
     pub async fn resume(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
+        self.resume_selected(ScheduleSelection::ById(schedule_id))
+            .await
+    }
+
+    async fn resume_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+    ) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "resume",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
             |read| self.resume_once(read.schedule, read.pending),
@@ -1748,9 +2025,17 @@ impl ScheduleService {
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
+        self.pause_for_target_selected(ScheduleSelection::ById(schedule_id))
+            .await
+    }
+
+    async fn pause_for_target_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+    ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "pause for target",
             AttemptReads::TheSchedule,
             |read| self.pause_for_target_once(read.schedule),
@@ -1797,9 +2082,17 @@ impl ScheduleService {
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
+        self.resume_for_target_selected(ScheduleSelection::ById(schedule_id))
+            .await
+    }
+
+    async fn resume_for_target_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+    ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "resume for target",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
             |read| self.resume_for_target_once(read.schedule, read.pending),
@@ -1851,13 +2144,18 @@ impl ScheduleService {
     /// left; a schedule that writer deleted answers as a delete of a
     /// deleted schedule does. Only a refusal of the last time is the answer.
     pub async fn delete(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
+        self.delete_selected(ScheduleSelection::ById(schedule_id))
+            .await
+    }
+
+    async fn delete_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+    ) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        self.act_on_the_schedule_as_it_is(
-            schedule_id,
-            "delete",
-            AttemptReads::TheSchedule,
-            |read| self.delete_once(read.schedule),
-        )
+        self.act_on_the_schedule_as_it_is(selected, "delete", AttemptReads::TheSchedule, |read| {
+            self.delete_once(read.schedule)
+        })
         .await
     }
 
@@ -1889,14 +2187,14 @@ impl ScheduleService {
         schedule_id: &ScheduleId,
         include_terminal: bool,
     ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
-        self.store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule_id.clone()),
+        self.list_occurrences_matching(
+            schedule_id,
+            OccurrenceFilter {
                 include_terminal,
-                ..OccurrenceFilter::default()
-            })
-            .await
-            .map_err(Into::into)
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// List one schedule's occurrences under an explicit store filter (phase,
@@ -1906,15 +2204,12 @@ impl ScheduleService {
     pub async fn list_occurrences_matching(
         &self,
         schedule_id: &ScheduleId,
-        filter: OccurrenceFilter,
+        mut filter: OccurrenceFilter,
     ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
-        self.store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule_id.clone()),
-                ..filter
-            })
-            .await
-            .map_err(Into::into)
+        filter.schedule_id = Some(schedule_id.clone());
+        let rows = self.store.list_occurrences(filter.clone()).await?;
+        filter.validate_page(&rows)?;
+        Ok(rows)
     }
 
     /// Read one occurrence of `schedule_id`. An occurrence that belongs to a
@@ -1925,6 +2220,16 @@ impl ScheduleService {
         occurrence_id: &OccurrenceId,
     ) -> Result<Option<Occurrence>, ScheduleDomainError> {
         let occurrence = self.store.get_occurrence(occurrence_id).await?;
+        if let Some(row) = &occurrence {
+            crate::types::validate_occurrence_index_projection(row)
+                .map_err(ScheduleStoreError::Internal)?;
+            if &row.occurrence_id != occurrence_id {
+                return Err(ScheduleStoreError::Internal(
+                    "occurrence store returned a different occurrence".into(),
+                )
+                .into());
+            }
+        }
         Ok(occurrence.filter(|occurrence| &occurrence.schedule_id == schedule_id))
     }
 
@@ -2172,12 +2477,7 @@ impl ScheduleService {
         store_now_utc: chrono::DateTime<Utc>,
     ) -> Result<bool, ScheduleDomainError> {
         let unfinished = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
-                include_terminal: false,
-                ..OccurrenceFilter::default()
-            })
+            .list_occurrences_filtered(&schedule.schedule_id, false)
             .await?;
         if unfinished
             .iter()
@@ -2272,25 +2572,18 @@ impl ScheduleService {
     {
         let schedule = self.get(schedule_id).await?;
         let store_now_utc = self.store.get_store_time_utc().await?;
-        let mut held = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
-                include_terminal: false,
-                phase: Some(OccurrencePhase::Pending),
-                ..OccurrenceFilter::default()
-            })
-            .await?;
+        let mut held = self.pending_occurrences(&schedule.schedule_id).await?;
         let walk_start_utc = newest_planned_due_utc(&schedule, &held)
             .unwrap_or_else(|| store_now_utc - Duration::minutes(1));
         let from_the_walk_start = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
-                include_terminal: true,
-                due_after_utc: Some(walk_start_utc),
-                ..OccurrenceFilter::default()
-            })
+            .list_occurrences_matching(
+                &schedule.schedule_id,
+                OccurrenceFilter {
+                    include_terminal: true,
+                    due_after_utc: Some(walk_start_utc),
+                    ..OccurrenceFilter::default()
+                },
+            )
             .await?;
         held.extend(
             from_the_walk_start
@@ -2368,15 +2661,7 @@ impl ScheduleService {
             self.notify_mutation();
         }
 
-        let pending = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(occurrence.schedule_id.clone()),
-                include_terminal: false,
-                phase: Some(OccurrencePhase::Pending),
-                ..OccurrenceFilter::default()
-            })
-            .await?;
+        let pending = self.pending_occurrences(&occurrence.schedule_id).await?;
 
         let mut updated_pending = Vec::new();
         for pending_occurrence in pending {
@@ -2457,15 +2742,14 @@ impl ScheduleService {
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<Vec<Occurrence>, ScheduleDomainError> {
-        Ok(self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule_id.clone()),
-                include_terminal: false,
+        self.list_occurrences_matching(
+            schedule_id,
+            OccurrenceFilter {
                 phase: Some(OccurrencePhase::Pending),
-                ..OccurrenceFilter::default()
-            })
-            .await?)
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// The plan for `schedule` over pending occurrences its caller already
@@ -2545,13 +2829,14 @@ impl ScheduleService {
             Some(_) => return Ok(BTreeSet::new()),
         };
         let from_the_walk_start = self
-            .store
-            .list_occurrences(OccurrenceFilter {
-                schedule_id: Some(schedule.schedule_id.clone()),
-                include_terminal: true,
-                due_after_utc: Some(read_from_utc),
-                ..OccurrenceFilter::default()
-            })
+            .list_occurrences_matching(
+                &schedule.schedule_id,
+                OccurrenceFilter {
+                    include_terminal: true,
+                    due_after_utc: Some(read_from_utc),
+                    ..OccurrenceFilter::default()
+                },
+            )
             .await?;
         Ok(from_the_walk_start
             .into_iter()
@@ -2875,6 +3160,9 @@ mod tests {
 
     struct AtomicMutationProbeStore {
         inner: Arc<dyn ScheduleStore>,
+        rewrite_read: Option<fn(&mut [Occurrence])>,
+        substitute_schedule_id: Option<ScheduleId>,
+        schedule_reads: AtomicUsize,
         atomic_calls: AtomicUsize,
         standalone_schedule_commits: AtomicUsize,
         /// Every schedule a write handed this store, in order.
@@ -2885,6 +3173,9 @@ mod tests {
         fn new() -> Self {
             Self {
                 inner: Arc::new(MemoryScheduleStore::new()),
+                rewrite_read: None,
+                substitute_schedule_id: None,
+                schedule_reads: AtomicUsize::new(0),
                 atomic_calls: AtomicUsize::new(0),
                 standalone_schedule_commits: AtomicUsize::new(0),
                 written_schedules: std::sync::Mutex::new(Vec::new()),
@@ -2955,6 +3246,8 @@ mod tests {
             &self,
             schedule_id: &ScheduleId,
         ) -> Result<Option<Schedule>, ScheduleStoreError> {
+            self.schedule_reads.fetch_add(1, Ordering::SeqCst);
+            let schedule_id = self.substitute_schedule_id.as_ref().unwrap_or(schedule_id);
             self.inner.get_schedule(schedule_id).await
         }
 
@@ -3025,14 +3318,22 @@ mod tests {
             &self,
             occurrence_id: &OccurrenceId,
         ) -> Result<Option<Occurrence>, ScheduleStoreError> {
-            self.inner.get_occurrence(occurrence_id).await
+            let mut row = self.inner.get_occurrence(occurrence_id).await?;
+            if let Some(rewrite) = self.rewrite_read {
+                rewrite(row.as_mut_slice());
+            }
+            Ok(row)
         }
 
         async fn list_occurrences(
             &self,
             filter: OccurrenceFilter,
         ) -> Result<Vec<Occurrence>, ScheduleStoreError> {
-            self.inner.list_occurrences(filter).await
+            let mut rows = self.inner.list_occurrences(filter).await?;
+            if let Some(rewrite) = self.rewrite_read {
+                rewrite(&mut rows);
+            }
+            Ok(rows)
         }
 
         async fn list_receipts(
@@ -3221,6 +3522,226 @@ mod tests {
         assert!(!changed);
         assert_eq!(deleted.phase, SchedulePhase::Deleted);
         assert_eq!(written(), before);
+    }
+
+    fn changed_member_target() -> TargetBinding {
+        identity_create_request(
+            &MOB_MEMBER_FIXTURE_IDENTITY.replace("watcher", "planner"),
+            plain_prompt_action(),
+        )
+        .target
+    }
+
+    #[tokio::test]
+    async fn a_different_schedule_with_the_same_target_is_refused_without_writes_or_retries()
+    -> Result<(), ScheduleDomainError> {
+        let mut probe = AtomicMutationProbeStore::new();
+        let base = ScheduleService::new(Arc::clone(&probe.inner));
+        let request =
+            || identity_create_request(MOB_MEMBER_FIXTURE_IDENTITY, plain_prompt_action());
+        let selected = base.create(request()).await?;
+        let other = base.create(request()).await?;
+        assert_ne!(selected.schedule_id, other.schedule_id);
+        assert_eq!(selected.target, other.target);
+        assert_eq!(selected.config.labels, other.config.labels);
+
+        probe.substitute_schedule_id = Some(other.schedule_id.clone());
+        let probe = Arc::new(probe);
+        let service = ScheduleService::new(probe.clone());
+        for result in [
+            service.get(&selected.schedule_id).await,
+            service
+                .selected_by_target(&selected)
+                .pause_for_target()
+                .await
+                .map(|(schedule, _)| schedule),
+        ] {
+            assert!(matches!(
+                result,
+                Err(ScheduleDomainError::Store(ScheduleStoreError::Internal(_)))
+            ));
+        }
+        assert_eq!(probe.schedule_reads.load(Ordering::SeqCst), 2);
+        assert!(probe.written(&selected.schedule_id).is_empty());
+        assert!(probe.written(&other.schedule_id).is_empty());
+        assert_eq!(base.get(&selected.schedule_id).await?, selected);
+        assert_eq!(base.get(&other.schedule_id).await?, other);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_target_follow_rechecks_selection_but_tolerates_a_rename() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        let observed = service
+            .create(identity_create_request(
+                MOB_MEMBER_FIXTURE_IDENTITY,
+                plain_prompt_action(),
+            ))
+            .await
+            .expect("schedule");
+        let id = &observed.schedule_id;
+        service
+            .update(
+                id,
+                UpdateScheduleRequest {
+                    name: Some("new name".into()),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("rename");
+        let (paused, changed) = service
+            .selected_by_target(&observed)
+            .pause_for_target()
+            .await
+            .expect("pause");
+        assert!(changed);
+        assert!(paused.paused_for_target());
+        assert_eq!(paused.config.name.as_deref(), Some("new name"));
+        let moved = service
+            .update(
+                id,
+                UpdateScheduleRequest {
+                    target: Some(changed_member_target()),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("move to another member");
+        for attempt in [
+            service
+                .selected_by_target(&observed)
+                .pause_for_target()
+                .await
+                .map(|p| p.0),
+            service
+                .selected_by_target(&paused)
+                .resume_for_target()
+                .await
+                .map(|p| p.0),
+            service.selected_by_target(&paused).delete().await,
+        ] {
+            assert!(matches!(
+                attempt,
+                Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                    _
+                )))
+            ));
+        }
+        assert_eq!(service.get(id).await.expect("unchanged"), moved);
+        let ended = service
+            .selected_by_target(&moved)
+            .delete()
+            .await
+            .expect("fresh selection");
+        assert_eq!(ended.phase, SchedulePhase::Deleted);
+    }
+
+    #[tokio::test]
+    async fn selections_check_the_observed_labels_and_state_before_runner_writes() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        let created = service
+            .create(identity_create_request(
+                MOB_MEMBER_FIXTURE_IDENTITY,
+                plain_prompt_action(),
+            ))
+            .await
+            .expect("schedule");
+        let id = &created.schedule_id;
+        let paused = service.pause(id).await.expect("pause");
+        let by_target = service.selected_by_target(&paused);
+        let as_read = service.as_observed(&paused);
+        let changed = service
+            .update(
+                id,
+                UpdateScheduleRequest {
+                    labels: Some(std::collections::BTreeMap::from([(
+                        "kind".into(),
+                        "other".into(),
+                    )])),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("change labels");
+        let request = UpdateScheduleRequest {
+            name: Some("retimed".into()),
+            ..UpdateScheduleRequest::default()
+        };
+        for result in [
+            by_target.delete().await,
+            by_target.resume_for_target().await.map(|p| p.0),
+            as_read.resume().await,
+            as_read.update(request.clone()).await,
+            as_read.update_and_resume(request.clone()).await,
+            as_read.delete().await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                    _
+                )))
+            ));
+        }
+        assert_eq!(service.get(id).await.expect("unchanged"), changed);
+        let resumed = service
+            .as_observed(&changed)
+            .update_and_resume(request)
+            .await
+            .expect("fresh selection");
+        assert_eq!(resumed.phase, SchedulePhase::Active);
+        assert_eq!(resumed.config.name.as_deref(), Some("retimed"));
+    }
+
+    #[tokio::test]
+    async fn a_target_move_during_commit_stops_the_automatic_retry() {
+        let store = Arc::new(MemoryScheduleStore::new());
+        let service = &ScheduleService::new(store.clone());
+        let other = &ScheduleService::new(store);
+        let observed = service
+            .create(identity_create_request(
+                MOB_MEMBER_FIXTURE_IDENTITY,
+                plain_prompt_action(),
+            ))
+            .await
+            .expect("schedule");
+        let attempts = AtomicUsize::new(0);
+        // Interleave a second service between the first read and a real
+        // store commit. A retry must check the new target before writing.
+        let result = service
+            .act_on_the_schedule_as_it_is(
+                ScheduleSelection::ForTarget(&observed),
+                "pause for target",
+                AttemptReads::TheSchedule,
+                |read| {
+                    let first = attempts.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        if first {
+                            other
+                                .update(
+                                    &read.schedule.schedule_id,
+                                    UpdateScheduleRequest {
+                                        target: Some(changed_member_target()),
+                                        ..UpdateScheduleRequest::default()
+                                    },
+                                )
+                                .await?;
+                        }
+                        service.pause_for_target_once(read.schedule).await
+                    }
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                _
+            )))
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let current = service.get(&observed.schedule_id).await.expect("schedule");
+        assert_eq!(current.target, changed_member_target());
+        assert_eq!(current.phase, SchedulePhase::Active);
     }
 
     /// A resume for the target plans the schedule's occurrences, as a
@@ -3678,6 +4199,84 @@ mod tests {
             planning_horizon_days: Some(1),
             planning_horizon_occurrences: Some(planning_horizon_occurrences),
         }
+    }
+
+    #[tokio::test]
+    async fn a_store_cannot_choose_a_different_page_order_for_listing_or_refill()
+    -> Result<(), ScheduleDomainError> {
+        let probe = AtomicMutationProbeStore {
+            rewrite_read: Some(<[Occurrence]>::reverse),
+            ..AtomicMutationProbeStore::new()
+        };
+        let base = ScheduleService::new(Arc::clone(&probe.inner));
+        let id = base
+            .create(interval_request(
+                "ordered",
+                Utc::now() + Duration::hours(1),
+                60,
+                3,
+            ))
+            .await?
+            .schedule_id;
+        assert_eq!(base.list_occurrences(&id).await?.len(), 3);
+        let service = ScheduleService::new(Arc::new(probe));
+        for result in [
+            service.list_occurrences(&id).await.map(|_| ()),
+            service.plan_refill_from_store(&id).await.map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(ScheduleDomainError::Store(
+                ScheduleStoreError::Internal(ref reason)
+            )) if reason.contains("invalid page order")),
+                "{result:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_matching_store_row_cannot_rewrite_the_occurrence_index()
+    -> Result<(), ScheduleDomainError> {
+        let probe = AtomicMutationProbeStore::new();
+        let base = ScheduleService::new(Arc::clone(&probe.inner));
+        let id = base
+            .create(interval_request(
+                "projection",
+                Utc::now() + Duration::hours(1),
+                60,
+                3,
+            ))
+            .await?
+            .schedule_id;
+        let key = base.list_occurrences(&id).await?[0].occurrence_id.clone();
+        let changes: [fn(&mut [Occurrence]); 7] = [
+            |rows| rows[0].phase = OccurrencePhase::Completed,
+            |rows| rows[0].due_at_utc += Duration::milliseconds(1),
+            |rows| rows[0].lease_expires_at_utc = Some(rows[0].due_at_utc),
+            |rows| rows[0].occurrence_ordinal.0 += 1,
+            |rows| rows[0].schedule_revision.0 += 1,
+            |rows| rows[0].occurrence_id = OccurrenceId::new(),
+            |rows| rows[0].schedule_id = ScheduleId::new(),
+        ];
+        for change in changes {
+            let service = ScheduleService::new(Arc::new(AtomicMutationProbeStore {
+                inner: Arc::clone(&probe.inner),
+                rewrite_read: Some(change),
+                ..AtomicMutationProbeStore::new()
+            }));
+            for result in [
+                service.list_occurrences(&id).await.map(|_| ()),
+                service.get_schedule_occurrence(&id, &key).await.map(|_| ()),
+            ] {
+                assert!(
+                    matches!(result, Err(ScheduleDomainError::Store(
+                        ScheduleStoreError::Internal(ref reason)
+                    )) if reason.contains("projection does not match machine_state")),
+                    "{result:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     fn planned_due_times(planned: &PlannedScheduleOccurrences) -> Vec<chrono::DateTime<Utc>> {
@@ -5207,6 +5806,349 @@ mod tests {
         };
 
         assert_eq!(spec.model, "claude-sonnet-4-6");
+    }
+
+    /// A target that creates a session from `write`'s create spec.
+    fn session_created_from(write: impl FnOnce(&mut SessionMaterializationSpec)) -> TargetBinding {
+        let mut target = materialize_on_demand_target("scheduled prompt");
+        if let TargetBinding::Session(binding) = &mut target
+            && let SessionTargetBinding::MaterializeOnDemandSession { create, .. } =
+                binding.as_mut()
+        {
+            write(create);
+        }
+        target
+    }
+
+    /// A LABEL THE HOST KEEPS IS NO MEMBER OF A CREATE SPEC. A service whose
+    /// host kept a session label takes no create and no update whose create
+    /// spec carries it, as a label or as a label of the peer metadata, in
+    /// any letter case: the write is refused as an invalid schedule that
+    /// names the key as the spec writes it, and nothing is stored or
+    /// changed. Another label is taken, and a service whose host kept none
+    /// takes the same spec.
+    #[tokio::test]
+    async fn a_service_takes_no_create_spec_with_a_label_its_host_keeps() {
+        let with_target = |name: &str, target: TargetBinding| {
+            let mut request = interval_request(name, Utc::now(), 3600, 1);
+            request.target = target;
+            request
+        };
+        let specs: [(&str, fn(&mut SessionMaterializationSpec)); 3] = [
+            ("desk.owner", |spec| {
+                spec.labels.insert("desk.owner".into(), "someone".into());
+            }),
+            ("Desk.Owner", |spec| {
+                spec.labels.insert("Desk.Owner".into(), "someone".into());
+            }),
+            ("desk.owner", |spec| {
+                spec.peer_meta =
+                    Some(meerkat_core::PeerMeta::default().with_label("desk.owner", "someone"));
+            }),
+        ];
+
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        service.reserve_session_label("Desk.Owner");
+        assert_eq!(
+            service.reserved_session_labels(),
+            vec!["desk.owner".to_string()]
+        );
+        let own = service
+            .create(with_target(
+                "another-label",
+                session_created_from(|spec| {
+                    spec.labels.insert("team".into(), "reports".into());
+                }),
+            ))
+            .await
+            .expect("another label is taken");
+
+        for (key, write) in specs {
+            let refused = service
+                .create(with_target("kept-label", session_created_from(write)))
+                .await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains(key)
+                ),
+                "a create that carries {key} is refused naming it: {refused:?}"
+            );
+            let refused = service
+                .update(
+                    &own.schedule_id,
+                    UpdateScheduleRequest {
+                        target: Some(session_created_from(write)),
+                        ..UpdateScheduleRequest::default()
+                    },
+                )
+                .await;
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains(key)
+                ),
+                "an update that carries {key} is refused naming it: {refused:?}"
+            );
+        }
+        assert_eq!(
+            service.list().await.expect("list"),
+            vec![own],
+            "nothing is stored and nothing is changed"
+        );
+
+        let keeps_none = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        for (index, (key, write)) in specs.into_iter().enumerate() {
+            let taken = keeps_none
+                .create(with_target(
+                    &format!("kept-by-no-host-{index}"),
+                    session_created_from(write),
+                ))
+                .await;
+            assert!(
+                taken.is_ok(),
+                "a host that kept no label takes {key}: {taken:?}"
+            );
+        }
+    }
+
+    /// A REALM IN A CREATE SPEC IS THE SCHEDULE'S OWN OR NONE, AT THE WRITE.
+    /// A service takes no create and no update whose create spec names a
+    /// realm that is not the realm the service stands in: the write is
+    /// refused as an invalid schedule that names the member, and nothing is
+    /// stored or changed, so no schedule is stored whose fire could never
+    /// build its session. A spec that names that realm, and one that names
+    /// none, are taken. Where the service states no realm, a spec that names
+    /// none is taken and one that names any realm is refused.
+    #[tokio::test]
+    async fn a_service_takes_no_create_spec_that_names_a_realm_other_than_its_own() {
+        let realm = |slug: &str| meerkat_core::RealmId::parse(slug).expect("realm id");
+        let request = |name: &str, named: Option<&str>| {
+            let mut request = interval_request(name, Utc::now(), 3600, 1);
+            request.target = session_created_from(|spec| {
+                spec.realm_id = named.map(str::to_string);
+            });
+            request
+        };
+        let names_the_member = |answer: &Result<Schedule, ScheduleDomainError>| {
+            matches!(
+                answer,
+                Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains("realm_id")
+            )
+        };
+        for (case, stated, named, taken) in [
+            ("none named, a realm stated", Some("home"), None, true),
+            (
+                "the service's own realm named",
+                Some("home"),
+                Some("home"),
+                true,
+            ),
+            ("another realm named", Some("home"), Some("another"), false),
+            ("none named, none stated", None, None, true),
+            ("a realm named, none stated", None, Some("home"), false),
+        ] {
+            let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+            service.stand_in_realm(stated.map(realm));
+            let own = service
+                .create(request("names-no-realm", None))
+                .await
+                .expect("a spec that names no realm is taken");
+
+            let created = service.create(request("names-a-realm", named)).await;
+            let updated = service
+                .update(
+                    &own.schedule_id,
+                    UpdateScheduleRequest {
+                        target: Some(request("names-a-realm", named).target),
+                        ..UpdateScheduleRequest::default()
+                    },
+                )
+                .await;
+            if taken {
+                assert!(created.is_ok(), "{case}: a create is taken: {created:?}");
+                assert!(updated.is_ok(), "{case}: an update is taken: {updated:?}");
+            } else {
+                assert!(
+                    names_the_member(&created),
+                    "{case}: a create is refused naming the member: {created:?}"
+                );
+                assert!(
+                    names_the_member(&updated),
+                    "{case}: an update is refused naming the member: {updated:?}"
+                );
+                assert_eq!(
+                    service.list().await.expect("list"),
+                    vec![own],
+                    "{case}: nothing is stored and nothing is changed"
+                );
+            }
+        }
+    }
+
+    /// THE THIRD WRITE DOOR. An update that also resumes the schedule
+    /// ([`ScheduleService::update_and_resume`]) is held to the rule a create
+    /// and an update are held to: a target whose create spec names a realm
+    /// that is not the realm the service stands in is refused as an invalid
+    /// schedule that names the member, and the paused schedule is left as
+    /// it was, still paused. A target that names that realm, or none, is
+    /// taken, and the schedule runs again.
+    #[tokio::test]
+    async fn an_update_and_resume_takes_no_create_spec_that_names_a_realm_other_than_its_own() {
+        let naming = |named: Option<&str>| UpdateScheduleRequest {
+            target: Some(session_created_from(|spec| {
+                spec.realm_id = named.map(str::to_string);
+            })),
+            ..UpdateScheduleRequest::default()
+        };
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        service.stand_in_realm(Some(
+            meerkat_core::RealmId::parse("home").expect("realm id"),
+        ));
+        let mut request = interval_request("paused", Utc::now(), 3600, 1);
+        request.target = session_created_from(|_| {});
+        let created = service.create(request).await.expect("create");
+        let paused = service.pause(&created.schedule_id).await.expect("pause");
+
+        let refused = service
+            .update_and_resume(&created.schedule_id, naming(Some("another")))
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains("realm_id")
+            ),
+            "another realm named: refused naming the member: {refused:?}"
+        );
+        assert_eq!(
+            service.get(&created.schedule_id).await.expect("get"),
+            paused,
+            "the schedule is left as it was, still paused"
+        );
+
+        for named in [Some("home"), None] {
+            let resumed = service
+                .update_and_resume(&created.schedule_id, naming(named))
+                .await;
+            assert!(
+                matches!(&resumed, Ok(schedule) if schedule.phase == SchedulePhase::Active),
+                "{named:?} named: taken, and the schedule runs again: {resumed:?}"
+            );
+            service.pause(&created.schedule_id).await.expect("pause");
+        }
+    }
+
+    /// A SCHEDULE STORED BEFORE THE RULE STAYS ITS OWNER'S TO READ, REPAIR
+    /// AND DELETE. A schedule whose create spec names a realm that is not
+    /// the realm the service stands in was taken by an earlier release
+    /// (here it is written through a service over the same store that stood
+    /// in that realm). The rule at the write changes nothing of it: the
+    /// service reads it and lists it with its spec as stored, lists its
+    /// occurrences, pauses and resumes it, takes an update that writes no
+    /// target, and deletes it. Only a write that would store such a spec
+    /// again is refused, and the update that repairs the schedule, its
+    /// target again naming no realm, is taken.
+    #[tokio::test]
+    async fn a_schedule_stored_with_another_realm_is_still_read_repaired_and_deleted() {
+        let realm = |slug: &str| meerkat_core::RealmId::parse(slug).expect("realm id");
+        let naming = |named: Option<&str>| {
+            session_created_from(|spec| {
+                spec.realm_id = named.map(str::to_string);
+            })
+        };
+        let stored_naming_another = |name: &str| {
+            let mut request = interval_request(name, Utc::now(), 3600, 1);
+            request.target = naming(Some("another"));
+            request
+        };
+        let store: Arc<dyn ScheduleStore> = Arc::new(MemoryScheduleStore::new());
+        let earlier = ScheduleService::new(Arc::clone(&store));
+        earlier.stand_in_realm(Some(realm("another")));
+        let kept = earlier
+            .create(stored_naming_another("kept"))
+            .await
+            .expect("stored through the earlier service");
+        let dropped = earlier
+            .create(stored_naming_another("dropped"))
+            .await
+            .expect("stored through the earlier service");
+
+        let service = ScheduleService::new(store);
+        service.stand_in_realm(Some(realm("home")));
+        assert_eq!(
+            service.get(&kept.schedule_id).await.expect("get"),
+            kept,
+            "the schedule reads with its spec as stored"
+        );
+        let listed = service.list().await.expect("list");
+        assert!(
+            listed.len() == 2 && listed.contains(&kept) && listed.contains(&dropped),
+            "both are listed as stored: {listed:?}"
+        );
+        assert!(
+            !service
+                .list_occurrences(&kept.schedule_id)
+                .await
+                .expect("occurrences")
+                .is_empty(),
+            "its occurrences are read"
+        );
+        service.pause(&kept.schedule_id).await.expect("pause");
+        service.resume(&kept.schedule_id).await.expect("resume");
+        let renamed = service
+            .update(
+                &kept.schedule_id,
+                UpdateScheduleRequest {
+                    name: Some("renamed".into()),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("an update that writes no target is taken");
+        assert_eq!(
+            renamed.target, kept.target,
+            "and leaves the stored spec as it was"
+        );
+
+        let again = service
+            .update(
+                &kept.schedule_id,
+                UpdateScheduleRequest {
+                    target: Some(naming(Some("another"))),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(
+                &again,
+                Err(ScheduleDomainError::InvalidSchedule(text)) if text.contains("realm_id")
+            ),
+            "writing the same spec again is refused: {again:?}"
+        );
+        let repaired = service
+            .update(
+                &kept.schedule_id,
+                UpdateScheduleRequest {
+                    target: Some(naming(None)),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("the target written again, naming no realm, is taken");
+        assert_eq!(
+            repaired
+                .target
+                .session_creation_spec()
+                .and_then(|create| create.realm_id.clone()),
+            None,
+            "the repaired schedule names no realm"
+        );
+
+        service
+            .delete(&dropped.schedule_id)
+            .await
+            .expect("the schedule is deleted");
     }
 
     /// A create-time identity judgement a test fixes.

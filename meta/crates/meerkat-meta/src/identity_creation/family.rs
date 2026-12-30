@@ -83,8 +83,8 @@ pub struct AgentSpec {
     /// Its first message: its first turn, run once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_message: Option<ContentInput>,
-    /// The agents it can message, by name: agents of the mob, or other
-    /// agents of the same create. Nothing else is wired to it.
+    /// Explicit peers by name, in this mob or in the same create. Applicable
+    /// profile and orchestrator wiring rules can add other connections.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<String>,
     /// Who reaches it: `addressable`, which an absent member means, or
@@ -101,6 +101,9 @@ pub struct AgentSpec {
     /// agent a request created holds them in its record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_overrides: Option<ToolOverridesRequest>,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
 }
 
 impl AgentSpec {
@@ -118,6 +121,7 @@ impl AgentSpec {
             addressability: None,
             runtime_mode_override: None,
             tool_overrides: None,
+            presentation_group: None,
         }
     }
 
@@ -152,6 +156,7 @@ impl AgentSpec {
         });
         spec.peers = self.peers.clone();
         spec.tool_overrides = self.tool_overrides.clone();
+        spec.presentation_group = self.presentation_group.clone();
         Ok(spec)
     }
 }
@@ -238,6 +243,16 @@ pub struct AgentSet {
     /// The profile: the agent moves to it, on the same conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// Select one model from the choices offered for this agent's profile.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::model_choice::present_model"
+    )]
+    pub model: Option<super::AgentModelChoice>,
+    /// Remove the model override and follow the profile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_model: bool,
     /// Who reaches it: `addressable` or `internal_only`, as on a create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addressability: Option<AgentAddressability>,
@@ -253,6 +268,12 @@ pub struct AgentSet {
     /// save revokes no grant already issued and stops no call in flight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_overrides: Option<ToolOverridesRequest>,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
+    /// Remove the presentation choice without changing any agent labels.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_presentation_group: bool,
 }
 
 /// An update of one agent, as every surface writes it.
@@ -321,9 +342,13 @@ impl UpdateAgent {
             labels,
             labels_remove,
             profile,
+            model,
+            clear_model,
             addressability,
             runtime_mode_override,
             tool_overrides,
+            presentation_group,
+            clear_presentation_group,
         } = &self.set;
         let display_name = display_name
             .as_deref()
@@ -379,6 +404,7 @@ impl UpdateAgent {
             expected_spec_digest: self.expected_spec_digest.clone(),
             set: UpdateSetSpec {
                 profile: profile.as_deref().map(ProfileName::from),
+                model: super::AgentModelChange::requested(model.as_ref(), *clear_model)?,
                 addressability: *addressability,
                 runtime_mode_override: *runtime_mode_override,
                 display_name,
@@ -389,6 +415,8 @@ impl UpdateAgent {
                 peers_add: self.peers_add.clone(),
                 peers_remove: self.peers_remove.clone(),
                 tool_overrides: tool_overrides.clone(),
+                presentation_group: presentation_group.clone(),
+                clear_presentation_group: *clear_presentation_group,
                 labels_removed_only: labels.is_none() && !labels_remove.is_empty(),
             },
         })
@@ -504,6 +532,9 @@ impl OperationRef {
 pub enum IdentityChangeSpec {
     /// Create 1 to 256 agents, all or nothing.
     Create(CreateAgents),
+    /// Create with explicit model choices. A family that does not support
+    /// selection must not interpret this as an ordinary create.
+    CreateWithModels(super::CreateWithModels),
     /// Update one agent.
     Update(UpdateAgent),
     /// Archive one agent.
@@ -517,12 +548,32 @@ pub enum IdentityChangeSpec {
     Adopt(AgentRef),
 }
 
+impl From<super::CreateWithModels> for IdentityChangeSpec {
+    fn from(request: super::CreateWithModels) -> Self {
+        if request.has_selection() {
+            Self::CreateWithModels(request)
+        } else {
+            Self::Create(request.create)
+        }
+    }
+}
+
 impl IdentityChangeSpec {
+    /// The ordinary create inputs used by the family and the surface's
+    /// access checks, whether or not a model was selected.
+    pub(crate) fn create_agents(&self) -> Option<&CreateAgents> {
+        match self {
+            Self::Create(create)
+            | Self::CreateWithModels(super::CreateWithModels { create, .. }) => Some(create),
+            _ => None,
+        }
+    }
+
     /// The change's stable token: `create`, `update`, `archive`,
     /// `unarchive`, `remove` or `adopt`.
     pub fn token(&self) -> &'static str {
         match self {
-            Self::Create(_) => "create",
+            Self::Create(_) | Self::CreateWithModels(_) => "create",
             Self::Update(_) => "update",
             Self::Archive(_) => "archive",
             Self::Unarchive(_) => "unarchive",
@@ -534,7 +585,10 @@ impl IdentityChangeSpec {
     /// The caller's id of the request, when it gave one.
     pub fn request_id(&self) -> Option<&str> {
         match self {
-            Self::Create(create) => create.request_id.as_deref(),
+            Self::Create(create)
+            | Self::CreateWithModels(super::CreateWithModels { create, .. }) => {
+                create.request_id.as_deref()
+            }
             Self::Update(update) => update.request_id.as_deref(),
             Self::Archive(agent)
             | Self::Unarchive(agent)
@@ -546,7 +600,8 @@ impl IdentityChangeSpec {
     /// What the host plane adds to the request.
     pub fn envelope(&self) -> RequestEnvelope {
         match self {
-            Self::Create(create) => create.envelope(),
+            Self::Create(create)
+            | Self::CreateWithModels(super::CreateWithModels { create, .. }) => create.envelope(),
             Self::Update(update) => update.envelope(),
             Self::Archive(agent)
             | Self::Unarchive(agent)
@@ -603,6 +658,12 @@ impl IdentityChangeCall {
             change,
             tools_by_surface: tools,
         }
+    }
+
+    /// A host create with an optional model per agent. Like every other
+    /// change, the family judges the request before it can be committed.
+    pub fn create_with_models(operation_id: OperationId, request: super::CreateWithModels) -> Self {
+        Self::from_surface(operation_id, request.into(), ToolsBySurface::Left)
     }
 }
 
@@ -845,6 +906,9 @@ pub struct AgentSummary {
     /// Its display name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
     /// Its profile, which gives its model, tools and skills.
     pub profile: String,
     /// The digest of its spec: Core's digest of the spec in its row form,
@@ -903,6 +967,7 @@ impl AgentSummary {
         Self {
             name: name.into(),
             display_name: None,
+            presentation_group: None,
             profile: profile.into(),
             spec_digest,
             spec_revision: None,
@@ -1030,6 +1095,11 @@ pub struct AgentRecord {
     /// against does not, so a change of them alone is not seen there.
     #[serde(skip_serializing_if = "AgentToolOverrides::is_inherit")]
     pub tool_overrides: AgentToolOverrides,
+    /// Core's record of a release still owed after a model or tool edit.
+    /// False means no release is owed, with no assertion about what is running.
+    /// Omitted for a family or agent without a store-owned row.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_release_owed: Option<bool>,
 }
 
 impl AgentRecord {
@@ -1043,6 +1113,7 @@ impl AgentRecord {
             labels: BTreeMap::new(),
             peers: Vec::new(),
             tool_overrides: AgentToolOverrides::default(),
+            build_release_owed: None,
         }
     }
 }
@@ -1063,6 +1134,10 @@ pub enum OperationState {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct DirectoryPage {
+    /// Who the caller is for the host's rules: what a rule's `requester`
+    /// selects the caller by. `None` from a family that does not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requester: Option<DirectoryRequester>,
     /// The mob's profiles, each with whether the caller may create an agent
     /// of it.
     pub profiles: Vec<DirectoryProfile>,
@@ -1083,6 +1158,12 @@ pub struct DirectoryProfile {
     /// entry: `verdict`, with `lines` or `reason` beside it.
     #[serde(flatten)]
     pub verdict: DirectoryVerdict,
+    /// Why the caller may not create an agent of it, on an entry whose
+    /// verdict is `not_allowed`: written flat beside the verdict, as
+    /// `cause`. `None` on every other entry, and from a family that does
+    /// not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<DirectoryCause>,
 }
 
 impl DirectoryProfile {
@@ -1092,6 +1173,17 @@ impl DirectoryProfile {
         Self {
             profile: profile.into(),
             verdict,
+            cause: None,
+        }
+    }
+
+    /// The profile `profile`, of which the host's rules refuse the caller
+    /// a new agent for `cause`.
+    pub fn not_allowed(profile: impl Into<String>, cause: DirectoryCause) -> Self {
+        Self {
+            profile: profile.into(),
+            verdict: DirectoryVerdict::NotAllowed { reason: None },
+            cause: Some(cause),
         }
     }
 }
@@ -1139,7 +1231,8 @@ impl DirectoryPeer {
 /// What the host's rules give one entry of the directory. An entry
 /// writes it flat: `"verdict": "allowed"`, `"verdict": "needs_decision"`
 /// with `lines`, or `"verdict": "not_allowed"` with `reason` when the
-/// host's rule gives one.
+/// host's rule gives one. A profile's entry that is not allowed says why
+/// beside it, as `cause` ([`DirectoryCause`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -1157,6 +1250,51 @@ pub enum DirectoryVerdict {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+}
+
+/// Why the host's rules refuse the caller a new agent of a profile: the
+/// `cause` of a profile's entry whose verdict is `not_allowed`. It says
+/// which part of the rules answered for an unlisted name without authority
+/// labels. It names no rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum DirectoryCause {
+    /// No rule covers this caller and profile for a create with an unlisted
+    /// name and no authority labels, so the default denies that request.
+    NoRule,
+    /// A rule that governs the create for this caller denies it.
+    RuleDenies,
+    /// A rule or the default requires a person for this create, but the
+    /// policy cannot identify one for this caller.
+    ApprovalUnavailable,
+    /// The launch gives no identity creation policy, or a disabled one: no
+    /// agent is created at run time, whoever asks.
+    NoPolicy,
+}
+
+/// Who the caller of a directory read is for the host's rules: the kind a
+/// rule's `requester` selects by and, for the host, its surface. It names
+/// neither the agent nor the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct DirectoryRequester {
+    /// The caller's kind.
+    pub kind: RequesterKind,
+    /// The host's surface (`rpc` for the stdio gateway's host, `console`
+    /// for the Console); `None` for an agent and for a person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+}
+
+impl DirectoryRequester {
+    /// `requester` as a directory page names it.
+    pub fn of(requester: &Requester) -> Self {
+        Self {
+            kind: requester.kind(),
+            surface: requester.surface().map(str::to_owned),
+        }
+    }
 }
 
 /// The plan of a change: the outcome and the rendering it would get.
@@ -1315,7 +1453,13 @@ pub trait IdentityFamily: Send + Sync {
     ) -> IdentityOutcome;
 
     /// Withdraw a change whose decision is still held. Refused
-    /// `decision_not_found` when none is held for the operation.
+    /// `decision_not_found` when none is held for the operation, and for an
+    /// operation that is another requester's, whatever became of its
+    /// decision: a requester that is not the host's operator withdraws a
+    /// change whose operation is its own and is told nothing of another's,
+    /// so a family asks whose the operation is, by its id, before it reads
+    /// anything of its decision. A person a host named as the proposer of
+    /// its change is not that operation's requester.
     async fn withdraw(
         &self,
         mob: &MobHandle,
@@ -1347,6 +1491,47 @@ pub trait IdentityFamily: Send + Sync {
         IdentityOutcome::refused(IdentityRefusalKind::Unsupported {
             feature: "the settle of an agent's preparation".to_owned(),
         })
+    }
+
+    /// Read one agent with its configured model. The default retains the
+    /// family's existing read without claiming any model facts.
+    async fn get_with_model(
+        &self,
+        mob: &MobHandle,
+        requester: &ChangeRequester,
+        request: GetAgent,
+    ) -> Result<super::AgentWithModel, IdentityRefusal> {
+        match self
+            .read(mob, requester, IdentityRead::Get(request))
+            .await?
+        {
+            IdentityReadAnswer::Get(record) => Ok(super::AgentWithModel {
+                record,
+                selection: None,
+            }),
+            _ => Err(IdentityRefusal::new(IdentityRefusalKind::Unsupported {
+                feature: "reading this agent's record".to_owned(),
+            })),
+        }
+    }
+
+    /// Read the ordinary directory and the choices this caller may make.
+    /// The default offers no choices beyond the original family contract.
+    async fn directory_with_models(
+        &self,
+        mob: &MobHandle,
+        requester: &ChangeRequester,
+        request: ReadDirectory,
+    ) -> Result<super::DirectoryWithModels, IdentityRefusal> {
+        match self
+            .read(mob, requester, IdentityRead::Directory(request))
+            .await?
+        {
+            IdentityReadAnswer::Directory(page) => Ok(page.into()),
+            _ => Err(IdentityRefusal::new(IdentityRefusalKind::Unsupported {
+                feature: "reading the agent directory".to_owned(),
+            })),
+        }
     }
 
     /// One read. It never wakes an agent.

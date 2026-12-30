@@ -12,6 +12,8 @@ The RPC surface is fully runtime-backed:
 - `session/external_event` queues runtime-backed external work
 - committed success is not rewritten to cancellation
 
+**Example** · [Connect a TypeScript IDE client over stdio](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/023-rpc-ide-integration-ts) and inspect the server’s capabilities.
+
 ## Getting started
 
 <Steps>
@@ -140,7 +142,7 @@ of this full catalog.
 | `meta/jobs/complete` | Host jobs | `MetaJobCompleteParams` | `MetaJobMutationResult` | Commit successful terminality under exact attempt/fence authority |
 | `meta/jobs/fail` | Host jobs | `MetaJobFailParams` | `MetaJobMutationResult` | Commit failed terminality under exact attempt/fence authority |
 | `meta/jobs/cancel_ack` | Host jobs | `MetaJobCancelAckParams` | `MetaJobMutationResult` | Acknowledge cancellation under exact attempt/fence authority |
-| `session/create` | Session | `CreateSessionParams` | `WireRunResult \| DeferredCreateResult` | Create session and run first turn |
+| `session/create` | Session | `CreateSessionParams` | `WireRunAnswer \| DeferredCreateResult` | Create session and run first turn |
 | `session/list` | Session | `ListSessionsParams` | `ListSessionsResult` | List active sessions |
 | `session/read` | Session | `ReadSessionParams` | `WireSessionInfo` | Get session state |
 | `session/history` | Session | `ReadSessionHistoryParams` | `WireSessionHistory` | Get committed session transcript messages |
@@ -187,7 +189,7 @@ of this full catalog.
 | `session/input_status` | Session | `SessionInputStateParams` | `SessionInputStateResult` | Read an input's stored runtime state (terminal outcome, run association) by input id or idempotency key |
 | `session/recall_input` | Session | `RecallInputParams` | `RecallInputResult` | Withdraw one input only while it is still queued; a run that has taken it is never interrupted (from 0.9.15) |
 | `session/compact` | Session | `CompactSessionParams` | `CompactSessionResult` | Ask a live session's next compaction check to compact, without a rebuild |
-| `turn/start` | Turn | `StartTurnParams` | `WireRunResult` | Start a new turn on existing session |
+| `turn/start` | Turn | `StartTurnParams` | `WireRunAnswer` | Start a new turn on existing session |
 | `turn/interrupt` | Turn | `InterruptParams` | `InterruptResult` | Cancel in-flight turn |
 | `turn/stop_run` | Turn | `StopRunParams` | `StopRunResult` | Stop one exact run and terminalize every contributor bound to it |
 | `live/open` | Live | `LiveOpenParams` | `LiveOpenResult` | Open a live channel; optionally bound its serialized seed messages |
@@ -298,6 +300,8 @@ of this full catalog.
 | `workgraph/waits` | WorkGraph | `WorkWaitStatusRequest` | `WorkWaitStatusPage` | Read how waits and their wakes stand (workgraph feature) |
 | `workgraph/orders/get` | WorkGraph | `WorkOrderIdParams` | `WorkOrderRead` | Read one work order of the party the host bound (workgraph feature) |
 | `workgraph/orders/list` | WorkGraph | `WorkOrderFilter` | `WorkOrdersResult` | List the work orders of the party the host bound (workgraph feature) |
+| `workgraph/register/cite` | WorkGraph | `WorkRegisterCiteParams` | `WorkRegisterCitation` | Verify the current operator instruction behind a ruling (workgraph feature) |
+| `workgraph/register/input` | WorkGraph | `WorkRegisterInputParams` | `WorkRegisterOutcome` | Submit one keyed register input on a host-authorized connection (workgraph feature) |
 | `workgraph/register/read` | WorkGraph | `WorkRegisterReadParams` | `WorkRegisterReadback` | Read one responsibility of the register as the party the host bound (workgraph feature) |
 | `comms/send` | Comms | `CommsSendParams` | `CommsSendResult` | Dispatch a comms command to a session |
 | `comms/peers` | Comms | `CommsPeersParams` | `CommsPeersResult` | List discoverable peers (comms feature) |
@@ -348,6 +352,24 @@ profile; the MCP profile tools take `MobProfileInput` and `auth_binding`, and
 refuse the other three. An update through either replaces the stored profile
 whole, so it removes from a profile a host stored every one of these fields
 that the update does not send.
+
+A profile's tool config may state `placed_work_orders`, a boolean that is
+left out when it is false, in three places: a profile of the definition sent
+to `mob/create`, the profile sent to `mob/profile/create` or
+`mob/profile/update`, and the `override_profile` of a `mob/spawn`.
+`mob/create` stores it with the definition and the profile methods store it
+with the realm profile; a profile read back shows the key only where it is
+set. It gives the members of that profile that are placed on another host
+the four work order tools, and each placed spawn reads it from the profile
+its role names, a realm profile as the realm holds it at that spawn:
+`mob/profile/update` changes what the next placed member of such a role is
+given, and a spawn's `override_profile` carries the key and gives nothing.
+What else the tools need, on the member host and on the mob, is in
+[Work order tools for a placed member](/guides/mobs#work-order-tools-for-a-placed-member).
+A server of an earlier release refuses the key in a definition and in a
+spawn's profile, as it refuses every member it does not know there, and its
+`mob/profile/create` and `mob/profile/update` do not keep it. The key
+matters on a host that places members; this server places none.
 
 <Note>
 Every `Schedule` result is one flattened public object. Configuration fields
@@ -460,10 +482,37 @@ Standard JSON-RPC 2.0 with `"jsonrpc": "2.0"` on every message. Three message ty
   ```
 </Accordion>
 
+### Outbound limits
+
+In 0.9.26, all connections in a server process share one outbound budget:
+256 messages and 256 MiB of charged memory. Responses, data notifications
+and callback requests count until the server writes or discards them. The
+server charges four times the estimated wire size, with a minimum charge of
+256 KiB per message. The maximum message size is 32 MiB, or 8 MiB for a
+data notification.
+
+With [#3872](https://github.com/lukacf/meerkat/pull/3872), merged after
+0.9.26, each connection also has its own limit of 128 messages and
+128 MiB of charged memory. These count against the process budget, not in
+addition to it. The per-connection limit does not apply in 0.9.26.
+
+If either limit is reached, a result can return a budget error and a data
+notification can be dropped. Keep reading while requests are in flight.
+Bounded control errors and stream termination notices have separate capacity.
+
+With this change, the stock server applies both budgets automatically.
+Rust hosts that build
+their own router should create one `CallbackRoute` per connection. Pass the
+same route to `NotificationSink::for_callback_route` when constructing the
+sink, to `MethodRouter::with_callback_route` and to
+`CallbackToolDispatcher::from_route`. A separately constructed sink or a
+route rebuilt from channel parts has its own connection budget. Cloning a
+route or sink preserves its budget.
+
 ## Request cancellation
 
 <Warning>
-Known issue, noted 2026-11-13: in Meerkat 0.8.0 through 0.9.14, cancelling a request that is still waiting behind another turn can permanently destroy
+Fixed in 0.9.15; upgrading does not restore lost mobs. In Meerkat 0.8.0 through 0.9.14, cancelling a request that is still waiting behind another turn can permanently destroy
 the mobs of the session it was queued for. See
 the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14)
 for the affected releases, the cases and what to do.
@@ -677,9 +726,9 @@ Handshake. Returns server capabilities.
   "result": {
     "server_info": {
       "name": "meerkat-rpc",
-      "version": "0.9.21"
+      "version": "0.9.41"
     },
-    "contract_version": "0.9.21",
+    "contract_version": "0.9.41",
     "methods": [
       "initialize", "initialized",
       "session/create", "session/list", "session/read",
@@ -718,6 +767,18 @@ names, use `artifacts/schemas/rpc-methods.json`.
 ### session/create
 
 Create a new session and run the first turn. Set `initial_turn` to `"deferred"` to return a pending `session_id` without running the first turn; that returned `session_id` is valid for the first `turn/start`, including sessions created with inline `external_tools`.
+
+**Before running the full request**, configure access to the selected
+model. The two skills are examples, not built-ins. If you don’t need
+skills, omit both `preload_skills` and `skill_refs` from `params` and
+remove the comma after `provider_params`.
+
+To use skills, call `skills/list` on a server that advertises it. Choose
+entries with `is_active: true` whose required capabilities the session
+provides. For example, this request disables built-ins, so avoid skills
+that require `builtins`. Copy `source_uuid` and `skill_name` together
+from `key`, replacing the pair in **each** array. Keep `"kind": "structured"`
+only in `skill_refs`. If a first-turn reference can’t resolve, the turn fails.
 
 <CodeGroup>
 ```json Request (minimal)
@@ -800,6 +861,18 @@ During execution, `session/event` notifications are emitted (see
   The user prompt as a string or typed content-block array, for example
   `[{"type":"text","text":"Hello"}]`. Media support depends on the selected
   model/provider; see [model capabilities](/reference/capability-matrix).
+</ParamField>
+
+<ParamField body="preload_skills" type="object[] | null">
+  Skill keys to preload into the session’s system prompt. A missing preload
+  can leave the session running without that skill. See
+  [preload failures](/guides/skills#a-preloaded-skill-that-does-not-resolve).
+</ParamField>
+
+<ParamField body="skill_refs" type="object[] | null">
+  Structured skill references for the first turn. Use `kind: "structured"`
+  with each skill’s source UUID and name. Omit this field to request no
+  additional skills for that turn.
 </ParamField>
 
 <ParamField body="injected_context" type="ContentInput[] | null" default="null">
@@ -968,11 +1041,26 @@ During execution, `session/event` notifications are emitted (see
   Schema compatibility warnings. Omitted when absent.
 </ResponseField>
 
+<ResponseField name="skill_resolution_failures" type="WireSkillResolutionFailure[] (optional)">
+  Since 0.9.23. The preloaded skills the session's build left out, each with
+  the `skill_key` that was asked for and the typed `reason` it did not
+  resolve. The session was created without them and the run went on. Written
+  only on the answers of the first turn after a build that ends with a run
+  result, only to a request that sent `"session_events": false`, and only
+  when the build left a skill out; a request that takes its events reads the
+  same from the `skill_resolution_failed` event. See
+  [A preloaded skill that does not resolve](/guides/skills#a-preloaded-skill-that-does-not-resolve).
+</ResponseField>
+
 A successful run result can retain committed `text` even when post-turn
 structured-output extraction fails. Inspect `structured_output` together with
 `extraction_error`; absence of structured output does not prove extraction was
 never requested. These optional fields in `WireRunResult` are omitted when
 absent, not filled with `null`.
+
+The answer type is `WireRunAnswer`: the members of `WireRunResult`, and
+`skill_resolution_failures` beside them. With nothing left out it is the JSON
+of `WireRunResult` itself.
 
 ### session/history
 
@@ -1009,7 +1097,7 @@ Trajectory Interchange Format) v1.7 trajectory document.
   "params": {
     "session_id": "01936f8a-7b2c-7000-8000-000000000001",
     "agent_name": "meerkat",
-    "agent_version": "0.9.21",
+    "agent_version": "0.9.41",
     "model_name": "claude-opus-5"
   }
 }
@@ -1340,8 +1428,9 @@ List sessions.
 
 Each row is a `WireSessionSummary` with `created_at` and `updated_at` in
 Unix seconds. `is_active` is the reported session activity flag, not a
-runtime-state enum. Optional `session_ref` and non-empty `labels` may also be
-present.
+runtime-state enum: `true` while this process runs a turn of the session
+and `false` otherwise, also for a session that another process runs.
+Optional `session_ref` and non-empty `labels` may also be present.
 
 `session/list` is owner-paginated rather than load-all/truncate: omitted
 `limit` defaults to 100, the maximum is 1,000, and `offset` is capped at
@@ -1364,6 +1453,26 @@ these fields comes from an older server and may still have been cut.
 ### session/read
 
 Get session metadata.
+
+<Note>
+**Changed in 0.9.34.** If the server cannot restore stored
+session settings, `session/read` returns `error.code: -32603` with
+`error.data.kind` set to `session_restore_rejected`. Check the kind, not
+just the code or message. The fields are directly on `error.data`:
+
+```json
+{
+  "kind": "session_restore_rejected",
+  "record": "metadata",
+  "retryable": false
+}
+```
+
+`record` names the rejected category (`metadata`, `deferred_turn`,
+`lifecycle_terminal` or `build_state`), not the stored value. Do not treat
+this as a missing session or retry unchanged. Resolve the restore problem
+before starting another turn.
+</Note>
 
 <CodeGroup>
 ```json Request
@@ -1707,7 +1816,7 @@ and a `status`:
 | `given` | `road`: `birth` or `run_start` | The session's first prompt holds the text, or a fresh run carried it as one skill-context block |
 | `deferred` | `reason`: `awaiting_first_run`, `awaiting_run_start` or `folded` | The text is due and a fresh run gives it: the session's first one, on a governed runtime too, for a session created without the text in its first prompt (`awaiting_first_run`); the next one for a session that existed before (`folded`: a compaction folded the block away) |
 | `unavailable` | `reason`: `governed_host`, `skills_unavailable` or `unresolved` | The text is due and cannot be given to this session |
-| `not_applicable` | | The session's latest build composed no tool the guidance is for, and the session was never given it |
+| `not_applicable` | | The guidance did not match the session's latest build (for `work-orders`: the build does not compose the tools the text requires, or shows the model none of the order tools), and the session was never given it |
 
 The read answers from the session's committed document. It takes no turn
 boundary, wakes nothing and writes nothing, and a mob member's session is
@@ -1727,7 +1836,18 @@ left out.
 
 ### turn/start
 
-Start a new turn on an existing session.
+Start a new turn on an existing session. Use the `session_id` returned
+by `session/create`. Omit `skill_refs` if you don’t need a skill, or
+replace the example’s `source_uuid` and `skill_name` with an active
+key from `skills/list` compatible with the session’s capabilities.
+
+<Note>
+**Changed in 0.9.34.** A `turn/start` that cannot restore
+stored session settings fails with `-32603` and `error.data.kind` set to
+`session_restore_rejected`. The session cannot accept a new turn until
+the restore problem is resolved. Check `error.data.record` for the
+category. `error.data.retryable` is `false`; do not resubmit unchanged.
+</Note>
 
 <CodeGroup>
 ```json Request
@@ -1782,6 +1902,19 @@ The cases are in the table under
 [Model settings on a busy session](#model-settings-on-a-busy-session). A
 later release is planned to queue it.
 
+From 0.9.23, a `turn/start` for a session created with
+`"initial_turn": "deferred"` that arrives while the session's first turn is
+still building the session waits for that build (up to 0.9.22 it was
+answered `-32001`). When the build succeeds, it is queued as above. When
+the build fails, it becomes the session's first turn and is answered by a
+build of its own. When the session is gone by then (archived, for
+example), it is answered `-32001`. A build that has not ended after 30
+seconds answers it `-32002` (`SESSION_BUSY`) without `data`, which is
+retryable. The same holds for a `turn/start` sent to the session of a
+`session/create` that runs its first turn, read off `session/list` while
+that turn builds it: a create refused before its build leaves no session,
+and the waiting request is then answered `-32001`.
+
 Since 0.9.5, `"session_events": false` asks that the turn's events not be
 written as `session/event` notifications. A caller that reads them from a
 `session/stream_open` subscription, or reads only the run result, sends it so
@@ -1792,6 +1925,21 @@ that request's connection (see [Notifications](#notifications)).
 field. A server before 0.9.5 refuses it on `turn/start` and `mob/turn_start`,
 so the Python and TypeScript SDKs send it, from calls that do not stream
 their turn, only to a server whose contract version is 0.9.5 or later.
+
+Since 0.9.23, a `turn/start` or `session/create` that sent
+`"session_events": false` reads one thing from its answer that the events
+would have told it: `skill_resolution_failures`, the preloaded skills the
+session's build left out. The answering turn is the first turn after the
+build that ends with a run result: every answer whose request that turn
+applied at its start carries the list, read by the request's runtime input
+id, and no later turn's answer does. A turn that ends in an error has no run
+result to carry the list and does not use it up. A `keep_alive` create,
+which answers when its session is built, reads the list for that answer
+without an id, and that answer stands in the answering turn's place: once it
+has named the skills no turn's answer names them again, also when the
+create's own first turn fails.
+`mob/turn_start` answers the run result only: a member's build reports on the
+member's event stream.
 
 A turn that fails returns the JSON-RPC code of its typed cause, as the
 [session error mapping](/reference/capability-matrix#error-codes) does for the
@@ -1807,7 +1955,7 @@ one:
 
 | `kind` | When | `retryable` | `reason` |
 |--------|------|-------------|----------|
-| `llm_failure` | A provider failure of a class Meerkat does not retry, such as an invalid request, an authentication failure or a missing model | `false` for the failures listed; read the field | The failure's typed reason, for example `llm_provider_error` with `provider_error_kind` `invalid_request`, `llm_auth_error`, `llm_invalid_model` or `llm_context_exceeded` |
+| `llm_failure` | A provider failure of a class Meerkat does not retry, such as an invalid request, an authentication failure or a missing model | `false` for the failures listed; read the field | The failure's typed reason, for example `llm_provider_error` with `provider_error_kind` `invalid_request`, `llm_auth_error`, `auth_reauth_required` (with `binding_key` and `message`: the session's sign-in must be made again), `llm_invalid_model` or `llm_context_exceeded` |
 | `retry_exhausted` | A provider failure of a class Meerkat retries, after the retries its [retry policy](/concepts/configuration#retry-and-stream-watchdog-settings) allowed | `true` | The typed reason of the last failed attempt: `llm_rate_limited` (with `retry_after_ms` when the provider sent a hint), `llm_network_timeout`, `llm_call_timeout` (a call timeout or a stalled stream), or `llm_provider_error` with `provider_error_kind` such as `server_overloaded`, `server_error` or `connection_reset` |
 
 `provider` and `reason` describe the attempt that ended the retries: after a
@@ -1905,7 +2053,7 @@ Only a mechanical failure is `-32603`.
 </ParamField>
 
 <ParamField body="model" type="string | null" default="from session">
-  Model override for this turn. On pending (deferred) sessions this sets the model before materialization. On materialized sessions this hot-swaps the LLM client for the remainder of the session. Known issue, noted 2026-11-13: in releases up to and including 0.9.14 (the first affected release differs by case: see the release page for the range of each), a turn that cannot be started can permanently destroy the mobs its session owns. See the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14) for the affected releases, the cases and what to do.
+  Model override for this turn. On pending (deferred) sessions this sets the model before materialization. On materialized sessions this hot-swaps the LLM client for the remainder of the session. Fixed in 0.9.15; upgrading does not restore lost mobs. In releases up to and including 0.9.14 (the first affected release differs by case: see the release page for the range of each), a turn that cannot be started can permanently destroy the mobs its session owns. See the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14) for the affected releases, the cases and what to do.
 </ParamField>
 
 <ParamField body="provider" type="string | null" default="from session">
@@ -2299,7 +2447,8 @@ status (`session/input_status`) or recall again: an input the failed call did wi
 answers `already_terminal`), and one it did not withdraw is queued again and
 can be recalled, or is held by its run. Do not take `session/input_status` as
 that answer before the reload: until then it reads the live runtime, which
-can be ahead of the store after a failed write.
+can be ahead of the store after a failed write. This recovery path is
+described from source inspection, not a simulated storage failure.
 
 There is no REST route for the recall, and no mob-level method that reaches
 a member hosted on another host: call `session/recall_input` on the host that
@@ -2785,17 +2934,36 @@ bundle with no store path falls back to process-local approval records. The
 `approvals` runtime host feature is true only when this approval service is
 persistent.
 
-The file store is a one-host sidecar. It serializes updates with a
-process-local mutex and atomic temp-file rename, but has no cross-process lock,
-revision, or CAS. Run only one approval-owning RPC host against a given
-`approvals.json`; shared-state multi-host approval writing is not supported.
+The store makes the path to `approvals.json` durable when it creates the file
+and whenever the file holds a record: every directory from the filesystem root
+down to the store is synced before the empty store is published, and again at
+every open of a store that holds a record. An open that finds the file without
+a record resolves and opens each of those directories and syncs none; the host
+syncs them once, before the first record it stores is acknowledged and before
+it serves a record another owner stored. A directory on the path that cannot be
+opened is therefore reported at every open (the approval methods report the
+service unavailable). A directory that opens and cannot be synced is reported
+at the open for a store that is created or holds a record, and for a store that
+exists without a record by the first `approval/request`, or the first read that
+would serve a record, which fails with `APPROVAL_STORE_UNAVAILABLE` and nothing
+stored.
+
+The file store is a one-host sidecar. Every write takes an exclusive OS lock on
+`approvals.json.lock` for its read, compare and replace, so every process on the
+host that opens the same file shares one conditional commit domain: a write
+names the row it expects to replace and answers a conflict when another owner
+changed it. A held lock is reported as contention, never waited for, and the
+file is replaced by an atomic rename, so a reader never sees a partial write.
+The lock is a local file lock: shared-state approval writing from several hosts
+is not supported.
 
 <Warning>
 Approval records are audit data, not a secret store. The proposed action body,
 request body, metadata, and provenance are persisted as supplied. Do not put
-credentials or tokens in those fields, and protect the resolved realm store
-directory with host filesystem permissions. `FileApprovalStore` does not
-currently force a private file mode independently of the process umask.
+credentials or tokens in those fields. On Unix `FileApprovalStore` creates
+`approvals.json`, its lock file and its commit files owner-only (mode 0600)
+whatever the process umask; protect the resolved realm store directory with
+host filesystem permissions as well.
 </Warning>
 
 These methods maintain approval audit lifecycle records only. Creating or
@@ -3481,16 +3649,51 @@ restored). It answers `INVALID_PARAMS` (-32602) with data kind
 nothing is opened or restored. Open the member's channel with
 `mob/member_live_open`.
 
-Durable member role migration is not part of `mob/spawn`, profiles, or any
-public JSON-RPC/SDK params. The one-shot `resume_from_role` declaration exists
-only on trusted in-process `SpawnMemberSpec` and the private remote-host
-`MaterializeLaunchMode::Resume` wire. It authorizes one exact cold migration
-from the stored predecessor role while keeping mob ID, member identity,
-session, and transcript fixed; live sessions and mismatched declarations fail
-closed.
+A `mob/spawn` or `mob/spawn_many` item with a `placement` is carried by this
+server and refused by it: every mob the stock server builds carries tools of
+its own, and a member built on another host cannot carry such tools. The
+answer is `INVALID_PARAMS` (-32602) with `NonPortableMobDefaultExternalTools`
+in the message, and nothing is built on the member host. See "Not every host
+places a member" under
+[Multi-Host Placement](/guides/mobs#multi-host-placement).
 
-A `mob/spawn` or `mob/spawn_many` item whose `launch_mode` resumes an existing
-session delivers the member's first turn (its kickoff or `initial_message`) only
+### Resume a member session
+
+Use **one `mob/spawn` request per session**. A `mob/spawn_many` entry in
+`specs` rejects `launch_mode` as an unknown field (`-32602`). Omitting
+`launch_mode` on a single spawn starts a fresh session.
+
+For example, suppose the mob `demo` still exists, its `researcher` profile
+has comms enabled and the previous `scout` member has retired. Substitute
+the `current_session_id` you saved from `mob/member_status` before retirement:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 8,
+  "method": "mob/spawn",
+  "params": {
+    "mob_id": "demo",
+    "profile": "researcher",
+    "agent_identity": "scout",
+    "runtime_mode": "turn_driven",
+    "launch_mode": {
+      "mode": "resume",
+      "bridge_session_id":
+        "01a29f30-289e-71b5-a98f-c80601c970d9"
+    }
+  }
+}
+```
+
+The result identifies the member (`mob_id`, `agent_identity`, `member_ref`).
+Check `mob/member_status` for the active session. Keep the same mob,
+member identity and profile. The public `mob/spawn` contract does not
+provide `resume_from_role`. For a one-time cold migration with the same
+mob, member and session, a trusted Rust host can declare the exact
+predecessor on `SpawnMemberSpec`. See [Durable role migration](/guides/mobs#durable-role-migration).
+
+A resume delivers the member's first turn (its kickoff or `initial_message`) only
 while that session's first turn has never started, and then once. Otherwise the
 resume runs no kickoff and does not deliver `initial_message`; a first turn that
 started and was interrupted is not re-run. A placed member follows the same rule;
@@ -3503,7 +3706,7 @@ with `-32602` and `data.kind` `resume_session_bound_to_another_member`
 seated.
 
 <Warning>
-Known issue, noted 2026-11-13: in Meerkat 0.7.29 through 0.9.14 (0.6.0 through
+Fixed in 0.9.15; upgrading does not restore lost mobs. In Meerkat 0.7.29 through 0.9.14 (0.6.0 through
 0.7.28 not established), a
 `mob/spawn` that resumes an existing session can archive that session if the
 mob is stopped, completed, reset or destroyed, or the host shuts down, while
@@ -4503,26 +4706,23 @@ filter field the server does not know is `INVALID_PARAMS`.
 The responsibility register records who answers for a work item and what
 stands decided about it (see the
 [WorkGraph reference](/reference/workgraph-reference#responsibility-register)).
-It is unstable while it is built. The RPC names one method of it, the
-readback: `workgraph/register/read`.
+It is unstable while it is built. Use `workgraph/register/read` to read
+history and `workgraph/register/cite` to recheck an approved instruction.
 
-- **One read, nothing else.** Opening a responsibility, delegating, naming
-  a participant, binding a decider, proposing, answering, ruling and taking
-  over are not RPC methods, and neither is a list of responsibilities or
-  the succession read. Register inputs are made through the agent tools.
-- **Made for one party.** The readback answers a party that takes part in
-  the responsibility (its responsible party, its decider, a consulted or an
-  informed participant) and nobody else. The party is the one the host
-  bound on the server's register service. No request field, header or
-  connection can name or change it: a request that carries any field other
-  than the two below is `INVALID_PARAMS`.
-- **The binding is the server's.** A host binds a register service on the
-  server (`SessionRuntime::set_work_register_service` in `meerkat-rpc`,
-  host code only), and every connection of that server then reads as that
-  one party. A host therefore binds one only on a server whose every caller
-  is that party. `rkat-rpc` binds none, and no stock host declares a
-  decision grant: on a plain `rkat-rpc` the method is refused
-  `actor_required` and reads nothing, whatever the request names.
+- **Read access.** The responsible party, decider, consulted and informed
+  participants may read their responsibility. The host binds the party.
+  Each method rejects unknown parameters.
+- **One party per connection.** For authenticated TCP connections, a Rust
+  host can use `meerkat_rpc::serve_tcp_connection_with_register`. That
+  connection serves only the three register methods. Its
+  `WorkRegisterResolver` returns `Some(WorkRegisterAccess::ReadOnly(service))`,
+  `Some(WorkRegisterAccess::Participant(service))` or `None` on each call.
+  Both services must be bound to the authenticated party. A denied call
+  cannot fall back to the shared runtime's binding.
+- **Shared runtime.** A host serving only one party can use
+  `SessionRuntime::set_work_register_service` for shared reads. That
+  binding never enables inputs. Stock `rkat-rpc` binds no register and
+  answers `actor_required`.
 - **A binding does not outlive its seat.** A service bound for a mob member
   is bound for one seat. At each call, before any record is read, that seat
   is judged against the seat the host seats the member in now. Once the
@@ -4731,6 +4931,102 @@ on a responsibility this one was delegated under carries `inherited_from`.
 `superseded` holds every replaced ruling as it was ruled, with
 `superseded_by`. `delegated` lists the work delegated under the
 responsibility. A list with no entry is left out.
+
+### workgraph/register/input
+
+Submit one `WorkRegisterInputParams` on a TCP connection the host has
+authorized for participant input. The host's `WorkRegisterHostFacts`
+must hold the caller's authority through commit, even when there are
+no additional facts to check. A read-only binding, plain TCP connection
+or stdio caller cannot submit inputs.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 42,
+  "method": "workgraph/register/input",
+  "params": {
+    "input_key": "release-plan-1",
+    "input": {
+      "step": "propose",
+      "responsibility_id": "resp_release",
+      "expected_version": 3,
+      "scope": ["release.cut"],
+      "question": "Can we publish on Monday?"
+    }
+  }
+}
+```
+
+Choose a fresh `input_key` for each new input. Every step except `open`
+requires the current `expected_version`. Use `work_id` for `open` and
+`take_over`, and `responsibility_id` for the remaining steps.
+
+| Step | Additional input fields |
+| --- | --- |
+| `open`, `take_over` | None |
+| `delegate` | `child_work_id`, `to` |
+| `name` | `participant`, `role` |
+| `bind_decider` | `decider`, `scope` |
+| `propose` | `scope`, `question`, optional `affects` |
+| `answer` | `proposal_id`, `text`, optional `interpretation` |
+| `rule` | `proposal_id`, `verdict`, `statement`, optional `reason`, `exceptions`, `supersedes` |
+| `revoke`, `delete` | `ruling_id`, `reason` |
+| `spend` | `ruling_id`, `action_id` |
+
+The host supplies all grants and succession records separately. Naming
+a decider requires a current host grant. A participant's answer cannot
+rule. Only the original decider with live authority can revoke, soft-delete
+or record a single use of a ruling.
+
+The result is a `WorkRegisterOutcome`. A new commit returns `committed`
+and a receipt containing the responsibility ID and version. Retry with
+the same key and input to receive `replayed` and the original receipt
+while still authorized. A changed input under that key returns `conflict`
+with the key and original step. A refusal writes nothing. For
+`stale_register_version`, inspect `expected` and `current` in
+`error.data.work_register_refusal`, then read the updated responsibility
+before deciding whether to resubmit.
+
+### workgraph/register/cite
+
+Use this read to check a particular ruling before relying on the operator's
+exact words. The host must bind the register to a participating principal
+and install a `WorkInstructionReader` with `with_instruction_reader`. A
+plain `rkat-rpc` has neither binding and returns `actor_required`.
+
+Pass all seven fields of `WorkRegisterCiteParams`. The namespace and key
+name a session instruction slot. The host resolves its current session.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 42,
+  "method": "workgraph/register/cite",
+  "params": {
+    "responsibility_id": "resp_01a22f26-03b4-708c-980b-9eb8ff77b8ee",
+    "proposal_id": "proposal_01a22f26-03b4-708c-980b-9ebb225e7c32",
+    "ruling_id": "ruling_01a22f26-03b4-708c-980b-9ebc9348c3c8",
+    "work_id": "work_01a22f26-03b3-7462-bdbc-90f00ab7efd4",
+    "topic": "release.cut",
+    "namespace": "release",
+    "key": "notes"
+  }
+}
+```
+
+The ruling in the history example has an exception, so it cannot supply a
+citation. Only an unconditional, operative approval of the host's source
+proposal qualifies. A successful `WorkRegisterCitation` includes `words`,
+their UTF-8 byte count and SHA-256 digest, the slot and decimal revision,
+the source session ID, `proposed_by` and the full `approval`. The original
+speaker is `unavailable`. A statement by the decider can differ from the
+operator's words.
+
+The host rechecks access on every call. A missing source, lost access,
+pending change, revocation, mismatch or supersession gives the same
+`responsibility_not_found` refusal. No call follows a newer ruling. A
+citation grants no permission to perform an action.
 
 ## Live channel methods
 
@@ -5096,11 +5392,11 @@ Return the curated model catalog with provider profiles, capability metadata, an
   "jsonrpc": "2.0",
   "id": 17,
   "result": {
-    "contract_version": {"major": 0, "minor": 9, "patch": 21},
+    "contract_version": {"major": 0, "minor": 9, "patch": 41},
     "providers": [
       {
         "provider": "anthropic",
-        "default_model_id": "claude-opus-5-5",
+        "default_model_id": "claude-opus-5-6",
         "models": [
           {
             "id": "claude-opus-5",
@@ -5150,6 +5446,11 @@ A registered declaration can still report
 `{"NotCompiled":{"feature":"..."}}`; missing declarations are not automatically
 synthesized with that status.
 
+On affected Linux x86_64 release archives through 0.9.14, an empty
+list can indicate a build defect rather than disabled features. See
+[affected versions and exceptions](/guides/skills#built-in-skills).
+The registration fix shipped in 0.9.15.
+
 <CodeGroup>
 ```json Request
 {"jsonrpc":"2.0","id":8,"method":"capabilities/get"}
@@ -5160,7 +5461,7 @@ synthesized with that status.
   "jsonrpc": "2.0",
   "id": 8,
   "result": {
-    "contract_version": {"major": 0, "minor": 9, "patch": 21},
+    "contract_version": {"major": 0, "minor": 9, "patch": 41},
     "capabilities": [
       {
         "id": "sessions",
@@ -5415,6 +5716,30 @@ written. The error's `data.type` names the section:
 A refusal for changed realm sections names the change and the realm in its
 message, for example `removing [realm.global] would change the [governance] section a realm whose own document states no parent and no [realm.global] composes`.
 
+A config write after which the document would hold a skill resource
+declaration (`skills.resources`) which is wrong without a look at the file
+system is refused with `-32602` too, and nothing is written. The check reads
+the whole document the write would store, so the write need not state the
+declaration: while a document holds one (written by hand, for example),
+every `config/set` and `config/patch` is refused, whatever it changes, until
+a write takes the declaration out or it is taken out of the document by
+hand. The error's `data` names the declaration and the reason:
+
+```json
+{
+  "type": "skill_resource_declaration_refused",
+  "key": "skills.resources.shared_documents[1]",
+  "reason": "plugin_root_not_absolute"
+}
+```
+
+`key` is the configuration key of the first refused declaration; the index
+counts from zero in the list the write would store. `reason` is one of
+`no_skill`, `plugin_root_not_absolute`, `document_path_refused`,
+`listing_name_taken` and `too_many_shared_documents`. More reasons can be
+added: read an unknown one as a refusal of the named key. See
+[Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration).
+
 See [governance settings](/concepts/configuration#governance-settings) and
 [OS process confinement](/concepts/configuration#os-process-confinement).
 
@@ -5521,10 +5846,10 @@ live transport's realtime observations. See
 | `tool_results_bounded_for_request` | A model request carried some of its run's own tool results shortened, for that request only: with them whole it was over the provider's request-body cap, or its forecast was over the model's context window, and no compaction made room (a compaction inside a run keeps the run's request and newest round). Carries `run_id`, `results` (each `tool_use_id`, `tool_name`, `kept_bytes` and `total_bytes`) and `axis` (`request_bytes` or `context_window`). Published before the request is sent; the stored transcript keeps every result whole. With the default compactor the next run's first check then compacts the whole transcript once; with compaction off the request is still bounded and nothing is recorded |
 | `budget_warning` | Approaching resource limits |
 | `retrying` | Retrying after transient error; the retry reuses `assistant_message_id`, so discard that id's live buffer |
-| `model_fallback_skipped` | A fallback candidate was skipped with its typed target/reason |
-| `model_fallback_staged` | A retry staged a fallback target identity before commit |
-| `model_fallback_committed` | A retry committed the fallback identity change |
-| `model_fallback_target_failed` | A selected fallback target failed; carries previous/target identity and the error |
+| `model_fallback_skipped` | A fallback target was passed over. Carries `retry` and `target`: its `identity` (provider and model), its `reason` (one of eleven values, listed under [What a fallback reports](/concepts/providers#what-a-fallback-reports)) and, for `context_fit`, the `context` estimate. From 0.9.23 a target that was staged and then not switched to, because the store refused the switch, is reported here with the reason `admission_unavailable`; earlier releases published nothing after its `model_fallback_staged` |
+| `model_fallback_staged` | A retry selected a fallback target; nothing has changed yet. Carries `retry`, `previous` and `target`. It is followed by `model_fallback_committed`, or, when the switch is not made and the run goes on with the previous model, by a `model_fallback_skipped` for the same target |
+| `model_fallback_committed` | The session now runs on `target`; only this event confirms a switch. Carries `retry`, `previous` and `target` |
+| `model_fallback_target_failed` | A model call failed on the fallback target the session runs on; carries `previous`, `target` and the typed `error` |
 | `hook_started` | Hook execution began |
 | `hook_completed` | Hook finished |
 | `hook_failed` | Hook execution failed |
@@ -5540,7 +5865,7 @@ live transport's realtime observations. See
 | `boundary_append_applied` | A durable steer's typed appends were written into the running turn at a model boundary; carries `run_id`, `input_id`, model-projected `content`, `append_count`, optional canonical `notices`, and optional application-time `transcript_start` offset |
 | `boundary_appends_discarded` | Exact discarded application facts (`session_id`, `run_id`, `input_ids`), published after any required requeue persistence succeeds |
 | `live_channel_closed` | One of the session's live channels closed; published after every committed close with `session_id`, `channel_id`, a typed `reason` (`LiveChannelCloseReason`) and `reopen_recommended` |
-| `request_reasoning_lowered` | One provider attempt of a turn that carries a reasoning-effort preference: the batch's `requested` disposition, the attempt's `baseline` effort, and the `outcome` judged for it (`applied` with the level, or `not_applied` with a typed reason; absent when the batch applies no level). `turn_number` or `fallback_attempt` names the attempt; a fallback attempt is reported also when it is then skipped and no request is sent for it |
+| `request_reasoning_lowered` | One provider attempt of a turn that carries a reasoning-effort preference: the batch's `requested` disposition, the attempt's `baseline` effort, and the `outcome` judged for it (`applied` with the level, or `not_applied` with a typed reason; absent when the batch applies no level). `turn_number` or `fallback_attempt` names the attempt. A model-fallback attempt is reported once its fallback is committed, after `model_fallback_committed`, and is judged as every request on the target is, on the route the target's client observes; an attempt that is skipped before its request reports nothing (before 0.9.23 it was reported before the fallback was decided, on the direct route of the target's provider, also when the attempt was then skipped) |
 | `request_reasoning_effort_resolved` | From 0.9.15: one request was handed to the provider client with the session's provider-neutral `reasoning_effort` level. `resolution` holds the level the request named (`requested`), the `level` sent, the `provider`, `model` and `route` (`backend`, `api`), the provider `fields` it was written to, the source of the route's levels (`facts`) and who decided the level (`decided_by`: `request`, or `preference` when the turn's reasoning preference replaced the session's level). Published once for each request handed to the provider client, after the call settled: it states the level the request was handed over with. A call that failed after the hand-over is counted even when nothing reached the provider (a connection error, for example), and a request refused before the hand-over reports nothing. `turn_number` is absent for a compaction summary request; `fallback_attempt` names a model-fallback attempt. The run result's `reasoning_effort` block (`requested`, `sent`) counts the same requests per distinct resolution; a run resumed from its durable run cursor after a restart counts the requests it sends from the resume on |
 | `interaction_complete` | Interaction-scoped stream completed |
 | `interaction_callback_pending` | Interaction reached a callback boundary and is waiting for tool results |
@@ -5771,12 +6096,12 @@ and `data`, never on the message text.
 | Code | Name | Description |
 |------|------|-------------|
 | -32700 | Parse error | Invalid JSON |
-| -32600 | Invalid request | Not a valid JSON-RPC request, or a request the target's current state does not admit (for example a `turn/start` on a retired runtime) |
+| -32600 | Invalid request | Not a valid JSON-RPC request, or a request the target's current state does not admit (for example a `turn/start` on a retired runtime). Also a message in which an object uses a key that begins with `$serde_json::private::`, a namespace the JSON layer keeps for itself: it is refused before it is parsed, under its own `id` when that can be read and with a null `id` otherwise; such a notification gets no answer. A message whose arrays and objects nest more than 96 deep, counted from the message's own root, is refused the same way: a value nested near the depth the JSON layer reads would be kept inside a stored document that cannot be read back |
 | -32601 | Method not found | Unknown method |
 | -32602 | Invalid params | Missing or invalid parameters. An input idempotency conflict has `data.code` `INPUT_IDEMPOTENCY_CONFLICT` and names the input the key is bound to in `data.existing_id`; a keyed `mob/member_send` conflict has `data.kind` `input_idempotency_conflict` and `data.delivery_id` |
 | -32603 | Internal error | Server error. Also a `schedule/update`, `schedule/pause`, `schedule/resume` or `schedule/delete` that another writer of the same store overtook at every one of the service's four attempts: the message is the store's text (`concurrency error: ...`), nothing was written, and the request can be made again. JSON-RPC has no conflict code for it; `schedule/call` answers that case with the schedule tools' internal error (`-32000`). A schedule write the store refuses although no other writer changed the schedule answers the same code with other words (`internal error: the schedule store refused the write ... although no other writer changed the schedule ...`); a repeat does not cure that one. See "Schedule lifecycle" in the [scheduling guide](/guides/scheduling) |
 | -32001 | Session not found | Session ID does not exist |
-| -32002 | Session busy | The session cannot take this request now, for example a `turn/interrupt` while a deferred session is being materialized, a session hosted by another process, or a runtime teardown still in progress. A `turn/start` on a session with a running turn is queued, not refused, with one exception from 0.9.15: `data.kind` `reasoning_effort_change_needs_idle_session` answers a turn that would change the session's model settings beside a provider-neutral reasoning effort level (the cases are under `turn/start`, `reasoning_effort`; the one kind names the level also when the request only changed the model of a session that holds a level), while the session has unfinished work; nothing is stored, and the request is taken once the session has no unfinished work. Also a refused `mob/claim_callback_route`, with `data` `{"mob_id", "reason"}`: `claim_token_mismatch` (the token is not the mob's), `not_claimable` (the mob has no claim token), or `held_by_open_connection` (another open connection holds the mob's callback route; once that connection closes, the first claim presenting the token wins) |
+| -32002 | Session busy | The session cannot take this request now, for example a `turn/interrupt` while a deferred session is being materialized, a session hosted by another process, or a runtime teardown still in progress. A `turn/start` on a session with a running turn is queued, not refused, with one exception from 0.9.15: `data.kind` `reasoning_effort_change_needs_idle_session` answers a turn that would change the session's model settings beside a provider-neutral reasoning effort level (the cases are under `turn/start`, `reasoning_effort`; the one kind names the level also when the request only changed the model of a session that holds a level), while the session has unfinished work; nothing is stored, and the request is taken once the session has no unfinished work. From 0.9.23, also a `turn/start` that has waited 30 seconds for the first turn's build of a session created with `"initial_turn": "deferred"` (see `turn/start`); it carries no `data`, nothing is stored, and the request can be sent again. Also a refused `mob/claim_callback_route`, with `data` `{"mob_id", "reason"}`: `claim_token_mismatch` (the token is not the mob's), `not_claimable` (the mob has no claim token), or `held_by_open_connection` (another open connection holds the mob's callback route; once that connection closes, the first claim presenting the token wins) |
 | -32003 | Session not running | Session not in running state |
 | -32004 | Duplicate input | The request or input was already admitted; a deduplicated runtime input carries `data.existing_id` |
 | -32005 | Request cancelled | Cancelled before the response was published (see above) |
@@ -5926,8 +6251,8 @@ that holds no level, are busy there, where the table below queues them);
 with no turn running it rebuilds the session (see [REST](/api/rest) and
 [MCP](/api/mcp)).
 
-An account that needs a new sign-in is answered in one of two typed forms,
-and both tell the caller to sign in again. A turn at a level the live
+An account that needs a new sign-in is answered in one of three typed forms,
+and all three tell the caller to sign in again. A turn at a level the live
 session already holds is refused with this error and
 `cause: "new_sign_in_required"`: the session's client exists, and its
 account has no model list to read. A request that makes Meerkat build a
@@ -5952,6 +6277,20 @@ terminal receipt (after a restart, for example) shows the sentence and not
 the typed failure. Every
 other provider-auth kind (for example `interactive_login_required`) is
 answered in the same form.
+
+The third form is a failed turn. A turn of a live session that reaches its
+provider request on such an account (the session holds no level, or its
+level was not refused) fails with the provider failure code `-32010`, and
+`data.error` is the turn error: `kind` `llm_failure`, `retryable` `false`,
+and `reason` with `reason_type` `auth_reauth_required`, `binding_key` (the
+session's binding, as `<realm>/<binding>`) and `message`, the sentence the
+provider-auth failure has for that binding. Earlier releases answered
+`reason_type` `llm_auth_error` there; the code and the kind are unchanged.
+The reason is given when Meerkat's own record of the sign-in says that a new
+one is required, for every sign-in kept in the managed store. A credential
+the provider refuses while that record still holds it as usable (a rejected
+API key, for one) keeps `llm_auth_error`. The SDKs read the reason with
+`sign_in_required(error)` (Python) and `signInRequired(error)` (TypeScript).
 
 A `source_unavailable` failure can carry one more member, `detail`. The
 built-in Copilot backend sets `detail: "token_exchange_refused"` when the
@@ -6028,20 +6367,27 @@ with no typed data (the second exception
 
 ### Model settings on a busy session
 
-On a session that holds a provider-neutral reasoning effort level, anything
-that changes the model identity needs a session with no unfinished work; plain
-turns and true repeats of the level queue. On a session that holds none, only
-setting a level needs a session with no unfinished work; everything else
-queues as on 0.9.14. "Busy" in the table is `-32002` (`SESSION_BUSY`) with
-`error.data` `{"kind": "reasoning_effort_change_needs_idle_session"}`,
-answered at once, with nothing stored. It applies to `turn/start` and
-`mob/turn_start` while the session has an unfinished turn or queued input, and
-on a deferred session while its first turn is still building it.
+A busy session has an unfinished turn or queued input. The same rule
+applies while the first turn builds a deferred session. For `turn/start`
+and `mob/turn_start`, check whether the session already holds a
+provider-neutral reasoning effort level:
 
-| The session | A plain turn | Repeats its level with `reasoning_effort` | Sets or changes the level | Clears the level | Changes the model, the provider, the self-hosted server, the provider params or the auth binding |
-|---|---|---|---|---|---|
-| holds a provider-neutral level | queued | queued | busy | busy | busy |
-| holds none | queued | nothing to repeat | busy | queued | queued |
+| Request | Result |
+|---|---|
+| Plain turn | Queued with or without a level |
+| Repeat level | Queued if a level is set; otherwise nothing to repeat |
+| Set or change level | Busy with or without a level |
+| Clear level | Busy if a level is set; queued otherwise |
+| Name a model setting | Busy if a level is set; queued otherwise |
+
+**Busy** means an immediate `-32002` (`SESSION_BUSY`) with `error.data`
+`{"kind": "reasoning_effort_change_needs_idle_session"}`. Nothing is
+stored.
+
+A repeat sets only `reasoning_effort` to its current value. A model
+setting here means `model`, `provider`, `self_hosted_server_id`,
+`provider_params` or `auth_binding`. If the request also sets a level,
+use the “Set or change level” row.
 
 On an autonomous mob member (`runtime_mode` `autonomous_host`, the default)
 the unfinished work can be the member's own: a turn it started for its
@@ -6134,12 +6480,12 @@ variant also carries a `message`.
 | `member_retiring` | The member is being retired | no |
 | `mob_not_running` | The member's mob is stopped, completed or destroyed. A live member of a stopped mob answers the same way | yes, after the mob resumes |
 | `admission_closed` | The member's mob is shutting down | yes, after a restart |
-| `wake_timed_out` | The sender's `ack_timeout_secs`, or the mob's wake bound, ended before the member was ready | yes |
+| `wake_timed_out` | The sender's `ack_timeout_secs`, or the mob's wake bound, ended before the member was ready; or the member's readiness check at a mob start or an explicit resume did not finish within its five seconds, which leaves the member dormant with its session kept, not broken: the next delivery wakes it, and so does the mob's own retry where the member owes its boot work | yes |
 | `mob_unavailable` | The member's mob actor exited while the wake waited | yes, after a restart |
 | `materialization_lost` | The member was woken, but its inbox was gone again before the hand-off | yes |
 | `non_authoritative_composition` | The member belongs to a candidate composition, which never materializes members | no |
 | `host_preparation_pending` | The member's host has preparation pending for it | yes |
-| `resume_gate_unavailable` | The member's durable resume gate was unavailable, or its session could not be built now for a cause that clears on its own (for example a provider credential whose source or store cannot answer: `source_unavailable`, `credential_store_unavailable`, `credential_access_pending`) | yes |
+| `resume_gate_unavailable` | The member's durable resume gate was unavailable, or its session could not be built now for a cause that clears on its own (for example a provider credential whose source or store cannot answer: `source_unavailable`, `credential_store_unavailable`, `credential_access_pending`; a session that is busy; runtime authority that is held or stale now; an external write authority that could not be checked without waiting; a store that cannot serve the build now, a store failure of unknown kind included; a stored session that was written again under every resume verdict the member's restore took; from 0.9.22, a wake opened for a delivery or a host's request, of a member the mob owes no boot work, that found every place under the session service's limit on sessions with live work taken, `Max sessions reached`, which clears when such work ends). The token is the same for all of them and names none, and the member is not recorded broken. Where the restore of the member's session ends this way (a session or a store that cannot serve it now, a session written again, the session limit at such a wake), the host's log names the cause: a WARN line with the member, the cause and the error's text, each time. A cause that never clears is refused again at every wake, without end | yes |
 | `host_owned` | The member is placed on a member host, which owns its materialization | no |
 | `lifecycle_origin_fenced` | The member's mob is quiescing its lifecycle | no |
 | `sender_waking` | The sender is itself being woken (it sent from inside its own build) and the recipient was not live; the send is refused instead of waiting on another wake | yes, once the sender is live |

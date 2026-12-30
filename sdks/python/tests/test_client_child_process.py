@@ -25,6 +25,7 @@ import signal
 import stat
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -143,6 +144,113 @@ async def test_write_side_reset_yields_connection_closed_not_oserror() -> None:
     await dispatcher.stop()
 
     assert excinfo.value.code == "CONNECTION_CLOSED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["initialize", "capabilities/get", "cancel"])
+async def test_failed_handshake_reaps_a_child_waiting_for_more_input(
+    tmp_path: Path, stage: str
+) -> None:
+    # A refused handshake never enters the context, so __aexit__ cannot help.
+    version = "0.8.0" if stage == "initialize" else CONTRACT_VERSION
+    reply = {"jsonrpc": "2.0", "id": 1, "result": {"contract_version": version}}
+    invalid = {"jsonrpc": "2.0", "id": 2, "result": {}}
+    replies = ""
+    if stage != "cancel":
+        replies = (
+            f"read -r line\necho '{json.dumps(reply)}'\n"
+            f"read -r line\necho '{json.dumps(invalid)}'\n"
+        )
+    fake = _write_fake_rpc(tmp_path, replies + "while read -r line; do :; done\n")
+    started = asyncio.Event()
+
+    class RecordingClient(MeerkatClient):
+        async def _request_impl(self, method: str, params: dict[str, Any]) -> Any:
+            assert self._process is not None
+            self.child = self._process
+            started.set()
+            return await super()._request_impl(method, params)
+
+    client = RecordingClient(fake)
+
+    async def enter() -> None:
+        async with client:
+            pytest.fail("handshake unexpectedly succeeded")
+
+    try:
+        if stage == "cancel":
+            task = asyncio.create_task(enter())
+            await asyncio.wait_for(started.wait(), 10)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(MeerkatError) as exc:
+                await asyncio.wait_for(enter(), 10)
+            assert exc.value.code == (
+                "VERSION_MISMATCH" if stage == "initialize" else "INVALID_RESPONSE"
+            )
+        assert client.child.returncode is not None
+        assert client._process is None
+        assert client._dispatcher is None
+        assert client._child_exit_watch is None
+        assert client._stderr_tail is None
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_corrupt_handshake_reaps_child_and_preserves_transport_fault(
+    tmp_path: Path,
+) -> None:
+    fake = _write_fake_rpc(
+        tmp_path, "read -r line\necho invalid\nwhile read -r line; do :; done\n"
+    )
+    client = MeerkatClient(fake)
+    try:
+        with pytest.raises(MeerkatError) as first:
+            await asyncio.wait_for(client.connect(), 10)
+        assert first.value.code == "PROTOCOL_ERROR"
+        assert client._process is not None and client._process.returncode is not None
+        with pytest.raises(MeerkatError) as later:
+            await client.list_realms()
+        assert later.value.code == first.value.code
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_handshake_keeps_the_replacement_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = MeerkatClient(_write_node_rpc(tmp_path, holder=False, exit_on_request=False))
+    closing = asyncio.Event()
+    resume = asyncio.Event()
+    stop = _StdoutDispatcher.stop
+
+    async def hold_stop(dispatcher: _StdoutDispatcher) -> None:
+        closing.set()
+        await resume.wait()
+        await stop(dispatcher)
+
+    monkeypatch.setattr(_StdoutDispatcher, "stop", hold_stop)
+    monkeypatch.setattr(client, "_check_version_compatible", lambda *_: False)
+    first = asyncio.create_task(client.connect())
+    try:
+        await asyncio.wait_for(closing.wait(), 10)
+        monkeypatch.setattr(
+            client, "_check_version_compatible", MeerkatClient._check_version_compatible
+        )
+        await asyncio.wait_for(client.connect(), 10)
+        resume.set()
+        with pytest.raises(MeerkatError) as exc:
+            await first
+        assert exc.value.code == "VERSION_MISMATCH"
+        assert await client._request("capabilities/get", {}) == {"capabilities": []}
+    finally:
+        resume.set()
+        await asyncio.gather(first, return_exceptions=True)
+        await client.close()
 
 
 @pytest.mark.asyncio

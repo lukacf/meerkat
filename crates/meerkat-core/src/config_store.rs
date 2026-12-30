@@ -270,16 +270,16 @@ impl EffectiveConfigReader {
     }
 
     /// What `head`'s configuration documents state about the WorkGraph
-    /// attention weighing ledger ([`crate::WorkGraphAttentionHostKeys`]).
+    /// ledger and claim policies ([`crate::WorkGraphAttentionHostKeys`]).
     ///
-    /// The two keys are not members of [`Config`], so
+    /// The host keys are not members of [`Config`], so
     /// [`Self::effective_config`] does not answer them. They are layered
     /// here over the raw documents of the same chain, discovered and
     /// resolved exactly as [`Self::effective_config`] does: the root first
     /// and the head last, each key by presence, so a document that states a
     /// key wins over its ancestors whatever the value. A document the
     /// source gives no raw form of ([`RealmConfigSource::raw_config_for_realm`])
-    /// states neither key here.
+    /// states no host keys here.
     pub async fn workgraph_attention_host_keys(
         &self,
         head: &crate::connection::RealmId,
@@ -684,7 +684,7 @@ impl ConfigStore for MemoryConfigStore {
     }
 }
 
-/// The two keys of the WorkGraph attention ledger live only in a
+/// The WorkGraph host keys live only in a
 /// configuration document. A store that holds none refuses a patch that
 /// names one, and the preview of that patch: taking it would answer a
 /// success for a key that is kept nowhere.
@@ -1154,10 +1154,8 @@ impl ConfigStore for FileConfigStore {
         let _composition = self.composition_lock().await?;
         let content = self.read_content_held(guard).await?;
         let patched = PersistedConfigDocument::patch_content(&content, delta.0)?;
-        // The two keys of the WorkGraph attention ledger are not members of
-        // the typed model the patched document was loaded into, so nothing
-        // above judged their values. A patch writes only what a host can
-        // read: a boolean for the opt-in and a path for the directory.
+        // Validate the document-only WorkGraph host settings separately.
+        // Loading the typed model does not check those values.
         crate::WorkGraphAttentionHostKeys::from_toml_str(&patched.content)?;
         // The patch already parsed this content strictly, so this parse
         // succeeds; the comparisons are against the same bytes the patch
@@ -1272,16 +1270,13 @@ impl Drop for CompositionLock {
 }
 
 /// What a full replace writes over the persisted document `persisted`:
-/// `written`, the typed model's text, with the document's two statements
-/// about the WorkGraph attention weighing ledger
+/// `written`, the typed model's text, with the document's WorkGraph host settings
 /// ([`crate::WorkGraphAttentionHostKeys`]) carried over as the document
 /// states them.
 ///
-/// The two keys are not members of [`Config`], so the model's text never
-/// holds them, and a full replace would otherwise drop a host's opt-in and
-/// its witness directory. A full replace can therefore neither set, change
-/// nor remove them: a patch edits the document itself and can. A document
-/// that states neither key is written exactly as before.
+/// These keys are not members of [`Config`], so the model's text never
+/// holds them. Only a patch can set, change or remove them. A document that
+/// states none of these keys is written exactly as before.
 fn keep_workgraph_attention_host_keys(
     persisted: &str,
     written: String,
@@ -1289,20 +1284,19 @@ fn keep_workgraph_attention_host_keys(
     use crate::WorkGraphAttentionHostKeys as Keys;
 
     let persisted = crate::config_document::parse(persisted)?;
-    let stated: Vec<(&str, toml_edit::Value)> =
-        [Keys::LEDGER_ENABLED, Keys::CONTINUITY_WITNESS_DIR]
-            .into_iter()
-            .filter_map(|key| {
-                let value = persisted
-                    .get(Keys::TABLE)
-                    .and_then(toml_edit::Item::as_table_like)
-                    .and_then(|tools| tools.get(key))
-                    .and_then(toml_edit::Item::as_value)?;
-                let mut value = value.clone();
-                value.decor_mut().clear();
-                Some((key, value))
-            })
-            .collect();
+    let stated: Vec<(&str, toml_edit::Value)> = Keys::NAMES
+        .into_iter()
+        .filter_map(|key| {
+            let value = persisted
+                .get(Keys::TABLE)
+                .and_then(toml_edit::Item::as_table_like)
+                .and_then(|tools| tools.get(key))
+                .and_then(toml_edit::Item::as_value)?;
+            let mut value = value.clone();
+            value.decor_mut().clear();
+            Some((key, value))
+        })
+        .collect();
     if stated.is_empty() {
         return Ok(written);
     }
@@ -2005,6 +1999,137 @@ mod tests {
         assert_eq!(eff.models.openai, "g-openai", "inherited from global");
         assert_eq!(eff.models.anthropic, "c-anthropic", "child override");
         assert!(eff.realm.contains_key("global") && eff.realm.contains_key("child"));
+    }
+
+    /// The near-compaction switch a config states, read from what the
+    /// config writes.
+    fn stated_near_notice(config: &Config) -> Option<bool> {
+        serde_json::to_value(config).expect("the config serializes")["compaction"]["near_notice"]
+            .as_bool()
+    }
+
+    /// A child realm inherits its parent's near-compaction switch through
+    /// the composed chain. The switch is inherited on its own: a child that
+    /// states nothing, or another key of the section, keeps its parent's
+    /// choice, and a child that states the switch wins and keeps its
+    /// parent's other compaction keys.
+    #[tokio::test]
+    async fn effective_reader_inherits_the_near_compaction_switch_from_the_parent_realm() {
+        use crate::connection::{RealmConfigSection, RealmId};
+
+        async fn desk_under(parent: &str, child: &str) -> Config {
+            let mut global = Config::from_persisted_toml(parent)
+                .expect("the parent document parses")
+                .0;
+            global
+                .realm
+                .insert("global".to_string(), RealmConfigSection::default());
+            let mut desk = Config::from_persisted_toml(child)
+                .expect("the child document parses")
+                .0;
+            desk.realm.insert(
+                "desk".to_string(),
+                RealmConfigSection {
+                    parent: Some(RealmId::global()),
+                    ..Default::default()
+                },
+            );
+            let docs = [("global".to_string(), global), ("desk".to_string(), desk)]
+                .into_iter()
+                .collect();
+            EffectiveConfigReader::new(Arc::new(MapSource { docs }))
+                .effective_config(&RealmId::parse("desk").expect("a realm id"))
+                .await
+                .expect("the chain composes")
+        }
+        const OFF: &str = "[compaction]\nnear_notice = false\nrecent_turn_budget = 6\n";
+
+        let silent = desk_under(OFF, "").await;
+        assert_eq!(
+            stated_near_notice(&silent),
+            Some(false),
+            "a child that states nothing keeps its parent's switch"
+        );
+        assert_eq!(silent.compaction.recent_turn_budget, 6);
+
+        let tuned = desk_under(OFF, "[compaction]\nmax_summary_tokens = 2048\n").await;
+        assert_eq!(
+            stated_near_notice(&tuned),
+            Some(false),
+            "a child that tunes another key of the section keeps its parent's switch"
+        );
+        assert_eq!(tuned.compaction.max_summary_tokens, 2048);
+
+        let restated = desk_under(OFF, "[compaction]\nnear_notice = true\n").await;
+        assert_eq!(
+            stated_near_notice(&restated),
+            Some(true),
+            "a child that states the switch wins"
+        );
+        assert_eq!(
+            restated.compaction.recent_turn_budget, 6,
+            "and stating the switch alone keeps its parent's other compaction keys"
+        );
+    }
+
+    /// A realm's document keeps a stated near-compaction switch through
+    /// later writes: a patch of another key writes the switch back, a read
+    /// hands it back, and a `null` takes the statement back.
+    #[tokio::test]
+    async fn a_later_write_keeps_a_stated_near_compaction_switch() {
+        let temp = tempfile::tempdir().expect("a directory");
+        let path = temp.path().join("config.toml");
+        let store = FileConfigStore::new(
+            path.clone(),
+            *crate::model_profile::test_catalog::TEST_CATALOG,
+        );
+
+        let written = store
+            .patch(ConfigDelta(
+                serde_json::json!({ "compaction": { "near_notice": false } }),
+            ))
+            .await
+            .expect("the switch is written");
+        assert_eq!(stated_near_notice(&written), Some(false));
+
+        let later = store
+            .patch(ConfigDelta(serde_json::json!({ "max_tokens": 2048 })))
+            .await
+            .expect("another key is written");
+        assert_eq!(later.max_tokens, Some(2048));
+        assert_eq!(
+            stated_near_notice(&later),
+            Some(false),
+            "a later write of another key keeps the switch"
+        );
+        let document = tokio::fs::read_to_string(&path)
+            .await
+            .expect("the document");
+        assert!(
+            document.contains("near_notice = false"),
+            "the document on disk states the switch: {document}"
+        );
+        assert_eq!(
+            stated_near_notice(&store.get().await.expect("the config")),
+            Some(false),
+            "a read hands the switch back"
+        );
+
+        let removed = store
+            .patch(ConfigDelta(
+                serde_json::json!({ "compaction": { "near_notice": null } }),
+            ))
+            .await
+            .expect("the key is removed");
+        assert_eq!(
+            stated_near_notice(&removed),
+            None,
+            "a null takes the statement back"
+        );
+        let document = tokio::fs::read_to_string(&path)
+            .await
+            .expect("the document");
+        assert!(!document.contains("near_notice"), "{document}");
     }
 
     fn workspace_confinement() -> crate::ConfinementConfig {
@@ -4968,6 +5093,42 @@ tier = \"r2\"\n";
 
     fn opted_in_keys() -> crate::WorkGraphAttentionHostKeys {
         attention_keys_of(&opted_in_document())
+    }
+
+    #[tokio::test]
+    async fn host_workgraph_intervals_survive_replace_and_patch_atomically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::WorkGraphAttentionHostKeys as Keys;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("config.toml");
+        let lease = Keys::DEFAULT_CLAIM_LEASE_SECONDS;
+        let stale = Keys::STALE_AFTER_SECONDS;
+        tokio::fs::write(&path, format!("[tools]\n{lease} = 120\n{stale} = 30\n")).await?;
+        let store = FileConfigStore::new(
+            path.clone(),
+            *crate::model_profile::test_catalog::TEST_CATALOG,
+        );
+        let typed = store.get().await?;
+        assert!(Keys::named_in_json(&serde_json::to_value(&typed)?).is_none());
+        store.set(typed).await?;
+        let after = tokio::fs::read_to_string(&path).await?;
+        let keys = attention_keys_of(&after);
+        assert_eq!(keys.default_claim_lease_seconds(), Some(120));
+        assert_eq!(keys.stale_after_seconds(), Some(30));
+        let patch = |value| ConfigDelta(serde_json::json!({"tools":{lease:value}}));
+        assert!(store.patch(patch(0)).await.is_err());
+        assert_eq!(tokio::fs::read_to_string(&path).await?, after);
+        store.patch(patch(90)).await?;
+        let keys = attention_keys_of(&tokio::fs::read_to_string(&path).await?);
+        assert_eq!(keys.default_claim_lease_seconds(), Some(90));
+        assert_eq!(keys.stale_after_seconds(), Some(30));
+        store
+            .patch(ConfigDelta(serde_json::json!({"tools":{stale:null}})))
+            .await?;
+        let keys = attention_keys_of(&tokio::fs::read_to_string(&path).await?);
+        assert_eq!(keys.default_claim_lease_seconds(), Some(90));
+        assert_eq!(keys.stale_after_seconds(), None);
+        Ok(())
     }
 
     /// The typed model does not carry the two keys, so a full replace

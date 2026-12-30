@@ -853,6 +853,109 @@ class UnknownEvent(Event):
 
 
 # ---------------------------------------------------------------------------
+# Model fallback
+# ---------------------------------------------------------------------------
+
+#: Why a model-fallback target can be skipped. A server newer than this SDK
+#: may send a reason that is not listed here; it is delivered as its wire
+#: string.
+MODEL_FALLBACK_SKIP_REASONS: frozenset[str] = frozenset({
+    "provider_boundary",
+    "auth_unavailable",
+    "context_fit",
+    "context_unknown",
+    "output_budget",
+    "tool_parity",
+    "modality_parity",
+    "request_unsupported",
+    "admission_unavailable",
+    "tool_choice_unsupported",
+    "reasoning_effort_unsupported",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class ModelFallbackModel:
+    """A model that a model-fallback event names."""
+
+    provider: str = ""
+    model: str = ""
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ModelFallbackEvent(UnknownEvent):
+    """Base of the typed model-fallback events.
+
+    Each one is an :class:`UnknownEvent`: its ``type`` and ``data`` are what
+    the plain ``UnknownEvent`` carried before these classes existed, and it
+    compares equal to that plain event. Code written against ``UnknownEvent``
+    reads a model-fallback event unchanged.
+
+    ``attempt`` is the one-based failed attempt the fallback belongs to,
+    where the event carries a retry schedule.
+    """
+
+    attempt: int | None = None
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, UnknownEvent):
+            return self.type == other.type and self.data == other.data
+        return NotImplemented
+
+    __hash__ = UnknownEvent.__hash__
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ModelFallbackStaged(ModelFallbackEvent):
+    """A fallback target was selected for the retry of a failed request.
+
+    The run then either goes on with ``target``
+    (:class:`ModelFallbackCommitted`) or does not use it
+    (:class:`ModelFallbackSkipped`).
+    """
+
+    previous: ModelFallbackModel = field(default_factory=ModelFallbackModel)
+    target: ModelFallbackModel = field(default_factory=ModelFallbackModel)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ModelFallbackSkipped(ModelFallbackEvent):
+    """A fallback target was not used.
+
+    ``target`` is the model and ``reason`` says why: one of
+    :data:`MODEL_FALLBACK_SKIP_REASONS`, or the wire string of a reason this
+    SDK version does not list. ``context`` is the context budget fact of a
+    skip that is about the context window.
+    """
+
+    target: ModelFallbackModel = field(default_factory=ModelFallbackModel)
+    reason: str = ""
+    context: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ModelFallbackCommitted(ModelFallbackEvent):
+    """The run goes on with ``target`` in place of ``previous``."""
+
+    previous: ModelFallbackModel = field(default_factory=ModelFallbackModel)
+    target: ModelFallbackModel = field(default_factory=ModelFallbackModel)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ModelFallbackTargetFailed(ModelFallbackEvent):
+    """A request failed on a fallback target the session had moved to.
+
+    ``error`` is the failure's message and ``error_report`` its typed report.
+    The event carries no retry schedule, so ``attempt`` is ``None``.
+    """
+
+    previous: ModelFallbackModel = field(default_factory=ModelFallbackModel)
+    target: ModelFallbackModel = field(default_factory=ModelFallbackModel)
+    error: str = ""
+    error_report: AgentErrorReport | None = None
+
+
+# ---------------------------------------------------------------------------
 # Wire → typed parser
 # ---------------------------------------------------------------------------
 
@@ -1837,6 +1940,80 @@ def _validate_known_event(event_type: str, raw: dict[str, Any]) -> None:
             _require_bool(raw, field_name)
 
 
+def _parse_model_fallback_model(raw: Any) -> ModelFallbackModel:
+    if not isinstance(raw, dict):
+        raise ValueError("a model identity must be object")
+    return ModelFallbackModel(
+        provider=_require_str(raw, "provider"),
+        model=_require_str(raw, "model"),
+    )
+
+
+def _model_fallback_attempt(raw: dict[str, Any]) -> int | None:
+    retry = raw.get("retry")
+    plan = retry.get("plan") if isinstance(retry, dict) else None
+    attempt = plan.get("attempt") if isinstance(plan, dict) else None
+    return attempt if type(attempt) is int else None
+
+
+def _parse_model_fallback_event(
+    event_type: str,
+    raw: dict[str, Any],
+) -> ModelFallbackEvent | None:
+    """The typed reading of a model-fallback event, or ``None``.
+
+    ``None`` for any other event type, and for a payload that does not have
+    the shape this SDK reads: the caller then delivers the plain
+    :class:`UnknownEvent` it delivered before the typed classes existed, so
+    no event is lost to its typing.
+    """
+    try:
+        if event_type == "model_fallback_skipped":
+            target = raw.get("target")
+            if not isinstance(target, dict):
+                return None
+            context = target.get("context")
+            return ModelFallbackSkipped(
+                type=event_type,
+                data=raw,
+                attempt=_model_fallback_attempt(raw),
+                target=_parse_model_fallback_model(target.get("identity")),
+                reason=_require_str(target, "reason"),
+                context=context if isinstance(context, dict) else None,
+            )
+        if event_type == "model_fallback_staged":
+            return ModelFallbackStaged(
+                type=event_type,
+                data=raw,
+                attempt=_model_fallback_attempt(raw),
+                previous=_parse_model_fallback_model(raw.get("previous")),
+                target=_parse_model_fallback_model(raw.get("target")),
+            )
+        if event_type == "model_fallback_committed":
+            return ModelFallbackCommitted(
+                type=event_type,
+                data=raw,
+                attempt=_model_fallback_attempt(raw),
+                previous=_parse_model_fallback_model(raw.get("previous")),
+                target=_parse_model_fallback_model(raw.get("target")),
+            )
+        if event_type == "model_fallback_target_failed":
+            report = _parse_agent_error_report(raw.get("error"))
+            if report is None:
+                return None
+            return ModelFallbackTargetFailed(
+                type=event_type,
+                data=raw,
+                previous=_parse_model_fallback_model(raw.get("previous")),
+                target=_parse_model_fallback_model(raw.get("target")),
+                error=report.message,
+                error_report=report,
+            )
+    except ValueError:
+        return None
+    return None
+
+
 def parse_event(raw: dict[str, Any]) -> Event:
     """Parse a raw event dict (from the wire) into a typed :class:`Event`.
 
@@ -1878,6 +2055,11 @@ def parse_event(raw: dict[str, Any]) -> Event:
             # than rejecting a control/keepalive frame outright).
             return _malformed(raw, "missing event type discriminant")
         if event_type in KNOWN_AGENT_EVENT_TYPES:
+            # A model-fallback event is read into its typed class, which is
+            # an UnknownEvent carrying the same `type` and `data`.
+            fallback = _parse_model_fallback_event(event_type, raw)
+            if fallback is not None:
+                return fallback
             # A schema-known event type this SDK version has no parser class for
             # yet: a genuine forward-compatible event, surfaced as an explicit
             # UnknownEvent marker (raw preserved) — not a fabricated typed event.

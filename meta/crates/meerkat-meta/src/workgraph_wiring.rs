@@ -16,7 +16,7 @@
 //! `owner_id` choice. Meerkat hosts refuse to invent a realm, so callers must
 //! always pass a real one.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use meerkat::{
@@ -168,7 +168,7 @@ pub fn hold_attention_continuity_witness(
 }
 
 /// [`open_workgraph_service_reporting`] for a host that holds what its
-/// configuration file states about the attention weighing ledger.
+/// configuration file states about the attention weighing ledger and claims.
 ///
 /// This is the one place a gateway takes up the host's two statements about
 /// the attention weighing ledger: the opt-in
@@ -176,8 +176,8 @@ pub fn hold_attention_continuity_witness(
 /// [`AttentionLedgerOptIn::from_host_keys`]) and the directory of the
 /// continuity witness (`[tools] workgraph_attention_continuity_witness_dir`,
 /// placed for this state directory by
-/// [`attention_continuity_witness_place`]). `attention` is the two keys as
-/// the host configuration file states them
+/// [`attention_continuity_witness_place`]). `attention` carries these keys
+/// and any claim intervals the host configuration file states
 /// ([`crate::gateway_composition::load_gateway_host_workgraph_attention`],
 /// or the native realm's documents): the typed configuration the gateway's
 /// agents are built from does not carry them. The store is opened as for
@@ -207,7 +207,8 @@ pub fn open_workgraph_service_for_host(
 
 /// Put what the host states about the attention weighing ledger on a
 /// WorkGraph service, whatever store the service was built over: the opt-in
-/// and the place of the continuity witness the host named.
+/// and the place of the continuity witness the host named. Apply any
+/// default claim lease and staleness threshold independently of the ledger.
 ///
 /// One rule for every WorkGraph service of a Meta host: the host's
 /// statement goes with the service, and the STORE answers what it keeps at
@@ -263,7 +264,9 @@ pub fn with_host_workgraph_attention(
     };
     let host = AttentionLedgerHost::new(AttentionLedgerOptIn::from_host_keys(attention))
         .with_continuity_witness_place(witness_place);
-    service.with_attention_ledger_host(host)
+    service
+        .with_operational_host_keys(attention)
+        .with_attention_ledger_host(host)
 }
 
 /// The WorkGraph steps of a runtime's start, in their one order, before any
@@ -430,7 +433,13 @@ impl WorkGraphAttentionLedgerStart {
 #[non_exhaustive]
 pub struct WorkGraphStores {
     graph: Arc<dyn WorkGraphStore>,
-    register: Arc<dyn meerkat::WorkRegisterStore>,
+    register: RegisterBackend,
+}
+
+#[derive(Clone)]
+enum RegisterBackend {
+    Durable(Arc<SqliteWorkGraphStore>),
+    Ephemeral(Arc<meerkat::MemoryWorkRegisterStore>),
 }
 
 impl WorkGraphStores {
@@ -445,7 +454,7 @@ impl WorkGraphStores {
                 let store = Arc::new(store);
                 Ok(Self {
                     graph: Arc::clone(&store) as Arc<dyn WorkGraphStore>,
-                    register: store,
+                    register: RegisterBackend::Durable(store),
                 })
             }
             Err(error) => {
@@ -465,7 +474,9 @@ impl WorkGraphStores {
     pub fn ephemeral() -> Self {
         let graph = Arc::new(MemoryWorkGraphStore::new());
         Self {
-            register: Arc::new(meerkat::MemoryWorkRegisterStore::beside(Arc::clone(&graph))),
+            register: RegisterBackend::Ephemeral(Arc::new(
+                meerkat::MemoryWorkRegisterStore::beside(Arc::clone(&graph)),
+            )),
             graph,
         }
     }
@@ -478,7 +489,7 @@ impl WorkGraphStores {
         scoped_workgraph_service(Arc::clone(&self.graph), mob_id)
     }
 
-    /// Scope this graph to the mob with the launch's own attention settings.
+    /// Scope this graph to the mob with the launch's attention and claim settings.
     /// The register store stays paired with exactly this graph.
     #[must_use]
     pub fn service_for_host(
@@ -517,8 +528,86 @@ impl WorkGraphStores {
     /// The store of the register kept in this graph.
     #[must_use]
     pub fn register(&self) -> Arc<dyn meerkat::WorkRegisterStore> {
-        Arc::clone(&self.register)
+        match &self.register {
+            RegisterBackend::Durable(store) => store.clone(),
+            RegisterBackend::Ephemeral(store) => store.clone(),
+        }
     }
+
+    /// Take the register for one gateway launch. Only an authoritative
+    /// launch with an enabled register surface may enroll a durable writer.
+    /// A copy may have lost a withdrawal or spend. Withhold current reads
+    /// too if the independent witness cannot establish continuity.
+    #[must_use]
+    pub fn gateway_register(
+        &self,
+        authority: crate::mob_composition_manifest::CompositionAuthority,
+        member_tools: bool,
+        state_dir: &Path,
+    ) -> Option<Arc<dyn meerkat::WorkRegisterStore>> {
+        self.gateway_register_in(authority, member_tools, state_dir, || {
+            std::env::var_os("META_WORK_REGISTER_WITNESS_DIR")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    crate::storage_layout::default_gateway_home()
+                        .ok()
+                        .map(|home| home.join("work-register-witnesses"))
+                })
+        })
+    }
+
+    fn gateway_register_in(
+        &self,
+        authority: crate::mob_composition_manifest::CompositionAuthority,
+        member_tools: bool,
+        state_dir: &Path,
+        directory: impl FnOnce() -> Option<PathBuf>,
+    ) -> Option<Arc<dyn meerkat::WorkRegisterStore>> {
+        if !authority.speaks_for_composition()
+            || !(member_tools || crate::console_work_grants::configured())
+        {
+            return None;
+        }
+        if let RegisterBackend::Durable(store) = &self.register
+            && directory()
+                .and_then(|dir| register_witness_path(store.path(), state_dir, &dir))
+                .is_none_or(|path| store.claim_register_writer(path).is_err())
+        {
+            tracing::warn!(
+                "work register unavailable: cannot establish continuity with its independent \
+                 witness; check META_WORK_REGISTER_WITNESS_DIR and the active writer"
+            );
+            return None;
+        }
+        Some(self.register())
+    }
+}
+
+/// Keep one file per physical database across gateway restarts. An explicit
+/// WorkGraph directory can be outside the gateway's own state directory.
+/// The witness must survive a restore of either directory.
+fn register_witness_path(database: &Path, state: &Path, directory: &Path) -> Option<PathBuf> {
+    use crate::storage_layout::canonicalize_storage_root;
+    use sha2::{Digest, Sha256};
+
+    if !directory.is_absolute() {
+        return None;
+    }
+    let database = database.canonicalize().ok()?;
+    let graph_dir = database.parent()?;
+    let state = canonicalize_storage_root(state).ok()?;
+    let independent = |dir: &Path| !dir.starts_with(&state) && !dir.starts_with(graph_dir);
+    let directory = canonicalize_storage_root(directory).ok()?;
+    if !independent(&directory) {
+        return None;
+    }
+    std::fs::create_dir_all(&directory).ok()?;
+    let directory = directory.canonicalize().ok()?;
+    if !independent(&directory) {
+        return None;
+    }
+    let id = Sha256::digest(database.as_os_str().as_encoded_bytes());
+    Some(directory.join(format!("{id:x}.witness")))
 }
 
 /// The register store a launch hands on for its members' register tools
@@ -697,6 +786,12 @@ struct ScopePinnedWorkGraphTools {
     realm_id: String,
     namespace: String,
     plane: ToolPlane,
+    /// The mob of the member whose build carries these tools, where the
+    /// build names one: an offer of that member to an agent key that holds
+    /// a name alone names a member of this mob
+    /// ([`offer_with_the_acceptor_by_member_id`]). `None` for the factory
+    /// default, and for a build that names no mob.
+    mob_id: Option<meerkat_mob::MobId>,
 }
 
 /// Whose WorkGraph tools a [`ScopePinnedWorkGraphTools`] stands in front of.
@@ -708,11 +803,14 @@ enum ToolPlane {
     FactoryDefault,
     /// The tools a mob member's build carries
     /// ([`MemberWorkGraphTools`]). Every call is guarded and forwarded with
-    /// the bytes it was made with: nothing is rewritten, and a call that
-    /// names another realm or namespace meets the inner surface's own
-    /// refusal after the guard. The admission belongs to the member's mob
-    /// runtime, so a guarded call that arrives before the runtime filled it
-    /// is refused, never forwarded unguarded.
+    /// the bytes it was made with, and a call that names another realm or
+    /// namespace meets the inner surface's own refusal after the guard.
+    /// Two calls are forwarded rewritten, each in one argument: an admitted
+    /// reassign whose target is a member's session (lowered to the
+    /// member's owner form), and an offer whose acceptor names a member by
+    /// its name (named by member id). The admission belongs to the
+    /// member's mob runtime, so a guarded call that arrives before the
+    /// runtime filled it is refused, never forwarded unguarded.
     Member,
 }
 
@@ -743,6 +841,7 @@ impl ScopePinnedWorkGraphTools {
             realm_id: service.default_realm_id().to_string(),
             namespace: service.default_namespace().as_str().to_string(),
             plane: ToolPlane::FactoryDefault,
+            mob_id: None,
         }
     }
 
@@ -750,11 +849,13 @@ impl ScopePinnedWorkGraphTools {
     /// the admission of that mob's runtime. `service` is the mob's scoped
     /// service, which the occupancy check reads; the calls themselves go to
     /// `tools`, so whatever the member's own surface answers it still
-    /// answers.
+    /// answers. `mob_id` is the mob the build names for its member, where
+    /// it names one.
     fn over_member_tools(
         tools: Arc<dyn meerkat_core::AgentToolDispatcher>,
         service: &WorkGraphService,
         admission: WorkGraphAdmissionSlot,
+        mob_id: Option<meerkat_mob::MobId>,
     ) -> Self {
         Self {
             inner: tools,
@@ -763,6 +864,7 @@ impl ScopePinnedWorkGraphTools {
             realm_id: service.default_realm_id().to_string(),
             namespace: service.default_namespace().as_str().to_string(),
             plane: ToolPlane::Member,
+            mob_id,
         }
     }
 
@@ -813,6 +915,10 @@ impl ScopePinnedWorkGraphTools {
     /// answer for both ([`no_bindable_member_denial`]), and so is a
     /// witnessed `workgraph_policy_escalate` whose supervisor key names one
     /// ([`Self::admit_escalation`]).
+    ///
+    /// An offer takes no permit. Only explicit local agent keys use
+    /// [`offer_with_the_acceptor_by_member_id`]. Core binds typed member
+    /// addresses to the offering actor's mob.
     async fn admit(
         &self,
         name: &str,
@@ -827,6 +933,13 @@ impl ScopePinnedWorkGraphTools {
     > {
         if name == "workgraph_policy_escalate" && witnessed {
             return self.admit_escalation(name, pinned).await;
+        }
+        if name == ORDER_OFFER_TOOL {
+            // No admission is taken and nothing is judged here: the
+            // acceptor is named by member id, and the inner surface decides
+            // the offer as it decides one that named the member id.
+            let offer = offer_with_the_acceptor_by_member_id(self.mob_id.as_ref(), name, pinned)?;
+            return Ok((None, offer));
         }
         if name != "workgraph_attention_reassign" || !witnessed {
             return Ok((None, pinned));
@@ -988,6 +1101,37 @@ impl ScopePinnedWorkGraphTools {
 /// form that names no member WorkGraph work may be bound to.
 const NO_BINDABLE_MEMBER_DENIAL: &str = "workgraph_member_not_bindable";
 
+/// The stock tool a member offers a work order with.
+const ORDER_OFFER_TOOL: &str = "workgraph_order_offer";
+
+/// Normalize only an explicit local agent key, as the RPC door does
+/// ([`crate::rpc::work_order_methods::acceptor_by_member_id`]). A bare
+/// agent key takes the mob from the build. Forward all other forms byte
+/// for byte. Core resolves `member_id` and `identity` using the bound
+/// actor and rejects malformed offers.
+fn offer_with_the_acceptor_by_member_id(
+    mob: Option<&meerkat_mob::MobId>,
+    name: &str,
+    pinned: Box<serde_json::value::RawValue>,
+) -> Result<Box<serde_json::value::RawValue>, meerkat_core::ToolError> {
+    let Ok(mut args) = serde_json::from_str::<serde_json::Value>(pinned.get()) else {
+        return Ok(pinned);
+    };
+    let Some(acceptor) = args
+        .get("acceptor")
+        .and_then(|acceptor| crate::rpc::work_order_methods::acceptor_by_member_id(mob, acceptor))
+    else {
+        return Ok(pinned);
+    };
+    args["acceptor"] = acceptor;
+    serde_json::value::RawValue::from_string(args.to_string()).map_err(|error| {
+        meerkat_core::ToolError::invalid_arguments(
+            name,
+            format!("failed to encode the offer with its acceptor named by member id: {error}"),
+        )
+    })
+}
+
 /// The tool plane's answer for a target or supervisor key of this mob's
 /// member form that names no member it may bind: a name no member holds
 /// and a member private to a person get this one denial, with the same
@@ -1136,8 +1280,9 @@ impl meerkat_core::AgentToolDispatcher for ScopePinnedWorkGraphTools {
 /// before the write ([`ScopePinnedWorkGraphTools`], [`ToolPlane::Member`]).
 /// A member's tools answer a private member as they answer a name no
 /// member holds, with one denial, so the answer tells nothing about a
-/// member the caller may not see. Every other call reaches the member's
-/// own surface with the bytes it was made with.
+/// member the caller may not see. Only a local agent key in an offer
+/// can be rewritten ([`offer_with_the_acceptor_by_member_id`]). Typed
+/// member addresses reach Core unchanged.
 ///
 /// The value is late-bound twice. The scope is bound when the runtime
 /// prepares its mob, before any member is built ([`Self::bind`]): a member
@@ -1286,9 +1431,18 @@ impl MemberWorkGraphTools {
         let Some(build) = req.build.as_mut() else {
             return;
         };
+        // The mob the build names for its member: a member's offer to an
+        // agent key that holds a name alone names a member of that mob.
+        let mob_id = build
+            .mob_member_binding
+            .as_ref()
+            .map(|binding| meerkat_mob::MobId::from(binding.mob_id.as_str()));
         if self.of_a_hosted_mob(build) {
             if let Some(tools) = build.workgraph_tools.take() {
-                build.workgraph_tools = Some(Arc::new(HostedMemberWorkGraphTools { inner: tools }));
+                build.workgraph_tools = Some(Arc::new(HostedMemberWorkGraphTools {
+                    inner: tools,
+                    mob_id,
+                }));
             }
             return;
         }
@@ -1308,6 +1462,7 @@ impl MemberWorkGraphTools {
                 tools,
                 &service,
                 self.admission_slot(),
+                mob_id,
             )));
         }
     }
@@ -1336,11 +1491,14 @@ impl MemberWorkGraphTools {
 /// refused the two calls that admission judges,
 /// `workgraph_attention_reassign` and `workgraph_policy_escalate`, with or
 /// without a goal's attention in the turn: the host makes both changes for
-/// that mob with its own WorkGraph methods. Every other call reaches the
-/// member's own surface with the bytes it was made with, and the catalog
-/// is the member's own.
+/// that mob with its own WorkGraph methods. As in the launch mob, only
+/// explicit local agent keys on offers can be rewritten
+/// ([`offer_with_the_acceptor_by_member_id`]). Core handles typed member
+/// addresses on the member's own surface.
 struct HostedMemberWorkGraphTools {
     inner: Arc<dyn meerkat_core::AgentToolDispatcher>,
+    /// The mob the build names for its member.
+    mob_id: Option<meerkat_mob::MobId>,
 }
 
 impl HostedMemberWorkGraphTools {
@@ -1357,6 +1515,20 @@ impl HostedMemberWorkGraphTools {
                  methods"
             ))
         })
+    }
+
+    /// The arguments the call `call` forwards with: an offer's with its
+    /// acceptor named by member id, and `None` for every other call, which
+    /// forwards as it was made.
+    fn forwarded_args(
+        &self,
+        call: &meerkat_core::types::ToolCallView<'_>,
+    ) -> Result<Option<Box<serde_json::value::RawValue>>, meerkat_core::ToolError> {
+        if call.name != ORDER_OFFER_TOOL {
+            return Ok(None);
+        }
+        offer_with_the_acceptor_by_member_id(self.mob_id.as_ref(), call.name, call.args.to_owned())
+            .map(Some)
     }
 }
 
@@ -1381,7 +1553,16 @@ impl meerkat_core::AgentToolDispatcher for HostedMemberWorkGraphTools {
         if let Some(refusal) = Self::refusal(call.name) {
             return Err(refusal);
         }
-        self.inner.dispatch(call).await
+        let Some(forwarded) = self.forwarded_args(&call)? else {
+            return self.inner.dispatch(call).await;
+        };
+        self.inner
+            .dispatch(meerkat_core::types::ToolCallView {
+                id: call.id,
+                name: call.name,
+                args: &forwarded,
+            })
+            .await
     }
 
     async fn dispatch_with_context(
@@ -1392,7 +1573,19 @@ impl meerkat_core::AgentToolDispatcher for HostedMemberWorkGraphTools {
         if let Some(refusal) = Self::refusal(call.name) {
             return Err(refusal);
         }
-        self.inner.dispatch_with_context(call, context).await
+        let Some(forwarded) = self.forwarded_args(&call)? else {
+            return self.inner.dispatch_with_context(call, context).await;
+        };
+        self.inner
+            .dispatch_with_context(
+                meerkat_core::types::ToolCallView {
+                    id: call.id,
+                    name: call.name,
+                    args: &forwarded,
+                },
+                context,
+            )
+            .await
     }
 }
 
@@ -1554,6 +1747,26 @@ mod tests {
     use super::*;
     use meerkat::{AgentFactory, Config, CreateWorkItemRequest, WorkGraphStoreKind};
 
+    #[test]
+    fn native_order_addresses_reach_the_actor_bound_tool_unchanged() {
+        let mob = meerkat_mob::MobId::from("launch");
+        for raw in [
+            r#"{ "acceptor": { "kind":"member_id", "member_id":"mk--team_calice" } }"#,
+            r#"{ "acceptor": { "kind":"identity", "identity":"mk--team_calice" } }"#,
+            r#"{ "acceptor": { "kind":"identity", "identity":"team:alice", "mob_id":"other" } }"#,
+            r#"{ "acceptor": { "kind":"member", "member":"team:alice" } }"#,
+        ] {
+            for scope in [None, Some(&mob)] {
+                let pinned =
+                    serde_json::value::RawValue::from_string(raw.to_string()).expect("offer");
+                let forwarded =
+                    offer_with_the_acceptor_by_member_id(scope, ORDER_OFFER_TOOL, pinned)
+                        .expect("only Core interprets the address");
+                assert_eq!(forwarded.get(), raw);
+            }
+        }
+    }
+
     fn test_builder(dir: &Path) -> FactoryAgentBuilder {
         FactoryAgentBuilder::new(AgentFactory::new(dir).comms(true), Config::default())
     }
@@ -1576,6 +1789,157 @@ mod tests {
         assert!(member_work_register_store(false, Some(stores.register())).is_none());
         assert!(member_work_register_store(true, None).is_none());
         assert!(member_work_register_store(false, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn gateway_register_requires_an_enabled_authoritative_launch_and_an_external_directory() {
+        use crate::mob_composition_manifest::CompositionAuthority::{
+            Authoritative, NonAuthoritative,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let graph = root.path().join("graph");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir(&graph).unwrap();
+        let stores = WorkGraphStores::open(&graph).unwrap();
+        let disabled = || panic!("a disabled register must not resolve its witness");
+        assert!(
+            stores
+                .gateway_register_in(NonAuthoritative, true, &state, disabled)
+                .is_none()
+        );
+        crate::console_work_grants::with_test_grants("[]", async {
+            assert!(
+                stores
+                    .gateway_register_in(Authoritative, false, &state, disabled)
+                    .is_none()
+            );
+        })
+        .await;
+        let misplaced = [
+            state.join("witness"),
+            graph.join("witness"),
+            PathBuf::from("relative"),
+        ];
+        for directory in misplaced {
+            assert!(
+                stores
+                    .gateway_register_in(Authoritative, true, &state, || Some(directory))
+                    .is_none()
+            );
+        }
+        assert!(!state.join("witness").exists());
+        assert!(!graph.join("witness").exists());
+        let external = root.path().join("witness");
+        let enabled = || Some(external.clone());
+        let writer = stores
+            .gateway_register_in(Authoritative, true, &state, enabled)
+            .unwrap();
+        let second = WorkGraphStores::open(&graph).unwrap();
+        assert!(
+            second
+                .gateway_register_in(Authoritative, true, &state, enabled)
+                .is_none()
+        );
+        let separate = WorkGraphStores::open(&state).unwrap();
+        assert!(
+            separate
+                .gateway_register_in(Authoritative, true, &state, enabled)
+                .is_some()
+        );
+        drop(stores);
+        assert!(
+            second
+                .gateway_register_in(Authoritative, true, &state, enabled)
+                .is_none()
+        );
+        drop(writer);
+        assert!(
+            second
+                .gateway_register_in(Authoritative, true, &state, enabled)
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_register_refuses_a_copy_and_a_stale_restore_at_the_same_path() {
+        use crate::mob_composition_manifest::CompositionAuthority::Authoritative;
+        use meerkat::{
+            WorkActor, WorkAdmissionKey, WorkOwnerKey, WorkRegisterInput, WorkRegisterRequest,
+            WorkRegisterService,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let backup = root.path().join("backup");
+        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        let database = state.join(WORKGRAPH_STORE_FILE);
+        let old = backup.join(WORKGRAPH_STORE_FILE);
+        let claim = |stores: &WorkGraphStores, state: &Path| {
+            stores.gateway_register_in(Authoritative, true, state, || {
+                Some(root.path().join("witness"))
+            })
+        };
+        {
+            let stores = WorkGraphStores::open(&state).unwrap();
+            let register = claim(&stores, &state).unwrap();
+            let graph = stores.service("office");
+            let item = graph
+                .create(CreateWorkItemRequest {
+                    title: "Check totals".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let holder = WorkOwnerKey::principal("editor").unwrap();
+            graph
+                .claim(meerkat::ClaimWorkItemRequest {
+                    id: item.id.clone(),
+                    expected_revision: item.revision,
+                    realm_id: None,
+                    namespace: None,
+                    owner: meerkat::WorkOwner::new(holder.clone()),
+                    lease_seconds: None,
+                    lease_expires_at: None,
+                })
+                .await
+                .unwrap();
+            rusqlite::Connection::open(&database)
+                .unwrap()
+                .execute("VACUUM INTO ?1", [old.to_str().unwrap()])
+                .unwrap();
+            let actor = WorkActor::host_principal(holder).unwrap();
+            let result = WorkRegisterService::new(graph, register)
+                .bound_to(actor)
+                .input(WorkRegisterRequest::new(
+                    WorkAdmissionKey::new("check").unwrap(),
+                    WorkRegisterInput::open(item.id),
+                ))
+                .await
+                .unwrap();
+            assert!(result.receipt().is_some());
+        }
+        let current = WorkGraphStores::open(&state).unwrap();
+        assert!(claim(&current, &state).is_some());
+        drop(current);
+        let copy = WorkGraphStores::open(&backup).unwrap();
+        assert!(claim(&copy, &backup).is_none());
+        drop(copy);
+        std::fs::copy(old, &database).unwrap();
+        let stale = WorkGraphStores::open(&state).unwrap();
+        assert!(claim(&stale, &state).is_none());
+        assert!(
+            stale
+                .service("office")
+                .create(CreateWorkItemRequest {
+                    title: "Unrelated graph work".into(),
+                    ..Default::default()
+                })
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -1648,6 +2012,97 @@ mod tests {
     /// file.
     fn host_attention(host_config: &str) -> meerkat::WorkGraphAttentionHostKeys {
         meerkat::WorkGraphAttentionHostKeys::from_toml_str(host_config).expect("host config")
+    }
+
+    #[tokio::test]
+    async fn host_workgraph_intervals_reach_memory_sqlite_and_rescoped_services() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[tools]\nworkgraph_default_claim_lease_seconds = 180\nworkgraph_stale_after_seconds = 60\n",
+        )
+        .expect("host file");
+        crate::gateway_composition::load_gateway_host_config(&path).expect("agent config");
+        let keys = crate::gateway_composition::load_gateway_host_workgraph_attention(&path)
+            .expect("host keys");
+        for service in [
+            WorkGraphStores::ephemeral().service_for_host("team", None, &keys),
+            open_workgraph_service_for_host(dir.path(), "team", &keys).expect("durable"),
+        ] {
+            let scoped = meerkat_mob::mob_scoped_workgraph_service(
+                &service,
+                &meerkat_mob::MobId::from("another"),
+            )
+            .expect("mob realm")
+            .expect("scoped service");
+            assert_eq!(scoped.default_claim_lease_seconds(), Some(180));
+            assert_eq!(scoped.work_staleness_seconds(), Some(60));
+            assert_eq!(
+                scoped.attention_ledger_opt_in(),
+                AttentionLedgerOptIn::OptedOut
+            );
+            let item = scoped
+                .create(CreateWorkItemRequest {
+                    title: "claim me".to_string(),
+                    ..Default::default()
+                })
+                .await
+                .expect("create");
+            let claimed = scoped
+                .claim(meerkat::ClaimWorkItemRequest {
+                    id: item.id,
+                    expected_revision: item.revision,
+                    realm_id: None,
+                    namespace: None,
+                    owner: meerkat::WorkOwner::new(
+                        meerkat::WorkOwnerKey::principal("holder").expect("owner"),
+                    ),
+                    lease_seconds: None,
+                    lease_expires_at: None,
+                })
+                .await
+                .expect("claim");
+            let claim = claimed.claim.expect("claim");
+            let expiry = claim.lease_expires_at.expect("expiry");
+            assert_eq!((expiry - claim.claimed_at).num_seconds(), 180);
+            let page = scoped
+                .operational_page(Default::default(), None)
+                .await
+                .expect("read");
+            assert_eq!(page.rows.first().expect("row").stale, Some(false));
+        }
+        let reopened = open_workgraph_service_reporting(dir.path(), "another").expect("reopen");
+        assert_eq!(reopened.default_claim_lease_seconds(), None);
+        assert_eq!(reopened.work_staleness_seconds(), None);
+        let page = reopened
+            .operational_page(Default::default(), None)
+            .await
+            .expect("read after restart");
+        assert_eq!(page.rows.first().expect("row").stale, None);
+        let item = page.snapshot.items.first().expect("previous claim");
+        assert!(
+            item.claim
+                .as_ref()
+                .expect("claim")
+                .lease_expires_at
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn host_workgraph_intervals_are_checked_before_opening_the_store() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        for key in [
+            "workgraph_default_claim_lease_seconds",
+            "workgraph_stale_after_seconds",
+        ] {
+            std::fs::write(&path, format!("[tools]\n{key} = 0\n")).expect("host file");
+            let err = crate::gateway_composition::load_gateway_host_workgraph_attention(&path)
+                .expect_err("zero interval");
+            assert!(err.to_string().contains(key), "{err}");
+        }
     }
 
     /// The objects of the store file that belong to the attention weighing
@@ -5461,6 +5916,7 @@ comms = true
             ),
             ("meta/workgraph/release", serde_json::json!({})),
             ("meta/workgraph/block", serde_json::json!({})),
+            ("meta/workgraph/unblock", serde_json::json!({})),
             (
                 "meta/workgraph/close",
                 serde_json::json!({ "status": "cancelled" }),
@@ -5549,8 +6005,8 @@ comms = true
         }
         assert_eq!(
             held.second_reads(),
-            7,
-            "each of the seven writes asked the targets once after it"
+            8,
+            "each of the eight writes asked the targets once after it"
         );
 
         // An update asks no read after its write: a second item, renamed
@@ -5582,7 +6038,7 @@ comms = true
         assert!(renamed.get("targets_not_read").is_none(), "{renamed}");
         assert_eq!(
             held.second_reads(),
-            7,
+            8,
             "an update reads no targets after its write"
         );
         runtime.handle().stop().await.expect("stop");

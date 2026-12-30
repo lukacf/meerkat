@@ -10,6 +10,7 @@
 @import url("./pending-stack.css");
 @import url("./styles/base.css");
 @import url("./styles/topbar.css");
+@import url("./styles/mcp-access.css");
 @import url("./styles/shell.css");
 @import url("./styles/sidebar.css");
 @import url("./styles/dock.css");
@@ -17,6 +18,7 @@
 @import url("./styles/chat.css");
 @import url("./styles/operator.css");
 @import url("./styles/agent-details.css");
+@import url("./styles/agent-connections.css");
 @import url("./styles/schedules.css");
 @import url("./styles/roster.css");
 @import url("./styles/identity-changes.css");
@@ -28,9 +30,12 @@
 @import url("./styles/access.css");
 @import url("./styles/memory.css");
 @import url("./styles/workgraph.css");
+@import url("./styles/workgraph-map.css");
+@import url("./styles/workgraph-cards.css");
 @import url("./styles/work-orders.css");
 @import url("./styles/health.css");
 @import url("./styles/voice.css");
+@import url("./styles/touch.css");
 
 /* Topology: styled by the shared topology.css (console-components). */
 
@@ -108,3 +113,19 @@
   background: var(--bg-sunken);
 }
 .logline--warn { background: color-mix(in oklch, var(--warn) 5%, transparent); }
+
+.schedule-link {
+  width: min(34rem, calc(100vw - 2rem));
+  max-height: 85dvh;
+  padding: 1.25rem;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: 14px;
+  background: var(--_cc-surface-overlay);
+  color: var(--_cc-foreground);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.schedule-link::backdrop { background: rgb(0 0 0 / 45%); }
+.schedule-link h2 { font-size: 1.125rem; margin: 0; }
+.schedule-link blockquote { background: var(--_cc-surface-soft); padding: 0.875rem; border-radius: 8px; margin: 1rem 0; }
+.schedule-link__actions { display: flex; gap: 0.5rem; justify-content: flex-end; flex-wrap: wrap; }

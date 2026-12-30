@@ -2,7 +2,9 @@
 
 use std::fs;
 
-use meerkat_machine_schema::{MachineProductionOwnerRelation, canonical_machine_schemas};
+use meerkat_machine_schema::{
+    MachineProductionOwnerRelation, canonical_machine_schemas, canonical_typed_machine_catalog,
+};
 use tempfile::tempdir;
 use xtask::machines::*;
 
@@ -24,10 +26,14 @@ fn bundled_verification_outputs_match_committed_canonical_artifacts() {
         })
         .expect("canonical machines");
     assert!(!selection.machines.is_empty());
+    let typed_catalog = canonical_typed_machine_catalog();
     for machine in selection.machines {
-        let artifacts =
-            meerkat_machine_codegen::render_machine_verification_artifacts(&machine.schema)
-                .expect("verification artifacts");
+        let typed = typed_catalog
+            .machine_named(machine.schema.machine.as_str())
+            .expect("canonical typed machine");
+        let artifacts = meerkat_machine_codegen::render_typed_machine_artifacts(typed)
+            .expect("typed verification artifacts")
+            .verification;
         for (name, contents) in [
             ("model.tla", artifacts.model),
             ("exclusivity.tla", artifacts.exclusivity_model),

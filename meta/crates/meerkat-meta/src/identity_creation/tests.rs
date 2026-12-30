@@ -280,6 +280,7 @@ fn golden_spec() -> CreatedSpec {
             ),
         ]),
         tool_overrides: AgentToolOverrides::default(),
+        presentation_group: None,
     }
 }
 
@@ -347,6 +348,7 @@ fn golden_runtime_create() -> IdentityRequest {
                 spec,
                 peers: BTreeMap::new(),
                 tool_overrides: AgentToolOverrides::default(),
+                presentation_group: None,
             }],
         },
         consequences: BTreeSet::new(),
@@ -363,6 +365,7 @@ fn golden_update() -> IdentityRequest {
         action: RequestAction::Update(Box::new(UpdatedSpec {
             identity: "helper".to_owned(),
             expected_spec_digest: helper_spec_digest(),
+            model: None,
             profile: Some(ProfileChange {
                 from: ProfileName::from("assistant"),
                 to: ProfileName::from("analyst"),
@@ -382,6 +385,8 @@ fn golden_update() -> IdentityRequest {
             )]),
             peers_remove: strings(["core-1"]),
             tool_overrides: None,
+            presentation_group: None,
+            clear_presentation_group: false,
         })),
         consequences: BTreeSet::new(),
     }
@@ -1943,6 +1948,140 @@ fn tied_notices_commit_with_the_first_approver() {
     );
 }
 
+/// What the planner says of a create of one agent, for the row below.
+#[derive(Debug, PartialEq, Eq)]
+enum ToldOfACreate {
+    /// A plan, with its outcome.
+    Planned(PlannedOutcome),
+    /// Denied by the default outcome: no rule governed the create.
+    DeniedByTheDefault,
+    /// Denied by a rule that governs the create.
+    DeniedByARule,
+    /// A rule's outcome names nobody who can be asked.
+    Unavailable,
+}
+
+#[test]
+fn a_denial_says_whether_the_default_or_a_rule_gave_it() {
+    // The planner's read for the directory answers the plan and the refusal
+    // that the released function answers, and says of a denial who gave
+    // it: the default outcome, where no rule governed the change, or a
+    // rule. A refusal that is no denial was given by neither.
+    let classes = BTreeSet::from([ChangeClass::Create]);
+    let no_labels = BTreeMap::new();
+    let told = |policy: &IdentityCreationPolicy, requester: &RequesterFacts, identity: &str| {
+        let targets = [PlanTarget {
+            identity,
+            profile: "assistant",
+            authority_labels: &no_labels,
+        }];
+        let request = PlanRequest {
+            classes: &classes,
+            targets: &targets,
+            raise: false,
+            authority_field: None,
+        };
+        let told = super::approval::plan_approval_told(policy.approval(), requester, &request);
+        let released = plan_approval(policy.approval(), requester, &request);
+        match (told, released) {
+            (Ok(told), Ok(released)) => {
+                assert_eq!(told, released);
+                ToldOfACreate::Planned(told.outcome)
+            }
+            (Err(told), Err(released)) => {
+                assert_eq!(told.refusal.to_data(), released.to_data());
+                match (&told.refusal.kind, told.denied_by_default) {
+                    (
+                        IdentityRefusalKind::ChangeDenied {
+                            change: ChangeClass::Create,
+                        },
+                        true,
+                    ) => ToldOfACreate::DeniedByTheDefault,
+                    (
+                        IdentityRefusalKind::ChangeDenied {
+                            change: ChangeClass::Create,
+                        },
+                        false,
+                    ) => ToldOfACreate::DeniedByARule,
+                    (IdentityRefusalKind::ApprovalUnavailable, false) => ToldOfACreate::Unavailable,
+                    (kind, by_default) => {
+                        panic!("an unexpected refusal: {kind:?}, by the default: {by_default}")
+                    }
+                }
+            }
+            (told, released) => panic!("the two reads differ: {told:?} and {released:?}"),
+        }
+    };
+    let host = RequesterFacts::host("rpc");
+    let rules = |rules: Value| parse(&json!({"enabled": true, "approval": {"rules": rules}}));
+
+    // A rule for agents alone: no rule governs a create by the host, and
+    // the default denies it. The agents' create is planned.
+    let agents_only = rules(json!([
+        {"change": ["create"], "requester": {"kind": "agent"}, "outcome": {"kind": "allow"}}
+    ]));
+    assert_eq!(
+        told(&agents_only, &host, "helper"),
+        ToldOfACreate::DeniedByTheDefault
+    );
+    assert_eq!(
+        told(&agents_only, &lead(), "helper"),
+        ToldOfACreate::Planned(PlannedOutcome::Allow)
+    );
+
+    // A rule that governs the host's create and denies it.
+    let denied = rules(json!([
+        {"change": ["create"], "requester": {"kind": "host", "surface": "rpc"},
+         "outcome": {"kind": "deny"}}
+    ]));
+    assert_eq!(told(&denied, &host, "helper"), ToldOfACreate::DeniedByARule);
+
+    // A rule that governs it and names its approver by an authority label
+    // the host does not carry: nobody can be asked, and that is no denial.
+    let by_label = rules(json!([
+        {"change": ["create"], "requester": {"kind": "host", "surface": "rpc"},
+         "outcome": {"kind": "require_approval", "approver": {"label": "manager"}}}
+    ]));
+    assert_eq!(told(&by_label, &host, "helper"), ToldOfACreate::Unavailable);
+
+    // A default that allows is no denial, whoever gave the outcome; a rule
+    // that denies one agent by its name denies it there.
+    let mut named_out = json!({"enabled": true, "approval": {"rules": [
+        {"change": ["create"], "target": {"identity": ["helper"]}, "outcome": {"kind": "deny"}}
+    ]}});
+    named_out["approval"]["default"] = json!({"kind": "allow"});
+    let named_out = parse(&named_out);
+    assert_eq!(
+        told(&named_out, &host, "scout"),
+        ToldOfACreate::Planned(PlannedOutcome::Allow)
+    );
+    assert_eq!(
+        told(&named_out, &host, "helper"),
+        ToldOfACreate::DeniedByARule
+    );
+
+    // A rule that allows one agent by its name governs the create of that
+    // agent in the launch mob. In a mob beside the launch mob a rule by
+    // name only tightens, so it never stands in for the default: the
+    // default denies the create there, and the planner says so.
+    let named_in = rules(json!([
+        {"change": ["create"], "target": {"identity": ["helper"]}, "outcome": {"kind": "allow"}}
+    ]));
+    assert_eq!(
+        told(&named_in, &host, "helper"),
+        ToldOfACreate::Planned(PlannedOutcome::Allow)
+    );
+    assert_eq!(
+        told(&named_in, &host, "scout"),
+        ToldOfACreate::DeniedByTheDefault
+    );
+    let beside = named_in.for_a_mob_beside_the_launch_mob();
+    assert_eq!(
+        told(&beside, &host, "helper"),
+        ToldOfACreate::DeniedByTheDefault
+    );
+}
+
 #[test]
 fn the_request_digest_is_stable_across_input_order() {
     let mut first = spec("helper");
@@ -2880,6 +3019,41 @@ fn a_changed_semantic_field_cannot_be_approved_by_an_old_tap() {
 }
 
 #[test]
+fn model_changes_need_capability_and_an_offer_even_for_an_allowed_profile() {
+    let host = RequesterFacts::host("gateway");
+    let current = entry();
+    let mut config = policy_json();
+    config["model_choices"] = json!({"assistant": ["gpt-5.4-mini"]});
+    let offered = parse(&config);
+    let change = update_of(
+        &current,
+        json!({"model": {"kind":"select", "model":"gpt-5.4-mini"}}),
+    );
+    let selected =
+        update_with(&offered, &host, &current, &change).expect("host may request selection");
+    assert_eq!(selected.plan.change, ChangeClass::Capability);
+    assert_eq!(selected.plan.kind(), ApprovalKind::RequireApproval);
+    for refusal in [
+        update_with(&offered, &lead(), &current, &change).unwrap_err(),
+        update(&host, &current, &change).unwrap_err(),
+    ] {
+        assert_eq!(
+            refusal.kind,
+            IdentityRefusalKind::ChangeDenied {
+                change: ChangeClass::Capability
+            }
+        );
+        assert_eq!(refusal.field.as_deref(), Some("set.model"));
+    }
+    let reset = update_of(&current, json!({"model": {"kind":"profile_default"}}));
+    assert_eq!(
+        update(&host, &current, &reset).unwrap().plan.change,
+        ChangeClass::Capability
+    );
+    assert!(update_with(&offered, &lead(), &current, &reset).is_err());
+}
+
+#[test]
 fn a_changed_update_or_remove_field_cannot_be_approved_by_an_old_tap() {
     type Change = fn(&mut IdentityRequest);
     fn change(change: Change) -> Change {
@@ -2896,6 +3070,12 @@ fn a_changed_update_or_remove_field_cannot_be_approved_by_an_old_tap() {
         change(|request| updated_mut(request).profile = None),
         change(|request| updated_mut(request).profile = migration("assistant", "lead")),
         change(|request| updated_mut(request).profile = migration("lead", "analyst")),
+        change(|request| updated_mut(request).model = Some(AgentModelChange::ProfileDefault)),
+        change(|request| {
+            updated_mut(request).model = Some(AgentModelChange::Select {
+                model: AgentModelChoice::try_from("gpt-5.4-mini".to_owned()).unwrap(),
+            });
+        }),
         change(|request| updated_mut(request).addressability = None),
         change(|request| {
             updated_mut(request).addressability = Some(AgentAddressability::Addressable);
@@ -4330,5 +4510,126 @@ fn refusal_data_carries_the_kind_its_field_and_its_payload() {
     ];
     for (refusal, data) in cases {
         assert_eq!(refusal.to_data(), data, "{refusal}");
+    }
+}
+
+#[test]
+fn presentation_group_never_sets_a_label_or_changes_the_rule_that_matches() {
+    let policy = parse(&json!({
+        "enabled": true,
+        "approval": {"rules": [
+            {"change": ["create", "descriptive"], "outcome": {"kind": "allow"}},
+            {"change": ["create", "descriptive"], "target": {"labels": {"group": "private"}},
+             "outcome": {"kind": "deny"}}
+        ]}
+    }));
+    let host = RequesterFacts::host("console");
+    let mut requested = spec("helper");
+    requested.presentation_group = Some("  private\t".into());
+    let made = create(&policy, &host, &[requested.clone()]).unwrap();
+    let created = only_created(&made.request);
+    assert_eq!(created.presentation_group.as_deref(), Some("private"));
+    assert!(!created.spec.labels.contains_key("group"));
+    assert!(render(&made.request).as_str().contains("private"));
+    for key in ["group", "console_group"] {
+        set_labels(&mut requested, &[(key, "private")]);
+        assert_eq!(
+            create(&policy, &host, &[requested.clone()])
+                .unwrap_err()
+                .to_data()["kind"],
+            "reserved_key"
+        );
+    }
+    let protected = entry_with("assistant", &[("group", "private")]);
+    let regular = entry();
+    for set in [
+        json!({"presentation_group": "private"}),
+        json!({"clear_presentation_group": true}),
+    ] {
+        let allowed =
+            update_with(&policy, &host, &regular, &update_of(&regular, set.clone())).unwrap();
+        let RequestAction::Update(change) = &allowed.request.action else {
+            panic!("expected update")
+        };
+        assert_eq!(
+            change.change_classes(),
+            BTreeSet::from([ChangeClass::Descriptive])
+        );
+        assert!(change.authority_fields.is_none() && change.descriptive_labels.is_none());
+        assert_eq!(
+            update_with(&policy, &host, &protected, &update_of(&protected, set))
+                .unwrap_err()
+                .to_data(),
+            json!({"kind": "change_denied", "change": "descriptive"})
+        );
+    }
+}
+
+#[test]
+fn presentation_group_is_in_the_decision_and_conflicting_changes_are_refused() {
+    let host = RequesterFacts::host("console");
+    let entry = entry();
+    let change = |set| update(&host, &entry, &update_of(&entry, set));
+    let choose = change(json!({"presentation_group": "  Editorial "})).unwrap();
+    let clear = change(json!({"clear_presentation_group": true})).unwrap();
+    assert_eq!(choose.plan.kind(), ApprovalKind::Notify);
+    assert_eq!(clear.plan.kind(), ApprovalKind::Notify);
+    assert_ne!(
+        choose.request.request_digest().unwrap(),
+        clear.request.request_digest().unwrap()
+    );
+    assert!(render(&choose.request).as_str().contains("Editorial"));
+    assert!(
+        render(&clear.request)
+            .as_str()
+            .contains("Presentation group")
+    );
+    assert_ne!(
+        render(&choose.request).subject_digest(),
+        render(&clear.request).subject_digest()
+    );
+    for value in ["", "  ", "a\nb", "\u{85}test"] {
+        let err = change(json!({"presentation_group": value})).unwrap_err();
+        assert_eq!(err.to_data()["field"], "set.presentation_group");
+    }
+    let err = change(json!({"presentation_group": "News", "clear_presentation_group": true}))
+        .unwrap_err();
+    assert_eq!(err.to_data()["field"], "set.clear_presentation_group");
+}
+
+#[test]
+fn saved_build_edit_reports_only_a_direct_deferred_or_blocked_application() {
+    use meerkat_mob::{DeclaredEntryOutcome, MobError};
+    let operation_id =
+        OperationId::for_request(&RequesterFacts::host("rpc").requester, "edit").unwrap();
+    let committed = IdentityOutcome::Done {
+        operation_id,
+        agents: vec![AgentOutcome::new("helper", AgentChangeState::Committed)],
+    };
+    for (observed, expected) in [
+        (None, None),
+        (Some(DeclaredEntryOutcome::Kept), None),
+        (
+            Some(DeclaredEntryOutcome::Deferred {
+                reason: MobError::Internal("private detail".into()),
+            }),
+            Some("deferred"),
+        ),
+        (
+            Some(DeclaredEntryOutcome::Failed {
+                error: MobError::Internal("private detail".into()),
+            }),
+            Some("blocked"),
+        ),
+    ] {
+        let mut outcome = committed.clone();
+        outcome.record_build_release("helper", observed.as_ref());
+        let wire = outcome.to_json();
+        assert_eq!(wire["outcome"], "done");
+        assert_eq!(
+            wire["agents"][0].get("build_release"),
+            expected.map(Value::from).as_ref()
+        );
+        assert!(!wire.to_string().contains("private detail"));
     }
 }

@@ -1,5 +1,5 @@
 import React from "react";
-import { queryVoiceAvailability, type VoiceAvailability, type VoiceMemberDoor } from "./voice-session";
+import { queryVoiceReadiness, type VoiceAvailability, type VoiceMemberDoor, type VoiceSession } from "./voice-session";
 
 /**
  * What the console knows about one identity's voice readiness.
@@ -74,6 +74,7 @@ export function useVoiceReadiness(
   enabled: boolean,
   /** The door of a member: voice is not asked for, nor offered to, a member behind a door other than the launch mob's. */
   memberDoor?: VoiceMemberDoor,
+  idleVoice?: Pick<VoiceSession, "prepare" | "discardPreparation">,
 ): Readonly<Record<string, VoiceReadinessState>> {
   const memberDoorRef = React.useRef(memberDoor);
   memberDoorRef.current = memberDoor;
@@ -94,14 +95,44 @@ export function useVoiceReadiness(
     if (!identities.length) return;
     const abort = new AbortController();
     const timers = new Set<ReturnType<typeof setTimeout>>();
+    // Preparing an offer cannot supersede an existing call. Only the visible,
+    // writable, focused chat may own the speculative transport.
+    const owner = !voiceIdentity && focusedIdentity ? idleVoice : undefined;
+    let pageHidden = false;
+    // One attempt per visible focus and host selection. Periodic readiness
+    // must not keep creating tickets when an idle offer expires or fails.
+    let attemptedCamera: boolean | undefined;
+    const hide = () => {
+      attemptedCamera = undefined;
+      owner?.discardPreparation();
+    };
+    const pagehide = () => { pageHidden = true; hide(); };
+    const pageshow = () => { pageHidden = false; };
+    const visibilityChanged = () => { if (document.visibilityState !== "visible") hide(); };
+    if (owner) {
+      window.addEventListener("pagehide", pagehide);
+      window.addEventListener("pageshow", pageshow);
+      document.addEventListener("visibilitychange", visibilityChanged);
+    }
     for (const identity of identities) {
       let failures = 0;
       const check = async () => {
         const memberDoor = memberDoorRef.current;
-        const availability = memberDoor
-          ? await queryVoiceAvailability(baseUrl, identity, abort.signal, memberDoor)
-          : await queryVoiceAvailability(baseUrl, identity, abort.signal);
+        const answer = memberDoor
+          ? await queryVoiceReadiness(baseUrl, identity, abort.signal, memberDoor)
+          : await queryVoiceReadiness(baseUrl, identity, abort.signal);
         if (abort.signal.aborted) return;
+        const { availability } = answer;
+        if (owner && identity === focusedIdentity) {
+          if (availability === "available" && answer.instantConnect && !pageHidden && document.visibilityState === "visible") {
+            if (attemptedCamera !== answer.instantConnect.webrtcCamera) {
+              attemptedCamera = answer.instantConnect.webrtcCamera;
+              void owner.prepare(identity, answer.instantConnect);
+            }
+          } else {
+            owner.discardPreparation();
+          }
+        }
         failures = availability === "unknown" ? failures + 1 : 0;
         setState((previous) => {
           // Known values never transfer across gateways, even for the same identity.
@@ -123,10 +154,16 @@ export function useVoiceReadiness(
     }
     return () => {
       abort.abort();
+      if (owner) {
+        window.removeEventListener("pagehide", pagehide);
+        window.removeEventListener("pageshow", pageshow);
+        document.removeEventListener("visibilitychange", visibilityChanged);
+        owner.discardPreparation();
+      }
       for (const timer of timers) clearTimeout(timer);
       timers.clear();
     };
-  }, [baseUrl, identities]);
+  }, [baseUrl, identities, focusedIdentity, voiceIdentity, idleVoice]);
 
   return React.useMemo(() => {
     if (!identities.length) return NO_READINESS;

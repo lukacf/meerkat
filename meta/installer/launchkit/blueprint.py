@@ -1,12 +1,14 @@
 """Versioned deployment blueprints: desired product policy, not runtime state."""
 from __future__ import annotations
 
+import json
 import re
 from typing import Literal
 from urllib.parse import parse_qsl, urlsplit
 
 from pydantic import Field, field_validator, model_serializer, model_validator
 
+from .capability_requirements import MemberIdentity, MemberRequirements, validate_requirements
 from .schema import Advanced, Cloud, DEFAULT_MODELS, DeploymentSpec, Project, Provider, StrictModel, check_model_provider, default_model_values
 from .planning_limits import MAX_CLASSES, MAX_FLOW_STEPS, MAX_IDENTITIES, MAX_INSTANCES_PER_CLASS, MAX_PEER_EDGES
 
@@ -54,6 +56,21 @@ def validate_query_credentials(query):
     for key, value in parse_qsl(query, keep_blank_values=True):
         if CREDENTIAL_NAME.search(key) or key.lower() == "key":
             validate_credential_value(value)
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate Blueprint fields are ambiguous.")
+    return fields
+
+
+def parse_blueprint_json(data: bytes) -> dict:
+    """Preserve the reviewed declaration by rejecting duplicate keys at every depth."""
+    value = json.loads(data, object_pairs_hook=_unique_fields)
+    if not isinstance(value, dict):
+        raise ValueError("Expected a Blueprint object.")
+    return value
 
 
 class MCPGrant(StrictModel):
@@ -352,6 +369,9 @@ class Blueprint(StrictModel):
     topology: Topology
     flows: list[Flow] = Field(default_factory=list, max_length=32)
     knowledge: Knowledge = Field(default_factory=Knowledge)
+    requirements: dict[MemberIdentity, MemberRequirements] = Field(default_factory=dict, max_length=MAX_IDENTITIES,
+        json_schema_extra={"additionalProperties": False},
+        description="Logical service operations by exact member identity. Declare startup needs separately from requests the member may propose later. No credentials, grants or frontend publication.")
     acquisition: AcquisitionSetup | None = Field(default=None,
         description="Optional proposed connection-preparation role and capability ceiling. Absent keeps the current setup. Native membership, provenance, reporting policy and operation authority are supplied separately by their owners.")
 
@@ -359,6 +379,8 @@ class Blueprint(StrictModel):
     def serialize_desired_acquisition(self, handler):
         data = handler(self)
         # An unchanged plan retains historical dict/JSON and acceptance hashes.
+        if not self.requirements:
+            data.pop("requirements", None)
         if self.acquisition is None:
             data.pop("acquisition", None)
         return data
@@ -430,6 +452,8 @@ class Blueprint(StrictModel):
             raise ValueError("Class IDs and connection IDs must be unique in their respective lists.")
         if self.topology.entrypoint not in identity_set:
             raise ValueError("Choose an existing identity as the entrypoint.")
+        if self.requirements:
+            validate_requirements(self)
         if self.acquisition is not None:
             helper = self.acquisition.helper_identity
             if helper not in identity_set:

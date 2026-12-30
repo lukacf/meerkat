@@ -46,10 +46,11 @@
  * newer than this SDK may still send one this SDK does not
  * list: it reaches you as its token, never as a throw. Advisory values (an
  * agent's `readiness`, a change's `state`, a provenance's `entered` and
- * consent, a directory verdict, a plan's `outcome` and `change`, an agent's
- * `addressability` and `runtimeModeOverride` as read back, the `effect` on
- * an agent's schedules) are open: a value this SDK does not know is kept as
- * the gateway sent it.
+ * consent, a directory verdict, the `cause` of a profile the directory
+ * refuses and the `kind` of its requester, a plan's `outcome` and `change`,
+ * an agent's `addressability` and `runtimeModeOverride` as read back, the
+ * `effect` on an agent's schedules) are open: a value this SDK does not
+ * know is kept as the gateway sent it.
  */
 // errors.ts imports nothing, so this runtime import adds no cycle.
 import { ContractMismatchError, parseIdentityRefusal, type IdentityRefusal } from "./errors.js";
@@ -167,7 +168,7 @@ export interface IdentityChangeOptions {
  *
  * `name` is unique in the mob and never available again once the agent is
  * removed. `profile` is one of the mob's profiles: it gives the agent's
- * model, tools and skills. Optional: `displayName`; `instructions`, its
+ * default model, tools and skills. Optional: `displayName`; `instructions`, its
  * standing brief; `context`, descriptive and never authority; `labels`;
  * `firstMessage`, its first turn, run once (text, or a list of content
  * blocks); `peers`, the agents it can message, by name (agents of the mob,
@@ -180,6 +181,8 @@ export interface IdentityChangeOptions {
 export interface AgentSpec {
   name: string;
   profile: string;
+  /** Explicit model ID, subject to host policy. Omit to inherit the profile's model. */
+  model?: string;
   displayName?: string;
   instructions?: readonly string[];
   context?: unknown;
@@ -188,6 +191,10 @@ export interface AgentSpec {
   peers?: readonly string[];
   addressability?: AgentAddressability;
   runtimeModeOverride?: AgentRuntimeMode;
+  /** Legacy helper for the `group` label, which may participate in access policy. */
+  displayGroup?: string;
+  /** Preferred for display-only grouping in the Console. Leaves labels unchanged. */
+  presentationGroup?: string;
 }
 
 /** A create of 1 to 256 agents, all or nothing. They may name each other as peers. */
@@ -221,6 +228,76 @@ export interface AgentSet {
   profile?: string;
   addressability?: AgentAddressability;
   runtimeModeOverride?: AgentRuntimeMode;
+  /** Sets the legacy `group` label. */
+  displayGroup?: string;
+  /** Removes the legacy `group` label. */
+  clearDisplayGroup?: boolean;
+  /** Sets the display-only Console group independently of the `group` label. */
+  presentationGroup?: string;
+  /** Clears the display-only group. Omit presentationGroup when clearing. */
+  clearPresentationGroup?: boolean;
+}
+
+/** Legacy display group label. Hosts can use this label for access decisions. */
+export const DISPLAY_GROUP_LABEL = "group";
+
+const CONTROL_CHARACTER = /\p{Cc}/u;
+// The same six characters the Python SDK trims: space, tab, line feed,
+// carriage return, vertical tab and form feed.
+const OUTER_SPACE = /^[ \t\n\r\v\f]+|[ \t\n\r\v\f]+$/g;
+
+/**
+ * A display group as it is sent: a text, trimmed of spaces, tabs and line
+ * breaks at its ends, not empty, and without a control character (the
+ * gateway's rule for a label's value).
+ */
+function displayGroupValue(value: unknown, where: string): string {
+  if (typeof value !== "string") throw new TypeError(`${where} is a text`);
+  const group = value.replace(OUTER_SPACE, "");
+  if (group.length === 0) throw new TypeError(`${where} is not empty`);
+  if (CONTROL_CHARACTER.test(group)) throw new TypeError(`${where} holds no control character`);
+  return group;
+}
+
+function presentationGroupValue(value: unknown, where: string): string {
+  const group = displayGroupValue(value, where);
+  if (/^\p{White_Space}+$/u.test(group)) {
+    throw new TypeError(`${where} must contain more than whitespace`);
+  }
+  return group;
+}
+
+/** @internal Shared by the agent and Console roster readers. */
+export function readPresentationGroup(value: unknown, what: string): { presentationGroup?: string } {
+  if (value == null) return {};
+  try {
+    return { presentationGroup: presentationGroupValue(value, "presentation_group") };
+  } catch {
+    throw new ContractMismatchError(`invalid presentation_group in ${what}`);
+  }
+}
+
+/**
+ * `labels` with the display group under its label. A `group` label that
+ * names another group beside the member is refused: name the group once.
+ * The label is compared trimmed, as the member is sent.
+ */
+function labelsWithDisplayGroup(
+  labels: Readonly<Record<string, string>> | undefined,
+  displayGroup: unknown,
+  where: string,
+): Record<string, string> {
+  const merged: Record<string, string> = { ...(labels ?? {}) };
+  if (displayGroup === undefined) return merged;
+  const group = displayGroupValue(displayGroup, where);
+  const named: unknown = merged[DISPLAY_GROUP_LABEL];
+  if (named !== undefined && !(typeof named === "string" && named.replace(OUTER_SPACE, "") === group)) {
+    throw new TypeError(
+      `${where} and the label '${DISPLAY_GROUP_LABEL}' name two display groups; name one`,
+    );
+  }
+  merged[DISPLAY_GROUP_LABEL] = group;
+  return merged;
 }
 
 /**
@@ -302,14 +379,22 @@ function envelope(
 
 function agentSpecParams(agent: AgentSpec): Record<string, unknown> {
   const params: Record<string, unknown> = { name: agent.name, profile: agent.profile };
+  if (agent.model !== undefined) {
+    if (typeof agent.model !== "string" || agent.model.trim() === "") {
+      throw new TypeError("model must be a non-empty string");
+    }
+    params.model = agent.model;
+  }
   if (agent.displayName !== undefined) params.display_name = agent.displayName;
+  if (agent.presentationGroup !== undefined) {
+    params.presentation_group = presentationGroupValue(agent.presentationGroup, "presentationGroup");
+  }
   if (agent.instructions !== undefined && agent.instructions.length > 0) {
     params.instructions = [...agent.instructions];
   }
   if (agent.context !== undefined && agent.context !== null) params.context = agent.context;
-  if (agent.labels !== undefined && Object.keys(agent.labels).length > 0) {
-    params.labels = { ...agent.labels };
-  }
+  const labels = labelsWithDisplayGroup(agent.labels, agent.displayGroup, "displayGroup");
+  if (Object.keys(labels).length > 0) params.labels = labels;
   if (agent.firstMessage !== undefined) {
     params.first_message =
       typeof agent.firstMessage === "string"
@@ -338,12 +423,42 @@ export function createAgentsParams(request: CreateAgents): Record<string, unknow
 function agentSetParams(set: AgentSet): Record<string, unknown> {
   const params: Record<string, unknown> = {};
   if (set.displayName !== undefined) params.display_name = set.displayName;
+  if (set.clearPresentationGroup !== undefined && typeof set.clearPresentationGroup !== "boolean") {
+    throw new TypeError("set.clearPresentationGroup must be a boolean");
+  }
+  if (set.clearPresentationGroup) {
+    if (set.presentationGroup !== undefined) {
+      throw new TypeError("set.presentationGroup and set.clearPresentationGroup conflict");
+    }
+    params.clear_presentation_group = true;
+  } else if (set.presentationGroup !== undefined) {
+    params.presentation_group = presentationGroupValue(set.presentationGroup, "set.presentationGroup");
+  }
   if (set.instructions !== undefined) params.instructions = [...set.instructions];
   if (set.context !== undefined && set.context !== null) params.context = set.context;
-  if (set.labels !== undefined) params.labels = { ...set.labels };
-  if (set.labelsRemove !== undefined && set.labelsRemove.length > 0) {
-    params.labels_remove = [...set.labelsRemove];
+  let labels: Record<string, string> | undefined =
+    set.labels !== undefined ? { ...set.labels } : undefined;
+  const labelsRemove = [...(set.labelsRemove ?? [])];
+  if (set.clearDisplayGroup === true) {
+    if (set.displayGroup !== undefined) {
+      throw new TypeError("set.displayGroup is set or cleared, not both");
+    }
+    if (labels !== undefined && DISPLAY_GROUP_LABEL in labels) {
+      throw new TypeError(
+        `set.clearDisplayGroup removes the label '${DISPLAY_GROUP_LABEL}' that set.labels sets`,
+      );
+    }
+    if (!labelsRemove.includes(DISPLAY_GROUP_LABEL)) labelsRemove.push(DISPLAY_GROUP_LABEL);
+  } else if (set.displayGroup !== undefined) {
+    if (labelsRemove.includes(DISPLAY_GROUP_LABEL)) {
+      throw new TypeError(
+        `set.displayGroup sets the label '${DISPLAY_GROUP_LABEL}' that set.labelsRemove removes`,
+      );
+    }
+    labels = labelsWithDisplayGroup(labels, set.displayGroup, "set.displayGroup");
   }
+  if (labels !== undefined) params.labels = labels;
+  if (labelsRemove.length > 0) params.labels_remove = labelsRemove;
   if (set.profile !== undefined) params.profile = set.profile;
   if (set.addressability !== undefined) params.addressability = set.addressability;
   if (set.runtimeModeOverride !== undefined) {
@@ -558,16 +673,16 @@ export interface InstructionOutcome {
  * start; it is seated without a restart at its next delivery.
  * `instructions` is on an update's outcome only. `schedules` says how the
  * agent's schedules stand after the change ({@link SchedulesFollowed}):
- * it is on the first answer of an archive, an unarchive and a removal, on a
- * launch whose host gives the family its schedules (the stdio gateway does).
+ * when the host connects schedules, each archive, unarchive or removal
+ * that still applies reports its own attempt. A removal retry counts
+ * schedules ended on that pass.
  *
  * `seat` and `sessionId` say how the agent stands when the outcome is
  * answered: a replay of the request, and a later `operation` read, answer
  * today's session, and no `seat` once the agent is neither seated nor owed
- * its seat (it was archived or removed since). A replay and an `operation`
- * read state no `schedules` either, so do not compare a retry's answer whole
- * with the first one: the `operationId` and each agent's `state` and
- * `specDigest` are what stays.
+ * its seat (it was archived or removed since). An `operation` read does
+ * not run or report a schedule attempt. Compare retries by `operationId`
+ * and each agent's `state` and `specDigest`.
  */
 export interface AgentOutcome {
   readonly name: string;
@@ -813,6 +928,8 @@ export interface AgentSummary {
   readonly addressability: AgentAddressability | (string & {}) | null;
   readonly runtimeModeOverride: AgentRuntimeMode | (string & {}) | null;
   readonly rosterListingSuperseded?: boolean;
+  /** The display-only Console group, independent of the legacy label. */
+  readonly presentationGroup?: string;
 }
 
 function parseAgentSummaryOf(data: Record<string, unknown>, what: string): AgentSummary {
@@ -825,6 +942,7 @@ function parseAgentSummaryOf(data: Record<string, unknown>, what: string): Agent
     specDigest: text(data, "spec_digest", what),
     archived: data.archived,
     readiness: text(data, "readiness", what),
+    ...readPresentationGroup(data.presentation_group, what),
     displayName: optionalText(data, "display_name"),
     specRevision: optionalInteger(data, "spec_revision"),
     provenance:
@@ -848,10 +966,16 @@ export function parseAgentSummary(raw: unknown): AgentSummary {
  * or an update may set, under the names they set it by.
  */
 export interface AgentRecord extends AgentSummary {
+  /** The configured model ID, when reported by the gateway. */
+  readonly model?: string;
+  /** The explicit model ID, absent when the agent inherits its model. */
+  readonly modelOverride?: string;
   readonly instructions: readonly string[];
   readonly context: unknown;
   readonly labels: Readonly<Record<string, string>>;
   readonly peers: readonly string[];
+  /** The trimmed legacy `group` label, absent when the label is missing or blank. */
+  readonly displayGroup?: string;
 }
 
 /** @internal */
@@ -864,12 +988,18 @@ export function parseAgentRecord(raw: unknown): AgentRecord {
       if (typeof value === "string") labels[key] = value;
     }
   }
+  const displayGroup = (labels[DISPLAY_GROUP_LABEL] ?? "").replace(OUTER_SPACE, "");
+  const model = optionalText(data, "model");
+  const modelOverride = optionalText(data, "model_override");
   return {
     ...parseAgentSummaryOf(data, what),
     instructions: strings(data.instructions),
     context: data.context ?? null,
     labels,
     peers: strings(data.peers),
+    ...(model === null ? {} : { model }),
+    ...(modelOverride === null ? {} : { modelOverride }),
+    ...(displayGroup.length > 0 ? { displayGroup } : {}),
   };
 }
 
@@ -896,20 +1026,35 @@ export function parseAgentPage(raw: unknown): AgentPage {
 /**
  * One profile of the directory, with what the host's rules give a create of
  * an agent of it. `verdict` is advisory (today `allowed`; `needs_decision`,
- * with the `lines` the decision shows; `not_allowed`, with the rule's
- * `reason` when it gives one).
+ * with the `lines` the decision shows; `not_allowed`).
+ *
+ * `cause` on a `not_allowed` entry explains the refusal for an unlisted
+ * name without authority labels. Advisory; today `no_rule` (no rule covers
+ * that create, so the default denies it), `rule_denies` (a rule denies it),
+ * `approval_unavailable` (the rules ask for a person for the create, by a
+ * rule that covers it or by the default where none does, and nobody can be
+ * named for this caller) and `no_policy` (the launch gives no identity
+ * policy, or a disabled one). It is absent on every other entry, and from
+ * a gateway that does not send it. A gateway gives a profile's entry no
+ * `reason`.
  */
 export interface DirectoryProfile {
   readonly profile: string;
+  /** The model ID inherited when a create omits the model. */
+  readonly model?: string;
+  /** Explicit choices, not permission to create an agent. */
+  readonly modelChoices?: readonly string[];
   readonly verdict: string;
   readonly lines: readonly string[];
   readonly reason: string | null;
+  readonly cause?: string;
 }
 
 /**
  * One agent of the directory, with what the host's rules give listing it as
- * a peer: `verdict`, `lines` and `reason` as on a {@link DirectoryProfile}.
- * `rosterListingSuperseded` is as on an {@link AgentSummary}.
+ * a peer: `verdict` and `lines` as on a {@link DirectoryProfile}, and the
+ * rule's `reason` on an entry that is `not_allowed` when the rule gives
+ * one. `rosterListingSuperseded` is as on an {@link AgentSummary}.
  */
 export interface DirectoryPeer {
   readonly name: string;
@@ -922,14 +1067,41 @@ export interface DirectoryPeer {
 }
 
 /**
+ * Who the caller of a directory read is for the host's rules: what a rule's
+ * `requester` selects the caller by. `kind` is advisory (today `agent`,
+ * `host`, `human`). `surface` is the host's surface (`rpc` for a host on the
+ * stdio gateway, which is what this SDK is; `console` for the Console);
+ * `null` for an agent and for a person. It names neither the agent nor the
+ * person.
+ */
+export interface DirectoryRequester {
+  readonly kind: string;
+  readonly surface: string | null;
+}
+
+/**
  * A page of what the caller may name in a create or an update: the mob's
  * profiles, and the agents it may list as peers. `next` is the name to read
  * the next page after; `null` on the last page.
+ *
+ * `requester` is who the caller is for the host's rules
+ * ({@link DirectoryRequester}); it is absent from a gateway that does not
+ * send it. For `no_rule`, the default denies a create by this caller with
+ * an unlisted name and no authority labels. A rule may still match this
+ * caller for a particular name.
  */
 export interface AgentDirectoryPage {
   readonly profiles: readonly DirectoryProfile[];
   readonly peers: readonly DirectoryPeer[];
   readonly next: string | null;
+  readonly requester?: DirectoryRequester;
+}
+
+function parseDirectoryRequester(raw: unknown): DirectoryRequester | null {
+  if (raw === undefined || raw === null) return null;
+  const what = "a directory requester";
+  const data = object(raw, what);
+  return { kind: text(data, "kind", what), surface: optionalText(data, "surface") };
 }
 
 /** @internal */
@@ -937,15 +1109,24 @@ export function parseAgentDirectoryPage(raw: unknown): AgentDirectoryPage {
   const data = object(raw, "a directory page");
   const profiles = Array.isArray(data.profiles) ? data.profiles : [];
   const peers = Array.isArray(data.peers) ? data.peers : [];
+  const requester = parseDirectoryRequester(data.requester);
   return {
+    ...(requester === null ? {} : { requester }),
     profiles: profiles.map((entry) => {
       const what = "a directory profile";
       const profile = object(entry, what);
+      const model = optionalText(profile, "model");
+      const cause = optionalText(profile, "cause");
       return {
         profile: text(profile, "profile", what),
         verdict: text(profile, "verdict", what),
         lines: strings(profile.lines),
         reason: optionalText(profile, "reason"),
+        ...(model === null ? {} : { model }),
+        ...(Array.isArray(profile.model_choices)
+          ? { modelChoices: strings(profile.model_choices) }
+          : {}),
+        ...(cause === null ? {} : { cause }),
       };
     }),
     peers: peers.map((entry) => {
@@ -1087,10 +1268,9 @@ export type AgentToolState = "on" | "off" | "not_known";
  * hand-back speaks for the caller's right at the read: it is allowed on
  * every entry, also one the record holds nothing for, and the reasons a
  * tool is not added (`tool_given_by_profile`, `tool_family_has_no_table`,
- * `tool_grant_required`, `tool_not_offered_by_host`) never sit on it. An
- * entry is no promise that the host offers its tool: whether an agent has a
- * tool is said by the entry's `profile` and `stored` and by its unit's
- * states.
+ * `tool_grant_required`, `tool_not_offered_by_host`) never sit on it.
+ * For current availability, check the entry's `active` and `usable` on a
+ * page that names a live session.
  *
  * Where the caller may not change the agent's tools at all, both choices of
  * every entry read that one reason, in place of any other. `access_denied`
@@ -1123,7 +1303,7 @@ export interface AgentToolChoice {
  *
  * `name` is the tool's name, what a stored choice names. `title` is what
  * to show for it (today the tool's name) and `description` says what it
- * does where the gateway gives one (today it gives none, so it is `null`).
+ * does where the gateway gives one.
  * `profile` says whether the agent's profile gives the tool. `stored` is
  * `add` where the agent's record adds the tool beyond its profile and
  * `null` where it stores nothing for it: no record takes a tool away. A
@@ -1131,6 +1311,8 @@ export interface AgentToolChoice {
  * the profile is left out of the record, and the tool reads
  * `tool_given_by_profile`. `add` and `handBack` say whether the caller may
  * add the tool to the agent and hand it back ({@link AgentToolChoice}).
+ * On a live read, `active` reports whether the model can reach this tool
+ * and `usable` reports callability. Both are `null` without a live observation.
  */
 export interface AgentToolEntry {
   readonly name: string;
@@ -1138,6 +1320,8 @@ export interface AgentToolEntry {
   readonly description: string | null;
   readonly profile: AgentToolState | (string & {});
   readonly stored: "add" | (string & {}) | null;
+  readonly active: AgentToolActive | null;
+  readonly usable: AgentToolUsable | null;
   readonly add: AgentToolChoice;
   readonly handBack: AgentToolChoice;
 }
@@ -1152,7 +1336,7 @@ export interface AgentToolResolved {
 }
 
 /**
- * What the agent's member has mounted of one family now, read from `source`
+ * What the member has mounted of a tool or family now, read from `source`
  * (`live`, its session; `recorded`, its last recorded build, published at
  * `asOfMs`; `none`).
  */
@@ -1162,7 +1346,7 @@ export interface AgentToolActive {
   readonly asOfMs: number | null;
 }
 
-/** Whether one family can be called now, and why not where a reason is known. */
+/** Whether a tool or family can be called now, and why not where a reason is known. */
 export interface AgentToolUsable {
   readonly state: "yes" | "no" | "not_known" | (string & {});
   readonly reason: string | null;
@@ -1274,6 +1458,8 @@ export interface AgentToolsChangeRefusal {
  */
 export interface AgentToolsPage {
   readonly profile: string;
+  /** The live session that answered this read. Its tools may differ from the saved revision. */
+  readonly sessionId: string | null;
   readonly specDigest: string | null;
   readonly specRevision: number | null;
   readonly canChange: boolean;
@@ -1294,6 +1480,29 @@ function parseAgentToolChoice(raw: unknown, what: string): AgentToolChoice {
   return { allowed: flag(data, "allowed", what), reason: optionalText(data, "reason") };
 }
 
+function parseToolAvailability(data: Record<string, unknown>, what: string) {
+  let active: AgentToolActive | null = null;
+  if (data.active !== undefined && data.active !== null) {
+    const label = `${what}'s active`;
+    const mounted = object(data.active, label);
+    active = {
+      state: text(mounted, "state", label),
+      source: text(mounted, "source", label),
+      asOfMs: optionalInteger(mounted, "as_of_ms"),
+    };
+  }
+  let usable: AgentToolUsable | null = null;
+  if (data.usable !== undefined && data.usable !== null) {
+    const label = `${what}'s usable`;
+    const callable = object(data.usable, label);
+    usable = {
+      state: text(callable, "state", label),
+      reason: optionalText(callable, "reason"),
+    };
+  }
+  return { active, usable };
+}
+
 function parseAgentToolEntry(raw: unknown): AgentToolEntry {
   const what = "a tool entry";
   const data = object(raw, what);
@@ -1303,6 +1512,7 @@ function parseAgentToolEntry(raw: unknown): AgentToolEntry {
     description: optionalText(data, "description"),
     profile: text(data, "profile", what),
     stored: optionalText(data, "stored"),
+    ...parseToolAvailability(data, what),
     add: parseAgentToolChoice(data.add, "a tool entry's add"),
     handBack: parseAgentToolChoice(data.hand_back, "a tool entry's hand_back"),
   };
@@ -1316,23 +1526,6 @@ function parseAgentToolUnit(raw: unknown): AgentToolUnit {
   }
   const resolved = object(data.resolved, "a tool unit's resolved");
   const switchable = object(data.switchable, "a tool unit's switchable");
-  let active: AgentToolActive | null = null;
-  if (data.active !== undefined && data.active !== null) {
-    const mounted = object(data.active, "a tool unit's active");
-    active = {
-      state: text(mounted, "state", "a tool unit's active"),
-      source: text(mounted, "source", "a tool unit's active"),
-      asOfMs: optionalInteger(mounted, "as_of_ms"),
-    };
-  }
-  let usable: AgentToolUsable | null = null;
-  if (data.usable !== undefined && data.usable !== null) {
-    const callable = object(data.usable, "a tool unit's usable");
-    usable = {
-      state: text(callable, "state", "a tool unit's usable"),
-      reason: optionalText(callable, "reason"),
-    };
-  }
   return {
     kind: text(data, "kind", what),
     id: text(data, "id", what),
@@ -1342,8 +1535,7 @@ function parseAgentToolUnit(raw: unknown): AgentToolUnit {
       state: text(resolved, "state", "a tool unit's resolved"),
       lock: optionalText(resolved, "lock"),
     },
-    active,
-    usable,
+    ...parseToolAvailability(data, what),
     switchable: {
       enable: flag(switchable, "enable", "a tool unit's switchable"),
       disable: flag(switchable, "disable", "a tool unit's switchable"),
@@ -1375,6 +1567,7 @@ export function parseAgentToolsPage(raw: unknown): AgentToolsPage {
     profile: text(data, "profile", what),
     specDigest: optionalText(data, "spec_digest"),
     specRevision: optionalInteger(data, "spec_revision"),
+    sessionId: optionalText(data, "session_id"),
     canChange: flag(data, "can_change", what),
     changeRefusal,
     accessConfigured: flag(data, "access_configured", what),

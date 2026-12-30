@@ -126,6 +126,21 @@
 //! of a row's authority and of what the host declared, and neither changes
 //! with what a row is bound to at use.
 //!
+//! A row keeps the text its host wrote for a member, and every read shows
+//! that text. A mob seats a member under a member id, which is the member's
+//! name only where the name has the shape of one. So where a row's
+//! ACCEPTOR meets the mob's members, its text is read as an offer's
+//! acceptor is ([`crate::member_comms_id::work_order_acceptor_member_id`]):
+//! a member's name by the name rule, a member id as written. The acceptor's
+//! seat is read so, for an apply and for the host's read
+//! ([`declared_seat_now`]), and a new offer, which knows its acceptor by
+//! the member id in its key, is answered under both texts that name that
+//! member ([`WorkOrderExchange::offer_answer`]). A row that names its
+//! acceptor by the member's name therefore holds the member as a row that
+//! names it by its member id does. The members a row lets offer, and the
+//! acceptor's key the carrier writes for an order from another mob, are
+//! read as written: there a name that is no member id names no member.
+//!
 //! # What this module does not do
 //!
 //! It carries no order and decides none. It is the table the exchange asks.
@@ -2134,6 +2149,38 @@ pub enum OfferAnswer {
     NotKnown,
 }
 
+impl OfferAnswer {
+    /// The one answer for a member that rows may name by two texts, its
+    /// member id and its name, from the answer under each
+    /// ([`WorkOrderExchange::offer_answer`]).
+    ///
+    /// Not known where either is not known: a state that passes is not
+    /// decided by what stands under the other text. Else not applied where
+    /// either is: a row that names the member and that no apply reached
+    /// holds the member, whatever stands under the other text. Else applied
+    /// in this load: with the one seat where only one text is declared or
+    /// both name the same seat, and not applied where the two name
+    /// different seats, which no one member sits in. Not declared only
+    /// where neither text is declared.
+    #[must_use]
+    pub(crate) fn stricter_of(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::NotKnown, _) | (_, Self::NotKnown) => Self::NotKnown,
+            (Self::NotApplied, _) | (_, Self::NotApplied) => Self::NotApplied,
+            (Self::AppliedInThisLoad(one), Self::AppliedInThisLoad(two)) => {
+                if one == two {
+                    Self::AppliedInThisLoad(one)
+                } else {
+                    Self::NotApplied
+                }
+            }
+            (Self::AppliedInThisLoad(seat), Self::NotDeclared)
+            | (Self::NotDeclared, Self::AppliedInThisLoad(seat)) => Self::AppliedInThisLoad(seat),
+            (Self::NotDeclared, Self::NotDeclared) => Self::NotDeclared,
+        }
+    }
+}
+
 /// What the runtime says of a declared member when an apply asks for its
 /// seat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2329,14 +2376,58 @@ struct SeatsRead {
     begins: BTreeMap<String, u64>,
 }
 
-/// The seat `mob` gives `member` now, read for an apply: a seat that could
-/// not be read refuses the apply.
+/// The side of a row that names a declared member. The two sides are read
+/// differently where the text a row holds for a member meets the members a
+/// mob seats ([`declared_seat_now`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclaredSide {
+    /// The member a row names as its acceptor.
+    Acceptor,
+    /// A member a row lets offer under it.
+    Offerer,
+}
+
+/// The seat `mob` gives a declared member now. `declared` is the text a row
+/// holds for the member, as its host wrote it, and `side` is the side of
+/// the row that names it.
+///
+/// A mob seats a member under a member id. A row's ACCEPTOR is read as an
+/// offer's acceptor is
+/// ([`crate::member_comms_id::work_order_acceptor_member_id`]): a name by
+/// the name rule, a member id as written. A row that names its acceptor by
+/// the member's name is then a row of the member seated under that name: an
+/// apply reaches its seat, and the host's read shows that seat. A member a
+/// row lets OFFER is read as written: its offers are admitted by the text
+/// the row holds for it, so its seat is read by that text and no other.
+///
+/// An apply and the host's read both read a declared member's seat here,
+/// so the two say one thing of a member.
+pub(crate) async fn declared_seat_now(
+    seats: &dyn SeatLookup,
+    side: DeclaredSide,
+    mob: &str,
+    declared: &str,
+) -> SeatNow {
+    match side {
+        DeclaredSide::Acceptor => {
+            let seated_as = crate::member_comms_id::work_order_acceptor_member_id(declared);
+            seats.seat_now(mob, &seated_as).await
+        }
+        DeclaredSide::Offerer => seats.seat_now(mob, declared).await,
+    }
+}
+
+/// The seat `mob` gives the declared member `member` now, read for an
+/// apply by the side of a row that names it ([`declared_seat_now`]): a seat
+/// that could not be read refuses the apply. The refusal names the member
+/// by the text its row holds.
 async fn seat_read_for_an_apply(
     seats: &dyn SeatLookup,
+    side: DeclaredSide,
     mob: &str,
     member: &str,
 ) -> Result<SeatNow, ExchangeApplyError> {
-    match seats.seat_now(mob, member).await {
+    match declared_seat_now(seats, side, mob, member).await {
         SeatNow::NotKnown => Err(ExchangeApplyError::SeatsNotKnown {
             mob: mob.to_string(),
             member: member.to_string(),
@@ -4294,12 +4385,14 @@ impl WorkOrderExchange {
         let begins = begin_numbers(&mobs, &reads);
         let mut members = Vec::with_capacity(named.len());
         for (mob, member) in named {
-            let now = seat_read_for_an_apply(seats, &mob, &member).await?;
+            let side = DeclaredSide::Acceptor;
+            let now = seat_read_for_an_apply(seats, side, &mob, &member).await?;
             members.push((mob, member, now));
         }
         let mut offerers = Vec::with_capacity(offering.len());
         for (mob, member) in offering {
-            let now = seat_read_for_an_apply(seats, &mob, &member).await?;
+            let side = DeclaredSide::Offerer;
+            let now = seat_read_for_an_apply(seats, side, &mob, &member).await?;
             offerers.push((mob, member, now));
         }
         // Under a row that admits every member of its offering mob: the
@@ -4744,6 +4837,33 @@ impl WorkOrderExchange {
         }
     }
 
+    /// How the member seated under `member` of `mob` stands for a new
+    /// offer, whichever text a row names it by: what the commit of an offer
+    /// and the hold of that commit are answered, which know a member by the
+    /// member id its key holds.
+    ///
+    /// A row keeps the text its host wrote for a member: a member's name,
+    /// or a member id. So the one answer ([`Self::offer_under_the_guard`])
+    /// is asked under the member id and, where a name names the same member
+    /// ([`crate::member_comms_id::work_order_member_name_of`]), under that
+    /// name as well, both under this one side of the guard, and the two
+    /// make one answer ([`OfferAnswer::stricter_of`]): a member a row names
+    /// by its name is held as a member a row names by its member id is. A
+    /// member id that is its own name is asked once. The caller holds a
+    /// side of the guard, whose state is `state`.
+    fn offer_to_the_member_under_the_guard(
+        &self,
+        state: &ExchangeState,
+        mob: &str,
+        member: &str,
+    ) -> OfferAnswer {
+        let by_member_id = self.offer_under_the_guard(state, mob, member);
+        match crate::member_comms_id::work_order_member_name_of(member) {
+            Some(name) => by_member_id.stricter_of(self.offer_under_the_guard(state, mob, &name)),
+            None => by_member_id,
+        }
+    }
+
     /// How `member` of `mob` stands for a new offer: not declared, by the
     /// table that was read; applied in this load, with the seat the apply
     /// pinned; not applied, which is also the answer when the owner cannot
@@ -4752,12 +4872,19 @@ impl WorkOrderExchange {
     /// write; an apply of this run is still owed and no apply pinned the
     /// member; or the member is pinned under a table this run did not
     /// declare).
+    ///
+    /// `member` is the member id a key holds, or the text a row holds: the
+    /// rows are asked under the member id and under the name that names
+    /// the same member, so the answer is the one for that member whichever
+    /// of the two its host declared
+    /// ([`Self::offer_to_the_member_under_the_guard`]).
     pub fn offer_answer(&self, mob: &str, member: &str) -> OfferAnswer {
         let state = self.read_side();
-        self.offer_under_the_guard(&state, mob, member)
+        self.offer_to_the_member_under_the_guard(&state, mob, member)
     }
 
-    /// Run `operation` exactly once with the answer for `member` of `mob`,
+    /// Run `operation` exactly once with the answer for `member` of `mob`
+    /// ([`Self::offer_answer`]),
     /// under the guard's read side: no apply's mark, no swap, no pin and no
     /// load's forgetting is made while the operation is inside. Nothing is
     /// awaited inside, and the operation takes no part of this owner.
@@ -4770,7 +4897,7 @@ impl WorkOrderExchange {
         operation: impl FnOnce(OfferAnswer) -> T,
     ) -> T {
         let state = self.read_side();
-        let answer = self.offer_under_the_guard(&state, mob, member);
+        let answer = self.offer_to_the_member_under_the_guard(&state, mob, member);
         operation(answer)
     }
 
@@ -5060,7 +5187,11 @@ impl WorkOrderExchange {
     /// answered, by the one function that answers the offer's commit, under
     /// one hold of the read side: "applied in this load" is the pinned
     /// seat, "not known" is not known, and every other answer is not
-    /// pinned. For the host's own read.
+    /// pinned. It is the member's answer, whichever text the row names it
+    /// by ([`Self::offer_to_the_member_under_the_guard`]): a member that
+    /// one row names by its name and another by its member id stands the
+    /// same in both, as an offer to it is answered once. For the host's own
+    /// read.
     pub fn declared_members(&self) -> Vec<DeclaredMember> {
         let state = self.read_side();
         let table = {
@@ -5073,7 +5204,11 @@ impl WorkOrderExchange {
         acceptors_in_force(table.as_ref())
             .into_iter()
             .map(|((mob, member), pairs)| {
-                let standing = match self.offer_under_the_guard(&state, &mob, &member) {
+                let answer = {
+                    let seated_as = crate::member_comms_id::work_order_acceptor_member_id(&member);
+                    self.offer_to_the_member_under_the_guard(&state, &mob, &seated_as)
+                };
+                let standing = match answer {
                     OfferAnswer::AppliedInThisLoad(seat) => MemberStanding::Pinned(seat),
                     OfferAnswer::NotKnown => MemberStanding::NotKnown,
                     OfferAnswer::NotApplied | OfferAnswer::NotDeclared => MemberStanding::NotPinned,
@@ -5140,9 +5275,12 @@ pub struct ExchangeReading<'a> {
 }
 
 impl ExchangeReading<'_> {
-    /// [`WorkOrderExchange::offer_answer`], under this read.
+    /// [`WorkOrderExchange::offer_answer`], under this read: the member is
+    /// asked about under its member id and under the name that names it,
+    /// in this one hold.
     pub fn offer_answer(&self, mob: &str, member: &str) -> OfferAnswer {
-        self.owner.offer_under_the_guard(&self.held, mob, member)
+        self.owner
+            .offer_to_the_member_under_the_guard(&self.held, mob, member)
     }
 
     /// [`WorkOrderExchange::generation_for`], under this read.

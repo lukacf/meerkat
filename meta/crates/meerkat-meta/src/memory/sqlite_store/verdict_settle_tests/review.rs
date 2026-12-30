@@ -245,11 +245,15 @@ async fn open_verdicts_carry_the_record_whole_with_its_usage() -> Result<(), Box
             )
             .await?;
         store
-            .mark_usage(std::slice::from_ref(&active), UsageEvent::Injected)
+            .mark_usage(TEAM, std::slice::from_ref(&active), UsageEvent::Injected)
             .await?;
     }
     store
-        .mark_usage(std::slice::from_ref(&active), UsageEvent::ExplicitRecall)
+        .mark_usage(
+            TEAM,
+            std::slice::from_ref(&active),
+            UsageEvent::ExplicitRecall,
+        )
         .await?;
     judged_dead_weight(&store, "dream-1", &[active.as_str()]).await?;
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -270,8 +274,30 @@ async fn open_verdicts_carry_the_record_whole_with_its_usage() -> Result<(), Box
     assert_eq!(under.record.body, "The beds are watered on Fridays.");
     assert_eq!(under.record.tags, vec!["beds".to_string()]);
     assert_eq!(under.turn_injections, 2);
-    assert_eq!(under.record.usage.injected_count, 3);
-    assert_eq!(under.record.usage.explicit_recall_count, 1);
+    let mut without_counters = under.clone();
+    without_counters.record.usage = Default::default();
+    assert_eq!(
+        without_counters.usage_report(),
+        serde_json::json!({"status":"unmeasured","turn_injections":2})
+    );
+    assert_eq!(
+        under
+            .record
+            .usage
+            .counts()
+            .ok_or("missing counters")?
+            .injected_count,
+        3
+    );
+    assert_eq!(
+        under
+            .record
+            .usage
+            .counts()
+            .ok_or("missing counters")?
+            .explicit_recall_count,
+        1
+    );
     assert_eq!(
         under
             .verdicts
@@ -550,7 +576,8 @@ async fn the_kept_revisions_are_the_ones_a_keep_settled() -> Result<(), Box<dyn 
 
 /// A purge of a record's content blanks the reason of each keep on the
 /// revisions it blanks: a reason can quote its record. Who kept it, and
-/// when, stay.
+/// when, stay. The steward's rationale, which can restate the record too,
+/// is blanked with it.
 #[tokio::test]
 async fn a_purge_blanks_the_reason_of_a_keep() -> Result<(), Box<dyn Error>> {
     let dir = tempfile::tempdir()?;
@@ -617,7 +644,8 @@ async fn a_purge_blanks_the_reason_of_a_keep() -> Result<(), Box<dyn Error>> {
             }))
         );
         assert_eq!(after.resolved_at_ms, row.resolved_at_ms);
-        assert_eq!(after.rationale, row.rationale);
+        assert!(!row.rationale.is_empty(), "{row:?}");
+        assert_eq!(after.rationale, "");
     }
     Ok(())
 }

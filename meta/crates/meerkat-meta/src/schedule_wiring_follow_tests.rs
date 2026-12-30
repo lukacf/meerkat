@@ -518,7 +518,10 @@ impl super::EndedMemberSchedules for RefusedDeletes {
         Ok((self.service.list().await?, Vec::new()))
     }
 
-    async fn delete(&self, _schedule_id: &ScheduleId) -> Result<(), meerkat::ScheduleDomainError> {
+    async fn delete(
+        &self,
+        _observed: &meerkat::Schedule,
+    ) -> Result<(), meerkat::ScheduleDomainError> {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(meerkat::ScheduleDomainError::Internal(
             "the store refuses the write".to_owned(),
@@ -646,14 +649,21 @@ impl super::EndedMemberSchedules for OneRefusedDelete {
         Ok((self.service.list().await?, Vec::new()))
     }
 
-    async fn delete(&self, schedule_id: &ScheduleId) -> Result<(), meerkat::ScheduleDomainError> {
-        if *schedule_id == self.refused {
+    async fn delete(
+        &self,
+        observed: &meerkat::Schedule,
+    ) -> Result<(), meerkat::ScheduleDomainError> {
+        if observed.schedule_id == self.refused {
             self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Err(meerkat::ScheduleDomainError::Internal(
                 "the store refuses the write".to_owned(),
             ));
         }
-        self.service.delete(schedule_id).await.map(|_| ())
+        self.service
+            .as_observed(observed)
+            .delete()
+            .await
+            .map(|_| ())
     }
 }
 

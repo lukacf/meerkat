@@ -1,0 +1,69 @@
+name: Meta installer release record
+
+# Records what Meta Forge pins of a published Meta release: the model catalog
+# of the agent-team runtime, the release fixture the installer's tests read,
+# and the Guide rows of Forge's release inputs. The work is done by
+# meta/installer/tests/installer_record_release.py; its description and
+# meta/installer/RELEASING.md say what is recorded and how it is used.
+#
+# Dispatch only, on the branch whose launchkit/public_meta_runtime.py pins
+# the release and its wheel digest:
+#   gh workflow run meta-installer-record.yml --ref <branch> -f tag=meta-vX.Y.Z
+#
+# The job holds no secret and no grant but read access to this repository. It
+# downloads the public release and the public index record of its wheel,
+# checks every download against the release's own checksum manifest and the
+# pinned digest, and only then runs the release's binaries, on this
+# GitHub-hosted runner. What it recorded leaves the runner as an artifact: the
+# job pushes nothing and opens nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The published Meta release to record, as its tag: meta-vX.Y.Z"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: meta-installer-record-${{ github.run_id }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: meta
+
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+          check-latest: true
+      # The installer runs this commit's own Meta: its Python SDK, not a published wheel.
+      # The recorder installs the release's wheel alone, in an environment of its own.
+      - run: python -m pip install ./sdk/python
+      - run: python -m pip install -e ./installer
+      # The tag reaches the script through the environment, and the script takes only meta-vX.Y.Z.
+      - name: Record the release
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u GEMINI_API_KEY python installer/tests/installer_record_release.py record --tag "$RELEASE_TAG" --output "$RUNNER_TEMP/meta-release-record"
+      # The record on success. After a step that failed once the downloads had passed: the logs of what ran.
+      # Kept for 14 days: what is used of it is committed from it, and the repository is public.
+      - name: Retain the record
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: meta-release-record-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/meta-release-record/
+          if-no-files-found: warn
+          retention-days: 14

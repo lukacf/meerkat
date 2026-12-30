@@ -202,6 +202,22 @@ pub(super) fn narration_text(
     }
 }
 
+/// The Failed narration of a worker whose turn completed without an answer
+/// while its work item was not closed as completed. Whether the worker acted
+/// before it ended is not known, so the sentence does not say the request
+/// could not be completed.
+pub(super) fn ended_without_answer_narration_text(title: &str) -> String {
+    format!("Voice request \"{title}\" ended without an answer; it may have acted before it ended.")
+}
+
+/// The host-authored sentence that stands in for the answer a worker did not
+/// give: its work item was closed as completed and its turn ended without
+/// one. The work was done, and this sentence is released as the result. It is
+/// the one result that is not the worker's own text.
+pub(super) fn host_sentence_for_missing_answer(title: &str) -> String {
+    format!("Voice request \"{title}\" was completed; the worker gave no further answer.")
+}
+
 /// Briefing appended to a live delegation fork's instructions. It names the
 /// item the fork already holds and the exact tool calls for completion and
 /// for waiting on a sibling. No fork ever decides scheduling by reading
@@ -577,25 +593,32 @@ impl VoiceWorkGraph {
             .iter()
             .filter(|item| item.labels.contains(&channel_label) && item.status == WorkStatus::Open)
         {
-            let unresolved = snapshot
+            let mut failed = Vec::new();
+            let mut waiting = false;
+            for edge in snapshot
                 .edges
                 .iter()
                 .filter(|edge| edge.kind == WorkEdgeKind::Blocks && edge.to_id == item.id)
-                .filter_map(|edge| items_by_id.get(&edge.from_id).copied())
-                .filter(|blocker| blocker.status != WorkStatus::Completed)
-                .collect::<Vec<_>>();
-            if !unresolved.is_empty()
-                && unresolved.iter().all(|blocker| {
-                    matches!(blocker.status, WorkStatus::Failed | WorkStatus::Cancelled)
-                })
             {
-                blockers_failed.insert(
-                    item.id.clone(),
-                    unresolved
-                        .into_iter()
-                        .map(|blocker| (blocker.id.clone(), blocker.title.clone()))
-                        .collect(),
-                );
+                let Some(blocker) = items_by_id.get(&edge.from_id).copied() else {
+                    waiting = true;
+                    break;
+                };
+                match meerkat::WorkGraphMachine::terminal_outcome(blocker)
+                    .map_err(|error| format!("voice work blocker observation failed: {error}"))?
+                {
+                    Some(meerkat::WorkItemEnd::Completed) => {}
+                    Some(meerkat::WorkItemEnd::Failed | meerkat::WorkItemEnd::Cancelled) => {
+                        failed.push((blocker.id.clone(), blocker.title.clone()));
+                    }
+                    None => {
+                        waiting = true;
+                        break;
+                    }
+                }
+            }
+            if !waiting && !failed.is_empty() {
+                blockers_failed.insert(item.id.clone(), failed);
             }
         }
         Ok(ChannelReadiness {
@@ -616,19 +639,18 @@ impl VoiceWorkGraph {
             .map_err(|error| format!("voice work snapshot failed: {error}"))?;
         let label = channel_work_label(channel_id);
         let operation = operation_id.to_string();
-        Ok(snapshot
-            .items
-            .into_iter()
-            .find(|item| {
-                !matches!(
-                    item.status,
-                    WorkStatus::Completed | WorkStatus::Failed | WorkStatus::Cancelled
-                ) && item.labels.contains(&label)
-                    && item.evidence_refs.iter().any(|evidence| {
-                        evidence.kind == OPERATION_EVIDENCE_KIND && evidence.id == operation
-                    })
-            })
-            .map(|item| item.id))
+        for item in snapshot.items {
+            if item.labels.contains(&label)
+                && item.evidence_refs.iter().any(|evidence| {
+                    evidence.kind == OPERATION_EVIDENCE_KIND && evidence.id == operation
+                })
+                && !meerkat::WorkGraphMachine::classify_terminality(&item)
+                    .map_err(|error| format!("voice work observation failed: {error}"))?
+            {
+                return Ok(Some(item.id));
+            }
+        }
+        Ok(None)
     }
 
     /// Claim `item` for the exact worker about to run it.
@@ -757,10 +779,13 @@ impl VoiceWorkGraph {
                 ));
             }
         };
-        if matches!(
-            current.status,
-            WorkStatus::Completed | WorkStatus::Failed | WorkStatus::Cancelled
-        ) {
+        if meerkat::WorkGraphMachine::classify_terminality(&current).map_err(|error| {
+            WorkItemCloseFailure::from_error(
+                WorkItemClosePhase::Read,
+                &error,
+                format!("voice work item {item} terminality unavailable"),
+            )
+        })? {
             return Ok(WorkItemCloseOutcome::AlreadyTerminal);
         }
         if let Some(summary) = result_summary.filter(|summary| !summary.trim().is_empty()) {
@@ -1234,6 +1259,34 @@ mod tests {
             narration_text(LiveDelegationNarrationKind::Failed, title, 0, &[], false),
             "Voice request \"book the \"late\" flight\" could not be completed."
         );
+        assert_eq!(
+            ended_without_answer_narration_text(title),
+            "Voice request \"book the \"late\" flight\" ended without an answer; it may have acted before it ended."
+        );
+        assert_eq!(
+            host_sentence_for_missing_answer(title),
+            "Voice request \"book the \"late\" flight\" was completed; the worker gave no further answer."
+        );
+    }
+
+    /// The two sentences for a worker that ended without an answer follow the
+    /// narrations' rules: one line, no read-back clause, no delegate named.
+    /// Neither says the request could not be completed.
+    #[test]
+    fn sentences_for_a_worker_without_an_answer_follow_the_narration_rules() {
+        let title = "write the ode";
+        for text in [
+            ended_without_answer_narration_text(title),
+            host_sentence_for_missing_answer(title),
+        ] {
+            assert!(!text.contains(RESULT_READ_BACK), "{text}");
+            assert!(!text.contains('\n'), "stays one line: {text}");
+            assert!(
+                !text.to_lowercase().contains("delegat"),
+                "names no delegate: {text}"
+            );
+            assert!(!text.contains("could not be completed"), "{text}");
+        }
     }
 
     /// Only the Completed narration, which precedes the result text, asks

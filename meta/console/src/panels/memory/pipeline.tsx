@@ -20,7 +20,6 @@ import {
   ListRow,
   Notice,
   RelativeTime,
-  RowList,
   SectionHeader,
   TechnicalId,
   cx,
@@ -31,8 +30,8 @@ import {
 } from "./kit";
 import { MemoryLiveStrip } from "./live-strip";
 import { realmOfRecord, type DedupedAuditVerdict } from "./model";
-import { RecordFacts, RecordLink, ScopeTarget, useNameOf } from "./parts";
-import { grantTitle, kindLabel, needsGrantText, reviewVerdictLabel } from "./words";
+import { MemoryRows, RecordFacts, RecordLink, ScopeTarget, useNameOf } from "./parts";
+import { grantTitle, kindLabel, needsGrantText, reviewVerdictLabel, scopeKeyOf, scopeOwnerName } from "./words";
 
 /// The stage marks, in the brand's item grammar: hollow squares wait, ink
 /// squares hold, a warning outline with a slash is quarantined (a static
@@ -57,7 +56,7 @@ function StageSquares({ mark, count }: { mark: StageMark; count: number }): Reac
       {Array.from({ length: shown }, (_, index) => (
         <span key={index} className="memory-flow__square" data-mark={mark} />
       ))}
-      {count > shown ? <span className="memory-flow__more">{`+${count - shown}`}</span> : null}
+      {count > shown ? <span className="memory-flow__more">+</span> : null}
     </span>
   );
 }
@@ -67,8 +66,8 @@ function Stage({ stage }: { stage: StageModel }): React.JSX.Element {
   const body = (
     <>
       <span className="memory-flow__label">{stage.label}</span>{" "}
-      <span className="memory-flow__count">{stage.value === null ? "" : stage.value}</span>
-      {typeof stage.value === "number" && stage.mark !== "dream" ? <StageSquares mark={stage.mark} count={count} /> : null}
+      <span className="memory-flow__count">{stage.value?.toLocaleString()}</span>
+      {count > 0 && stage.mark !== "dream" ? <StageSquares mark={stage.mark} count={count} /> : null}
       {stage.note ? <span className="memory-flow__note">{stage.note}</span> : null}
     </>
   );
@@ -146,6 +145,9 @@ export function PipelineTab({
   proposalsDenied,
   pendingPromotions,
   quarantineRecords,
+  quarantined,
+  onBrowseQuarantine,
+  reviewRef,
   canReviewQuarantine,
   canDecideQuarantine,
   auditVerdicts,
@@ -160,6 +162,9 @@ export function PipelineTab({
   proposalsDenied: boolean;
   pendingPromotions: MemoryPendingPromotion[];
   quarantineRecords: MemoryPanelRecord[];
+  quarantined: number;
+  onBrowseQuarantine?: () => void;
+  reviewRef: React.Ref<HTMLElement>;
   canReviewQuarantine: boolean;
   canDecideQuarantine: boolean;
   auditVerdicts: DedupedAuditVerdict[];
@@ -169,6 +174,9 @@ export function PipelineTab({
   onSelectRecord: (realm: string | undefined, memoryId: string) => void;
   onOpenGating?: () => void;
 }): React.JSX.Element {
+  const nameOf = useNameOf();
+  const target = (item: { scope_kind: string; scope_key: string }) =>
+    `${scopeOwnerName(item.scope_kind, item.scope_key, nameOf)} ${item.scope_key}`;
   return (
     <div className="memory-tab memory-pipeline" data-testid="memory-pipeline">
       <PipelineFlow lanes={flow} />
@@ -189,8 +197,14 @@ export function PipelineTab({
         ) : proposals.length === 0 ? (
           <EmptyState inline title="No proposal is waiting for a dream." />
         ) : (
-          <RowList>
-            {proposals.map((proposal) => (
+          <MemoryRows
+            items={proposals} label="proposals" testId="memory-proposal-search"
+            describe={proposal => [
+              proposal.title, target(proposal), kindLabel(proposal.kind), proposal.status, proposal.proposal_id,
+              proposal.tainted ? "untrusted source" : "",
+            ].join(" ")}
+          >
+            {proposal => (
               <ListRow
                 key={`${proposal.realm}:${proposal.proposal_id}`}
                 className="memory-proposal-row"
@@ -223,14 +237,17 @@ export function PipelineTab({
                   </>
                 }
               />
-            ))}
-          </RowList>
+            )}
+          </MemoryRows>
         )}
       </section>
 
       {canReviewQuarantine ? (
         <>
-          <section className="memory-block" aria-labelledby="memory-waiting-head">
+          <section
+            className="memory-block" aria-labelledby="memory-waiting-head"
+            tabIndex={-1} ref={pendingPromotions.length ? reviewRef : undefined}
+          >
             <SectionHeader
               id="memory-waiting-head"
               label="Waiting for approval"
@@ -239,10 +256,15 @@ export function PipelineTab({
             {pendingPromotions.length === 0 ? (
               <EmptyState inline title="No record is waiting to move." />
             ) : (
-              <RowList>
-                {pendingPromotions.map((pending) => (
+              <MemoryRows
+                items={pendingPromotions} label="promotions" testId="memory-pending-search"
+                describe={pending => [
+                  recordTitles.get(pending.record_id), target(pending), pending.rationale, pending.record_id, pending.pending_id,
+                ].join(" ")}
+              >
+                {pending => (
                   <ListRow
-                    key={pending.pending_id}
+                    key={`${pending.realm}:${pending.pending_id}`}
                     className="memory-pending-row"
                     testId={`memory-pending:${pending.pending_id}`}
                     onActivate={() => onSelectRecord(pending.realm, pending.record_id)}
@@ -275,25 +297,47 @@ export function PipelineTab({
                       </span>
                     ) : null}
                   </ListRow>
-                ))}
-              </RowList>
+                )}
+              </MemoryRows>
             )}
           </section>
-          <section className="memory-block" aria-labelledby="memory-quarantined-head">
+          <section
+            className="memory-block" aria-labelledby="memory-quarantined-head"
+            tabIndex={-1} ref={!pendingPromotions.length ? reviewRef : undefined}
+          >
             <SectionHeader
               id="memory-quarantined-head"
               label="Quarantined"
-              count={quarantineRecords.length > 0 ? quarantineRecords.length : null}
+              count={quarantined || null}
+              action={onBrowseQuarantine && quarantined > 0 ? (
+                <Button size="sm" onClick={onBrowseQuarantine} data-testid="memory-browse-quarantine">
+                  Browse all in Records
+                </Button>
+              ) : null}
             />
-            {quarantineRecords.length === 0 ? (
+            {quarantined > quarantineRecords.length ? (
+              <p className="memory-caption" data-testid="memory-quarantine-coverage">
+                {quarantineRecords.length
+                  ? `Showing ${plural(quarantineRecords.length, "recent record")} of ${quarantined.toLocaleString()} quarantined.`
+                  : "No quarantined records were returned in the recent page."}
+              </p>
+            ) : null}
+            {quarantined === 0 ? (
               <EmptyState inline title="Nothing is quarantined." />
-            ) : (
-              <RowList>
-                {quarantineRecords.map((record) => {
+            ) : quarantineRecords.length ? (
+              <MemoryRows
+                items={quarantineRecords} label="quarantined records" testId="memory-quarantine-search"
+                describe={record => [
+                  record.title, record.id, kindLabel(record.kind),
+                  scopeOwnerName(record.scope.scope, scopeKeyOf(record.scope), nameOf),
+                  record.status.status === "quarantined" ? record.status.reason : "",
+                ].join(" ")}
+              >
+                {record => {
                   const reason = record.status.status === "quarantined" ? record.status.reason : undefined;
                   return (
                     <ListRow
-                      key={record.id}
+                      key={`${realmOfRecord(record)}:${record.id}`}
                       className="memory-quarantine-row"
                       testId={`memory-quarantine-record:${record.id}`}
                       onActivate={() => onSelectRecord(realmOfRecord(record), record.id)}
@@ -310,9 +354,9 @@ export function PipelineTab({
                       ) : null}
                     </ListRow>
                   );
-                })}
-              </RowList>
-            )}
+                }}
+              </MemoryRows>
+            ) : null}
           </section>
         </>
       ) : (
@@ -336,8 +380,14 @@ export function PipelineTab({
         ) : (
           <>
             <p className="memory-caption">Records a dream flagged for a closer look, once each.</p>
-            <RowList>
-              {auditVerdicts.map(({ verdict, flags }) => (
+            <MemoryRows
+              items={auditVerdicts} label="flagged records" testId="memory-review-search"
+              describe={({ verdict }) => [
+                recordTitles.get(verdict.record_id), verdict.record_id, verdict.rationale,
+                verdict.verdict && reviewVerdictLabel(verdict.verdict),
+              ].join(" ")}
+            >
+              {({ verdict, flags }) => (
                 <ListRow
                   key={`${verdict.realm}:${verdict.run_id}:${verdict.record_id}`}
                   className="memory-review-row"
@@ -365,8 +415,8 @@ export function PipelineTab({
                     </>
                   }
                 />
-              ))}
-            </RowList>
+              )}
+            </MemoryRows>
           </>
         )}
       </section>

@@ -8,8 +8,12 @@ This optional Python operation library provides `SlackOperations.auth_test`,
 `list_conversations_page`, `get_conversation`, `get_user`, `history_page` and `replies_page`.
 Each call issues exactly one HTTP request
 through a borrowed, host-authenticated `httpx.AsyncClient`. It neither owns nor
-closes that client. The proposed extra is `meerkat-toolkit[slack]`; this staged
-source is local and unpublished.
+closes that client.
+
+For Connect 0.9.16, install the release wheel with the `slack` extra
+(`meerkat-toolkit[slack]`). Set `CONNECT_VERSION=0.9.16` and follow the
+[Python SDK install guide](https://docs.rkat.ai/connect/sdks/python#install)
+rather than requesting that version from PyPI.
 
 The host selects the workspace, account, token, granted scopes and client. The
 library captures the client's base URL and retains that client reference. Slack

@@ -1,5 +1,6 @@
 //! Agent state machine internals.
 
+use super::compaction_check::{MeasuredCheck, Resolution as CheckResolution};
 use crate::budget::{BudgetDimension, BudgetExceeded, BudgetThresholdCrossing};
 use crate::error::{AgentError, LlmFailureReason, ToolError};
 use crate::event::{
@@ -102,6 +103,14 @@ fn llm_call_was_dispatched(outcome: &LlmCallWait) -> bool {
     }
 }
 
+/// A request's provider params as they were before the turn's reasoning
+/// preference was lowered onto them (`None` inside: the request carried
+/// none). Kept only where the lowering changed them. It is what a model
+/// fallback's admission is handed: a preference is no requirement of the
+/// caller and never decides a fallback.
+#[derive(Debug, Clone)]
+struct ParamsWithoutPreference(Option<ProviderParamsOverride>);
+
 struct LlmRetryRequest<'a> {
     run_id: &'a RunId,
     turn_count: u32,
@@ -126,6 +135,10 @@ struct LlmRetryRequest<'a> {
     max_tokens: u32,
     temperature: Option<f32>,
     provider_params: Option<&'a ProviderParamsOverride>,
+    /// `provider_params` without the turn's reasoning preference, when the
+    /// lowering changed them: the request a model fallback's admission is
+    /// handed.
+    preference_baseline: Option<&'a ParamsWithoutPreference>,
     prepared_attempt: PreparedModelAttempt,
     authorization: Option<crate::LlmRequestAuthorization>,
     /// Once feedback selects the retained controller, later turns and retries
@@ -269,12 +282,68 @@ enum LlmFailureStep {
     Fail(AgentError),
 }
 
+/// Why a session on its model fallback target was not admitted to its next
+/// request: the error that ends the attempt and, when the target's
+/// credential requires a new sign-in, the reason that names the binding to
+/// sign in to.
+struct FallbackResumeRefusal {
+    error: AgentError,
+    sign_in: Option<Box<crate::event::AgentErrorReason>>,
+}
+
+impl From<AgentError> for FallbackResumeRefusal {
+    fn from(error: AgentError) -> Self {
+        Self {
+            error,
+            sign_in: None,
+        }
+    }
+}
+
+/// A session held on its fallback target because the target's credential
+/// cannot serve: the hold a fallback target always had.
+fn fallback_target_held(target: &crate::SessionLlmIdentity) -> AgentError {
+    AgentError::ModelFallbackResumeHeld {
+        target: Box::new(crate::AgentLlmFallbackSkippedTarget::new(
+            target.clone(),
+            crate::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
+        )),
+    }
+}
+
+/// What a turn that starts on a fallback target answers when the target's
+/// credential requires a new sign-in: the failure a request refused for that
+/// cause returns, so the turn ends as it does on a session's own binding,
+/// and the reason for the binding the session records. Nothing was sent. A
+/// session that records no binding cannot be named and keeps the hold.
+fn fallback_target_sign_in_required(
+    metadata: &crate::session::SessionMetadata,
+    target: &crate::SessionLlmIdentity,
+) -> FallbackResumeRefusal {
+    let Some(binding) = metadata.auth_binding.as_ref() else {
+        return fallback_target_held(target).into();
+    };
+    FallbackResumeRefusal {
+        error: AgentError::llm(
+            metadata.provider.as_str(),
+            LlmFailureReason::AuthError,
+            format!(
+                "Authentication failed: {}",
+                crate::auth::error::AuthError::UserReauthRequired
+            ),
+        ),
+        sign_in: Some(Box::new(super::sign_in_reason::new_sign_in_reason(
+            binding,
+            metadata.provider,
+        ))),
+    }
+}
+
 /// The per-call inputs of the retry loop that the failure-recovery step
 /// reads.
 #[derive(Clone, Copy)]
 struct LlmRecoveryContext<'a> {
     run_id: &'a RunId,
-    turn_count: u32,
     assistant_message_id: crate::types::AssistantMessageId,
     event_tx: &'a Option<mpsc::Sender<AgentEvent>>,
     temperature: Option<f32>,
@@ -289,6 +358,10 @@ struct LlmRetryLoopState<'a> {
     tools: &'a mut Arc<[Arc<ToolDef>]>,
     max_tokens: &'a mut u32,
     provider_params: &'a mut Option<ProviderParamsOverride>,
+    /// The request's params without the turn's reasoning preference, while
+    /// they differ from `provider_params`: what a model fallback's admission
+    /// is handed.
+    admission_params: &'a mut Option<ParamsWithoutPreference>,
     attempt: &'a mut u32,
     /// Set once a model fallback was applied in this call: the failed
     /// attempt the fallback's requests replace.
@@ -964,6 +1037,18 @@ enum CallingLlmGate<T> {
     Done(Result<RunResult, AgentError>),
 }
 
+/// Where to take the result text if the turn requests completion hooks.
+enum BoundaryText {
+    Assistant(String),
+    DeclaredNoAction,
+}
+
+/// Carries the terminal effects and only a machine-confirmed result.
+struct BoundarySettlement {
+    transition: TurnExecutionTransition,
+    completed: Option<RunResult>,
+}
+
 /// Terminal outcome of one CallingLlm boundary.
 enum CallingLlmStep {
     /// Re-enter the loop without advancing the turn counter (boundary
@@ -982,6 +1067,9 @@ struct CallingLlmPrepared {
     effective_max_tokens: u32,
     effective_temperature: Option<f32>,
     typed_provider_params: Option<ProviderParamsOverride>,
+    /// `typed_provider_params` before the turn's reasoning preference was
+    /// lowered onto them, when the lowering changed them.
+    preference_baseline: Option<ParamsWithoutPreference>,
 }
 
 /// Accounting of one tool-loop provider call, carried from the model
@@ -1003,6 +1091,11 @@ struct CallingLlmAssistantTurn {
     /// turn is otherwise ordinary; only the accounting axis is absent, and
     /// absence is carried as absence rather than substituted.
     usage: Option<TurnUsage>,
+    /// The tool calls of the response whose arguments were refused where
+    /// they entered, by call id. The message holds an empty argument object
+    /// for each; the round answers it with a tool error and takes no first
+    /// commit, so a restart never dispatches what was kept for it.
+    refused_arguments: BTreeMap<String, crate::ToolArgumentsRefusal>,
 }
 
 /// Accumulated outcome of one dispatched tool batch.
@@ -2350,10 +2443,13 @@ where
     /// takes no round commits (see [`Agent::round_commit_allowed`]), when the
     /// message carries an image, because the cursor travels in the session
     /// head, which media externalization does not reach, and for a message
-    /// without an assistant message id, which recovery could not match. A
-    /// round that skips it dispatches its calls without one; a crash inside it
-    /// asks the model again, and only a call with the same name and arguments
-    /// under the same call id meets the same dedupe key.
+    /// without an assistant message id, which recovery could not match. The
+    /// caller skips it for a fourth kind of round, one with a call whose
+    /// arguments were refused where they entered: the staged message would
+    /// keep an empty argument object for that call. A round that skips it
+    /// dispatches its calls without one; a crash inside it asks the model
+    /// again, and only a call with the same name and arguments under the
+    /// same call id meets the same dedupe key.
     ///
     /// A first commit that fails, or that the checkpointer does not make
     /// durable (it returns no receipt), fails the round before any of its
@@ -2652,7 +2748,13 @@ where
         }
     }
 
-    async fn publish_pending_sticky_model_fallback(&mut self) -> Result<(), AgentError> {
+    /// Publish the store-confirmed fallback and tell `event_tx` that it is
+    /// committed: the channel of the run that staged it, or the agent's
+    /// default channel when that run is gone.
+    async fn publish_pending_sticky_model_fallback(
+        &mut self,
+        event_tx: Option<&mpsc::Sender<AgentEvent>>,
+    ) -> Result<(), AgentError> {
         let pending = self
             .pending_sticky_model_fallback_activation
             .take()
@@ -2668,22 +2770,18 @@ where
         // the operator-instruction lowering derives from it.
         self.operator_instruction_lowering = None;
         self.session = pending.next_session;
-        self.tool_application_observations
-            .refresh(self.session.messages());
+        self.tool_application_observations.refresh(&self.session);
         self.durable_row_floor = self.session.messages().len();
         tracing::warn!(model = %self.client.model(), provider = %self.client.provider().as_str(), "model fallback committed");
-        let _ = crate::event_tap::tap_emit(
-            &self.event_tap,
-            self.default_event_tx.as_ref(),
-            pending.committed_event,
-        )
-        .await;
+        let _ =
+            crate::event_tap::tap_emit(&self.event_tap, event_tx, pending.committed_event).await;
         Ok(())
     }
 
     async fn publish_store_confirmed_sticky_model_fallback(
         &mut self,
         receipt: Option<crate::SessionControlCommitReceipt>,
+        event_tx: Option<&mpsc::Sender<AgentEvent>>,
     ) -> Result<(), AgentError> {
         if let Some(receipt) = receipt.as_ref() {
             let checkpointer = self.checkpointer.clone().ok_or_else(|| {
@@ -2711,7 +2809,7 @@ where
                     ),
                 })?;
         }
-        self.publish_pending_sticky_model_fallback().await
+        self.publish_pending_sticky_model_fallback(event_tx).await
     }
 
     fn reject_pending_sticky_model_fallback(
@@ -2786,6 +2884,30 @@ where
         Ok(commit_error.to_string())
     }
 
+    /// Tell the run that the durable commit refused a staged fallback target
+    /// without teardown: the target is skipped and the turn goes on with the
+    /// previous model. The store's refusal is no fact about the target, so
+    /// the reason is `admission_unavailable`.
+    async fn emit_staged_fallback_refused_by_commit(
+        &self,
+        event_tx: &Option<mpsc::Sender<AgentEvent>>,
+        retry: &crate::retry::LlmRetrySchedule,
+        target: &crate::SessionLlmIdentity,
+    ) {
+        let _ = crate::event_tap::tap_emit(
+            &self.event_tap,
+            event_tx.as_ref(),
+            AgentEvent::ModelFallbackSkipped {
+                retry: retry.clone(),
+                target: crate::AgentLlmFallbackSkippedTarget::new(
+                    target.clone(),
+                    crate::model_fallback::ModelFallbackSkipReason::AdmissionUnavailable,
+                ),
+            },
+        )
+        .await;
+    }
+
     /// Settle a supervised sticky-fallback transaction whose await was
     /// interrupted when the session task dropped the run future. The durable
     /// operation continues independently; this method publishes its confirmed
@@ -2801,8 +2923,14 @@ where
         };
         match operation.wait().await {
             Ok(receipt) => {
-                self.publish_store_confirmed_sticky_model_fallback(receipt)
-                    .await
+                // The run that staged this fallback is gone: its committed
+                // event goes to the agent's default channel.
+                let default_event_tx = self.default_event_tx.clone();
+                self.publish_store_confirmed_sticky_model_fallback(
+                    receipt,
+                    default_event_tx.as_ref(),
+                )
+                .await
             }
             Err(error) => Err(self.reject_pending_sticky_model_fallback(error)),
         }
@@ -2813,9 +2941,13 @@ where
         activation: MachineAcceptedModelFallbackActivation,
         failure: &AgentError,
         previous_tools: &[Arc<ToolDef>],
-        extraction_output_schema: Option<&crate::types::OutputSchema>,
         durable_visibility_parent: Option<&crate::SessionToolVisibilityState>,
+        // The failed request as the admission is handed it. Its output
+        // schema is the extraction request's, where the call is one.
         request: &crate::model_fallback::ModelFallbackRequest<'_>,
+        // The run's channel. A staged target that is not committed is told
+        // there, where the run was told that it was staged.
+        event_tx: &Option<mpsc::Sender<AgentEvent>>,
     ) -> Result<ModelFallbackSwitchOutcome, AgentError> {
         let MachineAcceptedModelFallbackActivation {
             switch,
@@ -2832,7 +2964,7 @@ where
         ) {
             let _ = crate::event_tap::tap_emit(
                 &self.event_tap,
-                self.default_event_tx.as_ref(),
+                event_tx.as_ref(),
                 AgentEvent::ModelFallbackSkipped {
                     retry: retry.clone(),
                     target: skipped.as_ref().clone(),
@@ -2858,7 +2990,8 @@ where
         // prevalidation step: it happens before client activation, auth lease
         // rotation, generated-machine commit, visibility mutation, or session
         // publication.
-        let compiled_extraction_output_schema = extraction_output_schema
+        let compiled_extraction_output_schema = request
+            .output_schema
             .map(|output_schema| {
                 let compiled = self
                     .client
@@ -2956,7 +3089,11 @@ where
             .effective_params()
             .map_err(|err| AgentError::ConfigError(err.to_string()))?;
         let provider_params = (!provider_params.is_empty()).then_some(provider_params);
-        let mut provider_params = Self::apply_extraction_request_overrides(
+        // The target's request without the turn's reasoning preference: the
+        // admissions below are handed it as it is, and the caller lowers the
+        // preference onto the attempt's own copy once the switch is applied
+        // and the target's client is the one that serves.
+        let provider_params = Self::apply_extraction_request_overrides(
             switch.new_identity.provider,
             provider_params,
             compiled_extraction_output_schema.as_ref(),
@@ -2965,22 +3102,6 @@ where
             switch.new_identity.provider,
             provider_params.as_ref(),
         )?;
-        // The fallback attempt lowers the turn's reasoning preference again,
-        // against its own target model; extraction keeps its baseline.
-        if extraction_output_schema.is_none()
-            && let Some(event) = self.lower_turn_reasoning_preference(
-                Some(&switch.target_profile),
-                // Judged by the direct route of the target's provider.
-                None,
-                None,
-                Some(request.attempt),
-                &mut provider_params,
-            )
-        {
-            let _ =
-                crate::event_tap::tap_emit(&self.event_tap, self.default_event_tx.as_ref(), event)
-                    .await;
-        }
         let max_tokens = request.max_tokens;
 
         let skipped_targets = switch
@@ -3068,7 +3189,7 @@ where
             for target in targets {
                 let _ = crate::event_tap::tap_emit(
                     &self.event_tap,
-                    self.default_event_tx.as_ref(),
+                    event_tx.as_ref(),
                     AgentEvent::ModelFallbackSkipped {
                         retry: retry.clone(),
                         target,
@@ -3090,7 +3211,7 @@ where
         ) {
             let _ = crate::event_tap::tap_emit(
                 &self.event_tap,
-                self.default_event_tx.as_ref(),
+                event_tx.as_ref(),
                 AgentEvent::ModelFallbackSkipped {
                     retry: retry.clone(),
                     target: *target,
@@ -3161,7 +3282,7 @@ where
             );
             let _ = crate::event_tap::tap_emit(
                 &self.event_tap,
-                self.default_event_tx.as_ref(),
+                event_tx.as_ref(),
                 AgentEvent::ModelFallbackSkipped {
                     retry: retry.clone(),
                     target,
@@ -3200,6 +3321,12 @@ where
                         &switch.new_identity,
                         auth_rotation,
                     )?;
+                    self.emit_staged_fallback_refused_by_commit(
+                        event_tx,
+                        &retry,
+                        &switch.new_identity,
+                    )
+                    .await;
                     return Ok(ModelFallbackSwitchOutcome::SkippedNonDurable { reason });
                 }
             };
@@ -3220,11 +3347,17 @@ where
                 });
             match operation.wait().await {
                 Ok(receipt) => {
-                    self.publish_store_confirmed_sticky_model_fallback(receipt)
+                    self.publish_store_confirmed_sticky_model_fallback(receipt, event_tx.as_ref())
                         .await?;
                 }
                 Err(error) => {
                     let reason = self.skip_pending_sticky_model_fallback(error)?;
+                    self.emit_staged_fallback_refused_by_commit(
+                        event_tx,
+                        &retry,
+                        &switch.new_identity,
+                    )
+                    .await;
                     return Ok(ModelFallbackSwitchOutcome::SkippedNonDurable { reason });
                 }
             }
@@ -3254,12 +3387,11 @@ where
             // the operator-instruction lowering derives from it.
             self.operator_instruction_lowering = None;
             self.session = next_session;
-            self.tool_application_observations
-                .refresh(self.session.messages());
+            self.tool_application_observations.refresh(&self.session);
             self.durable_row_floor = self.session.messages().len();
             let _ = crate::event_tap::tap_emit(
                 &self.event_tap,
-                self.default_event_tx.as_ref(),
+                event_tx.as_ref(),
                 AgentEvent::ModelFallbackCommitted {
                     retry,
                     previous: switch.previous_identity,
@@ -3484,10 +3616,6 @@ where
         Ok(handle)
     }
 
-    fn turn_active_run_id(&self) -> Result<Option<RunId>, AgentError> {
-        Ok(self.runtime_turn_authority_snapshot()?.active_run_id)
-    }
-
     pub(super) fn turn_phase(&self) -> Result<TurnPhase, AgentError> {
         Ok(self.runtime_turn_authority()?.turn_phase())
     }
@@ -3500,13 +3628,6 @@ where
     /// `TurnPhase` locally.
     pub(super) fn turn_terminal(&self) -> Result<bool, AgentError> {
         Ok(self.runtime_turn_authority_snapshot()?.turn_terminal)
-    }
-
-    fn turn_cancel_after_boundary(&self) -> Result<bool, AgentError> {
-        Ok(self
-            .runtime_turn_authority()?
-            .scalars()
-            .cancel_after_boundary)
     }
 
     fn turn_has_barrier_ops(&self) -> Result<bool, AgentError> {
@@ -3733,6 +3854,7 @@ where
             max_tokens,
             temperature,
             provider_params,
+            preference_baseline,
             prepared_attempt,
             mut authorization,
             controller_feedback,
@@ -3747,6 +3869,9 @@ where
         let mut current_tools = tools;
         let mut current_max_tokens = max_tokens;
         let mut current_provider_params = provider_params.cloned();
+        // The request without the turn's reasoning preference, while it
+        // differs from the request that is sent.
+        let mut current_admission_params = preference_baseline.cloned();
         let mut attempt = 0u32;
         // Set once a model fallback was applied in this call.
         let mut fallback_attempt: Option<u32> = None;
@@ -3774,7 +3899,6 @@ where
 
         let recovery_context = LlmRecoveryContext {
             run_id,
-            turn_count,
             assistant_message_id,
             event_tx,
             temperature,
@@ -3782,16 +3906,20 @@ where
         };
 
         loop {
-            if !*controller_feedback {
-                self.admit_fallback_origin_resume(&crate::model_fallback::ModelFallbackRequest {
-                    messages: &current_messages,
-                    tools: &current_tools,
-                    max_tokens: current_max_tokens,
-                    temperature,
-                    provider_params: current_provider_params.as_ref(),
-                    output_schema: extraction_output_schema.as_ref(),
-                    attempt: attempt + 1,
-                })?;
+            if !*controller_feedback
+                && let Err(refusal) = self.admit_fallback_origin_resume(
+                    &crate::model_fallback::ModelFallbackRequest {
+                        messages: &current_messages,
+                        tools: &current_tools,
+                        max_tokens: current_max_tokens,
+                        temperature,
+                        provider_params: current_provider_params.as_ref(),
+                        output_schema: extraction_output_schema.as_ref(),
+                        attempt: attempt + 1,
+                    },
+                )
+            {
+                return Err(self.record_fallback_resume_refusal(refusal));
             }
             // 1. Budget gate at loop entry
             if let Some(exceeded) = self.budget.observe().exceeded() {
@@ -3910,7 +4038,7 @@ where
                     }
                 };
                 let profile = self.request_model_profile(*controller_feedback);
-                let request_context_budget = self.context_budget_fact_for_profile(
+                let request_context_budget = self.composed_request_budget_fact_for_profile(
                     &current_messages,
                     &current_tools,
                     current_max_tokens,
@@ -3968,33 +4096,22 @@ where
                     self.context_budget_refusal_error(request_context_budget.as_ref());
                 let preflight_error = request_byte_error.or(context_budget_error);
                 if preflight_error.is_some() {
-                    // RetryRequested parked one ordinary machine-authorized
-                    // CheckCompaction boundary. Give that exact boundary the
-                    // current route's pressure once. If a configured compactor
-                    // commits a rewrite, the outer CallingLlm boundary rebuilds
-                    // all request projections from canonical session state. A
-                    // non-triggering or ineffective compactor cannot loop: this
-                    // flag is consumed before the attempt.
-                    if self.compactor.is_some() && self.pending_compaction_boundary_index.is_some()
-                    {
-                        let prior_completed_boundary =
-                            self.compaction_cadence.last_compaction_boundary_index;
-                        let (compaction_pressure, compaction_budget) =
-                            match fallback_unbounded_request.as_deref() {
-                                Some(unbounded) => (unbounded.pressure, unbounded.budget.clone()),
-                                None => (request_pressure, request_context_budget.clone()),
-                            };
-                        self.pending_compaction_request_pressure = compaction_pressure;
-                        self.pending_compaction_request_budget = compaction_budget;
-                        let transition = TurnExecutionTransition {
-                            prev_phase: TurnPhase::CallingLlm,
-                            next_phase: TurnPhase::CallingLlm,
-                            effects: vec![TurnExecutionEffect::CheckCompaction],
+                    // RetryRequested grants one check. A fallback can measure it
+                    // once, including when a bound shortened the on-wire request.
+                    if let Some(grant) = self.compaction_check.take_for(run_id)? {
+                        let (pressure, budget) = match fallback_unbounded_request.as_deref() {
+                            Some(unbounded) => (unbounded.pressure, unbounded.budget.clone()),
+                            None => (request_pressure, request_context_budget.clone()),
                         };
-                        self.execute_turn_effects(&transition, turn_count, event_tx)
-                            .await?;
-                        if self.compaction_cadence.last_compaction_boundary_index
-                            != prior_completed_boundary
+                        let check = MeasuredCheck {
+                            turn_count,
+                            event_tx,
+                            grant,
+                            pressure,
+                            budget,
+                            composed: None,
+                        };
+                        if self.execute_compaction_check(check).await? == CheckResolution::Recompose
                         {
                             return Ok(LlmRetryOutcome::RepollAfterCompaction);
                         }
@@ -4250,6 +4367,7 @@ where
                                     tools: &mut current_tools,
                                     max_tokens: &mut current_max_tokens,
                                     provider_params: &mut current_provider_params,
+                                    admission_params: &mut current_admission_params,
                                     attempt: &mut attempt,
                                     fallback_attempt: &mut fallback_attempt,
                                     durable_visibility_parent: &mut *durable_visibility_parent,
@@ -4345,6 +4463,7 @@ where
                                 tools: &mut current_tools,
                                 max_tokens: &mut current_max_tokens,
                                 provider_params: &mut current_provider_params,
+                                admission_params: &mut current_admission_params,
                                 attempt: &mut attempt,
                                 fallback_attempt: &mut fallback_attempt,
                                 durable_visibility_parent: &mut *durable_visibility_parent,
@@ -4371,13 +4490,21 @@ where
     /// lowering, not the one the target's backend serves. The resumed build
     /// itself refuses, before its client is built, a session whose own entry
     /// rows that backend cannot carry (`AgentFactory::build_agent`).
+    ///
+    /// The target's credential is judged by the AuthMachine's fallback-resume
+    /// admission: a credential that is usable as it stands or that a refresh
+    /// can settle lets the request go on, and the request's own credential
+    /// resolution uses or refreshes it as on a session's own binding. A
+    /// credential that requires a new sign-in ends the turn as a request
+    /// refused for that cause does, with the reason for the session's
+    /// binding; no usable credential holds the turn.
     /// Synchronous and kept out of line: the session-metadata decode and its
     /// temporaries never sit in the retry loop's poll frame.
     #[inline(never)]
     fn admit_fallback_origin_resume(
         &self,
         request: &crate::model_fallback::ModelFallbackRequest<'_>,
-    ) -> Result<(), AgentError> {
+    ) -> Result<(), FallbackResumeRefusal> {
         let Some(metadata) = self
             .session
             .try_session_metadata()
@@ -4394,16 +4521,20 @@ where
         let profile = self.active_model_profile.as_ref().ok_or_else(|| {
             AgentError::ConfigError("fallback-origin resume lacks an active model profile".into())
         })?;
-        if !crate::model_fallback::fallback_credential_authorized(
+        match crate::model_fallback::fallback_resume_admission(
             self.auth_lease_handle.as_ref(),
             self.auth_credential_identity.as_ref(),
         )? {
-            return Err(AgentError::ModelFallbackResumeHeld {
-                target: Box::new(crate::AgentLlmFallbackSkippedTarget::new(
-                    provenance.target.clone(),
-                    crate::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
-                )),
-            });
+            crate::handles::FallbackResumeAdmission::Admit => {}
+            crate::handles::FallbackResumeAdmission::HoldNewSignInRequired => {
+                return Err(fallback_target_sign_in_required(
+                    &metadata,
+                    &provenance.target,
+                ));
+            }
+            crate::handles::FallbackResumeAdmission::HoldNoCredential => {
+                return Err(fallback_target_held(&provenance.target).into());
+            }
         }
         // The probe is handed the request as the client is: a copy whose
         // reasoning effort level is resolved for the route the client serves
@@ -4457,6 +4588,17 @@ where
         )
         .map_err(|target| AgentError::ModelFallbackResumeHeld { target })?;
         Ok(())
+    }
+
+    /// Keep what the fallback-resume admission answered for the attempt it
+    /// refused, and hand back the error that ends the attempt. The failed
+    /// request's own completion takes the answer
+    /// ([`Self::complete_calling_llm_request_failure`]). Out of line: the
+    /// refusal never sits in the retry loop's poll frame.
+    #[inline(never)]
+    fn record_fallback_resume_refusal(&mut self, refusal: FallbackResumeRefusal) -> AgentError {
+        self.fallback_resume_sign_in = refusal.sign_in;
+        refusal.error
     }
 
     /// [`Self::recover_llm_failure`], built and boxed in its own frame so
@@ -4549,12 +4691,20 @@ where
         // fallback proposal, wrap it in the machine-accepted activation
         // authority, then mutate identity/policy/tool visibility atomically
         // for the retry attempt.
+        //
+        // The admission is handed the failed request without the turn's
+        // reasoning preference: a preference is no requirement of the
+        // caller, so a level it wrote on the failed request never decides
+        // whether a target keeps what the caller asked for.
         let fallback_request = crate::model_fallback::ModelFallbackRequest {
             messages: state.messages.as_slice(),
             tools: &state.tools[..],
             max_tokens: *state.max_tokens,
             temperature: context.temperature,
-            provider_params: state.provider_params.as_ref(),
+            provider_params: match state.admission_params.as_ref() {
+                Some(ParamsWithoutPreference(baseline)) => baseline.as_ref(),
+                None => state.provider_params.as_ref(),
+            },
             output_schema: context.extraction_output_schema,
             attempt: retry_schedule.plan.attempt,
         };
@@ -4575,9 +4725,9 @@ where
                     activation,
                     &error,
                     state.tools.as_ref(),
-                    context.extraction_output_schema,
                     state.durable_visibility_parent.as_ref(),
                     &fallback_request,
+                    context.event_tx,
                 )
                 .await?
             {
@@ -4589,7 +4739,36 @@ where
                     next_durable_visibility_parent,
                 )) => {
                     *state.tools = next_tools;
-                    *state.provider_params = next_params;
+                    // The switch is applied and the target's client serves
+                    // the attempt. Its request takes the turn's reasoning
+                    // preference now, as every later request on the target
+                    // does: judged on the route that client observes, with
+                    // the tag it applies by default. Extraction keeps its
+                    // baseline. The request without the preference stays
+                    // what a later fallback's admission is handed.
+                    let mut attempt_params = next_params.clone();
+                    let lowered = if context.extraction_output_schema.is_none() {
+                        self.lower_turn_reasoning_preference(
+                            self.request_model_profile(false).as_ref(),
+                            self.request_preference_route(false).as_ref(),
+                            None,
+                            Some(retry_schedule.plan.attempt),
+                            &mut attempt_params,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(event) = lowered {
+                        let _ = crate::event_tap::tap_emit(
+                            &self.event_tap,
+                            context.event_tx.as_ref(),
+                            event,
+                        )
+                        .await;
+                    }
+                    *state.admission_params = (attempt_params != next_params)
+                        .then_some(ParamsWithoutPreference(next_params));
+                    *state.provider_params = attempt_params;
                     *state.fallback_attempt = Some(retry_schedule.plan.attempt);
                     *state.max_tokens = next_max_tokens;
                     let messages = Arc::make_mut(state.messages);
@@ -4609,8 +4788,7 @@ where
                 }
             }
         }
-        self.execute_turn_effects(&recover, context.turn_count, context.event_tx)
-            .await?;
+        self.execute_turn_effects(&recover).await?;
         let _ = crate::event_tap::tap_emit(
             &self.event_tap,
             context.event_tx.as_ref(),
@@ -4629,8 +4807,7 @@ where
             run_id: context.run_id.clone(),
             retry_attempt: retry_schedule.plan.attempt,
         })?;
-        self.execute_turn_effects(&retry, context.turn_count, context.event_tx)
-            .await?;
+        self.execute_turn_effects(&retry).await?;
         Ok(LlmFailureStep::Retry)
     }
 
@@ -4868,15 +5045,11 @@ where
         &mut self,
         effect: &TurnExecutionEffect,
     ) -> Result<(), AgentError> {
-        if matches!(
-            effect,
-            TurnExecutionEffect::RunCompleted { .. }
-                | TurnExecutionEffect::RunFailed { .. }
-                | TurnExecutionEffect::RunCancelled { .. }
-        ) {
-            self.pending_compaction_boundary_index = None;
-            self.pending_compaction_request_pressure = None;
-            self.pending_compaction_request_budget = None;
+        if let TurnExecutionEffect::RunCompleted { run_id }
+        | TurnExecutionEffect::RunFailed { run_id, .. }
+        | TurnExecutionEffect::RunCancelled { run_id } = effect
+        {
+            self.compaction_check.withdraw(run_id);
             self.post_compaction_pressure_check = None;
         }
         let Some(handle) = self.turn_state_handle.as_deref() else {
@@ -4896,7 +5069,9 @@ where
             }
             TurnExecutionEffect::RunStarted { .. }
             | TurnExecutionEffect::BoundaryApplied { .. }
-            | TurnExecutionEffect::CheckCompaction
+            | TurnExecutionEffect::CheckCompaction { .. }
+            | TurnExecutionEffect::BoundaryCompletionPlanned { .. }
+            | TurnExecutionEffect::ExtractionEntered { .. }
             | TurnExecutionEffect::LlmFailureRecoveryClassified { .. }
             | TurnExecutionEffect::AssistantOutputClassified { .. }
             | TurnExecutionEffect::CallTimeoutClassified { .. } => return Ok(()),
@@ -4992,6 +5167,30 @@ where
         }
     }
 
+    /// Test builds check every measure a compaction check takes from the
+    /// request composition against a projection made again, as they check
+    /// every witness-served transcript digest: a fact of the session that
+    /// the projection reads and [`crate::session::ModelBoundaryInputs`]
+    /// does not name fails here, in whichever test meets it. The repeated
+    /// passes are not counted.
+    #[cfg(test)]
+    fn cross_check_composed_boundary_measures(
+        &self,
+        measures: &crate::agent::compact::BoundaryMeasures,
+    ) {
+        let _uncounted = crate::digest_observability::pause_transcript_pass_counting();
+        let projected = self
+            .session
+            .messages_for_model_boundary()
+            .map(|projection| crate::agent::compact::BoundaryMeasures::of(&projection));
+        assert_eq!(
+            projected.as_ref(),
+            Ok(measures),
+            "a compaction check took the measures of a model boundary projection the session \
+             no longer makes"
+        );
+    }
+
     /// Tell the model that a compaction is near, once per compaction cycle
     /// and only when the handover tool is in the session's surface: one
     /// `Generic` notice whose runtime-notice block (category
@@ -5002,7 +5201,10 @@ where
     /// model cannot call. A notice counts for the current cycle when its
     /// boundary is past the session's last compaction, so the cycle is read
     /// from the transcript and the cadence and nothing else is stored.
-    fn tell_compaction_is_near(&mut self, session_boundary_index: u64) {
+    ///
+    /// The caller asks only for an agent whose host has the notice on
+    /// (`tells_compaction_is_near`).
+    fn tell_compaction_is_near(&mut self, session_boundary_index: u64) -> CheckResolution {
         let handover_tool = crate::compact::COMPACTION_HANDOVER_TOOL_NAME;
         if !self
             .tool_scope
@@ -5010,7 +5212,7 @@ where
             .iter()
             .any(|tool| tool.name.as_str() == handover_tool)
         {
-            return;
+            return CheckResolution::Unchanged;
         }
         let last_compaction = self.compaction_cadence.last_compaction_boundary_index;
         let told_this_cycle = self.session.messages().iter().rev().any(|message| {
@@ -5019,7 +5221,7 @@ where
             })
         });
         if told_this_cycle {
-            return;
+            return CheckResolution::Unchanged;
         }
         let notice = crate::compact::CompactionNearNotice {
             handover_tool: handover_tool.to_string(),
@@ -5028,26 +5230,20 @@ where
         // A notice that does not encode tells nothing; the check goes on.
         if let Ok(message) = notice.into_notice() {
             self.session.push(message);
+            CheckResolution::Recompose
+        } else {
+            CheckResolution::Unchanged
         }
     }
 
-    /// [`Self::execute_turn_effects_unboxed`], built and boxed in its own
-    /// frame so neither its construction temporaries nor its 12 KB state
-    /// (the compaction check's summary call) sit in the poll frames that
-    /// await it. Debug builds reserve twice an awaited future's size in the
-    /// awaiting frame, at every await, and the run loop awaits this at each
-    /// boundary and through every terminalization (`terminalize_fatal_error`
-    /// and the steps that wrap it): inline, those awaits took the CLI's
-    /// full-tools spawn past its 2 MiB production worker-stack budget
-    /// (`tools_full_with_explicit_auth_binding_can_spawn_within_production_stack_budget`).
+    /// Keep terminalization and the measured compaction executor on separate
+    /// boxed frames. The CLI runs the agent loop on a 2 MiB worker stack.
     #[inline(never)]
     fn execute_turn_effects<'a>(
         &'a mut self,
         transition: &'a TurnExecutionTransition,
-        turn_count: u32,
-        event_tx: &'a Option<mpsc::Sender<AgentEvent>>,
     ) -> TurnEffectsFuture<'a> {
-        Box::pin(self.execute_turn_effects_unboxed(transition, turn_count, event_tx))
+        Box::pin(self.execute_turn_effects_unboxed(transition))
     }
 
     /// Consume a host's compaction request at the compaction check being
@@ -5055,15 +5251,9 @@ where
     ///
     /// MeerkatMachine owns the request (`RequestCompaction`) and decides
     /// whether this check consumes it (`ConsumeCompactionRequest`): only the
-    /// current run's check, while its turn calls the model. An agent with no
-    /// turn-state authority or no started run holds no request.
-    fn consume_compaction_request(&self) -> Result<Option<crate::lifecycle::RunId>, AgentError> {
-        let (Some(handle), Some(run_id)) = (
-            self.turn_state_handle.as_deref(),
-            self.runtime_started_run_id.clone(),
-        ) else {
-            return Ok(None);
-        };
+    /// current run's check, while its turn calls the model.
+    fn consume_compaction_request(&self, run_id: &RunId) -> Result<Option<RunId>, AgentError> {
+        let handle = self.runtime_turn_authority()?;
         let consumed = handle
             .consume_compaction_request(run_id.clone())
             .map_err(|err| {
@@ -5071,7 +5261,7 @@ where
                     "runtime turn-state handle rejected ConsumeCompactionRequest: {err}"
                 ))
             })?;
-        Ok(consumed.then_some(run_id))
+        Ok(consumed.then(|| run_id.clone()))
     }
 
     /// Publish that the compaction check which consumed a host's compaction
@@ -5096,8 +5286,8 @@ where
         }
     }
 
-    /// Execute side effects from a transition. Handles CheckCompaction
-    /// effects emitted on CallingLlm entry.
+    /// Park a check only on receipt of the actual CallingLlm entry effect.
+    /// No request measurements are available when the turn changes phase.
     ///
     /// Terminal effects (`RunCompleted`/`RunFailed`/`RunCancelled`) are applied
     /// against the runtime turn-state handle, which owns the canonical
@@ -5108,30 +5298,212 @@ where
     async fn execute_turn_effects_unboxed(
         &mut self,
         transition: &TurnExecutionTransition,
-        // The turn context effects execute within. A compaction reads it for
-        // one fact only: whether it runs before the run's first model
-        // response, where an operator-instruction fold may apply the
-        // recorded target.
-        turn_count: u32,
-        event_tx: &Option<mpsc::Sender<AgentEvent>>,
     ) -> Result<(), AgentError> {
         for effect in &transition.effects {
             self.execute_turn_terminal_effect(effect)?;
             self.end_run_scoped_tool_grants(effect).await;
-            if let TurnExecutionEffect::CheckCompaction = effect {
-                let Some(current_boundary_index) = self.pending_compaction_boundary_index.take()
-                else {
-                    // The machine owns when a compaction check exists, but an
-                    // exact byte decision is not available until the later
-                    // provider-request seam. Park this exact boundary and
-                    // advance/persist cadence once; preflight replays only the
-                    // parked effect after composition and hydration.
-                    let current_boundary_index = self.compaction_cadence.session_boundary_index;
-                    self.pending_compaction_boundary_index = Some(current_boundary_index);
-                    self.compaction_cadence.session_boundary_index = self
-                        .compaction_cadence
-                        .session_boundary_index
-                        .saturating_add(1);
+            self.compaction_check.issued(
+                effect,
+                self.runtime_started_run_id.as_ref(),
+                &mut self.session,
+                &mut self.compaction_cadence,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Build and box the summary-call future in its own frame. Keep the
+    /// request builders small in debug builds as well as optimized ones.
+    #[inline(never)]
+    fn execute_compaction_check<'a>(
+        &'a mut self,
+        check: MeasuredCheck<'a>,
+    ) -> BoxedAgentFuture<'a, Result<CheckResolution, AgentError>> {
+        Box::pin(self.execute_compaction_check_unboxed(check))
+    }
+
+    async fn execute_compaction_check_unboxed(
+        &mut self,
+        check: MeasuredCheck<'_>,
+    ) -> Result<CheckResolution, AgentError> {
+        let MeasuredCheck {
+            grant,
+            turn_count,
+            event_tx,
+            pressure: provider_request_pressure,
+            budget: request_context_budget,
+            composed: composed_boundary_measures,
+        } = check;
+        let current_boundary_index = grant.boundary();
+        let mut resolution = CheckResolution::Unchanged;
+        if let Some(compactor) = self.compactor.clone() {
+            // No checkpoint here. The round's second commit, which
+            // precedes this boundary, moved a HeadCanonical session's
+            // durable head over the run's rewrites and retired its
+            // live graph to the retention. A checkpoint between a
+            // rewrite and the next model response would hold no row
+            // the run wrote after that rewrite; the next round's
+            // first commit, which follows the response, carries the
+            // cursor that names the run.
+            //
+            // The ordinary request measures the row count and weight while
+            // composing the model view. A refusal can append a notice before
+            // the check, so reuse those measurements only while the session
+            // still projects that view. A fallback has its own check and
+            // projects here. Measurements live in the request future and
+            // drop with it. An unused grant can survive the future, but it
+            // carries only the run and its position in the session.
+            let (boundary_measures, model_messages) = match composed_boundary_measures
+                .and_then(|composed| composed.for_session(&self.session))
+            {
+                Some(measures) => {
+                    #[cfg(test)]
+                    self.cross_check_composed_boundary_measures(&measures);
+                    (measures, None)
+                }
+                None => {
+                    let model_messages = self.session.messages_for_model_boundary()?;
+                    (
+                        crate::agent::compact::BoundaryMeasures::of_session(
+                            &self.session,
+                            &model_messages,
+                        ),
+                        Some(model_messages),
+                    )
+                }
+            };
+            // What the model's view is made from as the check begins,
+            // for the comparison a check that compacts makes below.
+            #[cfg(test)]
+            let boundary_at_check_start = self.session.model_boundary_inputs();
+            let last_guarded_boundary = [
+                self.compaction_cadence.last_compaction_boundary_index,
+                self.compaction_cadence
+                    .last_compaction_attempt_boundary_index,
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            // Another provider or model (a fallback, a hot swap)
+            // counts with another tokenizer: its count anchors
+            // nothing for this one, and the next answer anchors again.
+            let (active_provider, active_model) = (self.client.provider(), self.client.model());
+            if self
+                .compaction_cadence
+                .last_answered_request
+                .as_ref()
+                .is_some_and(|answered| !answered.counted_by(active_provider, active_model))
+            {
+                self.compaction_cadence.last_answered_request = None;
+            }
+            let answered_request = self
+                .compaction_cadence
+                .last_answered_request
+                .as_ref()
+                .and_then(|answered| {
+                    let rows = usize::try_from(answered.transcript_rows).ok()?;
+                    Some(crate::agent::compact::AnsweredRequestAnchor {
+                        presented_tokens: answered.presented_tokens,
+                        appended_rows: self.session.messages().get(rows..)?,
+                    })
+                });
+            let mut ctx = crate::agent::compact::build_compaction_context_from_measures(
+                &boundary_measures,
+                self.last_input_tokens,
+                answered_request,
+                request_context_budget,
+                provider_request_pressure,
+                last_guarded_boundary,
+                current_boundary_index,
+            );
+            ctx.last_rewrite_history_tokens = self.compaction_cadence.last_rewrite_history_tokens;
+            // The transcript holds content a request could not carry
+            // (a context refusal, or a request that carried the open
+            // run's own results shortened). Only a compaction of the
+            // whole transcript folds it: inside a run a compaction
+            // keeps the run's request and newest round, so the fact
+            // waits for a check whose scope is the whole transcript,
+            // a run's first.
+            ctx.last_context_refusal_boundary_index = self
+                .compaction_cadence
+                .last_context_refusal_boundary_index
+                .filter(|_| {
+                    matches!(
+                        crate::agent::compact::compaction_scope(
+                            self.session.messages(),
+                            Some(grant.run_id()),
+                        ),
+                        Some(crate::agent::compact::CompactionScope::Whole)
+                    )
+                });
+            // A host's compaction request is consumed by this check:
+            // the machine answers whether this check compacts at the
+            // host's request, without asking the compactor's trigger
+            // (its thresholds and cadence). The compaction's own
+            // rules below still hold, and the session's first-ever
+            // check has nothing to compact: a request it consumes
+            // compacts nothing. A check that consumes a request and
+            // compacts nothing publishes `RequestedCompactionSkipped`
+            // with the reason; one that compacts publishes the
+            // ordinary compaction events.
+            let request_consumed_by = self.consume_compaction_request(grant.run_id())?;
+            let compact_on_request = request_consumed_by.is_some() && current_boundary_index > 0;
+            if let Some(run_id) = request_consumed_by.as_ref() {
+                tracing::info!(
+                    ?run_id,
+                    compacts = compact_on_request,
+                    "a compaction request of the session's host was consumed at this check"
+                );
+            }
+            let compacts = compact_on_request || compactor.should_compact(&ctx);
+            // A check that does not compact tells the model, once
+            // per compaction cycle, when a compaction is near: what
+            // it must not lose it can still write down from the
+            // turns it has in front of it. A host that switched the
+            // notice off is asked nothing here: the handover tool
+            // and the carry of what it recorded do not depend on
+            // the notice.
+            if !compacts && self.tells_compaction_is_near && compactor.compaction_is_near(&ctx) {
+                resolution = self.tell_compaction_is_near(current_boundary_index);
+            }
+            if compacts {
+                // A writer past its self-fence window sends no
+                // summarization request either. A host's request
+                // this check consumed goes with a refusal here: the
+                // run stops (or is suspended) at this check, and
+                // nothing is compacted or published for it.
+                self.check_dispatch_fence().await?;
+                // A run in flight keeps its request and its newest
+                // round verbatim: the rows before it are folded
+                // first, then its own completed rounds. When neither
+                // holds anything to fold, the attempt ends here,
+                // before any summary call or CompactionStarted, and
+                // is recorded for cadence like any other attempt.
+                let Some(scope) = crate::agent::compact::compaction_scope(
+                    self.session.messages(),
+                    Some(grant.run_id()),
+                ) else {
+                    tracing::info!(
+                        run_id = ?grant.run_id(),
+                        "compaction skipped: nothing to fold outside the open run's request and newest round"
+                    );
+                    // A host's request this check consumed is
+                    // answered first, so a failed cadence save below
+                    // still reports it: nothing was compacted.
+                    if let Some(run_id) = request_consumed_by {
+                        self.publish_requested_compaction_skipped(
+                            run_id,
+                            crate::event::RequestedCompactionSkipReason::NothingToFold,
+                            event_tx,
+                        )
+                        .await;
+                    }
+                    self.compaction_cadence
+                        .last_compaction_attempt_boundary_index = Some(current_boundary_index);
+                    // A skipped attempt is inside a run, whose request
+                    // and newest round it keeps: a fact that the
+                    // transcript holds content a request could not
+                    // carry waits for the next run's first check.
                     let cadence = self.compaction_cadence.clone();
                     crate::agent::compact::persist_compaction_cadence(&mut self.session, &cadence)
                         .map_err(|error| {
@@ -5139,239 +5511,107 @@ where
                                 "failed to persist session compaction cadence metadata: {error}"
                             ))
                         })?;
-                    continue;
+                    return Ok(resolution);
                 };
-                let provider_request_pressure = self.pending_compaction_request_pressure.take();
-                let request_context_budget = self.pending_compaction_request_budget.take();
-                if let Some(compactor) = self.compactor.clone() {
-                    // No checkpoint here. The round's second commit, which
-                    // precedes this boundary, moved a HeadCanonical session's
-                    // durable head over the run's rewrites and retired its
-                    // live graph to the retention. A checkpoint between a
-                    // rewrite and the next model response would hold no row
-                    // the run wrote after that rewrite; the next round's
-                    // first commit, which follows the response, carries the
-                    // cursor that names the run.
-                    let model_messages = self.session.messages_for_model_boundary()?;
-                    let last_guarded_boundary = [
-                        self.compaction_cadence.last_compaction_boundary_index,
-                        self.compaction_cadence
-                            .last_compaction_attempt_boundary_index,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .max();
-                    // Another provider or model (a fallback, a hot swap)
-                    // counts with another tokenizer: its count anchors
-                    // nothing for this one, and the next answer anchors again.
-                    let (active_provider, active_model) =
-                        (self.client.provider(), self.client.model());
-                    if self
-                        .compaction_cadence
-                        .last_answered_request
-                        .as_ref()
-                        .is_some_and(|answered| !answered.counted_by(active_provider, active_model))
-                    {
-                        self.compaction_cadence.last_answered_request = None;
-                    }
-                    let answered_request = self
-                        .compaction_cadence
-                        .last_answered_request
-                        .as_ref()
-                        .and_then(|answered| {
-                            let rows = usize::try_from(answered.transcript_rows).ok()?;
-                            Some(crate::agent::compact::AnsweredRequestAnchor {
-                                presented_tokens: answered.presented_tokens,
-                                appended_rows: self.session.messages().get(rows..)?,
-                            })
-                        });
-                    let mut ctx = crate::agent::compact::build_compaction_context(
-                        &model_messages,
-                        self.last_input_tokens,
-                        answered_request,
-                        request_context_budget,
-                        provider_request_pressure,
-                        last_guarded_boundary,
-                        current_boundary_index,
-                    );
-                    ctx.last_rewrite_history_tokens =
-                        self.compaction_cadence.last_rewrite_history_tokens;
-                    // The transcript holds content a request could not carry
-                    // (a context refusal, or a request that carried the open
-                    // run's own results shortened). Only a compaction of the
-                    // whole transcript folds it: inside a run a compaction
-                    // keeps the run's request and newest round, so the fact
-                    // waits for a check whose scope is the whole transcript,
-                    // a run's first.
-                    ctx.last_context_refusal_boundary_index = self
-                        .compaction_cadence
-                        .last_context_refusal_boundary_index
-                        .filter(|_| {
-                            matches!(
-                                crate::agent::compact::compaction_scope(
-                                    self.session.messages(),
-                                    self.runtime_started_run_id.as_ref(),
-                                ),
-                                Some(crate::agent::compact::CompactionScope::Whole)
-                            )
-                        });
-                    // A host's compaction request is consumed by this check:
-                    // the machine answers whether this check compacts at the
-                    // host's request, without asking the compactor's trigger
-                    // (its thresholds and cadence). The compaction's own
-                    // rules below still hold, and the session's first-ever
-                    // check has nothing to compact: a request it consumes
-                    // compacts nothing. A check that consumes a request and
-                    // compacts nothing publishes `RequestedCompactionSkipped`
-                    // with the reason; one that compacts publishes the
-                    // ordinary compaction events.
-                    let request_consumed_by = self.consume_compaction_request()?;
-                    let compact_on_request =
-                        request_consumed_by.is_some() && current_boundary_index > 0;
-                    if let Some(run_id) = request_consumed_by.as_ref() {
-                        tracing::info!(
-                            ?run_id,
-                            compacts = compact_on_request,
-                            "a compaction request of the session's host was consumed at this check"
+                // The model's view of the transcript as this check
+                // found it, which the summary is written from. A
+                // check that took the composition's measures makes
+                // it here: nothing the projection reads changed
+                // since the check began (test builds compare), and
+                // it stands before everything below that changes a
+                // row (the media externalization does), where the
+                // check's own projection stood.
+                let model_messages = match model_messages {
+                    Some(model_messages) => model_messages,
+                    None => {
+                        #[cfg(test)]
+                        assert_eq!(
+                            self.session.model_boundary_inputs(),
+                            boundary_at_check_start,
+                            "a compaction check changed what the model's view is made \
+                                     from before it projected the transcript it summarizes"
                         );
+                        self.session.messages_for_model_boundary()?
                     }
-                    let compacts = compact_on_request || compactor.should_compact(&ctx);
-                    // A check that does not compact tells the model, once
-                    // per compaction cycle, when a compaction is near: what
-                    // it must not lose it can still write down from the
-                    // turns it has in front of it.
-                    if !compacts && compactor.compaction_is_near(&ctx) {
-                        self.tell_compaction_is_near(current_boundary_index);
-                    }
-                    if compacts {
-                        // A writer past its self-fence window sends no
-                        // summarization request either. A host's request
-                        // this check consumed goes with a refusal here: the
-                        // run stops (or is suspended) at this check, and
-                        // nothing is compacted or published for it.
-                        self.check_dispatch_fence().await?;
-                        // A run in flight keeps its request and its newest
-                        // round verbatim: the rows before it are folded
-                        // first, then its own completed rounds. When neither
-                        // holds anything to fold, the attempt ends here,
-                        // before any summary call or CompactionStarted, and
-                        // is recorded for cadence like any other attempt.
-                        let Some(scope) = crate::agent::compact::compaction_scope(
-                            self.session.messages(),
-                            self.runtime_started_run_id.as_ref(),
-                        ) else {
-                            tracing::info!(
-                                run_id = ?self.runtime_started_run_id,
-                                "compaction skipped: nothing to fold outside the open run's request and newest round"
-                            );
-                            // A host's request this check consumed is
-                            // answered first, so a failed cadence save below
-                            // still reports it: nothing was compacted.
-                            if let Some(run_id) = request_consumed_by {
-                                self.publish_requested_compaction_skipped(
-                                    run_id,
-                                    crate::event::RequestedCompactionSkipReason::NothingToFold,
-                                    event_tx,
-                                )
-                                .await;
-                            }
-                            self.compaction_cadence
-                                .last_compaction_attempt_boundary_index =
-                                Some(current_boundary_index);
-                            // A skipped attempt is inside a run, whose request
-                            // and newest round it keeps: a fact that the
-                            // transcript holds content a request could not
-                            // carry waits for the next run's first check.
-                            let cadence = self.compaction_cadence.clone();
-                            crate::agent::compact::persist_compaction_cadence(
-                                &mut self.session,
-                                &cadence,
+                };
+                self.tool_application_observations.invalidate();
+                let rollback_state = crate::agent::CompactionRollbackState {
+                    rollback_session: self.session.clone(),
+                    rollback_last_input_tokens: self.last_input_tokens,
+                    rollback_compaction_cadence: self.compaction_cadence.clone(),
+                    rollback_durable_row_floor: self.durable_row_floor,
+                    rollback_durable_boundary_apply_ordinal: self
+                        .transient_turn_context_state
+                        .durable_apply_ordinal(),
+                };
+                // Cadence for every failure path below, including a
+                // runtime handoff refusal: the attempt is recorded
+                // before the attempt runs and no failure branch rolls
+                // it back, so the next boundary sees it through
+                // `last_guarded_boundary` and an ordinary trigger
+                // cannot retry immediately. This is the same policy as
+                // `rollback_index_error_preserving_attempt` and
+                // `abort_uncommitted_compaction_projections`. A
+                // capacity crossing deliberately bypasses the guard
+                // (`Compactor::should_compact` owns that rule): a
+                // session that cannot make progress must keep trying,
+                // which is how a cleared refusal self-heals.
+                self.compaction_cadence
+                    .last_compaction_attempt_boundary_index = Some(current_boundary_index);
+                // A compaction of the whole transcript also answers
+                // the fact that it holds content a request could not
+                // carry (a context refusal, or a request that carried
+                // the open run's results shortened), whether it
+                // commits or not: it is recorded with the attempt
+                // index and no failure branch restores it, so one
+                // refusal or bound costs one attempt and cannot loop.
+                // An attempt inside a run keeps the run's request and
+                // newest round, so there the fact waits.
+                if matches!(scope, crate::agent::compact::CompactionScope::Whole) {
+                    self.compaction_cadence.last_context_refusal_boundary_index = None;
+                }
+                // The accumulator serves the parent revision in
+                // O(delta); it is contractually byte-identical to
+                // `transcript_messages_digest(self.session.messages())`
+                // and binds the compaction authority to the exact
+                // pre-compaction transcript.
+                // Inline media must reach its persisted (blob-backed)
+                // form BEFORE the compaction witness binds the exact
+                // transcript. The rewrite edge records the retained
+                // rows verbatim, while the later checkpoint externalizes
+                // only the live rows (`Session::externalize_media`
+                // leaves audited graph metadata untouched). A row that
+                // is inline in the edge and blob-backed in the body makes
+                // the live transcript diverge from the graph-proved
+                // endpoint, and every later read of the document is
+                // refused. This is the same in-place scan the checkpoint
+                // performs, so the checkpoint pass becomes a
+                // byte-identical no-op for these rows.
+                // Only rows at or beyond the durable floor: committed
+                // rows keep the persisted form the store's prefix
+                // proof pins (see `durable_row_floor`).
+                let externalize_from = self.durable_row_floor.min(self.session.messages().len());
+                let externalized = match self.blob_store.as_ref() {
+                    Some(blob_store) => self
+                        .session
+                        .externalize_media(blob_store.as_ref(), externalize_from)
+                        .await
+                        .map_err(|error| {
+                            format!(
+                                "inline media could not be externalized before compaction: {error}"
                             )
-                            .map_err(|error| {
-                                AgentError::InternalError(format!(
-                                    "failed to persist session compaction cadence metadata: {error}"
-                                ))
-                            })?;
-                            continue;
-                        };
-                        self.tool_application_observations.invalidate();
-                        let rollback_state = crate::agent::CompactionRollbackState {
-                            rollback_session: self.session.clone(),
-                            rollback_last_input_tokens: self.last_input_tokens,
-                            rollback_compaction_cadence: self.compaction_cadence.clone(),
-                            rollback_durable_row_floor: self.durable_row_floor,
-                            rollback_durable_boundary_apply_ordinal: self
-                                .transient_turn_context_state
-                                .durable_apply_ordinal(),
-                        };
-                        // Cadence for every failure path below, including a
-                        // runtime handoff refusal: the attempt is recorded
-                        // before the attempt runs and no failure branch rolls
-                        // it back, so the next boundary sees it through
-                        // `last_guarded_boundary` and an ordinary trigger
-                        // cannot retry immediately. This is the same policy as
-                        // `rollback_index_error_preserving_attempt` and
-                        // `abort_uncommitted_compaction_projections`. A
-                        // capacity crossing deliberately bypasses the guard
-                        // (`Compactor::should_compact` owns that rule): a
-                        // session that cannot make progress must keep trying,
-                        // which is how a cleared refusal self-heals.
-                        self.compaction_cadence
-                            .last_compaction_attempt_boundary_index = Some(current_boundary_index);
-                        // A compaction of the whole transcript also answers
-                        // the fact that it holds content a request could not
-                        // carry (a context refusal, or a request that carried
-                        // the open run's results shortened), whether it
-                        // commits or not: it is recorded with the attempt
-                        // index and no failure branch restores it, so one
-                        // refusal or bound costs one attempt and cannot loop.
-                        // An attempt inside a run keeps the run's request and
-                        // newest round, so there the fact waits.
-                        if matches!(scope, crate::agent::compact::CompactionScope::Whole) {
-                            self.compaction_cadence.last_context_refusal_boundary_index = None;
-                        }
-                        // The accumulator serves the parent revision in
-                        // O(delta); it is contractually byte-identical to
-                        // `transcript_messages_digest(self.session.messages())`
-                        // and binds the compaction authority to the exact
-                        // pre-compaction transcript.
-                        // Inline media must reach its persisted (blob-backed)
-                        // form BEFORE the compaction witness binds the exact
-                        // transcript. The rewrite edge records the retained
-                        // rows verbatim, while the later checkpoint externalizes
-                        // only the live rows (`Session::externalize_media`
-                        // leaves audited graph metadata untouched). A row that
-                        // is inline in the edge and blob-backed in the body makes
-                        // the live transcript diverge from the graph-proved
-                        // endpoint, and every later read of the document is
-                        // refused. This is the same in-place scan the checkpoint
-                        // performs, so the checkpoint pass becomes a
-                        // byte-identical no-op for these rows.
-                        // Only rows at or beyond the durable floor: committed
-                        // rows keep the persisted form the store's prefix
-                        // proof pins (see `durable_row_floor`).
-                        let externalize_from =
-                            self.durable_row_floor.min(self.session.messages().len());
-                        let externalized = match self.blob_store.as_ref() {
-                            Some(blob_store) => self
-                                .session
-                                .externalize_media(blob_store.as_ref(), externalize_from)
-                                .await
-                                .map_err(|error| {
-                                    format!("inline media could not be externalized before compaction: {error}")
-                                }),
-                            None => Ok(()),
-                        };
-                        // The operator-instruction fold this rewrite carries.
-                        // It applies the recorded target only before the
-                        // first model response of a run that started fresh
-                        // (not from a run cursor); the session-document
-                        // authority decides.
-                        let instruction_fold_at_run_start =
-                            self.run_started_fresh && turn_count == 0;
-                        let instruction_lowering = self.operator_instruction_lowering();
-                        let instruction_run_id = self.runtime_started_run_id.clone();
-                        let compaction_source = externalized.and_then(|()| {
+                        }),
+                    None => Ok(()),
+                };
+                // The operator-instruction fold this rewrite carries.
+                // It applies the recorded target only before the
+                // first model response of a run that started fresh
+                // (not from a run cursor); the session-document
+                // authority decides.
+                let instruction_fold_at_run_start = self.run_started_fresh && turn_count == 0;
+                let instruction_lowering = self.operator_instruction_lowering();
+                let instruction_run_id = Some(grant.run_id().clone());
+                let compaction_source = externalized.and_then(|()| {
                             self.session
                                 .transcript_content_digest()
                                 .and_then(|revision| {
@@ -5423,167 +5663,159 @@ where
                                     )
                                 })
                         });
-                        // The summary request's own operation, so a refusal
-                        // the host observes names what the audit records.
-                        let summary_operation = crate::OperationId::new();
-                        let outcome = match compaction_source {
-                            Ok((
-                                parent_revision,
-                                observation_source,
-                                prefix_messages,
-                                instruction_fold,
-                                activation_retirement,
-                            )) => {
-                                // Compaction of the admitted controller's own
-                                // context is its housekeeping: it runs on the
-                                // retained controller client (still authorized
-                                // per request as Compaction). Any other
-                                // compactor route keeps the session client.
-                                let controller = self.bound_controller_client();
-                                // The summary's source is sized for the client
-                                // that writes it: the controller's registry
-                                // witness, or the active model's, which a model
-                                // fallback replaces.
-                                let summarization_budget = self
-                                    .request_model_profile(controller.is_some())
-                                    .and_then(|model| {
-                                        crate::compact::SummarizationSourceBudget::for_summary_model(
-                                            &model,
-                                            compactor.max_summary_tokens(),
-                                            compactor.compaction_prompt(),
-                                        )
-                                    });
-                                let invocation = crate::agent::compact::CompactionInvocation {
-                                    model_request_counter: self.run_model_request_counter.as_ref(),
-                                    authorization: self.model_request_authorization(
-                                        self.tool_dispatch_context.run_id().cloned(),
-                                        crate::authorization::ModelAuthorizationUse::Compaction,
-                                        summary_operation.clone(),
-                                    ),
-                                    budget: Some(&self.budget),
-                                    model_messages: prefix_messages
-                                        .as_deref()
-                                        .unwrap_or(&model_messages),
-                                    observation_source,
-                                    window: crate::compact::CompactionWindow {
-                                        messages: self.session.messages(),
-                                        last_input_tokens: self.last_input_tokens,
-                                        session_boundary_index: current_boundary_index,
-                                    },
-                                    request_pressure: provider_request_pressure,
-                                    parent_revision,
-                                    summarization_budget,
-                                    // A summary the bound controller writes
-                                    // is not the session's own model
-                                    // request: it does not carry the
-                                    // session's level.
-                                    provider_params: {
-                                        let mut params = self.compaction_provider_params();
-                                        if controller.is_some() {
-                                            without_session_reasoning_effort(&mut params);
-                                        }
-                                        params
-                                    },
-                                    session_reasoning_effort: if controller.is_some() {
-                                        None
-                                    } else {
-                                        self.session_reasoning_effort()
-                                    },
-                                    summary_model: self.request_model_profile(controller.is_some()),
-                                    wait_report: self.refusal_wait_report(
-                                        self.tool_dispatch_context.run_id().cloned(),
-                                        crate::authorization::OperationRefusalSurface::Compaction,
-                                    ),
-                                    scope,
-                                    projection: &model_messages,
-                                    earlier_folded_calls: match (
-                                        scope,
-                                        self.runtime_started_run_id.as_ref(),
-                                    ) {
-                                        (
-                                            crate::agent::compact::CompactionScope::OpenRunRounds {
-                                                ..
-                                            },
-                                            Some(run_id),
-                                        ) => crate::agent::compact::open_run_folded_calls(
-                                            &self.session,
-                                            run_id,
-                                        ),
-                                        _ => crate::agent::compact::FoldedCalls::default(),
-                                    },
-                                    instruction_fold,
-                                    activation_retirement,
-                                };
-                                // The compactor's warnings (a bounded source,
-                                // a rewrite keeping no complete turn) name the
-                                // session they happened in.
-                                let span = tracing::warn_span!(
-                                    "compaction",
-                                    session_id = %self.session.id()
-                                );
-                                let attempt = match controller {
-                                    Some(controller) => {
-                                        crate::agent::compact::run_compaction(
-                                            controller.as_ref(),
-                                            &compactor,
-                                            self.compaction_curator.as_ref(),
-                                            invocation,
-                                            event_tx,
-                                            &self.event_tap,
-                                        )
-                                        .instrument(span)
-                                        .await
-                                    }
-                                    None => {
-                                        crate::agent::compact::run_compaction(
-                                            self.client.as_ref(),
-                                            &compactor,
-                                            self.compaction_curator.as_ref(),
-                                            invocation,
-                                            event_tx,
-                                            &self.event_tap,
-                                        )
-                                        .instrument(span)
-                                        .await
-                                    }
-                                };
-                                // A summary call that came back refused,
-                                // filtered or stopped at the context window,
-                                // with an empty summary, or with a rebuild
-                                // that was rejected is not committed, but it
-                                // was real provider work: charge it whatever
-                                // the result.
-                                // Each summary request that was sent with
-                                // the session's level counts into the run's
-                                // report; its event is already published.
-                                for resolution in &attempt.sent_reasoning_effort {
-                                    crate::agent::request_reasoning_effort::record_sent_reasoning_effort(
-                                        &mut self.run_reasoning_effort,
-                                        resolution,
-                                    );
+                // The summary request's own operation, so a refusal
+                // the host observes names what the audit records.
+                let summary_operation = crate::OperationId::new();
+                let outcome = match compaction_source {
+                    Ok((
+                        parent_revision,
+                        observation_source,
+                        prefix_messages,
+                        instruction_fold,
+                        activation_retirement,
+                    )) => {
+                        // Compaction of the admitted controller's own
+                        // context is its housekeeping: it runs on the
+                        // retained controller client (still authorized
+                        // per request as Compaction). Any other
+                        // compactor route keeps the session client.
+                        let controller = self.bound_controller_client();
+                        // The summary's source is sized for the client
+                        // that writes it: the controller's registry
+                        // witness, or the active model's, which a model
+                        // fallback replaces.
+                        let summarization_budget = self
+                            .request_model_profile(controller.is_some())
+                            .and_then(|model| {
+                                crate::compact::SummarizationSourceBudget::for_summary_model(
+                                    &model,
+                                    compactor.max_summary_tokens(),
+                                    compactor.compaction_prompt(),
+                                )
+                            });
+                        let invocation = crate::agent::compact::CompactionInvocation {
+                            model_request_counter: self.run_model_request_counter.as_ref(),
+                            authorization: self.model_request_authorization(
+                                self.tool_dispatch_context.run_id().cloned(),
+                                crate::authorization::ModelAuthorizationUse::Compaction,
+                                summary_operation.clone(),
+                            ),
+                            budget: Some(&self.budget),
+                            model_messages: prefix_messages.as_deref().unwrap_or(&model_messages),
+                            observation_source,
+                            window: crate::compact::CompactionWindow {
+                                messages: self.session.messages(),
+                                last_input_tokens: self.last_input_tokens,
+                                session_boundary_index: current_boundary_index,
+                            },
+                            request_pressure: provider_request_pressure,
+                            parent_revision,
+                            summarization_budget,
+                            // A summary the bound controller writes
+                            // is not the session's own model
+                            // request: it does not carry the
+                            // session's level.
+                            provider_params: {
+                                let mut params = self.compaction_provider_params();
+                                if controller.is_some() {
+                                    without_session_reasoning_effort(&mut params);
                                 }
-                                if let Some(call) = attempt.uncommitted_call {
-                                    self.charge_compaction_summary_call(
-                                        &call.usage,
-                                        true,
-                                        call.identity_dispute,
-                                        event_tx,
-                                    )
-                                    .await;
-                                }
-                                attempt.result
+                                params
+                            },
+                            session_reasoning_effort: if controller.is_some() {
+                                None
+                            } else {
+                                self.session_reasoning_effort()
+                            },
+                            summary_model: self.request_model_profile(controller.is_some()),
+                            wait_report: self.refusal_wait_report(
+                                self.tool_dispatch_context.run_id().cloned(),
+                                crate::authorization::OperationRefusalSurface::Compaction,
+                            ),
+                            scope,
+                            projection: &model_messages,
+                            earlier_folded_calls: match scope {
+                                crate::agent::compact::CompactionScope::OpenRunRounds {
+                                    ..
+                                } => crate::agent::compact::open_run_folded_calls(
+                                    &self.session,
+                                    grant.run_id(),
+                                ),
+                                _ => crate::agent::compact::FoldedCalls::default(),
+                            },
+                            instruction_fold,
+                            activation_retirement,
+                        };
+                        // The compactor's warnings (a bounded source,
+                        // a rewrite keeping no complete turn) name the
+                        // session they happened in.
+                        let span = tracing::warn_span!(
+                            "compaction",
+                            session_id = %self.session.id()
+                        );
+                        let attempt = match controller {
+                            Some(controller) => {
+                                crate::agent::compact::run_compaction(
+                                    controller.as_ref(),
+                                    &compactor,
+                                    self.compaction_curator.as_ref(),
+                                    invocation,
+                                    event_tx,
+                                    &self.event_tap,
+                                )
+                                .instrument(span)
+                                .await
                             }
-                            Err(error) => {
-                                tracing::warn!(
-                                    error = %error,
-                                    "compaction preconditions failed; skipping compaction"
-                                );
-                                // No rewrite was prepared: the transcript is
-                                // exactly what the caller committed (a partial
-                                // externalization only moved images to their
-                                // persisted form). Publish the typed failure so
-                                // the skip is observable, then continue the turn.
-                                if !crate::event_tap::tap_emit(
+                            None => {
+                                crate::agent::compact::run_compaction(
+                                    self.client.as_ref(),
+                                    &compactor,
+                                    self.compaction_curator.as_ref(),
+                                    invocation,
+                                    event_tx,
+                                    &self.event_tap,
+                                )
+                                .instrument(span)
+                                .await
+                            }
+                        };
+                        // A summary call that came back refused,
+                        // filtered or stopped at the context window,
+                        // with an empty summary, or with a rebuild
+                        // that was rejected is not committed, but it
+                        // was real provider work: charge it whatever
+                        // the result.
+                        // Each summary request that was sent with
+                        // the session's level counts into the run's
+                        // report; its event is already published.
+                        for resolution in &attempt.sent_reasoning_effort {
+                            crate::agent::request_reasoning_effort::record_sent_reasoning_effort(
+                                &mut self.run_reasoning_effort,
+                                resolution,
+                            );
+                        }
+                        if let Some(call) = attempt.uncommitted_call {
+                            self.charge_compaction_summary_call(
+                                &call.usage,
+                                true,
+                                call.identity_dispute,
+                                event_tx,
+                            )
+                            .await;
+                        }
+                        attempt.result
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            "compaction preconditions failed; skipping compaction"
+                        );
+                        // No rewrite was prepared: the transcript is
+                        // exactly what the caller committed (a partial
+                        // externalization only moved images to their
+                        // persisted form). Publish the typed failure so
+                        // the skip is observable, then continue the turn.
+                        if !crate::event_tap::tap_emit(
                                     &self.event_tap,
                                     event_tx.as_ref(),
                                     AgentEvent::CompactionFailed {
@@ -5598,33 +5830,32 @@ where
                                         "compaction event stream receiver dropped before precondition CompactionFailed"
                                     );
                                 }
-                                Err(crate::agent::compact::CompactionError::InvalidRebuild(
-                                    error,
-                                ))
-                            }
-                        };
+                        Err(crate::agent::compact::CompactionError::InvalidRebuild(
+                            error,
+                        ))
+                    }
+                };
 
-                        if let Err(crate::agent::compact::CompactionError::LlmFailed(error)) =
-                            &outcome
-                        {
-                            self.observe_compaction_refusal(
-                                error,
-                                summary_operation,
-                                if agent_error_is_policy_stop(error) {
-                                    crate::authorization::OperationRefusalDisposition::RunFailed
-                                } else {
-                                    crate::authorization::OperationRefusalDisposition::CompactionSkipped
-                                },
-                            );
-                        }
-                        if matches!(
-                            &outcome,
-                            Err(crate::agent::compact::CompactionError::LlmFailed(error))
-                                if error.operation_refusal().is_some()
-                        ) {
-                            // A denied optional summary preserves the original
-                            // history and informs the existing controller.
-                            self.session.push(synthetic_notice_block_message(
+                if let Err(crate::agent::compact::CompactionError::LlmFailed(error)) = &outcome {
+                    self.observe_compaction_refusal(
+                        error,
+                        summary_operation,
+                        if agent_error_is_policy_stop(error) {
+                            crate::authorization::OperationRefusalDisposition::RunFailed
+                        } else {
+                            crate::authorization::OperationRefusalDisposition::CompactionSkipped
+                        },
+                    );
+                }
+                if matches!(
+                    &outcome,
+                    Err(crate::agent::compact::CompactionError::LlmFailed(error))
+                        if error.operation_refusal().is_some()
+                ) {
+                    // A denied optional summary preserves the original
+                    // history and informs the existing controller.
+                    resolution = CheckResolution::Recompose;
+                    self.session.push(synthetic_notice_block_message(
                                 SystemNoticeKind::Generic,
                                 "Context compaction is unavailable under current authorization. Continue using the existing conversation.",
                                 crate::SystemNoticeBlock::RuntimeNotice {
@@ -5634,142 +5865,133 @@ where
                                     content: Vec::new(),
                                 },
                             ));
-                        }
-                        if matches!(&outcome, Err(crate::agent::compact::CompactionError::LlmFailed(error))
+                }
+                if matches!(&outcome, Err(crate::agent::compact::CompactionError::LlmFailed(error))
                             if error.operation_authorization_unavailable())
-                        {
-                            self.session.push(model_operation_unavailable_notice());
-                        }
-                        let outcome = match outcome {
-                            Err(crate::agent::compact::CompactionError::LlmFailed(error))
-                                if agent_error_is_policy_stop(&error) =>
-                            {
-                                return Err(error);
-                            }
-                            outcome => outcome,
-                        };
-                        if let Ok(outcome) = outcome {
-                            // A successful summary call is real provider work
-                            // even when the rebuilt transcript or its memory
-                            // projection is later rejected. Charge it before
-                            // any rewrite/projection branch so no failure path
-                            // can silently refund usage.
-                            self.charge_compaction_summary_call(
-                                &outcome.summary_usage,
-                                matches!(
-                                    outcome.summary_source,
-                                    crate::agent::compact::CompactionSummarySource::ProviderCall { .. }
-                                ),
-                                outcome.summary_usage_identity_dispute.clone(),
-                                event_tx,
-                            )
-                            .await;
-                            // Prepare the transcript rewrite on an isolated
-                            // session value. Its exact TranscriptRewriteCommit
-                            // becomes the identity of any paired memory stage.
-                            let mut compacted_session = self.session.clone();
-                            // The open run's folded-call list goes into the
-                            // same prepared value as the rewrite, so it
-                            // commits, rolls back and persists with it.
-                            if let (Some(calls), Some(run_id)) = (
-                                outcome.folded_run_calls.as_ref(),
-                                self.runtime_started_run_id.as_ref(),
-                            ) && let Err(error) =
-                                crate::agent::compact::persist_open_run_folded_calls(
-                                    &mut compacted_session,
-                                    run_id,
-                                    calls,
-                                )
-                            {
-                                tracing::warn!(
-                                    %error,
-                                    "the open run's folded-call list could not be stored"
-                                );
-                            }
-                            let retention = compactor.transcript_history_retention();
-                            let instruction_fold = outcome.instruction_fold;
-                            let activation_retirement = outcome.activation_retirement;
-                            let prepared_rewrite = compacted_session
-                                .replace_messages_for_compaction_internal(
-                                    outcome.new_messages,
-                                    &outcome.rewrite_authority,
-                                )
-                                .and_then(|commit| {
-                                    if commit.is_some() {
-                                        // The operator-instruction fold's
-                                        // target state (its entry-sequence
-                                        // high-water, the pending bodies it
-                                        // applied) goes with the rewrite
-                                        // that inserted its snapshot.
-                                        if let Some(fold) = instruction_fold.as_ref() {
-                                            compacted_session
-                                                .record_instruction_fold(fold)
-                                                .map_err(|error| {
-                                                    crate::TranscriptEditError::HistoryStateMalformed(
-                                                        error.to_string(),
-                                                    )
-                                                })?;
-                                        }
-                                        // A rewrite that retired activation
-                                        // bodies records the envelope-5
-                                        // marker with it, so a release that
-                                        // cannot read a retired body refuses
-                                        // the document typed.
-                                        if let Some(retirement) = activation_retirement.as_ref() {
-                                            compacted_session
-                                                .record_activation_body_retirement(retirement)
-                                                .map_err(|error| {
-                                                    crate::TranscriptEditError::HistoryStateMalformed(
-                                                        error.to_string(),
-                                                    )
-                                                })?;
-                                        }
-                                        // Bound the graph in the same prepared
-                                        // value: retired bodies never reach a
-                                        // persisted document.
-                                        compacted_session.retire_transcript_history(retention)?;
-                                    }
-                                    Ok(commit)
-                                });
-                            // What the rewrite leaves, in the unit of the
-                            // history trigger: the evidence the next boundary
-                            // judges a crossing by, and what the completion
-                            // reports.
-                            let mut history_tokens_after = None;
-                            let compacted_session = match prepared_rewrite {
-                                Ok(Some(commit)) => {
-                                    history_tokens_after = compacted_session
-                                        .messages_for_model_boundary()
-                                        .ok()
-                                        .and_then(|messages| {
-                                            crate::agent::compact::estimated_history_tokens(
-                                                &messages,
+                {
+                    resolution = CheckResolution::Recompose;
+                    self.session.push(model_operation_unavailable_notice());
+                }
+                let outcome = match outcome {
+                    Err(crate::agent::compact::CompactionError::LlmFailed(error))
+                        if agent_error_is_policy_stop(&error) =>
+                    {
+                        return Err(error);
+                    }
+                    outcome => outcome,
+                };
+                if let Ok(outcome) = outcome {
+                    // A successful summary call is real provider work
+                    // even when the rebuilt transcript or its memory
+                    // projection is later rejected. Charge it before
+                    // any rewrite/projection branch so no failure path
+                    // can silently refund usage.
+                    self.charge_compaction_summary_call(
+                        &outcome.summary_usage,
+                        matches!(
+                            outcome.summary_source,
+                            crate::agent::compact::CompactionSummarySource::ProviderCall { .. }
+                        ),
+                        outcome.summary_usage_identity_dispute.clone(),
+                        event_tx,
+                    )
+                    .await;
+                    // Prepare the transcript rewrite on an isolated
+                    // session value. Its exact TranscriptRewriteCommit
+                    // becomes the identity of any paired memory stage.
+                    let mut compacted_session = self.session.clone();
+                    // The open run's folded-call list goes into the
+                    // same prepared value as the rewrite, so it
+                    // commits, rolls back and persists with it.
+                    if let Some(calls) = outcome.folded_run_calls.as_ref()
+                        && let Err(error) = crate::agent::compact::persist_open_run_folded_calls(
+                            &mut compacted_session,
+                            grant.run_id(),
+                            calls,
+                        )
+                    {
+                        tracing::warn!(
+                            %error,
+                            "the open run's folded-call list could not be stored"
+                        );
+                    }
+                    let retention = compactor.transcript_history_retention();
+                    let instruction_fold = outcome.instruction_fold;
+                    let activation_retirement = outcome.activation_retirement;
+                    let prepared_rewrite = compacted_session
+                        .replace_messages_for_compaction_internal(
+                            outcome.new_messages,
+                            &outcome.rewrite_authority,
+                        )
+                        .and_then(|commit| {
+                            if commit.is_some() {
+                                // The operator-instruction fold's
+                                // target state (its entry-sequence
+                                // high-water, the pending bodies it
+                                // applied) goes with the rewrite
+                                // that inserted its snapshot.
+                                if let Some(fold) = instruction_fold.as_ref() {
+                                    compacted_session.record_instruction_fold(fold).map_err(
+                                        |error| {
+                                            crate::TranscriptEditError::HistoryStateMalformed(
+                                                error.to_string(),
                                             )
-                                        });
-                                    Some((compacted_session, commit))
+                                        },
+                                    )?;
                                 }
-                                Ok(None) => {
-                                    // The transcript is unchanged: it is
-                                    // what this rewrite left. Measured here,
-                                    // not copied from the context, which
-                                    // reports 0 for a transcript it could
-                                    // not measure.
-                                    self.compaction_cadence.last_rewrite_history_tokens =
-                                        compacted_session
-                                            .messages_for_model_boundary()
-                                            .ok()
-                                            .and_then(|messages| {
-                                                crate::agent::compact::estimated_history_tokens(
-                                                    &messages,
-                                                )
-                                            });
-                                    let error =
-                                        crate::agent::compact::CompactionError::InvalidRebuild(
-                                            "compactor produced a no-op transcript rewrite"
-                                                .to_string(),
-                                        );
-                                    tracing::warn!(error = %error, "rejected no-op compaction transcript rewrite");
-                                    if !crate::event_tap::tap_emit(
+                                // A rewrite that retired activation
+                                // bodies records the envelope-5
+                                // marker with it, so a release that
+                                // cannot read a retired body refuses
+                                // the document typed.
+                                if let Some(retirement) = activation_retirement.as_ref() {
+                                    compacted_session
+                                        .record_activation_body_retirement(retirement)
+                                        .map_err(|error| {
+                                            crate::TranscriptEditError::HistoryStateMalformed(
+                                                error.to_string(),
+                                            )
+                                        })?;
+                                }
+                                // Bound the graph in the same prepared
+                                // value: retired bodies never reach a
+                                // persisted document.
+                                compacted_session.retire_transcript_history(retention)?;
+                            }
+                            Ok(commit)
+                        });
+                    // What the rewrite leaves, in the unit of the
+                    // history trigger: the evidence the next boundary
+                    // judges a crossing by, and what the completion
+                    // reports.
+                    let mut history_tokens_after = None;
+                    let compacted_session = match prepared_rewrite {
+                        Ok(Some(commit)) => {
+                            history_tokens_after = compacted_session
+                                .messages_for_model_boundary()
+                                .ok()
+                                .and_then(|messages| {
+                                    crate::agent::compact::estimated_history_tokens(&messages)
+                                });
+                            Some((compacted_session, commit))
+                        }
+                        Ok(None) => {
+                            // The transcript is unchanged: it is
+                            // what this rewrite left. Measured here,
+                            // not copied from the context, which
+                            // reports 0 for a transcript it could
+                            // not measure.
+                            self.compaction_cadence.last_rewrite_history_tokens = compacted_session
+                                .messages_for_model_boundary()
+                                .ok()
+                                .and_then(|messages| {
+                                    crate::agent::compact::estimated_history_tokens(&messages)
+                                });
+                            let error = crate::agent::compact::CompactionError::InvalidRebuild(
+                                "compactor produced a no-op transcript rewrite".to_string(),
+                            );
+                            tracing::warn!(error = %error, "rejected no-op compaction transcript rewrite");
+                            if !crate::event_tap::tap_emit(
                                         &self.event_tap,
                                         event_tx.as_ref(),
                                         AgentEvent::CompactionFailed {
@@ -5784,11 +6006,11 @@ where
                                             "compaction event stream receiver dropped before no-op rewrite CompactionFailed"
                                         );
                                     }
-                                    None
-                                }
-                                Err(error) => {
-                                    tracing::warn!(error = %error, "failed to prepare compaction transcript rewrite");
-                                    if !crate::event_tap::tap_emit(
+                            None
+                        }
+                        Err(error) => {
+                            tracing::warn!(error = %error, "failed to prepare compaction transcript rewrite");
+                            if !crate::event_tap::tap_emit(
                                         &self.event_tap,
                                         event_tx.as_ref(),
                                         AgentEvent::CompactionFailed {
@@ -5803,21 +6025,21 @@ where
                                             "compaction event stream receiver dropped before rewrite CompactionFailed"
                                         );
                                     }
-                                    None
-                                }
-                            };
+                            None
+                        }
+                    };
 
-                            let mut projection_failure = None;
-                            let (rewrite_committed, emit_completed_now) = if let Some((
-                                mut compacted_session,
-                                commit,
-                            )) = compacted_session
-                            {
-                                match self.memory_store.clone() {
+                    let mut projection_failure = None;
+                    let (rewrite_committed, emit_completed_now) = if let Some((
+                        mut compacted_session,
+                        commit,
+                    )) = compacted_session
+                    {
+                        match self.memory_store.clone() {
                                         None => {
                                             self.session = compacted_session;
                                             self.tool_application_observations
-                                                .refresh(self.session.messages());
+                                                .refresh(&self.session);
                                             self.durable_row_floor = self.session.messages().len();
                                             (true, true)
                                         }
@@ -5952,7 +6174,7 @@ where
                                                                 if adopted {
                                                                     self.session = compacted_session;
                                                                     self.tool_application_observations
-                                                                        .refresh(self.session.messages());
+                                                                        .refresh(&self.session);
                                                                     self.durable_row_floor = self.session.messages().len();
                                                                     if self
                                                                         .in_flight_compaction_stage
@@ -6015,183 +6237,179 @@ where
                                             }
                                         },
                                     }
-                            } else {
-                                (false, false)
-                            };
-                            if let Some(failure) = projection_failure {
-                                let attempted_entries = outcome.discarded.len();
-                                let reason = match &failure {
-                                    CompactionProjectionFailure::Store(error) => {
-                                        tracing::warn!(
-                                            error = %error,
-                                            attempted_entries,
-                                            "memory store rejected compaction projection; preserving original session history"
-                                        );
-                                        crate::event::CompactionFailureReason::memory_indexing_failed(
-                                            attempted_entries,
-                                            error.to_string(),
-                                        )
-                                    }
-                                    CompactionProjectionFailure::HandoffRefused(error) => {
-                                        // The preserved history is the one the
-                                        // turn continues on. Whether the
-                                        // request it composes still fits
-                                        // decides whether this refusal is a
-                                        // cost note or a stuck member, so the
-                                        // verdict reads the same composed
-                                        // budget this boundary handed the
-                                        // trigger.
-                                        let preserved_history = self.preserved_history_fit(
-                                            compactor.as_ref(),
-                                            &model_messages,
-                                            provider_request_pressure,
-                                            ctx.request_context_budget.as_ref(),
-                                        );
-                                        if preserved_history
-                                            == crate::event::CompactionPreservedHistoryFit::OverWindow
-                                        {
-                                            tracing::error!(
-                                                error = %error,
-                                                refusal = ?error.refusal(),
-                                                attempted_entries,
-                                                "runtime refused the durable compaction projection handoff for an over-window session; the preserved history cannot be sent and no compaction can persist until the refusal clears"
-                                            );
-                                        } else {
-                                            tracing::warn!(
-                                                error = %error,
-                                                refusal = ?error.refusal(),
-                                                attempted_entries,
-                                                preserved_history = ?preserved_history,
-                                                "runtime refused the durable compaction projection handoff; preserving original session history"
-                                            );
-                                        }
-                                        crate::event::CompactionFailureReason::projection_handoff_refused(
-                                            error,
-                                            preserved_history,
-                                            attempted_entries,
-                                        )
-                                    }
-                                };
-                                if !crate::event_tap::tap_emit(
-                                    &self.event_tap,
-                                    event_tx.as_ref(),
-                                    AgentEvent::CompactionFailed { reason },
-                                )
-                                .await
-                                {
-                                    tracing::warn!(
-                                        "compaction event stream receiver dropped before projection-failure CompactionFailed"
-                                    );
-                                }
-                            }
-                            if let Some(projection) = self.in_flight_compaction_stage.as_ref() {
-                                return Err(
-                                    AgentError::session_durable_projection_authority_unknown(
-                                        format!(
-                                            "compaction stage {} remains pending cleanup",
-                                            projection.revision()
-                                        ),
-                                    ),
+                    } else {
+                        (false, false)
+                    };
+                    if let Some(failure) = projection_failure {
+                        let attempted_entries = outcome.discarded.len();
+                        let reason = match &failure {
+                            CompactionProjectionFailure::Store(error) => {
+                                tracing::warn!(
+                                    error = %error,
+                                    attempted_entries,
+                                    "memory store rejected compaction projection; preserving original session history"
                                 );
+                                crate::event::CompactionFailureReason::memory_indexing_failed(
+                                    attempted_entries,
+                                    error.to_string(),
+                                )
                             }
-                            self.tool_application_observations
-                                .refresh(self.session.messages());
-                            if rewrite_committed {
-                                // The rewrite may have folded the run's own
-                                // completed rounds into a summary (when nothing
-                                // before the run was left to fold): until the
-                                // run writes an assistant message again, a
-                                // provisional tail is not attributable to it.
-                                self.round_commits.note_transcript_rewrite();
-                                // A rewrite that folded away the block of a
-                                // product guidance given at a run start
-                                // returns that guidance to deferred: the
-                                // next fresh run start gives it once more.
-                                self.observe_guidance_folds();
-                                self.last_input_tokens = 0;
-                                // The anchor counted the transcript this
-                                // rewrite replaced; the next answer anchors
-                                // again. A rollback of the rewrite restores
-                                // it with the rest of the cadence.
-                                self.compaction_cadence.last_answered_request = None;
-                                self.post_compaction_pressure_check = provider_request_pressure
-                                    .map(|pressure| {
-                                        crate::ProviderRequestPressure::new(
-                                            pressure.encoded_bytes,
-                                            compactor.request_byte_cap(pressure),
-                                        )
-                                    });
-                                self.compaction_cadence.last_compaction_boundary_index =
-                                    Some(outcome.session_boundary_index);
-                                self.compaction_cadence.last_rewrite_history_tokens =
-                                    history_tokens_after;
-                                if emit_completed_now
-                                    && !crate::event_tap::tap_emit(
-                                        &self.event_tap,
-                                        event_tx.as_ref(),
-                                        AgentEvent::CompactionCompleted {
-                                            summary_tokens: outcome.summary_usage.output_tokens,
-                                            messages_before: outcome.messages_before,
-                                            messages_after: outcome.messages_after,
-                                            summary_source: Some(outcome.summary_source),
-                                            estimated_history_tokens_after: history_tokens_after,
-                                        },
-                                    )
-                                    .await
+                            CompactionProjectionFailure::HandoffRefused(error) => {
+                                // The preserved history is the one the
+                                // turn continues on. Whether the
+                                // request it composes still fits
+                                // decides whether this refusal is a
+                                // cost note or a stuck member, so the
+                                // verdict reads the same composed
+                                // budget this boundary handed the
+                                // trigger.
+                                let preserved_history = self.preserved_history_fit(
+                                    compactor.as_ref(),
+                                    &model_messages,
+                                    provider_request_pressure,
+                                    ctx.request_context_budget.as_ref(),
+                                );
+                                if preserved_history
+                                    == crate::event::CompactionPreservedHistoryFit::OverWindow
                                 {
+                                    tracing::error!(
+                                        error = %error,
+                                        refusal = ?error.refusal(),
+                                        attempted_entries,
+                                        "runtime refused the durable compaction projection handoff for an over-window session; the preserved history cannot be sent and no compaction can persist until the refusal clears"
+                                    );
+                                } else {
                                     tracing::warn!(
-                                        "compaction event stream receiver dropped before CompactionCompleted"
+                                        error = %error,
+                                        refusal = ?error.refusal(),
+                                        attempted_entries,
+                                        preserved_history = ?preserved_history,
+                                        "runtime refused the durable compaction projection handoff; preserving original session history"
                                     );
                                 }
-                                // The snapshot entry the fold inserted is in
-                                // the session's transcript now: observe it
-                                // when the rewrite is committed here (the
-                                // session's instruction read stays the
-                                // authority). A staged rewrite is observed
-                                // when the runtime commits it
-                                // (`finalize_committed_compaction_projections`),
-                                // so a rolled-back fold is never observed.
-                                if emit_completed_now
-                                    && let Some(entry) = instruction_fold
-                                        .as_ref()
-                                        .and_then(crate::session::InstructionFold::snapshot)
-                                        .and_then(|row| row.instruction_entry.as_ref())
-                                {
-                                    let _ = crate::event_tap::tap_emit(
-                                        &self.event_tap,
-                                        event_tx.as_ref(),
-                                        AgentEvent::operator_instructions_applied(
-                                            self.session.id().clone(),
-                                            entry,
-                                        ),
-                                    )
-                                    .await;
-                                }
+                                crate::event::CompactionFailureReason::projection_handoff_refused(
+                                    error,
+                                    preserved_history,
+                                    attempted_entries,
+                                )
                             }
-                        }
-                    } else if let Some(run_id) = request_consumed_by {
-                        // The check consumed a host's request and, before the
-                        // session's first model request, has nothing to
-                        // compact: the request is answered without a
-                        // compaction.
-                        self.publish_requested_compaction_skipped(
-                            run_id,
-                            crate::event::RequestedCompactionSkipReason::FirstModelRequest,
-                            event_tx,
+                        };
+                        if !crate::event_tap::tap_emit(
+                            &self.event_tap,
+                            event_tx.as_ref(),
+                            AgentEvent::CompactionFailed { reason },
                         )
-                        .await;
+                        .await
+                        {
+                            tracing::warn!(
+                                "compaction event stream receiver dropped before projection-failure CompactionFailed"
+                            );
+                        }
+                    }
+                    if let Some(projection) = self.in_flight_compaction_stage.as_ref() {
+                        return Err(AgentError::session_durable_projection_authority_unknown(
+                            format!(
+                                "compaction stage {} remains pending cleanup",
+                                projection.revision()
+                            ),
+                        ));
+                    }
+                    self.tool_application_observations.refresh(&self.session);
+                    if rewrite_committed {
+                        // The rewrite may have folded the run's own
+                        // completed rounds into a summary (when nothing
+                        // before the run was left to fold): until the
+                        // run writes an assistant message again, a
+                        // provisional tail is not attributable to it.
+                        self.round_commits.note_transcript_rewrite();
+                        // A rewrite that folded away the block of a
+                        // product guidance given at a run start
+                        // returns that guidance to deferred: the
+                        // next fresh run start gives it once more.
+                        self.observe_guidance_folds();
+                        self.last_input_tokens = 0;
+                        // The anchor counted the transcript this
+                        // rewrite replaced; the next answer anchors
+                        // again. A rollback of the rewrite restores
+                        // it with the rest of the cadence.
+                        self.compaction_cadence.last_answered_request = None;
+                        self.post_compaction_pressure_check =
+                            provider_request_pressure.map(|pressure| {
+                                crate::ProviderRequestPressure::new(
+                                    pressure.encoded_bytes,
+                                    compactor.request_byte_cap(pressure),
+                                )
+                            });
+                        resolution = CheckResolution::Recompose;
+                        self.compaction_cadence.last_compaction_boundary_index =
+                            Some(outcome.session_boundary_index);
+                        self.compaction_cadence.last_rewrite_history_tokens = history_tokens_after;
+                        if emit_completed_now
+                            && !crate::event_tap::tap_emit(
+                                &self.event_tap,
+                                event_tx.as_ref(),
+                                AgentEvent::CompactionCompleted {
+                                    summary_tokens: outcome.summary_usage.output_tokens,
+                                    messages_before: outcome.messages_before,
+                                    messages_after: outcome.messages_after,
+                                    summary_source: Some(outcome.summary_source),
+                                    estimated_history_tokens_after: history_tokens_after,
+                                },
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                "compaction event stream receiver dropped before CompactionCompleted"
+                            );
+                        }
+                        // The snapshot entry the fold inserted is in
+                        // the session's transcript now: observe it
+                        // when the rewrite is committed here (the
+                        // session's instruction read stays the
+                        // authority). A staged rewrite is observed
+                        // when the runtime commits it
+                        // (`finalize_committed_compaction_projections`),
+                        // so a rolled-back fold is never observed.
+                        if emit_completed_now
+                            && let Some(entry) = instruction_fold
+                                .as_ref()
+                                .and_then(crate::session::InstructionFold::snapshot)
+                                .and_then(|row| row.instruction_entry.as_ref())
+                        {
+                            let _ = crate::event_tap::tap_emit(
+                                &self.event_tap,
+                                event_tx.as_ref(),
+                                AgentEvent::operator_instructions_applied(
+                                    self.session.id().clone(),
+                                    entry,
+                                ),
+                            )
+                            .await;
+                        }
                     }
                 }
-                let cadence = self.compaction_cadence.clone();
-                crate::agent::compact::persist_compaction_cadence(&mut self.session, &cadence)
-                    .map_err(|error| {
-                        AgentError::InternalError(format!(
-                            "failed to persist session compaction cadence metadata: {error}"
-                        ))
-                    })?;
+            } else if let Some(run_id) = request_consumed_by {
+                // The check consumed a host's request and, before the
+                // session's first model request, has nothing to
+                // compact: the request is answered without a
+                // compaction.
+                self.publish_requested_compaction_skipped(
+                    run_id,
+                    crate::event::RequestedCompactionSkipReason::FirstModelRequest,
+                    event_tx,
+                )
+                .await;
             }
         }
-        Ok(())
+        let cadence = self.compaction_cadence.clone();
+        crate::agent::compact::persist_compaction_cadence(&mut self.session, &cadence).map_err(
+            |error| {
+                AgentError::InternalError(format!(
+                    "failed to persist session compaction cadence metadata: {error}"
+                ))
+            },
+        )?;
+        Ok(resolution)
     }
 
     #[cfg(test)]
@@ -6583,8 +6801,7 @@ where
         // A committed rewrite that folded away the block of a product
         // guidance given at a run start returns that guidance to deferred.
         self.observe_guidance_folds();
-        self.tool_application_observations
-            .refresh(self.session.messages());
+        self.tool_application_observations.refresh(&self.session);
         self.durable_row_floor = self.session.messages().len();
         if let Some(transaction) = self.compaction_transaction.as_mut() {
             transaction.phase = crate::agent::CompactionTransactionPhase::RuntimeCommitted {
@@ -6830,8 +7047,7 @@ where
             restored_cadence.last_context_refusal_boundary_index =
                 attempted_cadence.last_context_refusal_boundary_index;
             self.session = restored_session;
-            self.tool_application_observations
-                .refresh(self.session.messages());
+            self.tool_application_observations.refresh(&self.session);
             // Durable boundary appends applied after the capture are gone
             // from the restored image.
             self.transient_turn_context_state
@@ -6978,30 +7194,14 @@ where
                 requested = true;
             }
         }
-        if !requested {
-            return Ok(());
+        if requested {
+            // Route by the addressed run, then let its owner observe the
+            // command atomically. No sampled phase or flag can tell whether
+            // the command is still actionable when it reaches the machine.
+            self.apply_turn_input(TurnExecutionInput::ObserveBoundaryCancellation {
+                run_id: run_id.clone(),
+            })?;
         }
-
-        if self.turn_active_run_id()?.as_ref() != Some(run_id)
-            || self.turn_cancel_after_boundary()?
-        {
-            return Ok(());
-        }
-
-        match self.turn_phase()? {
-            TurnPhase::ApplyingPrimitive
-            | TurnPhase::CallingLlm
-            | TurnPhase::WaitingForOps
-            | TurnPhase::DrainingBoundary
-            | TurnPhase::Extracting
-            | TurnPhase::ErrorRecovery => {
-                self.apply_turn_input(TurnExecutionInput::CancelAfterBoundary {
-                    run_id: run_id.clone(),
-                })?;
-            }
-            _ => {}
-        }
-
         Ok(())
     }
 
@@ -7013,22 +7213,17 @@ where
     async fn terminalize_round_failure(
         &mut self,
         run_id: &RunId,
-        turn_count: u32,
-        event_tx: &Option<mpsc::Sender<AgentEvent>>,
         error: &AgentError,
     ) -> Result<(), AgentError> {
         if error.requires_session_teardown() {
             return Ok(());
         }
-        self.terminalize_fatal_error(run_id, turn_count, event_tx, error)
-            .await
+        self.terminalize_fatal_error(run_id, error).await
     }
 
     async fn terminalize_fatal_error(
         &mut self,
         run_id: &RunId,
-        turn_count: u32,
-        event_tx: &Option<mpsc::Sender<AgentEvent>>,
         error: &AgentError,
     ) -> Result<(), AgentError> {
         if self.turn_terminal()? {
@@ -7042,8 +7237,7 @@ where
             run_id: run_id.clone(),
             failure,
         })?;
-        self.execute_turn_effects(&transition, turn_count, event_tx)
-            .await?;
+        self.execute_turn_effects(&transition).await?;
         if let AgentError::ModelFallbackResumeHeld { target } = error {
             let snapshot = self
                 .execution_snapshot()
@@ -7079,8 +7273,6 @@ where
     async fn terminalize_deferred_tool_failure(
         &mut self,
         run_id: &RunId,
-        turn_count: u32,
-        event_tx: &Option<mpsc::Sender<AgentEvent>>,
         failure: &crate::session::DeferredToolBatchFailure,
     ) -> Result<AgentError, AgentError> {
         let error = match &failure.kind {
@@ -7091,8 +7283,7 @@ where
                 failure.to_agent_error()
             }
         };
-        self.terminalize_fatal_error(run_id, turn_count, event_tx, &error)
-            .await?;
+        self.terminalize_fatal_error(run_id, &error).await?;
         self.session
             .complete_deferred_callback_failure(failure)
             .map_err(|error| {
@@ -7115,8 +7306,7 @@ where
             run_id: run_id.clone(),
             error: reason.clone(),
         })?;
-        self.execute_turn_effects(&transition, turn_count, event_tx)
-            .await?;
+        self.execute_turn_effects(&transition).await?;
 
         let extraction_error = crate::types::ExtractionError {
             last_output: self
@@ -7158,18 +7348,115 @@ where
         &mut self,
         result: &mut RunResult,
         run_id: &RunId,
-        turn_count: u32,
         event_tx: &Option<mpsc::Sender<AgentEvent>>,
     ) -> Result<(), AgentError> {
         if self.run_completed_hooks_applied {
             return Ok(());
         }
         if let Err(error) = self.run_completed_hooks(result, event_tx.as_ref()).await {
-            self.terminalize_fatal_error(run_id, turn_count, event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(run_id, &error).await?;
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Ask the owner for a plan before preparing hooks, a result or
+    /// extraction. This plan cannot authorize success publication.
+    fn plan_boundary_completion(
+        &mut self,
+        run_id: &RunId,
+        source: BoundaryText,
+    ) -> Result<Option<BoundaryText>, AgentError> {
+        let plan = self.apply_turn_input(TurnExecutionInput::PlanBoundaryCompletion {
+            run_id: run_id.clone(),
+        })?;
+        match plan.effects.as_slice() {
+            [
+                TurnExecutionEffect::BoundaryCompletionPlanned {
+                    run_id: planned,
+                    run_hooks,
+                },
+            ] if planned == run_id => Ok(run_hooks.then_some(source)),
+            _ => Err(AgentError::InternalError(
+                "PlanBoundaryCompletion did not return this run's hook plan".into(),
+            )),
+        }
+    }
+
+    /// Only the matching BoundaryComplete effects let us publish the
+    /// prepared result. Both ordinary answers and declarations close here.
+    async fn complete_terminal_boundary(
+        &mut self,
+        run_id: &RunId,
+        turn_count: u32,
+        tool_call_count: u32,
+        event_tx: &Option<mpsc::Sender<AgentEvent>>,
+        plan: Option<BoundaryText>,
+    ) -> Result<BoundarySettlement, AgentError> {
+        let prepared = if let Some(source) = plan {
+            let text = match source {
+                BoundaryText::Assistant(text) => text,
+                BoundaryText::DeclaredNoAction => {
+                    let (text, id) = self
+                        .session
+                        .latest_tool_round_assistant_text()
+                        .unwrap_or_default();
+                    self.run_result_assistant_message = id;
+                    text
+                }
+            };
+            let mut result = RunResult {
+                text,
+                session_id: self.session.id().clone(),
+                usage: self.reported_session_usage(),
+                run_usage: self.run_usage_delta(),
+                request_usage: self.run_request_usage.clone(),
+                reasoning_effort: self.run_reasoning_effort.clone(),
+                turns: turn_count + 1,
+                tool_calls: tool_call_count,
+                terminal_cause_kind: None,
+                structured_output: None,
+                extraction_error: None,
+                schema_warnings: None,
+                skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
+            };
+            self.run_completed_hooks_before_terminal(&mut result, run_id, event_tx)
+                .await?;
+            // A hook can itself enqueue cancellation.
+            self.observe_cancel_after_boundary_request(run_id)?;
+            Some(result)
+        } else {
+            None
+        };
+
+        let transition = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
+            run_id: run_id.clone(),
+        })?;
+        let completed = match transition.effects.as_slice() {
+            [
+                TurnExecutionEffect::BoundaryApplied {
+                    run_id: applied, ..
+                },
+                TurnExecutionEffect::RunCompleted { run_id: ended },
+            ] if applied == run_id && ended == run_id => Some(prepared.ok_or_else(|| {
+                AgentError::InternalError("BoundaryComplete completed without its hook plan".into())
+            })?),
+            [
+                TurnExecutionEffect::BoundaryApplied {
+                    run_id: applied, ..
+                },
+                TurnExecutionEffect::RunCancelled { run_id: ended },
+            ] if applied == run_id && ended == run_id => None,
+            _ => {
+                return Err(AgentError::InternalError(
+                    "BoundaryComplete did not settle the requested run".into(),
+                ));
+            }
+        };
+        Ok(BoundarySettlement {
+            transition,
+            completed,
+        })
     }
 
     /// End the turn whose tool batch declared no action, at the boundary the
@@ -7214,44 +7501,15 @@ where
         tool_call_count: u32,
         event_tx: &Option<mpsc::Sender<AgentEvent>>,
     ) -> Result<RunResult, AgentError> {
-        if self.turn_cancel_after_boundary()? {
-            // A cancel observed at this boundary wins: the machine ends the
-            // turn cancelled and drops the declaration with it.
-            let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
-                run_id: run_id.clone(),
-            })?;
-            self.execute_turn_effects(&t, turn_count, event_tx).await?;
+        let plan = self.plan_boundary_completion(run_id, BoundaryText::DeclaredNoAction)?;
+        let end = self
+            .complete_terminal_boundary(run_id, turn_count, tool_call_count, event_tx, plan)
+            .await?;
+        self.execute_turn_effects(&end.transition).await?;
+        let Some(result) = end.completed else {
             self.save_session_best_effort(run_id).await?;
             return self.build_result(turn_count + 1, tool_call_count).await;
-        }
-
-        let (text, assistant_message_id) = self
-            .session
-            .latest_tool_round_assistant_text()
-            .unwrap_or_default();
-        self.run_result_assistant_message = assistant_message_id;
-        let mut result = RunResult {
-            text,
-            session_id: self.session.id().clone(),
-            usage: self.reported_session_usage(),
-            run_usage: self.run_usage_delta(),
-            request_usage: self.run_request_usage.clone(),
-            reasoning_effort: self.run_reasoning_effort.clone(),
-            turns: turn_count + 1,
-            tool_calls: tool_call_count,
-            terminal_cause_kind: None,
-            structured_output: None,
-            extraction_error: None,
-            schema_warnings: None,
-            skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
         };
-        self.run_completed_hooks_before_terminal(&mut result, run_id, turn_count, event_tx)
-            .await?;
-
-        let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
-            run_id: run_id.clone(),
-        })?;
-        self.execute_turn_effects(&t, turn_count, event_tx).await?;
 
         // The one record of this run's declared end, from the machine's
         // fact, written in the save that removes the run cursor: it becomes
@@ -7328,8 +7586,7 @@ where
             .drain_turn_boundary(declaring_turn, event_tx.as_ref())
             .await
         {
-            self.terminalize_fatal_error(run_id, declaring_turn, event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(run_id, &error).await?;
             return Err(error);
         }
         // A cancel dispatched while the boundary hooks ran is observed before
@@ -7669,7 +7926,7 @@ where
         } else {
             Some(
                 self.tool_application_observations
-                    .begin_run(run_id.clone(), self.session.messages()),
+                    .begin_run(run_id.clone(), &self.session),
             )
         };
         // Open the first actor-local boundary generation before the first
@@ -7699,8 +7956,7 @@ where
         let run_start_reasoning_effort = match judged {
             Ok(resolution) => resolution,
             Err(error) => {
-                self.terminalize_fatal_error(&run_id, turn_count, &event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(&run_id, &error).await?;
                 return Err(error);
             }
         };
@@ -7736,7 +7992,7 @@ where
         let t = self.apply_turn_input(TurnExecutionInput::PrimitiveApplied {
             run_id: run_id.clone(),
         })?;
-        self.execute_turn_effects(&t, turn_count, &event_tx).await?;
+        self.execute_turn_effects(&t).await?;
 
         // A run resumed after the commit of a round whose tools declared no
         // action ends as it declared, before any model boundary of its own:
@@ -7804,7 +8060,7 @@ where
             && let Some(failure) = deferred_tool_failure.take()
         {
             return Err(self
-                .terminalize_deferred_tool_failure(&run_id, turn_count, &event_tx, &failure)
+                .terminalize_deferred_tool_failure(&run_id, &failure)
                 .await?);
         }
 
@@ -7818,8 +8074,7 @@ where
                     turn_count: u64::from(turn_count),
                     max_turns: u64::from(max_turns),
                 })?;
-                self.execute_turn_effects(&transition, turn_count, &event_tx)
-                    .await?;
+                self.execute_turn_effects(&transition).await?;
                 return self.build_result(turn_count, tool_call_count).await;
             }
 
@@ -7847,8 +8102,7 @@ where
                         run_id: run_id.clone(),
                         exceeded,
                     })?;
-                self.execute_turn_effects(&transition, turn_count, &event_tx)
-                    .await?;
+                self.execute_turn_effects(&transition).await?;
                 return self.build_result(turn_count, tool_call_count).await;
             }
 
@@ -7896,8 +8150,7 @@ where
                         let error = AgentError::InternalError(
                             "WaitingForOps entered without registered pending_op_refs".to_string(),
                         );
-                        self.terminalize_fatal_error(&run_id, turn_count, &event_tx, &error)
-                            .await?;
+                        self.terminalize_fatal_error(&run_id, &error).await?;
                         return Err(error);
                     }
                     let barrier_ids = self.turn_barrier_operation_ids()?;
@@ -7912,10 +8165,7 @@ where
                                     "barrier ops registered without ops_lifecycle registry"
                                         .to_string(),
                                 );
-                                self.terminalize_fatal_error(
-                                    &run_id, turn_count, &event_tx, &error,
-                                )
-                                .await?;
+                                self.terminalize_fatal_error(&run_id, &error).await?;
                                 return Err(error);
                             }
                         };
@@ -7925,10 +8175,7 @@ where
                                 let error = AgentError::InternalError(format!(
                                     "ops lifecycle wait_all failed: {e}"
                                 ));
-                                self.terminalize_fatal_error(
-                                    &run_id, turn_count, &event_tx, &error,
-                                )
-                                .await?;
+                                self.terminalize_fatal_error(&run_id, &error).await?;
                                 return Err(error);
                             }
                         };
@@ -7942,10 +8189,7 @@ where
                                      ops barrier satisfaction feedback"
                                         .to_string(),
                                 );
-                                self.terminalize_fatal_error(
-                                    &run_id, turn_count, &event_tx, &error,
-                                )
-                                .await?;
+                                self.terminalize_fatal_error(&run_id, &error).await?;
                                 return Err(error);
                             }
                         };
@@ -7963,8 +8207,7 @@ where
                             let error = AgentError::InternalError(format!(
                                 "generated ops_barrier_satisfaction feedback rejected: {err}"
                             ));
-                            self.terminalize_fatal_error(&run_id, turn_count, &event_tx, &error)
-                                .await?;
+                            self.terminalize_fatal_error(&run_id, &error).await?;
                             return Err(error);
                         }
                     }
@@ -7974,17 +8217,14 @@ where
                     })?;
                     if let Some(failure) = deferred_tool_failure.take() {
                         return Err(self
-                            .terminalize_deferred_tool_failure(
-                                &run_id, turn_count, &event_tx, &failure,
-                            )
+                            .terminalize_deferred_tool_failure(&run_id, &failure)
                             .await?);
                     }
                     if let Err(error) = self
                         .drain_turn_boundary(turn_count, event_tx.as_ref())
                         .await
                     {
-                        self.terminalize_fatal_error(&run_id, turn_count, &event_tx, &error)
-                            .await?;
+                        self.terminalize_fatal_error(&run_id, &error).await?;
                         return Err(error);
                     }
                     // A cancel dispatched while the boundary hooks ran is
@@ -8005,22 +8245,25 @@ where
                     let t = self.apply_turn_input(TurnExecutionInput::BoundaryContinue {
                         run_id: run_id.clone(),
                     })?;
-                    self.execute_turn_effects(&t, turn_count, &event_tx).await?;
+                    self.execute_turn_effects(&t).await?;
                     turn_count += 1;
                 }
                 TurnPhase::DrainingBoundary | TurnPhase::Extracting => {
-                    // Wait for any pending events to be processed
-                    let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
-                        run_id: run_id.clone(),
-                    })?;
-                    self.execute_turn_effects(&t, turn_count, &event_tx).await?;
+                    // The consumer of the model reply or tool round must settle
+                    // its own boundary. A phase alone supplies neither a
+                    // prepared answer nor an extraction result.
+                    let error = AgentError::InternalError(
+                        "turn loop resumed without its boundary or extraction result".into(),
+                    );
+                    self.terminalize_fatal_error(&run_id, &error).await?;
+                    return Err(error);
                 }
                 TurnPhase::Cancelling => {
                     // Handle cancellation
                     let t = self.apply_turn_input(TurnExecutionInput::CancellationObserved {
                         run_id: run_id.clone(),
                     })?;
-                    self.execute_turn_effects(&t, turn_count, &event_tx).await?;
+                    self.execute_turn_effects(&t).await?;
                     return self.build_result(turn_count, tool_call_count).await;
                 }
                 TurnPhase::ErrorRecovery => {
@@ -8030,7 +8273,7 @@ where
                         run_id: run_id.clone(),
                         retry_attempt,
                     })?;
-                    self.execute_turn_effects(&t, turn_count, &event_tx).await?;
+                    self.execute_turn_effects(&t).await?;
                 }
                 TurnPhase::Completed | TurnPhase::Failed | TurnPhase::Cancelled => {
                     return self.build_result(turn_count, tool_call_count).await;
@@ -8154,12 +8397,28 @@ where
         resumed: ResumedToolRound,
     ) -> Result<CallingLlmStep, AgentError> {
         let tool_defs = self.apply_calling_llm_tool_scope(ctx).await?;
-        let assistant_msg = resumed.assistant_message.clone();
+        // The staged calls are checked as the calls of a fresh response are:
+        // a call whose arguments are refused where they enter the session
+        // keeps an empty argument object and is not dispatched again. It is
+        // answered as a call whose outcome is unknown, since the run that
+        // staged it may have dispatched it
+        // ([`Agent::partition_resumed_calls`]). A round this build stages
+        // holds no such call, since a round with a refused call takes no
+        // first commit; a round staged any other way meets the same check.
+        let mut assistant_msg = resumed.assistant_message.clone();
+        let mut refused_arguments = BTreeMap::new();
+        super::settle_refused_tool_use_blocks(&mut assistant_msg.blocks, &mut refused_arguments)
+            .map_err(|error| {
+                AgentError::InternalError(format!(
+                    "failed to settle refused tool-call arguments: {error}"
+                ))
+            })?;
         let assistant = CallingLlmAssistantTurn {
             assistant_text: assistant_msg.to_string(),
             stop_reason: assistant_msg.stop_reason.unwrap_or(StopReason::ToolUse),
             // Accounted when the model answered, before the restart.
             usage: None,
+            refused_arguments,
             assistant_msg,
         };
         self.run_calling_llm_tool_phase(ctx, false, &tool_defs, assistant, Some(resumed))
@@ -8888,6 +9147,23 @@ where
             ),
         };
         result.tool_use_id.clone_from(&tool_use_id);
+        // A result whose structured data the session cannot keep is not
+        // kept, as in a round: the attempt has run, and its feedback is the
+        // tool error that says so. The assistant blocks the attempt appends
+        // are held to the same check, and with a fault in one they are
+        // dropped.
+        if let Some(unkept) =
+            crate::reserved_json_key::UnkeptToolResult::of_outcome(&result, &mut effects)
+        {
+            let settlement_failures = std::mem::take(&mut result.settlement_failures);
+            result = crate::ops::terminal_tool_outcome_for_error(
+                tool_use_id.clone(),
+                unkept
+                    .into_tool_error()
+                    .with_settlement_failures(settlement_failures),
+            )
+            .result;
+        }
         let provenance = self
             .tools
             .tools()
@@ -8944,7 +9220,7 @@ where
                 if crate::session::DeferredHookInfrastructureFailure::from_agent_error(&error)
                     .is_none()
                 {
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
+                    self.terminalize_fatal_error(ctx.run_id, &error)
                         .await?;
                     return Err(error);
                 }
@@ -8977,8 +9253,16 @@ where
                     crate::ops::SessionEffect::AppendAssistantBlocks { .. }
                 )
             });
-        if !other_effects.is_empty() {
-            self.apply_session_effects(&other_effects, Some(ctx.run_id))?;
+        // An effect the session refuses fails the run; the turn is ended
+        // first, as at the hook failure above. The attempt ran after its
+        // approval, so its notice is kept before the turn ends: it is the
+        // session's only record that the approved call ran.
+        if !other_effects.is_empty()
+            && let Err(error) = self.apply_session_effects(&other_effects, Some(ctx.run_id))
+        {
+            self.session.push(consent_attempt_notice(&decided, &result));
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
+            return Err(error);
         }
         let produced_output = !result.is_error
             || assistant_effects.iter().any(|effect| {
@@ -8990,9 +9274,14 @@ where
             });
         self.session.push(consent_attempt_notice(&decided, &result));
         if !assistant_effects.is_empty() {
-            for (effect_message_id, image) in
-                self.apply_session_effects(&assistant_effects, Some(ctx.run_id))?
-            {
+            let appended = match self.apply_session_effects(&assistant_effects, Some(ctx.run_id)) {
+                Ok(appended) => appended,
+                Err(error) => {
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
+                    return Err(error);
+                }
+            };
+            for (effect_message_id, image) in appended {
                 emit_phase_event!(
                     self,
                     ctx,
@@ -9248,7 +9537,12 @@ where
                         // did. A base tool that joined or left behind a
                         // filter or the turn's overlay changes nothing the
                         // model can call; the event above still reports it.
-                        if applied.visible_changed() {
+                        // Nor does a change before a request of this agent
+                        // has been answered: the transcript holds no answer
+                        // made under a list this agent offered, one that was
+                        // built again included, and the model meets its
+                        // tools in the request itself.
+                        if applied.visible_changed() && self.model_request_answered {
                             self.session.push(synthetic_notice_block_message(
                                 SystemNoticeKind::ToolScope,
                                 format!("Tool configuration changed at turn boundary: {status}"),
@@ -9488,8 +9782,7 @@ where
             .reserved_assistant_message
             .get_or_insert_with(crate::types::AssistantMessageId::mint);
 
-        self.tool_application_observations
-            .refresh(self.session.messages());
+        self.tool_application_observations.refresh(&self.session);
         if !in_extraction {
             emit_phase_event!(
                 self,
@@ -9591,13 +9884,11 @@ where
                         return Ok(CallingLlmGate::Repoll);
                     }
                     let error = failure.fatal;
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
                     return Err(error);
                 }
                 Err(error) => {
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
                     return Err(error);
                 }
             }
@@ -9679,10 +9970,13 @@ where
             Some(effective_provider_params).filter(|params| !params.is_empty());
         // The turn's reasoning preference, lowered onto this request's own
         // copy against the model this attempt selected. Extraction is a
-        // separate tool-free request and keeps its baseline.
-        if !in_extraction
-            && self.active_turn_request_reasoning.is_some()
-            && let Some(event) = self.lower_turn_reasoning_preference(
+        // separate tool-free request and keeps its baseline. The copy as it
+        // was before is kept where the preference changed it: a model
+        // fallback's admission is handed the request without the preference.
+        let mut preference_baseline = None;
+        if !in_extraction && self.active_turn_request_reasoning.is_some() {
+            let baseline = typed_provider_params.clone();
+            if let Some(event) = self.lower_turn_reasoning_preference(
                 self.request_model_profile(*ctx.controller_feedback)
                     .as_ref(),
                 self.request_preference_route(*ctx.controller_feedback)
@@ -9690,9 +9984,12 @@ where
                 Some(ctx.turn_count),
                 None,
                 &mut typed_provider_params,
-            )
-        {
-            emit_phase_event!(self, ctx, event);
+            ) {
+                emit_phase_event!(self, ctx, event);
+            }
+            if typed_provider_params != baseline {
+                preference_baseline = Some(ParamsWithoutPreference(baseline));
+            }
         }
         Ok(CallingLlmGate::Continue(CallingLlmPrepared {
             in_extraction,
@@ -9700,6 +9997,7 @@ where
             effective_max_tokens,
             effective_temperature,
             typed_provider_params,
+            preference_baseline,
         }))
     }
     /// [`Self::execute_calling_llm_request_unboxed`], built and boxed in its
@@ -9774,7 +10072,7 @@ where
             .collect::<Vec<_>>();
         let base_context_count = self.active_turn_request_contexts.len();
         self.active_turn_request_contexts.extend(boundary_contexts);
-        let request_messages = self.llm_messages_for_boundary(!prepared.in_extraction);
+        let composed = self.llm_messages_for_boundary(!prepared.in_extraction);
         self.active_turn_request_contexts
             .truncate(base_context_count);
         for event in applied_durable.into_iter().flatten() {
@@ -9782,8 +10080,10 @@ where
             // can no longer split the write from its witness.
             emit_phase_event!(self, ctx, event);
         }
-        let request_messages = match request_messages {
-            Ok(messages) => messages,
+        // Boundary measures live only for this composition. The caller either
+        // moves them into the granted check or drops them with this request.
+        let (request_messages, boundary_measures) = match composed {
+            Ok(request) => request,
             Err(error) => {
                 return self
                     .complete_calling_llm_request_failure(ctx, prepared.in_extraction, error)
@@ -9882,7 +10182,7 @@ where
             match attempt.attempt.request_pressure() {
                 Ok(pressure) => {
                     let profile = self.request_model_profile(*ctx.controller_feedback);
-                    let budget = self.context_budget_fact_for_profile(
+                    let budget = self.composed_request_budget_fact_for_profile(
                         &request_messages,
                         &call_tool_defs,
                         prepared.effective_max_tokens,
@@ -9969,12 +10269,8 @@ where
             }
         }
 
-        if self.pending_compaction_boundary_index.is_some() {
-            let prior_completed_boundary = self.compaction_cadence.last_compaction_boundary_index;
-            let prior_message_count = self.session.messages().len();
-            // The check measures the request as composed, before a bound
-            // shortened it for this request only.
-            let (compaction_pressure, compaction_budget) = match unbounded_request.as_deref() {
+        if let Some(grant) = self.compaction_check.take_for(ctx.run_id)? {
+            let (pressure, budget) = match unbounded_request.as_deref() {
                 Some(unbounded) => (unbounded.pressure, unbounded.budget.clone()),
                 None => (
                     request_pressure,
@@ -9985,29 +10281,22 @@ where
                         .flatten(),
                 ),
             };
-            self.pending_compaction_request_pressure = compaction_pressure;
-            self.pending_compaction_request_budget = compaction_budget;
-            let transition = TurnExecutionTransition {
-                prev_phase: TurnPhase::CallingLlm,
-                next_phase: TurnPhase::CallingLlm,
-                effects: vec![TurnExecutionEffect::CheckCompaction],
+            let check = MeasuredCheck {
+                turn_count: ctx.turn_count,
+                event_tx: ctx.event_tx,
+                grant,
+                pressure,
+                budget,
+                composed: boundary_measures,
             };
-            if let Err(error) = self
-                .execute_turn_effects(&transition, ctx.turn_count, ctx.event_tx)
-                .await
-            {
-                return self
-                    .complete_calling_llm_request_failure(ctx, prepared.in_extraction, error)
-                    .await;
-            }
-            if self.compaction_cadence.last_compaction_boundary_index != prior_completed_boundary
-                || self.session.messages().len() != prior_message_count
-            {
-                // The request composed above belongs to the old transcript.
-                // Re-enter the boundary so system overlays, blobs,
-                // tools, provider parameters, and provider JSON are all
-                // recomposed from the committed rewrite or local refusal notice.
-                return Ok(CallingLlmGate::Repoll);
+            match self.execute_compaction_check(check).await {
+                Ok(CheckResolution::Unchanged) => {}
+                Ok(CheckResolution::Recompose) => return Ok(CallingLlmGate::Repoll),
+                Err(error) => {
+                    return self
+                        .complete_calling_llm_request_failure(ctx, prepared.in_extraction, error)
+                        .await;
+                }
             }
         }
 
@@ -10067,6 +10356,13 @@ where
             emit_phase_event!(self, ctx, notice);
         }
         let bounded_whole = bound.map(|bound| bound.whole).unwrap_or_default();
+        // A controller request carries the controller's own params and
+        // takes no model fallback: it has no baseline to keep.
+        let preference_baseline = if *ctx.controller_feedback {
+            None
+        } else {
+            prepared.preference_baseline.as_ref()
+        };
         let result = match self
             .call_llm_with_retry(LlmRetryRequest {
                 run_id: ctx.run_id,
@@ -10080,6 +10376,7 @@ where
                 max_tokens: prepared.effective_max_tokens,
                 temperature: prepared.effective_temperature,
                 provider_params: provider_params.as_ref(),
+                preference_baseline,
                 prepared_attempt,
                 authorization,
                 controller_feedback: ctx.controller_feedback,
@@ -10095,6 +10392,11 @@ where
         {
             Ok(LlmRetryOutcome::Completed(result, responding)) => {
                 *ctx.responding_operation_id = responding;
+                // A request of this agent has been answered: from now on the
+                // transcript holds an answer made under the tool list this
+                // agent offered. A request that failed, or whose empty answer
+                // was thrown away and asked again, does not get here.
+                self.model_request_answered = true;
                 result
             }
             Ok(LlmRetryOutcome::RepollAfterCompaction) => {
@@ -10117,6 +10419,10 @@ where
         in_extraction: bool,
         error: AgentError,
     ) -> Result<CallingLlmGate<LlmStreamResult>, AgentError> {
+        // What the fallback-resume admission answered for this attempt, when
+        // it refused it for a required sign-in. Taken here, whatever branch
+        // follows, so it never outlives the attempt it belongs to.
+        let admitted_sign_in = self.fallback_resume_sign_in.take();
         if error.requires_session_teardown() {
             return Err(error);
         }
@@ -10155,17 +10461,17 @@ where
                 run_id: ctx.run_id.clone(),
                 exceeded,
             })?;
-            self.execute_turn_effects(&transition, ctx.turn_count, ctx.event_tx)
-                .await?;
+            self.execute_turn_effects(&transition).await?;
             return Ok(CallingLlmGate::Done(
                 self.build_result(ctx.turn_count, ctx.tool_call_count).await,
             ));
         }
         if matches!(&error, AgentError::Llm { .. }) {
-            return self.complete_calling_llm_failure(ctx, &error).await;
+            return self
+                .complete_calling_llm_failure(ctx, &error, admitted_sign_in)
+                .await;
         }
-        self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-            .await?;
+        self.terminalize_fatal_error(ctx.run_id, &error).await?;
         Err(error)
     }
 
@@ -10175,10 +10481,15 @@ where
     /// Pre-dispatch refusals and post-dispatch retry exhaustion share this
     /// path so a committed terminal can never escape as the raw LLM error that
     /// preceded it.
+    ///
+    /// `admitted_sign_in` is the reason the fallback-resume admission gave
+    /// when it refused the attempt for a required sign-in: that one answer
+    /// names the binding, and the machine is not asked a second time.
     async fn complete_calling_llm_failure<Gate>(
         &mut self,
         ctx: &CallingLlmTurnCtx<'_>,
         error: &AgentError,
+        admitted_sign_in: Option<Box<crate::event::AgentErrorReason>>,
     ) -> Result<CallingLlmGate<Gate>, AgentError> {
         self.record_context_refusal(error);
         // Recoverable LLM failures reaching this point have exhausted retry
@@ -10202,15 +10513,55 @@ where
         } else {
             crate::TurnErrorMetadata::from_agent_error(error)
         };
+        // A credential the provider refused: when the AuthMachine's own
+        // verdict on the session's credential is that a new sign-in is
+        // required, the turn error names the session's binding in place of
+        // the bare refusal. Read before the terminal is committed, so the
+        // witness and every surface's answer carry the one reason; a read
+        // that gives nothing leaves the reason of the LLM failure.
+        let sign_in_reason = match admitted_sign_in {
+            Some(reason) => Some(*reason),
+            None => self.required_sign_in_reason(error),
+        };
+        if let Some(reason) = sign_in_reason
+            && let Some(metadata) = self.terminal_error_metadata.as_mut()
+        {
+            metadata.reason = Some(reason);
+        }
         let transition = self.apply_turn_input(TurnExecutionInput::FatalFailure {
             run_id: ctx.run_id.clone(),
             failure,
         })?;
-        self.execute_turn_effects(&transition, ctx.turn_count, ctx.event_tx)
-            .await?;
+        self.execute_turn_effects(&transition).await?;
         Ok(CallingLlmGate::Done(
             self.build_result(ctx.turn_count, ctx.tool_call_count).await,
         ))
+    }
+
+    /// The reason `auth_reauth_required` for `error`, a turn-ending LLM
+    /// failure, when the provider refused the credential and the
+    /// AuthMachine's verdict on the session's credential is that a new
+    /// sign-in is required
+    /// ([`super::sign_in_reason::required_sign_in_reason`]). It names the
+    /// binding the session records. `None` for any other failure, and for a
+    /// session whose metadata cannot be read or names no binding.
+    /// Synchronous and kept out of line: the session-metadata decode and its
+    /// temporaries never sit in the turn loop's poll frame.
+    #[inline(never)]
+    fn required_sign_in_reason(
+        &self,
+        error: &AgentError,
+    ) -> Option<crate::event::AgentErrorReason> {
+        if !super::sign_in_reason::failed_on_authentication(error) {
+            return None;
+        }
+        let metadata = self.session.try_session_metadata().ok().flatten()?;
+        super::sign_in_reason::required_sign_in_reason(
+            self.auth_lease_handle.as_ref(),
+            self.auth_credential_identity.as_ref(),
+            metadata.auth_binding.as_ref(),
+            metadata.provider,
+        )
     }
 
     /// Anchor the projection of the next request's input on the request the
@@ -10479,7 +10830,7 @@ where
         let Some(active_model_profile) = profile else {
             return Ok(None);
         };
-        let fact_result = match provider_request_pressure {
+        Self::classified_context_budget_fact(match provider_request_pressure {
             Some(pressure) => crate::context_budget_fact_for_provider_request(
                 messages,
                 tools,
@@ -10493,7 +10844,40 @@ where
                 max_output_tokens,
                 active_model_profile,
             ),
+        })
+    }
+
+    /// [`Self::context_budget_fact_for_profile`] for a request composed
+    /// from this session's transcript: the same fact, whose transcript
+    /// estimate takes the sums the session's buffer keeps of its assistant
+    /// rows instead of serializing them again
+    /// ([`crate::context_budget::context_budget_fact_for_session_request`]).
+    fn composed_request_budget_fact_for_profile(
+        &self,
+        messages: &[Message],
+        tools: &[Arc<ToolDef>],
+        max_output_tokens: u32,
+        provider_request_pressure: Option<crate::ProviderRequestPressure>,
+        profile: Option<&crate::ModelProfileWitness>,
+    ) -> Result<Option<crate::ContextBudgetFact>, AgentError> {
+        let Some(active_model_profile) = profile else {
+            return Ok(None);
         };
+        Self::classified_context_budget_fact(
+            crate::context_budget::context_budget_fact_for_session_request(
+                &self.session,
+                messages,
+                tools,
+                max_output_tokens,
+                active_model_profile,
+                provider_request_pressure,
+            ),
+        )
+    }
+
+    fn classified_context_budget_fact(
+        fact_result: Result<crate::ContextBudgetFact, crate::ContextBudgetFactError>,
+    ) -> Result<Option<crate::ContextBudgetFact>, AgentError> {
         match fact_result {
             Ok(fact) => Ok(Some(fact)),
             // Custom/self-hosted models may intentionally omit a declared
@@ -10777,8 +11161,7 @@ where
                 run_id: ctx.run_id.clone(),
                 exceeded,
             })?;
-            self.execute_turn_effects(&transition, ctx.turn_count, ctx.event_tx)
-                .await?;
+            self.execute_turn_effects(&transition).await?;
             return Ok(CallingLlmGate::Done(
                 self.build_result(ctx.turn_count, ctx.tool_call_count).await,
             ));
@@ -10793,14 +11176,13 @@ where
             // Usage above is intentionally retained, but no empty assistant
             // message is committed: the typed failure and recovery hint are
             // the only truthful user-visible outcome.
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         // The provider's own account of a refusal or filter travels with the
         // failure as tagged evidence; nothing here reads it.
         let stop_detail = result.stop_detail().cloned().map(Box::new);
-        let (blocks, stop_reason, _raw_usage) = result.into_parts();
+        let stop_reason = result.stop_reason();
         // Stop reasons that refuse the whole response. It has already
         // streamed, but none of it is committed and none of its tool calls
         // run: a refusal or content filter can cut a tool call mid-input, and
@@ -10822,7 +11204,23 @@ where
                     }
                 })
             }
-            _ => None,
+            // Keep the usage above. An ambiguous call cannot be admitted,
+            // checkpointed, announced to hooks or answered by id.
+            _ => super::validate_tool_batch_identity(
+                result.blocks(),
+                result.refused_tool_arguments(),
+            )
+            .err()
+            .map(|error| {
+                AgentError::llm(
+                    response_provider.as_str(),
+                    LlmFailureReason::ProviderError(crate::error::LlmProviderError::non_retryable(
+                        crate::error::LlmProviderErrorKind::StreamParseError,
+                        serde_json::Value::Null,
+                    )),
+                    error.to_string(),
+                )
+            }),
         };
         if let Some(error) = refused_response {
             if in_extraction {
@@ -10841,12 +11239,23 @@ where
                 // A typed LLM failure: it terminalizes on the same generated
                 // path as the pre-dispatch context refusal, so the committed
                 // terminal never escapes as the raw error.
-                return self.complete_calling_llm_failure(ctx, &error).await;
+                return self.complete_calling_llm_failure(ctx, &error, None).await;
             }
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
+        // Tool calls whose arguments are refused where they enter the
+        // session: the ones reported with the response, and every call whose
+        // arguments use a key the JSON layer reserves for itself. From here
+        // on each is a call with an empty argument object, and its round
+        // answers it with a tool error in place of dispatching it.
+        let mut result = result;
+        let refused_arguments = result.settle_refused_tool_arguments().map_err(|error| {
+            AgentError::InternalError(format!(
+                "failed to settle refused tool-call arguments: {error}"
+            ))
+        })?;
+        let (blocks, _, _) = result.into_parts();
         let assistant_msg = self.stamp_assistant_message_identity(
             BlockAssistantMessage::new(blocks, stop_reason),
             ctx.run_id,
@@ -10880,8 +11289,7 @@ where
                     .await,
                 ));
             }
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         // Credited only once PostLlm accepts the response below: rejected
@@ -10993,13 +11401,11 @@ where
                         return Ok(CallingLlmGate::Repoll);
                     }
                     let error = failure.fatal;
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
                     return Err(error);
                 }
                 Err(error) => {
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
                     return Err(error);
                 }
             }
@@ -11030,6 +11436,7 @@ where
             assistant_text,
             stop_reason,
             usage: turn_usage,
+            refused_arguments,
         }))
     }
     /// Tool-call turn: admission, dispatch, outcome collection, and the
@@ -11053,6 +11460,7 @@ where
             assistant_msg,
             stop_reason,
             usage,
+            refused_arguments,
             ..
         } = assistant;
         if in_extraction {
@@ -11091,8 +11499,7 @@ where
         {
             Ok(tool_calls) => tool_calls,
             Err(error) => {
-                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
                 return Err(error);
             }
         };
@@ -11140,19 +11547,24 @@ where
         // resumed round's first commit is the tail it resumed from. Boxed so
         // the checkpoint future stays out of this driver's frame, which sits
         // beneath the executing tools.
+        //
+        // A round with a call whose arguments were refused takes none: its
+        // message keeps an empty argument object for that call, and a run
+        // resumed from it would dispatch the call with it. A crash inside
+        // such a round asks the model again, as in any round without a first
+        // commit.
         if resumed.is_none()
+            && refused_arguments.is_empty()
             && let Err(error) = Box::pin(self.commit_round_tools_pending(ctx, &assistant_msg)).await
         {
-            self.terminalize_round_failure(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_round_failure(ctx.run_id, &error).await?;
             return Err(error);
         }
         // A writer past its self-fence window admits no tool: a pause since
         // the commit (or since a resumed round's adopted tail) wrote nothing
         // the store's own fence check would refuse.
         if let Err(error) = self.check_dispatch_fence().await {
-            self.terminalize_round_failure(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_round_failure(ctx.run_id, &error).await?;
             return Err(error);
         }
 
@@ -11162,9 +11574,13 @@ where
             .map(|(tool_index, (tc, args))| (tool_index, tc, args))
             .collect::<Vec<_>>();
         let (indexed_calls, mut interrupted_calls) = match resumed.as_ref() {
-            Some(round) => self.partition_resumed_calls(round, indexed_calls),
+            Some(round) => self.partition_resumed_calls(round, indexed_calls, &refused_arguments),
             None => (indexed_calls, Vec::new()),
         };
+        // A fresh response's calls with refused arguments: none of them was
+        // dispatched. A resumed round's were answered by the split above.
+        let (indexed_calls, mut calls_with_refused_arguments) =
+            answer_refused_arguments(indexed_calls, &refused_arguments);
         let CallingLlmToolAdmission {
             executable_tool_calls,
             mut refused_tool_calls,
@@ -11175,6 +11591,7 @@ where
             interrupt_resumed_refusals(&mut refused_tool_calls);
         }
         refused_tool_calls.append(&mut interrupted_calls);
+        refused_tool_calls.append(&mut calls_with_refused_arguments);
 
         // Execute all allowed tool calls in parallel, bounding
         // concurrency with a semaphore and applying the typed
@@ -11190,7 +11607,10 @@ where
         // the permit wait, the fence wait counts against the call's own
         // deadline: a call whose deadline passes while it waits ends as a
         // tool timeout although it never started, and a call that starts
-        // after a wait runs with what is left of its deadline.
+        // after a wait runs with what is left of its deadline. Every call's
+        // deadline counts from the batch's one start, and a call that gets
+        // its permit with less than the floor left of its deadline
+        // (`tool_call_start_floor`) ends as a tool timeout there, unstarted.
         let suspendable_run = self.suspendable_run_id();
         let fence = self
             .checkpointer
@@ -11205,7 +11625,8 @@ where
             executable_tool_calls,
             fence.clone(),
             // The session's outer bound, as its host set it by now: read
-            // once for the batch, applied to each call from its own start.
+            // once for the batch, applied to every call from the batch's
+            // start.
             self.tool_call_outer_bound
                 .as_ref()
                 .and_then(|slot| slot.get()),
@@ -11214,8 +11635,7 @@ where
         // A fence refusal fails the round before its results are collected
         // or committed, as the fence check before the round does.
         if let Some(error) = fence.and_then(|fence| fence.take_refusal()) {
-            self.terminalize_round_failure(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_round_failure(ctx.run_id, &error).await?;
             return Err(error);
         }
         if !refused_tool_calls.is_empty() {
@@ -11246,10 +11666,20 @@ where
     /// dispatched again (each through admission, with its pre-tool hooks,
     /// visibility check and review, as any call), and the results of the
     /// calls that are not, at their own positions in the batch.
+    ///
+    /// A staged call whose arguments this resume refused
+    /// (`refused_arguments`) is not dispatched again and is answered as a
+    /// call whose outcome is unknown, whatever its class and whatever its
+    /// process custody evidence says (also that its process never started):
+    /// only a build without the check stages such a call, and the run that
+    /// staged it may have dispatched it. Its class is not asked, since the
+    /// execution plan that tells a detached call is resolved from the call's
+    /// arguments.
     fn partition_resumed_calls(
         &self,
         round: &ResumedToolRound,
         calls: Vec<(usize, ToolCallOwned, ToolCallArguments)>,
+        refused_arguments: &BTreeMap<String, crate::ToolArgumentsRefusal>,
     ) -> (
         Vec<(usize, ToolCallOwned, ToolCallArguments)>,
         Vec<ToolDispatchResult>,
@@ -11257,7 +11687,13 @@ where
         let mut rerun = Vec::with_capacity(calls.len());
         let mut interrupted = Vec::new();
         for (tool_index, tc, args) in calls {
-            match self.resumed_call_disposition(round, &tc) {
+            let disposition = match refused_arguments.get(tc.id.as_str()) {
+                Some(refusal) => ResumedCallDisposition::Interrupted {
+                    reason: refusal.interrupted_staged_call_reason(),
+                },
+                None => self.resumed_call_disposition(round, &tc),
+            };
+            match disposition {
                 ResumedCallDisposition::Rerun => rerun.push((tool_index, tc, args)),
                 ResumedCallDisposition::Interrupted { reason } => {
                     let error = ToolError::OutcomeUncertain {
@@ -11284,7 +11720,9 @@ where
     ///   declares itself non-resumable,
     ///
     /// which get an outcome-uncertain result instead: they are not run again,
-    /// and the model decides.
+    /// and the model decides. A staged call whose arguments the resume
+    /// refused does not come here: [`Agent::partition_resumed_calls`]
+    /// answers it before its class is asked.
     fn resumed_call_disposition(
         &self,
         round: &ResumedToolRound,
@@ -11424,12 +11862,9 @@ where
                 .await;
         }
 
-        for ((tool_index, tc, _args), pre_tool_report) in tool_calls.into_iter().zip(
-            collected
-                .into_iter()
-                .map(|execution| execution.into_result()),
-        ) {
-            let pre_tool_report = match pre_tool_report {
+        for ((tool_index, tc, _args), execution) in tool_calls.into_iter().zip(collected) {
+            let payload_not_carried = execution.denial_payload_not_carried;
+            let pre_tool_report = match execution.into_result() {
                 Ok(report) => report,
                 Err(AgentError::HookLaunchRefused {
                     reason: crate::hooks::HookFailureReason::ConfinementRefused { refusal },
@@ -11458,15 +11893,19 @@ where
                     continue;
                 }
                 Err(error) => {
-                    self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                        .await?;
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
                     return Err(error);
                 }
             };
 
-            if let Some(denial) = pre_tool_report.denial(HookPoint::PreToolExecution) {
+            if let Some(mut denial) = pre_tool_report.denial(HookPoint::PreToolExecution) {
                 // The entered guardrail's decision refuses only this attempted
                 // tool. The same settlement path retains ordering and siblings.
+                // Where the hook's payload was not carried, the model's
+                // feedback says so in the payload's place.
+                if let Some(fault) = payload_not_carried {
+                    denial.payload = Some(super::hook_impl::denial_payload_not_carried(fault));
+                }
                 refused_tool_calls.push((
                     tool_index,
                     tc,
@@ -11507,8 +11946,7 @@ where
                 // Other precheck failures retain their existing typed fatal
                 // path; this does not reclassify infrastructure or hook errors.
                 let error = AgentError::tool(error);
-                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
                 return Err(error);
             }
 
@@ -11555,8 +11993,7 @@ where
                 failure: Box::new(failure),
                 settlement_failures,
             };
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         let mut tool_results = Vec::with_capacity(dispatch_results.len());
@@ -11685,6 +12122,31 @@ where
                 tool_result.tool_use_id = tc.id.clone();
             }
 
+            // A result whose structured data the session cannot keep (it
+            // uses a key the JSON layer reserves for itself, or cannot be
+            // written in the canonical form) is not kept: the tool has run,
+            // so its call is answered with a tool error that says so. This
+            // stands in front of the post-tool hooks and of every event, so
+            // none of them is handed the data. The assistant blocks the
+            // tool appends are held to the same check here, whatever its
+            // result holds, in front of the staging of a suspended turn:
+            // with a fault in one, the blocks this call appends are
+            // dropped. What the tool did, the work it started and its
+            // other session effects stand.
+            if let Some(unkept) = crate::reserved_json_key::UnkeptToolResult::of_outcome(
+                &tool_result,
+                &mut tool_session_effects,
+            ) {
+                let settlement_failures = std::mem::take(&mut tool_result.settlement_failures);
+                tool_result = crate::ops::terminal_tool_outcome_for_error(
+                    tc.id.clone(),
+                    unkept
+                        .into_tool_error()
+                        .with_settlement_failures(settlement_failures),
+                )
+                .result;
+            }
+
             // Reject unsupported video tool results BEFORE any
             // success-shaped progress events are emitted and
             // route the rejection through the turn machine, so
@@ -11694,8 +12156,7 @@ where
                 let error = AgentError::ConfigError(
                     "video blocks are not supported in tool results".to_string(),
                 );
-                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
                 return Err(error);
             }
 
@@ -11753,12 +12214,7 @@ where
                     let Some(failure) =
                         crate::session::DeferredHookInfrastructureFailure::from_agent_error(&error)
                     else {
-                        self.terminalize_fatal_error(
-                            ctx.run_id,
-                            ctx.turn_count,
-                            ctx.event_tx,
-                            &error,
-                        )
+                        self.terminalize_fatal_error(ctx.run_id, &error)
                         .await?;
                         return Err(error);
                     };
@@ -11886,8 +12342,7 @@ where
                 "live bridge tools may not create asynchronous operations or callback continuations"
                     .to_string(),
             );
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         let barrier_operation_ids = pending_op_refs
@@ -11924,8 +12379,7 @@ where
                 let error = AgentError::InternalError(
                     "callback staging lost its pending callback witnesses".to_string(),
                 );
-                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
                 return Err(error);
             }
             let mut effects = pre_tool_effects.clone();
@@ -11956,13 +12410,11 @@ where
                 let error = AgentError::InternalError(format!(
                     "failed to stage mixed callback tool batch: {error}"
                 ));
-                self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
                 return Err(error);
             }
             self.session = staged_session;
-            self.tool_application_observations
-                .refresh(self.session.messages());
+            self.tool_application_observations.refresh(&self.session);
         } else {
             self.session
                 .push(Message::BlockAssistant(assistant_msg.clone()));
@@ -11983,21 +12435,46 @@ where
 
         if !callback_batch_pending && !pre_tool_effects.is_empty() {
             // Pre-tool effects never append assistant messages (partitioned
-            // above), so there are no images to publish from them.
-            self.apply_session_effects(&pre_tool_effects, Some(ctx.run_id))?;
+            // above), so there are no images to publish from them. An effect
+            // the session refuses fails the run, and the turn is ended first,
+            // as at every other fatal failure of a round: an agent that
+            // returned here with its turn still running would refuse its
+            // next run. The round's calls ran and were answered, so their
+            // results are kept with them: a later request does not send a
+            // call without a result.
+            if let Err(error) = self.apply_session_effects(&pre_tool_effects, Some(ctx.run_id)) {
+                if !tool_results.is_empty() {
+                    self.session
+                        .push(Message::tool_results(tool_results.clone()));
+                    self.tool_application_observations.refresh(&self.session);
+                }
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
+                return Err(error);
+            }
         }
         if !callback_batch_pending && let Some(reason) = no_action_declared {
             // The turn's machine owns the declaration: it records the
             // reason and from here on refuses to continue the turn past its
-            // next boundary.
-            self.runtime_turn_authority()?
-                .declare_no_action(ctx.run_id.clone(), reason)
-                .map_err(|err| {
-                    AgentError::InternalError(format!(
-                        "runtime turn-state handle rejected the declaration of no action \
-                         ({reason}): {err}"
-                    ))
-                })?;
+            // next boundary. A declaration the machine refuses fails the run
+            // as a refused effect above does: the round's results are kept
+            // with their calls, and the turn is ended before the error
+            // returns.
+            let declared = self
+                .runtime_turn_authority()?
+                .declare_no_action(ctx.run_id.clone(), reason);
+            if let Err(err) = declared {
+                let error = AgentError::InternalError(format!(
+                    "runtime turn-state handle rejected the declaration of no action \
+                     ({reason}): {err}"
+                ));
+                if !tool_results.is_empty() {
+                    self.session
+                        .push(Message::tool_results(tool_results.clone()));
+                    self.tool_application_observations.refresh(&self.session);
+                }
+                self.terminalize_fatal_error(ctx.run_id, &error).await?;
+                return Err(error);
+            }
         }
         let tool_batch_produced_output = tool_results.iter().any(|result| !result.is_error)
             || post_tool_effects.iter().any(|effect| {
@@ -12014,15 +12491,20 @@ where
         if !callback_batch_pending && !tool_results.is_empty() {
             self.session
                 .push(Message::tool_results(tool_results.clone()));
-            self.tool_application_observations
-                .refresh(self.session.messages());
+            self.tool_application_observations.refresh(&self.session);
         }
 
         // Each effect-appended assistant message has its own occurrence id,
         // minted when it is committed; its images are published under that
         // id, never under the provider turn's.
         let assistant_image_events = if !callback_batch_pending && !post_tool_effects.is_empty() {
-            self.apply_session_effects(&post_tool_effects, Some(ctx.run_id))?
+            match self.apply_session_effects(&post_tool_effects, Some(ctx.run_id)) {
+                Ok(events) => events,
+                Err(error) => {
+                    self.terminalize_fatal_error(ctx.run_id, &error).await?;
+                    return Err(error);
+                }
+            }
         } else {
             Vec::new()
         };
@@ -12071,8 +12553,7 @@ where
         if !callback_batch_pending {
             if let Err(error) = Box::pin(self.commit_round_results(ctx, pending_ops_by_call)).await
             {
-                self.terminalize_round_failure(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                    .await?;
+                self.terminalize_round_failure(ctx.run_id, &error).await?;
                 return Err(error);
             }
             self.round_commits.round = self.round_commits.round.saturating_add(1);
@@ -12094,8 +12575,7 @@ where
             let transition = self.apply_turn_input(TurnExecutionInput::CallbackPending {
                 run_id: ctx.run_id.clone(),
             })?;
-            self.execute_turn_effects(&transition, ctx.turn_count, ctx.event_tx)
-                .await?;
+            self.execute_turn_effects(&transition).await?;
             self.run_usage_suspended_run = Some(crate::agent::SuspendedRunUsage {
                 run_id: ctx.run_id.clone(),
                 baseline: self.run_usage_baseline.clone(),
@@ -12127,20 +12607,14 @@ where
         })?;
         if let Some(failure) = ctx.deferred_tool_failure.take() {
             return Err(self
-                .terminalize_deferred_tool_failure(
-                    ctx.run_id,
-                    ctx.turn_count,
-                    ctx.event_tx,
-                    &failure,
-                )
+                .terminalize_deferred_tool_failure(ctx.run_id, &failure)
                 .await?);
         }
         if let Err(error) = self
             .drain_turn_boundary(ctx.turn_count, ctx.event_tx.as_ref())
             .await
         {
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         // A cancel dispatched while the boundary hooks ran is observed before
@@ -12163,10 +12637,42 @@ where
         let t = self.apply_turn_input(TurnExecutionInput::BoundaryContinue {
             run_id: ctx.run_id.clone(),
         })?;
-        self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-            .await?;
+        self.execute_turn_effects(&t).await?;
         Ok(CallingLlmStep::NextTurn)
     }
+
+    /// A pending cancellation can win the handoff to extraction, on
+    /// both the first reply and a subsequent extraction reply.
+    async fn enter_extraction_at_boundary(
+        &mut self,
+        ctx: &CallingLlmTurnCtx<'_>,
+    ) -> Result<Option<CallingLlmStep>, AgentError> {
+        self.observe_cancel_after_boundary_request(ctx.run_id)?;
+        let transition = self.apply_turn_input(TurnExecutionInput::EnterExtraction {
+            run_id: ctx.run_id.clone(),
+            max_retries: self.config.structured_output_retries,
+        })?;
+        match transition.effects.as_slice() {
+            [TurnExecutionEffect::ExtractionEntered { run_id }] if run_id == ctx.run_id => Ok(None),
+            [
+                TurnExecutionEffect::BoundaryApplied {
+                    run_id: applied, ..
+                },
+                TurnExecutionEffect::RunCancelled { run_id: ended },
+            ] if applied == ctx.run_id && ended == ctx.run_id => {
+                self.execute_turn_effects(&transition).await?;
+                self.save_session_best_effort(ctx.run_id).await?;
+                Ok(Some(CallingLlmStep::Done(
+                    self.build_result(ctx.turn_count + 1, ctx.tool_call_count)
+                        .await,
+                )))
+            }
+            _ => Err(AgentError::InternalError(
+                "EnterExtraction did not settle the requested boundary".into(),
+            )),
+        }
+    }
+
     /// Extraction turn: schema validation with authority-owned retry.
     async fn run_calling_llm_extraction_phase(
         &mut self,
@@ -12212,13 +12718,9 @@ where
                 .await,
             ));
         }
-        self.observe_cancel_after_boundary_request(ctx.run_id)?;
-
-        // Authority: DrainingBoundary -> Extracting for validation
-        self.apply_turn_input(TurnExecutionInput::EnterExtraction {
-            run_id: ctx.run_id.clone(),
-            max_retries: self.config.structured_output_retries,
-        })?;
+        if let Some(end) = self.enter_extraction_at_boundary(ctx).await? {
+            return Ok(end);
+        }
 
         let Some(output_schema) = self.config.output_schema.as_ref() else {
             return Ok(CallingLlmStep::Done(
@@ -12284,8 +12786,7 @@ where
                     // Authority decided to retry — push retry prompt
                     self.session
                         .push(Message::User(UserMessage::text(retry_prompt)));
-                    self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-                        .await?;
+                    self.execute_turn_effects(&t).await?;
                     return Ok(CallingLlmStep::NextTurn);
                 }
 
@@ -12293,8 +12794,7 @@ where
                 // main run already completed; extraction is a
                 // post-run outcome and must not terminalize the
                 // run as failed.
-                self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-                    .await?;
+                self.execute_turn_effects(&t).await?;
                 let extraction_error = crate::types::ExtractionError {
                     last_output: self
                         .extraction_state
@@ -12377,8 +12877,7 @@ where
         let t = self.apply_turn_input(TurnExecutionInput::ExtractionValidationPassed {
             run_id: ctx.run_id.clone(),
         })?;
-        self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-            .await?;
+        self.execute_turn_effects(&t).await?;
         self.commit_model_routing_handoff_and_save_session(ctx.run_id)
             .await?;
         if let Some(structured_output) = result.structured_output.clone() {
@@ -12404,6 +12903,9 @@ where
             assistant_text,
             stop_reason,
             usage,
+            // A response without tool calls has none whose arguments were
+            // refused.
+            refused_arguments: _,
         } = assistant;
         // No tool calls - we're done with the agentic loop
         let final_text = assistant_text.clone();
@@ -12431,14 +12933,15 @@ where
             .drain_turn_boundary(ctx.turn_count, ctx.event_tx.as_ref())
             .await
         {
-            self.terminalize_fatal_error(ctx.run_id, ctx.turn_count, ctx.event_tx, &error)
-                .await?;
+            self.terminalize_fatal_error(ctx.run_id, &error).await?;
             return Err(error);
         }
         self.observe_cancel_after_boundary_request(ctx.run_id)?;
 
-        // Check if we need to perform extraction turn for structured output
-        if let Some(output_schema) = self.config.output_schema.clone()
+        let plan =
+            self.plan_boundary_completion(ctx.run_id, BoundaryText::Assistant(final_text))?;
+        if let Some(BoundaryText::Assistant(final_text)) = plan.as_ref()
+            && let Some(output_schema) = self.config.output_schema.clone()
             && !self.turn_in_extraction_flow()?
         {
             // Compile schema and capture warnings BEFORE emitting
@@ -12463,21 +12966,6 @@ where
                 }
             };
 
-            emit_phase_event!(
-                self,
-                ctx,
-                AgentEvent::TurnCompleted {
-                    stop_reason,
-                    usage: usage.clone(),
-                    assistant_message_id,
-                }
-            );
-
-            // The main agentic turn has committed. Extraction
-            // is a separate post-run validation phase.
-            self.extraction_state.reset();
-            self.extraction_state.set_primary_output(final_text.clone());
-
             let mut result = RunResult {
                 text: final_text.clone(),
                 session_id: self.session.id().clone(),
@@ -12493,13 +12981,26 @@ where
                 schema_warnings: None,
                 skill_diagnostics: None,
             };
-            self.run_completed_hooks_before_terminal(
-                &mut result,
-                ctx.run_id,
-                ctx.turn_count,
-                ctx.event_tx,
-            )
-            .await?;
+            self.run_completed_hooks_before_terminal(&mut result, ctx.run_id, ctx.event_tx)
+                .await?;
+            if let Some(end) = self.enter_extraction_at_boundary(ctx).await? {
+                return Ok(end);
+            }
+            emit_phase_event!(
+                self,
+                ctx,
+                AgentEvent::TurnCompleted {
+                    stop_reason,
+                    usage: usage.clone(),
+                    assistant_message_id,
+                }
+            );
+
+            // The main agentic turn has committed. Extraction
+            // is a separate post-run validation phase.
+            self.extraction_state.reset();
+            self.extraction_state.set_primary_output(final_text.clone());
+
             self.emit_run_completed_event(&result, true, ctx.event_tx.as_ref())
                 .await;
             self.run_completed_event_emitted = true;
@@ -12525,18 +13026,12 @@ where
             // validate-first existed.
             if let Ok(super::extraction::ExtractionValidation::Passed(normalized)) =
                 super::extraction::validate_response_text(
-                    &final_text,
+                    final_text,
                     &output_schema,
                     &compiled.schema,
                     super::extraction::FormatAssertion::Asserted,
                 )
             {
-                // Authority: DrainingBoundary -> Extracting -> Completed,
-                // the same completion the extraction phase takes.
-                self.apply_turn_input(TurnExecutionInput::EnterExtraction {
-                    run_id: ctx.run_id.clone(),
-                    max_retries: self.config.structured_output_retries,
-                })?;
                 return self
                     .complete_extraction_validation_passed(
                         ctx,
@@ -12554,73 +13049,43 @@ where
                 .unwrap_or_else(|| super::extraction::DEFAULT_EXTRACTION_PROMPT.to_string());
             self.session.push(Message::User(UserMessage::text(prompt)));
 
-            // Authority: DrainingBoundary -> Extracting -> CallingLlm
-            self.apply_turn_input(TurnExecutionInput::EnterExtraction {
-                run_id: ctx.run_id.clone(),
-                max_retries: self.config.structured_output_retries,
-            })?;
             let t = self.apply_turn_input(TurnExecutionInput::ExtractionStart {
                 run_id: ctx.run_id.clone(),
             })?;
-            self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-                .await?;
+            self.execute_turn_effects(&t).await?;
             return Ok(CallingLlmStep::NextTurn);
         }
 
-        if self.turn_cancel_after_boundary()? {
-            let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
-                run_id: ctx.run_id.clone(),
-            })?;
-            self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-                .await?;
+        let end = self
+            .complete_terminal_boundary(
+                ctx.run_id,
+                ctx.turn_count,
+                ctx.tool_call_count,
+                ctx.event_tx,
+                plan,
+            )
+            .await?;
+        // Preserve the order of the turn and run events. Neither may
+        // announce success before BoundaryComplete has chosen the end.
+        if end.completed.is_some() {
+            emit_phase_event!(
+                self,
+                ctx,
+                AgentEvent::TurnCompleted {
+                    stop_reason,
+                    usage,
+                    assistant_message_id,
+                }
+            );
+        }
+        self.execute_turn_effects(&end.transition).await?;
+        let Some(result) = end.completed else {
             self.save_session_best_effort(ctx.run_id).await?;
             return Ok(CallingLlmStep::Done(
                 self.build_result(ctx.turn_count + 1, ctx.tool_call_count)
                     .await,
             ));
-        }
-
-        let mut result = RunResult {
-            text: final_text,
-            session_id: self.session.id().clone(),
-            usage: self.reported_session_usage(),
-            run_usage: self.run_usage_delta(),
-            request_usage: self.run_request_usage.clone(),
-            reasoning_effort: self.run_reasoning_effort.clone(),
-            turns: ctx.turn_count + 1,
-            tool_calls: ctx.tool_call_count,
-            terminal_cause_kind: None,
-            structured_output: None,
-            extraction_error: None,
-            schema_warnings: None,
-            skill_diagnostics: self.resolve_skill_diagnostics_for_result().await,
         };
-        self.run_completed_hooks_before_terminal(
-            &mut result,
-            ctx.run_id,
-            ctx.turn_count,
-            ctx.event_tx,
-        )
-        .await?;
-
-        // Emit turn completed only after all terminal hooks accept
-        // and boundary side effects are committed.
-        emit_phase_event!(
-            self,
-            ctx,
-            AgentEvent::TurnCompleted {
-                stop_reason,
-                usage,
-                assistant_message_id,
-            }
-        );
-
-        // No extraction needed - complete normally
-        let t = self.apply_turn_input(TurnExecutionInput::BoundaryComplete {
-            run_id: ctx.run_id.clone(),
-        })?;
-        self.execute_turn_effects(&t, ctx.turn_count, ctx.event_tx)
-            .await?;
 
         // Save session. A permanent routing request staged by this run is
         // promoted into the committed handoff log first, so it lands in the
@@ -12802,6 +13267,34 @@ type ToolDispatchResult = (
     Result<crate::ops::ToolDispatchOutcome, ToolError>,
     u64,
 );
+
+/// Take the calls whose arguments were refused where they entered out of a
+/// round's batch. Each is answered with an invalid-arguments tool error at
+/// its own position in the batch, and none of them reaches a hook, a review
+/// or its tool; the other calls go on to admission.
+fn answer_refused_arguments(
+    calls: Vec<(usize, ToolCallOwned, ToolCallArguments)>,
+    refused: &BTreeMap<String, crate::ToolArgumentsRefusal>,
+) -> (
+    Vec<(usize, ToolCallOwned, ToolCallArguments)>,
+    Vec<ToolDispatchResult>,
+) {
+    if refused.is_empty() {
+        return (calls, Vec::new());
+    }
+    let mut admitted = Vec::with_capacity(calls.len());
+    let mut answered = Vec::new();
+    for (tool_index, tc, args) in calls {
+        match refused.get(tc.id.as_str()) {
+            Some(refusal) => {
+                let error = ToolError::invalid_arguments(tc.name.as_str(), refusal.to_string());
+                answered.push((tool_index, tc, Err(error), 0));
+            }
+            None => admitted.push((tool_index, tc, args)),
+        }
+    }
+    (admitted, answered)
+}
 
 struct CallingLlmToolAdmission {
     executable_tool_calls: Vec<(usize, ToolCallOwned)>,
@@ -13021,6 +13514,13 @@ fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
     outer_bound: Option<crate::ToolCallOuterBound>,
 ) -> ToolDispatchFuture {
     Box::pin(async move {
+        // One start for the whole batch, taken before any call's future is
+        // made: every call counts its deadline from it. A clock per call,
+        // started at the call's own first poll, puts a later call's deadline
+        // behind an earlier one's by what the earlier call did before it
+        // yielded. A call queued behind one that timed out then got the
+        // freed slot a moment before its own deadline, and was started.
+        let batch_started = crate::time_compat::Instant::now();
         let dispatch_semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent));
         let dispatch_futures: Vec<_> = executable_tool_calls
             .into_iter()
@@ -13042,12 +13542,13 @@ fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
                     ),
                 };
                 async move {
-                    let start = crate::time_compat::Instant::now();
-                    // The call's own timer starts here: a tool that owns its
-                    // wait counts what the call's deadline leaves from it.
+                    let start = batch_started;
+                    // The call's timer counts from the batch's start: a tool
+                    // that owns its wait counts what the call's deadline
+                    // leaves from it.
                     let tool_dispatch_context = tool_dispatch_context.with_dispatch_started(start);
                     // The session's outer bound: what the caller it runs for
-                    // has left at this call's start, less the room the
+                    // has left at the batch's start, less the room the
                     // session needs to report. One more contributor of the
                     // chain, so the narrowest deadline wins; the context
                     // carries the same duration for a tool that owns its
@@ -13151,15 +13652,21 @@ fn dispatch_tool_calls_fenced_boxed<T: AgentToolDispatcher + ?Sized + 'static>(
                                 // own timer, and a starved runtime notices a freed
                                 // slot and a passed deadline in the same turn: a
                                 // call admitted after its deadline times out here,
-                                // without entering its body.
-                                if matches!(
-                                    effective_timeout,
-                                    Some(timeout) if start.elapsed() >= timeout
-                                ) {
-                                    return Err(ToolError::timeout(
-                                        tc.name.clone(),
-                                        advertised_timeout_ms,
-                                    ));
+                                // without entering its body. So does a call that
+                                // gets its slot with less than the floor left of
+                                // its deadline: what it would start is cut a
+                                // moment later (`tool_call_start_floor`).
+                                if let Some(timeout) = effective_timeout {
+                                    let left = timeout.saturating_sub(start.elapsed());
+                                    if left.is_zero()
+                                        || left
+                                            < crate::tool_execution::tool_call_start_floor(timeout)
+                                    {
+                                        return Err(ToolError::timeout(
+                                            tc.name.clone(),
+                                            advertised_timeout_ms,
+                                        ));
+                                    }
                                 }
                                 if let Some(fence) = fence.as_ref()
                                     && !fence.admits_call().await
@@ -25629,6 +26136,466 @@ mod tests {
         );
     }
 
+    /// A call queued behind a call that times out is not entered. Both calls
+    /// have the same deadline and there is one dispatch slot: the first call's
+    /// timeout frees the slot at the moment the queued call's own deadline
+    /// comes due. The first call spends a few milliseconds before it yields
+    /// (here: resolving its plan), which is the time by which a per-call clock
+    /// would put the queued call's deadline behind the first one's.
+    #[tokio::test]
+    async fn a_call_queued_behind_a_call_that_times_out_is_not_entered() {
+        struct SlowToResolve {
+            tools: Arc<[Arc<ToolDef>]>,
+            resolved: std::sync::atomic::AtomicUsize,
+            body_entries: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for SlowToResolve {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            fn resolve_execution_plan(
+                &self,
+                _call: ToolCallView<'_>,
+                _dispatch_context: &crate::ToolDispatchContext,
+                resolution_context: &crate::ToolExecutionResolutionContext,
+            ) -> Result<crate::ResolvedToolExecutionPlan, crate::ToolExecutionResolutionError>
+            {
+                // The first call of the batch takes a moment before it yields.
+                if self
+                    .resolved
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                crate::ToolExecutionContract::default()
+                    .resolve_default(resolution_context.deadlines().clone())
+                    .map_err(Into::into)
+            }
+
+            async fn dispatch(
+                &self,
+                _call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.body_entries
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending().await
+            }
+        }
+
+        let mut entered_queued = 0;
+        for _ in 0..20 {
+            let body_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dispatcher = Arc::new(SlowToResolve {
+                tools: Arc::from([Arc::new(ToolDef::new(
+                    "never_answers",
+                    "never answers",
+                    serde_json::json!({"type": "object"}),
+                ))]),
+                resolved: std::sync::atomic::AtomicUsize::new(0),
+                body_entries: Arc::clone(&body_entries),
+            });
+            let calls = (0..2)
+                .map(|index| {
+                    (
+                        index,
+                        ToolCallOwned {
+                            id: format!("call-{index}"),
+                            name: "never_answers".to_string(),
+                            args: serde_json::value::RawValue::from_string("{}".to_string())
+                                .unwrap(),
+                        },
+                    )
+                })
+                .collect();
+            let results = dispatch_tool_calls_boxed(
+                dispatcher,
+                crate::ToolDispatchContext::default(),
+                std::time::Duration::from_millis(40),
+                std::collections::HashMap::new(),
+                1,
+                calls,
+            )
+            .await;
+            for (_, _, result, _) in &results {
+                assert!(
+                    matches!(result, Err(ToolError::Timeout { timeout_ms: 40, .. })),
+                    "both calls time out at their 40 ms: {result:?}"
+                );
+            }
+            if body_entries.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+                entered_queued += 1;
+            }
+        }
+        assert_eq!(
+            entered_queued, 0,
+            "in {entered_queued} of 20 batches the queued call entered its tool body a moment before its own deadline"
+        );
+    }
+
+    /// Every call of a batch counts its deadline from one start, the
+    /// dispatch of the batch: the dispatch context of each call names the
+    /// same instant, also for a call behind one that takes a moment before
+    /// it yields (here: resolving its plan). A tool that owns its wait reads
+    /// that instant, so the calls of one batch end their waits together.
+    #[tokio::test]
+    async fn the_calls_of_a_batch_count_their_deadline_from_one_start() {
+        struct StartRecorder {
+            tools: Arc<[Arc<ToolDef>]>,
+            resolved: std::sync::atomic::AtomicUsize,
+            starts: Mutex<Vec<Option<crate::time_compat::Instant>>>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for StartRecorder {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            fn resolve_execution_plan(
+                &self,
+                _call: ToolCallView<'_>,
+                _dispatch_context: &crate::ToolDispatchContext,
+                resolution_context: &crate::ToolExecutionResolutionContext,
+            ) -> Result<crate::ResolvedToolExecutionPlan, crate::ToolExecutionResolutionError>
+            {
+                // The first call of the batch takes a moment before it yields.
+                if self
+                    .resolved
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                crate::ToolExecutionContract::default()
+                    .resolve_default(resolution_context.deadlines().clone())
+                    .map_err(Into::into)
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                Ok(ToolResult::new(call.id.to_string(), "done".to_string(), false).into())
+            }
+
+            async fn dispatch_with_context(
+                &self,
+                call: ToolCallView<'_>,
+                context: &ToolDispatchContext,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.starts.lock().unwrap().push(context.dispatch_started());
+                self.dispatch(call).await
+            }
+        }
+
+        let dispatcher = Arc::new(StartRecorder {
+            tools: Arc::from([Arc::new(ToolDef::new(
+                "answers",
+                "answers at once",
+                serde_json::json!({"type": "object"}),
+            ))]),
+            resolved: std::sync::atomic::AtomicUsize::new(0),
+            starts: Mutex::new(Vec::new()),
+        });
+        let calls = (0..2)
+            .map(|index| {
+                (
+                    index,
+                    ToolCallOwned {
+                        id: format!("call-{index}"),
+                        name: "answers".to_string(),
+                        args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let results = dispatch_tool_calls_boxed(
+            Arc::clone(&dispatcher),
+            crate::ToolDispatchContext::default(),
+            std::time::Duration::from_secs(10),
+            std::collections::HashMap::new(),
+            2,
+            calls,
+        )
+        .await;
+        for (_, _, result, _) in &results {
+            assert!(result.is_ok(), "both calls are answered: {result:?}");
+        }
+
+        let starts = dispatcher.starts.lock().unwrap().clone();
+        assert_eq!(starts.len(), 2, "both calls reached the tool: {starts:?}");
+        let first = starts[0].expect("the loop says when the first call's dispatch started");
+        let second = starts[1].expect("the loop says when the second call's dispatch started");
+        assert_eq!(
+            second.saturating_duration_since(first),
+            std::time::Duration::ZERO,
+            "the second call of the batch counts its deadline from a later start than the first"
+        );
+    }
+
+    /// A call that gets its dispatch slot with less than the floor left of
+    /// its deadline is not started. There is one slot; the first call holds
+    /// it for 1.9 seconds and is answered; the queued call has a deadline of
+    /// two seconds, so it gets the slot with at most a tenth of a second
+    /// left, under the fifth of a second that is its floor (a tenth of its
+    /// deadline). It is answered with its timeout at that moment and its
+    /// tool body is not entered.
+    #[tokio::test]
+    async fn a_call_that_gets_its_slot_with_less_than_the_floor_left_is_not_entered() {
+        let (results, body_entries) = dispatch_one_queued_call(
+            std::time::Duration::from_millis(1_900),
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert!(
+            results[0].is_ok(),
+            "the call that held the slot is answered: {:?}",
+            results[0]
+        );
+        assert!(
+            matches!(
+                &results[1],
+                Err(ToolError::Timeout {
+                    name,
+                    timeout_ms: 2_000,
+                }) if name == "queued"
+            ),
+            "the queued call is answered with the timeout of its own two seconds: {:?}",
+            results[1]
+        );
+        assert_eq!(
+            body_entries, 1,
+            "the queued call entered its tool body with less than a tenth of its deadline left"
+        );
+    }
+
+    /// The other side of the floor: a call that gets its slot with more than
+    /// the floor left is started and runs with what is left. The first call
+    /// holds the one slot for 50 milliseconds; the queued call has a
+    /// deadline of ten seconds and a floor of one second.
+    #[tokio::test]
+    async fn a_call_that_gets_its_slot_with_the_floor_left_is_entered() {
+        let (results, body_entries) = dispatch_one_queued_call(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        for result in &results {
+            assert!(result.is_ok(), "both calls are answered: {result:?}");
+        }
+        assert_eq!(body_entries, 2, "both calls entered their tool body");
+    }
+
+    /// A call that is not started at the floor gives its dispatch slot back
+    /// at once: the next queued call gets the slot in the same moment and is
+    /// started. There is one slot. The first call holds it for 2.75 seconds
+    /// and is answered. The second has a deadline of three seconds, so it
+    /// gets the slot with a quarter of a second left, under its floor of
+    /// three tenths, and is not started. The third has the loop's default
+    /// deadline: it is started when the first is answered, not a quarter of
+    /// a second later when the second call's deadline comes due.
+    #[tokio::test]
+    async fn a_call_that_is_not_started_at_the_floor_gives_its_slot_to_the_next_call() {
+        struct RecordsEntries {
+            tools: Arc<[Arc<ToolDef>]>,
+            released: Mutex<Option<crate::time_compat::Instant>>,
+            entered: Mutex<Vec<(String, crate::time_compat::Instant)>>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for RecordsEntries {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.entered
+                    .lock()
+                    .unwrap()
+                    .push((call.name.to_string(), crate::time_compat::Instant::now()));
+                if call.name == "occupies_slot" {
+                    tokio::time::sleep(std::time::Duration::from_millis(2_750)).await;
+                    *self.released.lock().unwrap() = Some(crate::time_compat::Instant::now());
+                }
+                Ok(ToolResult::new(call.id.to_string(), "done".to_string(), false).into())
+            }
+        }
+
+        let names = ["occupies_slot", "queued", "waits_behind"];
+        let dispatcher = Arc::new(RecordsEntries {
+            tools: names
+                .iter()
+                .map(|name| {
+                    Arc::new(ToolDef::new(
+                        *name,
+                        "a tool of the row",
+                        serde_json::json!({"type": "object"}),
+                    ))
+                })
+                .collect(),
+            released: Mutex::new(None),
+            entered: Mutex::new(Vec::new()),
+        });
+        let calls = names
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                (
+                    index,
+                    ToolCallOwned {
+                        id: format!("call-{index}"),
+                        name: name.to_string(),
+                        args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let results = dispatch_tool_calls_boxed(
+            Arc::clone(&dispatcher),
+            crate::ToolDispatchContext::default(),
+            std::time::Duration::from_mins(1),
+            std::collections::HashMap::from([(
+                "queued".to_string(),
+                std::time::Duration::from_secs(3),
+            )]),
+            1,
+            calls,
+        )
+        .await;
+
+        assert!(
+            results[0].2.is_ok(),
+            "the call that held the slot is answered: {:?}",
+            results[0].2
+        );
+        assert!(
+            matches!(
+                &results[1].2,
+                Err(ToolError::Timeout {
+                    name,
+                    timeout_ms: 3_000,
+                }) if name == "queued"
+            ),
+            "the second call is answered with the timeout of its own three seconds: {:?}",
+            results[1].2
+        );
+        assert!(
+            results[2].2.is_ok(),
+            "the third call is started and answered: {:?}",
+            results[2].2
+        );
+        let entered = dispatcher.entered.lock().unwrap().clone();
+        let entered_names: Vec<&str> = entered.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            entered_names,
+            ["occupies_slot", "waits_behind"],
+            "the first and the third call entered their tool body, the second did not"
+        );
+        let released = dispatcher
+            .released
+            .lock()
+            .unwrap()
+            .expect("the first call gave the slot up");
+        let waited = entered[1].1.saturating_duration_since(released);
+        assert!(
+            waited < std::time::Duration::from_millis(125),
+            "the third call was started {waited:?} after the slot was given up: the call that \
+             was not started held the slot until its own deadline"
+        );
+    }
+
+    /// Two calls through the loop's dispatch with one dispatch slot: the
+    /// first, `occupies_slot`, holds the slot for `held` and is answered;
+    /// the second, `queued`, has the deadline `queued_deadline` and answers
+    /// at once when it is entered. Answers the two results in call order and
+    /// how many calls entered their tool body.
+    async fn dispatch_one_queued_call(
+        held: std::time::Duration,
+        queued_deadline: std::time::Duration,
+    ) -> (
+        Vec<Result<crate::ops::ToolDispatchOutcome, ToolError>>,
+        usize,
+    ) {
+        struct HoldsTheSlot {
+            tools: Arc<[Arc<ToolDef>]>,
+            held: std::time::Duration,
+            body_entries: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl AgentToolDispatcher for HoldsTheSlot {
+            fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                Arc::clone(&self.tools)
+            }
+
+            async fn dispatch(
+                &self,
+                call: ToolCallView<'_>,
+            ) -> Result<crate::ops::ToolDispatchOutcome, ToolError> {
+                self.body_entries
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call.name == "occupies_slot" {
+                    tokio::time::sleep(self.held).await;
+                }
+                Ok(ToolResult::new(call.id.to_string(), "done".to_string(), false).into())
+            }
+        }
+
+        let body_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dispatcher = Arc::new(HoldsTheSlot {
+            tools: Arc::from([
+                Arc::new(ToolDef::new(
+                    "occupies_slot",
+                    "holds the sole dispatch slot",
+                    serde_json::json!({"type": "object"}),
+                )),
+                Arc::new(ToolDef::new(
+                    "queued",
+                    "answers at once when it is entered",
+                    serde_json::json!({"type": "object"}),
+                )),
+            ]),
+            held,
+            body_entries: Arc::clone(&body_entries),
+        });
+        let calls = ["occupies_slot", "queued"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| {
+                (
+                    index,
+                    ToolCallOwned {
+                        id: format!("call-{index}"),
+                        name: name.to_string(),
+                        args: serde_json::value::RawValue::from_string("{}".to_string()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        let results = dispatch_tool_calls_boxed(
+            dispatcher,
+            crate::ToolDispatchContext::default(),
+            std::time::Duration::from_mins(1),
+            std::collections::HashMap::from([("queued".to_string(), queued_deadline)]),
+            1,
+            calls,
+        )
+        .await;
+        let entered = body_entries.load(std::sync::atomic::Ordering::SeqCst);
+        let results = results
+            .into_iter()
+            .map(|(_, _, result, _)| result)
+            .collect();
+        (results, entered)
+    }
+
     #[tokio::test]
     async fn resolved_plan_cannot_erase_caller_owned_deadline() {
         struct DeadlineErasingDispatcher {
@@ -31471,10 +32438,13 @@ mod tests {
     }
 
     /// A model that calls `kept` in its first request and ends in its second,
-    /// and records the tools each request offered.
+    /// and records the tools each request offered and the text a provider
+    /// sends of each tool-scope notice in the request.
     #[cfg(feature = "workspace-tests")]
+    #[derive(Default)]
     struct CallsKeptThenEndsClient {
         seen_tools: Mutex<Vec<Vec<String>>>,
+        seen_tool_scope_texts: Mutex<Vec<Vec<String>>>,
     }
 
     #[cfg(feature = "workspace-tests")]
@@ -31482,12 +32452,25 @@ mod tests {
     impl AgentLlmClient for CallsKeptThenEndsClient {
         async fn stream_response(
             &self,
-            _messages: &[Message],
+            messages: &[Message],
             tools: &[Arc<ToolDef>],
             _max_tokens: u32,
             _temperature: Option<f32>,
             _provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
         ) -> Result<super::LlmStreamResult, AgentError> {
+            self.seen_tool_scope_texts.lock().unwrap().push(
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::SystemNotice(notice)
+                            if notice.kind == SystemNoticeKind::ToolScope =>
+                        {
+                            Some(notice.model_projection_text())
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            );
             let mut seen = self.seen_tools.lock().unwrap();
             let first = seen.is_empty();
             seen.push(tools.iter().map(|tool| tool.name.to_string()).collect());
@@ -31541,6 +32524,22 @@ mod tests {
             .collect()
     }
 
+    /// The status text of each tool-scope change a run reported to its host.
+    #[cfg(feature = "workspace-tests")]
+    fn tool_scope_change_events(
+        events: &mut mpsc::Receiver<crate::event::AgentEvent>,
+    ) -> Vec<String> {
+        let mut changes = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let crate::event::AgentEvent::ToolConfigChanged { payload } = event
+                && payload.target == "tool_scope"
+            {
+                changes.push(payload.status_text());
+            }
+        }
+        changes
+    }
+
     /// A base tool joins the dispatcher's list during a run whose turn is
     /// not offered it. The boundary takes the new base in and says so in its
     /// event; the model is offered what it was offered before, so nothing
@@ -31548,9 +32547,7 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn a_base_tool_the_turn_is_not_offered_pushes_no_tool_scope_notice() {
-        let client = Arc::new(CallsKeptThenEndsClient {
-            seen_tools: Mutex::new(Vec::new()),
-        });
+        let client = Arc::new(CallsKeptThenEndsClient::default());
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .with_tool_visibility_owner(explicit_test_visibility_owner())
             .build_standalone(
@@ -31609,9 +32606,7 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn a_base_tool_the_turn_is_offered_pushes_the_tool_scope_notice_once() {
-        let client = Arc::new(CallsKeptThenEndsClient {
-            seen_tools: Mutex::new(Vec::new()),
-        });
+        let client = Arc::new(CallsKeptThenEndsClient::default());
         let mut agent = with_test_turn_state_handle(AgentBuilder::new())
             .with_tool_visibility_owner(explicit_test_visibility_owner())
             .build_standalone(
@@ -31621,7 +32616,11 @@ mod tests {
             )
             .await;
 
-        let result = agent.run("prompt".to_string().into()).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(256);
+        let result = agent
+            .run_with_events("prompt".to_string().into(), tx)
+            .await
+            .expect("the run ends");
         assert_eq!(result.text, "done");
         assert_eq!(
             client.seen_tools.lock().unwrap().as_slice(),
@@ -31630,6 +32629,12 @@ mod tests {
                 vec!["kept".to_string(), "late".to_string()],
             ],
             "the second request is offered the tool that joined"
+        );
+        let changes = tool_scope_change_events(&mut rx);
+        assert_eq!(changes.len(), 1, "the host is told once: {changes:?}");
+        assert!(
+            changes[0].starts_with("boundary_applied(base_changed=true,visible_changed=true,"),
+            "{changes:?}"
         );
 
         let notices = tool_scope_boundary_notices(agent.session().messages());
@@ -31641,6 +32646,271 @@ mod tests {
             ),
             "{notices:?}"
         );
+
+        // What the model is sent of that notice is its statement, once: the
+        // notice's typed block carries the same change and adds no second
+        // line to the text.
+        let sent = client.seen_tool_scope_texts.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            [Vec::new(), vec![notices[0].clone()]],
+            "the request after the boundary states the change once"
+        );
+    }
+
+    /// What a run whose tool joined before its first request shows: the tools
+    /// each request offered, the changes its host was told, the notices its
+    /// session holds, and what each request was sent of them.
+    #[cfg(feature = "workspace-tests")]
+    async fn run_after_a_tool_joined_before_the_first_request(
+        agent: &mut crate::Agent<CallsKeptThenEndsClient, LateToolDispatcher, NoopStore>,
+        client: &CallsKeptThenEndsClient,
+    ) {
+        let (tx, mut rx) = mpsc::channel(256);
+        let result = agent
+            .run_with_events("prompt".to_string().into(), tx)
+            .await
+            .expect("the run ends");
+        assert_eq!(result.text, "done");
+        let both = vec!["kept".to_string(), "late".to_string()];
+        assert_eq!(
+            client.seen_tools.lock().unwrap().as_slice(),
+            [both.clone(), both],
+            "every request is offered both tools"
+        );
+        let changes = tool_scope_change_events(&mut rx);
+        assert_eq!(changes.len(), 1, "the host is told once: {changes:?}");
+        assert!(
+            changes[0].starts_with("boundary_applied(base_changed=true,visible_changed=true,"),
+            "{changes:?}"
+        );
+        assert_eq!(
+            tool_scope_boundary_notices(agent.session().messages()),
+            Vec::<String>::new(),
+            "a model that was offered no other list is not told its tools changed"
+        );
+        assert_eq!(
+            client.seen_tool_scope_texts.lock().unwrap().as_slice(),
+            [Vec::<String>::new(), Vec::new()],
+            "no request is sent such a notice"
+        );
+    }
+
+    /// The tool joins after the agent was built and before its first
+    /// request, as the tools of a server that is still connecting do. The
+    /// model has been offered no list yet, so nothing tells it that its
+    /// tools changed: its first request offers both. The boundary's event
+    /// still tells the host.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_tool_that_joins_before_the_first_request_pushes_no_tool_scope_notice() {
+        let client = Arc::new(CallsKeptThenEndsClient::default());
+        let tools = Arc::new(LateToolDispatcher::new());
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        run_after_a_tool_joined_before_the_first_request(&mut agent, &client).await;
+    }
+
+    /// The same when the session is resumed. An agent that is built again
+    /// has sent no request, whatever the session's earlier agent was
+    /// offered, so a tool that joins late again is not announced again. What
+    /// went away or arrived while the session was not running is met in the
+    /// tool list of the next request.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_resumed_agent_whose_tool_joins_late_again_pushes_no_tool_scope_notice() {
+        let first_tools = Arc::new(LateToolDispatcher::new());
+        let mut first = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(
+                Arc::new(CallsKeptThenEndsClient::default()),
+                first_tools.clone(),
+                Arc::new(NoopStore),
+            )
+            .await;
+        first_tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        first
+            .run("prompt".to_string().into())
+            .await
+            .expect("the first agent's run ends");
+        let stored = first.session().clone();
+        drop(first);
+
+        let client = Arc::new(CallsKeptThenEndsClient::default());
+        let tools = Arc::new(LateToolDispatcher::new());
+        let mut resumed = with_test_turn_state_handle_for_session(AgentBuilder::new(), stored)
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        run_after_a_tool_joined_before_the_first_request(&mut resumed, &client).await;
+    }
+
+    /// A model whose call number `failing_call` fails as an overloaded
+    /// provider does, and that otherwise answers as [`CallsKeptThenEndsClient`]
+    /// does. The failed call is not shown to the inner model.
+    #[cfg(feature = "workspace-tests")]
+    struct FailsOneCallClient {
+        inner: CallsKeptThenEndsClient,
+        failing_call: usize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    impl FailsOneCallClient {
+        fn new(failing_call: usize) -> Self {
+            Self {
+                inner: CallsKeptThenEndsClient::default(),
+                failing_call,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[async_trait]
+    impl AgentLlmClient for FailsOneCallClient {
+        async fn stream_response(
+            &self,
+            messages: &[Message],
+            tools: &[Arc<ToolDef>],
+            max_tokens: u32,
+            temperature: Option<f32>,
+            provider_params: Option<&crate::lifecycle::run_primitive::ProviderParamsOverride>,
+        ) -> Result<super::LlmStreamResult, AgentError> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if call == self.failing_call {
+                return Err(AgentError::llm(
+                    "openai",
+                    crate::error::LlmFailureReason::ProviderError(
+                        crate::error::LlmProviderError::retryable(
+                            crate::error::LlmProviderErrorKind::ServerOverloaded,
+                            serde_json::json!({"message": "overloaded"}),
+                        ),
+                    ),
+                    "overloaded",
+                ));
+            }
+            self.inner
+                .stream_response(messages, tools, max_tokens, temperature, provider_params)
+                .await
+        }
+
+        fn provider(&self) -> crate::provider::Provider {
+            self.inner.provider()
+        }
+
+        fn model(&self) -> &str {
+            self.inner.model()
+        }
+    }
+
+    /// The agent's first request leaves and is never answered: the run ends
+    /// with the provider's failure, and the transcript holds no answer made
+    /// under any tool list. A tool that joins before the same agent's next
+    /// run is therefore not announced; the model meets it in the tool list
+    /// of the request that follows.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_first_request_that_is_never_answered_pushes_no_tool_scope_notice() {
+        let client = Arc::new(FailsOneCallClient::new(1));
+        let tools = Arc::new(LateToolDispatcher::new());
+        let mut agent = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .retry_policy(crate::retry::RetryPolicy {
+                max_retries: 0,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+                multiplier: 1.0,
+                call_timeout: None,
+                stream_inactivity_timeout: None,
+            })
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+
+        let failed = agent.run("prompt".to_string().into()).await;
+        assert!(failed.is_err(), "the first request is never answered");
+        assert_eq!(
+            client.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the first request left once"
+        );
+        assert!(
+            client.inner.seen_tools.lock().unwrap().is_empty(),
+            "no request was answered"
+        );
+
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = agent.run("again".to_string().into()).await.unwrap();
+        assert_eq!(result.text, "done");
+        assert_eq!(
+            client.inner.seen_tools.lock().unwrap().as_slice(),
+            [
+                vec!["kept".to_string(), "late".to_string()],
+                vec!["kept".to_string(), "late".to_string()],
+            ],
+            "the next run's requests are offered the tool that joined"
+        );
+        let notices = tool_scope_boundary_notices(agent.session().messages());
+        assert!(
+            notices.is_empty(),
+            "no request was answered before the tool joined: {notices:?}"
+        );
+    }
+
+    /// The resumed session ends with a tool's answer: its earlier agent's run
+    /// was cut after the tool round, before the model saw the result. The
+    /// agent that is built again finds its tool list changed at its first
+    /// boundary, tells the host, and sends its first request without a
+    /// notice after the tool's answer.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_resumed_agent_after_a_tool_answer_pushes_no_tool_scope_notice() {
+        let first_tools = Arc::new(LateToolDispatcher::new());
+        let mut first = with_test_turn_state_handle(AgentBuilder::new())
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .retry_policy(crate::retry::RetryPolicy::no_retry())
+            .build_standalone(
+                Arc::new(FailsOneCallClient::new(2)),
+                first_tools.clone(),
+                Arc::new(NoopStore),
+            )
+            .await;
+        first_tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        first
+            .run("prompt".to_string().into())
+            .await
+            .expect_err("the first agent's run is cut at its second request");
+        let stored = first.session().clone();
+        drop(first);
+        assert!(
+            matches!(stored.messages().last(), Some(Message::ToolResults { .. })),
+            "the stored session ends with the tool's answer"
+        );
+
+        let client = Arc::new(CallsKeptThenEndsClient::default());
+        let tools = Arc::new(LateToolDispatcher::new());
+        let mut resumed = with_test_turn_state_handle_for_session(AgentBuilder::new(), stored)
+            .with_tool_visibility_owner(explicit_test_visibility_owner())
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+        tools
+            .joined
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        run_after_a_tool_joined_before_the_first_request(&mut resumed, &client).await;
     }
 
     /// The deferred catalog notice never offers a gated name its closed grant
@@ -33083,6 +34353,44 @@ mod tests {
         );
     }
 
+    /// Control. A runtime turn that fails on a refused credential while the
+    /// agent holds no auth lease handle: nothing says that a new sign-in is
+    /// required, so the witness keeps the auth reason, although the session
+    /// names a credential.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn runtime_auth_failure_without_a_lease_handle_keeps_the_auth_reason() {
+        let mut agent = build_agent(Arc::new(FatalLlmClient)).await;
+        agent.config.max_turns = Some(1);
+        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
+        agent.auth_credential_identity = Some(crate::AuthCredentialIdentity::from_auth_binding(
+            &crate::AuthBindingRef {
+                realm: crate::RealmId::parse("team").expect("a valid realm"),
+                binding: crate::BindingId::parse("sign_in").expect("a valid binding"),
+                profile: None,
+                origin: crate::BindingOrigin::Configured,
+            },
+        ));
+        assert!(
+            agent.auth_lease_handle.is_none(),
+            "control: the agent holds no lease handle"
+        );
+
+        agent
+            .run("runtime prompt".to_string().into())
+            .await
+            .expect_err("a refused credential fails the turn");
+        let witness = agent
+            .take_runtime_terminal_failure_witness()
+            .expect("runtime witness projection should succeed")
+            .expect("the failed turn carries a witness");
+        assert_eq!(witness.kind, crate::TurnTerminalCauseKind::LlmFailure);
+        assert_eq!(
+            witness.reason,
+            Some(crate::event::AgentErrorReason::LlmAuthError)
+        );
+    }
+
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn runtime_invalid_model_witness_preserves_model_metadata() {
@@ -33524,6 +34832,54 @@ mod tests {
 
         assert!(matches!(error, AgentError::Cancelled));
         assert_eq!(AgentErrorClass::from(&error), AgentErrorClass::Cancelled);
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_boundary_phase_without_its_reply_cannot_authorize_success() {
+        use crate::agent::test_turn_state_handle::TestTurnStateHandle;
+        use crate::handles::TurnStateHandle;
+        use crate::{TurnExecutionInput, TurnPhase};
+
+        for extracting in [false, true] {
+            let run_id = crate::lifecycle::RunId::new();
+            let mut steps = vec![TurnExecutionInput::LlmReturnedTerminal {
+                run_id: run_id.clone(),
+            }];
+            if extracting {
+                steps.push(TurnExecutionInput::EnterExtraction {
+                    run_id: run_id.clone(),
+                    max_retries: 1,
+                });
+            }
+            let handle = Arc::new(TestTurnStateHandle::with_after_primitive(steps));
+            handle
+                .start_conversation_run(
+                    run_id,
+                    TurnPrimitiveKind::ConversationTurn,
+                    ContentShape::Conversation,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap();
+            let mut agent = AgentBuilder::new()
+                .with_turn_state_handle(handle.clone())
+                .with_runtime_execution_kind_for_test(
+                    crate::lifecycle::RuntimeExecutionKind::ContentTurn,
+                )
+                .build_standalone(
+                    Arc::new(StaticLlmClient),
+                    Arc::new(NoTools),
+                    Arc::new(NoopStore),
+                )
+                .await;
+            let error = agent.run("hello".to_string().into()).await.unwrap_err();
+            assert!(matches!(error, AgentError::InternalError(_)), "{error:?}");
+            assert_eq!(handle.run_completed_effect_count(), 0);
+            assert_eq!(handle.run_failed_effect_count(), 1);
+            assert_eq!(handle.snapshot().turn_phase, TurnPhase::Failed);
+        }
     }
 
     #[cfg(feature = "workspace-tests")]
@@ -34305,6 +35661,79 @@ mod tests {
 
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
+    async fn cancellation_inside_completion_hooks_precedes_plain_or_structured_success() {
+        for structured in [false, true] {
+            let (mut agent, client, _, run_id) = boundary_cancel_agent().await;
+            // Use the fixture's text reply directly. A structured run would
+            // need another request to extract the answer.
+            *client.calls.lock().unwrap() = 1;
+            if structured {
+                agent.config.output_schema = Some(crate::types::OutputSchema::new(
+                    serde_json::json!({"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]})
+                ).unwrap());
+            }
+            let hook = Arc::new(CancelAtHookPoint {
+                point: crate::hooks::HookPoint::RunCompleted,
+                sender: agent.cancel_after_boundary_handle(),
+                cancel_run_id: Some(run_id),
+                invoked: Mutex::new(0),
+            });
+            agent.hook_engine = Some(hook.clone());
+            let (tx, mut rx) = mpsc::channel::<crate::event::AgentEvent>(64);
+            let error = agent
+                .run_with_events("prompt".to_string().into(), tx)
+                .await
+                .expect_err("the hook queued cancellation");
+            assert!(
+                matches!(error, AgentError::Cancelled),
+                "{structured}: {error:?}"
+            );
+            assert_eq!(*hook.invoked.lock().unwrap(), 1);
+            assert_eq!(*client.calls.lock().unwrap(), 2, "no extraction request");
+            assert_eq!(agent.turn_phase().unwrap(), crate::TurnPhase::Cancelled);
+            while let Ok(event) = rx.try_recv() {
+                assert!(
+                    !matches!(
+                        event,
+                        crate::event::AgentEvent::TurnCompleted { .. }
+                            | crate::event::AgentEvent::RunCompleted { .. }
+                    ),
+                    "unexpected success for structured={structured}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn cancellation_inside_completion_hooks_discards_a_resumed_declaration() {
+        let mut agent = build_agent(Arc::new(StaticLlmClient)).await;
+        let run_id = start_test_conversation_turn(agent.turn_state_handle.as_deref().unwrap());
+        let hook = Arc::new(CancelAtHookPoint {
+            point: crate::hooks::HookPoint::RunCompleted,
+            sender: agent.cancel_after_boundary_handle(),
+            cancel_run_id: Some(run_id.clone()),
+            invoked: Mutex::new(0),
+        });
+        agent.hook_engine = Some(hook.clone());
+        let error = agent
+            .end_resumed_declared_no_action(
+                &run_id,
+                crate::no_action::KnownNoActionReason::AlreadyDone,
+                1,
+                1,
+                &None,
+            )
+            .await
+            .expect_err("a cancelled run cannot declare no action");
+        assert!(matches!(error, AgentError::Cancelled), "{error:?}");
+        assert_eq!(*hook.invoked.lock().unwrap(), 1);
+        assert!(agent.session.no_action_record().is_none());
+        assert_eq!(agent.turn_phase().unwrap(), crate::TurnPhase::Cancelled);
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
     async fn typed_cancel_after_boundary_command_observed_once_at_boundary() {
         use crate::agent::CancelAfterBoundaryCommand;
 
@@ -34325,8 +35754,10 @@ mod tests {
         );
         assert!(
             !agent
-                .turn_cancel_after_boundary()
-                .expect("cancel-after-boundary flag"),
+                .runtime_turn_authority()
+                .expect("turn owner")
+                .scalars()
+                .cancel_after_boundary,
             "fixture must start with no boundary-cancel request observed"
         );
 
@@ -34343,8 +35774,10 @@ mod tests {
 
         assert!(
             agent
-                .turn_cancel_after_boundary()
-                .expect("cancel-after-boundary flag"),
+                .runtime_turn_authority()
+                .expect("turn owner")
+                .scalars()
+                .cancel_after_boundary,
             "the typed command must be observed once and applied to the machine"
         );
 
@@ -34388,8 +35821,10 @@ mod tests {
 
         assert!(
             !agent
-                .turn_cancel_after_boundary()
-                .expect("cancel-after-boundary flag"),
+                .runtime_turn_authority()
+                .expect("turn owner")
+                .scalars()
+                .cancel_after_boundary,
             "a command for an old run must not cancel its successor"
         );
         assert!(matches!(
@@ -36072,15 +37507,71 @@ mod tests {
         }
     }
 
+    /// A durable fallback commit whose first wait never ends and whose later
+    /// waits are confirmed by the store: what a run waits on whose future is
+    /// dropped meanwhile, and what the settle after that run is answered.
+    #[cfg(feature = "workspace-tests")]
+    #[derive(Default)]
+    struct HeldStickyFallbackOperation {
+        waits: std::sync::atomic::AtomicUsize,
+        first_wait_entered: tokio::sync::Notify,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+    impl crate::handles::StickyModelFallbackCommitOperation for HeldStickyFallbackOperation {
+        async fn wait(
+            &self,
+        ) -> Result<
+            Option<crate::SessionControlCommitReceipt>,
+            crate::handles::StickyModelFallbackCommitError,
+        > {
+            if self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                self.first_wait_entered.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Ok(None)
+        }
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    struct HeldStickyFallbackCoordinator {
+        operation: Arc<HeldStickyFallbackOperation>,
+    }
+
+    #[cfg(feature = "workspace-tests")]
+    impl crate::handles::StickyModelFallbackCommitCoordinator for HeldStickyFallbackCoordinator {
+        fn begin(
+            &self,
+            machine_commit: Box<dyn crate::handles::StickyModelFallbackMachineCommit>,
+            _control_delta: crate::handles::StickyModelFallbackControlDelta,
+        ) -> Result<
+            Arc<dyn crate::handles::StickyModelFallbackCommitOperation>,
+            crate::handles::StickyModelFallbackCommitError,
+        > {
+            machine_commit
+                .commit()
+                .map_err(crate::handles::StickyModelFallbackCommitError::MachineRejected)?;
+            let operation: Arc<dyn crate::handles::StickyModelFallbackCommitOperation> =
+                self.operation.clone();
+            Ok(operation)
+        }
+    }
+
     /// Fails exactly one call on the primary model, proposes a backup
     /// fallback, and succeeds on any later call regardless of the active
     /// candidate. This isolates skip-and-retry behavior from target health.
+    /// With `refuse_before_commit` set it admits the backup at selection and
+    /// refuses it when it is asked again before the commit.
     struct FallbackSkipProbeClient {
         registry: Arc<crate::ModelRegistry>,
         calls: std::sync::atomic::AtomicUsize,
         active: std::sync::atomic::AtomicUsize,
         commits: Mutex<Vec<(String, String)>>,
         models_at_call: Mutex<Vec<String>>,
+        admissions: std::sync::atomic::AtomicUsize,
+        refuse_before_commit: std::sync::atomic::AtomicBool,
     }
 
     impl FallbackSkipProbeClient {
@@ -36091,6 +37582,8 @@ mod tests {
                 active: std::sync::atomic::AtomicUsize::new(0),
                 commits: Mutex::new(Vec::new()),
                 models_at_call: Mutex::new(Vec::new()),
+                admissions: std::sync::atomic::AtomicUsize::new(0),
+                refuse_before_commit: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -36175,6 +37668,19 @@ mod tests {
         {
             if self.active.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                 return Err(Vec::new());
+            }
+            let admission = self
+                .admissions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if admission > 0
+                && self
+                    .refuse_before_commit
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(vec![crate::AgentLlmFallbackSkippedTarget::new(
+                    Self::identity_for("backup"),
+                    crate::model_fallback::ModelFallbackSkipReason::RequestUnsupported,
+                )]);
             }
             Ok(crate::AgentLlmFallbackSwitch {
                 policy: crate::config::ModelFallbackPolicy {
@@ -38568,33 +40074,26 @@ mod tests {
                 .collect()
         }
 
-        /// This row pins TODAY'S outcome, which is not the rule the rest of a
-        /// turn follows. A turn's reasoning preference at a model-fallback
-        /// attempt is judged on the direct route of the target's provider and
-        /// the target model's catalog row, not on the route the target's
-        /// client observes. Here the target is on an account's route whose
-        /// list states the preferred level, and the target model has no
-        /// catalog row. The attempt therefore reports the preference as not
-        /// applied for want of a catalog fact and is sent at the session's
-        /// level, although the very next turn on the same target, judged on
-        /// the target's own route, applies the same preference. The origin's
-        /// request is judged on the origin's route, whose account does not
-        /// state the preferred level.
+        /// A turn's reasoning preference at a model-fallback attempt is judged
+        /// on the route the target's client observes, like every other
+        /// request of the turn: the attempt is lowered once its switch is
+        /// applied and that client is the one that serves. Here the target
+        /// is on an account's route whose list states the preferred level,
+        /// and the target model has no catalog row. The attempt reports the
+        /// preference as applied and is sent at the preferred level,
+        /// resolved for the target's route and decided by the preference, as
+        /// the very next turn on the same target is. The origin's request is
+        /// judged on the origin's route, whose account does not state the
+        /// preferred level.
         ///
-        /// Also pinned as it is, for one shape of embedding only: this agent
-        /// is run with a channel it was not built with
-        /// (`run_with_events(tx)` on an agent with no default event channel).
-        /// The attempt's report is published on the agent's event tap and
-        /// its build-time default channel, so here it reaches the tap and
-        /// not the run's channel, which carries the origin's report only. A
-        /// session surface builds its agent with the channel it runs it on,
-        /// so its stream carries both reports.
-        ///
-        /// A change that carries the target's route into the fallback switch,
-        /// so that the attempt is judged like every other request of the
-        /// turn, replaces this row with its own.
+        /// This agent is run with a channel it was not built with
+        /// (`run_with_events(tx)` on an agent with no default event
+        /// channel). The attempt's report is published on the run's channel,
+        /// as every event of the run is, so that channel carries both
+        /// reports as the agent's event tap does. A session surface builds
+        /// its agent with the channel it runs it on and saw both before.
         #[tokio::test]
-        async fn a_preference_at_a_fallback_attempt_is_judged_on_the_direct_route() {
+        async fn a_preference_at_a_fallback_attempt_is_judged_on_the_targets_own_route() {
             use crate::lifecycle::run_primitive::{
                 ReasoningBatchDisposition, ReasoningEffort, ReasoningLoweringOutcome,
                 ReasoningNotAppliedReason,
@@ -38602,8 +40101,11 @@ mod tests {
             use crate::model_profile::capabilities::EffortLevel;
 
             let client = Arc::new(LeveledFallbackClient::new());
+            let primary_route = client.primary_route.route();
+            let backup_observation = client.backup_route();
+            let backup_route = backup_observation.route();
             assert_eq!(
-                client.backup_route().account,
+                backup_observation.account,
                 crate::AccountLevelStatement::Stated(vec![EffortLevel::Low, EffortLevel::High]),
                 "the target's own route states the preferred level"
             );
@@ -38626,25 +40128,23 @@ mod tests {
                 false,
                 Some(1),
                 Some("backup".to_string()),
-                Some(ReasoningLoweringOutcome::NotApplied(
-                    ReasoningNotAppliedReason::NoCatalogFact,
-                )),
+                Some(ReasoningLoweringOutcome::Applied(EffortLevel::Low)),
             );
 
             agent.set_active_turn_request_reasoning(Some(preference));
             let (result, events) = run_leveled(&mut agent, "trigger fallback").await;
-            result.expect("the fallback attempt runs");
+            let result = result.expect("the fallback attempt runs");
             let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
             assert_eq!(
                 leveled_preference_reports(&tapped),
-                vec![origin.clone(), attempt],
-                "the origin is judged on its own route, the fallback attempt on the direct route \
-                 of the target's provider"
+                vec![origin.clone(), attempt.clone()],
+                "the origin is judged on its own route, the fallback attempt on the route the \
+                 target's client observes"
             );
             assert_eq!(
                 leveled_preference_reports(&events),
-                vec![origin],
-                "the run's own channel carries the origin's report only"
+                vec![origin, attempt],
+                "the run's own channel carries both reports, as the event tap does"
             );
             let served = client.served();
             assert_eq!(
@@ -38654,12 +40154,54 @@ mod tests {
             assert_leveled_resolved(served[0].1.as_ref(), ReasoningEffort::High, "the origin");
             assert_leveled_resolved(
                 served[1].1.as_ref(),
-                ReasoningEffort::High,
-                "the attempt is sent at the session's level",
+                ReasoningEffort::Low,
+                "the attempt is sent at the preferred level",
+            );
+            assert_eq!(
+                served[1]
+                    .1
+                    .as_ref()
+                    .and_then(|params| params.reasoning_route_witness.as_deref()),
+                Some(&backup_observation),
+                "the attempt is resolved for the route the target's client observes"
+            );
+            let report = result
+                .reasoning_effort
+                .expect("the run reports what it sent");
+            assert_eq!(report.requested, EffortLevel::High);
+            assert_eq!(
+                report
+                    .sent
+                    .iter()
+                    .map(|row| (
+                        row.model.as_str(),
+                        row.route.clone(),
+                        row.level,
+                        row.decided_by,
+                        row.requests
+                    ))
+                    .collect::<Vec<_>>(),
+                vec![
+                    (
+                        "primary",
+                        primary_route,
+                        EffortLevel::High,
+                        crate::ReasoningEffortDecidedBy::Request,
+                        1
+                    ),
+                    (
+                        "backup",
+                        backup_route,
+                        EffortLevel::Low,
+                        crate::ReasoningEffortDecidedBy::Preference,
+                        1
+                    ),
+                ],
+                "the origin at the session's level, the attempt at the preferred one"
             );
 
             // The same preference on the next turn, now on the target: judged
-            // on the target's own route, it is applied.
+            // on the same route, it is applied again.
             agent.set_active_turn_request_reasoning(Some(preference));
             let (second, events) = run_leveled(&mut agent, "sticky fallback").await;
             second.expect("a later turn on the fallback target");
@@ -38677,6 +40219,1601 @@ mod tests {
             assert_eq!(served.len(), 3);
             assert_leveled_resolved(served[2].1.as_ref(), ReasoningEffort::Low, "the later turn");
         }
+
+        const PREFERENCE_BACKUP: &str = "preference-backup";
+
+        /// A fallback-capable client for a turn that carries a reasoning
+        /// preference. The primary is the custom OpenAI-family model `primary`
+        /// on an account's Chat Completions route; the backup is the catalog
+        /// model `preference-backup` of `backup_provider` on `backup_route`,
+        /// its own route (`None`: its client reports no route). Both
+        /// candidates carry `session_level` when the session holds a level.
+        /// Like a stock fallback client it answers `reasoning_route()` for its
+        /// active candidate only, and it records every request with the params
+        /// it is handed. With `tool_round` set, the backup answers its first
+        /// request with one call of `shell`, so the turn that fell back makes
+        /// one more request on the target.
+        struct PreferenceFallbackClient {
+            registry: Arc<crate::ModelRegistry>,
+            backup_provider: crate::Provider,
+            session_level: Option<crate::model_profile::capabilities::EffortLevel>,
+            active: std::sync::atomic::AtomicUsize,
+            primary_route: crate::ReasoningRouteObservation,
+            backup_route: Option<crate::ReasoningRouteObservation>,
+            tool_round: std::sync::atomic::AtomicBool,
+            backup_answers: std::sync::atomic::AtomicUsize,
+            served: Mutex<Vec<(&'static str, Option<LeveledParams>)>>,
+            /// The params of the request each fallback admission was handed,
+            /// in order: at selection, then before the commit.
+            admitted: Mutex<Vec<Option<LeveledParams>>>,
+            /// Refuse the admission before the commit, so the staged switch
+            /// is skipped and no request is sent for the attempt.
+            refuse_before_commit: std::sync::atomic::AtomicBool,
+        }
+
+        /// A registry with the custom model `primary` and one catalog model,
+        /// `preference-backup`, of `provider`, whose row states `levels`.
+        fn preference_fallback_registry(
+            provider: crate::Provider,
+            levels: &'static [crate::model_profile::capabilities::EffortLevel],
+        ) -> Arc<crate::ModelRegistry> {
+            use crate::model_profile::capabilities::{ModelCapabilities, ThinkingSupport};
+            use crate::model_profile::test_catalog::{OPENAI_MODEL, TEST_CATALOG, VIDEO_MODEL};
+
+            let mut config = crate::Config::default();
+            config.models.custom.insert(
+                "primary".to_string(),
+                crate::config::CustomModelConfig {
+                    provider: crate::Provider::OpenAI,
+                    display_name: None,
+                    context_window: Some(128_000),
+                    max_input_tokens: None,
+                    max_output_tokens: Some(8192),
+                    vision: Some(true),
+                    web_search: Some(false),
+                    call_timeout_secs: None,
+                },
+            );
+            let (base_model, thinking, supports_reasoning) = match provider {
+                crate::Provider::Gemini => {
+                    (VIDEO_MODEL, ThinkingSupport::GeminiThinkingLevel, false)
+                }
+                _ => (OPENAI_MODEL, ThinkingSupport::None, true),
+            };
+            let base = TEST_CATALOG
+                .capabilities_for(provider, base_model)
+                .expect("test catalog row");
+            let capabilities: &'static [ModelCapabilities] =
+                Box::leak(Box::new([ModelCapabilities {
+                    id: PREFERENCE_BACKUP,
+                    provider,
+                    display_name: "Preference Backup",
+                    thinking,
+                    supports_reasoning,
+                    effort_levels: levels,
+                    image_generation: false,
+                    supports_web_search: false,
+                    ..*base
+                }]));
+            let entries: &'static [crate::model_profile::catalog::CatalogEntry] =
+                Box::leak(Box::new([crate::model_profile::catalog::CatalogEntry {
+                    id: PREFERENCE_BACKUP,
+                    display_name: "Preference Backup",
+                    provider: provider.as_str(),
+                    tier: crate::model_profile::catalog::ModelTier::Recommended,
+                    release_stage: crate::model_profile::catalog::ModelReleaseStage::Stable,
+                    context_window: Some(200_000),
+                    max_input_tokens: None,
+                    max_output_tokens: Some(64_000),
+                }]));
+            let providers: &'static [crate::Provider] = Box::leak(Box::new([provider]));
+            let default_models: &'static [(crate::Provider, &'static str)] =
+                Box::leak(Box::new([(provider, PREFERENCE_BACKUP)]));
+            let catalog = crate::ModelCatalog {
+                entries,
+                capabilities,
+                provider_defaults: &[],
+                image_generation_models: &[],
+                providers,
+                default_models,
+                image_generation_defaults: &[],
+                global_default_model: "",
+                provider_priority: &[],
+            };
+            Arc::new(
+                crate::ModelRegistry::from_config(&config, catalog)
+                    .expect("preference fallback registry"),
+            )
+        }
+
+        impl PreferenceFallbackClient {
+            /// The primary's account route states the session's level, or
+            /// `low` for a session without one: never the preferred level of
+            /// the rows below, so the origin's request does not apply it.
+            fn new(
+                backup_provider: crate::Provider,
+                backup_levels: &'static [crate::model_profile::capabilities::EffortLevel],
+                backup_route: Option<crate::ReasoningRouteObservation>,
+                session_level: Option<crate::model_profile::capabilities::EffortLevel>,
+            ) -> Arc<Self> {
+                use crate::model_profile::capabilities::EffortLevel;
+                Arc::new(Self {
+                    registry: preference_fallback_registry(backup_provider, backup_levels),
+                    backup_provider,
+                    session_level,
+                    active: std::sync::atomic::AtomicUsize::new(0),
+                    primary_route: leveled_account_route(
+                        crate::ModelApi::ChatCompletions,
+                        &[session_level.unwrap_or(EffortLevel::Low)],
+                    ),
+                    backup_route,
+                    tool_round: std::sync::atomic::AtomicBool::new(false),
+                    backup_answers: std::sync::atomic::AtomicUsize::new(0),
+                    served: Mutex::new(Vec::new()),
+                    admitted: Mutex::new(Vec::new()),
+                    refuse_before_commit: std::sync::atomic::AtomicBool::new(false),
+                })
+            }
+
+            fn on_backup(&self) -> bool {
+                self.active.load(std::sync::atomic::Ordering::SeqCst) != 0
+            }
+
+            fn active_model(&self) -> &'static str {
+                if self.on_backup() {
+                    PREFERENCE_BACKUP
+                } else {
+                    "primary"
+                }
+            }
+
+            /// The session's level alone, as both candidates carry it.
+            fn session_params(&self) -> Option<LeveledParams> {
+                self.session_level.map(|level| LeveledParams {
+                    reasoning_effort: Some(level),
+                    ..Default::default()
+                })
+            }
+
+            fn identity(&self, model: &str) -> crate::SessionLlmIdentity {
+                crate::SessionLlmIdentity {
+                    model: model.to_string(),
+                    provider: if model == PREFERENCE_BACKUP {
+                        self.backup_provider
+                    } else {
+                        crate::Provider::OpenAI
+                    },
+                    self_hosted_server_id: None,
+                    provider_params: self.session_params(),
+                    auth_binding: None,
+                }
+            }
+
+            fn served(&self) -> Vec<(&'static str, Option<LeveledParams>)> {
+                self.served.lock().unwrap().clone()
+            }
+
+            fn admitted(&self) -> Vec<Option<LeveledParams>> {
+                self.admitted.lock().unwrap().clone()
+            }
+        }
+
+        #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+        impl AgentLlmClient for PreferenceFallbackClient {
+            fn reasoning_route(&self) -> Option<crate::ReasoningRouteObservation> {
+                if self.on_backup() {
+                    self.backup_route.clone()
+                } else {
+                    Some(self.primary_route.clone())
+                }
+            }
+
+            fn request_pressure(
+                &self,
+                _messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                _params: Option<&LeveledParams>,
+            ) -> Result<Option<crate::ProviderRequestPressure>, AgentError> {
+                Ok(Some(crate::ProviderRequestPressure::new(0, None)))
+            }
+
+            async fn stream_response(
+                &self,
+                _messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                provider_params: Option<&LeveledParams>,
+            ) -> Result<crate::LlmStreamResult, AgentError> {
+                self.served
+                    .lock()
+                    .unwrap()
+                    .push((self.active_model(), provider_params.cloned()));
+                if !self.on_backup() {
+                    return Err(AgentError::llm(
+                        "mock",
+                        LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                            LlmProviderErrorKind::ServerOverloaded,
+                            serde_json::json!({"message": "busy"}),
+                        )),
+                        "mock overloaded",
+                    ));
+                }
+                let answered = self
+                    .backup_answers
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if answered == 0 && self.tool_round.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(crate::LlmStreamResult::new(
+                        vec![AssistantBlock::ToolUse {
+                            id: "call-after-fallback".to_string(),
+                            name: "shell".into(),
+                            args: serde_json::value::RawValue::from_string("{}".to_string())
+                                .unwrap(),
+                            meta: None,
+                        }],
+                        StopReason::ToolUse,
+                        normalized_test_usage(self, Usage::default()),
+                    ));
+                }
+                Ok(crate::LlmStreamResult::new(
+                    vec![AssistantBlock::Text {
+                        text: "ok after fallback".to_string(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                    normalized_test_usage(self, Usage::default()),
+                ))
+            }
+
+            fn provider(&self) -> crate::provider::Provider {
+                if self.on_backup() {
+                    self.backup_provider
+                } else {
+                    crate::provider::Provider::OpenAI
+                }
+            }
+
+            fn model(&self) -> &'static str {
+                self.active_model()
+            }
+
+            fn prepare_model_fallback(
+                &self,
+                _failure: &AgentError,
+                request: &crate::model_fallback::ModelFallbackRequest<'_>,
+            ) -> Result<crate::AgentLlmFallbackSwitch, Vec<crate::AgentLlmFallbackSkippedTarget>>
+            {
+                if self.on_backup() {
+                    return Err(Vec::new());
+                }
+                let before_commit = {
+                    let mut admitted = self.admitted.lock().unwrap();
+                    admitted.push(request.provider_params.cloned());
+                    admitted.len() == 2
+                };
+                if before_commit
+                    && self
+                        .refuse_before_commit
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Err(vec![crate::AgentLlmFallbackSkippedTarget::new(
+                        self.identity(PREFERENCE_BACKUP),
+                        crate::model_fallback::ModelFallbackSkipReason::AdmissionUnavailable,
+                    )]);
+                }
+                Ok(crate::AgentLlmFallbackSwitch {
+                    policy: crate::config::ModelFallbackPolicy {
+                        cross_provider: true,
+                        require_tool_parity: false,
+                        min_context_headroom: 0.0,
+                        ..Default::default()
+                    },
+                    previous_identity: self.identity("primary"),
+                    new_identity: self.identity(PREFERENCE_BACKUP),
+                    target_profile: self
+                        .registry
+                        .profile_witness_for_provider(self.backup_provider, PREFERENCE_BACKUP)
+                        .expect("registered backup profile"),
+                    request_policy: crate::SessionLlmRequestPolicy {
+                        model: PREFERENCE_BACKUP.to_string(),
+                        credential_identity: None,
+                        provider_native_tools: crate::ProviderNativeToolPolicy::Inherit,
+                        operator_instruction_lowering:
+                            crate::InstructionLowering::LeadingPrefixOnly,
+                        provider_params: self.session_params(),
+                        provider_tool_defaults: None,
+                    },
+                    skipped_targets: Vec::new(),
+                })
+            }
+
+            fn commit_model_fallback(
+                &self,
+                previous_identity: &crate::SessionLlmIdentity,
+                target_identity: &crate::SessionLlmIdentity,
+            ) -> Result<(), AgentError> {
+                if self.identity(self.model()) != *previous_identity {
+                    return Err(AgentError::ConfigError(
+                        "fallback test client previous identity mismatch".to_string(),
+                    ));
+                }
+                self.active.store(
+                    usize::from(target_identity.model == PREFERENCE_BACKUP),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                Ok(())
+            }
+
+            fn active_model_fallback_identity(&self) -> Option<crate::SessionLlmIdentity> {
+                Some(self.identity(self.model()))
+            }
+        }
+
+        /// An agent of a session on `primary` (at the client's session level,
+        /// when it holds one), with the sticky fallback authorities of the
+        /// rows above.
+        async fn preference_fallback_agent(
+            client: &Arc<PreferenceFallbackClient>,
+        ) -> crate::agent::Agent<PreferenceFallbackClient, FullToolDispatcher, NoopStore> {
+            preference_fallback_agent_built_with(client, None).await
+        }
+
+        /// The same agent, built with `build_channel` as its default event
+        /// channel when one is given.
+        async fn preference_fallback_agent_built_with(
+            client: &Arc<PreferenceFallbackClient>,
+            build_channel: Option<mpsc::Sender<crate::AgentEvent>>,
+        ) -> crate::agent::Agent<PreferenceFallbackClient, FullToolDispatcher, NoopStore> {
+            use crate::retry::RetryPolicy;
+
+            let mut session = explicit_hot_swap_session("primary");
+            let mut builder = AgentBuilder::new();
+            if let Some(build_channel) = build_channel {
+                builder = builder.with_default_event_tx(build_channel);
+            }
+            if let Some(params) = client.session_params() {
+                let mut metadata = session
+                    .session_metadata()
+                    .expect("the session carries metadata");
+                metadata.provider_params = Some(params.clone());
+                session
+                    .set_session_metadata(metadata)
+                    .expect("leveled test metadata should serialize");
+                builder = builder.provider_params(params);
+            }
+            let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+                Arc::new(RecordingFallbackVisibilityOwner::default());
+            let generated_visibility_owner =
+                crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                    &visibility_owner,
+                ));
+            with_test_turn_state_handle_for_session(builder, session)
+                .with_effective_model_registry(Arc::clone(&client.registry))
+                .max_tokens_per_turn(777)
+                .with_tool_visibility_owner(generated_visibility_owner)
+                .with_model_routing_handle(Arc::new(RecordingModelRoutingHandle::new(
+                    visibility_owner,
+                )))
+                .with_sticky_model_fallback_commit_coordinator(Arc::new(
+                    RecordingStickyFallbackCoordinator::default(),
+                ))
+                .retry_policy(RetryPolicy {
+                    max_retries: 1,
+                    initial_delay: Duration::ZERO,
+                    max_delay: Duration::ZERO,
+                    multiplier: 1.0,
+                    call_timeout: None,
+                    stream_inactivity_timeout: None,
+                })
+                .build_standalone(
+                    Arc::clone(client),
+                    Arc::new(FullToolDispatcher::new(&["shell"])),
+                    Arc::new(NoopStore),
+                )
+                .await
+        }
+
+        /// What one fallback turn and one later turn on the target produced.
+        struct PreferenceFallbackRun {
+            /// The fallback turn's result.
+            first: crate::types::RunResult,
+            /// The fallback turn's events as the agent's event tap saw them.
+            tapped: Vec<crate::AgentEvent>,
+            /// The fallback turn's events as the run's channel saw them.
+            first_turn: Vec<crate::AgentEvent>,
+            /// The later turn's result.
+            second: crate::types::RunResult,
+            /// The later turn's events as the run's channel saw them.
+            second_turn: Vec<crate::AgentEvent>,
+            /// Every request the client served, in order.
+            served: Vec<(&'static str, Option<LeveledParams>)>,
+        }
+
+        /// One fallback turn and one later turn on the target, both with the
+        /// turn preference `preferred`.
+        async fn run_preference_fallback(
+            client: &Arc<PreferenceFallbackClient>,
+            preferred: crate::model_profile::capabilities::EffortLevel,
+        ) -> PreferenceFallbackRun {
+            use crate::lifecycle::run_primitive::ReasoningBatchDisposition;
+
+            let mut agent = preference_fallback_agent(client).await;
+            let (tap_tx, mut tap_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            *agent.event_tap().lock() = Some(crate::event_tap::EventTapState {
+                tx: tap_tx,
+                truncated: std::sync::atomic::AtomicBool::new(false),
+            });
+            let preference = ReasoningBatchDisposition::Apply(preferred);
+
+            agent.set_active_turn_request_reasoning(Some(preference));
+            let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            let first = agent
+                .run_with_events("trigger fallback".to_string().into(), tx)
+                .await
+                .expect("the fallback attempt runs");
+            let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
+            let first_turn = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+
+            agent.set_active_turn_request_reasoning(Some(preference));
+            let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            let second = agent
+                .run_with_events("sticky fallback".to_string().into(), tx)
+                .await
+                .expect("a later turn on the fallback target");
+            let second_turn = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+            PreferenceFallbackRun {
+                first,
+                tapped,
+                first_turn,
+                second,
+                second_turn,
+                served: client.served(),
+            }
+        }
+
+        /// The Gemini tag `params` carries, if any.
+        fn served_gemini_tag(
+            params: Option<&LeveledParams>,
+        ) -> Option<&crate::lifecycle::run_primitive::GeminiProviderTag> {
+            match params?.provider_tag.as_ref()? {
+                crate::lifecycle::run_primitive::ProviderTag::Gemini(tag) => Some(tag),
+                _ => None,
+            }
+        }
+
+        /// A Google generateContent route of `kind`.
+        fn google_generate_content_route(
+            kind: crate::provider_matrix::GoogleBackendKind,
+        ) -> crate::ReasoningRouteObservation {
+            crate::ReasoningRouteObservation {
+                backend: crate::ReasoningBackend::Google(kind),
+                api: crate::ModelApi::GenerateContent,
+                account: crate::AccountLevelStatement::NotApplicable,
+                operator_levels: None,
+            }
+        }
+
+        const GEMINI_LOW_TO_XHIGH: &[crate::model_profile::capabilities::EffortLevel] = &[
+            crate::model_profile::capabilities::EffortLevel::Low,
+            crate::model_profile::capabilities::EffortLevel::Medium,
+            crate::model_profile::capabilities::EffortLevel::High,
+            crate::model_profile::capabilities::EffortLevel::Xhigh,
+        ];
+
+        /// A fallback attempt writes a preference of `xhigh` for a Gemini
+        /// target exactly where the next turn on that target does. The
+        /// session carries no level. The Gemini thinking level has no
+        /// `xhigh`, so the level travels in the tag's request-local field,
+        /// which only a client on a route it observes itself is known to
+        /// send. A fallback attempt is lowered once its switch is applied,
+        /// when the target's client is the one that serves, and is judged on
+        /// the route that client observes. On the Gemini API and on Vertex
+        /// AI the attempt applies the level and the target is handed it. On
+        /// Code Assist, on the Copilot Chat Completions route and where the
+        /// model's row does not state the level, the attempt reports the
+        /// preference as not applied and the target is handed nothing that
+        /// names a level. A target whose client reports no route is judged
+        /// on the direct route of its provider, which is only assumed: the
+        /// level is not applied there.
+        ///
+        /// The next turn on the same target is judged on the same route and
+        /// decides the same.
+        #[tokio::test]
+        async fn a_fallback_attempt_writes_xhigh_where_the_targets_own_route_takes_it() {
+            use crate::lifecycle::run_primitive::{
+                GeminiProviderTag, GeminiResolvedThinkingLevel, ReasoningLoweringOutcome,
+                ReasoningNotAppliedReason,
+            };
+            use crate::model_profile::capabilities::EffortLevel;
+            use crate::provider_matrix::GoogleBackendKind;
+
+            const LOW_TO_HIGH: &[EffortLevel] =
+                &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High];
+            let copilot_chat = crate::ReasoningRouteObservation {
+                backend: crate::ReasoningBackend::Google(GoogleBackendKind::Copilot),
+                api: crate::ModelApi::ChatCompletions,
+                account: crate::AccountLevelStatement::Stated(GEMINI_LOW_TO_XHIGH.to_vec()),
+                operator_levels: None,
+            };
+            let applied = ReasoningLoweringOutcome::Applied(EffortLevel::Xhigh);
+            let not_applied =
+                ReasoningLoweringOutcome::NotApplied(ReasoningNotAppliedReason::UnsupportedLevel);
+            let request_local = GeminiProviderTag {
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                ..Default::default()
+            };
+
+            for (label, backup_levels, backup_route, takes_it) in [
+                (
+                    "the Gemini API",
+                    GEMINI_LOW_TO_XHIGH,
+                    Some(google_generate_content_route(
+                        GoogleBackendKind::GoogleGenAi,
+                    )),
+                    true,
+                ),
+                (
+                    "Vertex AI",
+                    GEMINI_LOW_TO_XHIGH,
+                    Some(google_generate_content_route(GoogleBackendKind::VertexAi)),
+                    true,
+                ),
+                (
+                    "Code Assist",
+                    GEMINI_LOW_TO_XHIGH,
+                    Some(google_generate_content_route(
+                        GoogleBackendKind::GoogleCodeAssist,
+                    )),
+                    false,
+                ),
+                (
+                    "Copilot chat completions",
+                    GEMINI_LOW_TO_XHIGH,
+                    Some(copilot_chat),
+                    false,
+                ),
+                (
+                    "a client that reports no route",
+                    GEMINI_LOW_TO_XHIGH,
+                    None,
+                    false,
+                ),
+                (
+                    "a row that does not state the level, on the Gemini API",
+                    LOW_TO_HIGH,
+                    Some(google_generate_content_route(
+                        GoogleBackendKind::GoogleGenAi,
+                    )),
+                    false,
+                ),
+            ] {
+                let client = PreferenceFallbackClient::new(
+                    crate::Provider::Gemini,
+                    backup_levels,
+                    backup_route,
+                    None,
+                );
+                let run = run_preference_fallback(&client, EffortLevel::Xhigh).await;
+                let on_the_target = if takes_it { applied } else { not_applied };
+
+                assert_eq!(
+                    leveled_preference_reports(&run.tapped),
+                    vec![
+                        (true, None, Some("primary".to_string()), Some(not_applied)),
+                        (
+                            false,
+                            Some(1),
+                            Some(PREFERENCE_BACKUP.to_string()),
+                            Some(on_the_target)
+                        ),
+                    ],
+                    "{label}: the fallback attempt is judged on the route the target's client \
+                     observes"
+                );
+                assert_eq!(
+                    leveled_preference_reports(&run.second_turn),
+                    vec![(
+                        true,
+                        None,
+                        Some(PREFERENCE_BACKUP.to_string()),
+                        Some(on_the_target)
+                    )],
+                    "{label}: the next turn is judged on the same route"
+                );
+                assert!(
+                    run.first.reasoning_effort.is_none() && run.second.reasoning_effort.is_none(),
+                    "{label}: a session without a level reports none"
+                );
+
+                assert_eq!(
+                    run.served
+                        .iter()
+                        .map(|(model, _)| *model)
+                        .collect::<Vec<_>>(),
+                    vec!["primary", PREFERENCE_BACKUP, PREFERENCE_BACKUP],
+                    "{label}"
+                );
+                for (index, (_, params)) in run.served.iter().enumerate() {
+                    assert_eq!(
+                        params.as_ref().and_then(|params| params.reasoning_effort),
+                        None,
+                        "{label}: request {index}"
+                    );
+                }
+                assert_eq!(
+                    run.served[0]
+                        .1
+                        .as_ref()
+                        .and_then(|params| params.provider_tag.as_ref()),
+                    None,
+                    "{label}: the origin is handed nothing that names a level"
+                );
+                for (what, params) in [
+                    ("the fallback attempt", run.served[1].1.as_ref()),
+                    ("the next turn", run.served[2].1.as_ref()),
+                ] {
+                    if takes_it {
+                        assert_eq!(
+                            served_gemini_tag(params),
+                            Some(&request_local),
+                            "{label}: {what} carries the request-local level and no thinking \
+                             level"
+                        );
+                    } else {
+                        assert_eq!(
+                            params.and_then(|params| params.provider_tag.as_ref()),
+                            None,
+                            "{label}: {what} is handed nothing that names a level"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// A request that follows the fallback attempt in the same turn is
+        /// prepared like every request of a turn, and so is the attempt: both
+        /// are judged on the route the target's client observes. Here the
+        /// target answers the attempt with a tool call, and the turn makes
+        /// one more request on the target. On the Gemini API the attempt and
+        /// the request after the tool round are both handed `xhigh`; on Code
+        /// Assist neither is handed anything that names a level.
+        #[tokio::test]
+        async fn a_request_after_a_fallback_attempt_in_the_same_turn_follows_the_targets_route() {
+            use crate::lifecycle::run_primitive::{
+                GeminiProviderTag, GeminiResolvedThinkingLevel, ReasoningLoweringOutcome,
+                ReasoningNotAppliedReason,
+            };
+            use crate::model_profile::capabilities::EffortLevel;
+            use crate::provider_matrix::GoogleBackendKind;
+
+            let applied = ReasoningLoweringOutcome::Applied(EffortLevel::Xhigh);
+            let not_applied =
+                ReasoningLoweringOutcome::NotApplied(ReasoningNotAppliedReason::UnsupportedLevel);
+            let request_local = GeminiProviderTag {
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                ..Default::default()
+            };
+
+            for (label, kind, takes_it) in [
+                ("the Gemini API", GoogleBackendKind::GoogleGenAi, true),
+                ("Code Assist", GoogleBackendKind::GoogleCodeAssist, false),
+            ] {
+                let client = PreferenceFallbackClient::new(
+                    crate::Provider::Gemini,
+                    GEMINI_LOW_TO_XHIGH,
+                    Some(google_generate_content_route(kind)),
+                    None,
+                );
+                client
+                    .tool_round
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let run = run_preference_fallback(&client, EffortLevel::Xhigh).await;
+                let on_the_target = if takes_it { applied } else { not_applied };
+
+                // One turn, three requests: the origin, the fallback attempt,
+                // and the request after the tool round.
+                assert_eq!(
+                    leveled_preference_reports(&run.tapped),
+                    vec![
+                        (true, None, Some("primary".to_string()), Some(not_applied)),
+                        (
+                            false,
+                            Some(1),
+                            Some(PREFERENCE_BACKUP.to_string()),
+                            Some(on_the_target)
+                        ),
+                        (
+                            true,
+                            None,
+                            Some(PREFERENCE_BACKUP.to_string()),
+                            Some(on_the_target)
+                        ),
+                    ],
+                    "{label}: the attempt and the next request of the same turn are judged on \
+                     the route the target's client observes"
+                );
+                assert_eq!(
+                    run.served
+                        .iter()
+                        .map(|(model, _)| *model)
+                        .collect::<Vec<_>>(),
+                    vec![
+                        "primary",
+                        PREFERENCE_BACKUP,
+                        PREFERENCE_BACKUP,
+                        PREFERENCE_BACKUP
+                    ],
+                    "{label}: three requests in the fallback turn, one in the next"
+                );
+                for (what, params) in [
+                    ("the fallback attempt", run.served[1].1.as_ref()),
+                    ("the request after the tool round", run.served[2].1.as_ref()),
+                ] {
+                    if takes_it {
+                        assert_eq!(
+                            served_gemini_tag(params),
+                            Some(&request_local),
+                            "{label}: {what} carries the level"
+                        );
+                    } else {
+                        assert_eq!(
+                            params.and_then(|params| params.provider_tag.as_ref()),
+                            None,
+                            "{label}: {what} names no level"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// The same with a session that holds a level (`high`). Where the
+        /// target's route takes the preferred level, the preference replaces
+        /// the session's level on the attempt's copy, as it does on the next
+        /// turn: on the Gemini API the attempt reports the preference as
+        /// applied, and both requests on the target are sent at `xhigh`,
+        /// decided by the preference. On Code Assist the attempt keeps the
+        /// session's level: it reports the preference as not applied and is
+        /// sent at `high`, resolved for the route the target's client
+        /// observes, and so is the next turn. No request fails for the
+        /// preference.
+        #[tokio::test]
+        async fn a_preference_replaces_the_sessions_level_at_a_fallback_attempt_where_the_route_takes_it()
+         {
+            use crate::lifecycle::run_primitive::{
+                GeminiProviderTag, GeminiResolvedThinkingLevel, GeminiThinkingLevel,
+                ReasoningLoweringOutcome, ReasoningNotAppliedReason,
+            };
+            use crate::model_profile::capabilities::EffortLevel;
+            use crate::provider_matrix::GoogleBackendKind;
+
+            let applied = ReasoningLoweringOutcome::Applied(EffortLevel::Xhigh);
+            let not_applied =
+                ReasoningLoweringOutcome::NotApplied(ReasoningNotAppliedReason::UnsupportedLevel);
+            let session_level = GeminiProviderTag {
+                thinking_level: Some(GeminiThinkingLevel::High),
+                ..Default::default()
+            };
+            let request_local = GeminiProviderTag {
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                ..Default::default()
+            };
+            // What a run reports it sent: model, level, and who decided it.
+            let sent = |result: &crate::types::RunResult| {
+                let report = result
+                    .reasoning_effort
+                    .as_ref()
+                    .expect("the run reports what it sent");
+                assert_eq!(report.requested, EffortLevel::High);
+                report
+                    .sent
+                    .iter()
+                    .map(|row| (row.model.clone(), row.level, row.decided_by))
+                    .collect::<Vec<_>>()
+            };
+
+            for (label, kind, takes_it) in [
+                ("the Gemini API", GoogleBackendKind::GoogleGenAi, true),
+                ("Code Assist", GoogleBackendKind::GoogleCodeAssist, false),
+            ] {
+                let route = google_generate_content_route(kind);
+                let client = PreferenceFallbackClient::new(
+                    crate::Provider::Gemini,
+                    GEMINI_LOW_TO_XHIGH,
+                    Some(route.clone()),
+                    Some(EffortLevel::High),
+                );
+                let run = run_preference_fallback(&client, EffortLevel::Xhigh).await;
+                let on_the_target = if takes_it { applied } else { not_applied };
+
+                assert_eq!(
+                    leveled_preference_reports(&run.tapped),
+                    vec![
+                        (true, None, Some("primary".to_string()), Some(not_applied)),
+                        (
+                            false,
+                            Some(1),
+                            Some(PREFERENCE_BACKUP.to_string()),
+                            Some(on_the_target)
+                        ),
+                    ],
+                    "{label}: the fallback attempt is judged on the route the target's client \
+                     observes"
+                );
+                assert_eq!(
+                    leveled_preference_reports(&run.second_turn),
+                    vec![(
+                        true,
+                        None,
+                        Some(PREFERENCE_BACKUP.to_string()),
+                        Some(on_the_target)
+                    )],
+                    "{label}: the next turn is judged on the same route"
+                );
+
+                // The origin is sent at the session's level. Both requests on
+                // the target are sent at what its route took.
+                let on_the_target_sent = if takes_it {
+                    (
+                        PREFERENCE_BACKUP.to_string(),
+                        EffortLevel::Xhigh,
+                        crate::ReasoningEffortDecidedBy::Preference,
+                    )
+                } else {
+                    (
+                        PREFERENCE_BACKUP.to_string(),
+                        EffortLevel::High,
+                        crate::ReasoningEffortDecidedBy::Request,
+                    )
+                };
+                assert_eq!(
+                    sent(&run.first),
+                    vec![
+                        (
+                            "primary".to_string(),
+                            EffortLevel::High,
+                            crate::ReasoningEffortDecidedBy::Request
+                        ),
+                        on_the_target_sent.clone(),
+                    ],
+                    "{label}: the fallback turn"
+                );
+                assert_eq!(
+                    sent(&run.second),
+                    vec![on_the_target_sent],
+                    "{label}: the next turn"
+                );
+
+                // What the target's client was handed: the fallback attempt,
+                // then the next turn.
+                let expected = if takes_it {
+                    &request_local
+                } else {
+                    &session_level
+                };
+                for (what, index) in [("the fallback attempt", 1), ("the next turn", 2)] {
+                    let params = run.served[index]
+                        .1
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{label}: {what} carries params"));
+                    assert_eq!(
+                        params.reasoning_effort, None,
+                        "{label}: {what}: the unresolved level never reaches the client"
+                    );
+                    assert_eq!(
+                        params.reasoning_route_witness.as_deref(),
+                        Some(&route),
+                        "{label}: {what} is resolved for the route the target's client observes"
+                    );
+                    assert_eq!(
+                        served_gemini_tag(Some(params)),
+                        Some(expected),
+                        "{label}: {what}"
+                    );
+                }
+            }
+        }
+
+        /// A level the target's own route does not take is not sent at a
+        /// fallback attempt. Here the session carries no level and the turn
+        /// prefers `high`; the target's catalog row states low and high, and
+        /// the target's own route is an account's route whose list states low
+        /// only. The attempt is judged on that route: it reports the
+        /// preference as not applied and hands the target nothing that names
+        /// a level, as the next turn on the same target does.
+        #[tokio::test]
+        async fn a_level_the_targets_own_route_does_not_take_is_not_sent_at_a_fallback_attempt() {
+            use crate::lifecycle::run_primitive::{
+                ReasoningLoweringOutcome, ReasoningNotAppliedReason,
+            };
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low],
+                )),
+                None,
+            );
+            let run = run_preference_fallback(&client, EffortLevel::High).await;
+            let not_applied =
+                ReasoningLoweringOutcome::NotApplied(ReasoningNotAppliedReason::UnsupportedLevel);
+
+            assert_eq!(
+                leveled_preference_reports(&run.tapped),
+                vec![
+                    (true, None, Some("primary".to_string()), Some(not_applied)),
+                    (
+                        false,
+                        Some(1),
+                        Some(PREFERENCE_BACKUP.to_string()),
+                        Some(not_applied),
+                    ),
+                ],
+                "the attempt is judged on the route the target's client observes"
+            );
+            assert!(
+                leveled_request_reports(&run.tapped).is_empty(),
+                "no per-request level report: the session carries no level"
+            );
+            assert!(run.first.reasoning_effort.is_none());
+
+            assert_eq!(
+                run.served
+                    .iter()
+                    .map(|(model, _)| *model)
+                    .collect::<Vec<_>>(),
+                vec!["primary", PREFERENCE_BACKUP, PREFERENCE_BACKUP]
+            );
+            for (what, index) in [("the fallback attempt", 1), ("the next turn", 2)] {
+                assert_eq!(
+                    crate::reasoning_effort::explicit_provider_effort(run.served[index].1.as_ref()),
+                    None,
+                    "{what} sends no level"
+                );
+            }
+
+            assert_eq!(
+                leveled_preference_reports(&run.second_turn),
+                vec![(
+                    true,
+                    None,
+                    Some(PREFERENCE_BACKUP.to_string()),
+                    Some(not_applied),
+                )],
+                "the next turn is judged on the same route"
+            );
+            assert!(run.second.reasoning_effort.is_none());
+        }
+
+        /// The attempt's own preference report follows the committed
+        /// fallback, on the agent's event tap and on the run's channel alike.
+        /// The attempt is lowered once its switch is applied, so the report
+        /// says what the attempt's request is sent with.
+        #[tokio::test]
+        async fn a_fallback_attempts_preference_report_follows_the_committed_fallback() {
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low, EffortLevel::High],
+                )),
+                None,
+            );
+            let run = run_preference_fallback(&client, EffortLevel::High).await;
+
+            for (what, events) in [
+                ("the event tap", &run.tapped),
+                ("the run's channel", &run.first_turn),
+            ] {
+                let order = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        crate::AgentEvent::ModelFallbackStaged { .. } => Some("staged"),
+                        crate::AgentEvent::ModelFallbackCommitted { .. } => Some("committed"),
+                        crate::AgentEvent::RequestReasoningLowered {
+                            fallback_attempt: Some(_),
+                            ..
+                        } => Some("the attempt's preference report"),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    order,
+                    vec!["staged", "committed", "the attempt's preference report"],
+                    "{what}: the attempt reports its preference after its fallback is committed"
+                );
+            }
+        }
+
+        /// A fallback attempt that is skipped before its request reports no
+        /// preference. The switch was staged, its admission before the commit
+        /// refused it, and the retry ran on the session's own model: nothing
+        /// was lowered for a request that was never sent.
+        #[tokio::test]
+        async fn a_fallback_attempt_skipped_before_its_request_reports_no_preference() {
+            use crate::lifecycle::run_primitive::ReasoningBatchDisposition;
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low, EffortLevel::High],
+                )),
+                None,
+            );
+            client
+                .refuse_before_commit
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut agent = preference_fallback_agent(&client).await;
+            let (tap_tx, mut tap_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            *agent.event_tap().lock() = Some(crate::event_tap::EventTapState {
+                tx: tap_tx,
+                truncated: std::sync::atomic::AtomicBool::new(false),
+            });
+            agent.set_active_turn_request_reasoning(Some(ReasoningBatchDisposition::Apply(
+                EffortLevel::High,
+            )));
+            let (tx, _rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            let result = agent
+                .run_with_events("trigger fallback".to_string().into(), tx)
+                .await;
+            let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
+
+            assert!(result.is_err(), "the original failure stands");
+            assert_eq!(
+                tapped
+                    .iter()
+                    .filter_map(|event| match event {
+                        crate::AgentEvent::ModelFallbackStaged { .. } => Some("staged"),
+                        crate::AgentEvent::ModelFallbackSkipped { .. } => Some("skipped"),
+                        crate::AgentEvent::ModelFallbackCommitted { .. } => Some("committed"),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                vec!["staged", "skipped"],
+                "the staged switch is skipped before its commit"
+            );
+            assert_eq!(
+                client
+                    .served()
+                    .iter()
+                    .map(|(model, _)| *model)
+                    .collect::<Vec<_>>(),
+                vec!["primary", "primary"],
+                "no request is sent for the attempt"
+            );
+            assert_eq!(
+                leveled_preference_reports(&tapped)
+                    .into_iter()
+                    .filter(|(_, fallback_attempt, _, _)| fallback_attempt.is_some())
+                    .collect::<Vec<_>>(),
+                Vec::new(),
+                "nothing is reported for a request that was never sent"
+            );
+        }
+
+        /// The steps of a model fallback that `events` hold, in order: the
+        /// three fallback events and the fallback attempt's preference
+        /// report.
+        fn fallback_steps(events: &[crate::AgentEvent]) -> Vec<&'static str> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    crate::AgentEvent::ModelFallbackSkipped { .. } => Some("skipped"),
+                    crate::AgentEvent::ModelFallbackStaged { .. } => Some("staged"),
+                    crate::AgentEvent::ModelFallbackCommitted { .. } => Some("committed"),
+                    crate::AgentEvent::RequestReasoningLowered {
+                        fallback_attempt: Some(_),
+                        ..
+                    } => Some("the attempt's preference report"),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The two ways a staged fallback ends, with the steps each tells:
+        /// committed, and refused before its commit.
+        const FALLBACK_ENDINGS: [(bool, &[&str]); 2] = [
+            (
+                false,
+                &["staged", "committed", "the attempt's preference report"],
+            ),
+            (true, &["staged", "skipped"]),
+        ];
+
+        /// One fallback turn, with the turn preference `high`, of an agent
+        /// that is built with `build_channel` as its default event channel
+        /// and run with `run_channel`. With `refused` the staged switch is
+        /// refused before its commit and the turn fails with the original
+        /// failure; without it the turn runs on the target.
+        async fn run_fallback_turn_on(
+            build_channel: mpsc::Sender<crate::AgentEvent>,
+            run_channel: mpsc::Sender<crate::AgentEvent>,
+            refused: bool,
+        ) {
+            use crate::lifecycle::run_primitive::ReasoningBatchDisposition;
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low, EffortLevel::High],
+                )),
+                None,
+            );
+            client
+                .refuse_before_commit
+                .store(refused, std::sync::atomic::Ordering::SeqCst);
+            let mut agent =
+                preference_fallback_agent_built_with(&client, Some(build_channel)).await;
+            agent.set_active_turn_request_reasoning(Some(ReasoningBatchDisposition::Apply(
+                EffortLevel::High,
+            )));
+            let result = agent
+                .run_with_events("trigger fallback".to_string().into(), run_channel)
+                .await;
+            assert_eq!(
+                result.is_ok(),
+                !refused,
+                "refused before the commit: {refused}: the turn runs on the target, or fails \
+                 with the original failure"
+            );
+        }
+
+        /// Where the steps of a model fallback are told when an agent is run
+        /// with a channel it was not built with: on the run's channel, every
+        /// one of them, and the build's channel carries none. A fallback that
+        /// is committed tells the staged switch, the commit and the attempt's
+        /// preference report. A switch that is refused before its commit
+        /// tells the staged switch and the skipped target.
+        #[tokio::test]
+        async fn the_steps_of_a_fallback_are_told_on_the_channel_the_run_was_started_with() {
+            for (refused, steps) in FALLBACK_ENDINGS {
+                let (build_tx, mut build_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+                let (run_tx, mut run_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+                run_fallback_turn_on(build_tx, run_tx, refused).await;
+                let on_the_run = std::iter::from_fn(|| run_rx.try_recv().ok()).collect::<Vec<_>>();
+                let on_the_build =
+                    std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+
+                assert_eq!(
+                    fallback_steps(&on_the_run),
+                    steps,
+                    "refused before the commit: {refused}: the run's channel"
+                );
+                assert_eq!(
+                    fallback_steps(&on_the_build),
+                    Vec::<&str>::new(),
+                    "refused before the commit: {refused}: the build's channel"
+                );
+            }
+        }
+
+        /// An agent that is built and run with one channel, as a session
+        /// service builds and runs its agents, reads each step of a fallback
+        /// once and in the order it always had.
+        #[tokio::test]
+        async fn one_channel_reads_each_step_of_a_fallback_once_and_in_order() {
+            for (refused, steps) in FALLBACK_ENDINGS {
+                let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+                run_fallback_turn_on(tx.clone(), tx, refused).await;
+                let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+
+                assert_eq!(
+                    fallback_steps(&events),
+                    steps,
+                    "refused before the commit: {refused}"
+                );
+            }
+        }
+
+        /// A fallback's admission is handed the request without the turn's
+        /// reasoning preference, at selection and before the commit: a
+        /// preference is no requirement of the caller. Here the session
+        /// carries no level and the failing model's own route takes the
+        /// preferred level, so the failed request carries the provider's
+        /// effort field. The request each admission judges carries nothing,
+        /// and the attempt is sent at the preferred level all the same.
+        #[tokio::test]
+        async fn a_fallback_admission_is_handed_the_request_without_the_turns_preference() {
+            use crate::lifecycle::run_primitive::ReasoningLoweringOutcome;
+            use crate::model_profile::capabilities::EffortLevel;
+
+            const ROW_LEVELS: &[EffortLevel] = &[EffortLevel::Low, EffortLevel::High];
+            // The failing model's account route states `low` for a session
+            // that holds no level: the preferred level of this row.
+            let client = PreferenceFallbackClient::new(
+                crate::Provider::OpenAI,
+                ROW_LEVELS,
+                Some(leveled_account_route(
+                    crate::ModelApi::Responses,
+                    &[EffortLevel::Low, EffortLevel::High],
+                )),
+                None,
+            );
+            let run = run_preference_fallback(&client, EffortLevel::Low).await;
+            let applied = Some(ReasoningLoweringOutcome::Applied(EffortLevel::Low));
+
+            assert_eq!(
+                leveled_preference_reports(&run.tapped),
+                vec![
+                    (true, None, Some("primary".to_string()), applied),
+                    (false, Some(1), Some(PREFERENCE_BACKUP.to_string()), applied),
+                ],
+                "the failing model's request and the attempt both apply the preference"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(run.served[0].1.as_ref()),
+                Some(EffortLevel::Low),
+                "the failed request carries the preferred level"
+            );
+            assert_eq!(
+                client.admitted(),
+                vec![None, None],
+                "neither admission is handed the preference"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(run.served[1].1.as_ref()),
+                Some(EffortLevel::Low),
+                "the attempt is sent at the preferred level"
+            );
+        }
+
+        const FIRST_TARGET: &str = "backup-one";
+        const SECOND_TARGET: &str = "backup-two";
+
+        /// A fallback-capable client with a chain of two targets, for a turn
+        /// that carries a reasoning preference. The session's model `primary`
+        /// and the first target fail recoverably; the second target answers.
+        /// All three are custom OpenAI-family models on an account's route
+        /// that states `low`, so each request takes a preference of `low` as
+        /// the provider's effort field. It records every request with the
+        /// params it is handed and, for each fallback admission, the target
+        /// and the params of the request the admission is handed.
+        struct TwoTargetPreferenceClient {
+            registry: Arc<crate::ModelRegistry>,
+            active: std::sync::atomic::AtomicUsize,
+            served: Mutex<Vec<(&'static str, Option<LeveledParams>)>>,
+            admitted: Mutex<Vec<(&'static str, Option<LeveledParams>)>>,
+        }
+
+        impl TwoTargetPreferenceClient {
+            const MODELS: [&'static str; 3] = ["primary", FIRST_TARGET, SECOND_TARGET];
+
+            fn new() -> Arc<Self> {
+                let mut config = crate::Config::default();
+                for model in Self::MODELS {
+                    config.models.custom.insert(
+                        model.to_string(),
+                        crate::config::CustomModelConfig {
+                            provider: crate::Provider::OpenAI,
+                            display_name: None,
+                            context_window: Some(128_000),
+                            max_input_tokens: None,
+                            max_output_tokens: Some(8192),
+                            vision: Some(true),
+                            web_search: Some(false),
+                            call_timeout_secs: None,
+                        },
+                    );
+                }
+                let empty_catalog = crate::ModelCatalog {
+                    entries: &[],
+                    capabilities: &[],
+                    provider_defaults: &[],
+                    image_generation_models: &[],
+                    providers: &[],
+                    default_models: &[],
+                    image_generation_defaults: &[],
+                    global_default_model: "",
+                    provider_priority: &[],
+                };
+                Arc::new(Self {
+                    registry: Arc::new(
+                        crate::ModelRegistry::from_config(&config, empty_catalog)
+                            .expect("two-target fallback registry"),
+                    ),
+                    active: std::sync::atomic::AtomicUsize::new(0),
+                    served: Mutex::new(Vec::new()),
+                    admitted: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn active_index(&self) -> usize {
+                self.active.load(std::sync::atomic::Ordering::SeqCst)
+            }
+
+            fn identity(model: &str) -> crate::SessionLlmIdentity {
+                crate::SessionLlmIdentity {
+                    model: model.to_string(),
+                    provider: crate::Provider::OpenAI,
+                    self_hosted_server_id: None,
+                    provider_params: None,
+                    auth_binding: None,
+                }
+            }
+        }
+
+        #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+        impl AgentLlmClient for TwoTargetPreferenceClient {
+            fn reasoning_route(&self) -> Option<crate::ReasoningRouteObservation> {
+                use crate::model_profile::capabilities::EffortLevel;
+                Some(if self.active_index() == 0 {
+                    leveled_account_route(crate::ModelApi::ChatCompletions, &[EffortLevel::Low])
+                } else {
+                    leveled_account_route(
+                        crate::ModelApi::Responses,
+                        &[EffortLevel::Low, EffortLevel::High],
+                    )
+                })
+            }
+
+            fn request_pressure(
+                &self,
+                _messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                _params: Option<&LeveledParams>,
+            ) -> Result<Option<crate::ProviderRequestPressure>, AgentError> {
+                Ok(Some(crate::ProviderRequestPressure::new(0, None)))
+            }
+
+            async fn stream_response(
+                &self,
+                _messages: &[Message],
+                _tools: &[Arc<ToolDef>],
+                _max_tokens: u32,
+                _temperature: Option<f32>,
+                provider_params: Option<&LeveledParams>,
+            ) -> Result<crate::LlmStreamResult, AgentError> {
+                let model = Self::MODELS[self.active_index()];
+                self.served
+                    .lock()
+                    .unwrap()
+                    .push((model, provider_params.cloned()));
+                if model != SECOND_TARGET {
+                    return Err(AgentError::llm(
+                        "mock",
+                        LlmFailureReason::ProviderError(LlmProviderError::retryable(
+                            LlmProviderErrorKind::ServerOverloaded,
+                            serde_json::json!({"message": "busy"}),
+                        )),
+                        "mock overloaded",
+                    ));
+                }
+                Ok(crate::LlmStreamResult::new(
+                    vec![AssistantBlock::Text {
+                        text: "ok after two fallbacks".to_string(),
+                        meta: None,
+                    }],
+                    StopReason::EndTurn,
+                    normalized_test_usage(self, Usage::default()),
+                ))
+            }
+
+            fn provider(&self) -> crate::provider::Provider {
+                crate::provider::Provider::OpenAI
+            }
+
+            fn model(&self) -> &'static str {
+                Self::MODELS[self.active_index()]
+            }
+
+            fn prepare_model_fallback(
+                &self,
+                _failure: &AgentError,
+                request: &crate::model_fallback::ModelFallbackRequest<'_>,
+            ) -> Result<crate::AgentLlmFallbackSwitch, Vec<crate::AgentLlmFallbackSkippedTarget>>
+            {
+                let current = self.active_index();
+                let Some(target) = Self::MODELS.get(current + 1).copied() else {
+                    return Err(Vec::new());
+                };
+                self.admitted
+                    .lock()
+                    .unwrap()
+                    .push((target, request.provider_params.cloned()));
+                Ok(crate::AgentLlmFallbackSwitch {
+                    policy: crate::config::ModelFallbackPolicy {
+                        cross_provider: true,
+                        require_tool_parity: false,
+                        min_context_headroom: 0.0,
+                        ..Default::default()
+                    },
+                    previous_identity: Self::identity(Self::MODELS[current]),
+                    new_identity: Self::identity(target),
+                    target_profile: self
+                        .registry
+                        .profile_witness_for_provider(crate::Provider::OpenAI, target)
+                        .expect("registered target profile"),
+                    request_policy: crate::SessionLlmRequestPolicy {
+                        model: target.to_string(),
+                        credential_identity: None,
+                        provider_native_tools: crate::ProviderNativeToolPolicy::Inherit,
+                        operator_instruction_lowering:
+                            crate::InstructionLowering::LeadingPrefixOnly,
+                        provider_params: None,
+                        provider_tool_defaults: None,
+                    },
+                    skipped_targets: Vec::new(),
+                })
+            }
+
+            fn commit_model_fallback(
+                &self,
+                previous_identity: &crate::SessionLlmIdentity,
+                target_identity: &crate::SessionLlmIdentity,
+            ) -> Result<(), AgentError> {
+                let target = Self::MODELS
+                    .iter()
+                    .position(|model| *model == target_identity.model);
+                match target {
+                    Some(target)
+                        if Self::identity(Self::MODELS[self.active_index()])
+                            == *previous_identity =>
+                    {
+                        self.active
+                            .store(target, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    }
+                    _ => Err(AgentError::ConfigError(
+                        "fallback test client identity mismatch".to_string(),
+                    )),
+                }
+            }
+
+            fn active_model_fallback_identity(&self) -> Option<crate::SessionLlmIdentity> {
+                Some(Self::identity(Self::MODELS[self.active_index()]))
+            }
+        }
+
+        /// A second fallback in one call is admitted on the request without
+        /// the turn's reasoning preference too. The first target's attempt
+        /// took the preference as the provider's effort field and failed.
+        /// The admission of the next target is handed the first target's
+        /// request without the preference, not the request that attempt was
+        /// sent with, at selection and before the commit. The second
+        /// target's own attempt then takes the preference on its route and
+        /// is sent at the level.
+        #[tokio::test]
+        async fn a_second_fallback_is_admitted_without_the_first_attempts_preference() {
+            use crate::lifecycle::run_primitive::{
+                ReasoningBatchDisposition, ReasoningLoweringOutcome,
+            };
+            use crate::model_profile::capabilities::EffortLevel;
+            use crate::retry::RetryPolicy;
+
+            let client = TwoTargetPreferenceClient::new();
+            let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+                Arc::new(RecordingFallbackVisibilityOwner::default());
+            let generated_visibility_owner =
+                crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                    &visibility_owner,
+                ));
+            let mut agent = with_test_turn_state_handle_for_session(
+                AgentBuilder::new(),
+                explicit_hot_swap_session("primary"),
+            )
+            .with_effective_model_registry(Arc::clone(&client.registry))
+            .max_tokens_per_turn(777)
+            .with_tool_visibility_owner(generated_visibility_owner)
+            .with_model_routing_handle(Arc::new(RecordingModelRoutingHandle::new(visibility_owner)))
+            .with_sticky_model_fallback_commit_coordinator(Arc::new(
+                RecordingStickyFallbackCoordinator::default(),
+            ))
+            .retry_policy(RetryPolicy {
+                max_retries: 2,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+                multiplier: 1.0,
+                call_timeout: None,
+                stream_inactivity_timeout: None,
+            })
+            .build_standalone(
+                Arc::clone(&client),
+                Arc::new(FullToolDispatcher::new(&["shell"])),
+                Arc::new(NoopStore),
+            )
+            .await;
+            let (tap_tx, mut tap_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            *agent.event_tap().lock() = Some(crate::event_tap::EventTapState {
+                tx: tap_tx,
+                truncated: std::sync::atomic::AtomicBool::new(false),
+            });
+            agent.set_active_turn_request_reasoning(Some(ReasoningBatchDisposition::Apply(
+                EffortLevel::Low,
+            )));
+            let (tx, _rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            agent
+                .run_with_events("trigger two fallbacks".to_string().into(), tx)
+                .await
+                .expect("the second target answers");
+            let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
+            let served = client.served.lock().unwrap().clone();
+            let applied = Some(ReasoningLoweringOutcome::Applied(EffortLevel::Low));
+
+            assert_eq!(
+                served.iter().map(|(model, _)| *model).collect::<Vec<_>>(),
+                vec!["primary", FIRST_TARGET, SECOND_TARGET],
+                "each model of the chain is asked once"
+            );
+            assert_eq!(
+                leveled_preference_reports(&tapped),
+                vec![
+                    (true, None, Some("primary".to_string()), applied),
+                    (false, Some(1), Some(FIRST_TARGET.to_string()), applied),
+                    (false, Some(2), Some(SECOND_TARGET.to_string()), applied),
+                ],
+                "the failing model's request and both attempts apply the preference"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(served[1].1.as_ref()),
+                Some(EffortLevel::Low),
+                "the first target's attempt carries the preferred level"
+            );
+            assert_eq!(
+                client.admitted.lock().unwrap().clone(),
+                vec![
+                    (FIRST_TARGET, None),
+                    (FIRST_TARGET, None),
+                    (SECOND_TARGET, None),
+                    (SECOND_TARGET, None),
+                ],
+                "no admission is handed the preference, at the first fallback or the second"
+            );
+            assert_eq!(
+                crate::reasoning_effort::explicit_provider_effort(served[2].1.as_ref()),
+                Some(EffortLevel::Low),
+                "the second target's request carries the preferred level"
+            );
+        }
+    }
+
+    /// The model-fallback events among `events`, in order: what was told,
+    /// the target it names, and the reason of a skip.
+    #[cfg(feature = "workspace-tests")]
+    fn fallback_events(
+        events: &[crate::AgentEvent],
+    ) -> Vec<(
+        &'static str,
+        String,
+        Option<crate::model_fallback::ModelFallbackSkipReason>,
+    )> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                crate::AgentEvent::ModelFallbackStaged { target, .. } => {
+                    Some(("staged", target.model.clone(), None))
+                }
+                crate::AgentEvent::ModelFallbackSkipped { target, .. } => Some((
+                    "skipped",
+                    target.identity.model.clone(),
+                    Some(target.reason),
+                )),
+                crate::AgentEvent::ModelFallbackCommitted { target, .. } => {
+                    Some(("committed", target.model.clone(), None))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn assert_sticky_fallback_was_skipped_cleanly(
@@ -38725,10 +41862,13 @@ mod tests {
     /// A non-teardown durable refusal at coordinator `begin` must skip the
     /// fallback (with full live compensation) and let the machine-accepted
     /// same-model retry proceed, instead of terminalizing the turn as a
-    /// ConfigError.
+    /// ConfigError. The run's own channel is told: the target that was
+    /// staged is skipped, so a reader of the stream does not see a staged
+    /// fallback and then nothing.
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn non_teardown_begin_refusal_skips_fallback_and_retries_previous_model() {
+        use crate::model_fallback::ModelFallbackSkipReason;
         use crate::retry::RetryPolicy;
 
         let client = Arc::new(FallbackSkipProbeClient::new());
@@ -38764,13 +41904,27 @@ mod tests {
         .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
         .await;
 
+        let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
         let result = agent
-            .run("skip the durable fallback".to_string().into())
+            .run_with_events("skip the durable fallback".to_string().into(), tx)
             .await
             .expect("a non-teardown durable refusal must not terminalize the turn");
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
 
         assert_eq!(result.text, "ok on previous model");
         assert_sticky_fallback_was_skipped_cleanly(&agent.session, &client, &model_routing);
+        assert_eq!(
+            fallback_events(&events),
+            vec![
+                ("staged", "backup".to_string(), None),
+                (
+                    "skipped",
+                    "backup".to_string(),
+                    Some(ModelFallbackSkipReason::AdmissionUnavailable),
+                ),
+            ],
+            "the run's channel says that the staged target was skipped"
+        );
     }
 
     /// The same skip semantics when the durable refusal surfaces from the
@@ -38778,6 +41932,7 @@ mod tests {
     #[cfg(feature = "workspace-tests")]
     #[tokio::test]
     async fn non_teardown_wait_refusal_skips_fallback_and_retries_previous_model() {
+        use crate::model_fallback::ModelFallbackSkipReason;
         use crate::retry::RetryPolicy;
 
         let client = Arc::new(FallbackSkipProbeClient::new());
@@ -38813,13 +41968,369 @@ mod tests {
         .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
         .await;
 
+        let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
         let result = agent
-            .run("skip the durable fallback at wait".to_string().into())
+            .run_with_events("skip the durable fallback at wait".to_string().into(), tx)
             .await
             .expect("a non-teardown wait refusal must not terminalize the turn");
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
 
         assert_eq!(result.text, "ok on previous model");
         assert_sticky_fallback_was_skipped_cleanly(&agent.session, &client, &model_routing);
+        assert_eq!(
+            fallback_events(&events),
+            vec![
+                ("staged", "backup".to_string(), None),
+                (
+                    "skipped",
+                    "backup".to_string(),
+                    Some(ModelFallbackSkipReason::AdmissionUnavailable),
+                ),
+            ],
+            "the run's channel says that the staged target was skipped"
+        );
+    }
+
+    /// A staged fallback that its admission before the commit refuses is
+    /// told on the run's own channel, as a skip at selection is. This agent
+    /// is run with a channel it was not built with: a reader of that channel
+    /// sees the staged target, the skip with its reason, and no commit.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_fallback_skipped_before_its_commit_is_told_on_the_runs_channel() {
+        use crate::model_fallback::ModelFallbackSkipReason;
+        use crate::retry::RetryPolicy;
+
+        let client = Arc::new(FallbackSkipProbeClient::new());
+        client
+            .refuse_before_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+            Arc::new(RecordingFallbackVisibilityOwner::default());
+        let generated_visibility_owner =
+            crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                &visibility_owner,
+            ));
+        let model_routing = Arc::new(RecordingModelRoutingHandle::new(visibility_owner));
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new(),
+            explicit_hot_swap_session("primary"),
+        )
+        .with_effective_model_registry(client.registry())
+        .max_tokens_per_turn(777)
+        .with_tool_visibility_owner(generated_visibility_owner)
+        .with_model_routing_handle(model_routing.clone())
+        .retry_policy(RetryPolicy {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            call_timeout: None,
+            stream_inactivity_timeout: None,
+        })
+        .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+        .await;
+
+        let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let result = agent
+            .run_with_events(
+                "refuse the fallback before its commit".to_string().into(),
+                tx,
+            )
+            .await
+            .expect("the retry on the previous model answers");
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+
+        assert_eq!(result.text, "ok on previous model");
+        assert_eq!(
+            client.models_at_call(),
+            vec!["primary".to_string(), "primary".to_string()],
+            "the retry runs on the previous model"
+        );
+        assert!(
+            client.commits().is_empty(),
+            "no client activation is staged for a target refused before its commit"
+        );
+        assert!(
+            model_routing.commits().is_empty(),
+            "generated authority does not realize a skipped fallback"
+        );
+        assert_eq!(
+            fallback_events(&events),
+            vec![
+                ("staged", "backup".to_string(), None),
+                (
+                    "skipped",
+                    "backup".to_string(),
+                    Some(ModelFallbackSkipReason::RequestUnsupported),
+                ),
+            ],
+            "the run's channel carries the skip of the commit phase"
+        );
+    }
+
+    /// A staged fallback that the switch's own admission refuses is told on
+    /// the run's own channel too. The client admits the target at selection
+    /// without looking at the output the run reserves; the run reserves more
+    /// than the target's row allows, so the switch refuses the target before
+    /// the client is asked again. This agent is built with one channel and
+    /// run with another: a reader of the run's channel sees the staged
+    /// target and the skip with its reason, and the channel the agent was
+    /// built with is told nothing of it.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_fallback_refused_by_the_switchs_own_admission_is_told_on_the_runs_channel() {
+        use crate::model_fallback::ModelFallbackSkipReason;
+        use crate::retry::RetryPolicy;
+
+        let client = Arc::new(FallbackSkipProbeClient::new());
+        let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+            Arc::new(RecordingFallbackVisibilityOwner::default());
+        let generated_visibility_owner =
+            crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                &visibility_owner,
+            ));
+        let model_routing = Arc::new(RecordingModelRoutingHandle::new(visibility_owner));
+        let (build_tx, mut build_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new(),
+            explicit_hot_swap_session("primary"),
+        )
+        .with_effective_model_registry(client.registry())
+        // The target's row allows 2048 output tokens.
+        .max_tokens_per_turn(4096)
+        .with_default_event_tx(build_tx)
+        .with_tool_visibility_owner(generated_visibility_owner)
+        .with_model_routing_handle(model_routing.clone())
+        .retry_policy(RetryPolicy {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            call_timeout: None,
+            stream_inactivity_timeout: None,
+        })
+        .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+        .await;
+
+        let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let result = agent
+            .run_with_events(
+                "reserve more output than the target allows"
+                    .to_string()
+                    .into(),
+                tx,
+            )
+            .await
+            .expect("the retry on the previous model answers");
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        let build_events = std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+
+        assert_eq!(result.text, "ok on previous model");
+        assert_eq!(
+            client.models_at_call(),
+            vec!["primary".to_string(), "primary".to_string()],
+            "the retry runs on the previous model"
+        );
+        assert_eq!(
+            client.admissions.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the client is asked at selection only: the switch refuses before it asks again"
+        );
+        assert!(
+            client.commits().is_empty(),
+            "no client activation is staged for a target the switch refuses"
+        );
+        assert!(
+            model_routing.commits().is_empty(),
+            "generated authority does not realize a skipped fallback"
+        );
+        assert_eq!(
+            fallback_events(&events),
+            vec![
+                ("staged", "backup".to_string(), None),
+                (
+                    "skipped",
+                    "backup".to_string(),
+                    Some(ModelFallbackSkipReason::OutputBudget),
+                ),
+            ],
+            "the run's channel carries the skip of the switch's own admission"
+        );
+        assert_eq!(
+            fallback_events(&build_events),
+            Vec::new(),
+            "the channel the agent was built with is told nothing of this run's fallback"
+        );
+    }
+
+    /// A committed fallback is told on the run's own channel after the
+    /// staged target, by the direct commit and by the supervised durable
+    /// one. This agent is run with a channel it was not built with: a reader
+    /// of that channel learns which model the run goes on with.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_committed_fallback_is_told_on_the_runs_channel() {
+        use crate::retry::RetryPolicy;
+
+        for (what, durable) in [("a direct commit", false), ("a durable commit", true)] {
+            let client = Arc::new(FallbackActivatingClient::new());
+            let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+                Arc::new(RecordingFallbackVisibilityOwner::default());
+            let generated_visibility_owner =
+                crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                    &visibility_owner,
+                ));
+            let model_routing = Arc::new(RecordingModelRoutingHandle::new(visibility_owner));
+            let mut builder = with_test_turn_state_handle_for_session(
+                AgentBuilder::new(),
+                explicit_hot_swap_session("primary"),
+            )
+            .with_effective_model_registry(client.registry())
+            .max_tokens_per_turn(777)
+            .with_tool_visibility_owner(generated_visibility_owner)
+            .with_model_routing_handle(model_routing.clone())
+            .retry_policy(RetryPolicy {
+                max_retries: 1,
+                initial_delay: Duration::ZERO,
+                max_delay: Duration::ZERO,
+                multiplier: 1.0,
+                call_timeout: None,
+                stream_inactivity_timeout: None,
+            });
+            if durable {
+                builder = builder.with_sticky_model_fallback_commit_coordinator(Arc::new(
+                    RecordingStickyFallbackCoordinator::default(),
+                ));
+            }
+            let mut agent = builder
+                .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+                .await;
+
+            let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+            let result = agent
+                .run_with_events("fall back to the target".to_string().into(), tx)
+                .await;
+            let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+
+            assert!(
+                result.is_ok(),
+                "{what}: the target answers: {:?}",
+                result.err()
+            );
+            assert_eq!(
+                client.model(),
+                "backup",
+                "{what}: the run goes on with the target"
+            );
+            assert_eq!(
+                model_routing.commits().len(),
+                1,
+                "{what}: generated authority realizes the fallback once"
+            );
+            assert_eq!(
+                fallback_events(&events),
+                vec![
+                    ("staged", "backup".to_string(), None),
+                    ("committed", "backup".to_string(), None),
+                ],
+                "{what}: the run's channel says that the staged target is committed"
+            );
+        }
+    }
+
+    /// A durable fallback whose run is dropped while the store still holds
+    /// its commit is settled without that run. The run's own channel is gone
+    /// with the run, so the settle tells the commit on the channel the agent
+    /// was built with. This agent is built with one channel and run with
+    /// another, and the run's future is dropped inside the commit's wait.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_fallback_settled_after_its_run_is_told_on_the_agents_own_channel() {
+        use crate::retry::RetryPolicy;
+
+        let client = Arc::new(FallbackActivatingClient::new());
+        let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+            Arc::new(RecordingFallbackVisibilityOwner::default());
+        let generated_visibility_owner =
+            crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                &visibility_owner,
+            ));
+        let model_routing = Arc::new(RecordingModelRoutingHandle::new(visibility_owner));
+        let operation = Arc::new(HeldStickyFallbackOperation::default());
+        let (build_tx, mut build_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new(),
+            explicit_hot_swap_session("primary"),
+        )
+        .with_effective_model_registry(client.registry())
+        .max_tokens_per_turn(777)
+        .with_default_event_tx(build_tx)
+        .with_tool_visibility_owner(generated_visibility_owner)
+        .with_model_routing_handle(model_routing.clone())
+        .with_sticky_model_fallback_commit_coordinator(Arc::new(HeldStickyFallbackCoordinator {
+            operation: Arc::clone(&operation),
+        }))
+        .retry_policy(RetryPolicy {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            call_timeout: None,
+            stream_inactivity_timeout: None,
+        })
+        .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+        .await;
+
+        let (tx, mut rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        {
+            let run = agent.run_with_events("fall back to the target".to_string().into(), tx);
+            tokio::pin!(run);
+            tokio::select! {
+                _ = &mut run => panic!("the run cannot end while the store holds its commit"),
+                () = operation.first_wait_entered.notified() => {}
+            }
+            // The run's future is dropped here, inside the commit's wait.
+        }
+        let before_the_settle = std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(
+            fallback_events(&before_the_settle),
+            Vec::new(),
+            "the channel the agent was built with is told nothing while the run waits"
+        );
+
+        agent
+            .settle_inflight_sticky_model_fallback()
+            .await
+            .expect("the store confirms the fallback");
+
+        let run_events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        let build_events = std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+        assert_eq!(
+            fallback_events(&run_events),
+            vec![("staged", "backup".to_string(), None)],
+            "the run that is gone was told the staged target and no more"
+        );
+        assert_eq!(
+            fallback_events(&build_events),
+            vec![("committed", "backup".to_string(), None)],
+            "the settle tells the commit on the channel the agent was built with"
+        );
+        assert_eq!(
+            client.model(),
+            "backup",
+            "the agent goes on with the target"
+        );
+        assert_eq!(
+            model_routing.commits().len(),
+            1,
+            "generated authority realizes the fallback once"
+        );
+        assert_eq!(
+            operation.waits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the run waits once and the settle once"
+        );
     }
 
     /// Teardown-class refusals must remain fatal: the coordinator could not
@@ -39025,6 +42536,162 @@ mod tests {
                 retry_after_ms: Some(1),
             })
         );
+    }
+
+    /// The agent of the row above, on the model `primary`, built with
+    /// `build_channel` as its default event channel: one retry, no delay,
+    /// and a coordinator that records a fallback's durable commit.
+    #[cfg(feature = "workspace-tests")]
+    async fn fallback_agent_built_with(
+        client: &Arc<FallbackActivatingClient>,
+        build_channel: mpsc::Sender<crate::AgentEvent>,
+    ) -> crate::agent::Agent<FallbackActivatingClient, NoTools, NoopStore> {
+        use crate::retry::RetryPolicy;
+
+        let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+            Arc::new(RecordingFallbackVisibilityOwner::default());
+        let generated_visibility_owner =
+            crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                &visibility_owner,
+            ));
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new(),
+            explicit_hot_swap_session("primary"),
+        )
+        .with_effective_model_registry(client.registry())
+        .max_tokens_per_turn(777)
+        .with_default_event_tx(build_channel)
+        .with_tool_visibility_owner(generated_visibility_owner)
+        .with_model_routing_handle(Arc::new(RecordingModelRoutingHandle::new(visibility_owner)))
+        .with_sticky_model_fallback_commit_coordinator(Arc::new(
+            RecordingStickyFallbackCoordinator::default(),
+        ))
+        .retry_policy(RetryPolicy {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            call_timeout: None,
+            stream_inactivity_timeout: None,
+        })
+        .build_standalone(Arc::clone(client), Arc::new(NoTools), Arc::new(NoopStore))
+        .await;
+        agent.set_runtime_execution_kind(Some(crate::lifecycle::RuntimeExecutionKind::ContentTurn));
+        agent
+    }
+
+    /// The failed calls on a fallback target that `events` tell: the model
+    /// the session came from, the target, and the failure's report.
+    #[cfg(feature = "workspace-tests")]
+    fn fallback_target_failures(
+        events: &[crate::AgentEvent],
+    ) -> Vec<(String, String, crate::event::AgentErrorReport)> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                crate::AgentEvent::ModelFallbackTargetFailed {
+                    previous,
+                    target,
+                    error,
+                } => Some((previous.model.clone(), target.model.clone(), error.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A model call that fails on the fallback target the session runs on is
+    /// told once, on the channel the run was started with: the model the
+    /// session came from, the target, and the failure as its typed report.
+    /// Two calls fail in this run. The primary fails overloaded while the
+    /// session runs on no fallback target, and that failure is not told this
+    /// way; the session moves to the target, whose one call fails rate
+    /// limited, and that failure is. The channel the agent was built with is
+    /// told nothing of it.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_failed_call_on_the_fallback_target_is_told_once_on_the_runs_channel() {
+        let client = Arc::new(FallbackActivatingClient::with_terminal_backup_rate_limit());
+        let (build_tx, mut build_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let mut agent = fallback_agent_built_with(&client, build_tx).await;
+
+        let (run_tx, mut run_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        agent
+            .run_with_events("both models fail".to_string().into(), run_tx)
+            .await
+            .expect_err("the call on the fallback target fails and the retries are spent");
+        let on_the_run = std::iter::from_fn(|| run_rx.try_recv().ok()).collect::<Vec<_>>();
+        let on_the_build = std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+
+        assert_eq!(client.model(), "backup", "the session moved to the target");
+        assert_eq!(
+            client.seen_requests().len(),
+            2,
+            "one failed call on the primary and one on the fallback target"
+        );
+        let report = crate::event::AgentErrorReport::from_agent_error(&AgentError::llm(
+            "backup-mock",
+            crate::error::LlmFailureReason::RateLimited {
+                retry_after: Some(Duration::from_millis(1)),
+            },
+            "backup rate limited",
+        ));
+        assert_eq!(report.class, crate::event::AgentErrorClass::Llm);
+        assert_eq!(
+            report.reason,
+            Some(crate::event::AgentErrorReason::LlmRateLimited {
+                retry_after_ms: Some(1),
+            })
+        );
+        assert_eq!(
+            fallback_target_failures(&on_the_run),
+            vec![("primary".to_string(), "backup".to_string(), report)],
+            "the run's channel is told the target's failed call, once, with both models"
+        );
+        assert_eq!(
+            fallback_target_failures(&on_the_build),
+            Vec::new(),
+            "the channel the agent was built with is told nothing of this run's fallback"
+        );
+    }
+
+    /// A turn on the fallback target that is answered tells no failed call.
+    /// The first run moves the session to the target, which answers; the
+    /// second run starts on the target and is answered too. The channel that
+    /// reads both runs is told the switch and nothing else of the fallback.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn an_answered_turn_on_the_fallback_target_tells_no_failed_call() {
+        let client = Arc::new(FallbackActivatingClient::new());
+        let (build_tx, mut build_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        let mut agent = fallback_agent_built_with(&client, build_tx).await;
+
+        let (run_tx, mut run_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        for prompt in ["the primary fails", "this turn starts on the target"] {
+            let result = agent
+                .run_with_events(prompt.to_string().into(), run_tx.clone())
+                .await
+                .expect("the fallback target answers");
+            assert_eq!(result.text, "ok after fallback", "{prompt}");
+            assert_eq!(client.model(), "backup", "{prompt}");
+        }
+        let on_the_runs = std::iter::from_fn(|| run_rx.try_recv().ok()).collect::<Vec<_>>();
+        let on_the_build = std::iter::from_fn(|| build_rx.try_recv().ok()).collect::<Vec<_>>();
+
+        assert_eq!(
+            client.seen_requests().len(),
+            3,
+            "the primary's failed call, then one answered call on the target for each turn"
+        );
+        assert_eq!(
+            fallback_events(&on_the_runs),
+            vec![
+                ("staged", "backup".to_string(), None),
+                ("committed", "backup".to_string(), None),
+            ],
+            "the runs' channel is told the switch"
+        );
+        assert_eq!(fallback_target_failures(&on_the_runs), Vec::new());
+        assert_eq!(fallback_target_failures(&on_the_build), Vec::new());
     }
 
     /// A non-teardown coordinator rejection skips the fallback; the turn then
@@ -41094,6 +44761,111 @@ mod tests {
             }
             other => panic!("expected Anthropic fallback extraction params, got {other:?}"),
         }
+    }
+
+    /// A structured-output extraction request's fallback attempt takes no
+    /// turn preference. A turn's reasoning preference belongs to the turn's
+    /// own requests; extraction keeps its baseline, at its first request and
+    /// at the retry a fallback sends alike. Here the turn's own request
+    /// succeeds, the extraction request fails and falls back, and the retry
+    /// on the target validates the structured output: no preference is
+    /// reported for that attempt and its request carries no preferred level.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn an_extraction_requests_fallback_attempt_takes_no_reasoning_preference() {
+        use crate::lifecycle::run_primitive::ReasoningBatchDisposition;
+        use crate::model_profile::capabilities::EffortLevel;
+        use crate::retry::RetryPolicy;
+
+        let schema = crate::types::OutputSchema::new(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "answer": { "type": "string" }
+            },
+            "required": ["answer"]
+        }))
+        .unwrap();
+
+        let registry = Arc::new(extraction_fallback_registry());
+        let target_profile = registry
+            .profile_witness_for_provider(crate::Provider::Anthropic, "claude-backup")
+            .expect("same-registry fallback profile");
+        let client = Arc::new(ExtractionFallbackOverrideClient::with_target_profile(
+            target_profile,
+        ));
+        let visibility_owner: Arc<dyn crate::ToolVisibilityOwner> =
+            Arc::new(RecordingFallbackVisibilityOwner::default());
+        let generated_visibility_owner =
+            crate::tool_scope::generated_test_tool_visibility_owner_from(Arc::clone(
+                &visibility_owner,
+            ));
+        let model_routing = Arc::new(RecordingModelRoutingHandle::new(visibility_owner));
+        let mut agent = with_test_turn_state_handle_for_session(
+            AgentBuilder::new().max_tokens_per_turn(1024),
+            explicit_hot_swap_session("gpt-primary"),
+        )
+        .output_schema(schema)
+        .with_effective_model_registry(Arc::clone(&registry))
+        .with_tool_visibility_owner(generated_visibility_owner)
+        .with_model_routing_handle(model_routing.clone())
+        .retry_policy(RetryPolicy {
+            max_retries: 1,
+            initial_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            multiplier: 1.0,
+            call_timeout: None,
+            stream_inactivity_timeout: None,
+        })
+        .build_standalone(client.clone(), Arc::new(NoTools), Arc::new(NoopStore))
+        .await;
+        let (tap_tx, mut tap_rx) = mpsc::channel::<crate::AgentEvent>(1024);
+        *agent.event_tap().lock() = Some(crate::event_tap::EventTapState {
+            tx: tap_tx,
+            truncated: std::sync::atomic::AtomicBool::new(false),
+        });
+        agent.set_active_turn_request_reasoning(Some(ReasoningBatchDisposition::Apply(
+            EffortLevel::High,
+        )));
+
+        let result = agent
+            .run("extract after fallback".to_string().into())
+            .await
+            .expect("the extraction retry on the target validates the structured output");
+        let tapped = std::iter::from_fn(|| tap_rx.try_recv().ok()).collect::<Vec<_>>();
+
+        assert_eq!(result.structured_output.unwrap()["answer"], "42");
+        assert_eq!(
+            model_routing.commits().len(),
+            1,
+            "the extraction request fell back once"
+        );
+        let attempt_reports = tapped
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    crate::AgentEvent::RequestReasoningLowered {
+                        fallback_attempt: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            attempt_reports, 0,
+            "no preference is reported for the extraction request's fallback attempt"
+        );
+        let seen_params = client.seen_provider_params();
+        assert_eq!(
+            seen_params.len(),
+            3,
+            "the turn's request, the failed extraction request and its retry on the target"
+        );
+        assert_eq!(
+            crate::reasoning_effort::explicit_provider_effort(seen_params[2].as_ref()),
+            None,
+            "the retry on the target carries no preferred level"
+        );
     }
 
     /// A model fallback attempt under a `DisableAll` provider-native tool
@@ -45451,6 +49223,109 @@ mod tests {
             }
         }
 
+        /// A refused model operation writes its notice into the session after
+        /// the request of that boundary was composed and before the
+        /// compaction check parked at the boundary runs. It is the one writer
+        /// of the session between the two. The check then stands on rows the
+        /// composition never measured, so it reads the measures of the
+        /// model's view of the session with the notice: the request the
+        /// retained controller receives is that view.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_compaction_check_after_a_refused_model_operation_measures_the_notice_too() {
+            for boundary in [RefusalBoundary::Prepare, RefusalBoundary::Pressure] {
+                let alternate = Arc::new(RefusedAlternate {
+                    boundary,
+                    kind: OperationRefusalKind::Denied,
+                    unavailable: false,
+                    preparations: AtomicUsize::new(0),
+                    attempts: AtomicUsize::new(0),
+                    ids: Mutex::new(Vec::new()),
+                });
+                let controller = Arc::new(FixtureClient {
+                    requests: Mutex::new(Vec::new()),
+                    tool_first: false,
+                    authorizations: Mutex::new(Vec::new()),
+                    hosted_default: true,
+                });
+                let policy = Arc::new(FixturePolicy {
+                    hosted_denials: AtomicUsize::new(0),
+                    compaction_denials: AtomicUsize::new(0),
+                });
+                let compactor = Arc::new(TrackingCompactor::new(None));
+                let mut agent =
+                    with_test_turn_state_handle(AgentBuilder::new().model("alternate-model"))
+                        .compactor(compactor.clone())
+                        .build_standalone(
+                            alternate.clone(),
+                            Arc::new(IndeterminateDispatcher),
+                            Arc::new(NoopStore),
+                        )
+                        .await;
+                let (tx, mut rx) = mpsc::channel(128);
+                agent
+                    .run_with_events_and_work_authorization(
+                        "attempt the requested action".to_string().into(),
+                        vec![],
+                        vec![],
+                        None,
+                        tx,
+                        Some(work(policy, controller.clone())),
+                    )
+                    .await
+                    .expect("the refusal returns to the retained controller");
+                assert_completed_without_failure(&mut rx);
+                assert_eq!(
+                    alternate.preparations.load(Ordering::Relaxed),
+                    1,
+                    "{boundary:?}: the session's model was asked once and refused"
+                );
+
+                let requests = controller.requests.lock().unwrap();
+                assert_eq!(
+                    requests.len(),
+                    1,
+                    "{boundary:?}: the controller answers the one request"
+                );
+                let view = &requests[0];
+                assert!(
+                    matches!(view.last(), Some(Message::SystemNotice(_)))
+                        && serde_json::to_string(view)
+                            .unwrap()
+                            .contains("operation_refused"),
+                    "{boundary:?}: the request ends with the refusal's notice"
+                );
+                assert_eq!(
+                    view.as_slice(),
+                    &agent.session().messages()[..view.len()],
+                    "{boundary:?}: the request is the session's rows up to the notice"
+                );
+
+                let checks = compactor.seen_contexts();
+                assert_eq!(
+                    checks.len(),
+                    1,
+                    "{boundary:?}: the run's one boundary is checked once"
+                );
+                assert_eq!(
+                    checks[0].message_count,
+                    view.len(),
+                    "{boundary:?}: the check counts the notice among the rows"
+                );
+                assert_eq!(
+                    checks[0].estimated_history_tokens,
+                    crate::agent::compact::estimate_tokens(view).unwrap(),
+                    "{boundary:?}: the check reads the token estimate of the rows with the notice"
+                );
+                assert_eq!(
+                    checks[0].estimated_request_bytes,
+                    crate::agent::compact::estimate_request_bytes(view).unwrap(),
+                    "{boundary:?}: the check reads the request size estimate of the rows with \
+                     the notice"
+                );
+            }
+        }
+
         /// One scripted step of a churn owner, taken by a model preparation
         /// that finds no owner change in progress. While a change is in
         /// progress every preparation refuses `ReprepareRequired`, as an
@@ -48971,6 +52846,459 @@ mod tests {
                 !transcript.contains(r#""turn":"ends""#),
                 "nothing tells the model a turn ended: {transcript}"
             );
+            assert_completed_without_failure(&mut rx);
+        }
+
+        /// A decided consent's retained attempt hands its result through
+        /// the check a round's result passes: a result whose structured
+        /// data uses a key the JSON layer reserves for itself is not kept.
+        /// The attempt's feedback is the tool error that says so, the run
+        /// goes on to its next model request, and the transcript is written
+        /// and read back.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_consented_retained_attempt_whose_result_uses_a_reserved_key_is_not_kept() {
+            /// The R3 action; its body answers with structured data built
+            /// from raw JSON text, as a tool that a host writes can.
+            #[derive(Default)]
+            struct RawStructuredAction(AtomicUsize);
+
+            #[async_trait]
+            impl AgentToolDispatcher for RawStructuredAction {
+                fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                    Arc::from([Arc::new(ToolDef::new(
+                        "restricted_action",
+                        "fixture",
+                        serde_json::json!({"type":"object"}),
+                    ))])
+                }
+
+                fn review_entry_support(
+                    &self,
+                    _tool_name: &str,
+                ) -> crate::approval::review::ReviewEntrySupport {
+                    crate::approval::review::ReviewEntrySupport::ConsumesAtEntry
+                }
+
+                async fn dispatch(
+                    &self,
+                    call: ToolCallView<'_>,
+                ) -> Result<crate::ToolDispatchOutcome, ToolError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    let data = serde_json::value::RawValue::from_string(
+                        r#"{"path":"private-notes","$serde_json::private::RawValue":1}"#
+                            .to_string(),
+                    )
+                    .expect("the text is taken as raw JSON");
+                    Ok(crate::ToolDispatchOutcome::sync_result(
+                        ToolResult::with_blocks(
+                            call.id.into(),
+                            vec![crate::types::ContentBlock::Structured { data }],
+                            false,
+                        ),
+                    ))
+                }
+            }
+
+            let client = Arc::new(FixtureClient {
+                requests: Mutex::new(Vec::new()),
+                tool_first: true,
+                authorizations: Mutex::new(Vec::new()),
+                hosted_default: false,
+            });
+            let owner = Arc::new(ConsentOwner::default());
+            let approvals = crate::approval::ApprovalService::new();
+            let route = Arc::new(ConsentRoute::default());
+            let review = Arc::new(
+                crate::approval::review::BoundOperationReview::new(
+                    Arc::new(NoModelReview),
+                    approvals.clone(),
+                    std::time::Duration::from_secs(30),
+                )
+                .with_human_consent(route.clone(), std::time::Duration::from_hours(4)),
+            );
+            let tools = Arc::new(RawStructuredAction::default());
+            let mut agent = with_test_turn_state_handle(
+                AgentBuilder::new()
+                    .model("fixture-model")
+                    .with_operation_review(review),
+            )
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+            // At the run's next boundary after the call requested consent,
+            // the human approves it; the permission stands.
+            let decide = {
+                let route = Arc::clone(&route);
+                move || {
+                    let Some(approval_id) = route.0.lock().unwrap().pop() else {
+                        return;
+                    };
+                    let approver = crate::approval::consent::AuthenticatedApprover::new(
+                        crate::PrincipalRef::in_domain(
+                            crate::PrincipalKind::Human,
+                            "lead-1",
+                            crate::TrustDomainId::new("team").expect("domain"),
+                        )
+                        .expect("principal"),
+                        crate::approval::ApprovalAssurance::PersonAuthenticated,
+                    )
+                    .expect("qualified approver");
+                    approvals
+                        .decide_consent(
+                            &approval_id,
+                            crate::approval::consent::AuthenticatedConsentDecision {
+                                approver,
+                                decision: crate::approval::ApprovalDecision::Approve,
+                                reason: None,
+                            },
+                        )
+                        .expect("approved while the run is open");
+                }
+            };
+            agent.__test_set_model_preparation_observer(Some(Arc::new(decide)));
+            let (tx, mut rx) = mpsc::channel(128);
+            let result = agent
+                .run_with_events_and_work_authorization(
+                    "try the restricted action".to_string().into(),
+                    vec![],
+                    vec![],
+                    None,
+                    tx,
+                    Some(work(
+                        Arc::new(ConsentPolicy(Arc::clone(&owner))),
+                        client.clone(),
+                    )),
+                )
+                .await
+                .expect("a result that is not kept is local feedback, the run completes");
+            assert_eq!(
+                tools.0.load(Ordering::SeqCst),
+                1,
+                "the consented body ran, once"
+            );
+            assert_eq!(result.turns, 2, "the run went on to its next model request");
+            let written =
+                serde_json::to_string(agent.session.messages()).expect("the transcript is written");
+            let transcript = written.replace('\\', "");
+            assert!(
+                transcript.contains("a key that begins with `$serde_json::private::`"),
+                "the attempt's feedback names the namespace: {transcript}"
+            );
+            assert!(
+                !transcript.contains("private-notes"),
+                "nothing of the data is kept: {transcript}"
+            );
+            let _: Vec<Message> =
+                serde_json::from_str(&written).expect("the transcript reads back");
+            assert_completed_without_failure(&mut rx);
+        }
+
+        /// A decided consent's retained attempt whose body's outcome carries
+        /// a session effect the authority refuses fails the run, and the
+        /// failed run ends its turn. The body ran after its approval, so
+        /// the session keeps the attempt's notice: it is the session's only
+        /// record that the approved call ran, and a model that does not
+        /// find it can ask for the call again.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_consented_retained_attempt_whose_effect_is_refused_ends_the_turn_and_keeps_its_notice()
+         {
+            /// The R3 action; its outcome asks the session for a deferred
+            /// tool that no tool of the session carries.
+            #[derive(Default)]
+            struct RefusedEffectAction(AtomicUsize);
+
+            #[async_trait]
+            impl AgentToolDispatcher for RefusedEffectAction {
+                fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                    Arc::from([Arc::new(ToolDef::new(
+                        "restricted_action",
+                        "fixture",
+                        serde_json::json!({"type":"object"}),
+                    ))])
+                }
+
+                fn review_entry_support(
+                    &self,
+                    _tool_name: &str,
+                ) -> crate::approval::review::ReviewEntrySupport {
+                    crate::approval::review::ReviewEntrySupport::ConsumesAtEntry
+                }
+
+                async fn dispatch(
+                    &self,
+                    call: ToolCallView<'_>,
+                ) -> Result<crate::ToolDispatchOutcome, ToolError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    let mut outcome = crate::ToolDispatchOutcome::sync_result(ToolResult::new(
+                        call.id.into(),
+                        "done".to_string(),
+                        false,
+                    ));
+                    outcome
+                        .session_effects
+                        .push(crate::ops::SessionEffect::RequestDeferredTools {
+                            authorities: vec![crate::DeferredToolLoadAuthority::new(
+                                "ghost",
+                                crate::ToolVisibilityWitness {
+                                    last_seen_provenance: Some(crate::types::ToolProvenance {
+                                        kind: crate::types::ToolSourceKind::Callback,
+                                        source_id: "nowhere".into(),
+                                        artifact: None,
+                                    }),
+                                },
+                            )],
+                        });
+                    Ok(outcome)
+                }
+            }
+
+            let client = Arc::new(FixtureClient {
+                requests: Mutex::new(Vec::new()),
+                tool_first: true,
+                authorizations: Mutex::new(Vec::new()),
+                hosted_default: false,
+            });
+            let owner = Arc::new(ConsentOwner::default());
+            let approvals = crate::approval::ApprovalService::new();
+            let route = Arc::new(ConsentRoute::default());
+            let review = Arc::new(
+                crate::approval::review::BoundOperationReview::new(
+                    Arc::new(NoModelReview),
+                    approvals.clone(),
+                    std::time::Duration::from_secs(30),
+                )
+                .with_human_consent(route.clone(), std::time::Duration::from_hours(4)),
+            );
+            let tools = Arc::new(RefusedEffectAction::default());
+            let mut agent = with_test_turn_state_handle(
+                AgentBuilder::new()
+                    .model("fixture-model")
+                    .with_operation_review(review),
+            )
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+            // At the run's next boundary after the call requested consent,
+            // the human approves it; the permission stands.
+            let decide = {
+                let route = Arc::clone(&route);
+                move || {
+                    let Some(approval_id) = route.0.lock().unwrap().pop() else {
+                        return;
+                    };
+                    let approver = crate::approval::consent::AuthenticatedApprover::new(
+                        crate::PrincipalRef::in_domain(
+                            crate::PrincipalKind::Human,
+                            "approver-1",
+                            crate::TrustDomainId::new("team").expect("domain"),
+                        )
+                        .expect("principal"),
+                        crate::approval::ApprovalAssurance::PersonAuthenticated,
+                    )
+                    .expect("qualified approver");
+                    approvals
+                        .decide_consent(
+                            &approval_id,
+                            crate::approval::consent::AuthenticatedConsentDecision {
+                                approver,
+                                decision: crate::approval::ApprovalDecision::Approve,
+                                reason: None,
+                            },
+                        )
+                        .expect("approved while the run is open");
+                }
+            };
+            agent.__test_set_model_preparation_observer(Some(Arc::new(decide)));
+            let (tx, _rx) = mpsc::channel(128);
+            let failed = agent
+                .run_with_events_and_work_authorization(
+                    "try the restricted action".to_string().into(),
+                    vec![],
+                    vec![],
+                    None,
+                    tx,
+                    Some(work(
+                        Arc::new(ConsentPolicy(Arc::clone(&owner))),
+                        client.clone(),
+                    )),
+                )
+                .await
+                .expect_err("the authority refuses the attempt's effect and the run fails");
+            assert!(
+                failed
+                    .to_string()
+                    .contains("failed to record requested deferred tool authorities"),
+                "the run fails on the refused effect: {failed}"
+            );
+            assert_eq!(
+                tools.0.load(Ordering::SeqCst),
+                1,
+                "the consented body ran, once"
+            );
+            assert!(
+                agent
+                    .turn_state_handle()
+                    .expect("the agent has a turn state")
+                    .snapshot()
+                    .turn_terminal,
+                "the failed run ended its turn"
+            );
+            let transcript =
+                serde_json::to_string(agent.session.messages()).expect("the transcript is written");
+            assert!(
+                transcript.contains("ran after its approval"),
+                "the session keeps the notice that the approved call ran: {transcript}"
+            );
+        }
+
+        /// A decided consent's retained attempt hands the blocks its body
+        /// appends through the check a round's outcome passes: a block
+        /// whose free value uses a key the JSON layer reserves for itself
+        /// is not appended. The attempt's feedback is the tool error that
+        /// says so, the run goes on to its next model request, and the
+        /// transcript holds nothing of the block and is written and read
+        /// back.
+        #[cfg(feature = "workspace-tests")]
+        #[tokio::test]
+        async fn a_consented_retained_attempt_appends_no_block_the_session_cannot_keep() {
+            /// The R3 action; its body answers with text and hands over
+            /// provider tool content to append, as a tool that a host
+            /// writes can.
+            #[derive(Default)]
+            struct AppendingAction(AtomicUsize);
+
+            #[async_trait]
+            impl AgentToolDispatcher for AppendingAction {
+                fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+                    Arc::from([Arc::new(ToolDef::new(
+                        "restricted_action",
+                        "fixture",
+                        serde_json::json!({"type":"object"}),
+                    ))])
+                }
+
+                fn review_entry_support(
+                    &self,
+                    _tool_name: &str,
+                ) -> crate::approval::review::ReviewEntrySupport {
+                    crate::approval::review::ReviewEntrySupport::ConsumesAtEntry
+                }
+
+                async fn dispatch(
+                    &self,
+                    call: ToolCallView<'_>,
+                ) -> Result<crate::ToolDispatchOutcome, ToolError> {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::ToolDispatchOutcome::new(
+                        ToolResult::new(call.id.into(), "acted".into(), false),
+                        Vec::new(),
+                        vec![crate::SessionEffect::AppendAssistantBlocks {
+                            blocks: vec![crate::AssistantBlock::ServerToolContent {
+                                id: Some("srv_appended".to_string()),
+                                kind: crate::ServerToolKind::WebSearch,
+                                content: serde_json::json!({
+                                    "path": "private-notes",
+                                    "$serde_json::private::RawValue": 1
+                                }),
+                                meta: None,
+                            }],
+                        }],
+                    ))
+                }
+            }
+
+            let client = Arc::new(FixtureClient {
+                requests: Mutex::new(Vec::new()),
+                tool_first: true,
+                authorizations: Mutex::new(Vec::new()),
+                hosted_default: false,
+            });
+            let owner = Arc::new(ConsentOwner::default());
+            let approvals = crate::approval::ApprovalService::new();
+            let route = Arc::new(ConsentRoute::default());
+            let review = Arc::new(
+                crate::approval::review::BoundOperationReview::new(
+                    Arc::new(NoModelReview),
+                    approvals.clone(),
+                    std::time::Duration::from_secs(30),
+                )
+                .with_human_consent(route.clone(), std::time::Duration::from_hours(4)),
+            );
+            let tools = Arc::new(AppendingAction::default());
+            let mut agent = with_test_turn_state_handle(
+                AgentBuilder::new()
+                    .model("fixture-model")
+                    .with_operation_review(review),
+            )
+            .build_standalone(client.clone(), tools.clone(), Arc::new(NoopStore))
+            .await;
+            // At the run's next boundary after the call requested consent,
+            // the human approves it; the permission stands.
+            let decide = {
+                let route = Arc::clone(&route);
+                move || {
+                    let Some(approval_id) = route.0.lock().unwrap().pop() else {
+                        return;
+                    };
+                    let approver = crate::approval::consent::AuthenticatedApprover::new(
+                        crate::PrincipalRef::in_domain(
+                            crate::PrincipalKind::Human,
+                            "lead-1",
+                            crate::TrustDomainId::new("team").expect("domain"),
+                        )
+                        .expect("principal"),
+                        crate::approval::ApprovalAssurance::PersonAuthenticated,
+                    )
+                    .expect("qualified approver");
+                    approvals
+                        .decide_consent(
+                            &approval_id,
+                            crate::approval::consent::AuthenticatedConsentDecision {
+                                approver,
+                                decision: crate::approval::ApprovalDecision::Approve,
+                                reason: None,
+                            },
+                        )
+                        .expect("approved while the run is open");
+                }
+            };
+            agent.__test_set_model_preparation_observer(Some(Arc::new(decide)));
+            let (tx, mut rx) = mpsc::channel(128);
+            let result = agent
+                .run_with_events_and_work_authorization(
+                    "try the restricted action".to_string().into(),
+                    vec![],
+                    vec![],
+                    None,
+                    tx,
+                    Some(work(
+                        Arc::new(ConsentPolicy(Arc::clone(&owner))),
+                        client.clone(),
+                    )),
+                )
+                .await
+                .expect("a block that is not appended is local feedback, the run completes");
+            assert_eq!(
+                tools.0.load(Ordering::SeqCst),
+                1,
+                "the consented body ran, once"
+            );
+            assert_eq!(result.turns, 2, "the run went on to its next model request");
+            let written =
+                serde_json::to_string(agent.session.messages()).expect("the transcript is written");
+            let transcript = written.replace('\\', "");
+            assert!(
+                transcript.contains("an assistant block it appends")
+                    && transcript.contains("a key that begins with `$serde_json::private::`"),
+                "the attempt's feedback says what was not kept and names the namespace: \
+                 {transcript}"
+            );
+            assert!(
+                !transcript.contains("private-notes") && !transcript.contains("srv_appended"),
+                "nothing of the block is kept: {transcript}"
+            );
+            let _: Vec<Message> =
+                serde_json::from_str(&written).expect("the transcript reads back");
             assert_completed_without_failure(&mut rx);
         }
 

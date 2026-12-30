@@ -321,6 +321,16 @@ async def test_unrecognized_boolean_leaves_remain_unknown_and_private(harness, s
     assert not any(value in json.dumps(result) for value in ("private-leaf-canary", "private-unsupported-flag"))
 
 
+async def test_cli_path_blocker_is_consistent_in_options_and_checks(harness):
+    service, local, _, cloud = harness
+    service.command = GcloudReadOnly(executable="/unused/gcloud")
+    service.command.unavailable_reason = "Unsupported CLI path."
+    result = await service.options(local.state["id"], local.build_id)
+    assert result["cli"] == {"available": False, "status": "blocked", "detail": "Unsupported CLI path."}
+    assert row(result, "cli")["detail"] == result["cli"]["detail"]
+    assert result["accounts"] == [] and cloud.calls == []
+
+
 async def test_cli_installed_after_launch_start_needs_restart_guidance(harness, tmp_path, monkeypatch):
     service, local, _, cloud = harness
     monkeypatch.setattr("launchkit.gcp_preflight.shutil.which", lambda *args, **kwargs: None)

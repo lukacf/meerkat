@@ -892,8 +892,9 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.machine_authority_changed == 'true' }}
     runs-on: ubuntu-24.04
-    # nightly.yml's limit for the same step (its machine-verify job).
-    timeout-minutes: 90
+    # nightly.yml's limit for the same step (its machine-verify job, whose
+    # comment gives the readings behind the 150 minutes).
+    timeout-minutes: 150
     env:
       RUSTC_WRAPPER: sccache
       # A dedicated runner has no Cargo lock contention, so keep xtask under
@@ -904,9 +905,10 @@ jobs:
       JAVA_TOOL_OPTIONS: -Xmx8g
       # nightly.yml's per-run TLC cap for the same sweep, for the reason it
       # gives there: the checker's default of 900 s ended the sweep's
-      # longest run early on the slower kind of hosted runner. A run that
-      # reaches the cap still fails as TLC INCOMPLETE, never as a pass.
-      TLC_RUN_CAP_SECS: "1800"
+      # longest run early on the slower kind of hosted runner, and that run
+      # then came within a tenth of 1800 s. A run that reaches the cap still
+      # fails as TLC INCOMPLETE, never as a pass.
+      TLC_RUN_CAP_SECS: "2400"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -959,7 +961,7 @@ jobs:
 
   # The lane's hand-written audits, one shard per job, as ci.yml's
   # tlc-audits job runs them: a shard needs only a JDK and the TLC jar (the
-  # audit parts never run xtask) and runs under that job's 30-minute limit.
+  # audit parts never run xtask) and runs under that job's 60-minute limit.
   # The matrix is the lane's own shard list, which the changes job reads
   # from the lane script: this workflow names no shard, and a new shard
   # needs no edit here. A run over a machine-authority change starts one
@@ -970,7 +972,7 @@ jobs:
     needs: changes
     if: ${{ needs.changes.outputs.machine_authority_changed == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -980,6 +982,12 @@ jobs:
       # the runner.
       TLC_WORKERS: "4"
       JAVA_TOOL_OPTIONS: -Xmx8g
+      # ci.yml's per-run TLC cap for the same shards, for the reason it gives
+      # there: the audits' default of 900 s is too close to the 12 to 15
+      # minutes the peer message supersede audit's largest control needs. A
+      # run that reaches the cap still fails as TLC INCOMPLETE, never as a
+      # pass.
+      TLC_RUN_CAP_SECS: "1800"
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1238,15 +1246,19 @@ jobs:
 
       # The rows take both binaries by name only; the switch fails a row
       # that would otherwise be skipped
-      # (scripts/ci-sdk-workgraph-audience-rows-selftest.mjs).
+      # (scripts/ci-sdk-workgraph-audience-rows-selftest.mjs). The suites'
+      # skill resources rows take the same rkat-rpc under a name of their own
+      # and have a switch of their own.
       - name: Python + TypeScript SDK tests
         env:
           MEERKAT_REQUIRE_WORKGRAPH_AUDIENCE_ROWS: "1"
+          MEERKAT_REQUIRE_SKILL_RESOURCES_ROWS: "1"
         run: |
           target_dir="$(./scripts/repo-cargo --print-env | sed -n 's/^CARGO_TARGET_DIR=//p')"
           [[ -n "${target_dir}" ]] || { echo "::error::the Cargo wrapper printed no target directory for the SDK suites' binaries"; exit 1; }
           export MEERKAT_WORKGRAPH_AUDIENCE_RPC="${target_dir}/debug/rkat-rpc"
           export MEERKAT_WORKGRAPH_AUDIENCE_SCENE="${target_dir}/debug/workgraph_audience_scene"
+          export MEERKAT_SKILL_RESOURCES_RPC="${MEERKAT_WORKGRAPH_AUDIENCE_RPC}"
           for binary in "${MEERKAT_WORKGRAPH_AUDIENCE_RPC}" "${MEERKAT_WORKGRAPH_AUDIENCE_SCENE}"; do
             [[ -x "${binary}" ]] || { echo "::error::the SDK suites' WorkGraph named audiences rows need ${binary}, which the build step did not leave"; exit 1; }
           done

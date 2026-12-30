@@ -8,6 +8,8 @@
 //! `auth_method` as strings until they are normalized at the provider-runtime
 //! catalog boundary.
 
+pub mod member_id;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 

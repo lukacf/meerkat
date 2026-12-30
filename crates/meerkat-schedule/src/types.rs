@@ -112,7 +112,9 @@ fn schedule_phase_to_machine(phase: SchedulePhase) -> sched_dsl::ScheduleLifecyc
     }
 }
 
-fn occurrence_phase_to_machine(phase: OccurrencePhase) -> occ_dsl::OccurrenceLifecycleState {
+pub(crate) fn occurrence_phase_to_machine(
+    phase: OccurrencePhase,
+) -> occ_dsl::OccurrenceLifecycleState {
     match phase {
         OccurrencePhase::Pending => occ_dsl::OccurrenceLifecycleState::Pending,
         OccurrencePhase::Claimed => occ_dsl::OccurrenceLifecycleState::Claimed,
@@ -815,19 +817,24 @@ pub(crate) fn validate_schedule_machine_projection(schedule: &Schedule) -> Resul
     Ok(())
 }
 
-pub(crate) fn validate_occurrence_machine_projection(
-    occurrence: &Occurrence,
-) -> Result<(), String> {
+/// Check the projections that can select, order or wake an occurrence.
+/// Used both on full recovery and when consuming a typed store's page.
+/// A warm read needs no machine replay or serialization of the target.
+pub(crate) fn validate_occurrence_index_projection(occurrence: &Occurrence) -> Result<(), String> {
+    fn same_id(expected: &str, id: &Uuid) -> bool {
+        let mut buffer = Uuid::encode_buffer();
+        let actual: &str = id.as_hyphenated().encode_lower(&mut buffer);
+        expected == actual
+    }
     let machine = &occurrence.machine_state;
-    validate_occurrence_machine_recovery(machine)?;
     if occurrence_phase_to_machine(occurrence.phase) != machine.lifecycle_phase {
         return Err(format!(
             "occurrence {} phase projection does not match machine_state",
             occurrence.occurrence_id
         ));
     }
-    if machine.occurrence_id.0 != occurrence.occurrence_id.0.to_string()
-        || machine.schedule_id.0 != occurrence.schedule_id.0.to_string()
+    if !same_id(&machine.occurrence_id.0, &occurrence.occurrence_id.0)
+        || !same_id(&machine.schedule_id.0, &occurrence.schedule_id.0)
     {
         return Err(format!(
             "occurrence {} identity projection does not match machine_state",
@@ -842,6 +849,29 @@ pub(crate) fn validate_occurrence_machine_projection(
             occurrence.occurrence_id
         ));
     }
+    if datetime_to_machine_millis(occurrence.due_at_utc, "due_at_utc")? != machine.due_at_utc_ms {
+        return Err(format!(
+            "occurrence {} due time projection does not match machine_state",
+            occurrence.occurrence_id
+        ));
+    }
+    if optional_datetime_to_machine_millis(occurrence.lease_expires_at_utc, "lease_expires_at_utc")?
+        != machine.lease_expires_at_utc_ms
+    {
+        return Err(format!(
+            "occurrence {} claim projection does not match machine_state",
+            occurrence.occurrence_id
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_occurrence_machine_projection(
+    occurrence: &Occurrence,
+) -> Result<(), String> {
+    let machine = &occurrence.machine_state;
+    validate_occurrence_machine_recovery(machine)?;
+    validate_occurrence_index_projection(occurrence)?;
     if trigger_stable_key(&occurrence.trigger_snapshot)? != machine.trigger_key.0
         || occurrence.target_snapshot.stable_key()? != machine.target_binding_key.0
         || optional_session_id_to_machine(target_materialized_session_id(
@@ -868,12 +898,6 @@ pub(crate) fn validate_occurrence_machine_projection(
             occurrence.occurrence_id
         ));
     }
-    if datetime_to_machine_millis(occurrence.due_at_utc, "due_at_utc")? != machine.due_at_utc_ms {
-        return Err(format!(
-            "occurrence {} due time projection does not match machine_state",
-            occurrence.occurrence_id
-        ));
-    }
     let misfire_deadline = occurrence
         .misfire_policy
         .misfire_deadline_utc(occurrence.due_at_utc)
@@ -892,10 +916,6 @@ pub(crate) fn validate_occurrence_machine_projection(
         ));
     }
     if occurrence.claimed_by.as_deref() != machine.claimed_by.as_ref().map(|owner| owner.0.as_str())
-        || optional_datetime_to_machine_millis(
-            occurrence.lease_expires_at_utc,
-            "lease_expires_at_utc",
-        )? != machine.lease_expires_at_utc_ms
         || optional_datetime_to_machine_millis(occurrence.claimed_at_utc, "claimed_at_utc")?
             != machine.claimed_at_utc_ms
         || occurrence
@@ -1190,6 +1210,57 @@ pub enum OccurrencePhase {
     DeliveryFailed,
 }
 
+/// Which time column belongs in the active-work index. This is only a wakeup
+/// hint. Claim, reclaim and misfire still require the generated ClassifyDue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OccurrenceActionClock {
+    Due,
+    LeaseExpiry,
+}
+
+impl OccurrenceActionClock {
+    fn project(phase: occ_dsl::OccurrenceLifecycleState) -> Option<Self> {
+        if phase.is_declared_terminal() {
+            None
+        } else if phase.is_live_claim_phase() {
+            Some(Self::LeaseExpiry)
+        } else {
+            Some(Self::Due)
+        }
+    }
+}
+
+impl OccurrencePhase {
+    /// The generated declaration in order, converted at the storage boundary.
+    pub fn declared() -> impl ExactSizeIterator<Item = Self> {
+        occ_dsl::OccurrenceLifecycleState::DECLARED_PHASES
+            .iter()
+            .copied()
+            .map(crate::lifecycle::occurrence_phase_from_dsl)
+    }
+
+    /// The canonical label used in the persisted machine state.
+    pub fn storage_label(self) -> &'static str {
+        occurrence_lifecycle_state_to_wire(occurrence_phase_to_machine(self))
+    }
+
+    /// A terminal phase contributes no entry to the active-work index.
+    pub fn action_clock(self) -> Option<OccurrenceActionClock> {
+        OccurrenceActionClock::project(occurrence_phase_to_machine(self))
+    }
+}
+
+impl Occurrence {
+    /// The active-schedule contribution of an already validated occurrence.
+    /// A live claim with no lease expiry has no scheduled wakeup.
+    pub fn next_action_at_utc(&self) -> Option<DateTime<Utc>> {
+        match OccurrenceActionClock::project(self.machine_state.phase())? {
+            OccurrenceActionClock::Due => Some(self.due_at_utc),
+            OccurrenceActionClock::LeaseExpiry => self.lease_expires_at_utc,
+        }
+    }
+}
+
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1396,10 +1467,32 @@ impl TargetBinding {
 
     pub fn validate_public_api(&self) -> Result<(), String> {
         match self {
-            Self::Session(binding) => binding.refuse_reasoning_effort_level(),
+            Self::Session(binding) => {
+                binding.refuse_reasoning_effort_level()?;
+                match self
+                    .session_creation_spec()
+                    .and_then(SessionMaterializationSpec::reserved_member)
+                {
+                    Some(refusal) => Err(refusal.to_string()),
+                    None => Ok(()),
+                }
+            }
             Self::Identity(binding) => binding.validate_public_api(),
             Self::Mob(binding) => binding.validate_public_api(),
             Self::HostRunnable(_) => Ok(()),
+        }
+    }
+
+    /// The create spec of a target that has the host build a session when
+    /// the schedule fires, if this is such a target.
+    pub fn session_creation_spec(&self) -> Option<&SessionMaterializationSpec> {
+        match self {
+            Self::Session(binding) => match binding.as_ref() {
+                SessionTargetBinding::MaterializeOnDemandSession { create, .. } => Some(create),
+                SessionTargetBinding::ExactSession { .. }
+                | SessionTargetBinding::ResumableSession { .. } => None,
+            },
+            Self::Identity(_) | Self::Mob(_) | Self::HostRunnable(_) => None,
         }
     }
 }
@@ -1782,6 +1875,178 @@ impl SessionMaterializationSpec {
         self.output_schema = Some(output_schema);
         self
     }
+
+    /// The member of this spec that no writer may write and no host builds
+    /// a session from: a label, a peer-metadata label or an app-context key
+    /// the host reserves for facts it owns (the rule the session create
+    /// doors ask of a caller's labels and app context), a label or a
+    /// peer-metadata label a mob stamps on its member's build
+    /// ([`meerkat_core::STAMPED_MOB_MEMBER_LABEL_KEYS`], `profile_name`
+    /// among them), or a comms name of a mob member's form, which is a
+    /// mob's to give its member. `None` when the spec carries none.
+    pub fn reserved_member(&self) -> Option<SessionSpecRefusal> {
+        use meerkat_core::SurfaceMetadataError;
+
+        // The first key of `labels` that a create spec does not carry: one
+        // the public label rule reserves, else one a mob stamps on its
+        // member's build. Named as the spec writes it.
+        let reserved_label = |labels: &BTreeMap<String, String>| -> Option<String> {
+            if let Err(SurfaceMetadataError::ReservedLabelKey { key }) =
+                meerkat_core::validate_public_labels(Some(labels))
+            {
+                return Some(key);
+            }
+            labels
+                .keys()
+                .find(|key| meerkat_core::is_stamped_mob_member_label_key(key))
+                .cloned()
+        };
+        if let Some(key) = reserved_label(&self.labels) {
+            return Some(SessionSpecRefusal::ReservedLabel { key });
+        }
+        if let Some(key) = self
+            .peer_meta
+            .as_ref()
+            .and_then(|peer_meta| reserved_label(&peer_meta.labels))
+        {
+            return Some(SessionSpecRefusal::ReservedPeerMetaLabel { key });
+        }
+        if let Err(SurfaceMetadataError::ReservedAppContextKey { key }) =
+            meerkat_core::validate_public_app_context(self.app_context.as_ref())
+        {
+            return Some(SessionSpecRefusal::ReservedAppContextKey { key });
+        }
+        if self
+            .comms_name
+            .as_deref()
+            .is_some_and(|name| name.parse::<meerkat_core::MemberCommsName>().is_ok())
+        {
+            return Some(SessionSpecRefusal::MemberFormCommsName);
+        }
+        None
+    }
+
+    /// What a session's turn may not write in this spec: a comms name, a
+    /// realm other than the writer's own, an instance id, a backend, a
+    /// config generation, and what no writer may write
+    /// ([`Self::reserved_member`]). `writer_realm` is the realm the
+    /// composition that built the writer's tools states for it; where it
+    /// states none, no realm can be shown to be the writer's own and none
+    /// is taken. Nothing states the writer's instance or backend to the
+    /// tools, so neither is taken from a turn: the host places the session
+    /// it creates, and pins its configuration. `keep_alive` is the turn's
+    /// to write.
+    pub fn turn_refusal(
+        &self,
+        writer_realm: Option<&meerkat_core::RealmId>,
+    ) -> Option<SessionSpecRefusal> {
+        if self.comms_name.is_some() {
+            return Some(SessionSpecRefusal::CommsNameFromATurn);
+        }
+        if !self.realm_is_absent_or(writer_realm) {
+            return Some(SessionSpecRefusal::RealmNotTheWriters);
+        }
+        if self.instance_id.is_some() {
+            return Some(SessionSpecRefusal::InstanceFromATurn);
+        }
+        if self.backend.is_some() {
+            return Some(SessionSpecRefusal::BackendFromATurn);
+        }
+        if self.config_generation.is_some() {
+            return Some(SessionSpecRefusal::ConfigGenerationFromATurn);
+        }
+        self.reserved_member()
+    }
+
+    /// What a host does not build a session from when a schedule fires:
+    /// a spec whose realm is not the schedule's own
+    /// ([`Self::realm_refusal`]), and what no writer may write
+    /// ([`Self::reserved_member`]). `schedule_realm` is the realm of the
+    /// host that fires the schedule.
+    pub fn fire_refusal(
+        &self,
+        schedule_realm: Option<&meerkat_core::RealmId>,
+    ) -> Option<SessionSpecRefusal> {
+        if let Some(refusal) = self.realm_refusal(schedule_realm) {
+            return Some(refusal);
+        }
+        self.reserved_member()
+    }
+
+    /// The refusal of a spec that names a realm other than `schedule_realm`,
+    /// the realm the schedule's service stands in: the session a schedule
+    /// creates stands in the schedule's own realm. A spec that names that
+    /// realm, or none, is not refused. Where the service states no realm,
+    /// no realm can be shown to be the schedule's own and a spec that names
+    /// one is refused. It is asked when a spec is written, so that no
+    /// schedule is stored whose fire could never build its session, and
+    /// again when the schedule fires ([`Self::fire_refusal`]), for a spec
+    /// stored before.
+    pub fn realm_refusal(
+        &self,
+        schedule_realm: Option<&meerkat_core::RealmId>,
+    ) -> Option<SessionSpecRefusal> {
+        (!self.realm_is_absent_or(schedule_realm))
+            .then_some(SessionSpecRefusal::RealmNotTheSchedules)
+    }
+
+    /// Whether this spec names no realm, or names exactly `realm`.
+    fn realm_is_absent_or(&self, realm: Option<&meerkat_core::RealmId>) -> bool {
+        match self.realm_id.as_deref() {
+            None => true,
+            Some(named) => realm.is_some_and(|realm| {
+                meerkat_core::RealmId::parse(named).is_ok_and(|named| &named == realm)
+            }),
+        }
+    }
+}
+
+/// Why a create spec ([`SessionMaterializationSpec`]) is not written, or is
+/// not built into a session: the member that carries what its writer may not
+/// write. The session a schedule creates is the host's to name and to place.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SessionSpecRefusal {
+    /// A label key the host reserves for facts it owns.
+    #[error("the create spec's label '{key}' is reserved for facts the host owns")]
+    ReservedLabel { key: String },
+    /// A peer-metadata label key the host reserves for facts it owns.
+    #[error("the create spec's peer-metadata label '{key}' is reserved for facts the host owns")]
+    ReservedPeerMetaLabel { key: String },
+    /// An app-context key the host reserves for facts it owns.
+    #[error("the create spec's app-context key '{key}' is reserved for facts the host owns")]
+    ReservedAppContextKey { key: String },
+    /// A comms name of a mob member's form.
+    #[error(
+        "the create spec's comms_name has the form of a mob member's name, which a mob gives its member"
+    )]
+    MemberFormCommsName,
+    /// A comms name, written from a session's turn.
+    #[error(
+        "the create spec carries a comms_name; a session's turn does not name the session a schedule creates"
+    )]
+    CommsNameFromATurn,
+    /// A realm that is not the writer's own, written from a session's turn.
+    #[error("the create spec's realm_id is not this session's own realm")]
+    RealmNotTheWriters,
+    /// An instance id, written from a session's turn.
+    #[error(
+        "the create spec carries an instance_id; a session's turn does not place the session a schedule creates"
+    )]
+    InstanceFromATurn,
+    /// A backend, written from a session's turn.
+    #[error(
+        "the create spec carries a backend; a session's turn does not place the session a schedule creates"
+    )]
+    BackendFromATurn,
+    /// A config generation, written from a session's turn.
+    #[error(
+        "the create spec carries a config_generation; a session's turn does not pin the configuration of the session a schedule creates"
+    )]
+    ConfigGenerationFromATurn,
+    /// A realm that is not the schedule's own.
+    #[error("the create spec's realm_id is not the schedule's own realm")]
+    RealmNotTheSchedules,
 }
 
 impl PartialEq for SessionMaterializationSpec {

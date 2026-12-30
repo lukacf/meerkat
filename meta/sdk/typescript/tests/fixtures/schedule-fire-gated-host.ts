@@ -3,6 +3,9 @@
  * the window before the native gateway publishes ready. The test gate delays
  * only the SDK's return from the real superclass meta/init sendAsync call.
  * The native reader, settlement notifications and callback replies keep running.
+ *
+ * `<mode> <directory> <ordinal>`: the stored occurrence of that ordinal is
+ * the one the gateway is to call back for while the build is gated.
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -11,13 +14,20 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { Meta, PersistentTransport, type CallbackHandler, type MetaRuntime } from "../../src/index.js";
+import { LATER_ORDINALS, reachedTooLate } from "../stored-occurrence.js";
 
-const [mode, directory] = process.argv.slice(2);
+const startedAt = Date.now();
+const [mode, directory, target] = process.argv.slice(2);
 assert.ok(mode === "runtime-only" || mode === "builder");
+const ordinal = Number(target);
+assert.ok((LATER_ORDINALS as readonly number[]).includes(ordinal),
+  "the host is told the ordinal of the stored occurrence it waits for");
 const runnable = "stored.collect";
 const reader = fileURLToPath(new URL("./read-schedule-outcome.py", import.meta.url));
 const database = join(directory, "state", "schedule.sqlite");
-const read = () => JSON.parse(execFileSync("python3", [reader, database, runnable, "1"], { encoding: "utf8" }));
+const readOrdinal = (minimum: number) =>
+  JSON.parse(execFileSync("python3", [reader, database, runnable, String(minimum)], { encoding: "utf8" }));
+const read = () => readOrdinal(ordinal);
 let releaseGate!: () => void;
 const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
 let buildReturned = false;
@@ -86,8 +96,11 @@ let whileGated: unknown;
 try {
   const deadline = Date.now() + 90_000;
   let stored = read();
+  // An occurrence that ended misfired is waited for no longer: the gateway
+  // sends no callback for it.
   while ((!transport.initResponseReceived || transport.callbacks.length === 0 || !stored ||
-    stored.phase === "pending" || stored.action_at_ms !== null) && Date.now() < deadline) {
+    stored.phase === "pending" || stored.action_at_ms !== null) && stored?.phase !== "misfired" &&
+    Date.now() < deadline) {
     if (buildError) throw buildError;
     await delay(100);
     stored = read();
@@ -95,6 +108,8 @@ try {
   whileGated = { buildReturned, initResponseReceived: transport.initResponseReceived,
     callbacks: transport.callbacks, stored };
   writeFileSync(join(directory, `${mode}-while-gated.json`), JSON.stringify(whileGated, null, 2) + "\n");
+  assert.notEqual(stored?.phase, "misfired",
+    reachedTooLate(startedAt - Date.parse(stored?.occurrence?.due_at_utc ?? "")));
   assert.equal(buildReturned, false);
   assert.equal(transport.initResponseReceived, true, "real superclass meta/init response was received");
   assert.equal(transport.callbacks.length, 1, "the gateway must send its real schedule callback while build is gated");
@@ -110,5 +125,8 @@ try {
 writeFileSync(join(directory, `${mode}.json`), JSON.stringify({
   label: "a real callback before the public build() returns; not a proof of the window before the native gateway publishes ready",
   pid: process.pid, mode, whileGated, buildReturned, callbacks: transport.callbacks,
-  handled, afterShutdown: read(), termination: transport.lastTermination(),
+  handled, afterShutdown: read(),
+  // The occurrences between the first and the one this host waited for.
+  earlier: LATER_ORDINALS.filter((later) => later < ordinal).map((later) => readOrdinal(later)),
+  termination: transport.lastTermination(),
 }, null, 2) + "\n");

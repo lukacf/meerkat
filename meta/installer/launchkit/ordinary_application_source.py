@@ -15,24 +15,21 @@ from pathlib import Path
 import stat
 import zipfile
 
-from .blueprint import Blueprint
-from .connect_application_finalizer import _write_bytes, _sync_directory
-from .connect_application_startup import _ModelConfiguration
-from .connect_application_update_startup import _file_identity
-from .connect_installer_caller import CustodyError, ExactFile, _path, _private_directory, _private_parent
 from .deployment_application_bootstrap import (bootstrap_installation_binding, require_bootstrap_history_settled,
     require_owner_installation, same_installation_apart_from_staged_update)
 from .deployment_updates import checked_package
-from .forge_application_host import application_setup_binding
+from .meta_host_startup import (CustodyError, ExactFile, _ModelConfiguration, _file_identity, _json,
+    _path, _private_directory, _private_parent, _sync_directory, _write_bytes)
 from .projects import DraftConflict, fingerprint
-from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
+from .runtime_selection import (MetaRuntimeTarget, MetaToolkitRuntimeTarget, PRODUCT_TARGET_TYPES,
+    parse_candidate_selection)
 
 
 @dataclass(frozen=True)
 class RetainedOrdinaryApplication:
     """An explicit launcher choice for one already installed ordinary app.
 
-    The launcher accepts this native/SDK pair independently of saved receipts.
+    The launcher accepts this gateway and SDK independently of saved receipts.
     Recovery still authenticates the original accepted source and installation.
     This selection never supplies a runtime to a new Build or Install.
     """
@@ -41,14 +38,20 @@ class RetainedOrdinaryApplication:
     deployment_id: str
     build_id: str
     package_sha256: str
-    runtime_target: MetaToolkitRuntimeTarget
+    runtime_target: MetaRuntimeTarget | MetaToolkitRuntimeTarget
     gateway: ExactFile
+
+
+def selected_meta_gateway(target: MetaRuntimeTarget) -> ExactFile:
+    """The ordinary gateway pinned by the same trusted selection as the SDK."""
+    return ExactFile(target.gateway.path, target.gateway.sha256)
 
 
 def ordinary_application(spec):
     """Select the existing fixed local consumer, without inventing a helper."""
+    from .blueprint import Blueprint
     spec = spec if isinstance(spec, Blueprint) else Blueprint.model_validate(spec)
-    return (spec.target in {"mac", "linux"} and spec.acquisition is None
+    return (spec.target in {"mac", "linux"} and spec.acquisition is None and not spec.requirements
         and not any(row.tools.rust_bundles for row in spec.agent_classes))
 
 
@@ -59,17 +62,30 @@ def ordinary_installation(receipt, files):
     starts it: the owner's next Start runs the installed source.
     """
     selection = receipt.get("runtime_candidate")
-    if (receipt.get("source_kind", "application") != "application" or selection is None
-            or "application/runtime-selection.json" not in files or "blueprint.json" not in files):
+    if receipt.get("source_kind", "application") != "application" or selection is None:
         return False
     try:
-        from .application_inventory_source import selects_application_inventory
-        if selects_application_inventory({name: row[0] for name, row in files.items()}):
-            return False
-        return (type(parse_candidate_selection(selection)) is MetaToolkitRuntimeTarget
-            and ordinary_application(json.loads(files["blueprint.json"][0])))
+        return ordinary_package(parse_candidate_selection(selection), files)
     except (TypeError, ValueError):
         return False
+
+
+def ordinary_package(target, files):
+    """Check the fixed local route and the gateway selected for a new Meta package."""
+    if (type(target) not in PRODUCT_TARGET_TYPES
+            or "application/runtime-selection.json" not in files or "blueprint.json" not in files):
+        return False
+    if type(target) is MetaRuntimeTarget and not selected_gateway_matches(target, files):
+        return False
+    from .application_inventory_source import selects_application_inventory
+    return (not selects_application_inventory({name: row[0] for name, row in files.items()})
+        and ordinary_application(_json(files["blueprint.json"][0])))
+
+
+def selected_gateway_matches(target: MetaRuntimeTarget, files):
+    """The installed child checks the signed bytes without loading the authoring schema."""
+    return (files.get("application/runtime-selection.json", (None,))[0]
+        == _gateway_source(selected_meta_gateway(target)))
 
 
 def _console_source(guide_id):
@@ -86,13 +102,16 @@ def _console_source(guide_id):
         "config/access.toml": ("enabled = true\nadmins = [" + json.dumps(subject) + "]\nrules = []\n\n[groups]\n").encode()}
 
 
+def _gateway_source(gateway):
+    return (json.dumps({"format": "forge-ordinary-meta-source-selection-v1", "gateway": gateway.pin()},
+        ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
 def _source_files(guide_id, gateway):
     # The signed workspace protects this original source selection. Recovery
     # compares it with the launcher's held gateway; it never selects a binary
     # from this file or treats the pin as native producer qualification.
-    return {**_console_source(guide_id), "application/runtime-selection.json":
-        (json.dumps({"format": "forge-ordinary-meta-source-selection-v1", "gateway": gateway.pin()},
-            ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n").encode()}
+    return {**_console_source(guide_id), "application/runtime-selection.json": _gateway_source(gateway)}
 
 
 class OrdinaryApplicationHost:
@@ -106,7 +125,8 @@ class OrdinaryApplicationHost:
 
     def __init__(self, *, guide_id, runtime_target, gateway, blueprint, definition,
             protected, require_current, model_configuration=None):
-        if (type(runtime_target) is not MetaToolkitRuntimeTarget or type(gateway) is not ExactFile
+        if (type(runtime_target) not in PRODUCT_TARGET_TYPES or type(gateway) is not ExactFile
+                or type(runtime_target) is MetaRuntimeTarget and gateway != selected_meta_gateway(runtime_target)
                 or not callable(require_current) or not ordinary_application(blueprint)):
             raise CustodyError("Ordinary application source needs its original local Meta owner and gateway.")
         self.guide_id, self._target, self.gateway = guide_id, runtime_target, gateway
@@ -178,7 +198,7 @@ class OrdinaryApplicationHost:
                 or parse_candidate_selection(workspace.framework_provenance().get("runtime_candidate")) != self._target):
             raise CustodyError("The reserved ordinary workspace changed its original source or Meta SDK.")
         workspace.adopt_application_inputs({name: pin.path for name, pin in self._protected}, require_current=self.require_current)
-        for wheel in (self._target.meta_wheel, self._target.toolkit_wheel, *self._target.dependency_wheels):
+        for wheel in (*self._target.sdk_wheels, *self._target.dependency_wheels):
             workspace.adopt_wheel("application/vendor/" + wheel.path.name, wheel.path, wheel.sha256)
         self.require_current()
 
@@ -225,6 +245,7 @@ class OrdinaryApplicationHost:
         return await self.prepare_application(deployment, guide_id, deployment_id)
 
     async def setup_status(self, deployment, guide_id, deployment_id):
+        from .forge_application_host import application_setup_binding
         settings = await deployment.settings_options(guide_id, deployment_id)
         binding = application_setup_binding(settings, guide_id, deployment_id)
         self.require_current()
@@ -273,9 +294,9 @@ def recover_ordinary_application_source(registry, guide_id, build_id, *, install
     source digest and bounded predecessor lineage before source retention.
     Recovery creates no Console configuration, helper state or native runtime.
     """
+    from .blueprint import Blueprint
     from .local_application_recovery import _accepted_build, _pin, _require_build_observation
     from .deployment_sources import read_package_source
-    from .connect_installer_caller import _json
     registry._require_registry()
     if installed is None and registry.ordinary_meta_gateway is None:
         return None
@@ -307,6 +328,7 @@ def recover_ordinary_application_source(registry, guide_id, build_id, *, install
             raise CustodyError("Recovery needs this original installed source and accepted Build.")
         digest = source["source_digest"]
     observed, seen, selected_files = [], set(), None
+    protected = None
     current_id = build_id
     while True:
         if current_id in seen or len(seen) >= 128:
@@ -341,19 +363,31 @@ def recover_ordinary_application_source(registry, guide_id, build_id, *, install
                             for name in ("SHA256SUMS", "implementation-report.json"))
                         or set(package) != {entry.path for entry in (*files, *independent)} | {"implementation-report.json"}):
                     raise CustodyError("The installed ordinary package differs from its independently accepted complete Build.")
-        if provenance.get("basis") == "current-compiler" and provenance.get("previous") is None:
+        basis, previous = provenance.get("basis"), provenance.get("previous")
+        initial = basis == "current-compiler" and previous is None
+        refresh = (basis == "runtime-refresh" and type(target) is MetaRuntimeTarget
+            and provenance.get("reason") == "explicit-runtime-refresh"
+            and item.get("preserve_design") is True and item.get("refresh_framework") is True
+            and item.get("runtime_refresh_source_digest") == digest
+            and item.get("runtime_refresh_predecessor") == previous)
+        if initial or refresh:
+            # A refresh reserves its own protected files. Retain the nearest
+            # such owner, but verify the signed predecessor chain all the way
+            # back to the original Build under the very same Meta selection.
             source_directory = root / "ordinary-application-source"
             _private_directory(source_directory)
-            break
-        previous = provenance.get("previous")
-        if (provenance.get("basis") != "accepted-baseline" or type(previous) is not dict
+            pins = tuple((name, _pin(source_directory / name.replace("/", "-")))
+                for name in _source_files(guide_id, gateway))
+            if any(selected_files.get(name) != pin.read() for name, pin in pins):
+                raise CustodyError("The original protected ordinary Console source differs from its accepted Build.")
+            if protected is None:
+                protected = pins
+            if initial:
+                break
+        if ((basis != "accepted-baseline" and not refresh) or type(previous) is not dict
                 or set(previous) != {"build_id", "source_digest"}):
             raise CustodyError("Recover the original signed ordinary Build lineage.")
         current_id, digest = previous["build_id"], previous["source_digest"]
-    protected = tuple((name, _pin(source_directory / name.replace("/", "-")))
-        for name in _source_files(guide_id, gateway))
-    if any(selected_files.get(name) != pin.read() for name, pin in protected):
-        raise CustodyError("The original protected ordinary Console source differs from its accepted Build.")
     if installed is not None and any(package.get(name, (None, None))[0] != value
             for name, value in selected_files.items() if name in {name for name, _ in protected} | {"config/mob.toml"}):
         raise CustodyError("The installed ordinary source differs from its original signed framework.")

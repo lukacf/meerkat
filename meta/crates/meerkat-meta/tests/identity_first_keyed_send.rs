@@ -1327,3 +1327,42 @@ async fn the_other_send_methods_refuse_a_notice_and_send_nothing() {
     }
     boot.shutdown().await;
 }
+
+/// Host RPCs have no human login. They cannot admit a file
+/// handoff, even if a caller supplies a convincing sender and caption.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_send_message_refuses_required_files_before_sending_the_caption() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let client = RecordingClient::default();
+    let boot = Boot::start(&temp.path().join("state"), &unique_mob_id(), &client).await;
+    let caption = "should not reach an agent";
+    for method in [
+        "meta/send_message",
+        "meta/send",
+        "meta/dispatch",
+        "meta/interact",
+        "meta/cross_mob/send",
+    ] {
+        for field in ["files", "attachments"] {
+            let mut params = json!({
+                 "identity":IDENTITY,"member_id":IDENTITY,"content":caption,
+                 "from_member_id":IDENTITY,"remote_member_id":"peer","remote_mob_id":"other",
+                 "sender":{"id":"alice"}
+            });
+            params[field] = json!([{"realm":"r","artifact_id":"a","revision":1}]);
+            let refused = boot.call(method, params).await;
+            assert_eq!(refused["error"]["code"], -32602, "{method}: {refused}");
+            assert_eq!(
+                refused["error"]["data"]["code"], "unsupported",
+                "{method}: {refused}"
+            );
+        }
+    }
+    let after = boot
+        .replay_until_admitted("Ingest item 1, after the refusals.", "after-files-1")
+        .await;
+    boot.status_until_terminal(IDENTITY, &after["continuation"]["status"])
+        .await;
+    assert!(client.requests_mentioning(caption).is_empty());
+    boot.shutdown().await;
+}

@@ -76,12 +76,13 @@ class DeliveredResizeObserver {
   disconnect() { resizeCallbacks.delete(this.callback); }
 }
 function deliverResize() { for (const callback of [...resizeCallbacks]) callback(); }
-function Harness({ rows = baseRows, conversation = "test", viewportKey, submittedRowId, revealAnchor, revealTimeoutMs, height = 200, resizeEachCommit = true, header = 0 }: {
+function Harness({ rows = baseRows, conversation = "test", viewportKey, submittedRowId, revealAnchor, revealTimeoutMs, height = 200, resizeEachCommit = true, header = 0, firstRowId }: {
   rows?: Row[]; conversation?: string; viewportKey?: ConversationViewportKey; submittedRowId?: string | null; revealAnchor?: ConversationScrollControllerOptions["revealAnchor"]; revealTimeoutMs?: number; height?: number;
   /** Deliver a resize after every commit, as rows and the viewport change size here. */
   resizeEachCommit?: boolean;
   /** Height of a non-row element above the rows, absent when 0. */
   header?: number;
+  firstRowId?: string;
 }) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   useLayoutEffect(() => {
@@ -104,7 +105,7 @@ function Harness({ rows = baseRows, conversation = "test", viewportKey, submitte
       top += advance(row);
     }
   });
-  const scroll = useConversationScrollController({ viewportRef, viewportKey, conversationId: conversation, contentVersion: rows, submittedRowId, revealAnchor, revealTimeoutMs });
+  const scroll = useConversationScrollController({ viewportRef, viewportKey, conversationId: conversation, contentVersion: rows, firstRowId, submittedRowId, revealAnchor, revealTimeoutMs });
   useLayoutEffect(() => { if (resizeEachCommit) deliverResize(); });
   return <>
     <div data-testid="viewport" tabIndex={0} ref={viewportRef}>{header ? <button>Load older</button> : null}{rows.map((row) => "parked" in row
@@ -124,6 +125,19 @@ beforeEach(() => { vi.stubGlobal("ResizeObserver", DeliveredResizeObserver); });
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); vi.unstubAllGlobals(); resizeCallbacks.clear(); });
 
 describe("conversation scroll intent", () => {
+  test("a hidden pane keeps its reading anchor through a zero-size resize and a history prepend", () => {
+    const view = render(<Harness />);
+    const viewport = screen.getByTestId("viewport");
+    userScroll(viewport, 280);
+    view.rerender(<Harness rows={[]} height={0} />);
+    userScroll(viewport, 0);
+    expect(screen.getByTestId("mode")).toHaveTextContent("reading-history");
+    expect(screen.queryByRole("status")).toBeNull();
+    view.rerender(<Harness rows={[{ id: "earlier", height: 110 }, ...baseRows]} />);
+    expect(viewport.scrollTop).toBe(390);
+    expect(screen.getByRole("button", { name: "Jump to latest" })).toBeVisible();
+  });
+
   test("a pending browser reveal scroll after a live-edge tool expands keeps following", () => {
     const view = render(<Harness />);
     const viewport = screen.getByTestId("viewport");
@@ -636,6 +650,47 @@ describe("conversation scroll intent", () => {
     expect(viewport.scrollTop).toBe(225);
   });
 
+  test("a jump into a virtual gap anchors the newly visible rows when they mount", () => {
+    const view = render(<Harness header={700} rows={baseRows.slice(7)} />);
+    const viewport = screen.getByTestId("viewport");
+    userScroll(viewport, 235);
+    // The spacer above row 7 gives way to the rows in the new window.
+    view.rerender(<Harness rows={baseRows} />);
+    expect(viewport.scrollTop).toBe(235);
+    // A trim shifts row 2 up 100px and the old window is no longer mounted.
+    view.rerender(<Harness rows={baseRows.slice(1, 7)} />);
+    expect(viewport.scrollTop).toBe(135);
+    expect(screen.queryByText("Earlier position is unavailable")).toBeNull();
+  });
+
+  test("a changed transcript start restores the visible row before a resize or scroll event", () => {
+    const view = render(<Harness resizeEachCommit={false} firstRowId="row-0" />);
+    const viewport = screen.getByTestId("viewport");
+    userScroll(viewport, 627);
+    view.rerender(<Harness rows={baseRows.slice(4)} resizeEachCommit={false} firstRowId="row-4" />);
+    expect(viewport.scrollTop).toBe(227);
+    view.rerender(<Harness rows={baseRows} resizeEachCommit={false} firstRowId="row-0" />);
+    expect(viewport.scrollTop).toBe(627);
+  });
+
+  test("a scroll clamp during a history trim keeps the reader on the same row", () => {
+    const view = render(<Harness resizeEachCommit={false} />);
+    const viewport = screen.getByTestId("viewport");
+    userScroll(viewport, 627);
+    const kept = baseRows.slice(4);
+    view.rerender(<Harness rows={kept} resizeEachCommit={false} />);
+    // The old position is outside the new range. Chromium delivers this
+    // scroll event before its first resize callback for the shorter list.
+    userScroll(viewport, 400);
+    act(deliverResize);
+    expect(viewport.scrollTop).toBe(227);
+    expect(screen.getByTestId("mode")).toHaveTextContent("reading-history");
+    view.rerender(<Harness rows={[...kept, { id: "stream", height: 900 }]} />);
+    expect(viewport.scrollTop).toBe(227);
+    userScroll(viewport, 1300);
+    expect(screen.getByTestId("mode")).toHaveTextContent("following-end");
+  });
+
   test("a scroll that lands at the live edge keeps following without measuring rows", () => {
     // A clamp after the content shrinks emits a native scroll the controller
     // did not write. Following keeps no anchor, so reading every mounted row
@@ -801,6 +856,22 @@ describe("a native settle of the end after a content press", () => {
     view.rerender(<Harness rows={opened} />);
     expect(screen.getByTestId("mode")).toHaveTextContent("following-end");
     expect(viewport.scrollTop).toBe(2336);
+  });
+
+  test("a deliberate review reveal holds the heading when its card grows below the old end", () => {
+    const view = render(<Harness rows={rows} />);
+    const viewport = screen.getByTestId("viewport");
+    const target = row(viewport, "tool");
+    target.setAttribute("data-conversation-reveal", "");
+    fireEvent.focusIn(target);
+    expect(screen.getByTestId("mode")).toHaveTextContent("following-end");
+    Object.defineProperty(viewport, "scrollHeight", { configurable: true, value: 2536 });
+    viewport.scrollTop = 2240;
+    fireEvent.focusIn(target);
+    fireEvent.scroll(viewport);
+    view.rerender(<Harness rows={opened} />);
+    expect(screen.getByTestId("mode")).toHaveTextContent("reading-history");
+    expect(viewport.scrollTop).toBe(2240);
   });
 
   test("a native scroll down after content growth does not resume following while reading", () => {

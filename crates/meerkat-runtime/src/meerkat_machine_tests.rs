@@ -6073,6 +6073,405 @@ async fn teardown_watcher_waits_for_its_unregister_without_the_machine() {
     reopened.expect("the store reopens with governed custody right after the shutdown");
 }
 
+/// A runtime-loop watcher whose own wait ends while the unregister it joined
+/// is still running reports an unregister in flight, not a detached
+/// registration: the unregister goes on under its coordinator and removes the
+/// session without anybody resuming it, and the watcher, which goes on
+/// waiting for that end, says nothing more of a clean one.
+///
+/// The unregister is held in its executor cleanup and the watcher's caller
+/// grace is zero, so the watcher's wait ends while the unregister runs. Every
+/// wait is bounded, and the unregister is released and joined before anything
+/// observed is judged.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn a_watcher_whose_wait_ends_under_a_running_unregister_reports_it_in_flight() {
+    let HeldTeardownSession {
+        store: _store,
+        machine,
+        session_id,
+        registration,
+        cleanup_started,
+        release_cleanup,
+    } = held_teardown_session().await;
+    // The watcher stops waiting at once; the unregister is still held.
+    machine.test_set_unregister_caller_wait_grace(Duration::ZERO);
+    let slot = {
+        let sessions = machine.sessions.read().await;
+        let entry = sessions.get(&session_id).expect("attached session entry");
+        Arc::clone(
+            entry
+                .runtime_loop_teardown
+                .as_ref()
+                .expect("the attached loop owns its teardown slot"),
+        )
+    };
+    let mut unfinished = slot.test_witness_watcher_unfinished_teardown();
+
+    // The shutdown owner starts the exact unregister and follows its result.
+    let mut shutdown = match machine
+        .observe_unregister_session_registration_if_current(&registration)
+        .await
+        .expect("exact unregister admission")
+    {
+        RuntimeSessionUnregisterAdmission::Pending(observer) => observer,
+        other => panic!("the held cleanup keeps the unregister pending, got {other:?}"),
+    };
+    let cleanup_reached =
+        tokio::time::timeout(Duration::from_secs(5), cleanup_started.notified()).await;
+    let reported = tokio::time::timeout(Duration::from_secs(5), unfinished.recv()).await;
+    let registered_while_held = machine.contains_session(&session_id).await;
+
+    // Release and join the unregister before judging what was observed.
+    release_cleanup.notify_one();
+    let joined = tokio::time::timeout(Duration::from_secs(5), shutdown.wait_for_result()).await;
+    let registered_after = machine.contains_session(&session_id).await;
+    // The watcher saw the same clean end. Had it more to say, it would say
+    // it now.
+    let said_more = tokio::time::timeout(Duration::from_millis(300), unfinished.recv()).await;
+
+    cleanup_reached.expect("the unregister reaches its held executor cleanup");
+    assert_eq!(
+        reported
+            .expect("the watcher's wait ends while the unregister is held")
+            .expect("the watcher reports what it found unfinished"),
+        crate::runtime_loop::UnfinishedLoopTeardown::UnregisterInFlight
+    );
+    assert!(
+        registered_while_held,
+        "the unregister had not completed when the watcher reported"
+    );
+    joined
+        .expect("the released unregister completes")
+        .expect("the unregister the watcher stopped waiting for succeeds");
+    assert!(
+        !registered_after,
+        "the unregister removed the session without a resume"
+    );
+    assert!(
+        said_more.is_err(),
+        "a clean end is not said again: {said_more:?}"
+    );
+}
+
+/// An unregister that fails AFTER the watcher's own wait ended is still
+/// reported as a detached registration. The watcher says that the teardown
+/// is still in progress when its wait ends, goes on waiting for the
+/// unregister's end, and says the failure when it comes: nobody else would.
+///
+/// The unregister is held in its executor cleanup, which fails once it is
+/// released, and the watcher's caller grace is zero. Every wait is bounded,
+/// and the failed unregister is retried to its end before anything observed
+/// is judged.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn an_unregister_that_fails_after_the_watchers_wait_ended_is_still_reported_detached() {
+    /// Holds its first post-stop cleanup until the row releases it and then
+    /// fails it; a later cleanup succeeds at once.
+    struct HeldThenFailingCleanupExecutor {
+        cleanup_started: Arc<Notify>,
+        release_cleanup: Arc<Notify>,
+        cleanup_failures_remaining: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl CoreExecutor for HeldThenFailingCleanupExecutor {
+        async fn apply(
+            &mut self,
+            _run_id: RunId,
+            _primitive: RunPrimitive,
+        ) -> Result<CoreApplyOutput, CoreExecutorError> {
+            Err(CoreExecutorError::apply_failed_runtime_turn(
+                "held then failing cleanup fixture does not apply turns",
+            ))
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn cleanup_after_runtime_stop_terminalized(
+            &mut self,
+        ) -> Result<(), CoreExecutorError> {
+            if self
+                .cleanup_failures_remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                self.cleanup_started.notify_one();
+                self.release_cleanup.notified().await;
+                return Err(CoreExecutorError::control_failed_runtime(
+                    "the cleanup after the stop failed late",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let machine = Arc::new(
+        MeerkatMachine::persistent(
+            store.clone() as Arc<dyn crate::store::RuntimeStore>,
+            memory_blob_store(),
+        )
+        .expect("persistent machine"),
+    );
+    let session_id = SessionId::new();
+    let cleanup_started = Arc::new(Notify::new());
+    let release_cleanup = Arc::new(Notify::new());
+    machine
+        .register_session_with_executor(
+            session_id.clone(),
+            Box::new(HeldThenFailingCleanupExecutor {
+                cleanup_started: Arc::clone(&cleanup_started),
+                release_cleanup: Arc::clone(&release_cleanup),
+                cleanup_failures_remaining: Arc::new(AtomicUsize::new(1)),
+            }),
+        )
+        .await
+        .expect("runtime executor registration should succeed");
+    let registration = machine
+        .current_session_registration_witness(&session_id)
+        .await
+        .expect("registered session has a registration witness");
+    // The watcher stops waiting at once; the unregister is still held.
+    machine.test_set_unregister_caller_wait_grace(Duration::ZERO);
+    let slot = {
+        let sessions = machine.sessions.read().await;
+        let entry = sessions.get(&session_id).expect("attached session entry");
+        Arc::clone(
+            entry
+                .runtime_loop_teardown
+                .as_ref()
+                .expect("the attached loop owns its teardown slot"),
+        )
+    };
+    let mut unfinished = slot.test_witness_watcher_unfinished_teardown();
+
+    // An explicit unregister, held in its executor cleanup.
+    let mut first = match machine
+        .observe_unregister_session_registration_if_current(&registration)
+        .await
+        .expect("exact unregister admission")
+    {
+        RuntimeSessionUnregisterAdmission::Pending(observer) => observer,
+        other => panic!("the held cleanup keeps the unregister pending, got {other:?}"),
+    };
+    let cleanup_reached =
+        tokio::time::timeout(Duration::from_secs(5), cleanup_started.notified()).await;
+    let said_first = tokio::time::timeout(Duration::from_secs(5), unfinished.recv()).await;
+
+    // The cleanup fails now, after the watcher's wait has ended.
+    release_cleanup.notify_one();
+    let failed = tokio::time::timeout(Duration::from_secs(5), first.wait_for_result()).await;
+    let said_second = tokio::time::timeout(Duration::from_secs(5), unfinished.recv()).await;
+    let registered_after_failure = machine.contains_session(&session_id).await;
+
+    // The explicit retry completes the unregister before anything is judged.
+    let retried = match machine
+        .observe_unregister_session_registration_if_current(&registration)
+        .await
+        .expect("explicit retry is admitted")
+    {
+        RuntimeSessionUnregisterAdmission::Pending(mut observer) => {
+            tokio::time::timeout(Duration::from_secs(5), observer.wait_for_result())
+                .await
+                .expect("the retried unregister settles")
+        }
+        RuntimeSessionUnregisterAdmission::Completed => Ok(()),
+        RuntimeSessionUnregisterAdmission::NotCurrent => {
+            panic!("the stranded registration must still be current")
+        }
+    };
+    let registered_after_retry = machine.contains_session(&session_id).await;
+
+    cleanup_reached.expect("the unregister reaches its held executor cleanup");
+    assert_eq!(
+        said_first
+            .expect("the watcher's wait ends while the unregister is held")
+            .expect("the watcher reports what it found unfinished"),
+        crate::runtime_loop::UnfinishedLoopTeardown::UnregisterInFlight
+    );
+    let failure = failed
+        .expect("the released unregister settles")
+        .expect_err("the failed cleanup fails the unregister");
+    assert!(
+        failure
+            .to_string()
+            .contains("the cleanup after the stop failed late"),
+        "the unregister fails with the cleanup failure: {failure}"
+    );
+    assert_eq!(
+        said_second
+            .expect("the watcher is still there when the unregister fails")
+            .expect("the watcher reports the failed end"),
+        crate::runtime_loop::UnfinishedLoopTeardown::Detached
+    );
+    assert!(
+        registered_after_failure,
+        "the failed unregister leaves the registration"
+    );
+    retried.expect("the retried unregister completes");
+    assert!(!registered_after_retry);
+}
+
+/// A runtime-loop watcher whose joined unregister fails reports a detached
+/// registration: the registration stays with its failure retained, and an
+/// explicit retry completes the unregister.
+#[tokio::test]
+async fn a_watcher_whose_unregister_fails_reports_a_detached_registration() {
+    struct FailingCleanupExecutor {
+        cleanup_failures_remaining: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl CoreExecutor for FailingCleanupExecutor {
+        async fn apply(
+            &mut self,
+            _run_id: RunId,
+            _primitive: RunPrimitive,
+        ) -> Result<CoreApplyOutput, CoreExecutorError> {
+            Err(CoreExecutorError::apply_failed_runtime_turn(
+                "failing cleanup fixture does not apply turns",
+            ))
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn cleanup_after_runtime_stop_terminalized(
+            &mut self,
+        ) -> Result<(), CoreExecutorError> {
+            if self
+                .cleanup_failures_remaining
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(CoreExecutorError::control_failed_runtime(
+                    "the cleanup after the stop failed",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let machine = Arc::new(
+        MeerkatMachine::persistent(
+            store.clone() as Arc<dyn crate::store::RuntimeStore>,
+            memory_blob_store(),
+        )
+        .expect("persistent machine"),
+    );
+    let session_id = SessionId::new();
+    machine
+        .register_session_with_executor(
+            session_id.clone(),
+            Box::new(FailingCleanupExecutor {
+                cleanup_failures_remaining: Arc::new(AtomicUsize::new(1)),
+            }),
+        )
+        .await
+        .expect("runtime executor registration should succeed");
+    let registration = machine
+        .current_session_registration_witness(&session_id)
+        .await
+        .expect("registered session has a registration witness");
+    let slot = {
+        let sessions = machine.sessions.read().await;
+        let entry = sessions.get(&session_id).expect("attached session entry");
+        Arc::clone(
+            entry
+                .runtime_loop_teardown
+                .as_ref()
+                .expect("the attached loop owns its teardown slot"),
+        )
+    };
+    let mut unfinished = slot.test_witness_watcher_unfinished_teardown();
+
+    // An explicit unregister whose executor cleanup fails.
+    let first = match machine
+        .observe_unregister_session_registration_if_current(&registration)
+        .await
+    {
+        Ok(crate::RuntimeSessionUnregisterAdmission::Pending(mut observer)) => {
+            tokio::time::timeout(Duration::from_secs(5), observer.wait_for_result())
+                .await
+                .expect("the first unregister settles")
+        }
+        Ok(crate::RuntimeSessionUnregisterAdmission::Completed) => Ok(()),
+        Ok(crate::RuntimeSessionUnregisterAdmission::NotCurrent) => {
+            panic!("the registration is current")
+        }
+        Err(error) => Err(error),
+    };
+    let reported = tokio::time::timeout(Duration::from_secs(5), unfinished.recv()).await;
+    let registered_after_failure = machine.contains_session(&session_id).await;
+
+    // The explicit retry completes the unregister before anything is judged.
+    let retried = match machine
+        .observe_unregister_session_registration_if_current(&registration)
+        .await
+        .expect("explicit retry is admitted")
+    {
+        crate::RuntimeSessionUnregisterAdmission::Pending(mut observer) => {
+            tokio::time::timeout(Duration::from_secs(5), observer.wait_for_result())
+                .await
+                .expect("the retried unregister settles")
+        }
+        crate::RuntimeSessionUnregisterAdmission::Completed => Ok(()),
+        crate::RuntimeSessionUnregisterAdmission::NotCurrent => {
+            panic!("the stranded registration must still be current")
+        }
+    };
+    let registered_after_retry = machine.contains_session(&session_id).await;
+
+    let failure = first.expect_err("the failed cleanup fails the first unregister");
+    assert!(
+        failure
+            .to_string()
+            .contains("the cleanup after the stop failed"),
+        "the first unregister fails with the cleanup failure: {failure}"
+    );
+    assert_eq!(
+        reported
+            .expect("the watcher observes the failed unregister in time")
+            .expect("the watcher reports what it found unfinished"),
+        crate::runtime_loop::UnfinishedLoopTeardown::Detached
+    );
+    assert!(
+        registered_after_failure,
+        "the failed unregister leaves the registration"
+    );
+    retried.expect("the retried unregister completes");
+    assert!(!registered_after_retry);
+}
+
 /// An unregister publishes its result only after a runtime-loop watcher
 /// kickoff already in flight on its slot has dropped the machine it holds, so
 /// a shutdown owner woken by that result can drop its own handle and reopen
@@ -14037,7 +14436,7 @@ fn modeled_terminal_recovery_enum(enum_name: &str, variant: &str) -> KernelValue
 
 fn modeled_registered_terminal_recovery_state() -> KernelState {
     let schema = modeled_meerkat_kernel::schema();
-    let kernel = GeneratedMachineKernel::new(schema.clone());
+    let kernel = runtime_typed_kernel(schema.clone());
     let mut state = kernel.initial_state().expect("initial modeled state");
     state.phase =
         meerkat_machine_schema::identity::PhaseId::parse("Idle").expect("modeled idle phase");
@@ -14079,7 +14478,7 @@ fn modeled_terminal_recovery_input(outcome: &str, cause: &str) -> KernelInput {
 
 #[test]
 fn modeled_terminal_recovery_rejects_mismatched_failure_outcome_and_cause() {
-    let kernel = GeneratedMachineKernel::new(modeled_meerkat_kernel::schema());
+    let kernel = runtime_typed_kernel(modeled_meerkat_kernel::schema());
     let error = kernel
         .transition(
             &modeled_registered_terminal_recovery_state(),
@@ -14094,7 +14493,7 @@ fn modeled_terminal_recovery_rejects_mismatched_failure_outcome_and_cause() {
 
 #[test]
 fn modeled_terminal_recovery_accepts_exact_special_failure_pairs() {
-    let kernel = GeneratedMachineKernel::new(modeled_meerkat_kernel::schema());
+    let kernel = runtime_typed_kernel(modeled_meerkat_kernel::schema());
     for (outcome, cause) in [
         ("BudgetExhausted", "BudgetExhausted"),
         ("TimeBudgetExceeded", "TimeBudgetExceeded"),
@@ -16191,6 +16590,121 @@ async fn model_routing_status_proves_finite_turn_and_operation_precedence() {
     .expect("status should project");
     assert_eq!(consumed.effective_model.as_str(), "baseline");
     assert!(consumed.active_turn_override.is_none());
+}
+
+/// A consumed finite switch turn leaves its request id in the machine's
+/// State: the restore effect names the request it restored, and an effect
+/// reads the State the arm's updates leave. The routing status shows nothing
+/// of it. It reads the turn's request id only under a present turn override
+/// id, so after the restore it is the status of a session that was never
+/// switched.
+#[tokio::test]
+async fn model_routing_status_shows_no_request_after_a_consumed_finite_switch_turn() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    adapter
+        .register_session(session_id.clone())
+        .await
+        .expect("register session");
+    <MeerkatMachine as SessionServiceRuntimeExt>::configure_model_routing_baseline(
+        &adapter,
+        &session_id,
+        model("baseline"),
+        true,
+    )
+    .await
+    .expect("baseline should be configured");
+    let never_switched =
+        <MeerkatMachine as SessionServiceRuntimeExt>::session_model_routing_status(
+            &adapter,
+            &session_id,
+        )
+        .await
+        .expect("status should project");
+
+    let switch = finite_switch_request(
+        111,
+        "turn-target",
+        meerkat_core::image_generation::FiniteScopedTurnDuration::OneTurn,
+    );
+    let request_id = switch.request_id;
+    <MeerkatMachine as SessionServiceRuntimeExt>::request_switch_turn(
+        &adapter,
+        &session_id,
+        switch,
+    )
+    .await
+    .expect("finite switch_turn should be admitted");
+    <MeerkatMachine as SessionServiceRuntimeExt>::admit_model_routing_assistant_turn(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("assistant-turn boundary should activate the finite override");
+    let active = <MeerkatMachine as SessionServiceRuntimeExt>::session_model_routing_status(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("status should project");
+    let shown = active
+        .active_turn_override
+        .as_ref()
+        .map(|summary| &summary.kind);
+    assert!(
+        matches!(
+            shown,
+            Some(meerkat_core::image_generation::ScopedModelOverrideKind::FiniteSwitchTurn {
+                request_id: id,
+                ..
+            }) if *id == request_id
+        ),
+        "an active finite override shows its request: {shown:?}"
+    );
+
+    <MeerkatMachine as SessionServiceRuntimeExt>::admit_model_routing_assistant_turn(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("the next assistant turn should consume the one-turn override");
+    {
+        let authority = adapter
+            .session_dsl_authority(&session_id)
+            .await
+            .expect("a registered session has an authority");
+        let authority = authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = authority.state();
+        assert_eq!(
+            state.model_routing_turn_override_id, None,
+            "the consumed override is gone from the State"
+        );
+        assert_eq!(
+            state
+                .model_routing_turn_request_id
+                .as_deref()
+                .and_then(|key| uuid::Uuid::parse_str(key).ok()),
+            Some(request_id.0),
+            "the State keeps the id of the request its restore effect named"
+        );
+    }
+    let consumed = <MeerkatMachine as SessionServiceRuntimeExt>::session_model_routing_status(
+        &adapter,
+        &session_id,
+    )
+    .await
+    .expect("status should project");
+    assert_eq!(
+        consumed, never_switched,
+        "after the restore the status is that of a session that was never switched"
+    );
+    let text = serde_json::to_string(&consumed).expect("the status serializes");
+    assert!(
+        !text.contains(&request_id.0.to_string()),
+        "no field of the status carries the consumed request id: {text}"
+    );
 }
 
 #[tokio::test]
@@ -18521,6 +19035,252 @@ async fn persistent_without_blobs_keeps_persistent_driver() {
     );
 }
 
+/// The declaration's commit and direct admissions share M. Failed edits
+/// unblock callers unchanged. A committed edit permits an old delivery to
+/// recover its admission, never a fresh write under the same registration.
+#[tokio::test]
+async fn build_release_admits_only_replays_and_owed_inputs() {
+    use crate::meerkat_machine::PeerIngressAcceptFinalization;
+    use meerkat_core::interaction::{
+        InteractionId, PeerIngressClaimCommitFacts, PeerIngressClaimId, PeerInputClass,
+    };
+    let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let machine = MeerkatMachine::persistent_without_blobs(store).expect("persistent runtime");
+    let session = SessionId::new();
+    // Control-plane Ingest requires the active runtime and fence
+    // binding. A local registration alone refuses every Ingest.
+    let _bindings = machine.prepare_bindings(session.clone()).await.unwrap();
+    let registration = machine
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    let hold = machine
+        .try_hold_build_release_ingress(&registration)
+        .await
+        .unwrap();
+    assert!(
+        machine
+            .try_hold_build_release_ingress(&registration)
+            .await
+            .is_none()
+    );
+    drop(hold);
+    let keyed = |key: &str| {
+        let mut input = make_prompt("operator");
+        input.header_mut().idempotency_key = Some(IdempotencyKey::new(key));
+        input
+    };
+    let original = keyed("original");
+    let id = original.id().clone();
+    let (outcome, completion) = machine
+        .accept_input_with_completion(&session, original)
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted() && completion.is_some());
+    // Admission can answer before its boundary task releases M. Join that
+    // handoff before the owner makes its nonblocking reservation.
+    drop(
+        machine
+            .lock_current_durability_ready_session_mutation_gate(&session)
+            .await
+            .unwrap(),
+    );
+
+    let hold = machine
+        .try_hold_build_release_ingress(&registration)
+        .await
+        .unwrap();
+    let mut waiting = Box::pin(machine.accept_input_with_completion(&session, keyed("fresh")));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    hold.commit();
+    assert!(matches!(
+        waiting.await,
+        Err(RuntimeDriverError::BuildReleasePending { .. })
+    ));
+    assert!(
+        machine
+            .durable_input_state_by_idempotency_key(&session, "fresh")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        machine
+            .accept_existing_input_with_completion(&session, keyed("fresh"))
+            .await,
+        Err(RuntimeDriverError::NoExistingAdmission { .. })
+    ));
+    let (outcome, second) = machine
+        .accept_input_with_completion(&session, keyed("original"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, AcceptOutcome::Deduplicated { existing_id, .. } if existing_id == id)
+    );
+    assert!(second.is_some());
+    let mut wake = keyed("wake");
+    wake.header_mut().source = crate::input::InputOrigin::System;
+    wake.header_mut().correlation_id = Some(crate::CorrelationId::new());
+    for input in [
+        wake,
+        make_prompt("fresh unkeyed"),
+        make_queued_external_event("fresh external"),
+        an_attention_continuation("fresh attention", "binding"),
+        a_peer_message_that_waits("fresh peer"),
+    ] {
+        let id = input.id().clone();
+        assert!(matches!(
+            machine.accept_input_without_wake(&session, input).await,
+            Err(RuntimeDriverError::BuildReleasePending { .. })
+        ));
+        assert!(machine.input_state(&session, &id).await.unwrap().is_none());
+    }
+    let runtime_id = runtime_id_for_session(&session);
+    let refused =
+        crate::traits::RuntimeControlPlane::ingest(&machine, &runtime_id, keyed("direct")).await;
+    assert!(
+        matches!(refused, Err(RuntimeControlPlaneError::InvalidState { .. })),
+        "fresh bound ingest must be refused: {refused:?}"
+    );
+    let replay =
+        crate::traits::RuntimeControlPlane::ingest(&machine, &runtime_id, keyed("original"))
+            .await
+            .expect("a bound runtime accepts the replay");
+    assert!(matches!(replay, AcceptOutcome::Deduplicated { existing_id, .. } if existing_id == id));
+    let peer = a_peer_message_that_waits("claimed");
+    let facts = PeerIngressClaimCommitFacts {
+        claim_id: PeerIngressClaimId(uuid::Uuid::new_v4()),
+        raw_item_id: InteractionId(peer.id().0),
+        class: PeerInputClass::ActionableMessage,
+    };
+    assert!(
+        matches!(
+            machine
+                .accept_peer_ingress_with_completion(facts, &session, peer, Default::default())
+                .await,
+            PeerIngressAcceptFinalization::MechanismError(
+                RuntimeDriverError::BuildReleasePending { .. }
+            )
+        ),
+        "the claim remains eligible to retry on the successor"
+    );
+    let snapshot = machine
+        .meerkat_machine_spine_snapshot(&session)
+        .await
+        .unwrap();
+    assert_eq!(snapshot.inputs.queue, vec![id]);
+    assert_eq!(snapshot.completion_waiters.waiter_count, 2);
+    for input in [
+        Input::Continuation(crate::input::ContinuationInput::detached_background_op_completed()),
+        Input::Prompt(crate::input::PromptInput::detached_job_completed(
+            "job-end",
+            meerkat_core::types::SystemNoticeMessage::new(
+                meerkat_core::types::SystemNoticeKind::Generic,
+                "done",
+            ),
+        )),
+        make_progress_input("still waiting"),
+    ] {
+        let (outcome, _) = machine
+            .accept_input_with_completion(&session, input)
+            .await
+            .unwrap();
+        assert!(outcome.is_accepted());
+    }
+}
+
+#[tokio::test]
+async fn build_release_pending_serializes_direct_turn_capture() {
+    let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let machine = MeerkatMachine::persistent_without_blobs(store).unwrap();
+    let session = SessionId::new();
+    let bindings = machine.prepare_bindings(session.clone()).await.unwrap();
+    let registration = machine
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    let edit = machine
+        .try_hold_build_release_ingress(&registration)
+        .await
+        .unwrap();
+    let mut first = Box::pin(machine.capture_service_turn_identity(&session));
+    assert!(futures::poll!(&mut first).is_pending());
+    drop(edit);
+    let admitted = first.await.expect("a rolled back edit permits the turn");
+    let run_id = RunId::new();
+    bindings
+        .turn_state()
+        .start_immediate_append(run_id.clone())
+        .unwrap();
+    machine
+        .try_hold_build_release_ingress(&registration)
+        .await
+        .unwrap()
+        .commit();
+    bindings.turn_state().primitive_applied(run_id).unwrap();
+    let mut lease = machine
+        .prepare_service_turn_commit_lease(&admitted)
+        .await
+        .expect("an admitted turn still owns its terminal commit");
+    let snapshot =
+        BoundSessionCommit::sealed(Arc::new(meerkat_core::Session::with_id(session.clone())))
+            .unwrap();
+    machine
+        .commit_service_turn_terminal_receipt_with_lease(&mut lease, snapshot)
+        .await
+        .unwrap();
+    drop(lease);
+    assert!(matches!(
+        machine.capture_service_turn_identity(&session).await,
+        Err(RuntimeDriverError::BuildReleasePending { .. })
+    ));
+}
+
+#[tokio::test]
+async fn build_release_expires_with_the_exact_registration() {
+    let machine = MeerkatMachine::ephemeral();
+    let session = SessionId::new();
+    machine.register_session(session.clone()).await.unwrap();
+    let registration = machine
+        .current_session_registration_witness(&session)
+        .await
+        .unwrap();
+    machine
+        .try_hold_build_release_ingress(&registration)
+        .await
+        .unwrap()
+        .commit();
+    let mut request = a_peer_message_that_waits("peer request");
+    if let Input::Peer(peer) = &mut request {
+        peer.convention = Some(crate::input::PeerConvention::Request {
+            request_id: "peer-request".into(),
+            intent: "work".into(),
+        });
+    }
+    assert!(matches!(
+        machine
+            .accept_input_with_completion(&session, request.clone())
+            .await,
+        Err(RuntimeDriverError::BuildReleasePending { .. })
+    ));
+    unregister_until_terminal(&machine, &session).await.unwrap();
+    machine.register_session(session.clone()).await.unwrap();
+    assert!(
+        machine
+            .try_hold_build_release_ingress(&registration)
+            .await
+            .is_none()
+    );
+    assert!(
+        machine
+            .accept_input_with_completion(&session, request)
+            .await
+            .unwrap()
+            .0
+            .is_accepted()
+    );
+}
+
 /// The deduplicate-only admission through the runtime's public method, on
 /// a persistent runtime. With no input admitted earlier under the key it
 /// refuses NoExistingAdmission and the durable index holds nothing under
@@ -20444,59 +21204,53 @@ async fn meerkat_machine_spine_snapshot_clears_completion_waiters_after_destroy_
     }
 }
 
+struct SnapshotBlockingExecutor {
+    apply_calls: Arc<AtomicUsize>,
+    control_calls: Arc<AtomicUsize>,
+    apply_started: Arc<Notify>,
+    apply_finished: Arc<Notify>,
+    allow_finish: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl CoreExecutor for SnapshotBlockingExecutor {
+    async fn apply(
+        &mut self,
+        run_id: RunId,
+        primitive: RunPrimitive,
+    ) -> Result<CoreApplyOutput, CoreExecutorError> {
+        self.apply_calls.fetch_add(1, Ordering::SeqCst);
+        let allowed_to_finish = self.allow_finish.notified();
+        self.apply_started.notify_one();
+        allowed_to_finish.await;
+        self.apply_finished.notify_one();
+
+        Ok(CoreApplyOutput::with_untyped_snapshot(
+            RunBoundaryReceiptDraft {
+                run_id,
+                boundary: RunApplyBoundary::RunStart,
+                contributing_input_ids: primitive.contributing_input_ids().to_vec(),
+                conversation_digest: None,
+                message_count: 0,
+            },
+            None,
+            None,
+        ))
+    }
+
+    async fn cancel_after_boundary(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        self.control_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn stop_runtime_executor(&mut self, _reason: String) -> Result<(), CoreExecutorError> {
+        self.control_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_attached_steered_prompt_requests_immediate_processing() {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -20508,7 +21262,7 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_requests_immedia
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -20625,57 +21379,6 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_requests_immedia
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_attached_steered_prompt_splits_completion_and_wait_all_lifetimes()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -20687,7 +21390,7 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_splits_completio
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -20892,57 +21595,6 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_splits_completio
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_attached_steered_prompt_preserves_completion_after_wait_all_settles()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -20954,7 +21606,7 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_preserves_comple
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -21165,57 +21817,6 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_preserves_comple
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_attached_steered_prompt_destroy_splits_completion_and_wait_all_lifetimes()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -21227,7 +21828,7 @@ async fn meerkat_machine_spine_snapshot_attached_steered_prompt_destroy_splits_c
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -27690,24 +28291,34 @@ mod stop_under_gate_deadlock_class {
 
         // The recheck hands the joined unregister back as a wait, which the
         // watcher finishes holding the machine only weakly.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            machine
+        let finished = tokio::time::timeout(Duration::from_secs(5), async {
+            let wait = machine
                 .join_unregister_if_observed_runtime_loop_became_draining(
                     &session_id,
                     &observed_epoch,
                     &observed_teardown_slot,
                 )
-                .await?
-                .finish(
+                .await?;
+            Ok::<_, crate::RuntimeDriverError>(
+                wait.finish(
                     &Arc::downgrade(&machine),
                     &session_id,
                     &observed_teardown_slot,
                 )
-                .await
+                .await,
+            )
         })
         .await
         .expect("post-stop recheck must converge")
         .expect("post-stop recheck must join canonical unregister");
+        match finished {
+            crate::meerkat_machine::RuntimeLoopTeardownFinish::Ended(result) => {
+                result.expect("the joined canonical unregister must complete");
+            }
+            crate::meerkat_machine::RuntimeLoopTeardownFinish::StillInProgress {
+                error, ..
+            } => panic!("the joined unregister must end within the watcher's wait: {error}"),
+        }
         assert_eq!(
             cleanup_ran.load(Ordering::SeqCst),
             1,
@@ -32126,6 +32737,238 @@ async fn meerkat_machine_spine_snapshot_clears_completion_waiters_after_retire_w
     }
 }
 
+enum StopDuringApply {
+    RetiredDrain,
+    RetireRunning,
+    StayAttached,
+}
+
+/// Stop is requested during apply. Hold its executor hook too, so the test
+/// sees the committed run *before* RuntimeExecutorExited clears the flag.
+async fn check_stop_across_run_commit(case: StopDuringApply) {
+    use crate::terminal_status::{InputTerminalReceiptRead, InteractionSelector};
+    use mm_dsl::{MeerkatPhase, PreRunPhase};
+
+    #[derive(Default)]
+    struct Gates {
+        applying: Notify,
+        release_apply: Notify,
+        stopping: Notify,
+        release_stop: Notify,
+        applies: AtomicUsize,
+        stops: AtomicUsize,
+    }
+
+    struct Executor(Arc<Gates>);
+
+    #[async_trait::async_trait]
+    impl CoreExecutor for Executor {
+        async fn apply(
+            &mut self,
+            run_id: RunId,
+            primitive: RunPrimitive,
+        ) -> Result<CoreApplyOutput, CoreExecutorError> {
+            self.0.applies.fetch_add(1, Ordering::SeqCst);
+            self.0.applying.notify_one();
+            self.0.release_apply.notified().await;
+            Ok(CoreApplyOutput::new(
+                RunBoundaryReceiptDraft {
+                    run_id,
+                    boundary: primitive.apply_boundary(),
+                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
+                    conversation_digest: None,
+                    message_count: 0,
+                },
+                None,
+            ))
+        }
+
+        async fn cancel_after_boundary(
+            &mut self,
+            _reason: String,
+        ) -> Result<(), CoreExecutorError> {
+            Ok(())
+        }
+
+        async fn stop_runtime_executor(&mut self, reason: String) -> Result<(), CoreExecutorError> {
+            assert_eq!(reason, "stop during apply");
+            self.0.stops.fetch_add(1, Ordering::SeqCst);
+            self.0.stopping.notify_one();
+            self.0.release_stop.notified().await;
+            Ok(())
+        }
+    }
+
+    let store: Arc<dyn RuntimeStore> = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let machine =
+        Arc::new(MeerkatMachine::persistent(Arc::clone(&store), memory_blob_store()).unwrap());
+    let session_id = SessionId::new();
+    let runtime_id = runtime_id_for_session(&session_id);
+    let gates = Arc::new(Gates::default());
+    machine
+        .register_session_with_executor(session_id.clone(), Box::new(Executor(Arc::clone(&gates))))
+        .await
+        .unwrap();
+    let registration = machine
+        .current_session_registration_witness(&session_id)
+        .await
+        .unwrap();
+
+    // Progress waits for retirement to wake the loop. A prompt starts
+    // immediately, so it can be retired while apply is blocked.
+    let input = match case {
+        StopDuringApply::RetiredDrain => {
+            let mut progress = make_progress_input("stop during drain");
+            progress.header_mut().durability = crate::input::InputDurability::Durable;
+            progress
+        }
+        _ => make_prompt("stop during attached run"),
+    };
+    let input_id = input.id().clone();
+    let (outcome, waiter) = machine
+        .accept_input_with_completion(&session_id, input)
+        .await
+        .unwrap();
+    assert!(outcome.is_accepted());
+    let waiter = waiter.expect("the admitted input has a completion waiter");
+    let retire = async || {
+        let report = machine.retire_runtime(&session_id).await.unwrap();
+        assert_eq!(
+            (report.inputs_pending_drain, report.inputs_abandoned),
+            (1, 0)
+        );
+    };
+    match case {
+        StopDuringApply::RetiredDrain => {
+            retire().await;
+            gates.applying.notified().await;
+        }
+        StopDuringApply::RetireRunning => {
+            gates.applying.notified().await;
+            retire().await;
+        }
+        StopDuringApply::StayAttached => gates.applying.notified().await,
+    }
+    let (before, after, deferred) = match case {
+        StopDuringApply::StayAttached => (PreRunPhase::Attached, MeerkatPhase::Attached, true),
+        _ => (PreRunPhase::Retired, MeerkatPhase::Retired, false),
+    };
+    let run_id = machine
+        .current_run(&session_id)
+        .await
+        .expect("the run in apply");
+
+    {
+        let stop = machine
+            .stop_runtime_executor_until_terminal_if_current(&registration, "stop during apply");
+        tokio::pin!(stop);
+        tokio::select! {
+            result = &mut stop => panic!("stop answered before the executor returned: {result:?}"),
+            () = async {
+                loop {
+                    let state = machine.session_dsl_state(&session_id).await.unwrap();
+                    if state.runtime_stop_deferred {
+                        assert_eq!(state.lifecycle_phase, MeerkatPhase::Running);
+                        assert_eq!(state.current_run_id, Some(mm_dsl::RunId::from_domain(&run_id)));
+                        assert_eq!(state.pre_run_phase, Some(before));
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(gates.stops.load(Ordering::SeqCst), 0);
+                gates.release_apply.notify_one();
+                gates.stopping.notified().await;
+            } => {}
+        }
+
+        let committed = machine.session_dsl_state(&session_id).await.unwrap();
+        assert_eq!(committed.lifecycle_phase, after);
+        assert_eq!(committed.current_run_id, None);
+        assert_eq!(committed.pre_run_phase, None);
+        assert_eq!(committed.runtime_stop_deferred, deferred);
+        assert!(matches!(
+            waiter.wait_authorized().await,
+            CompletionOutcome::CompletedWithoutResult
+        ));
+
+        gates.release_stop.notify_one();
+        assert!(
+            stop.await
+                .expect("the current registration finishes its stop")
+        );
+    }
+
+    assert_eq!(gates.applies.load(Ordering::SeqCst), 1);
+    assert_eq!(gates.stops.load(Ordering::SeqCst), 1);
+    // Executor exit preserves retirement, including the durable archive marker.
+    let terminal = if matches!(case, StopDuringApply::StayAttached) {
+        MeerkatPhase::Stopped
+    } else {
+        MeerkatPhase::Retired
+    };
+    let exited = machine.session_dsl_state(&session_id).await.unwrap();
+    assert_eq!(exited.lifecycle_phase, terminal);
+    assert!(!exited.runtime_stop_deferred);
+    assert_eq!(
+        crate::store::load_runtime_state(store.as_ref(), &runtime_id)
+            .await
+            .unwrap(),
+        Some(dsl_authority::write_back_phase(terminal)),
+    );
+
+    drop(machine);
+    let recovered = MeerkatMachine::persistent(store, memory_blob_store()).unwrap();
+    recovered
+        .register_session(session_id.clone())
+        .await
+        .unwrap();
+    assert!(!recovered.session_has_active_inputs(&session_id).await);
+    let read = recovered
+        .input_terminal_receipt(&session_id, InteractionSelector::InputId(input_id))
+        .await
+        .unwrap()
+        .expect("the committed receipt remains readable");
+    let InputTerminalReceiptRead::Finalized(receipt) = read.report else {
+        panic!("expected a finalized receipt, got {:?}", read.report);
+    };
+    assert_eq!(receipt.run_id(), Some(&run_id));
+    assert_eq!(receipt.terminal(), &InputTerminalOutcome::Consumed);
+    assert!(matches!(
+        receipt.outcome(),
+        CompletionOutcome::CompletedWithoutResult
+    ));
+}
+
+#[tokio::test]
+async fn deferred_stop_survives_retired_drain_commit() {
+    tokio::time::timeout(
+        HANG_GUARD,
+        check_stop_across_run_commit(StopDuringApply::RetiredDrain),
+    )
+    .await
+    .expect("the retired drain and its stop finish");
+}
+
+#[tokio::test]
+async fn deferred_stop_survives_commit_of_a_run_retired_during_apply() {
+    tokio::time::timeout(
+        HANG_GUARD,
+        check_stop_across_run_commit(StopDuringApply::RetireRunning),
+    )
+    .await
+    .expect("the retired run and its stop finish");
+}
+
+#[tokio::test]
+async fn deferred_stop_stays_set_on_return_to_attached_until_executor_exit() {
+    tokio::time::timeout(
+        HANG_GUARD,
+        check_stop_across_run_commit(StopDuringApply::StayAttached),
+    )
+    .await
+    .expect("the attached run and its stop finish");
+}
+
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_retire_with_runtime_loop()
  {
@@ -32330,57 +33173,6 @@ async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_retir
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_recover_with_runtime_loop()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -32392,7 +33184,7 @@ async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_recov
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -32525,57 +33317,6 @@ async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_recov
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_recycle_with_runtime_loop()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -32587,7 +33328,7 @@ async fn meerkat_machine_spine_snapshot_preserves_completion_waiters_after_recyc
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -33805,57 +34546,6 @@ async fn meerkat_machine_spine_snapshot_recycle_splits_completion_and_wait_all_l
 
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_recover_with_runtime_loop() {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -33867,7 +34557,7 @@ async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_recover_with_ru
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -34092,57 +34782,6 @@ async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_recover_with_ru
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_recover_with_runtime_loop_splits_completion_and_wait_all_lifetimes()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -34154,7 +34793,7 @@ async fn meerkat_machine_spine_snapshot_recover_with_runtime_loop_splits_complet
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -34391,57 +35030,6 @@ async fn meerkat_machine_spine_snapshot_recover_with_runtime_loop_splits_complet
 
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_recycle_with_runtime_loop() {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -34453,7 +35041,7 @@ async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_recycle_with_ru
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -34649,57 +35237,6 @@ async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_recycle_with_ru
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_recycle_with_runtime_loop_splits_completion_and_wait_all_lifetimes()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -34711,7 +35248,7 @@ async fn meerkat_machine_spine_snapshot_recycle_with_runtime_loop_splits_complet
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -38119,57 +38656,6 @@ async fn meerkat_machine_spine_snapshot_preserves_wait_all_after_retire_with_run
 #[tokio::test]
 async fn meerkat_machine_spine_snapshot_retire_with_runtime_loop_splits_completion_and_wait_all_lifetimes()
  {
-    struct BlockingExecutor {
-        apply_calls: Arc<AtomicUsize>,
-        control_calls: Arc<AtomicUsize>,
-        apply_started: Arc<Notify>,
-        apply_finished: Arc<Notify>,
-        allow_finish: Arc<Notify>,
-    }
-
-    #[async_trait::async_trait]
-    impl CoreExecutor for BlockingExecutor {
-        async fn apply(
-            &mut self,
-            run_id: RunId,
-            primitive: RunPrimitive,
-        ) -> Result<CoreApplyOutput, CoreExecutorError> {
-            self.apply_calls.fetch_add(1, Ordering::SeqCst);
-            let allowed_to_finish = self.allow_finish.notified();
-            self.apply_started.notify_one();
-            allowed_to_finish.await;
-            self.apply_finished.notify_one();
-
-            Ok(CoreApplyOutput::with_untyped_snapshot(
-                RunBoundaryReceiptDraft {
-                    run_id,
-                    boundary: RunApplyBoundary::RunStart,
-                    contributing_input_ids: primitive.contributing_input_ids().to_vec(),
-                    conversation_digest: None,
-                    message_count: 0,
-                },
-                None,
-                None,
-            ))
-        }
-
-        async fn cancel_after_boundary(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn stop_runtime_executor(
-            &mut self,
-            _reason: String,
-        ) -> Result<(), CoreExecutorError> {
-            self.control_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-    }
-
     let adapter = Arc::new(MeerkatMachine::ephemeral());
     let session_id = SessionId::new();
     let apply_calls = Arc::new(AtomicUsize::new(0));
@@ -38181,7 +38667,7 @@ async fn meerkat_machine_spine_snapshot_retire_with_runtime_loop_splits_completi
     adapter
         .register_session_with_executor(
             session_id.clone(),
-            Box::new(BlockingExecutor {
+            Box::new(SnapshotBlockingExecutor {
                 apply_calls: Arc::clone(&apply_calls),
                 control_calls: Arc::clone(&control_calls),
                 apply_started: Arc::clone(&apply_started),
@@ -45445,6 +45931,192 @@ async fn request_deferred_tools_updates_machine_owned_visibility_state() {
     assert_eq!(state.staged_revision, revision.0);
 }
 
+/// A session's runtime registration can outlive the task that built its
+/// agent, and the next build of that session then starts on the registration
+/// as the earlier build left it. A tool the session loaded from the catalog
+/// does not refuse that build: neither one that holds the tool inline, so
+/// that no tool of it waits, nor one that mounts no tool of that name. The
+/// registration keeps the load.
+#[tokio::test]
+async fn a_build_on_a_kept_registration_is_not_refused_for_a_loaded_deferred_tool() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    let bindings = adapter
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("bindings should prepare");
+    let owner = bindings.tool_visibility_owner().clone();
+    let visible = runtime_deferred_tool("visible", "test");
+    let deferred_tool = runtime_deferred_tool("deferred_tool", "test");
+    let earlier: Arc<[Arc<meerkat_core::ToolDef>]> =
+        vec![Arc::clone(&visible), Arc::clone(&deferred_tool)].into();
+    let names = |list: &[&str]| -> std::collections::BTreeSet<meerkat_core::ToolName> {
+        list.iter()
+            .map(|name| meerkat_core::ToolName::from(*name))
+            .collect()
+    };
+    {
+        let scope = meerkat_core::ToolScope::new_with_visibility_owner(
+            Arc::clone(&earlier),
+            std::collections::HashSet::new(),
+            [meerkat_core::ToolName::from("deferred_tool")]
+                .into_iter()
+                .collect(),
+            owner.clone(),
+        )
+        .expect("the earlier build installs its catalogs");
+        scope
+            .add_requested_deferred_authorities(&[deferred_load_authority(
+                "deferred_tool",
+                meerkat_core::ToolVisibilityWitness {
+                    last_seen_provenance: deferred_tool.provenance.clone(),
+                },
+            )])
+            .expect("the load is accepted");
+        scope
+            .apply_staged(Arc::clone(&earlier))
+            .expect("the boundary applies the load");
+    }
+    let loaded = || {
+        owner
+            .visibility_state()
+            .expect("owner state should be readable")
+            .active_requested_deferred_names
+    };
+    assert_eq!(
+        loaded(),
+        names(&["deferred_tool"]),
+        "the registration holds the load"
+    );
+
+    let inline = meerkat_core::ToolScope::new_with_visibility_owner(
+        Arc::clone(&earlier),
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+        owner.clone(),
+    )
+    .expect("a build that holds the loaded tool inline is not refused");
+    assert_eq!(
+        inline
+            .visible_tool_names()
+            .expect("visible names should read"),
+        names(&["deferred_tool", "visible"])
+    );
+    drop(inline);
+
+    let unmounted = meerkat_core::ToolScope::new_with_visibility_owner(
+        vec![Arc::clone(&visible)].into(),
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+        owner.clone(),
+    )
+    .expect("a build without the loaded tool is not refused");
+    assert_eq!(
+        unmounted
+            .visible_tool_names()
+            .expect("visible names should read"),
+        names(&["visible"]),
+        "a name no tool of the build carries is not offered"
+    );
+    assert_eq!(
+        loaded(),
+        names(&["deferred_tool"]),
+        "the registration still holds the load"
+    );
+}
+
+/// The scope reads the machine's own deferred tool authority catalog from a
+/// registration's visibility owner: the names the machine backs a deferred
+/// request for, as the last replacement left them. A tool is in it from the
+/// boundary that mounts it, and a request for a name it does not hold is the
+/// one the machine refuses.
+#[tokio::test]
+async fn the_registration_owner_reads_the_machines_deferred_authority_catalog() {
+    let adapter = Arc::new(MeerkatMachine::ephemeral());
+    let session_id = SessionId::new();
+    let bindings = adapter
+        .prepare_bindings(session_id.clone())
+        .await
+        .expect("bindings should prepare");
+    let owner = bindings.tool_visibility_owner().clone();
+    let deferred_tool = runtime_deferred_tool("deferred_tool", "test");
+    let late_tool = runtime_deferred_tool("late_tool", "test");
+    let witnessed = |tool: &Arc<meerkat_core::ToolDef>| meerkat_core::ToolVisibilityWitness {
+        last_seen_provenance: tool.provenance.clone(),
+    };
+    let scope = meerkat_core::ToolScope::new_with_visibility_owner(
+        vec![Arc::clone(&deferred_tool)].into(),
+        std::collections::HashSet::new(),
+        [meerkat_core::ToolName::from("deferred_tool")]
+            .into_iter()
+            .collect(),
+        owner,
+    )
+    .expect("the build installs its catalogs");
+    let backed = || {
+        scope
+            .deferred_authority_catalog()
+            .expect("the machine's catalog reads")
+            .expect("a machine owner keeps a catalog")
+    };
+    assert_eq!(
+        backed(),
+        std::collections::BTreeMap::from([(
+            meerkat_core::ToolName::from("deferred_tool"),
+            witnessed(&deferred_tool),
+        )]),
+        "the build backs the tool that waits at the build"
+    );
+
+    let refused = scope
+        .add_requested_deferred_authorities(&[deferred_load_authority(
+            "late_tool",
+            witnessed(&late_tool),
+        )])
+        .expect_err("the machine refuses a request for a name it does not back");
+    assert!(
+        refused.to_string().contains("RequestDeferredTools"),
+        "the refusal is the machine's: {refused}"
+    );
+
+    let promoted = scope
+        .promote_staged_visibility()
+        .expect("the boundary promotes the staged loads");
+    scope
+        .apply_staged_projection(
+            vec![Arc::clone(&deferred_tool), Arc::clone(&late_tool)].into(),
+            std::collections::HashSet::new(),
+            [
+                meerkat_core::ToolName::from("deferred_tool"),
+                meerkat_core::ToolName::from("late_tool"),
+            ]
+            .into_iter()
+            .collect(),
+            &promoted,
+        )
+        .expect("the boundary mounts the late tool");
+    assert_eq!(
+        backed(),
+        std::collections::BTreeMap::from([
+            (
+                meerkat_core::ToolName::from("deferred_tool"),
+                witnessed(&deferred_tool),
+            ),
+            (
+                meerkat_core::ToolName::from("late_tool"),
+                witnessed(&late_tool),
+            ),
+        ]),
+        "the boundary that mounts a tool backs it"
+    );
+    scope
+        .add_requested_deferred_authorities(&[deferred_load_authority(
+            "late_tool",
+            witnessed(&late_tool),
+        )])
+        .expect("the machine takes the request after the boundary");
+}
+
 #[tokio::test]
 async fn machine_requested_deferred_names_rejects_name_only_staging() {
     let adapter = Arc::new(MeerkatMachine::ephemeral());
@@ -52520,7 +53192,7 @@ async fn cancelled_materialization_prepare_waits_for_revive_persistence_before_e
             .expect_err("materialization prepare caller must be cancelled")
             .is_cancelled()
     );
-    let phase_while_persistence_is_gated = {
+    let aborting_while_persistence_is_gated = {
         let sessions = machine.sessions.read().await;
         let entry = sessions
             .get(&session_id)
@@ -52529,18 +53201,17 @@ async fn cancelled_materialization_prepare_waits_for_revive_persistence_before_e
             .materialization_claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .phase
+            .is_aborting()
     };
-    assert_ne!(
-        phase_while_persistence_is_gated,
-        crate::RuntimeActorMaterializationClaimPhase::Aborting,
+    assert!(
+        !aborting_while_persistence_is_gated,
         "caller cancellation must not begin rollback while revive persistence is unresolved"
     );
 
     release_lifecycle_commit.notify_one();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let phase = {
+            let vacant = {
                 let sessions = machine.sessions.read().await;
                 let entry = sessions
                     .get(&session_id)
@@ -52549,9 +53220,9 @@ async fn cancelled_materialization_prepare_waits_for_revive_persistence_before_e
                     .materialization_claim_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .phase
+                    .is_vacant()
             };
-            if phase == crate::RuntimeActorMaterializationClaimPhase::Vacant {
+            if vacant {
                 break;
             }
             tokio::task::yield_now().await;
@@ -54690,10 +55361,27 @@ fn runtime_parity_schema() -> &'static MachineSchema {
     SCHEMA.get_or_init(modeled_meerkat_kernel::schema)
 }
 
-/// The test oracle over [`runtime_parity_schema`], built once.
+/// The additive record authority for the Runtime parity oracle. Transition
+/// structure remains the shared DSL; only explicit typed consumers use this.
+fn runtime_parity_typed_schema() -> &'static meerkat_machine_schema::TypedMachineSchema {
+    static SCHEMA: std::sync::OnceLock<meerkat_machine_schema::TypedMachineSchema> =
+        std::sync::OnceLock::new();
+    SCHEMA.get_or_init(meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine)
+}
+
+fn runtime_typed_kernel(schema: MachineSchema) -> GeneratedMachineKernel {
+    let typed = meerkat_machine_schema::TypedMachineSchema::try_new(
+        schema,
+        runtime_parity_typed_schema().record_metadata().clone(),
+    )
+    .expect("Runtime oracle schema retains validated record metadata");
+    GeneratedMachineKernel::new_typed(typed)
+}
+
+/// The explicitly typed test oracle over [`runtime_parity_schema`], built once.
 fn runtime_parity_kernel() -> &'static GeneratedMachineKernel {
     static KERNEL: std::sync::OnceLock<GeneratedMachineKernel> = std::sync::OnceLock::new();
-    KERNEL.get_or_init(|| GeneratedMachineKernel::new(runtime_parity_schema().clone()))
+    KERNEL.get_or_init(|| runtime_typed_kernel(runtime_parity_schema().clone()))
 }
 
 fn runtime_modeled_named_type_is_u64(name: &str) -> bool {
@@ -54910,6 +55598,10 @@ fn runtime_modeled_kernel_value_from_json(ty: &TypeRef, value: &serde_json::Valu
                     .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default()),
             )),
         },
+        TypeRef::Named(name) if name.as_str() == "SessionLlmIdentity" => KernelValue::Named {
+            type_name: name.clone(),
+            value: Box::new(runtime_modeled_llm_identity_inner_from_json(value)),
+        },
         TypeRef::Named(name) if name.as_str() == "SessionLlmCapabilitySurface" => {
             KernelValue::Named {
                 type_name: name.clone(),
@@ -55003,6 +55695,9 @@ fn runtime_modeled_json_from_kernel_value(value: &KernelValue) -> serde_json::Va
         }
         KernelValue::Named { type_name, value } if type_name.as_str() == "ToolFilter" => {
             runtime_modeled_tool_filter_json_from_inner(value)
+        }
+        KernelValue::Named { type_name, value } if type_name.as_str() == "SessionLlmIdentity" => {
+            runtime_modeled_llm_identity_json_from_inner(value)
         }
         KernelValue::Named { value, .. } => runtime_modeled_json_from_kernel_value(value),
         KernelValue::NamedVariant { variant, .. } => {
@@ -55466,13 +56161,93 @@ fn runtime_parity_named_type(name: &str) -> NamedTypeId {
     NamedTypeId::parse(name).expect("named type slug")
 }
 
-/// A session LLM identity as the audit carries it: one opaque text. The
-/// machine only ever compares two identities for equality.
+/// Project the complete catalog identity record. Authentication stays an
+/// opaque equality token; the catalog does not inspect its internal fields.
 fn runtime_parity_llm_identity_json(identity: &mm_dsl::SessionLlmIdentity) -> serde_json::Value {
-    serde_json::json!(format!("{identity:?}"))
+    serde_json::json!({
+        "model": identity.model,
+        "provider": format!("{:?}", identity.provider),
+        "self_hosted_server_id": identity.self_hosted_server_id,
+        "provider_params_repr": identity.provider_params_repr,
+        "auth_binding": identity.auth_binding.as_ref().map(|binding| format!("{binding:?}")),
+    })
 }
 
-/// A capability surface as the JSON object of its fields.
+// These are opaque text fields, including provider_params_repr whose contents
+// may themselves be valid JSON. Preserve text instead of reparsing it.
+fn runtime_modeled_llm_identity_text_json(value: &KernelValue) -> serde_json::Value {
+    match value {
+        KernelValue::String(text) => serde_json::Value::String(text.clone()),
+        KernelValue::Named { value, .. } => runtime_modeled_llm_identity_text_json(value),
+        other => runtime_modeled_json_from_kernel_value(other),
+    }
+}
+
+fn runtime_modeled_llm_identity_json_from_inner(value: &KernelValue) -> serde_json::Value {
+    let KernelValue::Map(fields) = value else {
+        return runtime_modeled_json_from_kernel_value(value);
+    };
+    let mut object = serde_json::Map::new();
+    for (key, value) in fields {
+        let KernelValue::String(name) = key else {
+            continue;
+        };
+        let json = match name.as_str() {
+            "model" => runtime_modeled_llm_identity_text_json(value),
+            "self_hosted_server_id" | "provider_params_repr" | "auth_binding" => match value {
+                KernelValue::None => serde_json::Value::Null,
+                KernelValue::Map(option) if option.len() == 1 => option
+                    .get(&KernelValue::String("value".into()))
+                    .map(runtime_modeled_llm_identity_text_json)
+                    .unwrap_or_else(|| runtime_modeled_json_from_kernel_value(value)),
+                other => runtime_modeled_llm_identity_text_json(other),
+            },
+            _ => runtime_modeled_json_from_kernel_value(value),
+        };
+        object.insert(name.clone(), json);
+    }
+    serde_json::Value::Object(object)
+}
+
+fn runtime_modeled_llm_identity_inner_from_json(value: &serde_json::Value) -> KernelValue {
+    let mut fields = BTreeMap::new();
+    if let Some(object) = value.as_object() {
+        for (name, value) in object {
+            let decoded = match (name.as_str(), value) {
+                ("model", serde_json::Value::String(text)) => KernelValue::String(text.clone()),
+                ("provider", serde_json::Value::String(_)) => {
+                    runtime_modeled_kernel_value_from_json(
+                        &TypeRef::Named(runtime_parity_named_type("Provider")),
+                        value,
+                    )
+                }
+                (
+                    "self_hosted_server_id" | "provider_params_repr" | "auth_binding",
+                    serde_json::Value::Null,
+                ) => KernelValue::None,
+                (
+                    "self_hosted_server_id" | "provider_params_repr",
+                    serde_json::Value::String(text),
+                ) => runtime_modeled_option_some(KernelValue::String(text.clone())),
+                ("auth_binding", serde_json::Value::String(text)) => {
+                    runtime_modeled_option_some(KernelValue::Named {
+                        type_name: runtime_parity_named_type("AuthBindingRef"),
+                        value: Box::new(KernelValue::String(text.clone())),
+                    })
+                }
+                // Preserve an invalid shape for the schema validator to reject;
+                // do not manufacture a valid optional value or omit extra keys.
+                _ => KernelValue::Bool(false),
+            };
+            fields.insert(KernelValue::String(name.clone()), decoded);
+        }
+    }
+    KernelValue::Map(fields)
+}
+
+/// Project the catalog's complete eleven-field capability record. The
+/// runtime-only supports_mid_conversation_system_messages flag is outside
+/// this catalog's current modeled field set and is not an extra record key.
 fn runtime_parity_capability_surface_json(
     surface: &mm_dsl::SessionLlmCapabilitySurface,
 ) -> serde_json::Value {
@@ -55485,12 +56260,153 @@ fn runtime_parity_capability_surface_json(
         "image_input": surface.image_input,
         "image_tool_results": surface.image_tool_results,
         "supports_web_search": surface.supports_web_search,
-        "supports_mid_conversation_system_messages":
-            surface.supports_mid_conversation_system_messages,
         "image_generation": surface.image_generation,
         "realtime": surface.realtime,
         "call_timeout_secs": surface.call_timeout_secs,
     })
+}
+
+#[test]
+fn runtime_parity_llm_record_projection_matches_generated_helper_types() {
+    let identity = mm_dsl::SessionLlmIdentity {
+        model: "model-a".into(),
+        provider: mm_dsl::Provider::OpenAI,
+        self_hosted_server_id: Some("server-a".into()),
+        provider_params_repr: Some("{}".into()),
+        auth_binding: Some(mm_dsl::AuthBindingRef {
+            realm_id: "realm-a".into(),
+            binding_id: "binding-a".into(),
+            profile_id: None,
+        }),
+    };
+    let json = runtime_parity_llm_identity_json(&identity);
+    assert_eq!(json.as_object().expect("identity record").len(), 5);
+    let identity_ty = TypeRef::Named(runtime_parity_named_type("SessionLlmIdentity"));
+    let decoded = runtime_modeled_kernel_value_from_json(&identity_ty, &json);
+    assert_eq!(runtime_modeled_json_from_kernel_value(&decoded), json);
+    let kernel = runtime_parity_kernel();
+    let state = kernel.initial_state().expect("oracle state");
+    let args = |value| {
+        BTreeMap::from([
+            (
+                meerkat_machine_schema::identity::FieldId::parse("target_identity").expect("field"),
+                value,
+            ),
+            (
+                meerkat_machine_schema::identity::FieldId::parse("target_profile_provider")
+                    .expect("field"),
+                runtime_modeled_option_some(runtime_modeled_kernel_value_from_json(
+                    &TypeRef::Named(runtime_parity_named_type("Provider")),
+                    &json["provider"],
+                )),
+            ),
+            (
+                meerkat_machine_schema::identity::FieldId::parse("target_profile_model")
+                    .expect("field"),
+                runtime_modeled_option_some(KernelValue::String(identity.model.clone())),
+            ),
+            (
+                meerkat_machine_schema::identity::FieldId::parse(
+                    "target_capability_surface_status",
+                )
+                .expect("field"),
+                runtime_modeled_kernel_value_from_json(
+                    &TypeRef::Named(runtime_parity_named_type(
+                        "SessionLlmCapabilitySurfaceStatus",
+                    )),
+                    &serde_json::json!("Resolved"),
+                ),
+            ),
+        ])
+    };
+    assert_eq!(
+        kernel
+            .evaluate_helper(
+                &state,
+                "meerkat_session_llm_profile_provenance_matches",
+                &args(decoded)
+            )
+            .expect("complete identity"),
+        KernelValue::Bool(true)
+    );
+    let old = runtime_modeled_kernel_value_from_json(
+        &identity_ty,
+        &serde_json::json!(format!("{identity:?}")),
+    );
+    assert!(
+        kernel
+            .evaluate_helper(
+                &state,
+                "meerkat_session_llm_profile_provenance_matches",
+                &args(old)
+            )
+            .is_err()
+    );
+    let mut missing = json.clone();
+    missing.as_object_mut().expect("record").remove("provider");
+    assert!(
+        kernel
+            .evaluate_helper(
+                &state,
+                "meerkat_session_llm_profile_provenance_matches",
+                &args(runtime_modeled_kernel_value_from_json(
+                    &identity_ty,
+                    &missing
+                ))
+            )
+            .is_err()
+    );
+
+    let surface = mm_dsl::SessionLlmCapabilitySurface {
+        image_tool_results: true,
+        supports_mid_conversation_system_messages: true,
+        ..Default::default()
+    };
+    let json = runtime_parity_capability_surface_json(&surface);
+    assert_eq!(json.as_object().expect("capability record").len(), 11);
+    assert!(
+        json.get("supports_mid_conversation_system_messages")
+            .is_none()
+    );
+    let ty = TypeRef::Named(runtime_parity_named_type("SessionLlmCapabilitySurface"));
+    let args = |value| {
+        BTreeMap::from([
+            (
+                meerkat_machine_schema::identity::FieldId::parse("target_capability_surface")
+                    .expect("field"),
+                value,
+            ),
+            (
+                meerkat_machine_schema::identity::FieldId::parse("next_capability_base_filter")
+                    .expect("field"),
+                runtime_modeled_named_tool_filter(&meerkat_core::ToolFilter::All),
+            ),
+        ])
+    };
+    assert_eq!(
+        kernel
+            .evaluate_helper(
+                &state,
+                "meerkat_session_llm_capability_base_filter_matches",
+                &args(runtime_modeled_kernel_value_from_json(&ty, &json))
+            )
+            .expect("complete capability"),
+        KernelValue::Bool(true)
+    );
+    let mut extra = json;
+    extra.as_object_mut().expect("record").insert(
+        "supports_mid_conversation_system_messages".into(),
+        serde_json::json!(true),
+    );
+    assert!(
+        kernel
+            .evaluate_helper(
+                &state,
+                "meerkat_session_llm_capability_base_filter_matches",
+                &args(runtime_modeled_kernel_value_from_json(&ty, &extra))
+            )
+            .is_err()
+    );
 }
 
 fn runtime_parity_optional_capability_surface_json(
@@ -55641,6 +56557,279 @@ fn runtime_modeled_visibility_delta_value(
             field("revision_bumped", KernelValue::Bool(delta.revision_bumped)),
         ]))),
     }
+}
+
+/// Capture the typed input before the prepared command is consumed. The
+/// fork replays this value independently of the oracle's captured pins.
+fn runtime_parity_reconfigure_typed_input(
+    command: &MeerkatMachineCommand,
+) -> Option<mm_dsl::MeerkatMachineInput> {
+    let MeerkatMachineCommand::ReconfigureSessionLlmIdentity {
+        previous_identity,
+        previous_visibility_state,
+        previous_capability_surface,
+        previous_capability_surface_status,
+        view_image_tool_available,
+        previous_view_image_visible,
+        next_view_image_visible,
+        previous_active_visibility_revision,
+        previous_staged_visibility_revision,
+        target_identity,
+        target_capability_surface,
+        next_visibility_state,
+        next_capability_base_filter,
+        next_active_visibility_revision,
+        tool_visibility_delta,
+        ..
+    } = command
+    else {
+        return None;
+    };
+    Some(mm_dsl::MeerkatMachineInput::ReconfigureSessionLlmIdentity {
+        previous_identity: mm_dsl::SessionLlmIdentity::from_domain(previous_identity),
+        previous_visibility_state: mm_dsl::SessionToolVisibilityState::from_domain(
+            previous_visibility_state,
+        ),
+        previous_capability_surface: previous_capability_surface
+            .as_ref()
+            .map(mm_dsl::SessionLlmCapabilitySurface::from_domain),
+        previous_capability_surface_status: mm_dsl::SessionLlmCapabilitySurfaceStatus::from_domain(
+            previous_capability_surface_status,
+        ),
+        previous_capability_base_filter: mm_dsl::ToolFilter::from_domain(
+            &previous_visibility_state.capability_base_filter,
+        ),
+        view_image_tool_available: *view_image_tool_available,
+        previous_view_image_visible: *previous_view_image_visible,
+        next_view_image_visible: *next_view_image_visible,
+        previous_active_visibility_revision: *previous_active_visibility_revision,
+        previous_staged_visibility_revision: *previous_staged_visibility_revision,
+        target_identity: mm_dsl::SessionLlmIdentity::from_domain(target_identity),
+        target_capability_surface: mm_dsl::SessionLlmCapabilitySurface::from_domain(
+            target_capability_surface,
+        ),
+        next_visibility_state: mm_dsl::SessionToolVisibilityState::from_domain(
+            next_visibility_state,
+        ),
+        next_capability_base_filter: mm_dsl::ToolFilter::from_domain(next_capability_base_filter),
+        next_active_visibility_revision: *next_active_visibility_revision,
+        tool_visibility_delta: mm_dsl::SessionToolVisibilityDelta::from_domain(
+            tool_visibility_delta,
+        ),
+    })
+}
+
+/// Mirror the visibility owner's input construction, using the prepared
+/// next state and the authorization emitted by the fork's own first step.
+fn runtime_parity_typed_reconfigure_replacement(
+    next: &mm_dsl::SessionToolVisibilityState,
+    capability_base_filter: &mm_dsl::ToolFilter,
+    active_revision: u64,
+) -> mm_dsl::MeerkatMachineInput {
+    let authorities = |names: &BTreeSet<meerkat_core::ToolName>| {
+        names
+            .iter()
+            .filter_map(|name| {
+                next.requested_witnesses
+                    .get(name)
+                    .map(|witness| (name.clone(), witness.clone()))
+            })
+            .collect()
+    };
+    mm_dsl::MeerkatMachineInput::ReplaceVisibilityState {
+        capability_base_filter: capability_base_filter.clone(),
+        inherited_base_filter: next.inherited_base_filter.clone(),
+        policy_base_filter: next.policy_base_filter.clone(),
+        active_filter: next.active_filter.clone(),
+        staged_filter: next.staged_filter.clone(),
+        active_revision,
+        staged_revision: next.staged_revision,
+        active_deferred_names: next.active_requested_deferred_names.clone(),
+        staged_deferred_names: next.staged_requested_deferred_names.clone(),
+        requested_witnesses: next.requested_witnesses.clone(),
+        filter_witnesses: next.filter_witnesses.clone(),
+        active_deferred_authorities: authorities(&next.active_requested_deferred_names),
+        staged_deferred_authorities: authorities(&next.staged_requested_deferred_names),
+    }
+}
+
+/// Build every replacement argument from the captured plan and the oracle's
+/// own authorization. No runtime post-state is an input to this projection.
+fn runtime_parity_reconfigure_replacement_pins(
+    captured: &BTreeMap<&'static str, RuntimeModeledPin>,
+    own_effects: &[KernelEffect],
+) -> Result<BTreeMap<&'static str, RuntimeModeledPin>, String> {
+    let Some(RuntimeModeledPin::Kernel(KernelValue::Named { type_name, value })) =
+        captured.get("next_visibility_state")
+    else {
+        return Err("reconfigure replay lacks a captured typed next visibility state".into());
+    };
+    if type_name.as_str() != "SessionToolVisibilityState" {
+        return Err("reconfigure replay captured the wrong next visibility type".into());
+    }
+    let KernelValue::Map(fields) = value.as_ref() else {
+        return Err("reconfigure replay next visibility state is not a record".into());
+    };
+    let field = |name: &str| {
+        fields
+            .get(&KernelValue::String(name.into()))
+            .cloned()
+            .ok_or_else(|| format!("reconfigure replay next visibility state lacks {name}"))
+    };
+    let mut resolved = own_effects
+        .iter()
+        .filter(|effect| effect.variant.as_str() == "SessionLlmReconfigurePlanResolved");
+    let effect = resolved
+        .next()
+        .ok_or("reconfigure replay lacks Own authorization")?;
+    if resolved.next().is_some() {
+        return Err("reconfigure replay has duplicate Own authorization".into());
+    }
+    let authorized = |name: &str| {
+        effect
+            .fields
+            .get(&modeled_field_id(name))
+            .cloned()
+            .ok_or_else(|| format!("reconfigure replay authorization lacks {name}"))
+    };
+    let capability = authorized("current_capability_base_filter")?;
+    let revision = authorized("active_visibility_revision")?;
+    if !matches!(&capability, KernelValue::Named { type_name, .. } if type_name.as_str() == "ToolFilter")
+        || !matches!(&revision, KernelValue::U64(_))
+    {
+        return Err("reconfigure replay authorization has malformed filter or revision".into());
+    }
+    let KernelValue::Map(witnesses) = field("requested_witnesses")? else {
+        return Err("reconfigure replay requested witnesses are not a map".into());
+    };
+    let authorities = |name: &str| -> Result<KernelValue, String> {
+        let KernelValue::Set(names) = field(name)? else {
+            return Err(format!("reconfigure replay {name} is not a set"));
+        };
+        Ok(KernelValue::Map(
+            names
+                .iter()
+                .filter_map(|name| {
+                    witnesses
+                        .get(name)
+                        .map(|witness| (name.clone(), witness.clone()))
+                })
+                .collect(),
+        ))
+    };
+    let mut pins = BTreeMap::from([
+        (
+            "capability_base_filter",
+            RuntimeModeledPin::Kernel(capability),
+        ),
+        ("active_revision", RuntimeModeledPin::Kernel(revision)),
+        (
+            "active_deferred_authorities",
+            RuntimeModeledPin::Kernel(authorities("active_requested_deferred_names")?),
+        ),
+        (
+            "staged_deferred_authorities",
+            RuntimeModeledPin::Kernel(authorities("staged_requested_deferred_names")?),
+        ),
+    ]);
+    for (argument, source) in [
+        ("inherited_base_filter", "inherited_base_filter"),
+        ("policy_base_filter", "policy_base_filter"),
+        ("active_filter", "active_filter"),
+        ("staged_filter", "staged_filter"),
+        ("staged_revision", "staged_revision"),
+        ("active_deferred_names", "active_requested_deferred_names"),
+        ("staged_deferred_names", "staged_requested_deferred_names"),
+        ("requested_witnesses", "requested_witnesses"),
+        ("filter_witnesses", "filter_witnesses"),
+    ] {
+        pins.insert(argument, RuntimeModeledPin::Kernel(field(source)?));
+    }
+    Ok(pins)
+}
+
+/// The archived Own-only counterexample covers the omitted-step defect.
+/// This control checks the new projection's capture/authorization boundary
+/// and submits a tampered replacement to the real generated guard.
+#[tokio::test]
+async fn runtime_parity_reconfigure_replay_requires_prepared_payload_and_authority() {
+    let schema = runtime_parity_schema();
+    let probe = RuntimeParityProbeInput::ReconfigureSessionLlmIdentity;
+    let runtime = execute_runtime_parity_probe(RuntimeParityPhase::Idle, probe).await;
+    let before = runtime.before.as_ref().expect("captured pre-state");
+    let input = runtime_modeled_kernel_input_for(schema, before, probe, Some(&runtime))
+        .expect("captured own input");
+    let own = runtime_parity_kernel()
+        .transition(&runtime_modeled_kernel_state(schema, before), &input)
+        .expect("own transition authorizes the plan");
+    let captured = runtime.captured_arguments.as_ref().expect("captured plan");
+    let pins = runtime_parity_reconfigure_replacement_pins(captured, &own.effects)
+        .expect("complete replacement pins");
+    assert_eq!(pins.len(), 13);
+    let replacement =
+        runtime_modeled_kernel_input_from_pins(schema, "ReplaceVisibilityState", pins)
+            .expect("declared replacement input");
+    let replaced = runtime_parity_kernel()
+        .transition(&own.next_state, &replacement)
+        .expect("real replacement guards admit the authorized plan");
+    assert_eq!(
+        replaced.next_state.fields[&modeled_field_id("active_visibility_revision")],
+        replacement.fields[&modeled_field_id("active_revision")],
+    );
+    assert_eq!(
+        replaced.next_state.fields[&modeled_field_id("staged_visibility_revision")],
+        replacement.fields[&modeled_field_id("staged_revision")],
+    );
+    // Missing capture or absent/duplicate Own authorization cannot produce
+    // defaulted replacement arguments.
+    assert!(runtime_parity_reconfigure_replacement_pins(&BTreeMap::new(), &own.effects).is_err());
+    assert!(runtime_parity_reconfigure_replacement_pins(captured, &[]).is_err());
+    let mut duplicate = own.effects.clone();
+    duplicate.extend(own.effects.clone());
+    assert!(runtime_parity_reconfigure_replacement_pins(captured, &duplicate).is_err());
+    let mut malformed = captured.clone();
+    malformed.insert(
+        "next_visibility_state",
+        RuntimeModeledPin::Kernel(KernelValue::String("bad".into())),
+    );
+    assert!(runtime_parity_reconfigure_replacement_pins(&malformed, &own.effects).is_err());
+
+    // A changed captured active revision cannot replace the authorization
+    // the oracle's successful Own step emitted.
+    let mut altered = captured.clone();
+    let Some(RuntimeModeledPin::Kernel(KernelValue::Named { value, .. })) =
+        altered.get_mut("next_visibility_state")
+    else {
+        panic!("typed visibility state");
+    };
+    let KernelValue::Map(fields) = value.as_mut() else {
+        panic!("visibility record");
+    };
+    fields.insert(
+        KernelValue::String("active_revision".into()),
+        KernelValue::U64(999),
+    );
+    let authorized = runtime_modeled_kernel_input_from_pins(
+        schema,
+        "ReplaceVisibilityState",
+        runtime_parity_reconfigure_replacement_pins(&altered, &own.effects)
+            .expect("authorized pins"),
+    )
+    .expect("authorized input");
+    assert_eq!(authorized.fields, replacement.fields);
+
+    // Keep every real replacement guard: the current surface rejects All
+    // where its authorized capability filter must deny view_image.
+    let mut tampered = replacement;
+    tampered.fields.insert(
+        modeled_field_id("capability_base_filter"),
+        runtime_modeled_named_tool_filter(&meerkat_core::ToolFilter::All),
+    );
+    assert!(
+        runtime_parity_kernel()
+            .transition(&own.next_state, &tampered)
+            .is_err()
+    );
 }
 
 /// The arguments of the reconfigure input, read off the command the shell
@@ -56402,7 +57591,7 @@ fn assert_modeled_meerkat_transition_matches_runtime_after(
     input: &KernelInput,
     runtime_after: &RuntimeParitySnapshotSummary,
 ) {
-    let outcome = GeneratedMachineKernel::new(modeled_meerkat_kernel::schema())
+    let outcome = runtime_typed_kernel(modeled_meerkat_kernel::schema())
         .transition(&runtime_modeled_kernel_state(schema, before), input)
         .expect("modeled transition should succeed");
     let schema_after =
@@ -56428,7 +57617,7 @@ fn assert_modeled_meerkat_post_admission_signal_matches_runtime(
     input: &KernelInput,
     runtime_signal: crate::driver::ephemeral::PostAdmissionSignal,
 ) {
-    let outcome = GeneratedMachineKernel::new(modeled_meerkat_kernel::schema())
+    let outcome = runtime_typed_kernel(modeled_meerkat_kernel::schema())
         .transition(&runtime_modeled_kernel_state(schema, before), input)
         .expect("modeled transition should succeed");
     let modeled_signal = runtime_modeled_post_admission_signal_from_effects(&outcome.effects);
@@ -56493,7 +57682,7 @@ fn modeled_tool_filter_input_rejects_legacy_json_string_payload() {
             ("witnesses", runtime_modeled_witness_map()),
         ],
     );
-    let kernel = GeneratedMachineKernel::new(schema);
+    let kernel = runtime_typed_kernel(schema);
     let state = kernel.initial_state().expect("initial modeled state");
     let err = kernel
         .transition(&state, &input)
@@ -56695,7 +57884,7 @@ async fn modeled_meerkat_accept_with_completion_attached_steer_matches_runtime()
             ("wake_if_idle", KernelValue::Bool(false)),
         ],
     );
-    let accept_outcome = GeneratedMachineKernel::new(modeled_meerkat_kernel::schema())
+    let accept_outcome = runtime_typed_kernel(modeled_meerkat_kernel::schema())
         .transition(&runtime_modeled_kernel_state(&schema, &before), &input)
         .expect("modeled AcceptWithCompletion should succeed");
     let prepare_input = modeled_kernel_input(
@@ -56708,7 +57897,7 @@ async fn modeled_meerkat_accept_with_completion_attached_steer_matches_runtime()
             ("run_id", runtime_modeled_run_id_value()),
         ],
     );
-    let prepare_outcome = GeneratedMachineKernel::new(modeled_meerkat_kernel::schema())
+    let prepare_outcome = runtime_typed_kernel(modeled_meerkat_kernel::schema())
         .transition(&accept_outcome.next_state, &prepare_input)
         .expect("modeled Prepare should succeed after attached AcceptWithCompletion");
     let schema_after =
@@ -58880,6 +60069,7 @@ async fn prepare_runtime_parity_routing_probe(
 struct RuntimeParityPreparedCall {
     command: Option<MeerkatMachineCommand>,
     arguments: Option<BTreeMap<&'static str, RuntimeModeledPin>>,
+    reconfigure_input: Option<mm_dsl::MeerkatMachineInput>,
 }
 
 async fn prepare_runtime_parity_probe(
@@ -58919,6 +60109,7 @@ async fn prepare_runtime_parity_probe(
         match command {
             Ok(command) => {
                 prepared.arguments = runtime_parity_reconfigure_arguments(&command);
+                prepared.reconfigure_input = runtime_parity_reconfigure_typed_input(&command);
                 prepared.command = Some(command);
                 setup_tags.push("llm_reconfigure_prepared".to_string());
             }
@@ -59363,6 +60554,12 @@ fn summarize_runtime_parity_driver_error(error: &RuntimeDriverError) -> String {
         RuntimeDriverError::NotReady { state } => {
             format!("not_ready:{}", runtime_parity_state_label(*state))
         }
+        RuntimeDriverError::BuildReleasePending { state } => {
+            format!(
+                "build_release_pending:{}",
+                runtime_parity_state_label(*state)
+            )
+        }
         RuntimeDriverError::ValidationFailed { reason } => {
             format!("validation_failed:{reason}")
         }
@@ -59429,6 +60626,11 @@ fn summarize_runtime_parity_driver_error(error: &RuntimeDriverError) -> String {
             "recovery_repair_blocked:{}:{reason}",
             evidence_digest.as_deref().unwrap_or("none")
         ),
+        RuntimeDriverError::ReloadOperationNotKept {
+            session_id,
+            operation_id,
+            refusal,
+        } => format!("reload_operation_not_kept:{session_id}:{operation_id}:{refusal:?}"),
         RuntimeDriverError::UnregisterFinalizationOutcomeUnknown { reason } => {
             format!("unregister_finalization_outcome_unknown:{reason}")
         }
@@ -59637,6 +60839,7 @@ enum RuntimeParityStagedInput {
     AttachSessionIngress,
     SpawnDrain,
     StageVisibilityFilter,
+    ReplaceVisibilityState,
     BeginUnregisterSession,
     RuntimeLoopStoppedForUnregister,
     CommsDrainExitedForUnregister,
@@ -59656,6 +60859,9 @@ impl RuntimeParityStagedInput {
             Self::AttachSessionIngress => SchemaMeerkatMachineInputVariant::AttachSessionIngress,
             Self::SpawnDrain => SchemaMeerkatMachineInputVariant::SpawnDrain,
             Self::StageVisibilityFilter => SchemaMeerkatMachineInputVariant::StageVisibilityFilter,
+            Self::ReplaceVisibilityState => {
+                SchemaMeerkatMachineInputVariant::ReplaceVisibilityState
+            }
             Self::BeginUnregisterSession => {
                 SchemaMeerkatMachineInputVariant::BeginUnregisterSession
             }
@@ -59690,6 +60896,11 @@ fn runtime_parity_staged_inputs(
     use RuntimeParityStagedInput as Staged;
 
     match (probe, phase) {
+        // Successful reconfiguration applies the authorized visibility state
+        // through its owner after the own transition and host persistence.
+        (Probe::ReconfigureSessionLlmIdentity, Phase::Idle | Phase::Attached | Phase::Running) => {
+            vec![Staged::Own, Staged::ReplaceVisibilityState]
+        }
         // The shell registers before it prepares, in every phase: the
         // machine owns whether that registration restates the entry or
         // revives a stopped one.
@@ -59769,6 +60980,9 @@ fn runtime_parity_typed_staged_input(
 
     let session_id = mm_dsl::SessionId::from_domain(&fixture.session_id);
     Some(match step {
+        // Reconfiguration needs its captured plan and the preceding effect;
+        // runtime_parity_fork_replay supplies them rather than defaults.
+        Staged::ReplaceVisibilityState => return None,
         Staged::RegisterSession => Input::RegisterSession {
             session_id,
             // The shell restates the epoch of the entry it registered.
@@ -59904,17 +61118,67 @@ fn runtime_parity_fork_replay(
     probe: RuntimeParityProbeInput,
     fixture: &RuntimeParityFixture,
     left: &mm_dsl::MeerkatMachineState,
+    mut reconfigure_input: Option<mm_dsl::MeerkatMachineInput>,
 ) -> Option<RuntimeParityForkReport> {
+    let next_visibility = match reconfigure_input.as_ref() {
+        Some(mm_dsl::MeerkatMachineInput::ReconfigureSessionLlmIdentity {
+            next_visibility_state,
+            ..
+        }) => Some(next_visibility_state.clone()),
+        _ => None,
+    };
+    let mut reconfigure_authority = None;
     let mut steps = Vec::new();
     let mut refused = None;
     for step in runtime_parity_staged_inputs(phase, probe) {
-        let input = runtime_parity_typed_staged_input(step, probe, fixture, fork.state(), left)?;
+        let input = if step == RuntimeParityStagedInput::Own
+            && matches!(
+                probe,
+                RuntimeParityProbeInput::ReconfigureSessionLlmIdentity
+            ) {
+            reconfigure_input.take()?
+        } else if step == RuntimeParityStagedInput::ReplaceVisibilityState {
+            let (filter, revision) = reconfigure_authority.as_ref()?;
+            runtime_parity_typed_reconfigure_replacement(
+                next_visibility.as_ref()?,
+                filter,
+                *revision,
+            )
+        } else {
+            runtime_parity_typed_staged_input(step, probe, fixture, fork.state(), left)?
+        };
         let name = step.input_variant(probe).as_str();
         match mm_dsl::MeerkatMachineMutator::apply(&mut fork, input) {
-            Ok(transition) => steps.push(format!(
-                "{name}: fired {:?} -> {:?}",
-                transition.from_phase, transition.to_phase
-            )),
+            Ok(transition) => {
+                steps.push(format!(
+                    "{name}: fired {:?} -> {:?}",
+                    transition.from_phase, transition.to_phase
+                ));
+                if step == RuntimeParityStagedInput::Own
+                    && matches!(
+                        probe,
+                        RuntimeParityProbeInput::ReconfigureSessionLlmIdentity
+                    )
+                {
+                    for effect in transition.effects() {
+                        if let mm_dsl::MeerkatMachineEffect::SessionLlmReconfigurePlanResolved {
+                            current_capability_base_filter,
+                            active_visibility_revision,
+                            ..
+                        } = effect
+                            && reconfigure_authority
+                                .replace((
+                                    current_capability_base_filter.clone(),
+                                    *active_visibility_revision,
+                                ))
+                                .is_some()
+                        {
+                            return None;
+                        }
+                    }
+                    reconfigure_authority.as_ref()?;
+                }
+            }
             Err(error) => {
                 steps.push(format!(
                     "{name}: refused ({})",
@@ -59973,9 +61237,12 @@ async fn execute_runtime_parity_probe_inner(
     let mut before = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
     // The State is read with no await between the read and the call, and
     // again with none between the call's return and the read. The test runs
-    // on a current-thread runtime, so no other task runs in either gap: the
-    // two States are what the call started from and what it left. The fork
-    // is taken with the first read: the same State, as an authority.
+    // on a current-thread runtime, so no other task of this runtime runs in
+    // either gap. An attached session's loop and an admission's boundary
+    // work run on the process's own runtimes, on threads this runtime does
+    // not order; the hold below keeps them out of the second gap. The two
+    // States are what the call started from and what it left. The fork is
+    // taken with the first read: the same State, as an authority.
     let state_before = read_state();
     let fork = authority.as_ref().map(|authority| {
         authority
@@ -59983,16 +61250,56 @@ async fn execute_runtime_parity_probe_inner(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fork()
     });
+    // An accepted input's wake is not part of the call: the admission hands
+    // it to boundary work on the process's cleanup runtime, and an attached
+    // session's loop runs on the process's serving runtime. Left alone, the
+    // loop can run the accepted input before the State after the call is
+    // read, on a host busy enough to keep this thread waiting. The boundary
+    // work owns the session's mutation gate and the wake, so it is held from
+    // before the call until that read.
+    let boundary_work_release = matches!(
+        probe,
+        RuntimeParityProbeInput::Ingest
+            | RuntimeParityProbeInput::AcceptWithCompletion
+            | RuntimeParityProbeInput::AcceptWithoutWake
+    )
+    .then(|| {
+        let (entered, _) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        *fixture
+            .adapter
+            .test_accepted_boundary_work_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((entered, held));
+        release
+    });
     let result = tokio::time::timeout(
         RUNTIME_PARITY_PROBE_DEADLINE,
         runtime_parity_probed_call(&fixture, probe, prepared.command),
     )
     .await;
     let state_after = read_state();
+    // A refused admission started no boundary work: its hold is taken back.
+    drop(
+        fixture
+            .adapter
+            .test_accepted_boundary_work_hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
+    drop(boundary_work_release);
     let mut after = runtime_parity_snapshot_summary(&fixture.adapter, &fixture.session_id).await;
-    let fork = fork
-        .zip(state_after.as_ref())
-        .and_then(|(fork, left)| runtime_parity_fork_replay(fork, phase, probe, &fixture, left));
+    let fork = fork.zip(state_after.as_ref()).and_then(|(fork, left)| {
+        runtime_parity_fork_replay(
+            fork,
+            phase,
+            probe,
+            &fixture,
+            left,
+            prepared.reconfigure_input,
+        )
+    });
     let machine =
         state_before
             .as_ref()
@@ -60179,6 +61486,7 @@ fn runtime_parity_staged_oracle_input(
     step: RuntimeParityStagedInput,
     probe: RuntimeParityProbeInput,
     runtime: &RuntimeParityInvocationReport,
+    own_effects: Option<&[KernelEffect]>,
 ) -> Result<KernelInput, String> {
     use RuntimeModeledPin::{Json, Kernel};
     use RuntimeParityStagedInput as Staged;
@@ -60187,6 +61495,13 @@ fn runtime_parity_staged_oracle_input(
     // What the shell reads back from the machine and hands to the input.
     let observed = |field: &str| Json(runtime_modeled_before_json(view, field));
     let pins = match step {
+        Staged::ReplaceVisibilityState => runtime_parity_reconfigure_replacement_pins(
+            runtime
+                .captured_arguments
+                .as_ref()
+                .ok_or("missing captured reconfigure plan")?,
+            own_effects.ok_or("replacement attempted without successful Own effects")?,
+        )?,
         Staged::Own => {
             return runtime_modeled_kernel_input_for(schema, view, probe, Some(runtime));
         }
@@ -60325,19 +61640,26 @@ fn runtime_modeled_schema_report(
     }
 
     let mut replayed = Vec::new();
-    let mut own = None;
+    let mut own: Option<TransitionOutcome> = None;
     let mut last_fired = None;
     let mut refusal_effect = None;
     let mut refusal = None;
     for step in steps {
         let view = runtime_parity_oracle_view(schema, before, &state);
-        let input =
-            match runtime_parity_staged_oracle_input(schema, &view, &state, step, probe, runtime) {
-                Ok(input) => input,
-                Err(detail) => {
-                    return runtime_modeled_unevaluated_schema_report(Some(before), detail);
-                }
-            };
+        let input = match runtime_parity_staged_oracle_input(
+            schema,
+            &view,
+            &state,
+            step,
+            probe,
+            runtime,
+            own.as_ref().map(|outcome| outcome.effects.as_slice()),
+        ) {
+            Ok(input) => input,
+            Err(detail) => {
+                return runtime_modeled_unevaluated_schema_report(Some(before), detail);
+            }
+        };
         let name = step.input_variant(probe).as_str();
         match runtime_parity_kernel().transition(&state, &input) {
             Ok(outcome) => {
@@ -60872,7 +62194,9 @@ const RUNTIME_PARITY_SHELL_ANSWERS: &[RuntimeParityShellAnswer] = &[
 /// Why a row that does not agree is marked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RuntimeParityMarkKind {
-    /// A defect of the machine whose repair has not landed yet.
+    /// A defect of the machine whose repair has not landed yet. No row
+    /// carries this mark at present.
+    #[allow(dead_code)]
     KnownDefect,
     /// The oracle cannot evaluate an input the call stages, so the row is
     /// one-sided: the runtime side is shown and nothing is compared. The
@@ -60893,19 +62217,6 @@ struct RuntimeParityMarkedRow {
     reason: &'static str,
 }
 
-const RUNTIME_PARITY_DESTROY_UNBOUND_DETAIL: &str = "evaluation:Destroy:expected map, found None";
-const RUNTIME_PARITY_DESTROY_UNBOUND_REASON: &str = "the Destroy arm has no bound-runtime guard \
-     and builds its RuntimeDestroyed effect from the runtime id and the fence token, which are \
-     absent on a registration that holds no runtime binding; the oracle refuses to read the \
-     absent options, the generated authority reads the default of each (an empty id, fence 0) \
-     and fires";
-const RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL: &str =
-    "invalid_input:field `previous_visibility_state` does not match declared type";
-const RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON: &str = "the machine binds the capability \
-     surface, the model identity and the two tool visibility values as opaque strings, and this \
-     input's guards call helpers that read fields of those values; the oracle's payload check \
-     accepts a string only, so the oracle cannot evaluate the arm through a transition. The \
-     generated authority has no such split: the runtime row takes the call";
 const RUNTIME_PARITY_ABANDON_ORACLE_DETAIL: &str = "evaluation:AbandonInputRunning:expected map, \
      found NamedVariant { enum_name: EnumTypeId(\"InputPhase\"), variant: \
      EnumVariantId(\"Staged\") }";
@@ -60916,57 +62227,13 @@ const RUNTIME_PARITY_ABANDON_ORACLE_REASON: &str = "a destroy of a running sessi
      oracle's map read returns the plain value and refuses the projection over it. The stated \
      list is proven on the fork, and nothing of the row is compared with the oracle";
 
-const RUNTIME_PARITY_MARKED_ROWS: &[RuntimeParityMarkedRow] = &[
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Idle,
-        input: SchemaMeerkatMachineInputVariant::Destroy,
-        kind: RuntimeParityMarkKind::KnownDefect,
-        kernel_detail: RUNTIME_PARITY_DESTROY_UNBOUND_DETAIL,
-        reason: RUNTIME_PARITY_DESTROY_UNBOUND_REASON,
-    },
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Retired,
-        input: SchemaMeerkatMachineInputVariant::Destroy,
-        kind: RuntimeParityMarkKind::KnownDefect,
-        kernel_detail: RUNTIME_PARITY_DESTROY_UNBOUND_DETAIL,
-        reason: RUNTIME_PARITY_DESTROY_UNBOUND_REASON,
-    },
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Stopped,
-        input: SchemaMeerkatMachineInputVariant::Destroy,
-        kind: RuntimeParityMarkKind::KnownDefect,
-        kernel_detail: RUNTIME_PARITY_DESTROY_UNBOUND_DETAIL,
-        reason: RUNTIME_PARITY_DESTROY_UNBOUND_REASON,
-    },
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Idle,
-        input: SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,
-        kind: RuntimeParityMarkKind::OracleGap,
-        kernel_detail: RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL,
-        reason: RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
-    },
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Attached,
-        input: SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,
-        kind: RuntimeParityMarkKind::OracleGap,
-        kernel_detail: RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL,
-        reason: RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
-    },
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Running,
-        input: SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,
-        kind: RuntimeParityMarkKind::OracleGap,
-        kernel_detail: RUNTIME_PARITY_RECONFIGURE_ORACLE_DETAIL,
-        reason: RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
-    },
-    RuntimeParityMarkedRow {
-        phase: RuntimeParityPhase::Running,
-        input: SchemaMeerkatMachineInputVariant::Destroy,
-        kind: RuntimeParityMarkKind::OracleGap,
-        kernel_detail: RUNTIME_PARITY_ABANDON_ORACLE_DETAIL,
-        reason: RUNTIME_PARITY_ABANDON_ORACLE_REASON,
-    },
-];
+const RUNTIME_PARITY_MARKED_ROWS: &[RuntimeParityMarkedRow] = &[RuntimeParityMarkedRow {
+    phase: RuntimeParityPhase::Running,
+    input: SchemaMeerkatMachineInputVariant::Destroy,
+    kind: RuntimeParityMarkKind::OracleGap,
+    kernel_detail: RUNTIME_PARITY_ABANDON_ORACLE_DETAIL,
+    reason: RUNTIME_PARITY_ABANDON_ORACLE_REASON,
+}];
 
 /// The fields the admission of an accepted input writes.
 const RUNTIME_PARITY_ADMISSION_FIELDS: &[&str] = &[
@@ -61043,18 +62310,12 @@ fn runtime_parity_uncompared_changes(
 /// refusal. For an arm that changes nothing such a row shows that the State
 /// is what the arm leaves; the State cannot show that the shell staged the
 /// input. An entry whose input does fire such a row is stale.
-const RUNTIME_PARITY_KERNEL_LIVENESS_GAPS: &[(SchemaMeerkatMachineInputVariant, &str)] = &[
-    (
-        SchemaMeerkatMachineInputVariant::ReconfigureSessionLlmIdentity,
-        RUNTIME_PARITY_RECONFIGURE_ORACLE_REASON,
-    ),
-    (
-        SchemaMeerkatMachineInputVariant::StagePersistentFilter,
-        "the command of this name stages StageVisibilityFilter, a runtime-internal input, and \
+const RUNTIME_PARITY_KERNEL_LIVENESS_GAPS: &[(SchemaMeerkatMachineInputVariant, &str)] = &[(
+    SchemaMeerkatMachineInputVariant::StagePersistentFilter,
+    "the command of this name stages StageVisibilityFilter, a runtime-internal input, and \
          never this one; its own arm is a self-loop that changes nothing and no shipped code \
          builds the input",
-    ),
-];
+)];
 
 /// Command inputs without a probe of their own, and why: one command drives
 /// several of them in sequence, or picks one of them by its arguments, so no
@@ -61107,6 +62368,48 @@ const RUNTIME_PARITY_CELL_GAPS: &[(RuntimeParityPhase, SchemaMeerkatMachineInput
          not reach the Running arm",
     ),
 ];
+
+/// The size of the audit, as its description states it: the cells it runs,
+/// and the entries of [`RUNTIME_PARITY_PROBE_GAPS`] and of
+/// [`RUNTIME_PARITY_CELL_GAPS`]. Every other number of the audit can stay
+/// where it is while one of those lists grows: a cell gap written for a row
+/// that agrees takes that cell out of the run, a probe taken away with a
+/// probe gap written for its input takes its cells out, and the command
+/// inputs are counted with or without a probe. These three numbers move, and
+/// the audit fails until they and its description move with them.
+const RUNTIME_PARITY_CELLS_RUN: usize = 178;
+const RUNTIME_PARITY_PROBE_GAP_ENTRIES: usize = 4;
+const RUNTIME_PARITY_CELL_GAP_ENTRIES: usize = 2;
+
+/// One line per number of the audit's size that is not the pinned one.
+fn runtime_parity_size_failures(
+    cells_run: usize,
+    probe_gap_entries: usize,
+    cell_gap_entries: usize,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if cells_run != RUNTIME_PARITY_CELLS_RUN {
+        failures.push(format!(
+            "the audit ran {cells_run} cells and pins {RUNTIME_PARITY_CELLS_RUN}: a cell that is \
+             no longer run, or a new one, moves the pin and the audit's description with it"
+        ));
+    }
+    if probe_gap_entries != RUNTIME_PARITY_PROBE_GAP_ENTRIES {
+        failures.push(format!(
+            "RUNTIME_PARITY_PROBE_GAPS holds {probe_gap_entries} entries and the audit pins \
+             {RUNTIME_PARITY_PROBE_GAP_ENTRIES}: a command input left without a probe moves the \
+             pin and the audit's description with it"
+        ));
+    }
+    if cell_gap_entries != RUNTIME_PARITY_CELL_GAP_ENTRIES {
+        failures.push(format!(
+            "RUNTIME_PARITY_CELL_GAPS holds {cell_gap_entries} entries and the audit pins \
+             {RUNTIME_PARITY_CELL_GAP_ENTRIES}: a cell left unprobed moves the pin and the audit's \
+             description with it"
+        ));
+    }
+    failures
+}
 
 const RUNTIME_PARITY_UNREGISTER_ARM_REASON: &str = "every unregister stages the executor's exit \
      before its final input, which is therefore applied from Stopped, or from Retired for a \
@@ -62216,6 +63519,85 @@ fn runtime_parity_probe_inventory_closes_required_executable_probes() {
         "the number of MeerkatMachine command inputs changed: give the new input a probe and \
          update RUNTIME_PARITY_COMMAND_INPUT_COUNT and the audit's description with it"
     );
+    // The two gap lists are held to their pinned lengths here as well. This
+    // test runs no cell, so the pinned number of cells stands in for a run.
+    assert_eq!(
+        runtime_parity_size_failures(
+            RUNTIME_PARITY_CELLS_RUN,
+            RUNTIME_PARITY_PROBE_GAPS.len(),
+            RUNTIME_PARITY_CELL_GAPS.len(),
+        ),
+        Vec::<String>::new(),
+        "a gap list of another length than its pin fails before any cell is run"
+    );
+}
+
+/// The audit's size pins fail on any other number, one line for each number
+/// that moved, in the two ways a list can grow while every other number of
+/// the audit stays where it was.
+#[test]
+fn runtime_parity_size_pins_fail_on_another_number() {
+    let cells = RUNTIME_PARITY_CELLS_RUN;
+    let probe_gaps = RUNTIME_PARITY_PROBE_GAP_ENTRIES;
+    let cell_gaps = RUNTIME_PARITY_CELL_GAP_ENTRIES;
+    assert_eq!(
+        runtime_parity_size_failures(cells, probe_gaps, cell_gaps),
+        Vec::<String>::new(),
+        "the pinned numbers pass"
+    );
+
+    // A cell gap written for a row that agrees: one entry more, one cell
+    // fewer.
+    let failures = runtime_parity_size_failures(cells - 1, probe_gaps, cell_gaps + 1);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert!(
+        failures[0].starts_with(&format!(
+            "the audit ran {} cells and pins {cells}",
+            cells - 1
+        )),
+        "{failures:?}"
+    );
+    assert!(
+        failures[1].starts_with(&format!(
+            "RUNTIME_PARITY_CELL_GAPS holds {} entries and the audit pins {cell_gaps}",
+            cell_gaps + 1
+        )),
+        "{failures:?}"
+    );
+
+    // A probe taken away, with a probe gap written for its input: one entry
+    // more, and the input's cells are not run.
+    let phases = RUNTIME_PARITY_PHASES.len();
+    let failures = runtime_parity_size_failures(cells - phases, probe_gaps + 1, cell_gaps);
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert!(
+        failures[0].starts_with(&format!(
+            "the audit ran {} cells and pins {cells}",
+            cells - phases
+        )),
+        "{failures:?}"
+    );
+    assert!(
+        failures[1].starts_with(&format!(
+            "RUNTIME_PARITY_PROBE_GAPS holds {} entries and the audit pins {probe_gaps}",
+            probe_gaps + 1
+        )),
+        "{failures:?}"
+    );
+
+    // Each number alone.
+    for (cells_run, probe_gap_entries, cell_gap_entries) in [
+        (cells + 1, probe_gaps, cell_gaps),
+        (cells, probe_gaps + 1, cell_gaps),
+        (cells, probe_gaps, cell_gaps + 1),
+    ] {
+        let failures = runtime_parity_size_failures(cells_run, probe_gap_entries, cell_gap_entries);
+        assert_eq!(
+            failures.len(),
+            1,
+            "one number moved ({cells_run}, {probe_gap_entries}, {cell_gap_entries}): {failures:?}"
+        );
+    }
 }
 
 /// A row on which everything agrees, for [`runtime_parity_verdict_fails_each_kind_of_row`]:
@@ -62671,13 +64053,22 @@ fn runtime_parity_verdict_fails_each_kind_of_row() {
 /// `InterruptCurrentRun`, which has a probe through its public helper. A
 /// cell in `RUNTIME_PARITY_CELL_GAPS` is not probed.
 ///
+/// Its size. The audit runs 178 cells. Four command inputs have no probe of
+/// their own (`RUNTIME_PARITY_PROBE_GAPS`) and two cells are left out
+/// (`RUNTIME_PARITY_CELL_GAPS`). The three numbers are pinned
+/// (`runtime_parity_size_failures`): a list that grows, or a cell that is no
+/// longer run, fails the audit until the pin and this description move.
+///
 /// No row replays the admission of an accepted input. The twelve fields it
 /// writes are named and not compared on the rows of the three admission
 /// commands (`RUNTIME_PARITY_UNCOMPARED_CHANGES`: three entries, thirty-six
 /// listed fields, eight cells that change one, all three numbers pinned).
 /// Such a row shows that the oracle fires the command's own arm from the
 /// State the call started in, and that the State the call left equals the
-/// oracle's in every other compared field.
+/// oracle's in every other compared field. What the call left is the State
+/// before the accepted input's boundary work runs: that work owns the wake
+/// of an attached session's loop, and the probe holds it until the State is
+/// read, so no such row shows the loop's run of the input.
 ///
 /// An agreeing row on an arm that changes nothing shows that the State is
 /// what the arm leaves, not that the input was staged. The arms of
@@ -62747,6 +64138,12 @@ async fn runtime_parity_audit_writers_execute_required_probe_inventory() {
     // arm's outcome must be listed; every probed input must show its arm
     // taken somewhere; and no probed input may drop out of the rows.
     failures.extend(runtime_parity_audit_failures(schema, &observations));
+    // The size of the run itself: the cells that ran, and the two gap lists.
+    failures.extend(runtime_parity_size_failures(
+        observations.len(),
+        RUNTIME_PARITY_PROBE_GAPS.len(),
+        RUNTIME_PARITY_CELL_GAPS.len(),
+    ));
     assert!(
         failures.is_empty(),
         "MeerkatMachine kernel parity audit failed:\n{}\n\nkernel rows observed:\n{}\n\nrecorded \
@@ -67112,6 +68509,186 @@ async fn degraded_registration_holding_live_operations_refuses_the_reroute() {
         Some(1),
         "the refusal must leave the degraded entry in place for the operation-aware owner, not \
          half-dispose it"
+    );
+}
+
+/// The unregister owner guard, pinned in its two halves (this row and the
+/// next). No other row of this crate's library suite holds it: with the
+/// guard dropped from the claim loop they all answer as before.
+///
+/// A degraded registration that no unregister owns is reloaded by the
+/// registration that meets it. One whose unregister is running is not: the
+/// reload that registration would mint refuses an entry an unregister owns,
+/// and that refusal would be the caller's answer while the unregister is
+/// still on its way. Registration joins the unregister instead, as it does
+/// for a healthy registration.
+///
+/// The unregister is held in its drain window, where it has let go of the
+/// registration transaction and of the mutation gate, so the registration
+/// under test reads the entry with the unregister's coordinator installed.
+/// The session is made to wait for a reload inside that window. The machine
+/// witnesses the wait the registration dispatches, so no scheduling decides
+/// what is observed, and every wait is bounded.
+///
+/// What registration answers afterwards is the joined unregister's end and
+/// not this row's fact: here the session degraded inside the window, so that
+/// unregister ends refused.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn degraded_registration_owned_by_a_running_unregister_is_joined_not_reloaded() {
+    let machine = persistent_health_probe_machine();
+    let session_id = SessionId::new();
+    machine
+        .register_session(session_id.clone())
+        .await
+        .expect("register persistent session");
+
+    let (drain_window_entered, release_drain_window) =
+        machine.test_hold_next_unregister_drain_window();
+    machine.test_set_unregister_caller_wait_grace(Duration::ZERO);
+    let started = machine.unregister_session(&session_id).await;
+    assert!(
+        matches!(
+            started,
+            Err(RuntimeDriverError::UnregisterInProgress { .. })
+        ),
+        "the plain unregister answers its held teardown in progress: {started:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), drain_window_entered)
+        .await
+        .expect("the unregister reaches its drain window in time")
+        .expect("the held unregister reports its drain window");
+    assert!(
+        machine
+            .force_session_durability_reload_required_for_test(&session_id)
+            .await,
+        "the fixture needs a genuinely degraded durability gate"
+    );
+
+    // The act under test: the ordinary registration entry point meets the
+    // degraded registration while its unregister is running.
+    let mut registration_wait = machine.test_witness_next_unregister_wait();
+    let registering = machine
+        .register_session_with_executor(session_id.clone(), Box::new(HealthProbeNoopExecutor));
+    tokio::pin!(registering);
+    let first_step = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            answer = &mut registering => Err(answer),
+            wait = &mut registration_wait => Ok(wait),
+        }
+    })
+    .await;
+    let _ = release_drain_window.send(());
+    let joined_wait = match first_step
+        .expect("registration joins the running unregister or answers, within its bound")
+    {
+        Ok(wait) => wait.expect("the machine reports the wait it dispatched"),
+        Err(answer) => panic!(
+            "registration answered {answer:?} while the unregister that owns the degraded \
+             registration was still running, instead of joining it"
+        ),
+    };
+    assert_eq!(
+        joined_wait,
+        crate::UnregisterTeardownWaitWitness::UntilTerminal,
+        "registration joins the unregister that owns the degraded registration until terminal"
+    );
+    let _the_unregisters_end = tokio::time::timeout(Duration::from_secs(10), &mut registering)
+        .await
+        .expect("registration answers once the unregister it joined has ended");
+}
+
+/// The other half of the unregister owner guard: a finalization that is
+/// pending.
+///
+/// An unregister whose final write was not acknowledged leaves the
+/// registration as its retry anchor, with the finalization pending and no
+/// unregister running. Registration settles that finalization through an
+/// unregister before it registers the session anew, and it does so for a
+/// degraded anchor too: a reload minted over the pending finalization is
+/// refused, so taking the degraded arm here would answer that refusal on
+/// every call while the settlement that frees the session was never run.
+#[tokio::test]
+async fn degraded_registration_with_a_pending_unregister_finalization_is_settled_not_reloaded() {
+    let inner = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let store = Arc::new(RuntimeCommitAtomicityStore::commit_then_report_unknown(
+        Arc::clone(&inner),
+    ));
+    let machine = Arc::new(
+        MeerkatMachine::persistent(
+            store.clone() as Arc<dyn crate::store::RuntimeStore>,
+            memory_blob_store(),
+        )
+        .expect("persistent machine"),
+    );
+    let session_id = SessionId::new();
+    machine
+        .register_session(session_id.clone())
+        .await
+        .expect("register session");
+    let error = machine
+        .unregister_session(&session_id)
+        .await
+        .expect_err("a lost acknowledgement of the finalization leaves a retry anchor");
+    assert!(
+        matches!(
+            error,
+            RuntimeDriverError::UnregisterFinalizationOutcomeUnknown { .. }
+        ),
+        "unexpected answer of the unregister: {error}"
+    );
+    {
+        let sessions = machine.sessions.read().await;
+        let entry = sessions
+            .get(&session_id)
+            .expect("the retry anchor stays registered");
+        assert!(
+            entry.pending_unregister_finalization.is_some(),
+            "the fixture needs a pending finalization"
+        );
+        assert!(
+            entry.unregister_coordinator.is_none(),
+            "the fixture needs the finalization pending with no unregister running"
+        );
+    }
+    assert!(
+        machine
+            .force_session_durability_reload_required_for_test(&session_id)
+            .await,
+        "the fixture needs a genuinely degraded durability gate"
+    );
+    let finalizations_before = store.unregister_finalization_calls();
+
+    // The act under test: the ordinary registration entry point meets the
+    // degraded retry anchor.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        machine
+            .register_session_with_executor(session_id.clone(), Box::new(HealthProbeNoopExecutor)),
+    )
+    .await
+    .expect("registration answers in time")
+    .expect(
+        "registration settles the pending finalization and registers the session anew; a reload \
+         minted over the pending finalization is refused",
+    );
+
+    assert!(
+        store.unregister_finalization_calls() > finalizations_before,
+        "the settlement retried the exact finalization before the session was registered anew"
+    );
+    assert!(
+        machine
+            .session_has_executor(&session_id)
+            .await
+            .expect("observe the new registration"),
+        "the session is registered anew with its executor"
+    );
+    assert_eq!(
+        machine.reload_required_session_count(),
+        Some(0),
+        "and the new registration owes no reload"
     );
 }
 

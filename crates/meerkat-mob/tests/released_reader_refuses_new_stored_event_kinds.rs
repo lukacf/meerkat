@@ -63,8 +63,9 @@
 
 use meerkat_mob::store::MobStoreError;
 use meerkat_mob::{
-    InMemoryMobEventStore, MobEvent, MobEventKind, MobEventStore, MobId, MobJournalRecordKind,
-    NewMobEvent, NewMobJournalRecord, SqliteMobStores,
+    InMemoryMobEventStore, MobDefinitionSnapshotReadError, MobEvent, MobEventKind, MobEventStore,
+    MobId, MobJournalRecordKind, MobStorage, MobStoredOwnerReadError, NewMobEvent,
+    NewMobJournalRecord, SqliteMobStores,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -343,6 +344,102 @@ async fn first_turn_membership_is_fenced_in_a_disposable_journal() {
             ),
         }
     }
+}
+
+/// A member row that carries a member its reader does not know is read as an
+/// ordinary member row: the member is not refused, and the row's schema
+/// version is the one every member row has.
+///
+/// The member is `kickoff_notices`, which a build that knows it writes on
+/// the row of a member whose spawn asked that its kickoff be told to no
+/// peer (`"kickoff_notices": "off"` beside the kind's other members, and
+/// nothing else changed). The row here is a real member row of a SQLite
+/// journal with that one member added to its stored bytes.
+///
+/// Two readers read it. The frozen rule of the last release
+/// ([`released_reader`]) takes the envelope and the tag: the version is the
+/// released one and the kind is a member row. And this build's store reads
+/// the journal: one event, whose public form is the same member row as
+/// without the member. At the commit that added this row, the store's read
+/// and the event's decode are the last release's own code:
+/// `git diff v0.9.22 <that commit> -- crates/meerkat-mob/src/event.rs
+/// crates/meerkat-mob/src/store/sqlite.rs` prints nothing. A build that
+/// knows the member reads the same row to the same public event, and keeps
+/// the member for itself.
+#[tokio::test]
+async fn a_member_row_with_a_kickoff_notices_member_is_read_as_an_ordinary_member_row() {
+    use meerkat_mob::event::MemberSpawnedEvent;
+    use meerkat_mob::{AgentIdentity, AgentRuntimeId, FenceToken, Generation, ProfileName};
+
+    let directory = tempfile::tempdir().expect("temporary SQLite store");
+    let mob = MobId::from("kickoff-notices-downgrade");
+    let member = AgentIdentity::from("member");
+    let generation = Generation::new(1);
+    let membership = MemberSpawnedEvent::new(
+        member.clone(),
+        generation,
+        FenceToken::new(1),
+        AgentRuntimeId::new(member, generation),
+        ProfileName::from("worker"),
+    );
+    let (path, rows) = a_journal_of(
+        directory.path(),
+        &mob,
+        vec![MobEventKind::MemberSpawned(membership)],
+    )
+    .await;
+    let ordinary: Value = serde_json::from_slice(&rows[0]).expect("the stored member row");
+    assert_eq!(
+        ordinary["event"]["kind"].get("kickoff_notices"),
+        None,
+        "a member row whose spawn stated nothing holds no such member"
+    );
+    let read_ordinary = {
+        let store = SqliteMobStores::open(&path)
+            .expect("open store")
+            .event_store();
+        store.replay_all().await.expect("read the member row")
+    };
+    assert_eq!(read_ordinary.len(), 1);
+
+    let mut with_the_member = ordinary.clone();
+    with_the_member["event"]["kind"]["kickoff_notices"] = "off".into();
+    {
+        let journal = rusqlite::Connection::open(&path).expect("open the journal");
+        assert_eq!(
+            journal
+                .execute(
+                    "UPDATE mob_events SET event_json = ?1 WHERE cursor = 1",
+                    [serde_json::to_vec(&with_the_member).expect("the row's bytes")]
+                )
+                .expect("store the row with the member"),
+            1
+        );
+    }
+    let stored = journal_rows(&path);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stored[0]).expect("the stored row")["event"]["kind"]["kickoff_notices"],
+        "off",
+        "the journal holds the member"
+    );
+    assert_eq!(
+        released_reader(&stored[0]),
+        Ok(ReleasedMobEventKind::MemberSpawned {}),
+        "the last release's rule takes the envelope and the tag"
+    );
+    let store = SqliteMobStores::open(&path)
+        .expect("open store")
+        .event_store();
+    let read = store
+        .replay_all()
+        .await
+        .expect("the member row with the member is read");
+    assert_eq!(read.len(), 1, "one event, the member row");
+    assert_eq!(
+        serde_json::to_value(&read[0]).expect("the public event"),
+        serde_json::to_value(&read_ordinary[0]).expect("the public event"),
+        "read as the same member row as without the member"
+    );
 }
 
 /// The text serde answers for a tag the released enum does not have.
@@ -686,6 +783,123 @@ async fn a_journal_row_of_an_unknown_kind_fails_every_store_read_that_reaches_it
         "the two rows before the unknown kind are read"
     );
     println!("poll that ends before the row: {} events", before.len());
+}
+
+/// How far past the journal's next cursor the row of the unknown kind is
+/// written: its cursor is then not its place in the journal.
+const CURSOR_GAP: i64 = 4;
+
+/// A journal of `mob` under `directory` with two rows this build reads and,
+/// after them, one row of the kind `unknown_kind`, as a newer host's append
+/// leaves it: the envelope and stored version of the row before it, a kind
+/// whose type tag this build does not know, and a cursor that leaves a gap
+/// of [`CURSOR_GAP`] after the rows before it (a journal's cursors only
+/// grow; they need not be consecutive). Answers the journal's path and the
+/// cursor of that row.
+async fn a_journal_that_ends_in_a_row_of_an_unknown_kind(
+    directory: &std::path::Path,
+    mob: &MobId,
+    unknown_kind: &str,
+) -> (std::path::PathBuf, i64) {
+    let (path, rows) = a_journal_of(
+        directory,
+        mob,
+        vec![MobEventKind::MobCompleted, MobEventKind::MobStopped],
+    )
+    .await;
+    assert_eq!(rows.len(), 2);
+    let journal = rusqlite::Connection::open(&path).expect("open the journal");
+    let next_cursor: i64 = journal
+        .query_row(
+            "SELECT value FROM mob_event_meta WHERE key = 'next_cursor'",
+            (),
+            |row| row.get(0),
+        )
+        .expect("the journal's next cursor");
+    let cursor = next_cursor + CURSOR_GAP;
+    let mut row: Value = serde_json::from_slice(&rows[1]).expect("the stored row is JSON");
+    row["event"]["cursor"] = Value::from(cursor);
+    row["event"]["kind"] = serde_json::json!({ "type": unknown_kind });
+    journal
+        .execute(
+            "INSERT INTO mob_events (cursor, mob_id, event_json) VALUES (?1, ?2, ?3)",
+            (
+                cursor,
+                mob.as_str(),
+                serde_json::to_vec(&row).expect("encode the row"),
+            ),
+        )
+        .expect("append the row of the unknown kind");
+    journal
+        .execute(
+            "UPDATE mob_event_meta SET value = ?1 WHERE key = 'next_cursor'",
+            (cursor + 1,),
+        )
+        .expect("advance the journal's cursor");
+    (path, cursor)
+}
+
+/// A read that one journal row stops says which row it was: the store's
+/// error keeps the decode's own text first and ends with the row's cursor,
+/// for the replay a mob's load makes, for a poll, and for the store's own
+/// reads of the whole journal with no running mob (the definition read and
+/// the owner read). The row is the journal's third and its cursor is 7, so
+/// an error that named the row's place would not pass. A start that fails
+/// on a journal, or keeps a mob aside for it, carries that text as its
+/// cause, so the row is found without reading the journal by hand.
+#[tokio::test]
+async fn a_journal_row_that_does_not_decode_is_named_by_its_cursor() {
+    const UNKNOWN_KIND: &str = "kind_this_build_does_not_know";
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let mob = MobId::from("journal-with-a-named-row");
+    let (path, cursor) =
+        a_journal_that_ends_in_a_row_of_an_unknown_kind(directory.path(), &mob, UNKNOWN_KIND).await;
+    assert_eq!(
+        cursor, 7,
+        "the row of the unknown kind is the journal's third row, and its cursor is not 3"
+    );
+    let named = format!(" (journal row at cursor {cursor})");
+
+    let events = SqliteMobStores::open(&path)
+        .expect("the store itself opens")
+        .event_store();
+    let replay = events
+        .replay_all()
+        .await
+        .expect_err("a replay of the whole journal reaches the row");
+    let poll = events
+        .poll(0, 10)
+        .await
+        .expect_err("a poll that reaches the row fails too");
+    let definition = match MobStorage::read_definition_snapshot(&path).await {
+        Err(MobDefinitionSnapshotReadError::Read(error)) => error,
+        Err(other) => panic!("the definition read fails as a read of the store: {other}"),
+        Ok(_) => panic!("the definition read reaches the row"),
+    };
+    let owner = match MobStorage::read_stored_owner_bridge_binding(&path).await {
+        Err(MobStoredOwnerReadError::Read(error)) => error,
+        Err(other) => panic!("the owner read fails as a read of the store: {other}"),
+        Ok(_) => panic!("the owner read reaches the row"),
+    };
+    for (read, error) in [
+        ("replay_all", &replay),
+        ("poll", &poll),
+        ("read_definition_snapshot", &definition),
+        ("read_stored_owner_bridge_binding", &owner),
+    ] {
+        let MobStoreError::Serialization(text) = error else {
+            panic!("{read} fails as a serialization error: {error:?}");
+        };
+        assert!(
+            text.starts_with(&unknown_variant(UNKNOWN_KIND)),
+            "{read}: the decode's own text comes first: {text}"
+        );
+        assert!(
+            text.ends_with(&named),
+            "{read}: the error ends with the cursor of the row that stopped it: {text}"
+        );
+    }
 }
 
 /// The stored row of a record of a member's operation owner

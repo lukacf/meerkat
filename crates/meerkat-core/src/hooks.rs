@@ -1666,6 +1666,37 @@ impl HookExecutionReport {
             HookDecision::Allow => None,
         }
     }
+
+    /// Drop the payload of this report's denial when a store could not read
+    /// it back: a payload in which an object uses a key the JSON layer
+    /// reserves for itself, or whose arrays and objects nest deeper than
+    /// [`crate::MAX_JSON_NESTING`], counted alone.
+    ///
+    /// A payload is a free value a hook hands over, and it travels in the
+    /// event of the denial, which a store keeps. The denial stands with its
+    /// hook, its reason code and its message. The payload is dropped and
+    /// not kept as text: a consumer that reads a payload as an object does
+    /// not get a string in its place. The same payload is dropped from the
+    /// report's single outcomes.
+    ///
+    /// Returns what was found, and `None` when nothing was dropped.
+    pub(crate) fn withhold_unkept_denial_payload(&mut self) -> Option<crate::JsonEntryFault> {
+        fn withhold(decision: Option<&mut HookDecision>) -> Option<crate::JsonEntryFault> {
+            let Some(HookDecision::Deny { payload, .. }) = decision else {
+                return None;
+            };
+            let fault = crate::JsonEntryFault::in_json_value(payload.as_ref()?)?;
+            *payload = None;
+            Some(fault)
+        }
+
+        let mut found = withhold(self.decision.as_mut());
+        for outcome in &mut self.outcomes {
+            let dropped = withhold(outcome.decision.as_mut());
+            found = found.or(dropped);
+        }
+        found
+    }
 }
 
 /// Engine-level failures that prevented hook execution.

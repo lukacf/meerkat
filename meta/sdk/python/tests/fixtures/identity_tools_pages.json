@@ -101,7 +101,32 @@
           {"name": "workgraph_close", "title": "workgraph_close", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
           {"name": "workgraph_link", "title": "workgraph_link", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
           {"name": "workgraph_add_evidence", "title": "workgraph_add_evidence", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
-          {"name": "workgraph_attention_reassign", "title": "workgraph_attention_reassign", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}}
+          {"name": "workgraph_attention_reassign", "title": "workgraph_attention_reassign", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_order_offer", "title": "workgraph_order_offer", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_order_accept", "title": "workgraph_order_accept", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_order_decline", "title": "workgraph_order_decline", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_order_withdraw", "title": "workgraph_order_withdraw", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_order_close", "title": "workgraph_order_close", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_order_sever", "title": "workgraph_order_sever", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_order_get", "title": "workgraph_order_get", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_order_list", "title": "workgraph_order_list", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_order_pending", "title": "workgraph_order_pending", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_open", "title": "workgraph_register_open", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_delegate", "title": "workgraph_register_delegate", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_name", "title": "workgraph_register_name", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_bind_decider", "title": "workgraph_register_bind_decider", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_propose", "title": "workgraph_register_propose", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_answer", "title": "workgraph_register_answer", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_rule", "title": "workgraph_register_rule", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_take_over", "title": "workgraph_register_take_over", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_succession", "title": "workgraph_register_succession", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_read", "title": "workgraph_register_read", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_revoke", "title": "workgraph_register_revoke", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_spend", "title": "workgraph_register_spend", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_register_delete", "title": "workgraph_register_delete", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_wait", "title": "workgraph_wait", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_wait_status", "title": "workgraph_wait_status", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}},
+          {"name": "workgraph_unblock", "title": "workgraph_unblock", "profile": "off", "add": {"allowed": false, "reason": "tool_family_has_no_table"}, "hand_back": {"allowed": true}}
         ]
       },
       {
@@ -175,6 +200,7 @@
     "profile": "worker",
     "spec_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "spec_revision": 2,
+    "session_id": "01994f2d-a78f-77ab-b7fa-92f32fc2a485",
     "can_change": true,
     "access_configured": true,
     "removal": "not_supported",
@@ -190,16 +216,16 @@
         "switchable": {"enable": true, "disable": false, "reason": "not_removed_per_agent"},
         "tools": ["datetime"],
         "entries": [
-          {"name": "task_list", "title": "task_list", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "task_get", "title": "task_get", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "task_create", "title": "task_create", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "task_update", "title": "task_update", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "datetime", "title": "datetime", "profile": "off", "stored": "add", "add": {"allowed": false}, "hand_back": {"allowed": true}},
-          {"name": "apply_patch", "title": "apply_patch", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "view_image", "title": "view_image", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "blob_save_file", "title": "blob_save_file", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "blob_load_file", "title": "blob_load_file", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}},
-          {"name": "blob_inspect", "title": "blob_inspect", "profile": "off", "add": {"allowed": true}, "hand_back": {"allowed": true}}
+          {"name": "task_list", "title": "task_list", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_get", "title": "task_get", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_create", "title": "task_create", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "task_update", "title": "task_update", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "datetime", "title": "datetime", "profile": "off", "stored": "add", "active": {"state": "on", "source": "live"}, "usable": {"state": "yes"}, "add": {"allowed": false}, "hand_back": {"allowed": true}},
+          {"name": "apply_patch", "title": "apply_patch", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "view_image", "title": "view_image", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "blob_save_file", "title": "blob_save_file", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "blob_load_file", "title": "blob_load_file", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}},
+          {"name": "blob_inspect", "title": "blob_inspect", "profile": "off", "active": {"state": "off", "source": "live"}, "usable": {"state": "no"}, "add": {"allowed": true}, "hand_back": {"allowed": true}}
         ]
       }
     ]

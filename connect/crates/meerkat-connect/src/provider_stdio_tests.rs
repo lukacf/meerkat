@@ -2,6 +2,7 @@
 //! No provider client, model session, browser, or network is constructed here.
 use super::*;
 use crate::stdio::Exchange;
+use meerkat::resolve_create_session_model;
 use meerkat_auth_core::auth_store::{
     FileLockCoordinator, FileTokenStore, PersistedTokens, ProviderAuthPersistence, TokenKey,
     TokenStore, TokenStoreError,

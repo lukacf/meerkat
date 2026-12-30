@@ -21,6 +21,12 @@
   },
   "breaking_changes": [],
   "mob_addressing": {
+    "identity_if_loaded": {
+      "listed_in": "meta/capabilities result.feature_capabilities",
+      "name": "identity_if_loaded",
+      "methods": ["meta/identity/get", "meta/identity/tools", "meta/identity/plan", "meta/identity/update"],
+      "note": "Set only_if_loaded to true to refuse a named team that is no longer loaded. The gateway checks caller access and selects the loaded team without triggering a load. An absent or false flag keeps the normal addressing behaviour. Other values are invalid. The routing_status and resolved_tools reads always require a loaded team. A client requiring this guarantee must see the capability before addressing a hosted team."
+    },
     "note": "A Console of a gateway that hosts more than one mob. A request names the mob it is for; a request that names none is for the launch mob (the mob the gateway's launch names) and is served the bytes of contract v0.5.0. Nothing here adds a method or a route. Two refusal kinds are added, both of the naming of a member (#/mob_addressing/member_mob_id/refusals).",
     "capability": {
       "name": "mob_addressing",
@@ -392,6 +398,67 @@
       "malformed": "On a method that takes it, a member_mob_id that is no non-empty string is refused with -32602 and no kind. null, or no such member of params: not given. On every other method, and wherever every method refuses it, any value but null is answered member_mob_id_not_accepted first.",
       "name_required": "On a method whose member word is identity, a request that carries member_mob_id and no identity, or a blank one, is refused with -32602 and no kind.",
       "answer": "meta/console/inspect_identity names the member it resolved in result.identity by the three values of its row (#/mob_addressing/row_key/row_members): mob_id, member_mob_id and member_name, whichever form the request named it by, and for the mob the request names. Each entry of meta/console/list_identities (result.identities[]) and of GET /console/identities (identities[]) names its member by the same three values, mob_id being the launch mob's id: three fields added to each entry, nothing removed. A reader of contract v0.5.0 ignores them."
+    }
+  },
+  "listed_gateways": {
+    "note": "One Console page can read other gateways that its host lists. The page asks each listed gateway directly, with the credentials the browser holds for that gateway; the gateways do not speak to each other, and neither learns the other's credentials. A gateway that lists no origin answers every request as before, and nothing here changes a request with no Origin header or with the Origin of the gateway's own page.",
+    "list": {
+      "path": "GET /console/experience: gateways[]",
+      "presence": "Absent when the host declares no gateway. The list is the host's declaration, the same for every caller the route answers. It tells the page where to ask and grants nothing: each listed gateway decides what it answers.",
+      "source": "The [[gateways]] tables of the console configuration file, read when the gateway starts.",
+      "members": {
+        "id": "string: 1 to 32 characters of a-z, 0-9 and '-', the first a letter or a digit; unique in the list. A key of the page only: no request carries it.",
+        "name": "string: 1 to 80 characters, the name a person reads.",
+        "base_url": "string: an http or https origin (scheme, host, optional port) with no path, query, fragment or credentials, written without a trailing slash; not the serving gateway's own origin."
+      },
+      "limit": 16,
+      "refused_at_start": "A list with a repeated id or a repeated base_url, a member outside its form, more members than the limit, or the gateway's own origin fails the start, as an invalid console configuration does."
+    },
+    "cross_origin": {
+      "option": "console_allowed_origins",
+      "option_value": "A list of at most 32 origins, each an http or https origin (scheme, host, optional port) with no path, query, fragment or credentials, written without a trailing slash; a wildcard and null are no origin. Absent, null or empty lists no origin. A value outside the form fails the start. The gateway's own origin is not refused here: its page stays the own page of #/listed_gateways/cross_origin/request_classes/own_origin where the gateway can tell it.",
+      "routes": "Every route of #/surfaces: the ten of #/surfaces/rest (the blob route among them), the two RPC endpoints and the three streams of #/surfaces/sse. The live WebSocket route is not one of them and answers as before.",
+      "request_classes": {
+        "no_origin": "The request carries no Origin header: answered as before.",
+        "own_origin": "The Origin's host and port are those of the request's Host header, where a Host that names no port has the default port of the Origin's scheme; or the Origin is the origin of the public base URL the launch declares, on a listener that knows it: answered as before, whatever the launch lists and whether access control is on or off.",
+        "listed_origin": "The Origin equals a listed origin, compared as text with the listed origin in its serialized form (scheme and host in lower case, a default port left out).",
+        "unlisted_origin": "Any other Origin, null included: answered as before, with none of the headers below."
+      },
+      "preflight": {
+        "when": "listed_origin, method OPTIONS, with an Access-Control-Request-Method header.",
+        "status": 204,
+        "headers": {
+          "Access-Control-Allow-Origin": "the request's Origin",
+          "Access-Control-Allow-Credentials": "true",
+          "Access-Control-Allow-Methods": "GET, POST",
+          "Access-Control-Allow-Headers": "content-type, last-event-id",
+          "Access-Control-Max-Age": "600",
+          "Vary": "Origin, Access-Control-Request-Method, Access-Control-Request-Headers"
+        },
+        "note": "Answered whether access control is on or off: a preflight carries no credential, and no route runs for it. The headers above are the ones this answer adds: the Allow header a route gives every method it does not serve stays on the answer beside them."
+      },
+      "answer": {
+        "when": "listed_origin, any request that is not a preflight, while access control is on.",
+        "headers": {
+          "Access-Control-Allow-Origin": "the request's Origin",
+          "Access-Control-Allow-Credentials": "true",
+          "Vary": "Origin, beside any Vary the route sets"
+        },
+        "note": "The route answers as it answers its own page: the caller is whoever the request's credential names at this gateway, and this gateway's access rules decide each read and each write. Every answer carries the headers, a route's own refusal included: its 401 for a request that names no caller, its 403, its 404. A page of a listed origin reads those as it reads them from its own gateway. The wildcard origin is never sent."
+      }
+    },
+    "refusal": {
+      "when": "listed_origin, any request that is not a preflight, while access control is off: the gateway has no access controller, or its controller is disabled.",
+      "status": 403,
+      "shape": {
+        "error": "remote_reach_refused",
+        "reason": "access_control_off",
+        "message": "string"
+      },
+      "headers": "#/listed_gateways/cross_origin/answer/headers, so that the asking page can read the refusal.",
+      "order": "Before the route and before its 401: no route runs, and nothing is read or written for the request. Decided from the gateway's access state when the request arrives.",
+      "rpc": "POST /console/rpc and POST /console/rpc/multipart answer this form too, not a JSON-RPC error.",
+      "streams": "A stream opened from a listed origin ends when access control is switched off. The request that opens it again is answered this refusal."
     }
   },
   "surfaces": {
@@ -882,6 +949,89 @@
           }
         ]
       },
+      "mcp": {
+        "method": "POST",
+        "path": "/console/mcp",
+        "admission": "Mounted only with console_mcp enabled. The Console access policy applies to each request. An open Console admits anonymous calls. Legacy personal bearer tokens retain four tools. Named grants require their own permissions and the issuer's current Console rights.",
+        "request": {
+          "protocol": "MCP Streamable HTTP, stateless JSON-RPC",
+          "headers": "Send the credential as an Authorization bearer. Optional X-Meerkat-MCP-Areas selects comma-separated areas for discovery and calls."
+        },
+        "response": {
+          "protocol": "MCP Streamable HTTP. JSON by default, SSE for a streaming preference. No session ID. Follow nextCursor while listing tools.",
+          "tool_result": "structuredContent contains result on success, error on Console refusal. The text block holds the same JSON."
+        },
+        "errors": [
+          { "status": 400, "reason": "Invalid tool area or protocol request" },
+          { "status": 401, "reason": "Unauthorized, expired or revoked caller" },
+          { "status": 403, "reason": "Origin refused" },
+          { "status": 413, "reason": "Request body too large" }
+        ]
+      },
+      "mcp_token": {
+        "method": "POST",
+        "path": "/console/mcp/token",
+        "admission": "Requires console_mcp and a writable Console with app authentication and personal accounts. A signed-in person manages their own credentials on the issuing gateway. Excluded from listed-origin CORS.",
+        "request": {
+          "required_fields": ["action", "expected_caller_scope"],
+          "action_values": ["issue", "status", "revoke", "list", "create", "revoke_named"],
+          "validation": "Same-origin JSON with x-meerkat-console: personal-mcp and the current login. Unknown fields and query strings are refused. Named actions require console_mcp_scoped.",
+          "create": {
+            "required_fields": ["name", "permissions", "expiration"],
+            "name": "1 to 80 characters after trimming, without control characters or a bearer prefix.",
+            "permissions": "A nonempty array. All grants are subject to the issuing principal's current authority.",
+            "permission_values": [
+              "agents_read", "agents_manage", "conversations_read", "messages_send",
+              "workgraph_read", "workgraph_write", "approvals_read", "approvals_decide",
+              "schedules_read", "schedules_write", "memory_read", "memory_write",
+              "topology_read", "topology_write", "operations_read", "access_read"
+            ],
+            "expiration": "Object with kind duration and seconds, kind at and epoch_seconds, or kind never. A finite expiry must be in the next 366 days."
+          },
+          "revoke_named": { "required_fields": ["id"] }
+        },
+        "response": {
+          "legacy": "issue, status and revoke return expires_at in Unix seconds or null when inactive. Bounded by the login and one hour. Reissuing replaces the previous legacy token.",
+          "create": "id, token, created_at and expires_at. Times are Unix seconds. A null expires_at means never.",
+          "list": "tokens, durable and legacy_expires_at. Named rows include id, name, permissions, created_at, expires_at, revoked_at, last_used_at and status (active, restricted, expired or revoked). No bearer material.",
+          "revoke_named": "id and revoked_at of the caller's named token.",
+          "token": "Returned only once by issue or create. Personal credentials are accepted only at the MCP endpoint."
+        },
+        "cache_control": "Management responses use no-store.",
+        "errors": [
+          { "status": 400, "reason": "Malformed request" },
+          { "status": 401, "reason": "Unauthorized caller" },
+          { "status": 403, "reason": "Management refused" },
+          { "status": 404, "reason": "No such token of this caller" },
+          { "status": 409, "reason": "Caller scope changed" },
+          { "status": 422, "reason": "Invalid name, permissions or lifetime" },
+          { "status": 429, "reason": "No space for another token" },
+          { "status": 503, "reason": "Token service unavailable" }
+        ]
+      },
+      "voice_transport_connected": {
+        "method": "POST",
+        "path": "/console/voice/transport-connected",
+        "admission": "Provider callback on an openai-live gateway with console_voice.instant_connect set to true. A Console bearer token cannot authorize this request. Automatic startup verifies the prepared session over the host connection and needs no callback.",
+        "request": {
+          "protocol": "Standard Webhooks",
+          "required_headers": ["webhook-id", "webhook-timestamp", "webhook-signature"],
+          "max_body_bytes": 65536,
+          "signature": "Send each header once. The gateway verifies the v1 signature over the original bytes with MEERKAT_LIVE_WEBHOOK_SECRET before decoding JSON. The timestamp must be within 300 seconds of the gateway clock.",
+          "event": "live.transport.connected",
+          "correlation": "For WebRTC, data.app.ref identifies an unexpired preparation on this process. Only the first matching event supplies data.session_id. The callback takes no mob selector."
+        },
+        "response": {
+          "status": 204,
+          "note": "Empty acknowledgement, including duplicate, unmatched and unrelated events. Receipt grants no access and does not start media."
+        },
+        "errors": [
+          { "status": 400, "reason": "Malformed signed event" },
+          { "status": 401, "reason": "Missing or invalid webhook authentication, including a stale timestamp" },
+          { "status": 404, "reason": "Signed callback unavailable, including automatic or disabled Instant Connect" },
+          { "status": 413, "reason": "Request body exceeds 64 KiB" }
+        ]
+      },
       "mcp_apps_resolve": {
         "method": "POST",
         "path": "/console/mcp-apps/resolve",
@@ -1098,7 +1248,7 @@
           "data": {
             "kind": "approver_unauthenticated"
           },
-          "applicability": "Console approval decisions (meta/gating/decide, meta/memory/quarantine/decide and meta/workgraph/goal/confirm): the caller is not a verified, current person (no token on an open console, a service token, a token that names no human, a shared-account token), or the person's login ended (its token expired or its sessions were revoked) while the decision waited. A login that ended before the console took the request up is -32056 caller_not_current instead. Nothing was decided."
+          "applicability": "Console approval decisions (meta/gating/decide, meta/memory/quarantine/decide, meta/workgraph/goal/confirm and WorkGraph Decision Ledger methods): the caller is not a verified, current person (no token on an open console, a service token, a token that names no human, a shared-account token), or the person's login ended (its token expired or its sessions were revoked) while the decision waited. A login that ended before the console took the request up is -32056 caller_not_current instead. Nothing was decided."
         },
         "person_authentication_required": {
           "status": 200,
@@ -2236,7 +2386,7 @@
               "escalate",
               "deny"
             ],
-            "note": "The HTTP console takes the approver from the connection: a verified, current person decides as its access principal, with the approver ids it holds through the access configuration. A request that carries approver_id is invalid params (-32602). deny is an HTTP compatibility alias for reject. SDK/stdin requires approver_id and accepts only approve/reject/escalate, and its decisions record deciding_assurance device_trusted. A pending_id from meta/gating/questions names a question set: approve with presented_digest (the set's subject_digest) and answers (one {question_id, answer} per answered question, answer being {kind: choice, choice_id} or {kind: free_text, text}; at least one; a question left out reaches the agent as unanswered) answers it, reject with presented_digest dismisses it, and escalate is invalid params. An invalid answer set, a missing presented_digest and escalate are invalid params (-32602) without data. A decide the set itself refuses is -32602 with data {kind: decision_refused, decision_refusal: {kind}}, the refusal an object whose kind is not_open, subject_changed, expired or not_eligible. A caller who is not a signed-in person is refused approver_unauthenticated (-32057) and a person without gating.decide access_denied (-32030). A pending_id that names no set listed to the caller is answered as an id that is not pending. A pending_id from meta/gating/alerts names an alert: approve with presented_digest (the alert's subject_digest) and nothing else acknowledges it, as the signed-in person and at the time the gateway takes it; answers is invalid params, and reject and escalate are invalid params (-32602) and decide nothing. The raising agent is then told that the alert was acknowledged and when, and never by whom. A pending_id that names no alert listed to the caller is answered as an id that is not pending."
+            "note": "The HTTP console takes the approver from the connection: a verified, current person decides as its access principal, with the approver ids it holds through the access configuration. A request that carries approver_id is invalid params (-32602). deny is an HTTP compatibility alias for reject. SDK/stdin requires approver_id and accepts only approve/reject/escalate, and its decisions record deciding_assurance device_trusted. A pending_id from meta/gating/questions names a question set: approve with presented_digest (the set's subject_digest) and answers (one {question_id, answer} per answered question, answer being {kind: choice, choice_id} or {kind: free_text, text}; at least one; a question left out reaches the agent as unanswered) answers it, reject with presented_digest dismisses it, and escalate is invalid params. A request for an open set that is at fault in one field (an invalid answer, a missing or malformed presented_digest, a missing decision, a word that is no decision, escalate, answers on a dismissal) is invalid params (-32602) with data {kind: decision_field_invalid, field: {name, question_id?}, reason}: field.name is decision, presented_digest, answers, or answer (one entry of answers, with the question_id it answers), and reason is the rule the field breaks (required, malformed, not_accepted, no_answers, unknown_question, repeated_question, unanswered_given, unknown_choice, free_text_not_allowed, empty_free_text, free_text_too_long). Nothing is recorded on the decision for such a request (the console audit log lists it as a refused change), the set stays as it was held, and the same pending_id takes the corrected request. A decide the set itself refuses is -32602 with data {kind: decision_refused, decision_refusal: {kind}}, the refusal an object whose kind is not_open, subject_changed, expired or not_eligible; a set that is no longer open is answered not_open before any field of the request is read. A caller who is not a signed-in person is refused approver_unauthenticated (-32057) and a person without gating.decide access_denied (-32030). A pending_id that names no set listed to the caller is answered as an id that is not pending. A pending_id from meta/gating/alerts names an alert: approve with presented_digest (the alert's subject_digest) and nothing else acknowledges it, as the signed-in person and at the time the gateway takes it; answers, reject and escalate decide nothing and are invalid params (-32602) that name their field with the same data as a question set's request (decision_field_invalid), and the alert takes the corrected request. The raising agent is then told that the alert was acknowledged and when, and never by whom. A pending_id that names no alert listed to the caller is answered as an id that is not pending."
           },
           "success": {
             "body": "gating_decision_result",
@@ -3032,6 +3182,273 @@
           ],
           "mob_scope": "one_mob"
         },
+        "meta/workgraph/decisions/list": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied",
+            "#/surfaces/rpc/policy_errors/approver_unauthenticated"
+          ],
+          "request": {
+            "optional_fields": [
+              "namespace",
+              "query",
+              "state",
+              "cursor",
+              "limit"
+            ],
+            "note": "Read the selected team’s decisions with workgraph.view. Omit query and state for all records. A page defaults to 50 rows and accepts up to 100. Continue with next_cursor and the same filters."
+          },
+          "success": {
+            "required_fields": [
+              "decisions",
+              "can_create"
+            ],
+            "optional_fields": [
+              "next_cursor",
+              "grants"
+            ],
+            "note": "When can_create is true, grants lists visible work, claim status, revision, scope, subject, duration, deadlines and grant_revision for the caller. Each ruling carries its responsibility version, its history and the caller’s can_create, can_update, can_delete, can_revoke and can_spend permissions. A row’s can_create applies to a new ruling on that responsibility in the same scope. A null or absent next_cursor ends the list."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32057,
+                -32064,
+                -32602,
+                -32603
+              ],
+              "note": "A decision refusal has code -32064 and a typed data.kind."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/decisions/create": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied",
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/approver_unauthenticated"
+          ],
+          "request": {
+            "required_fields": [
+              "input_key",
+              "question",
+              "scope",
+              "verdict",
+              "statement"
+            ],
+            "optional_fields": [
+              "namespace",
+              "expected_grant",
+              "work_id",
+              "responsibility_id",
+              "expected_version",
+              "reason",
+              "exceptions"
+            ],
+            "note": "Give either the held work_id or an existing responsibility_id and expected_version. Verdict is approved or rejected. The caller explicitly claims work before creating a responsibility."
+          },
+          "success": {
+            "required_fields": [
+              "outcome",
+              "receipt"
+            ],
+            "optional_fields": [
+              "error",
+              "error_kind"
+            ],
+            "note": "The outcome is committed, replayed or partial. For a partial change, inspect the last receipt and error_kind. Review stale revisions before continuing. Use the same input_key and unchanged parameters for a retry."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32057,
+                -32064,
+                -32602,
+                -32603
+              ],
+              "note": "Send the reviewed grant_revision as expected_grant. A mismatch returns -32064 with data.kind grant_changed."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/decisions/update": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied",
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/approver_unauthenticated"
+          ],
+          "request": {
+            "required_fields": [
+              "input_key",
+              "responsibility_id",
+              "ruling_id",
+              "expected_version",
+              "verdict",
+              "statement"
+            ],
+            "optional_fields": [
+              "namespace",
+              "expected_grant",
+              "reason",
+              "exceptions"
+            ],
+            "note": "The replacement ruling keeps the question and scope and supersedes the reviewed ruling. Use the responsibility version shown during review."
+          },
+          "success": {
+            "required_fields": [
+              "outcome",
+              "receipt"
+            ],
+            "optional_fields": [
+              "error",
+              "error_kind"
+            ],
+            "note": "The outcome is committed, replayed or partial. For a partial change, inspect the last receipt and error_kind. Review stale revisions before continuing. Use the same input_key and unchanged parameters for a retry."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32057,
+                -32064,
+                -32602,
+                -32603
+              ],
+              "note": "Send the reviewed grant_revision as expected_grant. A mismatch returns -32064 with data.kind grant_changed."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/decisions/delete": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied",
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/approver_unauthenticated"
+          ],
+          "request": {
+            "required_fields": [
+              "input_key",
+              "responsibility_id",
+              "ruling_id",
+              "expected_version",
+              "reason"
+            ],
+            "optional_fields": [
+              "namespace",
+              "expected_grant"
+            ],
+            "note": "Record an audited deletion. The ledger retains the original decision and its deletion history."
+          },
+          "success": {
+            "required_fields": [
+              "outcome",
+              "receipt"
+            ],
+            "optional_fields": [
+              "error",
+              "error_kind"
+            ],
+            "note": "The outcome is committed, replayed or partial. For a partial change, inspect the last receipt and error_kind. Review stale revisions before continuing. Use the same input_key and unchanged parameters for a retry."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32057,
+                -32064,
+                -32602,
+                -32603
+              ],
+              "note": "Send the reviewed grant_revision as expected_grant. A mismatch returns -32064 with data.kind grant_changed."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/decisions/revoke": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied",
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/approver_unauthenticated"
+          ],
+          "request": {
+            "required_fields": [
+              "responsibility",
+              "ruling",
+              "expected_version",
+              "reason"
+            ],
+            "optional_fields": [
+              "namespace",
+              "expected_grant"
+            ],
+            "note": "Revoke an operative ruling at the displayed responsibility version and retain the reason."
+          },
+          "success": {
+            "required_fields": [
+              "revoked"
+            ],
+            "note": "A successful revocation returns revoked set to true."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32057,
+                -32064,
+                -32602,
+                -32603
+              ],
+              "note": "Send the reviewed grant_revision as expected_grant. A mismatch returns -32064 with data.kind grant_changed."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/decisions/spend": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied",
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/approver_unauthenticated"
+          ],
+          "request": {
+            "required_fields": [
+              "input_key",
+              "responsibility_id",
+              "ruling_id",
+              "expected_version",
+              "action_id"
+            ],
+            "optional_fields": [
+              "namespace",
+              "expected_grant"
+            ],
+            "note": "Record the single use of an operative one-time approval without exceptions. The gateway records the action ID and executes no action. Provide 1 to 256 UTF-8 bytes without surrounding whitespace or control characters."
+          },
+          "success": {
+            "required_fields": [
+              "outcome",
+              "receipt"
+            ],
+            "optional_fields": [
+              "error",
+              "error_kind"
+            ],
+            "note": "A committed or replayed spend receipt identifies the ruling. Read spent_action_id, spent_by and spent_at from the list. Retry with the same input_key and action_id."
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32057,
+                -32064,
+                -32602,
+                -32603
+              ],
+              "note": "Send the reviewed grant_revision as expected_grant. A mismatch returns -32064 with data.kind grant_changed."
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
         "meta/workgraph/events": {
           "request": {
             "optional_fields": [
@@ -3128,8 +3545,10 @@
             "optional_fields": [
               "owner",
               "lease_seconds",
-              "namespace"
-            ]
+              "namespace",
+              "as_decider"
+            ],
+            "note": "Set as_decider to true to use the verified person’s decision identity. Omit owner."
           },
           "success": {
             "required_fields": [
@@ -3163,9 +3582,10 @@
               "expected_revision"
             ],
             "optional_fields": [
-              "namespace"
+              "namespace",
+              "as_decider"
             ],
-            "note": "The claim's owner releases it, and so does an access admin: an admin's release of someone else's claim is a break-glass release, and the work graph's Released event records the admin and the released claim under break_glass. Anyone else is -32030 access_denied. The release is bound to expected_revision, and the caller's grants are read again after the item read."
+            "note": "The claim's owner releases it, and so does an access admin: an admin's release of someone else's claim is a break-glass release, and the work graph's Released event records the admin and the released claim under break_glass. Anyone else is -32030 access_denied. The release is bound to expected_revision, and the caller's grants are read again after the item read. With as_decider set to true, only the verified person who holds the claim can release it, even after the decision grant has expired."
           },
           "success": {
             "required_fields": [
@@ -3176,6 +3596,40 @@
             {
               "codes": [
                 -32057,
+                -32030,
+                -32041,
+                -32042,
+                -32602,
+                -32000,
+                -32601
+              ]
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/unblock": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "id",
+              "expected_revision"
+            ],
+            "optional_fields": [
+              "namespace"
+            ],
+            "note": "Return a manually blocked item to open without claiming it. Prerequisites, child joins and time constraints still apply. Check readiness in the next snapshot."
+          },
+          "success": {
+            "required_fields": [
+              "item"
+            ]
+          },
+          "errors": [
+            {
+              "codes": [
                 -32030,
                 -32041,
                 -32042,
@@ -3200,6 +3654,96 @@
             "optional_fields": [
               "status",
               "namespace"
+            ]
+          },
+          "success": {
+            "required_fields": [
+              "item"
+            ]
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32041,
+                -32042,
+                -32602,
+                -32000,
+                -32601
+              ]
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/dispose": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "key",
+              "action",
+              "items",
+              "reason"
+            ],
+            "optional_fields": [
+              "namespace",
+              "retained"
+            ]
+          },
+          "success": {
+            "required_fields": [
+              "realm_id",
+              "namespace",
+              "key",
+              "action",
+              "items",
+              "reason",
+              "actor",
+              "at"
+            ],
+            "optional_fields": [
+              "retained"
+            ]
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32041,
+                -32042,
+                -32602,
+                -32000,
+                -32601
+              ]
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/update": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "id",
+              "expected_revision"
+            ],
+            "optional_fields": [
+              "namespace",
+              "title",
+              "description",
+              "priority",
+              "completion_policy",
+              "labels",
+              "due_at",
+              "not_before",
+              "snoozed_until",
+              "external_refs",
+              "finish_by",
+              "wait_note"
             ]
           },
           "success": {
@@ -3453,9 +3997,10 @@
               "counterpart_order",
               "states",
               "limit",
-              "cursor"
+              "cursor",
+              "all"
             ],
-            "note": "List the caller's orders in the selected mob. mine selects offerer or acceptor. An exchange-only filter can read a reduced page for a pair the caller may follow. A cursor continues a previous visible page. realm_id is not accepted."
+            "note": "List the caller's orders in the selected mob. mine selects offerer or acceptor. An exchange-only filter can read a reduced page for a pair the caller may follow. A cursor continues a previous visible page. realm_id is not accepted. all: true lists every order of the mob, each as orders/get reads it, to a caller the gateway names the feature work_orders.all.v1 to (an operator of the host); any other caller is refused -32030 runtime.admin at every page. all does not go with exchange (-32602), and with mine the list is the caller's own part."
           },
           "success": {
             "required_fields": [
@@ -3532,7 +4077,7 @@
               "supersedes",
               "protocol"
             ],
-            "note": "Offer work as the bound caller. The panel names the acceptor as {kind: member, member}; this door accepts local designations only. subject names proposed work or a specific held item and revision. An authority_not_live refusal gives no reason about the intended acceptor. The operation key identifies this request; retrying the same act uses the same key. The server binds the caller, not a field in the request."
+            "note": "Offer work as the bound caller. The bundled Work orders panel sends no offer; a client of this door names a member as {kind: member, member}, and this door accepts local designations only. subject names proposed work or a specific held item and revision. An authority_not_live refusal gives no reason about the intended acceptor. The operation key identifies this request; retrying the same act uses the same key. The server binds the caller, not a field in the request."
           },
           "success": {
             "required_fields": [
@@ -4164,7 +4709,7 @@
               "labels",
               "peers"
             ],
-            "note": "One agent in full. display_name, spec_revision, provenance {entered, requester_kind, requester, at_ms, consent} (when its record says), context is present when set. open_operations is the ids of the operations open for the agent that the caller may read (its own, and every one with runtime.admin): the create of an agent that waits for its host's preparation, and each change of the agent that is held for a decision or approved and not yet carried out. It is absent when none is open, never an empty list. When the team's held changes cannot be read, the read is refused -32058 kind approval_unavailable with a detail that says to read again; it is never answered as if nothing were open. addressability is present as internal_only (an addressable agent says nothing), and runtime_mode_override as autonomous_host or turn_driven (an agent that runs as its profile says says nothing). roster_listing_superseded is present as true, and only then, for an agent the host's configuration lists while it is served from its own record: that entry is not applied, and a change of the agent changes its record. peers names the peers the caller may view. The read never wakes the agent."
+            "note": "One agent in full. display_name, spec_revision, provenance {entered, requester_kind, requester, at_ms, consent} (when its record says), context is present when set. open_operations is the ids of the operations open for the agent that the caller may read (its own, and every one with runtime.admin): the create of an agent that waits for its host's preparation, and each change of the agent that is held for a decision or approved and not yet carried out. It is absent when none is open, never an empty list. When the team's held changes cannot be read, the read is refused -32058 kind approval_unavailable with a detail that says to read again; it is never answered as if nothing were open. addressability is present as internal_only (an addressable agent says nothing), and runtime_mode_override as autonomous_host or turn_driven (an agent that runs as its profile says says nothing). roster_listing_superseded is present as true, and only then, for an agent the host's configuration lists while it is served from its own record: that entry is not applied, and a change of the agent changes its record. peers names the peers the caller may view. The read never wakes the agent. The optional instruction_status on an authorized, versioned record names identity, mob_id, session_id, spec_digest, spec_revision and the matching instruction slot revision. The slot reports state (effective, pending or blocked), reason when applicable and any recorded_revision and effective_revision. A missing or mismatched observation means unknown."
           },
           "errors": [
             {
@@ -4265,6 +4810,54 @@
             }
           ],
           "mob_scope": "one_mob"
+        },
+        "meta/identity/routing_status": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "identity"
+            ],
+            "note": "Requires agent.view for the member in the selected team. An omitted mob_id selects the launch team. This read never loads a hosted team."
+          },
+          "success": {
+            "required_fields": [
+              "identity",
+              "session_id",
+              "baseline_model",
+              "effective_model"
+            ],
+            "note": "Read the session model and any active turn or operation overrides and pending switch. An absent session_provider is unknown."
+          },
+          "mob_scope": "one_mob",
+          "member_params": [
+            "identity"
+          ]
+        },
+        "meta/identity/resolved_tools": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "identity"
+            ],
+            "note": "Requires agent.view for the member in the selected team. An omitted mob_id selects the launch team. This read never loads a hosted team."
+          },
+          "success": {
+            "required_fields": [
+              "identity",
+              "session_id",
+              "tools",
+              "tools_source"
+            ],
+            "note": "The source is live, recorded or no_build_recorded. A recorded build may include record_revision and published_at_ms. Tool names alone do not establish usability."
+          },
+          "mob_scope": "one_mob",
+          "member_params": [
+            "identity"
+          ]
         },
         "meta/identity/tools": {
           "policy_error_refs": [

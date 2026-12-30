@@ -129,6 +129,61 @@ describe("MetaBuilder.agentMemory()", () => {
     assert.deepEqual(boolBuilder._config.agentMemoryConfig, { distiller: true });
   });
 
+  it("passes the distiller's output-token ceiling through as max_output_tokens", () => {
+    const builder = Meta.builder();
+    builder.agentMemory({ distiller: { enabled: true, maxOutputTokens: 32768 } });
+    assert.deepEqual(builder._config.agentMemoryConfig, {
+      distiller: { enabled: true, max_output_tokens: 32768 },
+    });
+
+    const unset = Meta.builder();
+    unset.agentMemory({ distiller: { enabled: true } });
+    assert.deepEqual(unset._config.agentMemoryConfig, {
+      distiller: { enabled: true },
+    });
+  });
+
+  // The three memory stages and what `enabled` each may carry here: the
+  // hygienist takes only its disabled form.
+  const MEMORY_STAGES: Array<[string, boolean]> = [
+    ["distiller", true],
+    ["steward", true],
+    ["hygienist", false],
+  ];
+
+  for (const [stage, enabled] of MEMORY_STAGES) {
+    for (const key of ["maxOutputTokens", "max_output_tokens"]) {
+      it(`forwards the ${stage}'s output-token ceiling written as ${key}`, () => {
+        const builder = Meta.builder();
+        // The cast is a plain JavaScript caller: the stage and the spelling vary.
+        builder.agentMemory({ [stage]: { enabled, [key]: 8192 } } as never);
+        assert.deepEqual(builder._config.agentMemoryConfig, {
+          [stage]: { enabled, max_output_tokens: 8192 },
+        });
+      });
+    }
+
+    it(`refuses the ${stage}'s two spellings of the ceiling with different values`, () => {
+      assert.throws(
+        () =>
+          Meta.builder().agentMemory({
+            [stage]: { enabled, maxOutputTokens: 8192, max_output_tokens: 4096 },
+          } as never),
+        new RegExp(
+          `agentMemory ${stage} got maxOutputTokens and max_output_tokens with different values`,
+        ),
+      );
+      // The same value under both spellings is one word, and is forwarded.
+      const same = Meta.builder();
+      same.agentMemory({
+        [stage]: { enabled, maxOutputTokens: 8192, max_output_tokens: 8192 },
+      } as never);
+      assert.deepEqual(same._config.agentMemoryConfig, {
+        [stage]: { enabled, max_output_tokens: 8192 },
+      });
+    });
+  }
+
   it("serializes the steward block to gateway wire keys", () => {
     const builder = Meta.builder();
     builder.agentMemory({
@@ -170,6 +225,91 @@ describe("MetaBuilder.agentMemory()", () => {
     assert.deepEqual(unset._config.agentMemoryConfig, {
       steward: { enabled: true },
     });
+  });
+
+  it("passes a stage's guidance through as given", () => {
+    const guidance = "Delivery dates belong in the order system, not in memory.";
+    const distiller = Meta.builder();
+    distiller.agentMemory({ distiller: { guidance } });
+    assert.deepEqual(distiller._config.agentMemoryConfig, {
+      distiller: { guidance },
+    });
+
+    const steward = Meta.builder();
+    steward.agentMemory({ steward: { guidance } });
+    assert.deepEqual(steward._config.agentMemoryConfig, {
+      steward: { guidance },
+    });
+
+    // A stage block without the key sends none.
+    const unset = Meta.builder();
+    unset.agentMemory({ distiller: { enabled: true }, steward: { enabled: true } });
+    assert.deepEqual(unset._config.agentMemoryConfig, {
+      distiller: { enabled: true },
+      steward: { enabled: true },
+    });
+  });
+
+  it("passes the steward promotion gate through as promotion_gate", () => {
+    const builder = Meta.builder();
+    builder.agentMemory({
+      steward: {
+        promotionGate: {
+          requestedApprover: "archivist",
+          approvalTimeoutMs: 1_800_000,
+        },
+      },
+    });
+    assert.deepEqual(builder._config.agentMemoryConfig, {
+      steward: {
+        promotion_gate: {
+          requested_approver: "archivist",
+          approval_timeout_ms: 1_800_000,
+        },
+      },
+    });
+
+    // Either key may come alone, and an empty gate is sent as it is.
+    const approverOnly = Meta.builder();
+    approverOnly.agentMemory({
+      steward: { promotionGate: { requestedApprover: "archivist" } },
+    });
+    assert.deepEqual(approverOnly._config.agentMemoryConfig, {
+      steward: { promotion_gate: { requested_approver: "archivist" } },
+    });
+    const windowOnly = Meta.builder();
+    windowOnly.agentMemory({
+      steward: { promotionGate: { approvalTimeoutMs: 5_000 } },
+    });
+    assert.deepEqual(windowOnly._config.agentMemoryConfig, {
+      steward: { promotion_gate: { approval_timeout_ms: 5_000 } },
+    });
+    const empty = Meta.builder();
+    empty.agentMemory({ steward: { promotionGate: {} } });
+    assert.deepEqual(empty._config.agentMemoryConfig, {
+      steward: { promotion_gate: {} },
+    });
+
+    // A key the gateway does not know is refused before anything is sent.
+    assert.throws(
+      () =>
+        Meta.builder().agentMemory({
+          steward: {
+            promotionGate: { approvalRecipient: "archivist" } as never,
+          },
+        }),
+      /promotionGate got unsupported option\(s\): approvalRecipient/,
+    );
+
+    // A gate that is no object is sent as given: the gateway refuses it at
+    // init, as it refuses every value of the option it cannot honour.
+    for (const gate of [null, ["archivist"], "archivist", 30]) {
+      const builder = Meta.builder();
+      builder.agentMemory({ steward: { promotionGate: gate as never } });
+      assert.deepEqual(builder._config.agentMemoryConfig, {
+        steward: { promotion_gate: gate },
+      });
+    }
   });
 
   it("serializes operatorScope to the gateway wire key", () => {

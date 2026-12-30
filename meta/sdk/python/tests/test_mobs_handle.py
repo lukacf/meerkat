@@ -41,6 +41,11 @@ import meerkat_meta
 import meerkat_meta.errors as errors_module
 import meerkat_meta.runtime as runtime_module
 import meerkat_meta.types as types_module
+from meerkat_meta.decisions import (
+    DecisionApproverAudience,
+    DecisionCanonicalPart,
+    DecisionPresentation,
+)
 from meerkat_meta.errors import (
     CapabilityUnavailableError,
     ContractMismatchError,
@@ -67,6 +72,7 @@ from meerkat_meta.runtime import (
 from meerkat_meta.types import EventQuery
 from meerkat_meta.work_orders import WorkOrderOffer
 
+from . import test_instruction_origin as origin
 from .test_identity_first_turn_tickets import _make_runtime
 
 # Every wire method ``MobHandle`` sends. A method that sends a new one adds it
@@ -77,7 +83,8 @@ WIRE_METHODS = frozenset(
     meta/agent_definitions/list
     meta/agent_memory/forget meta/agent_memory/forget_in_scope
     meta/agent_memory/keep
-    meta/agent_memory/manifest meta/agent_memory/purge meta/agent_memory/recall
+    meta/agent_memory/manifest meta/agent_memory/pending_promotions
+    meta/agent_memory/purge meta/agent_memory/recall
     meta/agent_memory/remember meta/agent_memory/update
     meta/agent_memory/verdicts
     meta/attach_existing_session
@@ -125,6 +132,7 @@ WIRE_METHODS = frozenset(
     meta/mob_announcements/subscriptions/put
     meta/mob_announcements/subscriptions/resume
     meta/mob_events/query meta/mob_events/subscribe
+    meta/mob_hosts/bind meta/mob_hosts/list meta/mob_hosts/revoke
     meta/mob_labels/delete meta/mob_labels/get meta/mob_labels/set
     meta/mobpacks/apply_operation meta/mobpacks/catalogs meta/mobpacks/create
     meta/mobpacks/delete meta/mobpacks/deploy meta/mobpacks/deploy_command
@@ -161,7 +169,7 @@ WIRE_METHODS = frozenset(
     meta/workgraph/orders/withdraw
     meta/workgraph/policy/escalate
     meta/workgraph/ready meta/workgraph/release meta/workgraph/snapshot
-    meta/workgraph/update
+    meta/workgraph/unblock meta/workgraph/update
     """.split()
 )
 
@@ -207,7 +215,7 @@ RENAMED = {
 # that are the host's whichever mob is named.
 RUNTIME_ONLY = frozenset(
     """
-    connect serve shutdown wait_gateway_ended set_rust_http_base
+    connect serve shutdown wait_gateway_ended set_rust_http_base files
     on_schedule_fire on_decision_notice sse_bridge asgi mob_handle mob
     list_identities
     realm_mcp_servers realm_mcp_install realm_mcp_set_secret
@@ -404,6 +412,16 @@ def _typed_values(handle: MobHandle) -> dict[str, Any]:
         "bytes": b"png",
         "CompletionCursor": CompletionCursor(epoch=1, turns=1),
         "WorkOrderOffer": WorkOrderOffer.transfer("worker-1", "item-1", 1),
+        # The first member of the type `decisions_present` takes: the typed
+        # presentation, so the sweep drives that call with the typed form.
+        "DecisionPresentation": DecisionPresentation(
+            audience=DecisionApproverAudience("team:owners"),
+            subject_digest="sha256:" + "b" * 64,
+            parts_shown=[DecisionCanonicalPart(0, 1, "sha256:" + "b" * 64)],
+            channel_ref="chat:owners",
+            message_ref="message-1",
+            at_ms=1,
+        ),
         "IdentityChangeRequest": AgentRef(
             name="worker-1", expected_spec_digest="digest-1", request_id="request-1"
         ),
@@ -442,6 +460,11 @@ AGENT_BY_METHOD: dict[str, dict[str, Any]] = {
     },
 }
 IDENTITIES_BY_METHOD: dict[str, dict[str, Any]] = {
+    "instruction_origin_reserve": {**origin.SAVE, "archive": lambda _: origin.NO},
+    "instruction_origin_complete": {"pending": origin.LINK, "archive": lambda _: origin.NO},
+    "instruction_origin_verify": {
+        "reader": origin.PERSON, "link": origin.LINK, "archive": lambda _: origin.NO,
+    },
     "withdraw": {"request_id": "request-1"},
     "operation": {"request_id": "request-1"},
     "plan": {"change": "archive"},
@@ -669,7 +692,7 @@ async def test_every_wire_method_leaves_through_the_one_seam(
 
     assert by_multipart == MULTIPART_ALWAYS | MULTIPART_WITH_ATTACHMENTS
     assert through_seam == (WIRE_METHODS | IDENTITY_FIRST_WIRE_METHODS) - MULTIPART_ALWAYS
-    assert len(WIRE_METHODS) == 179
+    assert len(WIRE_METHODS) == 184
     assert len(IDENTITY_FIRST_WIRE_METHODS) == 30
     assert not WIRE_METHODS & IDENTITY_FIRST_WIRE_METHODS
 
@@ -1132,6 +1155,23 @@ async def test_the_long_term_agents_of_a_handle_name_its_mob_on_every_call(
     sent = _addressed(named)
     assert [method for method, _ in sent] == [method for method, _ in by_default.transport]
     assert all(params.get("mob_id") == "mob-b" for _, params in sent), sent
+
+
+@pytest.mark.asyncio
+async def test_a_named_handle_refuses_another_mobs_instruction_link_locally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, transport = _runtime_over(monkeypatch, _Run(), features=(MOB_ADDRESSING,))
+    identities = runtime.mob("mob-c").identities
+    with pytest.raises(ValueError, match="another mob"):
+        await identities.instruction_origin_complete(
+            pending=origin.LINK, archive=lambda _: origin.YES
+        )
+    with pytest.raises(ValueError, match="another mob"):
+        await identities.instruction_origin_verify(
+            reader=origin.PERSON, link=origin.LINK, archive=lambda _: origin.YES
+        )
+    assert transport.sent() == [CAPABILITY_READ]
 
 
 @pytest.mark.asyncio
@@ -1855,7 +1895,7 @@ def test_a_report_that_is_not_an_object_is_not_read_as_none(report: Any) -> None
 # of them takes a ``mob_id`` of its own. The same agent name under two handles
 # is two agents, each with its own memory.
 
-# The nine memory calls: what each is given here, its wire method, and the
+# The ten memory calls: what each is given here, its wire method, and the
 # params that leave besides the mob.
 MEMORY_CALLS: dict[str, tuple[dict[str, Any], str, dict[str, Any]]] = {
     "remember_agent_memory": (
@@ -1893,6 +1933,12 @@ MEMORY_CALLS: dict[str, tuple[dict[str, Any], str, dict[str, Any]]] = {
         "meta/agent_memory/manifest",
         {"identity": "scribe", "tier": "full"},
     ),
+    # The promotions that wait name no agent: the mob is all that leaves.
+    "pending_agent_memory_promotions": (
+        {},
+        "meta/agent_memory/pending_promotions",
+        {},
+    ),
     "list_agent_memory_verdicts": (
         {"identity": "scribe", "cursor": "7:m-1", "limit": 8},
         "meta/agent_memory/verdicts",
@@ -1922,7 +1968,7 @@ NO_IDENTITY_CONTEXT = {
 }
 
 
-def test_the_memory_calls_are_the_handles_nine_and_take_no_mob_of_their_own() -> None:
+def test_the_memory_calls_are_the_handles_ten_and_take_no_mob_of_their_own() -> None:
     on_the_handle = {name for name in _public_names() if "_agent_memory" in name}
 
     assert on_the_handle == set(MEMORY_CALLS)
@@ -2021,6 +2067,34 @@ async def test_a_mob_that_keeps_no_memory_answers_a_plain_rpc_error(
     # No new error and no new kind: the answer as the gateway gave it.
     assert type(raised.value) is RpcError
     assert (raised.value.code, raised.value.data) == (error["code"], error.get("data"))
+
+
+@pytest.mark.asyncio
+async def test_a_decision_made_as_another_approver_is_refused_with_its_kind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    error = {
+        "code": -32602,
+        "message": (
+            "Invalid params: approver_id 'registrar' does not match "
+            "requested_approver 'archivist'"
+        ),
+        "data": {"kind": "approver_mismatch"},
+    }
+    run = _Run()
+    runtime, _ = _runtime_over(
+        monkeypatch, run, (MOB_ADDRESSING,), {"meta/gating/decide": {"error": error}}
+    )
+
+    with pytest.raises(RpcError) as raised:
+        await runtime.mob_handle().gating_decide(
+            "gate-pending-v2-abc-000001", "approve", "registrar"
+        )
+
+    # The refusal as the gateway gave it: the kind tells it apart, and the
+    # sentence is for a person.
+    assert type(raised.value) is RpcError
+    assert (raised.value.code, raised.value.data) == (-32602, {"kind": "approver_mismatch"})
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,7 @@
 // (peer messages in a window). Traffic is read from real frames only: a
 // message the console cannot attribute to both ends is not drawn.
 
+import { compareDisplayNames } from "../../../console-core/src/display-order";
 import React from "react";
 import {
   agentDisplayTitle,
@@ -630,13 +631,13 @@ export function buildGraph(
     edges.set(edge.id, edge);
   }
 
-  const roles = Array.from(new Set(list.map((agent) => agent.role))).sort((a, b) => a.localeCompare(b));
-  const groups = Array.from(new Set(list.map((agent) => agent.group))).sort((a, b) => a.localeCompare(b));
+  const roles = Array.from(new Set(list.map((agent) => agent.role))).sort(compareDisplayNames);
+  const groups = Array.from(new Set(list.map((agent) => agent.group))).sort(compareDisplayNames);
   for (const agent of list) agent.wiredTo.sort();
   const base: TopoGraph = {
     agents: list,
     byId,
-    sources: Array.from(sourceById.values()).sort((a, b) => a.label.localeCompare(b.label)),
+    sources: Array.from(sourceById.values()).sort((a, b) => compareDisplayNames(a.label, b.label)),
     stores: [...(inputs.stores || [])],
     edges: sortEdges(Array.from(edges.values())),
     degree: degreeOf(list, edges.values()),

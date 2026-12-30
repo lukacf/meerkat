@@ -41,6 +41,11 @@ pub struct ViewImageTool {
 }
 
 impl ViewImageTool {
+    utility_description!(
+        "Read an image file from the project and return its contents.",
+        "Supports PNG, JPEG, GIF, and WebP formats up to 5 MB; a file whose content is not one of these formats is refused."
+    );
+
     pub fn new(project_root: PathBuf) -> Self {
         Self {
             project_root,
@@ -132,9 +137,13 @@ impl BuiltinTool for ViewImageTool {
         ToolDef {
             audience: Default::default(),
             name: self.name().into(),
-            description: "Read an image file from the project and return its contents. Supports PNG, JPEG, GIF, and WebP formats up to 5 MB; a file whose content is not one of these formats is refused.".into(),
+            description: Self::DESCRIPTION.into(),
             input_schema: crate::schema::schema_for::<ViewImageArgs>(),
-            provenance: Some(ToolProvenance { kind: ToolSourceKind::Builtin, source_id: "builtin".into(), artifact: None }),
+            provenance: Some(ToolProvenance {
+                kind: ToolSourceKind::Builtin,
+                source_id: "builtin".into(),
+                artifact: None,
+            }),
         }
     }
 

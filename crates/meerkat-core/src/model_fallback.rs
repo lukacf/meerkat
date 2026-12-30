@@ -51,6 +51,25 @@ pub enum ModelFallbackSkipReason {
     ReasoningEffortUnsupported,
 }
 
+impl ModelFallbackSkipReason {
+    /// The reason's wire name, as the event stream carries it.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProviderBoundary => "provider_boundary",
+            Self::AuthUnavailable => "auth_unavailable",
+            Self::ContextFit => "context_fit",
+            Self::ContextUnknown => "context_unknown",
+            Self::OutputBudget => "output_budget",
+            Self::ToolParity => "tool_parity",
+            Self::ModalityParity => "modality_parity",
+            Self::RequestUnsupported => "request_unsupported",
+            Self::AdmissionUnavailable => "admission_unavailable",
+            Self::ToolChoiceUnsupported => "tool_choice_unsupported",
+            Self::ReasoningEffortUnsupported => "reasoning_effort_unsupported",
+        }
+    }
+}
+
 /// Evidence attached even when every configured candidate is rejected.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -267,6 +286,36 @@ pub fn fallback_credential_authorized(
         .map_err(|error| {
             AgentError::ConfigError(format!(
                 "fallback credential-use authority rejected {key}: {error}"
+            ))
+        })
+}
+
+/// The AuthMachine's verdict on the next request of a session that already
+/// runs on its model fallback target, for the exact credential identity the
+/// factory resolved. Where a target is chosen
+/// ([`fallback_credential_authorized`]) only a credential that is usable as
+/// it stands is taken; a session already on the target is also admitted
+/// while a refresh can settle its credential.
+///
+/// A session without a credential identity has nothing to ask about and is
+/// admitted; one with an identity and no lease authority is held, as before.
+pub fn fallback_resume_admission(
+    authority: Option<&crate::handles::GeneratedAuthLeaseHandle>,
+    identity: Option<&crate::AuthCredentialIdentity>,
+) -> Result<crate::handles::FallbackResumeAdmission, AgentError> {
+    let Some(identity) = identity else {
+        return Ok(crate::handles::FallbackResumeAdmission::Admit);
+    };
+    let Some(authority) = authority else {
+        return Ok(crate::handles::FallbackResumeAdmission::HoldNoCredential);
+    };
+    let key = crate::handles::LeaseKey::from_credential_identity(identity);
+    authority
+        .as_handle()
+        .resolve_fallback_resume_admission(&key)
+        .map_err(|error| {
+            AgentError::ConfigError(format!(
+                "fallback resume credential authority rejected {key}: {error}"
             ))
         })
 }

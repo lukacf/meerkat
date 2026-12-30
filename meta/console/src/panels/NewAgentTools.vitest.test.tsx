@@ -149,6 +149,23 @@ const storedLines = async (view: ReturnType<typeof render>) => (await view.findA
 const recordReads = (of: Family) => of.calls.filter((call: { method: string }) => call.method === "meta/identity/get").map((call: { params: { name?: string } }) => call.params.name);
 
 describe("mock: the Tools section of the New agent form", () => {
+  it("mock: keeps a lost Create warning but removes retry after the tool choices change", async () => {
+    const of = family();
+    const view = await opened(of);
+    chooseProfile(view, "worker");
+    nameIt(view, "clerk");
+    const section = await showTools(view);
+    choose(section, "shell", "enable");
+    of.scriptNext("meta/identity/create", { fail: "before" });
+    create(view);
+    await view.findByTestId("identity-retry");
+    choose(section, "shell", "inherit");
+    expect(view.queryByTestId("identity-retry")).toBeNull();
+    expect(view.getByTestId("identity-notice").textContent).toContain("may or may not have been made");
+    expect(creates(of)).toHaveLength(1);
+    expect(lastCreated(of)).toMatchObject({ tool_overrides: { families: { shell: "enable" } } });
+  });
+
   it("mock: has no Tools section where the gateway does not say that it serves the read", async () => {
     const of = family();
     const view = await opened(of, { served: false });
@@ -224,6 +241,29 @@ describe("mock: the Tools section of the New agent form", () => {
     expect(within(section).getByTestId("identity-tool-unsaved:shell").textContent)
       .toBe("Not created yet. Your choice is sent when you create the agent; the state shown here is the profile's.");
     expect(creates(of)).toEqual([]);
+  });
+
+  it("mock: model selection leaves tool choices intact for preview and create", async () => {
+    const of = createScriptedIdentityFamily({ profiles: [
+      { profile: "worker", verdict: "allowed", model: "team/base", model_choices: ["team/fast"] },
+    ] });
+    const view = await opened(of);
+    chooseProfile(view, "worker");
+    nameIt(view, "clerk");
+    const section = await showTools(view);
+    choose(section, "shell", "enable");
+    fireEvent.change(view.getByTestId("identity-field:model"), { target: { value: "team/fast" } });
+    expect(chosen(view, "shell", "enable")).toBe(true);
+    expect(toolsCalls(of)).toHaveLength(1);
+    fireEvent.click(view.getByRole("button", { name: "Preview" }));
+    await view.findByTestId("identity-create-plan");
+    const agent = { name: "clerk", profile: "worker", model: "team/fast", tool_overrides: { families: { shell: "enable" } } };
+    expect(of.calls.find((call: { method: string }) => call.method === "meta/identity/plan")?.params.agents).toEqual([agent]);
+    expect(creates(of)).toEqual([]);
+    create(view);
+    expect(await storedLines(view)).toEqual([STORED]);
+    expect(lastCreated(of)).toEqual(agent);
+    expect(recordOf(of, "clerk")).toMatchObject({ model: "team/fast", model_override: "team/fast" });
   });
 
   it("mock: creates the agent with the choices made, whole, and says the one sentence after it", async () => {

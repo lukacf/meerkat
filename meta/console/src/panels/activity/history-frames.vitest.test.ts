@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { createActivityLedger } from "../../lib/activity-ledger";
 import type { ConsoleFrame } from "../../types";
-import { feedHistoryToLedger } from "./history-frames";
+import { feedHistoryToLedger, historyFramesOf, LiveActivityHistory } from "./history-frames";
 
 const NOW = Date.parse("2026-11-01T12:00:00Z");
 const RUN = "01900000-0000-7000-8000-00000000d0a1";
@@ -21,6 +21,46 @@ function page(identity: string | undefined = "billing"): ConsoleFrame[] {
     { ...base, id: "h-5", event: "interaction_complete", timestampMs: at(28), interactionId: TURN, runId: RUN, data: { result: "Refunded 1,240 EUR." } },
   ] as ConsoleFrame[];
 }
+
+describe("live activity history", () => {
+  it("keeps a large burst of worker events beyond the short Signals feed", () => {
+    const live = new LiveActivityHistory();
+    for (let index = 0; index < 520; index++) {
+      live.add({ id: String(index), identity: `worker-${index}`, event: "member_ready", data: {} });
+    }
+    const before = live.history();
+    const feed = live.recent();
+    expect(before).toHaveLength(520);
+    expect(before[519].identity).toBe("worker-0");
+    expect(feed).toEqual(before.slice(0, 200));
+    live.add({ ...before[1] });
+    expect(live.history()).toBe(before);
+    expect(live.recent()).toBe(feed);
+
+    const correction = { ...before[1], identity: "corrected", frameVersion: 2 };
+    live.add(correction);
+    live.add({ ...before[1], frameVersion: 1 });
+    expect(live.history()[1]).toBe(correction);
+    expect(live.recent()[1]).toBe(correction);
+    expect(feed[1].identity).toBe("worker-518");
+    expect(before[1]).toBe(feed[1]);
+  });
+
+  it("bounds anonymous events and distinguishes events with the same id", () => {
+    const live = new LiveActivityHistory(3);
+    const first = { id: "1", event: "member_ready", data: {} };
+    const other = { ...first, event: "member_retired" };
+    const anonymous = { ...first, id: "" };
+    live.add(first);
+    live.add(other);
+    live.add(anonymous);
+    const full = live.history();
+    expect(full).toEqual([anonymous, other, first]);
+    live.add(anonymous);
+    expect(live.history()).toEqual([anonymous, anonymous, other]);
+    expect(full[2]).toBe(first);
+  });
+});
 
 describe("history in the activity ledger", () => {
   it("lands once, however often its page loads", () => {
@@ -53,5 +93,70 @@ describe("history in the activity ledger", () => {
     const other = createActivityLedger({ now: () => NOW, notifyMs: 0 });
     expect(feedHistoryToLedger(other, "billing", page())).toBe(5);
     expect(other.totals("billing").turnsStarted).toBe(1);
+  });
+});
+
+describe("Activity history snapshots", () => {
+  it("keeps the ordinary list stable for streamed fragments while retaining all internal events", () => {
+    const source = { version: 1, events: page() };
+    const logs = { billing: source };
+    const original = historyFramesOf(logs, false);
+    const complete = historyFramesOf(logs);
+    source.events.push({ id: "token", data: {}, event: "text_delta" }, { id: "reasoning", data: {}, event: "reasoning_delta" });
+    source.version += 2;
+    expect(historyFramesOf(logs, false)).toBe(original);
+    expect(historyFramesOf(logs)).toHaveLength(complete.length + 2);
+    expect(complete).toHaveLength(original.length);
+    source.events.push({ id: "turn", data: {}, event: "interaction_complete" });
+    source.version++;
+    const updated = historyFramesOf(logs, false);
+    expect(updated).toHaveLength(original.length + 1);
+    expect(updated.at(-1)?.event).toBe("interaction_complete");
+    expect(historyFramesOf(logs, false)).toBe(updated);
+  });
+
+  it("touches only the changed agent when logs grow and preserves source order", () => {
+    let reads = 0;
+    const source = (agent: string) => ({
+      version: 1,
+      events: page(agent).map(frame => ({ ...frame, get event() { reads++; return frame.event; } })) as ConsoleFrame[],
+    });
+    const logs = { a: source("a"), b: source("b"), c: source("c") };
+    const before = historyFramesOf(logs, false);
+    const originalReads = reads;
+    expect(before).toHaveLength(15);
+    const next = { id: "another", identity: "b", event: "member_ready", data: {} };
+    logs.b.events.push({ id: "delta", event: "text_delta", data: {} }, next);
+    logs.b.version += 2;
+    const after = historyFramesOf(logs, false);
+    expect(reads).toBe(originalReads);
+    expect(after).toEqual([...before.slice(0, 10), next, ...before.slice(10)]);
+    expect(before).toHaveLength(15);
+    const full = historyFramesOf(logs);
+    expect(full).toHaveLength(17);
+    logs.a.events.push({ id: "reasoning", event: "reasoning_delta", data: {} });
+    logs.a.version++;
+    expect(historyFramesOf(logs, false)).toBe(after);
+    expect(historyFramesOf(logs)).toHaveLength(18);
+    expect(full).toHaveLength(17);
+    logs.b.events[0] = { ...next, id: "updated" };
+    logs.b.version++;
+    expect(historyFramesOf(logs, false)[5].id).toBe("updated");
+  });
+
+  it("rebuilds on corrections, trimming and replacement even at the same version and length", () => {
+    const source = { version: 1, events: page() };
+    const logs = { billing: source };
+    const original = historyFramesOf(logs, false);
+    source.events[0] = { ...source.events[0], id: "corrected" };
+    source.events.push({ id: "stream", data: {}, event: "text_delta" });
+    source.version += 2;
+    expect(historyFramesOf(logs, false)[0].id).toBe("corrected");
+    expect(original[0].id).not.toBe("corrected");
+    source.events = source.events.slice(1);
+    source.version++;
+    expect(historyFramesOf(logs, false)).toHaveLength(original.length - 1);
+    logs.billing = { version: source.version, events: page("next") };
+    expect(historyFramesOf(logs, false)[0].identity).toBe("next");
   });
 });

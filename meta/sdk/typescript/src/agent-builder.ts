@@ -16,6 +16,11 @@ import {
 } from "./live.js";
 import { ToolResultContent } from "./tool-content.js";
 import { parseToolCallRequester } from "./tool-requester.js";
+import {
+  parseMilliseconds,
+  parseToolCallDedupeKey,
+  type HostToolCall,
+} from "./host-tool-call.js";
 import { runAsToolCallback } from "./decisions.js";
 import { ContractMismatchError } from "./errors.js";
 import {
@@ -538,9 +543,19 @@ export class CallbackDispatcher {
       // The handler serves an agent's tool call: a durable decision's decide
       // refuses inside it, and inside the work it starts. The gateway names
       // the run's requester here, never in the arguments; absent or
-      // malformed is no requester.
+      // malformed is no requester. The call itself is the third argument:
+      // what it has left, the signal a cut by the gateway aborts, and the
+      // call's dedupe key when the gateway sent one (a call without a key
+      // has no `dedupeKey` member).
+      const dedupeKey = parseToolCallDedupeKey(params.dedupe_key);
+      const call: HostToolCall = {
+        tool: toolName,
+        timeLimitMs: parseMilliseconds(params.time_limit_ms),
+        signal: callbackContext?.signal ?? new AbortController().signal,
+        ...(dedupeKey === undefined ? {} : { dedupeKey }),
+      };
       const result = await runAsToolCallback(async () =>
-        handler(args, parseToolCallRequester(params.requester)),
+        handler(args, parseToolCallRequester(params.requester), call),
       );
       // Rich content is opt-in: only an explicit ToolResultContent is delivered
       // as content blocks (images / multi-block). Any other return keeps the

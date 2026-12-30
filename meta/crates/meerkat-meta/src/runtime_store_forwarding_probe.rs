@@ -94,6 +94,10 @@ pub(crate) struct ForwardingRuntimeStoreProbe {
     calls: Mutex<Vec<&'static str>>,
     /// The service-call audit keys the probe's audit append and read saw.
     audit_keys: Mutex<Vec<ServiceCallAuditKey>>,
+    /// The handle the probe answers for a writer generation and for a
+    /// generation view: a store of its own, so what is written through the
+    /// answer is told apart from what is written through the probe.
+    generation_handle: Arc<meerkat_runtime::InMemoryRuntimeStore>,
 }
 
 impl Default for ForwardingRuntimeStoreProbe {
@@ -107,6 +111,7 @@ impl Default for ForwardingRuntimeStoreProbe {
             },
             calls: Mutex::new(Vec::new()),
             audit_keys: Mutex::new(Vec::new()),
+            generation_handle: Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
         }
     }
 }
@@ -396,6 +401,55 @@ pub(crate) async fn assert_forwards_to(
         "the inner store's delivery authority listing per runtime: a decorator that keeps the \
          default refuses the whole backlog while one runtime scope of a host store is poisoned"
     );
+    // A writer generation and a generation view. The trait defaults answer
+    // none, so a decorator that keeps them hands out no stamped handle, and
+    // what is built from it writes through a handle with no generation.
+    // What is written through the answer lands in the store the probe
+    // answered, not in the probe.
+    let mut stamped = meerkat_core::Session::new();
+    stamped.push(meerkat_core::types::Message::User(
+        meerkat_core::types::UserMessage::text("stamped".to_string()),
+    ));
+    let stamped_runtime = LogicalRuntimeId::for_session(stamped.id());
+    let opened = store
+        .open_runtime_generation(&stamped_runtime)
+        .await
+        .expect("the inner store's answer to opening a writer generation")
+        .expect(
+            "the inner store's stamped handle: a decorator that keeps the default answers \
+             none, so a registration built from it writes through a handle with no generation",
+        );
+    opened
+        .commit_session_snapshot(
+            &stamped_runtime,
+            meerkat_runtime::store::SerializedSessionSnapshot {
+                session_snapshot: serde_json::to_vec(&stamped)
+                    .expect("the session serializes")
+                    .into(),
+            },
+        )
+        .await
+        .expect("a write through the stamped handle lands");
+    assert!(
+        probe
+            .generation_handle
+            .load_session_snapshot(&stamped_runtime)
+            .await
+            .expect("the probe's handle reads")
+            .is_some(),
+        "a write through the opened generation reaches the handle the inner store answered"
+    );
+    let view = store.runtime_generation_view(&stamped_runtime).expect(
+        "the inner store's generation view: a decorator that keeps the default answers none, \
+         so a writer that replaces without comparing writes through a handle with no generation",
+    );
+    assert!(
+        view.load_session_snapshot(&stamped_runtime)
+            .await
+            .expect("the view reads")
+            .is_some(),
+        "a read through the generation view reaches the handle the inner store answered"
+    );
     assert_eq!(
         probe.calls(),
         vec![
@@ -421,6 +475,8 @@ pub(crate) async fn assert_forwards_to(
             "list_runtimes_with_recovery_work",
             "runtime_holds_recovery_work",
             "list_runtime_delivery_authorities_or_unavailable",
+            "open_runtime_generation",
+            "runtime_generation_view",
         ],
         "each method reaches the inner store exactly once"
     );
@@ -516,6 +572,26 @@ mod store_impl {
         fn refuses_runtime_until_reopen(&self, _runtime_id: &LogicalRuntimeId) -> bool {
             self.record("refuses_runtime_until_reopen");
             true
+        }
+
+        // The trait default answers none.
+        async fn open_runtime_generation(
+            &self,
+            _runtime_id: &LogicalRuntimeId,
+        ) -> Result<Option<Arc<dyn RuntimeStore>>, RuntimeStoreError> {
+            self.record("open_runtime_generation");
+            let handle: Arc<dyn RuntimeStore> = self.generation_handle.clone();
+            Ok(Some(handle))
+        }
+
+        // The trait default answers none.
+        fn runtime_generation_view(
+            &self,
+            _runtime_id: &LogicalRuntimeId,
+        ) -> Option<Arc<dyn RuntimeStore>> {
+            self.record("runtime_generation_view");
+            let handle: Arc<dyn RuntimeStore> = self.generation_handle.clone();
+            Some(handle)
         }
 
         fn unnamed_refused_runtimes(&self) -> Vec<RefusedScope> {

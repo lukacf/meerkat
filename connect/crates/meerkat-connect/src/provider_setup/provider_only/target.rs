@@ -100,7 +100,13 @@ pub(super) async fn catalog(startup: &mut SessionStartup) -> Result<Vec<Choice>,
                 provider: Some(*provider),
                 auth_binding: Some(reference.clone()),
             };
-            if resolve_create_session_model(&startup.config, request).is_err() {
+            if crate::realm::resolve_session_model(
+                &startup.config,
+                &startup.storage.locator,
+                request,
+            )
+            .is_err()
+            {
                 continue;
             }
             choices.push(Choice {
@@ -279,8 +285,17 @@ pub(super) async fn prepare(
         let model = if *provider == choice.provider {
             choice.model.clone()
         } else {
-            match registry.provider_defaults().find(|(p, _)| p == provider) {
-                Some((_, model)) => model.to_owned(),
+            // A sibling route's default: the route's own where the model
+            // catalog states one for its backend kind, else the provider's.
+            match meerkat_models::route_default_model(*provider, &backend)
+                .map(str::to_owned)
+                .or_else(|| {
+                    registry
+                        .provider_defaults()
+                        .find(|(p, _)| p == provider)
+                        .map(|(_, model)| model.to_owned())
+                }) {
+                Some(model) => model,
                 None => continue,
             }
         };
@@ -363,7 +378,7 @@ pub(super) async fn prepare(
         validate_api_key_target(&effective, &target)?;
     }
     let request = choice.request(reference);
-    resolve_create_session_model(&effective, request.clone())
+    crate::realm::resolve_session_model(&effective, &startup.storage.locator, request.clone())
         .map_err(|e| ConnectError::native("Resolve provider preview model", e))?;
     if own(startup).await? != original {
         return Err(invalid("Provider configuration changed during preview"));

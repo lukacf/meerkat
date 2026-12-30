@@ -216,6 +216,14 @@ def test_nonfinite_json_is_rejected_before_editing(document, value):
     assert document == before
 
 
+@pytest.mark.parametrize("edits", [None, {}, "[]", '[{"op":"replace","path":"/blueprint","value":{]'])
+def test_wrong_edit_container_reports_the_format_and_full_draft_route(document, edits):
+    before = copy.deepcopy(document)
+    with pytest.raises(ValueError, match="edits as a JSON array.*propose_blueprint.*publish_guide_step"):
+        apply_guided_edits(document, edits)
+    assert document == before
+
+
 def test_operation_count_and_encoded_payload_bounds_are_work_limits(document):
     before = copy.deepcopy(document)
     harmless = {"op": "replace", "path": "/blueprint/project/name", "value": "Bounded update"}
@@ -289,6 +297,7 @@ def test_schema_references_resolve_from_the_tool_root_and_exclude_model_authorit
     assert schema == guided_edit_schema()
     assert schema["additionalProperties"] is False
     assert set(schema["required"]) == {"base_token", "edits", "question", "message"}
+    assert "guided_setup.edit_base_token" in schema["properties"]["base_token"]["description"]
     assert not {"brief", "blueprint", "design_changed", "guide_version"} & schema["properties"].keys()
     references = []
 

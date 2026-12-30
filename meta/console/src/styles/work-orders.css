@@ -1,75 +1,220 @@
-/* The Work orders panel: the offers that wait for the caller, the caller's
-   own orders, and the form to offer work. */
+/* The Work orders panel: one list of the orders the gateway shows the
+   caller, and one order in a detail view beside it. */
 .work-orders {
+  position: relative;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  flex: 1 1 auto;
   min-width: 0;
+  min-height: 0;
 }
-.work-orders__section {
+.work-orders__main {
   display: flex;
   flex-direction: column;
-  gap: 6px;
   min-width: 0;
+  padding-bottom: var(--_cc-sp-8, 24px);
 }
-.work-orders__heading {
+.work-orders__filters :is(.cc-pages, .record-pages__count) { margin-left: auto; }
+.work-orders__filters .cc-filterbar__search { flex: 1 1 158px; min-width: 0; max-width: 320px; }
+.work-orders__filters .cc-filterbar__search :is(.cc-search__box, .cc-search__input) { width: 100%; }
+@container cc-panel (max-width: 985px) {
+  .work-orders__filters .cc-filterbar__strip { flex-basis: 100%; order: 2; }
+  .work-orders__filters .cc-filterbar__search:has(~ .cc-filterbar__clear) { padding-right: 0; }
+  .work-orders__filters .cc-filterbar__search ~ .cc-filterbar__clear { position: static; }
+}
+.work-orders__filters .work-orders__refine { display: none; }
+@container cc-panel (max-width: 556px) {
+  .work-orders__filters.cc-filterbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+  }
+  .work-orders__filters .cc-filterbar__search { grid-area: 1 / 1 / 2 / -1; max-width: none; }
+  .work-orders__filters .work-orders__refine { display: inline-flex; justify-self: start; }
+  .work-orders__filters .work-orders__refine:has(.cc-count) {
+    background: var(--_cc-member-accent-soft);
+    color: var(--_cc-accent-ink);
+  }
+  .work-orders__filters .cc-filterbar__strip { grid-column: 1 / -1; }
+  .work-orders__filters:has(.work-orders__refine):not(.is-expanded) > .cc-filterbar__strip { display: none; }
+  .work-orders__filters .cc-filterbar__search ~ .cc-filterbar__clear { grid-area: 1 / 2; justify-self: end; }
+  .work-orders__filters:has(.cc-filterbar__clear) .cc-filterbar__search { padding-right: 56px; }
+  .work-orders__filters .cc-search__key { display: none; }
+  .work-orders__filters .cc-search__input:placeholder-shown { padding-right: 4px; }
+}
+.work-orders__more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 6px var(--_cc-panel-pad-x);
+  border-bottom: 1px solid var(--_cc-border-soft);
+  background: var(--_cc-surface-soft);
+}
+.work-orders__more .work-orders__note { flex: 1 1 140px; }
+/* A line or a notice that spans the panel above the list. */
+.work-orders__band { margin: var(--_cc-sp-4, 8px) var(--_cc-panel-pad-x) 0; }
+/* A line under the list. */
+.work-orders__foot { padding: var(--_cc-sp-4, 8px) var(--_cc-panel-pad-x) 0; }
+.work-orders__title { overflow-wrap: anywhere; }
+@container cc-panel (max-width: 479px) {
+  .work-orders__rows .cc-row {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "main" "meta";
+    row-gap: 5px;
+  }
+  .work-orders__rows .cc-row__title { white-space: normal; }
+  .work-orders__rows .cc-row__meta { justify-content: space-between; flex-wrap: wrap; }
+  /* Acceptance and the separate activity observation both matter. */
+  .work-orders__rows .cc-row__meta > .cc-chip:not(:first-child) { display: inline-flex; }
+}
+.work-orders__text {
   margin: 0;
   font-size: var(--_cc-panel-fs-body);
-  font-weight: 600;
+  line-height: 1.5;
   color: var(--_cc-foreground);
+  overflow-wrap: anywhere;
 }
-.work-orders__rows {
+.work-orders__note {
+  margin: 0;
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.4;
+  color: var(--_cc-foreground-meta);
+  overflow-wrap: anywhere;
+}
+/* Words of a party, shown as theirs: a result, a note. */
+.work-orders__quote {
+  margin: 0;
+  padding: 8px 12px;
+  border-left: 2px solid var(--_cc-border-strong);
+  border-radius: 0 var(--_cc-radius-sm) var(--_cc-radius-sm) 0;
+  background: var(--_cc-surface-soft);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--_cc-foreground);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.work-orders__history {
   display: flex;
   flex-direction: column;
+  gap: 8px;
   margin: 0;
   padding: 0;
   list-style: none;
-  border: 1px solid var(--_cc-border-soft);
-  border-radius: var(--_cc-radius-sm);
+  font-size: var(--_cc-panel-fs-body);
 }
-.work-orders__row {
+.work-orders__history li {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
   gap: 2px;
-  padding: 8px 10px;
   min-width: 0;
 }
-.work-orders__row + .work-orders__row { border-top: 1px solid var(--_cc-border-soft); }
-.work-orders__head,
-.work-orders__party {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 8px;
-}
-.work-orders__title {
-  font-size: var(--_cc-panel-fs-body);
-  font-weight: 600;
-  color: var(--_cc-foreground);
-}
-.work-orders__party-label,
-.work-orders__line--quiet {
-  color: var(--_cc-foreground-meta);
-}
-.work-orders__party,
-.work-orders__line {
+.work-orders__step { color: var(--_cc-foreground); overflow-wrap: anywhere; }
+.work-orders__when {
   font-size: var(--_cc-panel-fs-meta);
-  line-height: 1.4;
-  color: var(--_cc-foreground);
+  color: var(--_cc-foreground-meta);
+  font-variant-numeric: tabular-nums;
 }
-.work-orders__id { font-size: var(--_cc-panel-fs-meta); }
+/* What the caller may do to the order in the detail view: one block per
+   place it acts from. */
+.work-orders__blocks { flex: 1 1 100%; }
+.work-orders__blocks,
+.work-orders__actions,
 .work-orders__form {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   align-self: stretch;
   min-width: 0;
 }
+.work-orders__form {
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-md);
+  background: var(--_cc-surface-soft);
+}
+.work-orders__form .cc-btn-row { flex-wrap: wrap; }
+@media (pointer: coarse) {
+  .work-orders__actions .cc-btn, .work-orders__more .cc-btn, .work-orders-panel .work-orders__refine { min-height: 34px; }
+}
+.work-orders__form .cc-input { width: 100%; font-size: var(--_cc-panel-fs-body); }
 .work-orders__field {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 6px;
+  font-size: var(--_cc-panel-fs-meta);
+  color: var(--_cc-foreground-muted);
+}
+/* A form's fields take the detail view's width. */
+.work-orders__field textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 64px;
+  resize: vertical;
+}
+.work-orders__field select { max-width: 100%; }
+
+/* A compact view of the same team and its already-loaded observations. */
+.colony-diagnostics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr));
+  align-content: start;
+  align-items: start;
+  overflow: auto;
+  min-height: 0;
+  padding: var(--_cc-panel-pad-x);
+  gap: 14px;
+  font-size: var(--_cc-panel-fs-body);
+  color: var(--_cc-foreground);
+  overflow-wrap: anywhere;
+}
+.colony-diagnostics > section {
+  min-width: 0;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: var(--_cc-radius-sm);
+  padding: 0 12px 10px;
+}
+.colony-diagnostics h3 {
+  font-size: inherit;
+  font-weight: 600;
+  margin: 12px 0 8px;
+}
+.colony-diagnostics p {
+  margin: 4px 0 0;
   font-size: var(--_cc-panel-fs-meta);
   color: var(--_cc-foreground-meta);
+  line-height: 1.45;
+}
+.colony-diagnostics__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  justify-content: space-between;
+  align-items: center;
+  padding: 9px 0;
+  border-top: 1px solid var(--_cc-border-soft);
+}
+.colony-diagnostics__row:first-of-type { margin-top: 8px; }
+.colony-diagnostics__row > div:first-child {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+.colony-diagnostics__cost {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  margin-inline-start: auto;
+}
+.colony-diagnostics__states {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+.colony-diagnostics__states [aria-pressed="true"] {
+  background: var(--_cc-member-accent-soft);
+  color: var(--_cc-accent-ink);
+  border-color: var(--_cc-member-accent);
 }

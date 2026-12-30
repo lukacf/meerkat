@@ -7454,15 +7454,17 @@ pub(crate) enum FailedRunContributorDisposition {
     /// a variant of its own only to keep that class's error line out of the
     /// log for a refused request.
     Refused,
-    /// The run was dispatched as a resumed run and failed in a way an
-    /// ordinary run's failure replays. A call of its committed rounds may
-    /// already have run, so none of its contributors returns to a lane: the
-    /// machine ends them with the run, in the commit of the run's terminal,
-    /// each with the stored reason `ResumedRunFailed` (the staged ones and
-    /// the ones a committed round already applied), and the loop then
-    /// closes the run's provisional tail in the process. The reason tells
-    /// a reader that the run may have carried the input out; the receipt
-    /// stays the failed run's.
+    /// The run is never run again, and it failed in a way a fresh run's
+    /// failure replays: it was dispatched as a resumed run, or it is an
+    /// ordinary run whose provisional tail holds committed work of the run
+    /// (the variant keeps its name for both). A call of its committed rounds
+    /// may already have run, so none of its contributors returns to a lane:
+    /// the machine ends them with the run, in the commit of the run's
+    /// terminal, each with the stored reason `ResumedRunFailed` (the staged
+    /// ones and the ones a committed round already applied), and the loop
+    /// then closes the run's provisional tail in the process. The reason
+    /// tells a reader that the run may have carried the input out; the
+    /// receipt stays the failed run's.
     EndedWithResumedRun,
 }
 
@@ -9451,6 +9453,8 @@ fn registered_runtime_authority_from_converged_record_id(
         .live_bridge_recovery()
         .restore_into(&mut recovered_state)
         .map_err(|reason| RuntimeDriverError::RecoveryCorruption { reason })?;
+    #[cfg(any(test, feature = "test-support"))]
+    super::recovery_candidate_test_support::transform_candidate(session_id, &mut recovered_state);
     authority =
         crate::meerkat_machine::dsl::MeerkatMachineAuthority::recover_from_state(recovered_state)
             .map_err(|error| RuntimeDriverError::RecoveryCorruption {

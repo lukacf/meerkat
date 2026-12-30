@@ -1535,6 +1535,49 @@ mod member_rewind_fork {
         );
     }
 
+    /// A member's rewind child starts without its source's labels. The
+    /// labels a session was created with are its own: the child copies its
+    /// source's transcript prefix, and the build that first seats it writes
+    /// the child's labels.
+    #[tokio::test]
+    async fn a_member_rewind_child_starts_without_its_sources_labels() {
+        let booted = boot();
+        let mut session = answered_turns();
+        session.set_metadata(
+            meerkat_session::SESSION_LABELS_KEY,
+            serde_json::json!({"env": "test", "team": "infra"}),
+        );
+        let source = durable(&booted, session).await;
+        assert!(
+            body(&booted, &source)
+                .await
+                .metadata()
+                .contains_key(meerkat_session::SESSION_LABELS_KEY),
+            "the source's document holds its labels"
+        );
+
+        let request = rewind_of(&source, 2, MemberRewindSource::Current);
+        booted
+            .service
+            .fork_member_rewind_child(&request)
+            .await
+            .expect("fork the planned child");
+        let child = body(&booted, &request.planned_child_session_id).await;
+        assert!(
+            !child
+                .metadata()
+                .contains_key(meerkat_session::SESSION_LABELS_KEY),
+            "the rewind child's document holds no labels"
+        );
+        assert!(
+            body(&booted, &source)
+                .await
+                .metadata()
+                .contains_key(meerkat_session::SESSION_LABELS_KEY),
+            "the source keeps its labels"
+        );
+    }
+
     #[tokio::test]
     async fn a_retried_planned_member_fork_reaches_the_same_child() {
         let booted = boot();

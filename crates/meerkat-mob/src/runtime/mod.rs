@@ -374,6 +374,8 @@ pub use member_operator_ceiling::MemberOperatorAuthorityCeiling;
 pub(crate) mod member_operator_forwarder;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 pub mod member_upcall;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+pub(crate) mod member_work_order_upcall;
 mod mob_member_lifecycle_projection;
 mod mob_runtime_bridge_authority;
 mod mobpack_execution;
@@ -483,6 +485,7 @@ pub fn mob_scoped_workgraph_service(
     // store the host opened) is a fact of the host, not of a realm: the
     // rescoped copy carries it as the host put it on its service.
     .with_attention_ledger_host(host_service.attention_ledger_host().clone())
+    .with_operational_policy_of(host_service)
     // The members' tools run on this value. It takes the host's membership
     // source, bound to no caller, and never a grant the host set for its
     // own reads: a host's standing is not a member's. Bound to no caller it
@@ -530,15 +533,17 @@ pub use delegation::{
     BOUNDED_DELEGATION_REPORT_INSTRUCTION_V1, DelegationCancellationHandle,
     DelegationExecutionError, DelegationExecutionHandle, DelegationExecutionOutcome,
     DelegationExecutionRequest, DelegationExecutionService, DelegationExecutionSource,
-    DelegationHelperEnd, DelegationHelperEnded, DelegationMemberOptions, DelegationParentContext,
-    DelegationRunBounds, DelegationRunFailure, DelegationTerminalizedExecution,
-    DelegationTurnTerminal, LiveDelegationTerminalEvidence, render_bounded_delegation_task,
+    DelegationHelperEnd, DelegationHelperEnded, DelegationHelperRetirement,
+    DelegationMemberOptions, DelegationParentContext, DelegationRunBounds, DelegationRunFailure,
+    DelegationTerminalizedExecution, DelegationTurnTerminal, LiveDelegationTerminalEvidence,
+    render_bounded_delegation_task,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use delegation::{
     helper_tool_bound_slot_for_test, hold_delegation_limit_for_test,
-    hold_delegation_start_for_test, lose_delegation_run_for_test,
+    hold_delegation_retirement_for_test, hold_delegation_start_for_test,
+    hold_delegation_terminal_for_test, lose_delegation_run_for_test,
 };
 pub use delivery_scope::{
     DeliveryScopeDecodeError, LineageSteps, MEMBER_DELIVERY_SCOPE_VERSION, MemberBinding,
@@ -618,8 +623,8 @@ pub use identity_entry::{
     IdentityLife, IdentityRecordCensus, IdentityRecordRows, IdentityRecordRowsReadError,
     IdentityStoreRowCensus, IdentityTombstonePage, LegacyIdentityEntryAdoption, MemberBrokenFact,
     MemberLifecycleEvent, MemberLifecyclePage, MemberLifecycleRecord, MemberRetirementCause,
-    MobJournalCursor, RetiredRotation, SeatRotation, SeatedMember, UnseatedEntryCause,
-    UnseatedEntryCounts, WorkerMember,
+    MemberWakeRetryableKind, MobJournalCursor, RetiredRotation, SeatRotation, SeatedMember,
+    UnseatedEntryCause, UnseatedEntryCounts, WorkerMember,
 };
 pub use identity_local_services::{
     IdentityLocalExternalToolsError, IdentityLocalExternalToolsProvider,

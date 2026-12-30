@@ -55,7 +55,11 @@ pub mod builder;
 pub mod continuity_mirror;
 pub mod continuity_mirror_bigquery;
 #[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-1",
+    feature = "unit-voice"
+))]
 pub(crate) mod default_mob_methods_tests;
 /// Completes an application from a held identity bootstrap's held members,
 /// with the pass's [`crate::identity_first::HeldCompletion`]; see
@@ -69,6 +73,9 @@ pub type HeldIdentityCompletion = Box<
 >;
 
 pub(crate) mod console_events;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod console_log_retention_tests;
 pub mod cross_mob;
 mod cross_mob_routes;
 pub mod edge_reconcile;
@@ -105,6 +112,14 @@ pub mod live_compose;
 #[cfg(all(test, feature = "openai-live"))]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod live_raw_session_tests;
+pub(crate) mod member_kickoff_frame;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod member_kickoff_frame_tests;
+pub mod memory_event_log;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+mod memory_event_log_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod mob_ask_user_tests;
@@ -196,10 +211,14 @@ pub use edge_types::{
     PreSpawnContext, PreSpawnHook,
 };
 pub use event_log::{
-    EventLogConfig, EventLogError, EventLogStore, EventQuery, NullEventLogStore, PersistedEvent,
+    EventLogConfig, EventLogError, EventLogStore, EventQuery, EventQueryOptions, NullEventLogStore,
+    PersistedEvent,
 };
 pub use http::DEFAULT_REFERENCE_APP_MAX_CONCURRENT_REQUESTS;
 pub use in_flight_drain::{InFlightDrainOutcome, InFlightDrainReport};
+pub use memory_event_log::{
+    EventLogCursorRefusal, EventLogCursorRefusalKind, EventLogRetention, MemoryEventLogStore,
+};
 pub use mob_ops::MemberTurnAdmission;
 pub use mob_stop::{MOB_STOP_FLOW_SETTLE_BUDGET, MobStopFlowRunsUnsettled};
 pub use types::{
@@ -406,11 +425,34 @@ pub type UnifiedRuntimeBootstrapPhaseObserver =
 /// closes its admission, and only then does the existing awaited shutdown
 /// run. A composition with entered work keeps its lifetime.
 pub struct UnifiedRuntime {
-    core: Arc<UnifiedRuntimeCore>,
+    core: Arc<dyn RuntimeState>,
     public_owner: Option<MobRuntime>,
     /// False for the retained teardown's own view and for a value whose
     /// state was moved into a rebuilt runtime: neither hands anything over.
     hand_over_on_drop: bool,
+}
+
+// A live owner and its retained teardown share the same allocation. Check
+// the state graph's Send and Sync bounds here, once, instead of asking every
+// future borrowing a runtime to walk all the way through the mob graph.
+trait RuntimeState: Send + Sync {
+    fn state(&self) -> &UnifiedRuntimeCore;
+    fn state_mut(&mut self) -> &mut UnifiedRuntimeCore;
+    fn into_unique(self: Arc<Self>) -> Option<UnifiedRuntimeCore>;
+}
+
+impl RuntimeState for UnifiedRuntimeCore {
+    fn state(&self) -> &UnifiedRuntimeCore {
+        self
+    }
+
+    fn state_mut(&mut self) -> &mut UnifiedRuntimeCore {
+        self
+    }
+
+    fn into_unique(self: Arc<Self>) -> Option<UnifiedRuntimeCore> {
+        Arc::try_unwrap(self).ok()
+    }
 }
 
 /// The runtime state of a [`UnifiedRuntime`]. Not constructed or held on its
@@ -468,6 +510,10 @@ pub struct UnifiedRuntimeCore {
     bootstrap_phase_observer: std::sync::OnceLock<UnifiedRuntimeBootstrapPhaseObserver>,
     event_log: Option<event_log::EventLogHandle>,
     console_log_store: Arc<dyn ConsoleLogStore>,
+    /// How long the console log keeps the frames retention removes, when
+    /// the host declared it ([`UnifiedRuntime::set_console_log_retention`]).
+    /// None: the log keeps every frame.
+    console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
     console_projection: std::sync::OnceLock<crate::console_aggregator::MetaConsoleAggregator>,
     /// What the builder asked the live doors to be (console voice and/or
     /// the external `meta/live/*` channel) plus the typed inputs retained
@@ -527,9 +573,22 @@ pub struct UnifiedRuntimeCore {
     /// Sole reconnect task. Probes are observations only and are aborted and
     /// joined before the control listener and mob authority shut down.
     remote_host_reconnect_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    /// What the gateway's start found of the trust it is missing, set once
+    /// by the gateway when it became ready and read by `meta/status` and by
+    /// the `/healthz` summary, which counts its entries. A report only:
+    /// nothing reads it to refuse, repair or send anything. Shared, because
+    /// the health route is built before the start reports.
+    start_missing_trust: Arc<std::sync::OnceLock<cross_mob::StartMissingTrust>>,
 
     // Optional ABAC enforcement shared by the console/SSE surfaces.
     access_controller: Option<crate::access::AccessController>,
+
+    // The origins of other gateways' Console pages that the console routers
+    // this runtime builds answer cross-origin, and the other gateways this
+    // runtime's own Console page reads (`crate::console_listed_gateways`).
+    // Both are empty unless the launch declares them.
+    console_allowed_origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+    console_listed_gateways: crate::console_listed_gateways::ConsoleListedGateways,
 
     // The runtime's durable decisions: the decision owner of its persistent
     // state directory, the decision ingresses its launch declares, and its
@@ -544,6 +603,10 @@ pub struct UnifiedRuntimeCore {
     // The host's opt-in to Flow Editor host deploys for callers that no
     // enforced access controller governs. Off by default.
     flow_editor_host_deploy: bool,
+
+    // Whether the Console routers this runtime builds mount the Console's
+    // MCP door (`POST /console/mcp`). Off by default.
+    console_mcp_door: crate::http_console::ConsoleMcpDoor,
 
     // Whether the agent factories hold a provider credential store the host
     // chose instead of the process default, which a host deploy's `rkat`
@@ -609,6 +672,12 @@ pub struct UnifiedRuntimeCore {
     /// The gating owner's state kept in `persistent_metadata`, once the
     /// composition keeps it (`keep_gating_state_in_realm`).
     gating_persistence: tokio::sync::Mutex<Option<GatingPersistence>>,
+    /// The writer of that state, from when the composition keeps it; empty
+    /// in a runtime that keeps its gating state in memory only, and in a
+    /// launch that does not speak for its composition. The gating owner
+    /// hands the ends of its gates over to be told once this writer has
+    /// stored them ([`crate::gating_persistence::EndsToldOnceStored`]).
+    gating_state_writer: crate::gating_persistence::GatingStateWriter,
 }
 
 /// What the composition does with the gating owner's state, once it was asked
@@ -842,8 +911,8 @@ impl UnifiedRuntime {
             .expect("a live UnifiedRuntime has its public owner");
         let core = Arc::clone(&self.core);
         drop(self);
-        let core = Arc::try_unwrap(core)
-            .ok()
+        let core = core
+            .into_unique()
             .expect("a live UnifiedRuntime owns its runtime state alone");
         (core, public_owner)
     }
@@ -877,13 +946,7 @@ fn held_setup_prelude(
                 observer(phase);
             }
         };
-        if terminal.is_aborted() {
-            return Err(
-                crate::identity_first::IdentityRuntimeError::HeldBootstrapRefused(
-                    terminal.abort_refusal(),
-                ),
-            );
-        }
+        terminal.check_pending()?;
         report(UnifiedRuntimeBootstrapPhase::RegisterPersistedOwners);
         report(UnifiedRuntimeBootstrapPhase::Activate);
         pending.activate().await.map_err(|error| {
@@ -900,7 +963,7 @@ impl std::ops::Deref for UnifiedRuntime {
     type Target = UnifiedRuntimeCore;
 
     fn deref(&self) -> &UnifiedRuntimeCore {
-        &self.core
+        self.core.state()
     }
 }
 
@@ -910,7 +973,9 @@ impl std::ops::DerefMut for UnifiedRuntime {
         reason = "the state Arc is shared only with a retained teardown, which exists only after drop"
     )]
     fn deref_mut(&mut self) -> &mut UnifiedRuntimeCore {
-        Arc::get_mut(&mut self.core).expect("a live UnifiedRuntime owns its runtime state alone")
+        Arc::get_mut(&mut self.core)
+            .expect("a live UnifiedRuntime owns its runtime state alone")
+            .state_mut()
     }
 }
 
@@ -929,13 +994,14 @@ impl std::ops::DerefMut for UnifiedRuntime {
 /// task: if that executor is gone, nothing has been settled and nothing is
 /// claimed.
 struct RetainedTeardown {
-    core: Arc<UnifiedRuntimeCore>,
+    core: Arc<dyn RuntimeState>,
 }
 
 impl RetainedTeardown {
     async fn run(self) {
         let mut closed = self
             .core
+            .state()
             .default_mob()
             .mob_runtime
             .handle()
@@ -986,6 +1052,7 @@ impl Drop for UnifiedRuntime {
         if !self.hand_over_on_drop
             || self
                 .core
+                .state()
                 .teardown_settled
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
@@ -1064,6 +1131,12 @@ impl UnifiedRuntime {
                 Arc::downgrade(&other_mobs),
             );
         let mob_event_ingress = Some(mob_event_ingress);
+        // Made before the reader of the mob's journal: the reader writes
+        // the records of its members' kickoffs into them.
+        let console_events = ConsoleEventStore::new();
+        // The stores know their launch mob: asked for it by its id they
+        // answer the launch mob's own store, never a second one.
+        console_events.bind_launch_mob(mob_runtime.handle().mob_id());
         let mob_events_task = Self::spawn_mob_events_subscriber(
             mob_runtime.handle(),
             mob_events_store.clone(),
@@ -1072,6 +1145,7 @@ impl UnifiedRuntime {
             mob_runtime.private_owners().clone(),
             mob_runtime.speaks_for_composition(),
             mob_runtime.work_order_host_slot(),
+            console_events.clone(),
         );
         // The probe starts at construction while the error hook is installed
         // later (`set_error_hook`), so it holds the late-bound slot and reads
@@ -1083,10 +1157,6 @@ impl UnifiedRuntime {
             Arc::clone(&error_hook),
             Arc::clone(&actor_loop_health),
         );
-        let console_events = ConsoleEventStore::new();
-        // The stores know their launch mob: asked for it by its id they
-        // answer the launch mob's own store, never a second one.
-        console_events.bind_launch_mob(mob_runtime.handle().mob_id());
         if let Some(binary) = mob_runtime.binary_blob_store() {
             // The session store's own adapter: content-addressed image ids
             // match the ones persisted history carries. Where the host
@@ -1114,10 +1184,20 @@ impl UnifiedRuntime {
             )
             .map(|policy| Arc::new(policy) as Arc<dyn EdgeDiscovery>);
         let state_dir_claims = mob_runtime.state_dir_claim_refs();
+        // A candidate launch appends its own audit rows and prunes no page:
+        // the pages are the authoritative launch's.
+        let prunes_the_console_audit = mob_runtime.speaks_for_composition();
         let console_audit = crate::console_audit::ConsoleAuditLog::over(
             Arc::clone(&persistent_metadata),
             crate::console_audit::ConsoleAuditLimits::default(),
         )
+        .map(|log| {
+            if prunes_the_console_audit {
+                log
+            } else {
+                log.pruning_nothing()
+            }
+        })
         .map(Arc::new);
         let console_attention =
             crate::console_replies::ConsoleAttention::over(Arc::clone(&persistent_metadata))
@@ -1181,6 +1261,20 @@ impl UnifiedRuntime {
         // the rows of a mob incarnation that has ended since is asked here,
         // before this load is brought to the image of that read.
         work_register.bring_load(&mob_runtime.handle()).await;
+        // The gating owner hands the ends of its gates over to be told once
+        // the state that records them is written, from when this runtime
+        // keeps that state (`keep_gating_state_in_realm` fills the writer).
+        let gating_state_writer: crate::gating_persistence::GatingStateWriter =
+            Arc::new(std::sync::OnceLock::new());
+        module_runtime
+            .lock()
+            .await
+            .tell_gating_ends_once_stored(Arc::new(
+                crate::gating_persistence::EndsToldOnceStored::new(
+                    Arc::downgrade(&module_runtime),
+                    Arc::clone(&gating_state_writer),
+                ),
+            ));
         Self::assemble(
             UnifiedRuntimeCore {
                 other_mobs,
@@ -1250,6 +1344,7 @@ impl UnifiedRuntime {
                 bootstrap_phase_observer: std::sync::OnceLock::new(),
                 event_log: None,
                 console_log_store,
+                console_log_retention: None,
                 console_projection: std::sync::OnceLock::new(),
                 live_plan: None,
                 live_composition: tokio::sync::OnceCell::new(),
@@ -1267,11 +1362,15 @@ impl UnifiedRuntime {
                 remote_host_lifecycle: std::sync::RwLock::new(None),
                 remote_host_lifecycle_error: std::sync::RwLock::new(None),
                 remote_host_reconnect_task: tokio::sync::Mutex::new(None),
+                start_missing_trust: Arc::new(std::sync::OnceLock::new()),
                 access_controller: None,
+                console_allowed_origins: Default::default(),
+                console_listed_gateways: Default::default(),
                 durable_decisions: crate::durable_decisions::RuntimeDecisions::unavailable(),
                 console_session_fences: crate::auth::session_fence::ConsoleSessionFences::detached(
                 ),
                 flow_editor_host_deploy: false,
+                console_mcp_door: crate::http_console::ConsoleMcpDoor::Off,
                 explicit_provider_credentials: false,
                 memory_panel_store: std::sync::RwLock::new(None),
                 job_health_projection: Arc::new(std::sync::RwLock::new(None)),
@@ -1287,6 +1386,7 @@ impl UnifiedRuntime {
                 console_attention,
                 work_register,
                 gating_persistence: tokio::sync::Mutex::new(None),
+                gating_state_writer,
             },
             public_owner,
         )
@@ -1306,6 +1406,10 @@ impl UnifiedRuntime {
     /// `work_orders` is the slot the launch binds its part of work orders
     /// in. The task reads it at each event that ends a member's seat, not
     /// when it is made: the launch mob's task is made before the bind.
+    ///
+    /// `console_events` is the Console events of the mob: the task writes
+    /// the records of its members' kickoffs into them.
+    #[allow(clippy::too_many_arguments)]
     fn spawn_mob_events_subscriber(
         handle: MobHandle,
         store: MobEventsStore,
@@ -1316,6 +1420,7 @@ impl UnifiedRuntime {
         private_owners: crate::private_owners::PrivateOwners,
         speaks_for_composition: bool,
         work_orders: work_order_exchange_host::WorkOrderHostSlot,
+        console_events: ConsoleEventStore,
     ) -> Option<JoinHandle<()>> {
         let runtime_handle = tokio::runtime::Handle::try_current().ok()?;
         Some(runtime_handle.spawn(run_mob_events_subscription_of_a_host(
@@ -1326,6 +1431,7 @@ impl UnifiedRuntime {
             private_owners,
             speaks_for_composition,
             work_orders,
+            Some(member_kickoff_frame::KickoffRecords::of(console_events)),
         )))
     }
 
@@ -1846,14 +1952,47 @@ impl UnifiedRuntime {
     /// Register an observer for gating pending-entry resolutions
     /// (decisions and timeout fallbacks) — the seam the memory steward's
     /// gated promotions commit through (§10.2).
+    ///
+    /// Where this runtime keeps its gating state across restarts, the
+    /// observer is told of the end of a gate once that state, which holds
+    /// the record of the end, is written: from a task of the runtime, after
+    /// the call that ended the gate. One task tells the ends to every
+    /// observer of this runtime, in the order they were decided. While the
+    /// write fails nobody is told; the write is tried again, and the ends
+    /// are told once each, in their order, after the write that succeeds.
+    /// So no observer acts on an end, an approval included, whose record a
+    /// restart would not find, or before an end that was decided before
+    /// it. A runtime that keeps its gating state in memory only tells
+    /// the observer inside the call that ends the gate. So does a launch
+    /// that does not speak for its composition (a candidate): the stored
+    /// state is another launch's, no write of it is made for an observer
+    /// there, and the launch says so in a warning of its census when one is
+    /// registered.
+    ///
+    /// The first observer is also told of the timeouts the launch applied
+    /// when it restored its gating state: that restore runs before any
+    /// observer exists, and its notices are held for this one. They are
+    /// told as every end is: once the state that records them is written
+    /// where the runtime keeps it, and inside this call where it does not.
     pub async fn register_gating_resolution_observer(
         &self,
         observer: Arc<dyn crate::runtime::GatingResolutionObserver>,
     ) {
-        self.module_runtime
-            .lock()
-            .await
-            .register_gating_resolution_observer(observer);
+        if !self.speaks_for_composition() {
+            tracing::warn!(
+                "candidate launch census: an observer of the ends of gating requests is \
+                 registered; no write of the gating state is made for it in this launch, \
+                 before it is told or afterwards"
+            );
+        }
+        let due = {
+            let mut owner = self.module_runtime.lock().await;
+            owner.register_gating_resolution_observer(observer);
+            owner.gating_notices_due()
+        };
+        // Delivered after the owner's lock is released: an observer may
+        // take other owners.
+        due.deliver();
     }
 
     /// Test builds only: how many gating-resolution observers are
@@ -2507,6 +2646,45 @@ impl UnifiedRuntime {
         self.access_controller = Some(controller);
     }
 
+    /// Keep what a gateway launch lists for its console: the origins of
+    /// other gateways' Console pages that may read this runtime's Console
+    /// routes, and the other gateways its own Console page reads. A launch
+    /// composes both before it builds a console router
+    /// ([`crate::gateway_composition::GatewayRuntimeBootstrapPlan`]); a Rust
+    /// host gives them to its builder. Neither changes while the runtime
+    /// serves.
+    pub(crate) fn keep_console_listings(
+        &mut self,
+        origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+        gateways: crate::console_listed_gateways::ConsoleListedGateways,
+    ) {
+        self.console_allowed_origins = origins;
+        self.console_listed_gateways = gateways;
+    }
+
+    /// The origins of other gateways' Console pages that the console
+    /// routers this runtime builds answer cross-origin
+    /// (`console_allowed_origins`). They answer the browser's cross-origin
+    /// checks for exactly these origins, and refuse a request from one
+    /// while access control is off; with no listed origin, the default,
+    /// every route answers as it did before the list existed.
+    pub fn console_allowed_origins(
+        &self,
+    ) -> &crate::console_listed_gateways::ConsoleAllowedOrigins {
+        &self.console_allowed_origins
+    }
+
+    /// The other gateways this runtime's Console page reads, which the
+    /// console routers it builds serve as the `gateways` key of the
+    /// experience document; with no listed gateway, the default, the
+    /// document has no such key. The list grants nothing: each listed
+    /// gateway decides what it answers.
+    pub fn console_listed_gateways(
+        &self,
+    ) -> &crate::console_listed_gateways::ConsoleListedGateways {
+        &self.console_listed_gateways
+    }
+
     /// Install the Console's session fence record, conventionally
     /// [`crate::ConsoleSessionFences::open_in_state_dir`] over the gateway's
     /// state directory. Console and SSE routers built after this call refuse
@@ -2550,6 +2728,23 @@ impl UnifiedRuntime {
     /// gateways set it from `--allow-flow-editor-host-deploy`.
     pub fn allow_flow_editor_host_deploy(&mut self, allowed: bool) {
         self.flow_editor_host_deploy = allowed;
+    }
+
+    /// Mount, or not, the Console's MCP door on the Console routers this
+    /// runtime builds: `POST /console/mcp`, the Console's own operations as
+    /// MCP tools for the caller the Console's own routes take the request
+    /// for. Off by default: a request for the path then finds no route.
+    /// Routers built after this call use it. The bundled gateways set it
+    /// from the launch's `console_mcp`, and a host that builds the runtime
+    /// itself from [`UnifiedRuntimeBuilder::console_mcp`].
+    pub fn serve_console_mcp(&mut self, enabled: bool) {
+        self.console_mcp_door = crate::http_console::ConsoleMcpDoor::switched(enabled);
+    }
+
+    /// Whether the Console routers this runtime builds mount the Console's
+    /// MCP door ([`Self::serve_console_mcp`]).
+    pub fn serves_console_mcp(&self) -> bool {
+        self.console_mcp_door == crate::http_console::ConsoleMcpDoor::On
     }
 
     /// Record whether this runtime's agent factories hold a provider
@@ -2826,10 +3021,9 @@ impl UnifiedRuntime {
             .take();
     }
 
-    /// How many passes the driver of the members' question sets has
-    /// finished: `None` while it has not started (the runtime never held a
-    /// set), then one at its start and one for each change of a decision
-    /// and each tick it waited out. A diagnostic.
+    /// How many passes the driver for members' questions and alerts has
+    /// finished, or `None` before it starts. Several decision changes can
+    /// share a pass. A change to another kind can also wake this driver.
     pub fn ask_user_driver_passes(&self) -> Option<u64> {
         self.ask_user_driver
             .lock()
@@ -3007,6 +3201,57 @@ impl UnifiedRuntime {
         // The console schedules' send path holds the replaced projection;
         // the next console router build installs one over the new store.
         self.console_schedule_doors.clear();
+    }
+
+    /// The retention this runtime declares for its console log, if any.
+    pub fn console_log_retention(&self) -> Option<crate::console_aggregator::ConsoleLogRetention> {
+        self.console_log_retention
+    }
+
+    /// Declare how long this runtime's console log keeps the frames
+    /// retention removes (see
+    /// [`ConsoleLogRetention`](crate::console_aggregator::ConsoleLogRetention)):
+    /// the console projection removes older removable frames from the old
+    /// end of the log, at its start and then every hour. A runtime that
+    /// declares none keeps every frame. A candidate launch removes nothing:
+    /// it reads the old end of the log once and logs how many frames the
+    /// first step of the authoritative launch's run will remove.
+    ///
+    /// Refused when the console log store the runtime holds cannot remove
+    /// frames by age
+    /// ([`ConsoleLogStore::supports_removal_by_age`]), and when the console
+    /// projection is built and declares another retention. A host that sets
+    /// its own console log store ([`Self::set_console_log_store`]) sets it
+    /// first: a store set afterwards that cannot remove frames by age leaves
+    /// the declaration without effect, which the runtime logs as an error
+    /// when it builds the console projection.
+    pub fn set_console_log_retention(
+        &mut self,
+        retention: crate::console_aggregator::ConsoleLogRetention,
+    ) -> crate::console_aggregator::ConsoleLogResult<()> {
+        if !self.console_log_store.supports_removal_by_age() {
+            return Err(std::io::Error::other(
+                "the console log store does not remove frames by age: a retention cannot be \
+                 declared over it",
+            )
+            .into());
+        }
+        if let Some(projection) = self.console_projection.get() {
+            projection.declare_log_retention(retention, self.console_log_retention_mode())?;
+            projection.spawn_log_retention_runs();
+        }
+        self.console_log_retention = Some(retention);
+        Ok(())
+    }
+
+    /// Whether this launch's retention runs remove: a candidate launch
+    /// counts and removes nothing.
+    fn console_log_retention_mode(&self) -> crate::console_aggregator::ConsoleLogRetentionMode {
+        if self.speaks_for_composition() {
+            crate::console_aggregator::ConsoleLogRetentionMode::Remove
+        } else {
+            crate::console_aggregator::ConsoleLogRetentionMode::CensusOnly
+        }
     }
 
     /// Query structural mob events from the meerkat ledger.
@@ -5779,8 +6024,12 @@ async fn subscribe_agent_events_for_console_forwarder(
 /// - persisted cursor present → `subscribe_after(cursor)`. On
 ///   `MobError::StaleEventCursor` (the ledger has been truncated past
 ///   our checkpoint) the task logs a warning and falls through to a
-///   fresh `subscribe()` at the current latest.
-/// - no persisted cursor → `subscribe()` (latest, no replay).
+///   fresh subscription, as with no persisted cursor.
+/// - no persisted cursor → `subscribe()` (latest, no replay) for a reader
+///   that writes no record of a kickoff. A reader that writes them begins a
+///   bounded number of events before the latest and does nothing with that
+///   tail but write the kickoff records in it
+///   ([`subscribe_with_no_place`]).
 ///
 /// Exits when the upstream `event_rx` closes (machine destroyed) or
 /// when subscription setup fails after a stale-cursor fallback.
@@ -5803,7 +6052,8 @@ pub(crate) fn run_mob_events_subscription(
     speaks_for_composition: bool,
 ) -> impl std::future::Future<Output = ()> + Send {
     // No part of work orders is given: the end of a member's seat asks
-    // no carrier for a pass.
+    // no carrier for a pass. And no Console events: no record of a member's
+    // kickoff is written.
     run_mob_events_subscription_of_a_host(
         handle,
         store,
@@ -5812,6 +6062,30 @@ pub(crate) fn run_mob_events_subscription(
         private_owners,
         speaks_for_composition,
         work_order_exchange_host::WorkOrderHostSlot::default(),
+        None,
+    )
+}
+
+/// [`run_mob_events_subscription`] with `kickoff_records`, where the
+/// records of the members' kickoffs are written, and nothing else of a
+/// launch: what the rows of a member's kickoff record call.
+#[cfg(test)]
+pub(crate) fn run_mob_events_subscription_with_kickoff_records(
+    handle: MobHandle,
+    store: MobEventsStore,
+    persistent_metadata: Arc<dyn PersistentMetadataStore>,
+    speaks_for_composition: bool,
+    kickoff_records: member_kickoff_frame::KickoffRecords,
+) -> impl std::future::Future<Output = ()> + Send {
+    run_mob_events_subscription_of_a_host(
+        handle,
+        store,
+        persistent_metadata,
+        None,
+        crate::private_owners::PrivateOwners::default(),
+        speaks_for_composition,
+        work_order_exchange_host::WorkOrderHostSlot::default(),
+        Some(kickoff_records),
     )
 }
 
@@ -5820,6 +6094,12 @@ pub(crate) fn run_mob_events_subscription(
 /// member's seat also asks that part's carrier for a pass
 /// ([`carry_for_an_ended_seat`]). The creates admitted so far are noted
 /// here, when the task is made and before it runs.
+///
+/// `kickoff_records` is where the records of the members' kickoffs are
+/// written: the Console events of the reader's mob. Where the launch speaks
+/// for its composition, each record becomes one event of them
+/// ([`member_kickoff_frame::record_member_kickoff`]).
+#[allow(clippy::too_many_arguments)]
 fn run_mob_events_subscription_of_a_host(
     handle: MobHandle,
     store: MobEventsStore,
@@ -5828,6 +6108,7 @@ fn run_mob_events_subscription_of_a_host(
     private_owners: crate::private_owners::PrivateOwners,
     speaks_for_composition: bool,
     work_orders: work_order_exchange_host::WorkOrderHostSlot,
+    kickoff_records: Option<member_kickoff_frame::KickoffRecords>,
 ) -> impl std::future::Future<Output = ()> + Send {
     let admitted_at_start = private_owners.creates_admitted();
     run_mob_events_subscription_since(
@@ -5839,7 +6120,78 @@ fn run_mob_events_subscription_of_a_host(
         speaks_for_composition,
         admitted_at_start,
         work_orders,
+        kickoff_records,
     )
+}
+
+/// The subscription of a reader that has no place of its own in the
+/// journal: none is stored for it, or the stored one lies past the
+/// journal's end. With it, the journal's end as it stood when the reader
+/// began: the events up to there are the reader's tail.
+///
+/// A reader that writes the records of its members' kickoffs begins
+/// [`member_kickoff_frame::KICKOFF_TAIL_EVENTS`] before that end, so that a
+/// kickoff the mob recorded before the reader's subscription stood still
+/// has its frame. A reader that writes none begins at the end and has no
+/// tail.
+async fn subscribe_with_no_place(
+    events: &meerkat_mob::runtime::MobEventsView,
+    kickoff_records: Option<&member_kickoff_frame::KickoffRecords>,
+) -> Result<(meerkat_mob::MobEventsSubscription, u64), MobError> {
+    let Some(kickoff_records) = kickoff_records else {
+        return Ok((events.subscribe().await?, 0));
+    };
+    let end = events.latest_cursor().await?;
+    let subscription = events
+        .subscribe_after(kickoff_tail_start(end, kickoff_records))
+        .await?;
+    Ok((subscription, end))
+}
+
+// The cursor a reader that writes the records of its members' kickoffs and
+// has no place of its own subscribes after, `end` being the journal's end
+// as it stood: its tail's events before that end.
+fn kickoff_tail_start(end: u64, kickoff_records: &member_kickoff_frame::KickoffRecords) -> u64 {
+    end.saturating_sub(kickoff_records.tail_events())
+}
+
+// The subscription of a reader that has no place of its own in the journal,
+// with the end of its tail and the cursor the subscription began after.
+struct BegunWithNoPlace {
+    subscription: meerkat_mob::MobEventsSubscription,
+    tail_end: u64,
+    began_after: u64,
+}
+
+// `subscribe_with_no_place`, with the cursor the subscription began after.
+// A reader whose subscription ends before it showed an event reads on from
+// that cursor: it is shown what the ended subscription would have shown it,
+// and its tail stays the tail it began with.
+async fn begin_with_no_place(
+    events: &meerkat_mob::runtime::MobEventsView,
+    kickoff_records: Option<&member_kickoff_frame::KickoffRecords>,
+) -> Result<BegunWithNoPlace, MobError> {
+    let Some(kickoff_records) = kickoff_records else {
+        // A reader that writes no record of a kickoff subscribes at the
+        // journal's end as it stands at its subscribe, and the subscribe
+        // does not say where that was. The end is read first: the
+        // subscription begins at this cursor or after it, so reading on
+        // from it shows every event the subscription would have shown, and
+        // an event written between the two reads as well.
+        let end_before = events.latest_cursor().await?;
+        let (subscription, tail_end) = subscribe_with_no_place(events, None).await?;
+        return Ok(BegunWithNoPlace {
+            subscription,
+            tail_end,
+            began_after: end_before,
+        });
+    };
+    let (subscription, tail_end) = subscribe_with_no_place(events, Some(kickoff_records)).await?;
+    Ok(BegunWithNoPlace {
+        subscription,
+        tail_end,
+        began_after: kickoff_tail_start(tail_end, kickoff_records),
+    })
 }
 
 /// [`run_mob_events_subscription_of_a_host`], with the creates noted when
@@ -5854,6 +6206,7 @@ async fn run_mob_events_subscription_since(
     speaks_for_composition: bool,
     admitted_at_start: crate::private_owners::CreatesAdmitted,
     work_orders: work_order_exchange_host::WorkOrderHostSlot,
+    kickoff_records: Option<member_kickoff_frame::KickoffRecords>,
 ) {
     let mob_id = handle.mob_id().as_str().to_string();
     let resume_cursor = match persistent_metadata.get_subscription_cursor(&mob_id).await {
@@ -5868,53 +6221,31 @@ async fn run_mob_events_subscription_since(
         }
     };
 
+    // The Console log is the authoritative launch's: a candidate launch
+    // writes no record of a kickoff into it, at the journal's tail or after.
+    let kickoff_records = kickoff_records.filter(|_| speaks_for_composition);
     let events = handle.events();
-    let mut subscription = match resume_cursor {
-        Some(cursor) => match events.subscribe_after(cursor).await {
-            Ok(sub) => sub,
-            Err(MobError::StaleEventCursor {
-                after_cursor,
-                latest_cursor,
-            }) => {
-                tracing::warn!(
-                    mob_id = %mob_id,
-                    after_cursor,
-                    latest_cursor,
-                    "mob_events subscription: persisted cursor is past ledger frontier; resuming at latest"
-                );
-                match events.subscribe().await {
-                    Ok(sub) => sub,
-                    Err(err) => {
-                        tracing::warn!(
-                            mob_id = %mob_id,
-                            error = %err,
-                            "mob_events subscription: failed to subscribe at latest after stale-cursor recovery"
-                        );
-                        return;
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    mob_id = %mob_id,
-                    error = %err,
-                    "mob_events subscription: failed to resume from persisted cursor"
-                );
-                return;
-            }
-        },
-        None => match events.subscribe().await {
-            Ok(sub) => sub,
-            Err(err) => {
-                tracing::warn!(
-                    mob_id = %mob_id,
-                    error = %err,
-                    "mob_events subscription: initial subscribe failed"
-                );
-                return;
-            }
-        },
-    };
+    // The journal's end as it stood when a reader with no place of its own
+    // began: the events up to it are its tail. A reader that reads on from
+    // its stored place has none.
+    let mut tail_end = 0;
+    // The cursor the reader reads on from when it subscribes: its stored
+    // place at first, then the cursor of the last event a subscription
+    // showed it. A reader with no stored place has none until its first
+    // subscription stands; from then on, and until an event is shown, it is
+    // the cursor that subscription began after.
+    //
+    // A subscription ends when a read of the journal fails under it (the
+    // mob's subscription stops at its first failed read) or the journal's
+    // live feed closes, and a subscribe is refused while the journal does
+    // not answer. The mob is still the runtime's then and writes its later
+    // events to the journal, so the reader subscribes again, after a pause,
+    // and reads on: every event after that cursor is shown once, in the
+    // journal's order. The reader ends when its task is ended: at the close
+    // of the mob's entry, or at shutdown.
+    let mut read_on_from = resume_cursor;
+    let mut pause = MOB_EVENTS_RESUBSCRIBE_FIRST_PAUSE;
+    let mut outage_logged = false;
 
     // A launch that does not speak for its composition (a candidate) is
     // shown the mob's events and moves nothing with them in the metadata
@@ -5924,51 +6255,154 @@ async fn run_mob_events_subscription_since(
     // candidate only holds, among them. And it releases no idle-retire
     // opt-in: that launch's own pump releases it when it is shown the event.
     let mut cursor_left_logged = false;
-    while let Some(event) = subscription.event_rx.recv().await {
-        let envelope = store.project_mob_event(&event).await;
-        // Idle-retire opt-ins follow the members they were set for: a
-        // retirement from ANY surface (hand retire, operator retire, reset,
-        // destroy) releases the opt-in bound to exactly the retired session.
-        if speaks_for_composition && let Some(overrides) = idle_retire_overrides.as_ref() {
-            overrides.observe_mob_event(&mob_id, &event).await;
-        }
-        // The end of a member's seat asks the carrier of work orders
-        // between two mobs for a pass: an order that names the seat ends
-        // then, and no timer looks for it.
-        carry_for_an_ended_seat(&handle, &work_orders, &event);
-        // What follows the end of a member private to a person is done, or
-        // held for the composition's follower, before the cursor moves past
-        // the event: a durable cursor shows the event again after a stop in
-        // between.
-        let _held = private_owners
-            .observe_mob_event_since(&handle, &event, &admitted_at_start)
-            .await;
-        if !speaks_for_composition {
-            if !cursor_left_logged {
-                cursor_left_logged = true;
+    loop {
+        // `Ok(None)`: the reader has no place of its own. None is stored
+        // for it, or the one it has lies past the journal's end.
+        let with_its_place = match read_on_from {
+            Some(cursor) => match events.subscribe_after(cursor).await {
+                Ok(subscription) => Ok(Some(subscription)),
+                Err(MobError::StaleEventCursor {
+                    after_cursor,
+                    latest_cursor,
+                }) => {
+                    tracing::warn!(
+                        mob_id = %mob_id,
+                        after_cursor,
+                        latest_cursor,
+                        "mob_events subscription: persisted cursor is past ledger frontier; resuming at latest"
+                    );
+                    // That cursor is no place in this journal: a further
+                    // attempt does not ask for it again.
+                    read_on_from = None;
+                    Ok(None)
+                }
+                Err(err) => Err(err),
+            },
+            None => Ok(None),
+        };
+        let subscribed = match with_its_place {
+            Ok(Some(subscription)) => Ok(subscription),
+            Ok(None) => begin_with_no_place(&events, kickoff_records.as_ref())
+                .await
+                .map(|begun| {
+                    tail_end = begun.tail_end;
+                    read_on_from = Some(begun.began_after);
+                    begun.subscription
+                }),
+            Err(err) => Err(err),
+        };
+        let mut subscription = match subscribed {
+            Ok(subscription) => subscription,
+            Err(err) => {
+                if !outage_logged {
+                    outage_logged = true;
+                    tracing::warn!(
+                        mob_id = %mob_id,
+                        error = %err,
+                        "mob_events subscription: a subscribe was refused; the reader tries \
+                         again until the journal answers"
+                    );
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(MOB_EVENTS_RESUBSCRIBE_LONGEST_PAUSE);
+                continue;
+            }
+        };
+        while let Some(event) = subscription.event_rx.recv().await {
+            if outage_logged {
+                outage_logged = false;
+                tracing::info!(
+                    mob_id = %mob_id,
+                    cursor = event.cursor,
+                    "mob_events subscription: the reader is shown the mob's events again"
+                );
+            }
+            pause = MOB_EVENTS_RESUBSCRIBE_FIRST_PAUSE;
+            read_on_from = Some(event.cursor);
+            // The tail of a reader with no place of its own: events the mob
+            // recorded before the reader began. The reader does one thing with
+            // them, which is to write the records of kickoffs among them, each
+            // once by its place. Nothing else of the reader is shown them, and
+            // they do not move its stored place: they were never its to read on
+            // from, and its next start without a place reads them again.
+            if event.cursor <= tail_end {
+                if let Some(kickoff_records) = kickoff_records.as_ref() {
+                    kickoff_records.record(&handle, &event).await;
+                }
+                continue;
+            }
+            let envelope = store.project_mob_event(&event).await;
+            // Idle-retire opt-ins follow the members they were set for: a
+            // retirement from ANY surface (hand retire, operator retire, reset,
+            // destroy) releases the opt-in bound to exactly the retired session.
+            if speaks_for_composition && let Some(overrides) = idle_retire_overrides.as_ref() {
+                overrides.observe_mob_event(&mob_id, &event).await;
+            }
+            // The end of a member's seat asks the carrier of work orders
+            // between two mobs for a pass: an order that names the seat ends
+            // then, and no timer looks for it.
+            carry_for_an_ended_seat(&handle, &work_orders, &event);
+            // What follows the end of a member private to a person is done, or
+            // held for the composition's follower, before the cursor moves past
+            // the event: a durable cursor shows the event again after a stop in
+            // between.
+            let _held = private_owners
+                .observe_mob_event_since(&handle, &event, &admitted_at_start)
+                .await;
+            if !speaks_for_composition {
+                if !cursor_left_logged {
+                    cursor_left_logged = true;
+                    tracing::warn!(
+                        mob_id = %mob_id,
+                        cursor = envelope.cursor,
+                        "candidate launch census: the mob event cursor is not written; the events \
+                         this launch is shown, from this one on, are shown again to the \
+                         authoritative launch at its next start"
+                    );
+                }
+                continue;
+            }
+            // The record of a member's kickoff is an event of the mob's Console
+            // events, written before the cursor moves past it: a stop in between
+            // shows the reader the record again, and it is then written once all
+            // the same, by the place in the journal its event's id names. A
+            // candidate launch never comes here: the Console log is the
+            // authoritative launch's.
+            if let Some(kickoff_records) = kickoff_records.as_ref() {
+                kickoff_records.record(&handle, &event).await;
+            }
+            if let Err(err) = persistent_metadata
+                .set_subscription_cursor(&mob_id, envelope.cursor)
+                .await
+            {
                 tracing::warn!(
                     mob_id = %mob_id,
                     cursor = envelope.cursor,
-                    "candidate launch census: the mob event cursor is not written; the events \
-                     this launch is shown, from this one on, are shown again to the \
-                     authoritative launch at its next start"
+                    error = %err,
+                    "mob_events subscription: failed to persist cursor; continuing"
                 );
             }
-            continue;
         }
-        if let Err(err) = persistent_metadata
-            .set_subscription_cursor(&mob_id, envelope.cursor)
-            .await
-        {
+        if !outage_logged {
+            outage_logged = true;
             tracing::warn!(
                 mob_id = %mob_id,
-                cursor = envelope.cursor,
-                error = %err,
-                "mob_events subscription: failed to persist cursor; continuing"
+                read_on_from = ?read_on_from,
+                "mob_events subscription: the subscription ended under the reader; it \
+                 subscribes again and reads on from the last event it was shown"
             );
         }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(MOB_EVENTS_RESUBSCRIBE_LONGEST_PAUSE);
     }
 }
+
+// The reader of a mob's journal pauses before it subscribes again: this long
+// after the first subscription that ended or subscribe that was refused, and
+// twice as long after each further one in a row, up to the longest pause. An
+// event the reader is shown puts the pause back to the first.
+const MOB_EVENTS_RESUBSCRIBE_FIRST_PAUSE: Duration = Duration::from_millis(250);
+const MOB_EVENTS_RESUBSCRIBE_LONGEST_PAUSE: Duration = Duration::from_secs(5);
 
 /// How long the pass asked for at a seat's end waits for the mob to say
 /// that the seat ended. A mob writes the event of a seat's end first, then
@@ -6565,7 +6999,11 @@ impl crate::memory::events::MemoryEventSink for ConsoleMemoryEventSink {
 }
 
 #[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-1",
+    feature = "unit-voice"
+))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use std::sync::atomic::Ordering;

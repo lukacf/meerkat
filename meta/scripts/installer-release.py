@@ -28,7 +28,8 @@ jobs backend and frontend) that tested exactly the installer inputs at its
 commit: the trees of meta/installer, meta/console, meta/packages/console-core,
 meta/packages/console-components and meta/sdk/python, the workflow itself, the
 lockfiles, installer requirements and vendored wheels, the gateway source whose
-shutdown horizon an installer test pins, and a toolchain that fits the
+shutdown horizon an installer test pins, the shared Connect workbook encoder,
+and a toolchain that fits the
 workflow's declared versions. A pull request run never counts: it tests
 GitHub's merge of its head into the base (refs/pull/N/merge), not its head
 commit. If no dispatched run did, it refuses until the installer workflow is
@@ -149,10 +150,24 @@ EVIDENCE_TREES = tuple(META_DIR + path for path in (
 # The Meta SDK the installer workflow tests: a release commit's must be the
 # tree of the Guide's Meta release commit, whose published wheel a package carries.
 GUIDE_SDK_TREE = META_DIR + "sdk/python"
-# installer/tests/test_gateway_shutdown_horizon.py reads the shutdown horizon
-# the gateway source advertises, so the bound run must have tested it too.
-EVIDENCE_FILES = (INSTALLER_CI, *(META_DIR + path for path in (
-    "console/package-lock.json", "installer/web/package-lock.json", "crates/meerkat-meta/src/rpc_gateway.rs")))
+WORKBOOK_ENCODER = "connect/crates/meerkat-connect/examples/workbook/xlsx.mjs"
+# The backend tests read these from the same checkout as the installer.
+# See test_installer_record_release, test_portable_team and test_game_studio_guide.
+BACKEND_INPUTS = (
+    ".github/workflows/meta-installer-record.yml",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/briefing.json",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/paired.json",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/studio.json",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/team.json",
+    "connect/crates/meerkat-connect/tests/provisioning/studio.json",
+)
+EVIDENCE_FILES = (INSTALLER_CI, WORKBOOK_ENCODER, *BACKEND_INPUTS, *(META_DIR + path for path in (
+    "console/package-lock.json", "installer/web/package-lock.json",
+    # test_gateway_shutdown_horizon.py checks the gateway's advertised horizon.
+    "crates/meerkat-meta/src/rpc_gateway.rs",
+    # The macOS and Slack installer harnesses share this launcher.
+    "scripts/colony-macos-live.py",
+)))
 EVIDENCE_JOBS = ("backend", "frontend")
 TOOLCHAIN_FILE = "installer-toolchain.json"
 MAX_EVIDENCE_RUNS = 30
@@ -215,8 +230,9 @@ def joined_attempts(artifacts, attempt, shards):
     workflow's, not the listing's: a listing that omits a shard's plan must
     not make the run look like one attempt's.
 
-    Not covered, here or before: the agent-team-live job. The backend job
-    needs it, but nothing a release reads says which attempt it ran in."""
+    Not covered, here or before: the agent-team-live job, and likewise the
+    cli-team-live job. The backend job needs both, but nothing a release
+    reads says which attempt either ran in."""
     planned = {}
     for name in artifacts:
         match = SHARD_PLAN.fullmatch(name)
@@ -675,6 +691,14 @@ class GitObjects:
         return base64.b64decode(value["content"]).decode()
 
 
+class MissingForgeInput(ProtocolError):
+    """A historical dispatch may predate a required path."""
+
+    def __init__(self, member, message):
+        super().__init__(message)
+        self.member = member
+
+
 def evidence_tuple(objects, commit):
     """The Forge inputs at one commit, as git object IDs. The trees already
     contain the lockfiles, requirements and wheels; they are listed as well
@@ -682,11 +706,13 @@ def evidence_tuple(objects, commit):
     trees, files = {}, {}
     for path in EVIDENCE_TREES:
         found = objects.lookup(commit, path)
-        require(found is not None and found[0] == "tree", f"{path} is not a directory at {commit}")
+        if found is None or found[0] != "tree":
+            raise MissingForgeInput(f"trees:{path}", f"{path} is not a directory at {commit}")
         trees[path] = found[1]
     for path in EVIDENCE_FILES:
         found = objects.lookup(commit, path)
-        require(found is not None and found[0] == "blob", f"{path} is not a file at {commit}")
+        if found is None or found[0] != "blob":
+            raise MissingForgeInput(f"files:{path}", f"{path} is not a file at {commit}")
         files[path] = found[1]
     for name, (kind, sha) in objects.entries(trees[META_DIR + "installer"]).items():
         if kind == "blob" and re.fullmatch(r"requirements[A-Za-z0-9_.-]*\.txt", name):
@@ -811,8 +837,13 @@ def forge_ci_evidence(sha, work, objects=None):
                 and run.get("conclusion") == "success" and run["repository"]["full_name"] == rc.repository()]
         nearest = joined = None
         for run in sorted(runs, key=lambda run: (run["head_sha"] != sha, -run["id"])):
-            observed = evidence_tuple(objects, rc.digest(run["head_sha"], "Forge run SHA", 40))
-            differences = tuple_differences(wanted, observed)
+            try:
+                observed = evidence_tuple(objects, rc.digest(run["head_sha"], "Forge run SHA", 40))
+            except MissingForgeInput as error:
+                # The run cannot match. Keep looking, including on the next listing.
+                differences = [error.member]
+            else:
+                differences = tuple_differences(wanted, observed)
             if differences:
                 nearest = nearest or (run["id"], differences)
                 continue
@@ -943,6 +974,13 @@ def package(args):
     inputs = load_inputs()
     require(args.target in inputs["targets"], f"no pinned inputs for {args.target}")
     entry, guide = inputs["targets"][args.target], inputs["guide"]
+    # The guide runs on this Forge's own Meta release. Inputs that select
+    # another release are refused here, with both named: the packager's own
+    # refusal names only its side.
+    selected = launchkit_module("guide_sdk").SELECTED_VERSION
+    require(guide["version"] == selected,
+            f"Forge {forge_version()} runs its guide on Meta {selected}; the release inputs select the guide of "
+            f"Meta {guide['version']}. Record Meta {selected}'s pins in {INPUTS} before packaging.")
     root = args.inputs_dir.resolve(strict=True)
     target = launchkit_module("packaged_runtime").relocate_selection(entry["selection"], entry["paths"], root)
     gateway = launchkit_module("connect_installer_caller").ExactFile(
@@ -1015,6 +1053,8 @@ def check_package(args):
     checksum = archive.with_name(archive.name + ".sha256")
     rc.write_new(checksum, f"{rc.assets.sha256(archive)}  {archive.name}\n".encode())
     print(f"verified {archive.name} ({archive.stat().st_size} bytes) for {args.target}")
+    # What this package pairs, as its own manifest records it.
+    print("pairing " + json.dumps(data["pairing"], sort_keys=True))
 
 
 def verify_package_files(folder, version, target, sha, run_id, attempt, ref):

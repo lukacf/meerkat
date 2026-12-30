@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PendingApprovalSnapshot } from "../../../packages/console-core/src/pending-approvals";
-import { Sidebar, sidebarAgentsWithLineage } from "./Sidebar";
+import { Sidebar, sidebarAgentsWithLineage, sidebarPinnedFamilyPinIds, type NavKind } from "./Sidebar";
 import type { ConsoleAgent, ConsoleFrame } from "../types";
 
 // DOM assertions compare booleans and strings, never elements.
@@ -166,6 +166,16 @@ describe("Roster view menu (A5)", () => {
     expect(focused()).toBe("other-field");
     other.blur();
 
+    const drawer = document.createElement("button");
+    drawer.className = "cc-drawer";
+    view.container.append(drawer);
+    drawer.focus();
+    fireEvent.keyDown(drawer, { key: "/" });
+    expect(document.activeElement).toBe(drawer);
+    drawer.remove();
+    fireEvent.keyDown(document.body, { key: "/", keyCode: 229 });
+    expect(focused()).not.toBe("sidebar-search");
+
     // A panel's own search takes "/" by preventing the default.
     const claim = (event: KeyboardEvent) => event.preventDefault();
     document.body.addEventListener("keydown", claim);
@@ -188,6 +198,56 @@ describe("Roster view menu (A5)", () => {
     fireEvent.keyDown(view.getByTestId("sidebar-agent:b"), { key: "Enter" });
     expect(onSelect).toHaveBeenCalledTimes(2);
     expect(view.queryByRole("dialog") === null).toBe(true);
+  });
+
+  it("filters long-lived agents, helpers and retired agents by reported membership", () => {
+    const agents = [
+      ...team, agent("w", "Transfer worker", { labels: { spawned_by: "agent:a" }, response_phase: "generating" }),
+      agent("s", "Quick question", { side_chat_of: "agent:a" }),
+      agent("old", "Old worker", { labels: { spawned_by: "agent:a" }, state: "completed" }),
+    ];
+    const view = render(<Sidebar {...props} agents={agents} />);
+    const trigger = view.getByTestId("sidebar-view-menu");
+    expect(trigger.classList.contains("cc-reveal")).toBe(false);
+    fireEvent.click(trigger);
+    const choose = (id: string) => fireEvent.click(view.getByTestId("sidebar-view-type:" + id));
+    choose("long-lived");
+    expect(rows(view.container)).toEqual(["a", "b", "c"]);
+    expect(view.getByTestId("sidebar-agent-count").textContent).toBe("3 of 6 agents");
+    choose("helpers");
+    expect(rows(view.container).sort()).toEqual(["s", "w"]);
+    fireEvent.click(view.getByTestId("sidebar-view-activity:working"));
+    expect(rows(view.container)).toEqual(["w"]);
+    expect(view.getByTestId("sidebar-view-summary").textContent).toBe(" · Working · Helpers");
+    choose("retired");
+    expect(rows(view.container)).toEqual(["old"]);
+    expect(view.getByTestId("sidebar-agent:old").getAttribute("data-state")).toBe("retired");
+    fireEvent.click(view.getByTestId("sidebar-view-activity:working"));
+    expect(rows(view.container)).toEqual(["a", "w"]);
+    expect(view.getByTestId("sidebar-view-type:all").getAttribute("aria-pressed")).toBe("true");
+    choose("helpers");
+    view.rerender(<Sidebar {...props} />);
+    expect(rows(view.container)).toEqual([]);
+    expect(view.getByTestId("sidebar-view-type:helpers").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(view.getByTestId("sidebar-view-options-reset"));
+    expect(rows(view.container)).toEqual(["a", "b", "c"]);
+  });
+
+  it("can reveal a hidden worker without erasing a multi-word search", () => {
+    const agents = [...team, agent("w", "Transfer 519", { labels: { spawned_by: "agent:a" } })];
+    const view = render(<Sidebar {...props} agents={agents} />);
+    fireEvent.click(view.getByTestId("sidebar-view-menu"));
+    fireEvent.click(view.getByTestId("sidebar-view-type:long-lived"));
+    fireEvent.keyDown(view.getByRole("dialog"), { key: "Escape" });
+    const search = view.getByTestId("sidebar-search") as HTMLInputElement;
+    fireEvent.change(search, { target: { value: "transfer 519" } });
+    expect(rows(view.container)).toEqual([]);
+    const reveal = view.getByTestId("sidebar-reveal-matches");
+    expect(reveal.textContent).toBe("Show 1 agent hidden by filters");
+    fireEvent.click(reveal);
+    expect(document.activeElement).toBe(search);
+    expect(search.value).toBe("transfer 519");
+    expect(rows(view.container)).toEqual(["w"]);
   });
 
   it("offers Clear filters when nothing matches", () => {
@@ -291,6 +351,33 @@ describe("Workbench nav (B14)", () => {
     expect(withAttention.onOpenControl.mock.calls.at(-1)?.[0]).toBe("gating");
   });
 
+  it("navigates custom and operator views in order and marks only the focused view", () => {
+    const configured = {
+      ...props,
+      visibleControls: ["topology", "memory"] as NavKind[],
+      customPanels: [{ id: "host/tasks", title: "Tasks", mount: () => {} }],
+      customButtons: [
+        { id: "tools", label: "Tools", panel: "/tools" },
+        { id: "docs", label: "Documentation", href: "/docs" },
+      ],
+      onOpenOperatorPanel: vi.fn(),
+    };
+    const view = render(<Sidebar {...configured} activeCustomPanelId="host/tasks" />);
+    const selected = () => [...view.container.querySelectorAll(".sidebar__navitem[aria-current]")]
+      .map(node => node.getAttribute("data-testid"));
+    expect(selected()).toEqual(["nav-custom-panel:host/tasks"]);
+    const control = view.getByTestId("nav-custom-panel:host/tasks");
+    control.focus();
+    fireEvent.keyDown(control, { key: "ArrowDown" });
+    expect(focused()).toBe("nav-panel:tools");
+    view.rerender(<Sidebar {...configured} activeOperatorPanelId="tools" />);
+    expect(selected()).toEqual(["nav-panel:tools"]);
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    expect(focused()).toBe("nav-custom:docs");
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(focused()).toBe("nav:topology");
+  });
+
   it("sits between Needs you and the Roster mast, whose controls are directly above the roster list", () => {
     const view = render(<Sidebar {...withAttention} visibleControls={[...withAttention.visibleControls]} />);
     const before = (first: Element, second: Element) => (
@@ -384,10 +471,28 @@ describe("Roster rows (B14)", () => {
     expect(view.getByTestId("sidebar-agent-detail:idle").textContent).toBe("Router · idle");
     expect(view.getByTestId("sidebar-agent:idle").querySelector("time")?.textContent).toBe("5m ago");
     expect((view.getByTestId("sidebar-root").textContent || "").includes("nknown")).toBe(false);
-    // Working shows exactly the rows whose mark pulses.
+    // Working shows exactly the rows with a live mark.
     fireEvent.click(view.getByTestId("sidebar-view-menu"));
     fireEvent.click(view.getByTestId("sidebar-view-activity:working"));
     expect(rows(view.container)).toEqual(["busy"]);
+  });
+
+  it("keeps live marks steady only when many mounted rows are working", () => {
+    const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(650);
+    try {
+      const roster = (start: number) => Array.from({ length: 100 }, (_, i) =>
+        agent("a" + i, "Agent " + String(i).padStart(3, "0"), { response_phase: i === 0 || i >= start ? "generating" : null }));
+      const view = render(<Sidebar {...props} agents={roster(0)} />);
+      const space = () => view.container.querySelector(".sidebar__virtual-space")!;
+      expect(space().hasAttribute("data-many-live")).toBe(true);
+      expect(space().querySelectorAll('.agent__mark[data-tone="live"]').length).toBeGreaterThan(12);
+      // The busy agents below this window do not silence a lone live mark.
+      view.rerender(<Sidebar {...props} agents={roster(30)} />);
+      expect(space().hasAttribute("data-many-live")).toBe(false);
+      expect(space().querySelectorAll('.agent__mark[data-tone="live"]').length).toBe(1);
+    } finally {
+      height.mockRestore();
+    }
   });
 
   it("lays rows out at 44 px, and at 32 px on one line in compact density", () => {
@@ -408,6 +513,51 @@ describe("Roster rows (B14)", () => {
     fireEvent.click(head);
     expect(head.getAttribute("aria-expanded")).toBe("false");
     expect(rows(view.container)).toEqual([]);
+  });
+
+  it("keeps a helper in its inherited section when search hides the parent and shows a peer", () => {
+    const parent = agent("roadmap", "Roadmap", { group: "Operations", labels: { team: "West" } });
+    const peer = agent("peer", "Eclipse analyst", { group: "Support" });
+    const helper = agent("helper", "Eclipse helper", {
+      role: "person-worker", group: "Workers", labels: { spawned_by: "agent:roadmap" }, wired_to: ["agent:roadmap", "agent:peer"],
+    });
+    const child = agent("child", "Eclipse child", { group: "Workers", labels: { spawned_by: "agent:helper" } });
+    const view = render(<Sidebar {...props} agents={[parent, peer, helper, child]}
+      grouping={{ group_by: ["group"], subgroup_by: ["labels.team"], collapse_single_subgroup: false }} />);
+    const search = (value: string) => fireEvent.change(view.getByTestId("sidebar-search"), { target: { value } });
+    search("eclipse");
+    expect(view.queryByTestId("sidebar-section-toggle:Operations") !== null).toBe(true);
+    expect(view.getByTestId("sidebar-agent:helper").getAttribute("data-depth")).toBeNull();
+    expect(view.getByTestId("sidebar-agent:child").getAttribute("data-depth")).toBe("1");
+    search("west operations eclipse");
+    expect(rows(view.container)).toEqual(["helper", "child"]);
+    search("");
+    fireEvent.click(view.getByTestId("sidebar-view-menu"));
+    fireEvent.click(view.getByTestId("sidebar-view-type:helpers"));
+    expect(rows(view.container)).toEqual(["helper", "child"]);
+    expect(view.queryByTestId("sidebar-subgroup-toggle:Operations:West") !== null).toBe(true);
+  });
+
+  it("keeps circular links visible without turning peers into parents or losing their children", () => {
+    const wire = (id: string, peer: string) => agent(id, id, { role: "person-worker", wired_to: ["agent:" + peer] });
+    const spawn = (id: string, parent: string) => agent(id, id, { labels: { spawned_by: "agent:" + parent } });
+    const parent = spawn("C", "D");
+    const agents = [wire("A", "B"), wire("B", "A"), spawn("F", "C"), parent, spawn("D", "E"), spawn("E", "C")];
+    const view = render(<Sidebar {...props} agents={agents} />);
+    const check = () => {
+      expect(rows(view.container).sort()).toEqual(["A", "B", "C", "D", "E", "F"]);
+      for (const id of ["A", "B", "C", "D", "E"]) {
+        expect(view.getByTestId("sidebar-agent:" + id).getAttribute("data-depth")).toBeNull();
+      }
+      expect(view.getByTestId("sidebar-agent:F").getAttribute("data-depth")).toBe("1");
+    };
+    check();
+    fireEvent.click(view.getByTestId("sidebar-view-menu"));
+    fireEvent.click(view.getByTestId("sidebar-view-group:none"));
+    check();
+    const family = sidebarPinnedFamilyPinIds(parent, agents);
+    expect(family.has("F")).toBe(true);
+    expect(family.has("D")).toBe(false);
   });
 
   it("lists a helper under the agent the topology read says spawned it", () => {

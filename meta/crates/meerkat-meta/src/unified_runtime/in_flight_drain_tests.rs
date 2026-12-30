@@ -216,7 +216,9 @@ async fn a_drain_at_its_bound_leaves_the_turn_to_the_shutdown() {
         "the runtime probes its actor loop"
     );
     let window = Duration::from_millis(500);
-    let report = runtime.drain_in_flight_turns(Instant::now() + window).await;
+    let bound = Instant::now() + window;
+    let report = runtime.drain_in_flight_turns(bound).await;
+    let ended = Instant::now();
     assert!(
         runtime
             .default_mob()
@@ -234,7 +236,15 @@ async fn a_drain_at_its_bound_leaves_the_turn_to_the_shutdown() {
         ),
         "{report:?}"
     );
-    assert!(report.waited >= window, "held to its bound: {report:?}");
+    // The drain measures itself from its own start, which is later than
+    // this row's reading of the clock by however long the drain took to
+    // start. Its window is what was left of the row's by then, and its run
+    // is judged against that window; the row's own clock says that it came
+    // back no earlier than the bound.
+    assert!(
+        report.window <= window && report.waited >= report.window && ended >= bound,
+        "held to its bound: {report:?}"
+    );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         calls.waiting.load(Ordering::SeqCst),

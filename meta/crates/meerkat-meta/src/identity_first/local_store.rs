@@ -1656,7 +1656,8 @@ fn import_released_blob_in_txn(
 
     let imported = meerkat_core::import_released_0810_session(source).map_err(|import| {
         SessionStoreError::Serialization(format!(
-            "continuity blob {id} decodes neither as a current document ({decode_error}) nor as              a released 0.8.10 envelope ({import})"
+            "continuity blob {id} decodes neither as a current document ({decode_error}) nor as \
+             a released 0.8.10 envelope ({import})"
         ))
     })?;
     let (session, receipt) = imported.into_parts();
@@ -5372,27 +5373,38 @@ mod tests {
         assert_eq!(record.checkpoint_version, CheckpointVersion::new(0));
     }
 
+    /// The worker is held until the row lets it go, so it is still at work
+    /// at both looks however late the row's thread runs. A worker that
+    /// slept a fixed time instead could end between the two looks on a
+    /// thread that was not run for that long.
     #[tokio::test(flavor = "current_thread")]
     async fn blocking_worker_keeps_the_async_executor_responsive() {
         let store = LocalContinuityStore::in_memory().expect("in-memory store");
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let work = tokio::spawn(async move {
             store
                 .run_blocking("blocking-worker-test", move |_| {
                     let _ = started_tx.send(());
-                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    // Bounded, so that a worker run on the executor's own
+                    // thread ends and fails the looks below instead of
+                    // waiting for a release that thread could never send.
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(30));
                     Ok(())
                 })
                 .await
         });
 
         started_rx.await.expect("blocking worker started");
-        assert!(!work.is_finished(), "worker should still be sleeping");
+        assert!(!work.is_finished(), "worker should still be held");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         assert!(
             !work.is_finished(),
             "the current-thread executor should run while SQLite work is blocking"
         );
+        release_tx
+            .send(())
+            .expect("the worker waits for its release");
         work.await.expect("worker task joined").unwrap();
     }
 

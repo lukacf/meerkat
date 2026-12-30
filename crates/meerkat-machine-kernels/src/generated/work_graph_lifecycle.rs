@@ -1373,6 +1373,10 @@ pub mod inputs {
         pub expected_revision: u64,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct Unblock {
+        pub expected_revision: u64,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RefreshEligibility {
         pub unresolved_blocker_count: u64,
     }
@@ -1475,6 +1479,7 @@ pub enum Input {
     ObserveLeaseExpiry(inputs::ObserveLeaseExpiry),
     ObserveReadiness(inputs::ObserveReadiness),
     Block(inputs::Block),
+    Unblock(inputs::Unblock),
     RefreshEligibility(inputs::RefreshEligibility),
     ClassifyChildJoin(inputs::ClassifyChildJoin),
     ValidateLink(inputs::ValidateLink),
@@ -1506,6 +1511,7 @@ impl Input {
             Self::ObserveLeaseExpiry(_) => InputKind::ObserveLeaseExpiry,
             Self::ObserveReadiness(_) => InputKind::ObserveReadiness,
             Self::Block(_) => InputKind::Block,
+            Self::Unblock(_) => InputKind::Unblock,
             Self::RefreshEligibility(_) => InputKind::RefreshEligibility,
             Self::ClassifyChildJoin(_) => InputKind::ClassifyChildJoin,
             Self::ValidateLink(_) => InputKind::ValidateLink,
@@ -1544,6 +1550,7 @@ pub enum InputKind {
     ObserveLeaseExpiry,
     ObserveReadiness,
     Block,
+    Unblock,
     RefreshEligibility,
     ClassifyChildJoin,
     ValidateLink,
@@ -1584,6 +1591,8 @@ pub mod effects {
     pub struct LeaseExpiryObserved {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct ReadinessObserved {}
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct Unblocked {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct Blocked {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1656,6 +1665,7 @@ pub enum Effect {
     Released(effects::Released),
     LeaseExpiryObserved(effects::LeaseExpiryObserved),
     ReadinessObserved(effects::ReadinessObserved),
+    Unblocked(effects::Unblocked),
     Blocked(effects::Blocked),
     LinkValidated(effects::LinkValidated),
     Closed(effects::Closed),
@@ -1684,6 +1694,7 @@ pub enum EffectKind {
     Released,
     LeaseExpiryObserved,
     ReadinessObserved,
+    Unblocked,
     Blocked,
     LinkValidated,
     Closed,
@@ -1722,6 +1733,7 @@ pub enum TransitionId {
     ReleaseInProgress,
     ObserveLeaseExpiryInProgress,
     ObserveReadinessOpen,
+    UnblockBlocked,
     BlockOpen,
     BlockInProgress,
     BlockBlocked,

@@ -66,7 +66,7 @@ async fn run_with_client(
     std::fs::create_dir_all(&store_dir)?;
 
     let factory = AgentFactory::new(store_dir.clone());
-    let llm = factory.build_llm_adapter(client, "claude-sonnet-5-5").await;
+    let llm = factory.build_llm_adapter(client, "claude-sonnet-5-6").await;
 
     let store = Arc::new(JsonlStore::new(store_dir));
     store.init().await?;
@@ -84,7 +84,7 @@ async fn run_with_client(
     memory_session.set_session_metadata(meerkat_core::SessionMetadata {
         model_fallback: None,
         schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
-        model: "claude-sonnet-5-5".to_string(),
+        model: "claude-sonnet-5-6".to_string(),
         max_tokens: MAX_TOKENS_PER_TURN,
         structured_output_retries: 2,
         provider: meerkat_core::Provider::Anthropic,
@@ -175,7 +175,7 @@ async fn run_with_client(
 
     let mut agent = AgentBuilder::new()
         .with_factory(factory)
-        .model("claude-sonnet-5-5")
+        .model("claude-sonnet-5-6")
         .system_prompt(
             "You are a helpful assistant with access to a semantic memory store.\n\n\
              You have a `memory_search` tool that searches indexed memory.\n\
@@ -274,7 +274,7 @@ mod tests {
                 requests.len()
             };
             let mut events = Vec::new();
-            assert_eq!(request.model, "claude-sonnet-5-5");
+            assert_eq!(request.model, "claude-sonnet-5-6");
             assert!(
                 request
                     .tools

@@ -162,7 +162,7 @@ pub use error::{
     MemberCustodyDeferralCause, MemberCustodyRestore, MemberProvisionFailureCause,
     MemberRegistrationHookCall, MemberRuntimeDetachment, MemberSendIdempotencyRefusal,
     MemberWakeRefusal, MobDefinitionProjectionMismatchKind, MobError, MobFailureClass,
-    MobQuarantineClass, OperatorAuthorityCeilingRefusal, RuntimeEffectKind,
+    MobHostCommand, MobQuarantineClass, OperatorAuthorityCeilingRefusal, RuntimeEffectKind,
 };
 pub use event::{
     AttributedEvent, FlowCancelClass, ForkJobTerminalEvent, MemberRetiredFacts, MemberWireEdge,
@@ -262,7 +262,8 @@ pub use workgraph_flow::{
     AbandonUncertainWorkGraphFlowRequest, LaunchWorkGraphFlowRequest, WorkGraphFlowAbandonResult,
     WorkGraphFlowAdmission, WorkGraphFlowBridge, WorkGraphFlowBridgeError,
     WorkGraphFlowCustodyGuard, WorkGraphFlowExecutionAuthority, WorkGraphFlowHost,
-    WorkGraphFlowLaunchResult, WorkGraphFlowObservationAuthority, WorkGraphFlowReconcileResult,
+    WorkGraphFlowLaunchResult, WorkGraphFlowObservationAuthority, WorkGraphFlowObserver,
+    WorkGraphFlowReconcileResult,
 };
 
 #[doc(hidden)]
@@ -321,6 +322,10 @@ pub use machines::mob_host_binding_authority::{
 /// selection without depending on the authorization contracts crate itself.
 #[cfg(feature = "runtime-adapter")]
 pub use meerkat_authorization_contracts::{constraints::AudienceRef, evidence::EvidenceId};
+/// The mode a profile's `tools.discovery` sub-table states
+/// ([`ToolDiscoveryConfig::mode`]), so that a host that writes a typed
+/// profile names it through this crate.
+pub use meerkat_core::ToolDiscoveryMode;
 /// The answer of [`MobSessionService::removed_actor_exits_read`], re-exported
 /// so that a wrapper of a session service in another crate can name it.
 ///
@@ -330,9 +335,9 @@ pub use meerkat_authorization_contracts::{constraints::AudienceRef, evidence::Ev
 pub use meerkat_session::RemovedActorExitsRead;
 pub use profile::{
     Profile, ProfileBinding, ProfileSource, ResumeOverrideField, SpawnTooling, ToolConfig,
-    UnsupportedProfileKey,
+    ToolDiscoveryConfig, UnsupportedProfileKey,
 };
-pub use roster::{MobMemberKickoffPhase, MobMemberKickoffSnapshot};
+pub use roster::{KickoffNotices, MobMemberKickoffPhase, MobMemberKickoffSnapshot};
 pub use run::{
     CreateMobAdmission, FailureLedgerEntry, FlowContext, FlowRoleTargets, FlowRoleTargetsError,
     FlowRunConfig, FrameSnapshot, LoopContextHistory, LoopIterationLedgerEntry, LoopSnapshot,
@@ -400,16 +405,16 @@ pub use runtime::{
     ControllingAcceptorConfig, CurrentMobAdmission, DEFAULT_BOUNDED_HELPER_RESULT_BYTES,
     DelegationCancellationHandle, DelegationExecutionError, DelegationExecutionHandle,
     DelegationExecutionOutcome, DelegationExecutionRequest, DelegationExecutionService,
-    DelegationExecutionSource, DelegationHelperEnd, DelegationHelperEnded, DelegationMemberOptions,
-    DelegationParentContext, DelegationRunBounds, DelegationRunFailure,
-    DelegationTerminalizedExecution, DelegationTurnTerminal, DurableBoundedMemberState,
-    DurableBoundedWorkRecovery, DurableBoundedWorkState, ExternalPeerBindingSpec, FlowRunHandle,
-    FlowRunWaitError, FlowTargetProvisioner, ForkBuildInheritance, ForkChildRun,
-    ForkChildRunOutcome, ForkJobBinding, ForkJobRecord, ForkJobTerminalError,
-    ForkMemberAtTurnBoundary, ForkMemberBoundedRunOutcome, ForkMemberResult, ForkOverlayOrigin,
-    GovernedInputCustody, HELPER_RESULT_TRUNCATION_MARKER, HelperOptions, HelperResult,
-    HostBindReport, HostBindRequest, HostCapabilityReport, HostRevokeReport,
-    IdentityLocalExternalToolsError, IdentityLocalExternalToolsProvider,
+    DelegationExecutionSource, DelegationHelperEnd, DelegationHelperEnded,
+    DelegationHelperRetirement, DelegationMemberOptions, DelegationParentContext,
+    DelegationRunBounds, DelegationRunFailure, DelegationTerminalizedExecution,
+    DelegationTurnTerminal, DurableBoundedMemberState, DurableBoundedWorkRecovery,
+    DurableBoundedWorkState, ExternalPeerBindingSpec, FlowRunHandle, FlowRunWaitError,
+    FlowTargetProvisioner, ForkBuildInheritance, ForkChildRun, ForkChildRunOutcome, ForkJobBinding,
+    ForkJobRecord, ForkJobTerminalError, ForkMemberAtTurnBoundary, ForkMemberBoundedRunOutcome,
+    ForkMemberResult, ForkOverlayOrigin, GovernedInputCustody, HELPER_RESULT_TRUNCATION_MARKER,
+    HelperOptions, HelperResult, HostBindReport, HostBindRequest, HostCapabilityReport,
+    HostRevokeReport, IdentityLocalExternalToolsError, IdentityLocalExternalToolsProvider,
     IdentityLocalMaterializationKey, InitializeAdaptiveRunRequest, LiveDelegationTerminalEvidence,
     LiveDurableSourceObservation, MEMBER_ADMISSION_LANE_CAPACITY, MEMBER_RELOAD_TOTAL_TIMEOUT,
     MemberAdmissionBacklogGauge, MemberAdmissionBacklogSnapshot, MemberAdmissionLimits,
@@ -493,8 +498,8 @@ pub use runtime::{
     IdentityLife, IdentityRecordCensus, IdentityRecordRows, IdentityRecordRowsReadError,
     IdentityStoreRowCensus, IdentityTombstonePage, LegacyIdentityEntryAdoption, MemberBrokenFact,
     MemberLifecycleEvent, MemberLifecyclePage, MemberLifecycleRecord, MemberRetirementCause,
-    MobJournalCursor, RetiredRotation, SeatRotation, SeatedMember, UnseatedEntryCause,
-    UnseatedEntryCounts, WorkerMember,
+    MemberWakeRetryableKind, MobJournalCursor, RetiredRotation, SeatRotation, SeatedMember,
+    UnseatedEntryCause, UnseatedEntryCounts, WorkerMember,
 };
 pub use runtime::{FlowFrameKernel, FlowFrameMutator};
 pub use runtime::{
@@ -508,8 +513,10 @@ pub use runtime::{
     MemberTurnAdmissionTestStage, RestoreTupleFault, arm_identity_recovery_fail_stop_for_test,
     explicit_resume_served_bindings_for_test, fail_stop_next_actor_start_for_test,
     fault_next_restore_tuple_for_test, helper_tool_bound_slot_for_test,
-    hold_delegation_limit_for_test, hold_delegation_start_for_test, lose_delegation_run_for_test,
-    member_operator_tool_defs_for_test, member_status_deadline_after_snapshot_wait_for_test,
+    hold_delegation_limit_for_test, hold_delegation_retirement_for_test,
+    hold_delegation_start_for_test, hold_delegation_terminal_for_test,
+    lose_delegation_run_for_test, member_operator_tool_defs_for_test,
+    member_status_deadline_after_snapshot_wait_for_test,
 };
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 pub use runtime::{HeldSpawn, HeldSpawnSettlement, HeldSpawnStart, abort_all_held};
@@ -601,6 +608,8 @@ pub type ExternalToolsProvider = std::sync::Arc<
     dyn Fn() -> Option<std::sync::Arc<dyn meerkat_core::agent::AgentToolDispatcher>> + Send + Sync,
 >;
 
+#[cfg(test)]
+mod profile_tool_discovery_rows;
 #[cfg(test)]
 mod profile_web_search_rows;
 #[cfg(test)]

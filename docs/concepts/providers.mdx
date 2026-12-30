@@ -21,25 +21,50 @@ The same catalog is available through JSON-RPC `models/catalog`, REST
 `GET /models/catalog`, and MCP `meerkat_models_catalog`. Configured
 self-hosted aliases appear beside built-in models.
 
+**Example** · [Compare providers across Python sessions](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/021-multi-provider-routing-py). Each live provider needs its own credentials.
+
 ## Current Defaults
 
 | Provider | Catalog default |
 |----------|-----------------|
-| Anthropic | `claude-opus-5-5` |
-| OpenAI | `gpt-6-astra` |
+| Anthropic | `claude-opus-5-5` in 0.9.34; `claude-opus-5-6` from 0.9.35 |
+| OpenAI | `gpt-6-astra` from 0.8.34 through 0.9.22; `gpt-6.3-astra` from 0.9.23 |
 | Gemini | `gemini-4-argon` from 0.9.1 through 0.9.17; `gemini-4-neon` from 0.9.18 |
-| Global catalog default | `gpt-6-astra` |
+| Global catalog default | `gpt-6-astra` from 0.8.34 through 0.9.22; `gpt-6.3-astra` from 0.9.23 |
+
+From 0.9.23 each OpenAI route states its own default, and a session that
+names no model takes the default of the route that serves it. The catalog
+default above is the default of the OpenAI API route: an API key against
+OpenAI's API, or against an OpenAI-compatible endpoint of your own set as that
+route's `base_url`. GitHub Copilot routes, the ChatGPT sign-in route and Azure
+OpenAI state `gpt-6-astra`: a session on one of them that names no model runs
+that id, and runs `gpt-6.3-astra` when it is named (`--model`,
+`[agent] model`, `[models] openai`, or the `default_model` of a binding the
+request names) and the account offers it. An Azure OpenAI binding names its
+deployment in `default_model`. The catalog answer (`rkat models`,
+`models/catalog`, `GET /models/catalog`, `meerkat_models_catalog`) states one
+default per provider, `default_model_id`: for OpenAI the API route's, also
+where a realm's sessions run on another route. `rkat-rest`'s startup line and
+the browser runtime's bootstrap name a configured model or that catalog
+default before any session exists; neither reads the realm's routes. The
+model a session runs is on its session record.
 
 <Warning>
 A catalog entry describes Meerkat's supported capability contract, not the
 entitlement of a particular API organization, ChatGPT workspace, cloud
-deployment, or OAuth account. If `gpt-6-astra` is unavailable to the active
-OpenAI account, explicitly select `gpt-5.5` or set a compatible binding
-`default_model`. Both the `gemini-4-argon` default through 0.9.17 and the
-`gemini-4-neon` default from 0.9.18 require paid Gemini API tiers; on
-the free tier, select `gemini-3.8-flash` or, from 0.9.15,
-`gemini-4-hydrogen` explicitly (`--model gemini-3.8-flash`) or keep one as
-the Gemini default with `[models] gemini = "gemini-3.8-flash"` in config.
+deployment, or OAuth account. If the default of the session's route is
+unavailable to the active OpenAI account (`gpt-6.3-astra` on the OpenAI API
+route from 0.9.23, `gpt-6-astra` on the other routes and before), explicitly
+select a model the account offers, `gpt-5.5` for one, or set a compatible
+binding `default_model`. The `gemini-4-neon` default from 0.9.18 requires a paid
+Gemini API tier. [Google deprecated `gemini-4-argon`](https://aistudio.google.com/docs/changelog#12-15-2026),
+the earlier default. Since December 15, 2026, the Gemini API routes Argon
+requests from existing projects to `gemini-4-carbon` at Carbon rates. New
+projects cannot call Argon, even if `rkat models` lists it. Use Carbon
+directly on a paid tier. On the free tier, select `gemini-3.8-flash`,
+`gemini-4-hydrogen` (from 0.9.15), or `gemini-helium` on the native Gemini
+API. Choose one explicitly with `--model gemini-helium` or set the Gemini
+default with `[models] gemini = "gemini-3.8-flash"` in config.
 Catalog-default changes alone do not rewrite configured models, binding
 defaults, or the model an existing session recorded (a resumed session keeps
 its recorded model). The CLI has a separate, narrow built-in OAuth repair.
@@ -77,18 +102,38 @@ Use `rkat models` for every supported ID and its current limits.
     export RKAT_ANTHROPIC_API_KEY="sk-ant-..."
     ```
 
-    | Selected model | Context | Max output | Positioning |
-    |----------------|---------|------------|-------------|
-    | `claude-opus-5-5` | 1M | 128K | Default Anthropic model; thinking always on, effort default `medium` |
-    | `claude-opus-5` | 1M | 128K | Previous Opus generation |
-    | `claude-fable-5-2` | 1M | 128K | Recommended Fable model; thinking always on, effort default `high`, no forced tool choice, no sampling parameters |
-    | `claude-fable-5-1` | 1M | 128K | Recommended previous Fable generation |
-    | `claude-fable-5` | 1M | 128K | Recommended earlier Fable generation |
-    | `claude-opus-4-8` | 1M | 128K | Recommended previous Opus generation |
-    | `claude-sonnet-5-5` | 1M | 128K | Recommended Sonnet model; adaptive thinking, effort default `high`, no sampling parameters |
-    | `claude-sonnet-5` | 1M | 128K | Legacy Sonnet generation (still available upstream; prefer `claude-sonnet-5-5`); accepts forced tool choice, no mid-conversation system messages |
-    | `claude-sonnet-4-6` | 1M | 64K | Previous Sonnet generation |
-    | `claude-haiku-5-5` | 1M | 128K | Recommended Haiku model; adaptive thinking, effort default `medium`, no sampling parameters |
+    These models have a 1M-token context window. Maximum output is 128K
+    tokens except on Sonnet 4.6, where it is 64K.
+
+    | Model | Notes |
+    |-------|-------|
+    | `claude-opus-5-6` | Default Anthropic model from 0.9.35. Adaptive thinking always on, default effort `medium` |
+    | `claude-sonnet-5-6` | Recommended Sonnet model; adaptive thinking always on, default effort `medium` |
+    | `claude-opus-5-5` | Thinking always on, default effort `medium` |
+    | `claude-opus-5` | Previous Opus generation |
+    | `claude-fable-5-2` | Recommended Fable model; thinking always on, effort default `high`, no forced tool choice, no sampling parameters |
+    | `claude-fable-5-1` | Recommended previous Fable generation |
+    | `claude-fable-5` | Recommended earlier Fable generation |
+    | `claude-opus-4-8` | Recommended previous Opus generation |
+    | `claude-sonnet-5-5` | Previous Sonnet generation; adaptive thinking, effort default `high`, no sampling parameters |
+    | `claude-sonnet-5` | Legacy Sonnet generation (still available upstream; prefer `claude-sonnet-5-6`); accepts forced tool choice, no mid-conversation system messages |
+    | `claude-sonnet-4-6` | Previous Sonnet generation |
+    | `claude-haiku-5-5` | Recommended Haiku model; adaptive thinking, effort default `medium`, no sampling parameters |
+
+    To switch on the Claude API, set `agent.model` to `claude-opus-5-6`
+    or `claude-sonnet-5-6`. Both models accept effort from `low` to `max`.
+    Remove forced tool choice, sampling parameters and Sonnet 5.5's
+    `between_tools` setting. Use `low` effort to reduce thinking.
+    Check [Opus 5.6 retention requirements](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#data-retention)
+    before switching. Anthropic requires 30-day retention unless your
+    organization qualifies for zero data retention. Selecting a model
+    leaves account settings and cloud access unchanged.
+
+    For native structured output, Meerkat reads JSON from the last text
+    block. If Anthropic returns `schema_enforcement_failed`, Meerkat
+    discards the attempt, including any unfinished tool input, and applies
+    the configured retry policy. Check your schema against the
+    [5.6 schema rules](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide#schema-checks).
 
     Meerkat sends the model id unchanged on every Anthropic backend and keeps
     no list of the platforms that serve each model. Anthropic serves
@@ -110,7 +155,7 @@ Use `rkat models` for every supported ID and its current limits.
 
     ```toml
     [agent]
-    model = "claude-opus-5-5"
+    model = "claude-opus-5-6"
     ```
   </Tab>
   <Tab title="OpenAI">
@@ -120,12 +165,13 @@ Use `rkat models` for every supported ID and its current limits.
 
     | Selected model | Context | Max output | Positioning |
     |----------------|---------|------------|-------------|
-    | `gpt-6-astra` | 1.05M | 128K | Default OpenAI/global model; separate 922K input ceiling |
+    | `gpt-6-astra` | 1.05M | 128K | OpenAI/global default from 0.8.34 through 0.9.22; still selectable, and from 0.9.23 the default of the GitHub Copilot, ChatGPT sign-in and Azure OpenAI routes; separate 922K input ceiling |
     | `gpt-6-sol` | 1.05M | 128K | GPT-6 coding and agentic tier; separate 922K input ceiling |
     | `gpt-6.1-sol` | 1.05M | 128K | Near-Astra performance at lower cost; separate 922K input ceiling |
     | `gpt-6.1-terra` | 1.05M | 128K | Fast, efficient visual reasoning, computer use and writing; separate 922K input ceiling |
     | `gpt-6.2-astra` | 1.05M | 128K | OpenAI's most capable model for the hardest projects, in the catalog from 0.9.17; separate 922K input ceiling |
     | `gpt-6.2-sol` | 1.05M | 128K | OpenAI's go-to model for everyday work, from coding to agents at scale, in the catalog from 0.9.17; separate 922K input ceiling |
+    | `gpt-6.3-astra` | 1.05M | 128K | OpenAI's reasoning model for complex coding, visual design and research, in the catalog from 0.9.23 and from then the OpenAI/global default (the default of the OpenAI API route); separate 922K input ceiling |
     | `gpt-6-luna` | 1.05M | 128K | GPT-6 efficient high-volume tier; separate 922K input ceiling |
     | `gpt-5.6-sol` | 1.05M | 128K | GPT-5.6 catalog variant |
     | `gpt-5.6-terra` | 1.05M | 128K | GPT-5.6 catalog variant |
@@ -138,7 +184,7 @@ Use `rkat models` for every supported ID and its current limits.
 
     ```toml
     [agent]
-    model = "gpt-6-astra"
+    model = "gpt-6.3-astra"
     ```
   </Tab>
   <Tab title="Gemini">
@@ -149,9 +195,10 @@ Use `rkat models` for every supported ID and its current limits.
     | Model | Context | Max output | Positioning |
     |-------|---------|------------|-------------|
     | `gemini-4-carbon` | 1M (shared by input, thinking, and output) | 64K | Google's strongest Gemini 4 reasoning model; paid Gemini API tiers only; thinking levels `low`/`medium`/`high` (default `medium`), no sampling parameters |
-    | `gemini-4-argon` | 1M (shared by input, thinking, and output) | 64K | Gemini default from 0.9.1 through 0.9.17; still selectable in 0.9.18; paid Gemini API tiers only; thinking levels `low`/`medium`/`high` (default `medium`), no sampling parameters |
+    | `gemini-4-argon` | 1M (shared by input, thinking, and output) | 64K | Gemini default from 0.9.1 through 0.9.17. [Deprecated on the Gemini API](https://aistudio.google.com/docs/changelog#12-15-2026): existing projects route to Carbon at Carbon rates; new projects cannot call Argon. |
     | `gemini-4-neon` | 1M (shared by input, thinking, and output) | 64K | Meerkat catalog entry and Gemini default from 0.9.18; stable upstream; paid Gemini API tiers; Meerkat thinking levels `low`/`medium`/`high` (Google defaults to `high`; `xhigh` is not yet supported by Meerkat) |
-    | `gemini-4-hydrogen` | 1M (shared by input, thinking, and output) | 64K | Google's fast Gemini 4 model, in the catalog from 0.9.15; on the free tier and the paid Gemini API tiers; thinking levels `low`/`medium`/`high` (Google's default for it is `high`) |
+    | `gemini-helium` | 1M (shared by input, thinking, and output) | 64K | Opt in to [Gemini Helium](https://aistudio.google.com/docs/models/gemini-helium) on the native Gemini API, free or paid tier. Use [`reasoning_effort`](#reasoning-effort) for `minimal`, `low`, `medium`, `high` (Google's default), or `xhigh`. |
+    | `gemini-4-hydrogen` | 1M (shared by input, thinking, and output) | 64K | Google's fast Gemini 4 model, in the catalog from 0.9.15; on the free tier and the paid Gemini API tiers; thinking levels `low`/`medium`/`high` (Google's default for it is `high`), and from 0.9.23 `xhigh` through [`reasoning_effort`](#reasoning-effort) |
     | `gemini-3.8-flash` | 1M | 64K | Recommended Flash model; also available on the free tier |
     | `gemini-3.7-flash` | 1M | 64K | Deprecated upstream; Google serves it with `gemini-3.8-flash` |
     | `gemini-3.6-flash` | 1M | 64K | Supported previous Flash generation |
@@ -163,7 +210,7 @@ Use `rkat models` for every supported ID and its current limits.
 
     ```toml
     [agent]
-    model = "gemini-4-argon"
+    model = "gemini-4-carbon"
     ```
 
     To keep `gemini-3.8-flash` as the Gemini default, for example on the
@@ -252,24 +299,35 @@ establish `gpt-6-astra` availability on Azure, Copilot, ChatGPT OAuth, or a
 custom endpoint.
 
 Four statements of this section also hold for `gpt-6.2-astra` and
-`gpt-6.2-sol`, in the catalog from 0.9.17; the rest is stated for
-`gpt-6-astra` only:
+`gpt-6.2-sol`, in the catalog from 0.9.17, and for `gpt-6.3-astra`, in the
+catalog from 0.9.23; the rest is stated for `gpt-6-astra` only:
 
 - **Ceilings.** The same 1,050,000-token context, 922,000-token input ceiling
   and 128,000-token output ceiling, with text/image input and text output.
 - **Reasoning efforts.** `low`, `medium`, `high`, `xhigh`, and `max`. `none`
-  is refused before the provider is asked, and OpenAI rejects it for both
-  models.
+  is refused before the provider is asked, and OpenAI rejects it for the two
+  GPT-6.2 models.
 - **No Realtime endpoint.** OpenAI lists the Realtime endpoint as not
-  supported for both, so neither can back `live/*`.
+  supported for all three, so none of them can back `live/*`.
 - **Availability elsewhere.** Direct OpenAI support does not establish their
   availability on Azure, Copilot, ChatGPT OAuth, or a custom endpoint.
+
+For `gpt-6.3-astra`, OpenAI's model page also lists audio input and
+describes persistent reasoning, for which a request leaves the reasoning
+effort out. Meerkat offers neither: the model takes text and image input
+here, and every request states a reasoning effort (`medium` when the caller
+names none). OpenAI names Pro mode and the Ultrafast service tier as
+unsupported for the model. Meerkat sends neither `reasoning.mode` nor
+`service_tier` for it, and a request that names a reasoning mode for it is
+refused before the provider is asked.
 
 See OpenAI's [model contract](https://developers.openai.com/api/docs/models/gpt-6-astra),
 [reasoning and phase guidance](https://developers.openai.com/api/docs/guides/reasoning),
 [misalignment monitoring](https://developers.openai.com/api/docs/guides/safety-checks/misalignment-monitoring),
-and the model pages of [`gpt-6.2-astra`](https://developers.openai.com/api/docs/models/gpt-6.2-astra)
-and [`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol).
+the model pages of [`gpt-6.2-astra`](https://developers.openai.com/api/docs/models/gpt-6.2-astra),
+[`gpt-6.2-sol`](https://developers.openai.com/api/docs/models/gpt-6.2-sol)
+and [`gpt-6.3-astra`](https://developers.openai.com/api/docs/models/gpt-6.3-astra),
+and its [guide to the latest model](https://developers.openai.com/api/docs/guides/latest-model).
 
 ## Environment Credential Precedence
 
@@ -353,16 +411,20 @@ name prefixes.
 All public session-creation surfaces use the same resolver. Inherited bindings
 retain the realm that owns their config.
 
-Rust applications can select only the provider adapters they use:
+Rust applications can select only the provider adapters they use.
+
+If the version shown is not on crates.io yet,
+[choose a published version](/rust/overview#choose-a-published-version)
+for all Meerkat crates and use the examples from that release.
 
 <CodeGroup>
 
 ```toml Anthropic-only feature selection
-meerkat = { version = "=0.9.21", default-features = false, features = ["anthropic", "jsonl-store"] }
+meerkat = { version = "=0.9.41", default-features = false, features = ["anthropic", "jsonl-store"] }
 ```
 
 ```toml All providers
-meerkat = { version = "=0.9.21", features = ["all-providers", "jsonl-store"] }
+meerkat = { version = "=0.9.41", features = ["all-providers", "jsonl-store"] }
 ```
 
 </CodeGroup>
@@ -395,7 +457,7 @@ against the selected model on the route that serves the request, writes the
 provider's own field, and reports what it sent.
 
 ```bash
-rkat run --model gpt-5.5 --reasoning-effort high "Plan the migration"
+rkat run --model gpt-6.3-astra --reasoning-effort high "Plan the migration"
 ```
 
 | Surface | Where |
@@ -457,7 +519,12 @@ exactly one source:
 
 - the model catalog, on routes that forward to the provider's own API and
   validation (the OpenAI, Anthropic and Gemini APIs and the cloud routes that
-  serve them); the levels a model's catalog row lists;
+  serve them). The `gemini-helium` catalog entry applies only to the native
+  Gemini API. The `xhigh` level on `gemini-4-hydrogen` is taken on the
+  Gemini API and on Vertex AI (the Gemini tab of
+  [Provider Parameters](#provider-parameters) says what Google documents
+  for each), and not on the Code Assist backend, whose `supported` is `low`,
+  `medium` and `high`;
 - the account's model list, on GitHub Copilot: the levels the account's list
   states for the model. Meerkat reads the list it already fetched for the
   account and ships no table of its own, so the same model can accept
@@ -607,20 +674,27 @@ it report nothing new.
   a request count.
 
 ```json
-"reasoning_effort": {
-  "requested": "high",
-  "sent": [
-    {
-      "level": "high",
-      "provider": "openai",
-      "model": "gpt-5.5",
-      "route": { "backend": "openai_api", "api": "responses" },
-      "fields": ["reasoning.effort"],
-      "facts": "catalog",
-      "decided_by": "request",
-      "requests": 3
-    }
-  ]
+{
+  "reasoning_effort": {
+    "requested": "high",
+    "sent": [
+      {
+        "level": "high",
+        "provider": "openai",
+        "model": "gpt-6.3-astra",
+        "route": {
+          "backend": "openai_api",
+          "api": "responses"
+        },
+        "fields": [
+          "reasoning.effort"
+        ],
+        "facts": "catalog",
+        "decided_by": "request",
+        "requests": 1
+      }
+    ]
+  }
 }
 ```
 
@@ -641,8 +715,9 @@ params:
 
 ```toml
 [profiles.analyst]
-model = "claude-opus-4-8"
+model = "claude-opus-5-6"
 provider_params = { reasoning_effort = "high" }
+tools = { comms = true }
 ```
 
 A resumed member keeps the level its session recorded, unless
@@ -657,14 +732,16 @@ none.
 A GitHub Copilot device sign-in can come to need renewing (the auth guide's
 [Log in](/guides/auth#log-in) section says when). From then on a person has
 to sign in again, and Meerkat says so in typed data instead of text. A caller
-gets one of two typed answers, and both mean "sign in again". Which one
-depends on whether the request is judged on a client the session already
-has, or has to build a client first.
+gets one of three typed answers, and all three mean "sign in again". Which
+one depends on where the request meets the sign-in: where a level is judged
+on a client the session already has, where a client has to be built first,
+or at the provider request of a turn.
 
 | The request | The answer |
 |---|---|
 | A live session's level is judged (at the start of a run and before each provider request in it) while the account holds no model list and its device sign-in requires a new sign-in. A plain turn of a live session that holds a level is this case. | The level refusal, with its cause: `reason: "supported_levels_unavailable"`, `cause: "new_sign_in_required"`, `retryable: false`. Its text ends "Sign in again before making a new request." |
 | The request has to build a client on that account first: creating a session, a turn that sets or changes the level (or changes the model, the provider or the auth binding), and any turn of a stored session that is not live. | The provider-auth failure, with no level refusal: `cause: "provider_auth"`, `kind: "user_reauth_required"`, the `provider`, and `realm_id` and `binding_id` when the session names a binding. The build fails before a level is judged. A turn that failed for it after its input was stored is answered with the same typed data over JSON-RPC only, to the request that waits on the turn; the turn's stored error, a later read of its receipt, the CLI's failed-turn document and the MCP server's answer of a failed live turn hold the failure's sentence, not the typed data. |
+| A turn of a live session reaches its provider request on that account: the session holds no level, or its level was not refused. | A failed turn whose typed reason names the binding: `kind: "llm_failure"`, `retryable: false`, and `reason` with `reason_type: "auth_reauth_required"`, `binding_key` (the session's binding, as `<realm>/<binding>`) and `message` (the sentence the provider-auth failure has for that binding). |
 | Any other state of the account: its list is only not loaded yet, the account was logged out, or the route uses an operator token (`github_copilot_token`) and not the device sign-in. | No `cause`. A level refused because the list is not loaded keeps the released answer, `retryable: true`. |
 
 The level refusal with its cause:
@@ -699,11 +776,53 @@ The provider-auth failure (read `cause` and `kind`):
 }
 ```
 
+The failed turn's error (read `reason.reason_type`; JSON-RPC and the MCP
+server carry it as `data.error`, REST and the CLI's failure document as
+`details.error`):
+
+```json
+{
+  "kind": "llm_failure",
+  "terminal": true,
+  "outcome": "failed",
+  "detail": "Terminal failure: Failed (LlmFailure): ...",
+  "provider": "openai",
+  "retryable": false,
+  "reason": {
+    "reason_type": "auth_reauth_required",
+    "binding_key": "global/copilot_openai",
+    "message": "provider authentication failed: provider=openai kind=user_reauth_required binding=global/copilot_openai"
+  }
+}
+```
+
 The cause is read from the account's sign-in state as it stands when the
 level is judged. Reading it sends nothing and changes nothing. A turn of a
 live session whose level is not refused, and that reaches its provider
 request on such an account, fails at that request on authentication: a
-failed turn that is not retryable, with no level refusal.
+failed turn that is not retryable, with no level refusal. Its reason is
+`auth_reauth_required` when Meerkat's own record of the sign-in says that a
+new one is required: the record is read once the request has failed on
+authentication, which sends nothing and changes nothing. The reason names
+the session's binding and holds none of the provider's words; those stay in
+`detail`. It is not specific to Copilot: a turn on any sign-in kept in the
+managed store answers it. A credential the provider refuses while that
+record still holds it as usable (a rejected API key, for one) keeps the
+reason `llm_auth_error`, and so does a session whose host keeps no such
+record. A session that runs on a [model fallback](#model-fallback) target
+answers the reason for the target's binding. That holds also for a turn
+that starts on such a target after the target's sign-in was refused: the
+turn sends nothing and answers as a request refused for that cause does, a
+failed turn that is not retryable, with `auth_reauth_required` and the
+target's binding. A target whose credential is due for a refresh, or is
+being refreshed, is admitted, and its turn meets the refresh at the
+request, as a session on its own binding does. A turn is held with the
+reason `model_fallback_resume_held` (`reason: "auth_unavailable"`, with the
+target's `provider` and `model`) only while the host holds no credential
+for the target (a sign-out released it, or none was ever taken). That hold
+ends once a credential is there, or when the session's model is set
+explicitly. The run's failed event is unchanged: it names the failure's
+cause kind, not this reason.
 
 **What to do.** Have a person sign in again. For the device sign-in that is
 `rkat auth login copilot`. Then send the request again. Do not repeat it
@@ -768,8 +887,8 @@ typed `provider_params.provider_tag` envelope for provider-specific fields:
     thinking off on the models that accept it: Claude Opus 4.8, Opus 4.7,
     Sonnet 5, Sonnet 4.6, Sonnet 4.5, Haiku 4.5 and Opus 4.5 at any effort,
     and Claude Opus 5 and Haiku 5.5 at `high` effort or below; Claude
-    Fable 5.2, Fable 5.1, Fable 5, Opus 5.5 and Sonnet 5.5 refuse it. A
-    thinking type or
+    Fable 5.2, Fable 5.1, Fable 5, Opus 5.6, Opus 5.5, Sonnet 5.6 and
+    Sonnet 5.5 refuse it. A thinking type or
     budget (`thinking_budget_tokens`) the model does not accept, `top_k` on a
     model without top-k support, and `between_tools` or a capped `disabled`
     above `high` effort are refused when the agent is built and again before
@@ -782,11 +901,11 @@ typed `provider_params.provider_tag` envelope for provider-specific fields:
     Meerkat sends `xhigh` to Claude either way. Responses, events and stored
     records can carry either spelling, so a client reading them accepts both.
 
-    Claude Fable 5.2, Fable 5.1, Opus 5.5, Sonnet 5.5 and Haiku 5.5 accept a
-    replayed thinking block only while the system prompt, the tools and the
-    earlier messages it was produced under are unchanged, and refuse a
-    request that replays one after a change: Claude Fable 5.2 on every
-    account, the others on accounts created on or after 2026-08-31.
+    Claude Opus 5.6, Sonnet 5.6 and Fable 5.2 check replayed thinking
+    blocks against the original system prompt, tools and earlier messages.
+    A change to any of these can cause a 400 error. Fable 5.1, Opus 5.5,
+    Sonnet 5.5 and Haiku 5.5 apply this check on accounts created on or
+    after 2026-08-31.
     Meerkat changes the tools mid-session as MCP servers connect, so it asks
     Anthropic to drop such blocks instead
     (`thinking.block_binding.prefix_mismatch_behavior: "drop_block"`, with
@@ -909,6 +1028,13 @@ typed `provider_params.provider_tag` envelope for provider-specific fields:
       "Analyze this data"
     ```
 
+    **Choose one thinking control.** On the native Gemini API (`google_genai`),
+    if you set both `thinking_level` and `thinking_budget` in the Gemini
+    `provider_tag`, Meerkat sends only `thinkingLevel` and silently omits
+    `thinkingBudget`. If you set the provider-neutral `reasoning_effort`
+    instead of `thinking_level` and keep the budget, Meerkat rejects the
+    request before sending it (`conflicting_thinking_budget`).
+
     Consult `rkat models` for the selected model's effective parameter schema.
     Neon catalog and thinking-level support below is in Meerkat from 0.9.18.
     The catalog records the thinking levels each model accepts. A level the
@@ -917,20 +1043,63 @@ typed `provider_params.provider_tag` envelope for provider-specific fields:
     `gemini-3.1-pro-preview`, is refused with a typed error before any
     request is sent (when the agent is built, for build parameters). A
     request that names no level carries none, so the model thinks at
-    Google's default for it: `medium` on `gemini-4-carbon` and
-    `gemini-4-argon`, `high` on `gemini-4-hydrogen` and `gemini-4-neon`.
+    Google's default for it: `medium` on `gemini-4-carbon`, `high` on
+    `gemini-4-hydrogen`, `gemini-4-neon` and `gemini-helium`.
+
+    On the native Gemini API (`google_genai`), select `gemini-helium` by
+    its exact ID. Its [five thinking levels](https://aistudio.google.com/docs/thinking?generate-content=true)
+    range from `minimal` through `xhigh`. Use [`reasoning_effort`](#reasoning-effort)
+    to select any of them. The Gemini tag's `thinking_level` stops at `high`.
+    Vertex AI and Code Assist have no catalog levels for Helium. Requests
+    for it on either backend are refused locally. Copilot requires an
+    entry in the account's own model list to use Helium.
 
     Google also documents a fourth level, `xhigh`, for `gemini-4-hydrogen`
     and [Gemini 4 Neon](https://aistudio.google.com/docs/whats-new-gemini-4-neon).
-    Meerkat does not send it: a `reasoning_effort` of `xhigh` on
-    either model is [refused](#reasoning-effort) as `unsupported_level` with
+
+    On `gemini-4-hydrogen`, from 0.9.23, choose it with
+    [`reasoning_effort`](#reasoning-effort): a level of `xhigh` is sent as
+    `thinkingLevel: "xhigh"` on the Gemini API, for which Google's thinking
+    guide lists it, and on Vertex AI (documented for the model on Google
+    Cloud's model page, while the API reference's list of the field's
+    values does not name it; not confirmed by a live request). If Google
+    Cloud does not take the value, it answers the request with an HTTP 400,
+    which ends the turn as a provider error that is not retried:
+    `llm_failure` (`-32010` on JSON-RPC) with the reason
+    `llm_provider_error`, `provider_error_kind` `invalid_request` and
+    Google's message; choosing `high` avoids it. On the Code Assist
+    backend, for which Google publishes no thinking levels, `xhigh` is
+    [refused](#reasoning-effort) as `unsupported_level` with `supported`
+    `low`, `medium` and `high`. On GitHub Copilot it is never sent: the
+    refusal's reason and list come from the account's entry for the model,
+    as for every level on that route (`unsupported_level` with the levels
+    the entry states among `low`, `medium` and `high`;
+    `supported_levels_unknown` or `supported_levels_unavailable` when the
+    entry states none or the account's list is not loaded). A turn
+    reasoning preference of `xhigh` is applied on the same two routes and
+    recorded as not applied elsewhere. A turn that prefers `xhigh` and
+    falls back to `gemini-4-hydrogen` is judged on the target's own route
+    from the retry itself on: on those two routes the retry carries
+    `xhigh`, and the requests that follow on the target, in the same turn
+    and in later ones, are judged the same way. The Gemini
+    `provider_tag` is not the way to choose the level: its `thinking_level`
+    keeps the values `minimal`, `low`, `medium` and `high`, so a request
+    whose tag names `xhigh` is rejected when it is read, and the model's
+    parameter schema lists no `xhigh` for the tag. Releases before 0.9.23
+    refuse the level on this model, so a session or a mob profile that
+    holds it is refused there when it is built or resumed (on Google's own
+    routes as `unsupported_level`); change or clear the level before a
+    rollback.
+
+    On `gemini-4-neon` Meerkat does not send it: a `reasoning_effort` of
+    `xhigh` is [refused](#reasoning-effort) as `unsupported_level` with
     `supported` `low`, `medium` and `high`, wherever a level is checked
     (when the session is created or resumed, on a turn that changes the
     level or the model, and before a provider request), and the Gemini
-    `provider_tag` has no such value, so a request whose tag names it is
-    rejected when it is read. An unsupported turn reasoning preference is
-    instead recorded as not applied, preserving the request's existing level
-    or the provider default; it does not change this strict parameter contract.
+    `provider_tag` has no such value. An unsupported turn reasoning
+    preference is instead recorded as not applied, preserving the request's
+    existing level or the provider default; it does not change this strict
+    parameter contract.
   </Tab>
 </Tabs>
 
@@ -1117,6 +1286,107 @@ Ordinary same-model retry is separate. Genuinely unknown provider failures now
 consume the existing bounded retry budget, while explicit terminal classes
 remain non-retryable.
 
+### What a fallback reports
+
+Each step of a fallback is a typed event of the session (wire shapes in the
+[RPC event reference](/api/rpc#notifications)):
+
+| Event | What it says |
+|-------|--------------|
+| `model_fallback_skipped` | A target of the chain was passed over. `target.identity` names its provider and model, `target.reason` says why (see the reasons below), and `target.context` holds the context estimate when the reason is `context_fit`. |
+| `model_fallback_staged` | A target passed selection. `previous` and `target` name the two models. Nothing has changed yet. |
+| `model_fallback_committed` | The session now runs on `target`. Only this event confirms a switch. |
+| `model_fallback_target_failed` | A model call failed on the fallback target the session runs on. It carries `previous`, `target` and the failure as a typed `error`. |
+
+The first three carry `retry`, the retry the step belongs to
+(`retry.plan.attempt` is the number of the failed attempt).
+
+No model fallback event is emitted for a turn that is refused or held at
+its start on a fallback target (see
+[A Copilot account that needs a new sign-in](#a-copilot-account-that-needs-a-new-sign-in)):
+`model_fallback_target_failed` reports a failed model call, and none was
+made.
+
+The events are the carrier. A caller that reads the session's event stream is
+told which targets were skipped and why; a caller that reads only the turn's
+result is not. A failed turn's error names the failure that ended the retries
+and no skipped target, and a successful turn's result names no fallback.
+
+**Where the events show.** `rkat run -v` and `rkat run --stream` print one
+line for each of the four events (from 0.9.23). `--stream` prints:
+
+```text
+↪ Model fallback skipped: openai:gpt-5.5 (auth_unavailable)
+↪ Model fallback staged: anthropic:claude-opus-4-8 → openai:gpt-5.4
+↪ Model fallback committed: anthropic:claude-opus-4-8 → openai:gpt-5.4
+↪ Model fallback target failed: openai:gpt-5.4: <the failure's message>
+```
+
+`-v` prints the same four lines, each behind two spaces.
+
+The Python and TypeScript SDKs give typed access to the four events (see the
+[Python](/sdks/python/reference#event-compatibility-note) and
+[TypeScript](/sdks/typescript/reference#agentevent-union) references), and so
+do the Meta SDKs. The Console's frame for such an event names the models and
+the skip reason.
+
+**Skip reasons.** `target.reason` is one of eleven values:
+
+| Reason | The target was skipped because |
+|--------|--------------------------------|
+| `provider_boundary` | it is another provider's model and `cross_provider` is off |
+| `auth_unavailable` | no credential can be used for it at that moment |
+| `context_fit` | the request does not fit its context window with `min_context_headroom` to spare, or is over its input limit (`target.context` holds the estimate) |
+| `context_unknown` | the request's size on it could not be estimated |
+| `output_budget` | the request reserves more output than its output limit, or that limit is not known |
+| `tool_parity` | it cannot take a tool the request offers or the native search the request uses (while `require_tool_parity` is on), or it cannot carry the request's structured-output schema |
+| `modality_parity` | the request holds images or video it does not accept |
+| `request_unsupported` | it cannot carry the request as the caller made it: it does not keep a sampling setting or a provider parameter of the request, it cannot place the request's operator instructions, or its own parameters do not resolve |
+| `tool_choice_unsupported` | it cannot honour the request's forced tool choice |
+| `reasoning_effort_unsupported` | its route does not accept the session's `reasoning_effort` level |
+| `admission_unavailable` | the check could not be completed: its profile or its credential authority could not be read, its client gave no size for the request, or the store refused the switch after it was staged |
+
+`auth_unavailable` stands for every credential condition and does not say
+which: no credential is configured or can be resolved for the target, a
+sign-in is missing or has to be made again, a refresh is pending, or the
+credential may not be used at that moment. A required sign-in itself is typed
+where a turn fails or is held for it (see
+[A Copilot account that needs a new sign-in](#a-copilot-account-that-needs-a-new-sign-in)).
+
+**When a skip is reported.** A skip is reported when a failure consults the
+chain, never earlier. A target that the session's build already found
+unusable (another provider's model while `cross_provider` is off, or a target
+without a usable credential) is not reported when the session is built: it is
+reported as `model_fallback_skipped`, with its reason, at the first failure
+that consults the chain, and again at each later one.
+
+**Which failures consult the chain.** Only a failed model call that is
+retried can reach the chain: its failed attempt is the
+`trigger_after_attempts`-th of the call or a later one, the failed call has
+shown no text or reasoning, and its class is in `triggers`:
+
+| Trigger | The failed call | Default |
+|---------|-----------------|---------|
+| `capacity` | a rate limit, or a retryable provider error of kind `server_overloaded` | on |
+| `provider_unavailable` | a retryable provider error of kind `server_error` | on |
+| `transport` | a retryable provider error of kind `connection_reset` | off |
+| `empty_output` | a retryable provider error of kind `incomplete_response` | off |
+
+These never fall back, whatever `triggers` holds:
+
+- An authentication failure and an invalid model. They are not retried, so
+  the chain is never consulted and the turn fails with the failure.
+- A network timeout, the call timeout and a stalled stream. They are retried
+  on the same model.
+- A request that does not fit the model's context.
+- A provider error of any other kind: `invalid_request`,
+  `request_too_large`, `quota_exhausted`, `content_filtered`, `policy_stop`,
+  `stream_parse_error`, `unknown`, and a request the authorization owner
+  refused or could not judge. Where such a failure is retried, it is retried
+  on the same model.
+- A failure of a call that has already shown text or reasoning.
+- A failure that is not a model call's: a tool, a hook or the store.
+
 ## Image Generation
 
 The `generate_image` builtin routes independently of the active chat model:
@@ -1133,9 +1403,13 @@ current REST router does not expose a blob-byte fetch route. See
 
 ## Rust Provider Features
 
+If the version shown is not on crates.io yet,
+[choose a published version](/rust/overview#choose-a-published-version)
+for all Meerkat crates and use the examples from that release.
+
 ```toml
 # Exactly pin the pre-1.0 Meerkat crate family.
-meerkat = { version = "=0.9.21", features = ["sqlite-store", "session-store"] }
+meerkat = { version = "=0.9.41", features = ["sqlite-store", "session-store"] }
 ```
 
 The `meerkat` facade enables `anthropic`, `openai`, and `gemini` by

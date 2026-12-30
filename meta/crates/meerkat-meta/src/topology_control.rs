@@ -21,6 +21,10 @@ use crate::unified_runtime::edge_reconcile::reconcile_edges_over_members;
 use crate::unified_runtime::edge_types::{DesiredPeerEdge, EdgeDiscovery, EdgeMemberView};
 use crate::unified_runtime::types::UnifiedRuntimeReconcileEdgesReport;
 
+mod transaction;
+mod transaction_machine;
+use transaction::{Effect as TxEffect, Journal, Transaction, invalid_transition, terminal};
+pub(crate) use transaction::{EndpointBinding, PairReceipt};
 mod coordinator;
 pub use coordinator::*;
 
@@ -572,6 +576,21 @@ impl TopologyApplyScope {
 enum PendingTopologyPhase {
     Applying,
     RollingBack,
+}
+impl PendingTopologyPhase {
+    fn journal(self) -> Journal {
+        match self {
+            Self::Applying => Journal::Apply,
+            Self::RollingBack => Journal::Undo,
+        }
+    }
+    fn from_effect(effect: TxEffect) -> Result<Self, TopologyControlError> {
+        match effect {
+            TxEffect::JournalThenApply => Ok(Self::Applying),
+            TxEffect::JournalThenUndo => Ok(Self::RollingBack),
+            _ => Err(invalid_transition()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1514,13 +1533,14 @@ impl TopologyController {
         let Some(mut pending) = state.pending.clone() else {
             return Ok(());
         };
-        if pending.phase == PendingTopologyPhase::Applying {
+        let (_, effect) = Transaction::recovery(pending.phase.journal(), false)?;
+        if effect == TxEffect::JournalThenUndo {
             state.additions = pending.rollback_additions.clone();
             state.suppressions = pending.rollback_suppressions.clone();
             state.cross_additions = pending.rollback_cross_additions.clone();
             state.cross_suppressions = pending.rollback_cross_suppressions.clone();
             state.revision = pending.rollback_revision;
-            pending.phase = PendingTopologyPhase::RollingBack;
+            pending.phase = PendingTopologyPhase::from_effect(effect)?;
             pending.target_revision = pending.rollback_revision;
             state.pending = Some(pending);
             self.persist_candidate(&state)?;
@@ -1537,7 +1557,12 @@ impl TopologyController {
         let Some(mut pending) = state.pending.take() else {
             return Ok(());
         };
-        if !reconcile_complete {
+        let (mut owner, effect) = Transaction::recovery(pending.phase.journal(), false)?;
+        if effect != TxEffect::Undo {
+            return Err(invalid_transition());
+        }
+        let settled = owner.reconciled(reconcile_complete)?;
+        if settled == TxEffect::KeepPending {
             pending.recovery_attempts = pending.recovery_attempts.saturating_add(1);
             pending.last_recovery_error =
                 Some("topology recovery reconciliation was incomplete".to_string());
@@ -1558,7 +1583,7 @@ impl TopologyController {
             *self.inner.state.write().await = state;
             return Ok(());
         }
-        let status = TopologyOperationStatus::RolledBack;
+        let status = terminal(settled)?;
         let receipt = terminal_receipt_from_pending(&pending, status, None);
         if let Some(record) = state.operation_records.iter_mut().find(|record| {
             (!pending.audit_record_id.is_empty() && record.record_id == pending.audit_record_id)
@@ -1634,8 +1659,13 @@ fn persist_state(path: &Path, state: &TopologyIntentState) -> Result<(), Topolog
         .map_err(|error| TopologyControlError::Persistence(error.to_string()))?;
     file.sync_all()
         .map_err(|error| TopologyControlError::Persistence(error.to_string()))?;
+    drop(file);
     std::fs::rename(&temp, path)
         .map_err(|error| TopologyControlError::Persistence(error.to_string()))?;
+    // Windows cannot open a directory as a regular file to sync its entries.
+    // As in the first-boot manifest, the file sync and rename above are required
+    // everywhere. Unix also persists the directory entry explicitly.
+    #[cfg(unix)]
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1872,26 +1902,36 @@ impl TopologyRuntimeHandle {
                 .collect(),
             ..Default::default()
         };
-        if let Err(error) = context
+        let refused_unwires = match context
             .runtime
             .reconcile_managed_peer_edges_admitted(&desired_edges)
             .await
         {
-            for edge in &desired_edges {
-                if let Ok(logical) =
-                    DesiredPeerEdge::new(edge.a().to_string(), edge.b().to_string())
-                {
-                    report.failures.push(
-                        crate::unified_runtime::edge_types::EdgeReconcileFailure {
-                            edge: logical,
-                            operation: "reconcile".to_string(),
-                            error: error.to_string(),
-                        },
-                    );
+            Ok(refused) => refused,
+            Err(error) => {
+                // A reconcile that failed while the topology names no edge
+                // has no edge to file its failure under: the failure is the
+                // reconcile's own entry, so the report does not read
+                // complete.
+                if desired_edges.is_empty() {
+                    return identity_reconcile_failure("reconcile", error.to_string());
                 }
+                for edge in &desired_edges {
+                    if let Ok(logical) =
+                        DesiredPeerEdge::new(edge.a().to_string(), edge.b().to_string())
+                    {
+                        report.failures.push(
+                            crate::unified_runtime::edge_types::EdgeReconcileFailure {
+                                edge: logical,
+                                operation: "reconcile".to_string(),
+                                error: error.to_string(),
+                            },
+                        );
+                    }
+                }
+                return report;
             }
-            return report;
-        }
+        };
         let actual_after = match context.runtime.logical_peer_edges().await {
             Ok(edges) => edges
                 .iter()
@@ -1949,7 +1989,22 @@ impl TopologyRuntimeHandle {
                 managed.clone()
             }
         };
+        // An unwire Core refused is that edge's own failure: the edge stays
+        // wired, so it is listed neither as unwired nor as waiting for a
+        // member, and no other edge carries its failure.
+        let refused_edges = refused_unwires
+            .iter()
+            .map(|refused| (refused.a.clone(), refused.b.clone()))
+            .collect::<BTreeSet<_>>();
+        let refused = |a: &crate::identity_first::AgentIdentity,
+                       b: &crate::identity_first::AgentIdentity| {
+            refused_edges.contains(&(a.clone(), b.clone()))
+                || refused_edges.contains(&(b.clone(), a.clone()))
+        };
         for (a, b) in reconciled_away.difference(&desired) {
+            if refused(a, b) {
+                continue;
+            }
             let logical = match DesiredPeerEdge::new(a.to_string(), b.to_string()) {
                 Ok(edge) => edge,
                 Err(_) => continue,
@@ -1960,6 +2015,11 @@ impl TopologyRuntimeHandle {
                 report.unwired_edges.push(logical);
             }
         }
+        report.failures.extend(
+            refused_unwires.iter().filter_map(
+                crate::identity_first::runtime::RefusedPeerUnwire::as_reconcile_failure,
+            ),
+        );
         if !pending_recovery_edges.is_empty() {
             let recovery_complete = match context
                 .runtime
@@ -1973,6 +2033,11 @@ impl TopologyRuntimeHandle {
             };
             if !recovery_complete {
                 for (a, b) in &pending_recovery_edges {
+                    // An edge whose unwire Core refused is listed as that
+                    // failure, not as waiting for a member.
+                    if refused(a, b) {
+                        continue;
+                    }
                     let Ok(logical) = DesiredPeerEdge::new(a.to_string(), b.to_string()) else {
                         continue;
                     };
@@ -2605,12 +2670,13 @@ impl TopologyRuntimeHandle {
             .iter()
             .any(|operation| operation.requires_physical_change);
         let changed = intent_changed || physical_expected;
-        if !changed {
+        let (mut transaction, initial) = Transaction::plan(false, changed)?;
+        if initial == TxEffect::NoChange {
             let receipt = TopologyOperationReceipt {
                 operation_id,
                 idempotency_key: request.idempotency_key,
                 actor,
-                status: TopologyOperationStatus::Noop,
+                status: terminal(initial)?,
                 base_revision: current.revision,
                 revision: current.revision,
                 created_at: chrono::Utc::now().to_rfc3339(),
@@ -2662,7 +2728,7 @@ impl TopologyRuntimeHandle {
             created_at: chrono::Utc::now().to_rfc3339(),
             reason: request.reason.clone(),
             operations: request.operations.clone(),
-            phase: PendingTopologyPhase::Applying,
+            phase: PendingTopologyPhase::from_effect(initial)?,
             rollback_additions: current.additions.clone(),
             rollback_suppressions: current.suppressions.clone(),
             rollback_cross_additions: current.cross_additions.clone(),
@@ -2774,14 +2840,16 @@ impl TopologyRuntimeHandle {
             }
         }
 
-        if let Some(error) = failed {
+        let applied = transaction.local_result(failed.is_none())?;
+        if applied == TxEffect::JournalThenUndo {
+            let error = failed.ok_or_else(invalid_transition)?;
             // Persist the pre-operation intent and a rolling-back journal
             // before issuing inverse physical operations. A crash now causes
             // restart reconciliation to finish the rollback, not resurrect
             // the failed requested topology.
             let mut rollback_state = current.clone();
             let mut rollback_pending = pending;
-            rollback_pending.phase = PendingTopologyPhase::RollingBack;
+            rollback_pending.phase = PendingTopologyPhase::from_effect(applied)?;
             rollback_pending.target_revision = current.revision;
             rollback_state.pending = Some(rollback_pending.clone());
             if let Some(record) = rollback_state
@@ -2816,7 +2884,8 @@ impl TopologyRuntimeHandle {
                     }
                 }
             }
-            if !rollback_failures.is_empty() {
+            let rollback = transaction.reconciled(rollback_failures.is_empty())?;
+            if rollback == TxEffect::KeepPending {
                 if let Some(pending) = rollback_state.pending.as_mut() {
                     pending.recovery_attempts = pending.recovery_attempts.saturating_add(1);
                     pending.last_recovery_error =
@@ -2844,7 +2913,7 @@ impl TopologyRuntimeHandle {
                 operation_id,
                 idempotency_key: request.idempotency_key,
                 actor,
-                status: TopologyOperationStatus::RolledBack,
+                status: terminal(rollback)?,
                 base_revision: current.revision,
                 revision: current.revision,
                 created_at: rollback_pending.created_at,
@@ -2882,7 +2951,7 @@ impl TopologyRuntimeHandle {
             operation_id,
             idempotency_key: request.idempotency_key,
             actor,
-            status: TopologyOperationStatus::Applied,
+            status: terminal(applied)?,
             base_revision: current.revision,
             revision: next.revision,
             created_at: pending.created_at,
@@ -3955,6 +4024,11 @@ mod tests {
         wakes: AtomicUsize,
         /// The identities whose seat Core refuses ([`Self::refuse_seat_of`]).
         refused_seats: std::sync::Mutex<BTreeSet<AgentIdentity>>,
+        /// Whether Core refuses every unwire ([`Self::refuse_unwires`]).
+        unwires_refused: std::sync::atomic::AtomicBool,
+        /// The identities whose row in the mob's identity store does not
+        /// read ([`Self::row_does_not_read`]).
+        unreadable_rows: std::sync::Mutex<BTreeSet<AgentIdentity>>,
         core: crate::identity_first::core_test_members::CoreTestMembers,
     }
 
@@ -3983,12 +4057,29 @@ mod tests {
                 unwire_calls: AtomicUsize::new(0),
                 wakes: AtomicUsize::new(0),
                 refused_seats: std::sync::Mutex::new(BTreeSet::new()),
+                unwires_refused: std::sync::atomic::AtomicBool::new(false),
+                unreadable_rows: std::sync::Mutex::new(BTreeSet::new()),
                 core: crate::identity_first::core_test_members::CoreTestMembers::default(),
             }
         }
 
         async fn wires(&self) -> BTreeSet<(AgentRuntimeId, AgentRuntimeId)> {
             self.wires.lock().await.clone()
+        }
+
+        /// From now on, Core refuses every unwire (`refused`), or takes it
+        /// again.
+        fn refuse_unwires(&self, refused: bool) {
+            self.unwires_refused.store(refused, Ordering::SeqCst);
+        }
+
+        /// From now on, `identity`'s row in the mob's identity store does
+        /// not read.
+        fn row_does_not_read(&self, identity: &AgentIdentity) {
+            self.unreadable_rows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(identity.clone());
         }
 
         /// From now on, Core refuses `identity`'s seat, typed, and holds no
@@ -4240,11 +4331,29 @@ mod tests {
             b: &AgentRuntimeId,
         ) -> Result<(), BridgeError> {
             self.unwire_calls.fetch_add(1, Ordering::SeqCst);
+            if self.unwires_refused.load(Ordering::SeqCst) {
+                return Err(BridgeError::Mob("the unwire is refused".to_string()));
+            }
             self.wires
                 .lock()
                 .await
                 .remove(&canonical_runtime_edge(a.clone(), b.clone()));
             Ok(())
+        }
+
+        async fn owned_peers(
+            &self,
+            identity: &AgentIdentity,
+        ) -> Result<BTreeSet<AgentIdentity>, BridgeError> {
+            if self
+                .unreadable_rows
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(identity)
+            {
+                return Err(BridgeError::Mob("the row does not read".to_string()));
+            }
+            Ok(BTreeSet::new())
         }
 
         async fn apply_declared_roster(
@@ -4813,6 +4922,14 @@ mod tests {
             state.pending = Some(unscoped_pending("earlier-op", &reserved));
             controller.persist_candidate(&state).expect("persist");
         }
+        assert!(
+            controller.finalize_recovered_pending(true).await.is_err(),
+            "an applying journal cannot report a rollback"
+        );
+        controller
+            .prepare_pending_recovery()
+            .await
+            .expect("record compensation");
         controller
             .finalize_recovered_pending(true)
             .await
@@ -4848,6 +4965,14 @@ mod tests {
             state.pending = Some(unscoped_pending("pending-op", "pending-key"));
             controller.persist_candidate(&state).expect("persist");
         }
+        assert!(
+            controller.finalize_recovered_pending(true).await.is_err(),
+            "an applying journal cannot report a rollback"
+        );
+        controller
+            .prepare_pending_recovery()
+            .await
+            .expect("record compensation");
         controller
             .finalize_recovered_pending(true)
             .await
@@ -5408,6 +5533,233 @@ mod tests {
         assert_eq!(bridge.wire_calls.load(Ordering::SeqCst), 0);
         assert_eq!(bridge.unwire_calls.load(Ordering::SeqCst), 1);
         assert_eq!(bridge.wakes.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    /// Three identities the lazy roster pass seated, over a controller with
+    /// no interrupted operation and a host with no topology provider: the
+    /// reconcile takes its edges from the runtime's desired edges.
+    struct ReportScene {
+        controller: TopologyController,
+        bridge: Arc<RecoveryBridge>,
+        runtime: Arc<IdentityRuntime>,
+        context: IdentityFirstRuntimeContext,
+        a: AgentIdentity,
+        b: AgentIdentity,
+        c: AgentIdentity,
+    }
+
+    async fn report_scene(directory: &Path) -> Result<ReportScene, Box<dyn std::error::Error>> {
+        let a = AgentIdentity::parse("domain:report-a")?;
+        let b = AgentIdentity::parse("domain:report-b")?;
+        let c = AgentIdentity::parse("domain:report-c")?;
+        let controller = TopologyController::load_or_default(
+            TopologyControlPolicy::default(),
+            directory.join("topology.json"),
+        )?;
+        let store = Arc::new(LocalContinuityStore::in_memory()?);
+        let leases = Arc::new(LocalLeaseProvider::new());
+        let mut seated = Vec::new();
+        for identity in [&a, &b, &c] {
+            seated.push((
+                identity.clone(),
+                AgentRuntimeId::parse(&format!("rt:{}:0", identity.as_str()))?,
+            ));
+        }
+        seed_recovery_continuity(store.as_ref(), leases.as_ref(), &seated).await?;
+        let bridge = Arc::new(RecoveryBridge::new(Vec::new()));
+        let runtime = Arc::new(IdentityRuntime::new(IdentityRuntimeConfig {
+            continuity_store: store,
+            lease_provider: leases,
+            runtime_instance_id: "report-runtime".to_string(),
+            has_runtime_store: true,
+            durability_policy: DurabilityPolicy::SyncWriteThrough,
+            bridge: Some(bridge.clone()),
+            default_timeout: None,
+        }));
+        let roster = vec![
+            recovery_spec(a.clone()),
+            recovery_spec(b.clone()),
+            recovery_spec(c.clone()),
+        ];
+        crate::identity_first::lazy_register_flow(runtime.as_ref(), &roster, None).await?;
+        runtime.set_topology_controller(controller.clone());
+        let context = IdentityFirstRuntimeContext::new_with_lazy_materialization(
+            runtime.clone(),
+            Arc::new(RecoveryRoster(roster)),
+            None,
+            None,
+            None,
+            true,
+        );
+        Ok(ReportScene {
+            controller,
+            bridge,
+            runtime,
+            context,
+            a,
+            b,
+            c,
+        })
+    }
+
+    /// An unwire Core refuses is the refused edge's own failure: the report
+    /// names that edge with the operation `unwire` and does not read
+    /// complete, the edge the topology still names is kept and carries no
+    /// failure, and the refused edge stays wired until a later reconcile
+    /// takes it away.
+    #[tokio::test]
+    async fn a_refused_unwire_is_reported_on_its_own_edge() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = tempfile::tempdir()?;
+        let scene = report_scene(temp.path()).await?;
+        let kept = crate::identity_first::ManagedPeerEdge::new(scene.b.clone(), scene.c.clone())?;
+        let withdrawn =
+            crate::identity_first::ManagedPeerEdge::new(scene.a.clone(), scene.b.clone())?;
+        let kept_edge = DesiredPeerEdge::new(scene.b.to_string(), scene.c.to_string())?;
+        let withdrawn_edge = DesiredPeerEdge::new(scene.a.to_string(), scene.b.to_string())?;
+
+        // The topology names both edges, and the reconcile wires them.
+        scene
+            .runtime
+            .set_desired_peer_edges(vec![withdrawn, kept.clone()])
+            .await;
+        let wired = recover_pending(&scene.controller, &scene.context).await?;
+        assert!(wired.is_complete(), "{wired:?}");
+        assert_eq!(scene.bridge.wires().await.len(), 2, "{wired:?}");
+
+        // It names one of them no longer, and Core refuses that unwire.
+        scene.runtime.set_desired_peer_edges(vec![kept]).await;
+        scene.bridge.refuse_unwires(true);
+        let refused = recover_pending(&scene.controller, &scene.context).await?;
+        assert_eq!(refused.failures.len(), 1, "{refused:?}");
+        assert_eq!(refused.failures[0].edge, withdrawn_edge, "{refused:?}");
+        assert_eq!(refused.failures[0].operation, "unwire", "{refused:?}");
+        assert!(
+            refused.failures[0].error.contains("the unwire is refused"),
+            "{refused:?}"
+        );
+        assert!(!refused.is_complete(), "{refused:?}");
+        assert_eq!(refused.retained_edges, vec![kept_edge], "{refused:?}");
+        assert!(refused.unwired_edges.is_empty(), "{refused:?}");
+        assert!(refused.skipped_missing_members.is_empty(), "{refused:?}");
+        assert_eq!(scene.bridge.wires().await.len(), 2, "both edges stay wired");
+
+        // Core takes the unwire again: the next reconcile takes the edge
+        // away.
+        scene.bridge.refuse_unwires(false);
+        let settled = recover_pending(&scene.controller, &scene.context).await?;
+        assert!(settled.is_complete(), "{settled:?}");
+        assert_eq!(settled.unwired_edges, vec![withdrawn_edge], "{settled:?}");
+        assert_eq!(scene.bridge.wires().await.len(), 1, "{settled:?}");
+        Ok(())
+    }
+
+    /// A reconcile that failed is not answered as a complete report when
+    /// the topology names no edge: the failure is the reconcile's own entry.
+    #[tokio::test]
+    async fn a_failed_reconcile_with_no_edge_named_does_not_read_complete()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let scene = report_scene(temp.path()).await?;
+        let edge = crate::identity_first::ManagedPeerEdge::new(scene.a.clone(), scene.b.clone())?;
+        scene.runtime.set_desired_peer_edges(vec![edge]).await;
+        let wired = recover_pending(&scene.controller, &scene.context).await?;
+        assert!(wired.is_complete(), "{wired:?}");
+
+        // The topology names no edge any more, and the row that says whose
+        // the withdrawn edge is does not read: the reconcile fails before it
+        // unwires anything.
+        scene.runtime.set_desired_peer_edges(Vec::new()).await;
+        scene.bridge.row_does_not_read(&scene.a);
+        let failed = recover_pending(&scene.controller, &scene.context).await?;
+        assert!(!failed.is_complete(), "{failed:?}");
+        assert_eq!(failed.failures.len(), 1, "{failed:?}");
+        assert_eq!(failed.failures[0].operation, "reconcile", "{failed:?}");
+        assert!(
+            failed.failures[0].error.contains("the row does not read"),
+            "{failed:?}"
+        );
+        assert_eq!(scene.bridge.unwire_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(scene.bridge.wires().await.len(), 1, "the edge stays wired");
+        Ok(())
+    }
+
+    /// An interrupted connect is rolled back by unwiring its edge. When Core
+    /// refuses that unwire, the reconcile reports it on the edge and does
+    /// not read complete, so the operation stays pending and the edge stays
+    /// wired; the pass after Core takes the unwire rolls the operation back
+    /// and settles it.
+    #[tokio::test]
+    async fn a_refused_unwire_leaves_an_interrupted_connect_pending()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let a = AgentIdentity::parse("domain:recovery-a")?;
+        let b = AgentIdentity::parse("domain:recovery-b")?;
+        let runtime_a = AgentRuntimeId::parse("rt:domain:recovery-a:0")?;
+        let runtime_b = AgentRuntimeId::parse("rt:domain:recovery-b:0")?;
+        let controller = restarted_pending_controller(
+            &temp.path().join("topology.json"),
+            "recovery-mob",
+            TopologyAction::Connect,
+            &a,
+            &b,
+        )
+        .await?;
+        let store = Arc::new(LocalContinuityStore::in_memory()?);
+        let leases = Arc::new(LocalLeaseProvider::new());
+        seed_recovery_continuity(
+            store.as_ref(),
+            leases.as_ref(),
+            &[
+                (a.clone(), runtime_a.clone()),
+                (b.clone(), runtime_b.clone()),
+            ],
+        )
+        .await?;
+        // The interrupted connect had wired its edge.
+        let bridge = Arc::new(RecoveryBridge::new(vec![(runtime_a, runtime_b)]));
+        let runtime = Arc::new(IdentityRuntime::new(IdentityRuntimeConfig {
+            continuity_store: store,
+            lease_provider: leases,
+            runtime_instance_id: "refused-rollback-runtime".to_string(),
+            has_runtime_store: true,
+            durability_policy: DurabilityPolicy::SyncWriteThrough,
+            bridge: Some(bridge.clone()),
+            default_timeout: None,
+        }));
+        let roster = vec![recovery_spec(a.clone()), recovery_spec(b.clone())];
+        crate::identity_first::lazy_register_flow(runtime.as_ref(), &roster, None).await?;
+        runtime.set_topology_controller(controller.clone());
+        let context = IdentityFirstRuntimeContext::new_with_lazy_materialization(
+            runtime.clone(),
+            Arc::new(RecoveryRoster(roster)),
+            None,
+            None,
+            None,
+            true,
+        );
+        let edge = DesiredPeerEdge::new(a.to_string(), b.to_string())?;
+
+        bridge.refuse_unwires(true);
+        let refused = recover_pending(&controller, &context).await?;
+        assert!(!refused.is_complete(), "{refused:?}");
+        assert_eq!(refused.failures.len(), 1, "{refused:?}");
+        assert_eq!(refused.failures[0].edge, edge, "{refused:?}");
+        assert_eq!(refused.failures[0].operation, "unwire", "{refused:?}");
+        assert!(refused.unwired_edges.is_empty(), "{refused:?}");
+        assert!(refused.skipped_missing_members.is_empty(), "{refused:?}");
+        assert!(
+            controller.has_pending().await,
+            "the operation stays pending"
+        );
+        assert_eq!(bridge.wires().await.len(), 1, "the edge stays wired");
+
+        bridge.refuse_unwires(false);
+        let settled = recover_pending(&controller, &context).await?;
+        assert!(settled.is_complete(), "{settled:?}");
+        assert!(!controller.has_pending().await, "the operation is settled");
+        assert!(bridge.wires().await.is_empty(), "the edge is unwired");
         Ok(())
     }
 

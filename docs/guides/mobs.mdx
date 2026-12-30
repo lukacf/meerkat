@@ -18,6 +18,10 @@ explicit `mob_*` tools, SDK `Mob` classes, `mob/*` RPC methods, public MCP mob
 tools, and mobpack deployment all route through the mob system.
 </Note>
 
+**Examples** · In Rust, wire a [coding team](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/017-mob-coding-swarm-rs), a [research team](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/018-mob-research-team-rs) or a
+[staged pipeline](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/019-mob-pipeline-rs). To package a team without running it, try
+[release triage in the CLI](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/028-mobpack-release-triage-sh).
+
 ## Choose A Path
 
 | Need | Use |
@@ -27,11 +31,73 @@ tools, and mobpack deployment all route through the mob system.
 | An app or service orchestrating members directly | host APIs: JSON-RPC `mob/*`, public MCP `meerkat_mob_*`, Python `Mob`, TypeScript `Mob` |
 | A browser-deployed team | Web SDK `@rkat/web` with `MeerkatRuntime.createMob`, or `rkat mob web build` from a mobpack |
 | A repeatable workflow across members | mob flows |
+| Design and deploy a team in a browser | [Deploy locally with Forge](#deploy-locally-with-forge) |
+| Run a reviewed Forge design on another computer | [Hand off a Forge team](#hand-off-a-forge-team) with `meerkat-colony` |
 | A signed, portable team definition | mobpack |
 
 `rkat run` keeps its sessions in memory, so the members of a team an agent
 creates there end with that run's process. A team that must outlive the
 process belongs on a host that keeps sessions.
+
+## Deploy locally with Forge
+
+For Ubuntu 24.04 on x86-64 or macOS 15 on Apple silicon, follow the
+[Forge quickstart](/meta/forge/quickstart#run-a-local-colony) to download
+Connect and Forge together, verify the files and install the shortcut.
+
+To build from source instead, set `VERSION=0.9.31` and follow the
+[Forge source setup](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md)
+on a private Linux or macOS desktop. Keep the checkout and Forge home in
+place. Reinstall the shortcut after changing the checkout. For 0.9.28,
+use the [terminal walkthrough](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
+
+1. Launch **Meerkat Forge** and review the Guide’s plan. Configure model
+   access for the team separately from the Guide.
+2. Select **Connect services or manage colony**, then **Review team and
+   services**. Check the recipient and scope of each required read. Optional
+   sources need a separate grant after deployment.
+3. Choose **Deploy** to start the team in the background. Wait for confirmation
+   before choosing **Open in Meta Console**. Closing the tab does not stop the
+   team. Reopen the launcher and use **My deployments** to manage it.
+
+In **Manage colony**, check whether the running deployment lets you
+[add a read without stopping](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md#add-a-read-without-stopping).
+If the option is missing, review the stop and restart plan. Adding a source
+and granting a member access are separate decisions.
+
+## Hand off a Forge team
+
+Use `meerkat-colony` to run a reviewed team JSON file on a private computer.
+Forge can be closed. The export describes the team, not the destination’s
+model credentials or permission to read its data.
+
+Local teams use fixed workflows. Pass results between steps with `depends_on`.
+Members can ask for data in their replies, but cannot message peers or open
+interactive questions. For a recurring task, supply a reviewed source for
+any history it needs.
+
+**Choose an installation.** Set `VERSION=0.9.31` and follow the [source setup](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/COLONY.md)
+on Linux or macOS. Use a clean Git checkout of `v0.9.31`, not a source ZIP.
+To run an existing export, build the standalone commands without starting Forge.
+For a prebuilt installation, [download Connect and Forge 0.9.31](https://github.com/lukacf/meerkat/releases/tag/colony-v0.9.31)
+and [verify the files](https://github.com/lukacf/meerkat/blob/v0.9.31/meta/installer/release/colony/README.md#verify-and-unpack).
+The [standalone Forge ZIPs](/meta/forge/quickstart#choose-a-standalone-zip)
+are a different distribution.
+
+1. **Review the export.** Check the roster, prompts, models, workflow transfers
+   and requested tools. Save the JSON and keep the **Project and SHA-256**
+   line separately so the destination operator can verify the exact file.
+2. **Open it on the destination.** Configure the team’s models locally. Follow
+   [Open a team from Forge](https://github.com/lukacf/meerkat/blob/v0.9.31/connect/crates/meerkat-connect/examples/portable_team/README.md#open-a-team-from-forge)
+   to open the file and enter the review line. For each required read, supply
+   only the excerpt or route the member needs. Check the member, resource and
+   scope before approving the team. Read results may reach the model and stay
+   in history.
+3. **Review later requests separately.** A member asking for a missing read
+   does not gain access. Inspect `/reads`, finish outstanding turns and
+   [review the proposed change](https://github.com/lukacf/meerkat/blob/v0.9.31/connect/crates/meerkat-connect/examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it).
+   Applying this terminal update restarts the team. Check `/reads` again
+   because row numbers can change. Grant the member access separately before testing the read.
 
 ## Mental Model
 
@@ -112,7 +178,13 @@ helper: the cleanup can still be under way when the call answers
 (`end_pending`), and it can have failed. When the call is dropped (the
 calling turn is interrupted, so the caller is gone), the cleanup goes ahead
 without it, and no typed error is sent: nobody is left to receive one, and
-the host's log says how the cleanup went. A tool call the helper makes is
+the host's log says how the cleanup went. A helper whose turn completed is
+answered as a result whatever its retirement then does: when the retirement
+is still under way at the moment the call has to answer, the result carries
+`helper: "end_pending"` and says how to look at the helper. After an
+`end_pending` answer, a result or an error, the caller gets no later notice
+of the helper's end: the helper only stops being named in its peers listing.
+A tool call the helper makes is
 bounded by what
 the call still waits, less room for the helper to report, so a helper's slow
 tool times out inside the helper and the helper reports it; a `delegate` the
@@ -186,7 +258,7 @@ load. To find those mobs, a destroy of a mob that has members makes one
 read-only open of the store of each mob of the host that is not loaded.
 
 <Warning>
-Known issue, noted 2026-11-13: in releases up to and including 0.9.14 (the first affected release differs by case: see the release page for the range of each), a turn that cannot be started can permanently destroy the mobs its session owns. See
+Fixed in 0.9.15; upgrading does not restore lost mobs. In releases up to and including 0.9.14 (the first affected release differs by case: see the release page for the range of each), a turn that cannot be started can permanently destroy the mobs its session owns. See
 the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14)
 for the affected releases, the cases and what to do.
 </Warning>
@@ -397,9 +469,12 @@ Unlike `read_only`, a deny list works by name, so denied tools are hidden from
 the member's tool catalog (the tool list sent to the model) on every build, a
 resume included. A call to a denied name is still refused with an ordinary
 `access_denied` tool error, and a spawn cannot widen the list. An unknown name,
-such as a typo, fails the member's build with `DeclaredToolUnknown`, unless the
-profile declares an MCP server that maps no `tool_names` or opts into a bundle
-the build withholds; then the name is checked only at call time.
+such as a typo, fails the member's build with `DeclaredToolUnknown`, unless one
+of three things holds: the profile declares an MCP server that maps no
+`tool_names`; the member's grant gate (`tools.grant_gated`, in the next
+section) names an MCP server the build does not configure, or sets
+`unconfigured_mcp_servers = true`; or the profile opts into a bundle the build
+withholds. Then every unknown name is checked only at call time.
 
 `shell = true` turns on the whole shell family, the script monitor
 `monitor_start` included. A profile that wants `shell` and its three job tools
@@ -422,6 +497,178 @@ The host's
 own monitor route is not bound by the deny; the `monitor_start` entry of the
 built-in tools reference says what it does. A deny that names `shell` closes
 `monitor_start` with it.
+
+### Tool discovery per profile
+
+Some tool sources let their tools wait behind the
+[deferred tool catalog](/reference/builtin-tools#deferred-tool-catalog-control-plane): an
+MCP server's tools, and a host's own tools that it declares as deferrable. A
+member with enough of them is sent the tools that never wait and the two
+catalog tools, `tool_catalog_search` and `tool_catalog_load`; its model finds
+and loads the rest when it needs them. The `tools.discovery` sub-table of a
+profile is the profile's word on that, for every member of that profile:
+
+```toml
+[profiles.worker.tools]
+comms = true
+mcp = ["orders"]
+
+[profiles.worker.tools.discovery]
+mode = "deferred"
+inline = ["orders_lookup"]
+```
+
+A `worker` is sent `orders_lookup` with every request, and the other tools of
+the `orders` server wait behind the catalog.
+
+| Key | Value | What it says |
+|-----|-------|--------------|
+| `mode` | absent | Nothing: the member's tools are offered as they were before the key existed. |
+| `mode` | `"inline"` | Nothing waits. Every tool the member may use is sent with every request and no catalog tool is mounted, whatever the member's tool sources are. |
+| `mode` | `"deferred"` | The profile asks for the deferred catalog. The next paragraph says what that changes. |
+| `inline` | tool names | The named tools are sent with every request, by the name the model is offered them under. The rest of the tools that may wait are left to the catalog. |
+
+For locally hosted mob members, `mode = "deferred"` lets eligible MCP and
+host tools wait behind the catalog when every composed source reports an
+exact catalog; permitted mob and comms tools stay inline. Without that mode,
+members that mount mob tools keep their previous offering. Meta announcement
+and remote/upcall tool compositions remain unsupported for deferred discovery.
+
+When WorkGraph is enabled and its governance tools are permitted and unpinned, `mode = "deferred"` with an exact composed catalog also defers `workgraph_attention_reassign` and `workgraph_policy_escalate` and mounts `tool_catalog_search` and `tool_catalog_load` even without MCP or host tools; calls to those governance tools are refused until they are loaded, while the other permitted mob and comms tools remain inline. For one tool call and preparation of the next request, excluding construction and first-request listing, the stock-factory control measured 60 source reads by default and 66 with deferred discovery when WorkGraph was enabled (+6, 10% higher); with WorkGraph disabled both modes used 54 reads at composition depth zero, and deferred depths 0-6 used `[54, 60, 66, 72, 78, 84, 90]`, with one dispatch in every case, so opting in does not promise a read-cost improvement.
+
+The local operator receives the role-resolved typed choice when its member's
+tools are composed; a custom host hook that rewrites the choice afterward
+does not recompose it. The final factory still honors `mode = "inline"` and
+sends every permitted tool with every request.
+
+- **Pinned names.** A name that no tool of the member carries pins nothing
+  and is not an error, because an MCP server's tools are known only once the
+  server has connected. A tool that never waits is inline already, so a pin
+  of it changes nothing. Under `mode = "inline"` the pinned names add
+  nothing.
+- **What is left behind the catalog.** The tools a profile does not pin
+  wait by the catalog's own rule: it defers when two or more tools could
+  wait, or when what could wait amounts to 160 bytes or more of name,
+  description and schema. A profile that pins all but one very small tool
+  therefore has that tool sent with every request as well. When a profile
+  pins every tool that could wait, nothing waits. A member whose tools are
+  all known at its build is then sent no catalog tool; a member with an MCP
+  server keeps the two catalog tools, because the server can still bring a
+  tool the profile does not name.
+- **No access is granted.** The sub-table decides how a tool is offered and
+  nothing about who may use it. `deny`, a tool grant gate and a spawn's tool
+  policy apply exactly as without it: a tool they keep from the member is in
+  no request under any mode, a search does not answer it and a load of it is
+  refused. `read_only` applies as without it too: the member's tools stay
+  listed, and a call of a tool that is not read-only is refused.
+- **A held approval.** In a member whose build has a tool policy (a deny
+  list, `read_only`, a spawn's tool policy or an application's tool policy),
+  a dispatch admission or a tool grant gate, how a tool is offered is part
+  of what the tool declares. Pinning a tool, or setting `mode = "inline"`,
+  changes that tool's declaration digest there, and an approval that is
+  held for a call of it while the member is built again under the changed
+  sub-table is withdrawn and asked again. In a build without those, the
+  tool declares what it declared.
+- **A server that is still connecting.** Under `mode = "inline"` the member
+  is told that a server is connecting by the notices a member without the
+  sub-table is given, in the same words, no catalog tool is mounted
+  meanwhile, and the server's tools are in the request that follows its
+  connection. A pinned tool of such a server is sent from the request that
+  follows the connection too; until then the member has the two catalog
+  tools and no tool of the server.
+- **A wrong value.** A `mode` other than the two words refuses the
+  definition. An unknown key of the sub-table is reported as an ignored key
+  when the definition is TOML, like an unknown key of `tools`; a definition
+  or a profile given as JSON ignores it without a report.
+- **Whose it is, and when it is read.** The choice is the profile's as the
+  mob definition holds it. Every build of a member, a resume included, reads
+  the sub-table of the member's profile in the definition as it stands then,
+  whatever profile the member itself was built from: a member spawned with a
+  profile of its own, a member whose build recorded a profile for it, and
+  the member of an adopted identity all follow the table of the profile they
+  were spawned under, as they follow its deny list. A change of that table
+  reaches a member at its next build. Only a member whose profile is no
+  longer in the definition (or names a realm profile that is gone, or that
+  no store is there to read) keeps what the profile it was built from says.
+  A profile without the sub-table is stored as it was, without the key.
+- **Forked tool selections.** Children made by `fork_off`, `fork_member`, or a
+  local council do not inherit the source's loaded deferred tools; a child must
+  call `tool_catalog_load` before using them.
+- **Turning it on for a stored mob.** The sub-table is part of the mob
+  definition, so adding or changing it is a definition change like any
+  other. A Meta gateway refuses a launch whose declared definition differs
+  from the stored one until the host declares the update
+  (`declare_spec_update`), as it does for a changed deny list. A member
+  whose process starts again is built under the new sub-table and keeps a
+  tool it had loaded from the catalog. One limit of 0.9.22, lifted in the
+  release after it: a member that had loaded a tool and is built again in
+  the same process, on a runtime registration that outlived its session's
+  task, under `mode = "inline"` or a pin of that tool is refused that
+  build, with the catalog's refusal, until the process is restarted; a cold
+  start builds it. Only recovery paths leave such a registration (a session
+  task that ended by a fault, a failed hot-swap rollback, a restore over a
+  registration without an owner). From the release after 0.9.22 that build
+  is not refused, and the member keeps the tool it had loaded. One limit
+  and three refusals stay after it. A tool a member loaded stays bound to
+  the source it was loaded from for the session's life: a same-name tool of
+  another source that waits behind the catalog is not offered to that
+  member, and a `tool_catalog_load` of it is refused with
+  `held_by_another_source` (on 0.9.22 that load failed the member's run).
+  At a cold start such a member is not built at all, as before: a member
+  whose loaded tool is now carried by another source that waits cannot be
+  built at a cold start until the first source carries the name again or
+  that tool is inline, pinned or gone. A registration kept after its
+  session's task ended by a fault inside a turn that carried an allow list
+  of tools still holds that list: a build whose tools lack one of its names
+  is refused until the process is restarted or a build mounts every tool of
+  the list. And a member whose session holds an applied deny list that
+  names a tool of one source is refused at a build in which another source
+  carries that name, on a kept registration and at a cold start, as before.
+- **Who carries the key.** It is a host's declaration. These carry it:
+  - a mob definition written as TOML and handed to a Meta gateway at its
+    start;
+  - a mobpack's `definition.json` (the CLI deploys mobpacks): it carries
+    what its author wrote, and whoever installs the pack reads it;
+  - a profile stored with `mob/profile/create` or `mob/profile/update`, and
+    a tooling source that names a realm profile carries what the host
+    stored;
+  - a definition a Rust host builds, and the definition JSON handed to the
+    browser runtime's `mob_create` (a host's call, not a model's).
+- **Who cannot write it.** No agent can. The profile an agent hands to the
+  mob tools refuses the key as an unknown field, and so do the MCP mob
+  tools, a definition sent as an object to `mob/create` and a profile handed
+  to `mob/spawn`. An adaptive layer decision whose inline profile carries
+  the sub-table is refused with the key named, while a profile template of
+  the host keeps its sub-table.
+- **Where it is lost.** The wire view of a profile does not show the
+  sub-table (a limit of this release), so a client that reads a realm
+  profile with `mob/profile/get` and writes back what it read stores the
+  profile without the choice. An agent's `mob_profile_update` replaces the
+  stored profile with the one the agent wrote, so it removes a choice the
+  host stored, as it removes the host's servers and bundles. The Console's
+  pack editor shows no control for the sub-table and carries it unshown, so
+  a pack that states it keeps it through an export or a deploy; a draft the
+  Console makes from a running mob's flow or profile does not carry it. In
+  0.9.22 a member placed on another host is built without the choice,
+  because that host's definition is made from the portable form of the
+  profile, which does not carry the key.
+- **Realtime sessions.** A realtime session is offered the tools the member's
+  text turns have made visible. A tool that waits is not among them, and
+  asking for it from the realtime session does not make it callable there:
+  the load waits for the member's next text turn. A profile whose members
+  hold realtime sessions can set `mode = "inline"`, or pin the tools those
+  sessions must call. A tool that is kept in the request this way counts
+  for a live bridge's admission like any other tool the member is offered:
+  where the member's catalog is exact, the bridge admits the member only
+  when each of them has a Fast-only execution contract, under
+  `mode = "inline"` as under a pin of the tool.
+- **An earlier release.** A release that does not know the key reports
+  `tools.discovery` as an unknown key when it parses a TOML definition and
+  offers the member its tools as a member of a profile without the sub-table.
+  Nothing is opened or closed by that. A `mode` word that a later release
+  adds is another matter: 0.9.22 refuses a definition that uses it, so a
+  definition stored with such a word cannot be read by 0.9.22 until the
+  word is taken out.
 
 ### Granting tools to a member at run time
 
@@ -631,6 +878,15 @@ the evidence it rests on:
 - Not verified: state written with the key by this version, read by a
   released 0.9.18 runtime.
 
+### Work orders for placed members
+
+`tools.placed_work_orders = true` gives the members of the profile that are
+placed on another host the four work order tools of a placed member. It is
+off when the key is omitted, changes nothing for a member on the controlling
+host, and needs the member host's own choice as well:
+[Work order tools for a placed member](#work-order-tools-for-a-placed-member)
+has the whole of it.
+
 ### Profile model and provider fields
 
 Beyond `model`, a profile can pin provider identity and per-member behavior:
@@ -803,8 +1059,9 @@ and send your findings to the lead with send_message when you are done.
 A profile whose skills resolve to no text falls back to the host's configured
 default prompt, which is Meerkat's generic "You are an autonomous agent..."
 unless the realm config overrides it; either way it knows nothing about the
-mob or the member's role. The mob comms and WorkGraph operating skills are
-preloaded separately and survive any prompt override, so a role prompt does not
+mob or the member's role. The mob comms skill and the operating skill of the
+tools the member holds (WorkGraph or tasks) are preloaded separately and
+survive any prompt override, so a role prompt does not
 have to repeat them.
 
 <Note>
@@ -1038,7 +1295,15 @@ message text can still use the runtime context placeholders described below.
     ```
 
     <Warning>
-    Known issue, noted 2026-11-14: the proxy that ships with `@rkat/web` 0.4.1 through 0.9.14 (`npx @rkat/web proxy`) is not an authenticated proxy. It does not check who calls it, and it listens on every network interface of the machine although it prints `localhost`. See the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14) for who needs to act and what to do.
+    **The Web SDK proxy does not authenticate callers.** Origin checks are not
+    a login. A local process can call the proxy without an `Origin` header and
+    use the provider credentials it holds. Keep it on a trusted machine and
+    require authentication before exposing it to a network.
+
+    From 0.9.15, `npx @rkat/web proxy` listens on `127.0.0.1` by default.
+    In 0.4.1 through 0.9.14 it listened on every interface even though it
+    printed `localhost`. See the
+    [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14).
     </Warning>
   </Tab>
   <Tab title="CLI">
@@ -1058,6 +1323,7 @@ Spawn defaults matter:
 | `launch_mode` | fresh member |
 | `tool_access_policy` | inherit |
 | `auto_wire_parent` | `false`; when `true`, a spawn made from a member's own turn into its own mob (the agent tool `mob_spawn_member`, or the member tools `spawn_member` and `spawn_many_members`) wires the new member to that member, and any other spawn wires nothing |
+| `kickoff_notices` | `wired_peers`: each phase of the member's kickoff is told to its wired peers, and each notice costs the receiving peer a turn. `off` tells them nothing and changes nothing else: the first message is recorded and run once as before, and the member's own status holds the kickoff's phase (see [Spawning a member whose kickoff tells no peer](/guides/comms#spawning-a-member-whose-kickoff-tells-no-peer)). A host's spawn states it; no agent-facing tool does |
 | `definition_wiring` (Rust `SpawnMemberSpec` only) | `Applies`: the definition's wiring rules (`auto_wire_orchestrator`, `role_wiring`) wire the member. `DefinitionWiring::Exempt` seats it with no edge those rules declare, and no member spawned, seated or rotated later is wired to it by them (see [Wire Peers](#wire-peers)); it is also outside the definition's role-wide flow steps, which only role targets naming it reach, and a durable fork of it is seated exempt too |
 | `entry_custody` (Rust `SpawnMemberSpec` only) | `false`: the member is a worker. `true` (`with_entry_custody(true)`) seats the member of an identity entry through a spawn or a dormant seat: a host's own durable identity, which no worker reconcile spawns or retires (`reconcile` and `ensure_member` refuse a spec with entry custody), no spawn without entry custody takes, and neither the agent lane nor the agent mob tools act on (see [Identity entries](/reference/mob-architecture#identity-entries)) |
 
@@ -2056,6 +2322,12 @@ Nested output lookups also depend on the producer step's `output_format`:
 | Format omitted, `expected_schema_ref` present | `json` |
 | Both omitted | `text` |
 
+A `json` output in which an object uses a key that begins with
+`$serde_json::private::`, a namespace the JSON layer keeps for itself, or
+whose arrays and objects nest more than 96 deep, is the step's
+malformed-output fault, as output that is no JSON is: the step fails closed
+and the run record keeps nothing of that output as a value.
+
 An explicit format always wins over the schema-aware default. A profile's
 `output_schema` constrains the member's structured response; it does not
 override a flow step's `text` mode. Asking a text-mode producer to return JSON
@@ -2544,7 +2816,7 @@ whose idle unload is admitted and not answered yet is answered from its
 record as well: its store is not opened and the read does not wait for the
 unload.
 
-**If a hosted mob create fails.** On main after 0.9.21, check the error
+**If a hosted mob create fails.** In 0.9.22, check the error
 before retrying. In 0.9.21, a hosted create could leave a mob in storage
 if it failed after writing the creation record.
 
@@ -4034,6 +4306,92 @@ rkat --realm team-alpha mob bind-host release-triage \
 rkat --realm team-alpha mob hosts release-triage --json
 ```
 
+The address of a starting member host refuses connections until the host is ready; its descriptor is written before that, so an immediate bind can return `HostUnreachable` (`host_unavailable`): nothing was sent, and the bind can be retried once the host listens.
+
+If `bind-host` cannot connect to the descriptor's address (nothing listens
+there, the host does not answer within the send's wait, or the address has no
+port), nothing was sent to the host. The command fails with `host_unavailable`,
+naming the host and the address, the mob keeps running, and `mob hosts` lists
+the host as `requested`. The send's wait is 30 seconds: a mob's bridge to its
+hosts always uses the default `ack_timeout_secs`. Repeat the bind once the host
+answers, or clear the entry with `rkat mob revoke-host`. A host that has no
+member of this mob placed on it can also be bound straight away with a
+descriptor that carries its right address. A host that was revoked while
+members were still placed on it is different: the bind after the revoke keeps
+its address until it commits or `revoke-host` is run for the host, so repeat
+the bind at that address, or run `revoke-host` before binding at another. The
+`requested` entry of a refused bind is not kept across a restart of the
+controlling process.
+
+`revoke-host` of a bound host that is down fails the same way: nothing was
+sent, the host stays bound and the mob keeps running. The revoke is not undone,
+though. It stays started, and until it has gone through the mob treats the host
+as being revoked: `bind-host` for that host is refused, a supervisor rotation
+and a destroy, reset or complete of the mob are refused as unfinished, and
+live-channel operations for the members placed on that host are refused. Run
+`revoke-host` again once the host answers at its address. If the controlling
+process restarts first, it takes the revoke up again by itself and retries it
+until it goes through, pausing longer between tries (up to one minute) while
+the host stays unreachable. No command gives a started revoke up.
+
+That retry waits only for a host whose address takes no connection. A host
+that takes the connection and does not answer leaves the revoke's outcome
+unknown, and the mob's actor stops, at a start as for a caller: about 30
+seconds after each start of the controlling process, for as long as the host
+hangs. The way out is one act: end the hung host process. Its address then
+refuses connections, so the next start of the controlling process runs the mob
+with the host still bound and takes the revoke up again. That start finishes
+the revoke by itself once a host process answers at the address again.
+
+A revoke does not unseat the members placed on the host. Its report lists them
+under `released_members`, and each keeps its seat and reads active until it is
+retired, whether the mob keeps running, is stopped and resumed, or its
+controlling process restarts. Work sent to such a member is refused at once,
+and a retire of it (`mob/retire`) goes through without its host.
+
+A mob that is stopped or completed keeps its bound hosts. `revoke-host` works
+on a stopped mob as on a running one: the host is revoked and the mob stays
+stopped. A controlling process that restarts with a revoke still started
+finishes it while the mob is stopped, before anyone resumes the mob. A
+completed mob takes no `revoke-host`: the command is refused (`invalid state
+transition: Completed -> Running`) before anything is recorded or sent, and the
+host stays bound. Free its host by destroying the mob, or by resetting the mob
+and running `revoke-host` then. A destroy of a stopped or of a completed mob
+revokes its bound hosts first.
+
+The same holds for every command a mob sends to a member host or to an
+external member: one whose send made no connection is reported as not sent. A
+spawn of an external member at such an address fails with the transport error
+and can be made again, and a destroy of a mob with a bound host that is down
+answers incomplete, naming the host's refused revoke, and goes through once the
+host answers.
+
+A mob that is not running takes no new bind. `bind-host` of a host the mob has
+not bound is refused (`invalid state transition: Stopped -> Running`, or
+`Completed -> Running`) before anything of the bind is recorded or sent, and
+the descriptor's token stays unused. Resume a stopped mob, or reset a completed
+one, and bind then. A bind asked while a stop is still waiting for a member's
+turn is refused the same way and reads `invalid state transition: Running ->
+Running`: the stop has closed the mob to new work although it still runs. The
+mob is stopped once that wait ends, so resume it and bind then. Repeating the
+bind of a host that is already bound is answered on a stopped mob as on a
+running one, with one exception: a bound host that now declares another
+capability record than the recorded one is refused, because a mob takes a bound
+host's new record only while it runs.
+
+A first bind that the host refuses changes nothing either: the descriptor's
+token is not the host's current one, or the host is already bound for this
+mob's id by another supervisor. The command fails with the host's rejection,
+the mob keeps running and the host stays `requested`. Clear the entry with
+`rkat mob revoke-host` and bind again once the cause is gone.
+
+A bind or a revoke that the host's address took and that got no usable answer
+is different: the host may have applied it, so its outcome is uncertain. The
+mob's actor then stops and the mob's commands are refused until the process is
+restarted and the same command is sent again; the host answers it from what it
+recorded, and that settles it. The error's data says so: `kind` is
+`mob_host_command_outcome_uncertain` and `actor_stopped` is `true`.
+
 Mixed local/placed edges also need a reverse lane on the controlling process,
 so member hosts can deliver to members that remain local. Configure this in
 the controlling realm's effective configuration:
@@ -4072,12 +4430,60 @@ The bind report's host id is the `placement` value for `mob/spawn` and
 }
 ```
 
+A placed member keeps its operations (its provisioning and the outcome of each
+of its turns) with one session of the controlling host, the mob's owner bridge
+session, and a placement is admitted only while the mob has one. A mob created
+for a session has that session. A mob its host created has none until the host
+binds one. `mob/bind_host` and `rkat mob bind-host` do that before the bind,
+with a session the host mints: no agent holds it, so it makes nobody the mob's
+owner. A Rust host that binds through `MobHandle::bind_host` calls
+`MobHandle::ensure_owner_bridge_session` first. A mob that has an owner keeps
+it.
+
+Not every host places a member. A placement is admitted only in a mob whose
+members carry nothing a member host cannot build (see
+[Placed-member portability](#placed-member-portability)). The stock JSON-RPC
+server and the CLI give every mob they build a tools provider of their own,
+and a member built on another host cannot carry such tools. Through them the
+bind goes through and a `mob/spawn` with a `placement` is refused: error code
+`-32602`, with the cause, `NonPortableMobDefaultExternalTools`, in the
+message. Nothing is built on the member host and the mob seats nobody. A host
+that embeds the Rust library and gives its mobs no tools of its own places
+members.
+
 Placement does not transfer mob authority to the member host. The controlling
 host remains the sole owner of roster, topology, placement, route obligations,
 grants, merged observation, and teardown. The member host owns realm-local
-execution, session history, credentials, compaction, and memory. A remote
-member therefore uses its host's realm even when the controller has a realm
-with the same name.
+execution, session history, credentials, compaction, memory and blobs. A
+remote member therefore uses its host's realm even when the controller has a
+realm with the same name.
+
+A placed member is meant to differ from a local one as little as it can. In
+this release it differs in the following, beyond the refusals listed under
+[Placed-member portability](#placed-member-portability). These are limits of
+this release, not the design.
+
+- **A status read does not read its session.** `mob/member_status` answers
+  `output_preview` null and `tokens_used` 0 for a placed member, and no
+  `preview_unavailable` says that they were not read: for such a member the
+  two mean "not read here", not a member that has said nothing. The status
+  carries no `progress` and no `resolved_capabilities`, and
+  `peer_connectivity` is not applicable. What it does carry is where the
+  member runs and whether its host answers: `placement`,
+  `control_reachability`, `comms_reachability`, `last_seen_ms` and
+  `freshness_reason`. The member's token usage is in its events.
+- **Hooks are not carried.** The portable spec has no hook, so the
+  controlling realm's hooks do not run for a placed member.
+- **Its schedules are its member host's.** Its schedule tools write the
+  schedule store of that host's realm, and that host fires them. The
+  controlling realm does not hold them, and nothing carries a schedule from
+  one realm to the other.
+- **Approvals do not cross hosts.** A governed input to a placed member is
+  refused (`UnsupportedForMode`), and the member host forwards no approval
+  to the controlling host.
+- **The host's run-start reads leave it out.** `members_holding_run_starts`,
+  `member_holds_run_starts` and `members_with_pending_resumed_runs` never
+  list a placed member: its session lives on its host.
 
 From 0.9.15: do not use a reasoning effort level on a placed member if you
 may ever go back to 0.9.14. While the member's host runs 0.9.14, the
@@ -4122,6 +4528,13 @@ A placed member's mob operator tools (`spawn_member`, `list_members`,
 admits each one against the operator authority it recorded when it compiled
 the member. A session build hook on the member host does not change that
 authority.
+
+The operator tools are all a placed member gets of the mob tools. On the
+member host this repository ships, the agent-facing mob tools (`delegate`,
+`fork_off`, `council`, `mob_create`, `mob_spawn_member` and the rest of that
+surface) are not mounted for it, though its profile sets `tools.mob` as a
+local member's does. Nothing refuses the placement for it: the member is
+built without them.
 
 A placed member whose profile enables mob tools and that has no ceiling keeps
 manage scope over its mob, including the privileged spawn arguments: it can
@@ -4198,21 +4611,31 @@ Placement is also mutually exclusive with an explicit `backend` or
 `RuntimeBinding`: one member has one execution transport story.
 
 WorkGraph commitments and stores stay on the controller, so a profile that
-requests WorkGraph tools cannot be placed remotely. Schedule tools are
+requests WorkGraph tools cannot be placed remotely. Four work order tools can
+be given to a placed member all the same, where both hosts choose it: see
+[Work order tools for a placed member](#work-order-tools-for-a-placed-member).
+Schedule tools are
 portable. Memory and declarative MCP servers can be portable, but only when
 the bound host advertises the required capability and the MCP declaration does
 not carry secret environment or header values. The same admission ladder
 fails closed when the host lacks required autonomous-member, durable-session,
 tracked-cancel, protocol-v4, memory-store, or MCP capability.
 
+No capability stands for shell, schedule, image generation or web search. A
+host declares none of them and the admission checks none, so a profile that
+sets them is placed whatever its host can do with them: what the member then
+has of them is what that host's own configuration and credentials give.
+Nothing refuses the placement for it. Check the member host before you place
+such a profile.
+
 Operator surface boundaries are intentional:
 
 | Surface | Multi-host contract |
 | --- | --- |
 | Trusted in-process Rust host | Full `MobHandle` authority when supplied the required principal, including `hard_cancel_member`; one-shot role migration remains a spawn-spec-only contract |
-| JSON-RPC and Python/TypeScript SDKs | Full placement, host, grant, observation, `mob/hard_cancel_member`, and live families |
+| JSON-RPC and Python/TypeScript SDKs | Host, grant, observation, `mob/hard_cancel_member`, and live families; a placement request is carried, and the stock server refuses it for its mobs' own tools (see "Not every host places a member" above) |
 | REST and public MCP | Remote-transparent ordinary operations plus read-only hosts, route installs, and member history; no host/grant/live/hard-cancel administration |
-| CLI | Host bind/revoke/list, grant management, observation, and live verbs; `force-cancel` is cooperative and distinct from RPC/SDK hard cancel |
+| CLI | Host bind/revoke/list, grant management, observation, and live verbs; `force-cancel` is cooperative and distinct from RPC/SDK hard cancel; places no member (see "Not every host places a member" above) |
 | Agent tools | May request a bound placement during delegate/spawn; cannot bind hosts, administer grants, inspect operator state, control live channels, or hard-cancel |
 | Web/WASM | Single-host only; non-local placement fails through the typed capability boundary |
 
@@ -4243,6 +4666,163 @@ scopes. Stock v1 RPC, REST, stdio, MCP, and CLI entrypoints mint the owning
 console principal; manage narrower delegated principals with `rkat mob grant`,
 `rkat mob revoke-grant`, and `rkat mob grants`. Scope denials and
 host/cursor/fence failures are typed consistently across console surfaces.
+
+### Work order tools for a placed member
+
+A work graph stays with the controlling host, so a placed member has no
+WorkGraph service and its profile cannot ask for the WorkGraph tools. Four
+work order tools can reach it all the same, so that a member on another host
+can be offered work by a colleague and answer the offer as itself:
+
+| Tool | What the member does with it |
+| --- | --- |
+| `workgraph_order_pending` | Lists the orders that wait for its answer |
+| `workgraph_order_get` | Reads one of its orders whole |
+| `workgraph_order_accept` | Accepts an offer made to it |
+| `workgraph_order_decline` | Declines one, with its reason |
+
+Both hosts choose it, and a deployment that chooses nothing behaves as before:
+
+- The controlling host's side names the profiles whose placed members get the
+  tools. The mob's definition makes the choice with a key in the profile's
+  tool table:
+
+  ```toml
+  [profiles.worker.tools]
+  comms = true
+  placed_work_orders = true
+  ```
+
+  The key is the role's. Each placed spawn reads it from the role's profile:
+  an inline profile as the definition the mob was created or resumed with
+  states it, a realm profile the role names as the realm holds it at that
+  spawn. It is stored with the definition, or with the realm profile, so a
+  resumed mob has it. A spawn's
+  own profile is not asked: it can switch the tools neither on nor off, and
+  no member states the key. On the
+  wire it is the member `placed_work_orders` of a profile's tool config,
+  left out when it is false, so a definition that does not state it is the
+  definition earlier releases took. It changes nothing for a member on the
+  controlling host, whose WorkGraph tools are the `workgraph` key, and a
+  profile that sets `workgraph` is still refused on a placement. The key
+  acts where a host places members; which hosts do is said above, under
+  "Not every host places a member": through the stock JSON-RPC server and
+  the CLI it is taken and stored and has nothing to act on. A Rust host
+  can make the same choice on its builder,
+  `MobBuilder::with_placed_member_work_order_tools(["worker"])`, and the two
+  add up: a placed member is given the tools when either names its profile.
+  The builder's choice is kept nowhere else, so a host that resumes the mob
+  makes it again. A member of a named profile that is spawned with a
+  placement is compiled with the tools, and the mob gives it a seat, so a
+  colleague's offer to it is admitted as an offer to a local member is. The
+  spec of a member whose profile is not named is, byte for byte, the spec
+  earlier releases compile, and such a member has no seat: an offer to it is
+  refused `authority_not_live`. What a member already placed was given is on
+  its spawn's record and stays with it until it is spawned again. The mob
+  needs a WorkGraph service
+  (`MobBuilder::with_workgraph_service`), as a local member with the
+  WorkGraph tools does: without one the placed spawn of a member of a named
+  profile is refused before anything is sent to its host, with the build
+  error a local member's build ends with when no namespace grant is issued
+  for its WorkGraph tools (`WorkGraph tools enabled without a host-issued
+  namespace grant`).
+- The member host states that it serves the tools: it is started with member
+  work orders declared, `rkat mob host --member-work-orders`, or in a Rust
+  host `MobHostActorOptions::with_member_work_orders(true)` passed to
+  `spawn_mob_host_actor_with_options` (`spawn_mob_host_actor` declares
+  nothing). The one option does both things: the host states the
+  capability in its bind, rebind and status answers, and it builds the
+  members that were given the tools with them. A bind the host has already
+  taken is answered again from the record it stored then, so a host that
+  was started with or without the option after its bind shows that at the
+  next status poll of the running mob. The controlling host refuses
+  to place a member of a named profile on a host that did not state it,
+  before anything is sent to that host
+  (`MobError::MemberWorkOrdersNotDeclared`, naming the host), and a member
+  host that does not serve the tools refuses to build or revive a member
+  that was given them (`unsupported`, naming the member): a member is never
+  built without the tools its spawn recorded. A member host that is
+  restarted without the choice still starts; that one member is reported
+  unhealthy and its other members are revived. Started again with the
+  choice, the host revives that member too.
+
+The member host mounts the four tools as forwarding tools. Each call travels
+to the controlling host as one typed request, signed with the member's own
+key, on the lane a placed member's operator tools already use. The
+controlling host admits it as that member (its key, its current generation
+and its host's binding are judged by the mob's machine on every request),
+requires that the member's placed spawn recorded the tools, binds the mob's
+WorkGraph service to that member in its seat, and runs the order tool's own
+handler. What follows from it:
+
+- **Who acts is never an argument.** A request carries the order id, the
+  version the member read, the member's key for the input, a decline's reason
+  and a page of the pending list. It has no member for a realm, a namespace,
+  a party or a seat, and a call that states one is refused as an invalid
+  argument before anything is sent. The acceptor recorded on the order is
+  the member that signed the request, in the seat the mob placed it in.
+- **The tools are the local tools with three arguments less.** `realm_id`,
+  `namespace` and `answer` are not offered: the order is always in the mob's
+  own scope, a write answers its receipt and the pending list its short
+  rows. The names and the other arguments are the local ones.
+- **A placed member is not given the work order guidance text.** It has the
+  four tools' descriptions. The `work-orders` guidance is matched to a build
+  that composes the eight tools it names, and a placed member composes
+  four, so its host adds no such text. A host that wants the protocol in a
+  placed member's context puts it into the profile's instructions.
+- **An accept or a decline is made once, by the order's own key.**
+  `input_key` is the member's key for one input. A repeat with the same key,
+  whether the same call delivered twice or the member asking again after a
+  lost reply, is answered the first receipt with `outcome: "replayed"` and
+  writes nothing. A work order request takes no row of the member operator
+  request ledger and counts against none of its limits: the four requests
+  have no quota of their own, and what bounds them is the order service (a
+  page of the pending list holds at most 1,000 orders, 100 when no limit is
+  given; a write is made once per input key). The key is recorded for the
+  member in its seat, so a retry after the member was spawned again (a new
+  generation) is another caller's key: it is judged as a new input, on the
+  order's state and version, and is refused with nothing written.
+- **When the controlling host cannot be reached,** the call ends as the
+  tool's typed timeout after its budget (two attempts within 90 seconds). The
+  member does not learn from it whether an accept arrived; asking again with
+  the same `input_key` reads the answer.
+- **What is refused, with nothing written.** A request of a member whose
+  placed spawn did not record the tools (`unsupported`, naming the member),
+  every request once the member's host is revoked, a request under a
+  generation that is not the member's current one, and a request signed by a
+  key that is not that member's. An order offered to another member answers
+  `order_not_found`, exactly as an order that does not exist. The WorkGraph
+  item tools and the other order tools (`workgraph_order_offer`, `withdraw`,
+  `close`, `sever` and `list`) have no request on this lane.
+- **Mixed versions.** A member host of an earlier release never states the
+  capability, so no member of a named profile is placed on it. A controlling
+  host of an earlier release names no profile and gives no member the tools;
+  it does not know the four requests, and one that reaches it is answered
+  `unsupported`, with nothing run.
+- **Before a host of either side goes back to an earlier release,** retire
+  the placed members that were given the tools, while their host can be
+  reached. Each host keeps such a member's spec in the member's stored
+  spawn record, and an earlier release refuses a spec that states the
+  tools: a member host whose store holds such a record does not start, and
+  a controlling host does not resume that mob. The retirement removes the
+  record on both hosts. A member host of an earlier release that holds no
+  such record starts; it cannot decode a command that carries such a spec
+  and answers it `unsupported`. The host's own declaration is recorded
+  apart from the members and has steps of its own before a rollback: see
+  `--member-work-orders` in the [CLI reference](/cli/commands).
+- **A member host keeps the option while it holds such a member.** Retire a
+  member that was given the tools before its host is started without the
+  option for good. The controlling host keeps the host's declaration as it
+  was recorded: while the host no longer states it, every status poll of
+  that host records a capability violation that names `member_work_orders`,
+  the hosts list shows the host `unreachable` with the reason
+  `host_capability_contract_violation` (a bind or a supervisor rotation is
+  refused for the same reason, see `--member-work-orders` in the
+  [CLI reference](/cli/commands)), and the retire still works. A revival of
+  that member is refused by its host. The refusal breaks that member alone:
+  it reads `broken` with the refusal as its error, it is not tried again,
+  and the mob runs on. Retire it, and spawn it again once its host states
+  the option.
 
 ## External Members
 

@@ -34,6 +34,7 @@ An order is about one of two things:
 | Have a member offer, accept, decline or close | Yes, by the member itself, with its own work order tools (see [What a member does](#what-a-member-does)). No gateway method speaks for a member |
 | End an accepted order whose holder is gone | Yes: `meta/workgraph/orders/sever`, for an order you offered. An operator (the host on the stdio gateway; a Console caller with `runtime.admin`) ends one of any two parties |
 | Read one order, your orders, what waits for you | Yes: `meta/workgraph/orders/get`, `list` and `pending` |
+| List every order of a mob, as an operator of the host | Yes: `meta/workgraph/orders/list` with `all: true`, for the host on the stdio gateway and a Console caller with `runtime.admin` (see [End an order whose holder is gone](#end-an-order-whose-holder-is-gone)) |
 | Follow the orders between two mobs you may view, without being a party of them | Yes: `meta/workgraph/orders/pairs` lists the rows, and `orders/list` and `orders/get` with the row's id read what was sent under it (see [Follow the orders between two mobs](#follow-the-orders-between-two-mobs)) |
 | Declare which members send work to another mob and which member takes it, and see how each stands | Yes: `meta/workgraph/exchanges/apply` (stdio gateway only) and `exchanges/get`. The gateway's `work_order_exchange_toml` option carries the declaration at launch |
 | Keep orders across a restart | Yes, on a gateway with `persistent_state`: orders are kept in the WorkGraph's own file. Without it they end with the process |
@@ -41,8 +42,17 @@ An order is about one of two things:
 
 The Console entries above are its RPC (`POST /console/rpc`). The bundled
 Console also has a Work orders panel, beside WorkGraph: it is shown where
-the gateway serves work orders to you, lists what waits for you and what you
-offered, and offers the writes you may make. The Work orders panel shows and
+the gateway serves work orders to you, and lists the orders the gateway
+shows you in one list, with one order in a detail view beside it: who
+offered it and who took it, how it stands, its result and its history. The
+list is your own orders, the offers that wait for your answer first; an
+operator of the host is also listed every other order of the team. The
+detail view offers what you may do to an order: accept or decline an offer
+made to you, take back an offer you made, close what you accepted, end an
+order whose holder is gone. The panel has no form to offer work: a member
+offers with its own tool, and a client of the gateway offers with
+`meta/workgraph/orders/offer`. The
+[Console guide](/guides/console#work-orders) describes the panel. It shows and
 acts on the orders of the team that is chosen in it: the gateway's own team,
 or a hosted team. It is not offered on a Console shared over
 several team runtimes, whose aggregator does not serve work orders. In Work
@@ -80,8 +90,9 @@ came in:
 You only ever see orders you are a party of. An order between two other
 parties answers exactly as an order that does not exist. Of the steps made
 on an order you can read, you get the request key of your own steps only.
-There are two exceptions: an operator ending an order whose holder is gone
-(see [End an order whose holder is gone](#end-an-order-whose-holder-is-gone)),
+There are two exceptions: an operator of the host, who reads every order of
+a mob and ends one whose holder is gone (see
+[End an order whose holder is gone](#end-an-order-whose-holder-is-gone)),
 and a caller that follows the orders between two mobs it may view (see
 [Follow the orders between two mobs](#follow-the-orders-between-two-mobs)).
 
@@ -98,6 +109,51 @@ acts as itself, in the seat it holds: no tool argument names who is acting,
 and what is refused, and why, is the same as on this page. Core's
 [work order tools](https://docs.rkat.ai/reference/workgraph-reference#work-order-tools)
 reference has their arguments.
+
+**Choose a member of your own mob.**
+
+The `member_id` and `identity` forms of `workgraph_order_offer` require
+0.9.26 or later. In 0.9.25, use the full `local` key. For member ID
+`intake` in mob `ops`, set `acceptor` to
+`{"kind":"local","key":{"kind":"agent","id":"mob/ops/agent/intake"}}`.
+The older `member` form belongs to Meta RPC, not to the agent tool.
+
+For `assign` and `transfer`, pass
+the recipient in `acceptor` to `workgraph_order_offer`. If the agent’s
+`identity_list` tool shows the durable `name` as `ops:reviewer`, offer
+a check like this.
+
+```json
+{
+  "kind": "assign",
+  "acceptor": {"kind": "identity", "identity": "ops:reviewer"},
+  "subject": {"proposed": {"title": "Check the March invoices"}},
+  "input_key": "march-invoices-1"
+}
+```
+
+If you have the agent’s native `list_members` tool, you can instead copy
+the exact `agent_identity` into
+`{"kind":"member_id","member_id":"mk--ops_creviewer"}`. The public
+`meta/list_members` RPC uses the same field name for a decoded alias.
+Do not copy that alias into `member_id`.
+
+Core uses the caller’s mob and reads `member_id` literally. It encodes
+`identity` once, even when the durable name starts with `mk--`. Choose the
+form by where you got the value. One member’s name can match another’s ID.
+
+A role, profile, communications `peer_id` or display slug cannot select
+the recipient. The tool grants no additional roster access. These forms
+apply only to offers. List filters still use the recorded designation.
+You can also use an explicit `local` owner key or a declared `counterpart`
+for [new work in another mob](#orders-between-two-mobs).
+
+If the member tool returns `authority_not_live`, no assignment was made.
+The same refusal can concern either party. It does not tell you whether
+the recipient exists or indicate a host outage. Check the
+recipient against the roster you may read. **Do not offer again this
+turn.** For `authority_not_known`, retry the same request with the same
+`input_key`.
 
 The tools are offered where a unified runtime hosts the mob, as a gateway
 does. A mob runtime that an embedding runs on its own, with no unified
@@ -118,12 +174,47 @@ role should not have to its `deny` list (see
 [Mob profile tools](/reference/configuration#mob-profile-tools)) with the
 upgrade: a member is offered the tools from its first build on the new
 release. An earlier release does not know the names and refuses to build
-a member whose list names one, so take them out again before stepping
-back.
+a member whose list names one (unless that check is deferred, as for a
+profile that declares an MCP server without a tool list: see
+[Denying individual tools](https://docs.rkat.ai/guides/mobs#denying-individual-tools)),
+so take them out again before stepping back.
 
 A member that the exchange declaration names also sends new work to a
 member of another mob, with the same offer tool: see
 [Orders between two mobs](#orders-between-two-mobs).
+
+## Delegate a check without losing the handoff
+
+A coordinator holds a release item and needs a tester to check one corrected
+candidate. A message saying that the candidate is ready can be useful as an
+FYI. Queuing that message and acknowledging its arrival leave the tester's
+assignment undecided.
+
+1. Check for an existing order for this check. The coordinator can use
+   `workgraph_order_list` with `parent_item_id`. Reuse a matching order.
+2. For a new check, use `workgraph_order_offer` with `kind: "assign"`, the
+   tester as acceptor and the held item's ID in `parent.item_id`. Describe
+   the start condition and result in `subject.proposed.description`. For
+   example, “Start now with the corrected package. Record the commands and
+   results or the discrepancy on the item.” Use `transfer` only to hand
+   over the entire item you hold.
+3. Send the tester the order ID. An offer does not wake the tester. If
+   several offers are ready for the same tester, list their IDs in one
+   message. The tester can read the pending offers together with
+   `workgraph_order_pending` (`{"answer":"full","limit":8}`) and accept or
+   decline each separately. If the list is truncated, pass `next_cursor` as
+   `cursor` for the next page. Accepting an assignment creates the claimed
+   child item. The coordinator can check
+   the order by ID. Acceptance alone leaves execution unconfirmed.
+4. Report checks as running only with evidence of this check starting.
+   The tester records the results on the child item and cites that evidence
+   when closing the order as completed. Each check keeps its own order and
+   result. Closing an order does not wake the coordinator, so send the
+   coordinator the IDs of the completed orders.
+
+If the team lacks order tools, name the owner, start condition and expected
+result explicitly in the message. An exchange of messages alone creates no
+order for the Console to show.
 
 The rest of this page is for the two callers that are not members: the host
 and a person signed in to the Console.
@@ -137,7 +228,12 @@ and a person signed in to the Console.
 2. **Read its revision.** The offer names the item's revision as you last
    read it. If the item changed since, the offer is refused and you read it
    again.
-3. **Offer it**, naming the member by its name:
+3. **Offer it** by durable name (`identity`) or exact roster ID
+   (`member_id`) from 0.9.26. For a 0.9.25 gateway, use
+   `"acceptor": {"kind":"member","member":"intake"}` for `intake`.
+   The RPC still accepts `member` in 0.9.26. This form
+   reads values starting with `mk--` as literal IDs. Use `identity` for
+   a durable name that starts that way.
 
 ```json
 {
@@ -147,7 +243,7 @@ and a person signed in to the Console.
   "params": {
     "operation_key": "handover-invoice-check-1",
     "kind": "transfer",
-    "acceptor": { "kind": "member", "member": "intake" },
+    "acceptor": { "kind": "identity", "identity": "intake" },
     "subject": {
       "item": {
         "item_id": "work_0197a3c2-51f0-7c3e-9d1a-0c8e5b7a2f10",
@@ -181,6 +277,10 @@ yours.
 
 To offer to a person, name their owner key in place of the member:
 `"acceptor": {"kind": "local", "key": {"kind": "principal", "id": "dana@example.test"}}`.
+An agent key that holds a member's name alone
+(`{"kind": "agent", "id": "intake"}`), the key a member writes as the owner
+of an item it claims as itself, names the member of the request's mob with
+that name, as `member` does.
 
 A member that is private to a person takes no work order: it is built
 without the WorkGraph tools and could decide nothing. An offer to one is
@@ -227,7 +327,7 @@ Describe the item in place of naming one:
 {
   "operation_key": "ask-intake-supplier-list-1",
   "kind": "assign",
-  "acceptor": { "kind": "member", "member": "intake" },
+  "acceptor": { "kind": "identity", "identity": "intake" },
   "subject": {
     "proposed": {
       "title": "Compile the supplier list",
@@ -431,10 +531,15 @@ control every caller is an operator, so every such caller can end any
 accepted order whose holder is gone; with access control enforced only a
 caller holding `runtime.admin` can.
 
-An operator that is no party of the order reads it first, by its id, with
-`meta/workgraph/orders/get`, and ends it at the `version` it read. That read
-is by id only: an operator's lists show nothing it is no party of. To anyone
-else such an order reads as one that does not exist.
+An operator that is no party of the order reads it first, and ends it at
+the `version` it read. It reads one order by its id with
+`meta/workgraph/orders/get`, and every order of the mob with
+`meta/workgraph/orders/list` and `all: true`: that list is the read by id
+made for each order of the mob, newest first, and reaches no order that
+read does not. Without `all` an operator's lists are its own orders, like
+anyone's. To anyone else an order between two other parties reads as one
+that does not exist, and the list of every order is refused
+(`access denied: runtime.admin` on the Console).
 
 ## The exchange declaration
 
@@ -467,6 +572,15 @@ The declaration does two things you can see:
   That holds for every offer to that member, from a colleague in its own
   mob too. A member no row names takes offers from its colleagues with no
   host step at all.
+
+A row names its accepting member by the member's name or by its member id,
+and holds the member either way. A member is seated under a member id,
+which is its name only where the name has the shape of one; a name such as
+`team:alice` is seated as `mk--team_calice`, and a row with
+`acceptor_member = "team:alice"` names that member. The read shows the text
+you wrote. The members of `offerer_members` are read as written, and work
+from another mob reaches only an accepting member that its row names by
+member id: name those by member id.
 
 Both stand on the operator's apply: a member that may offer under a row
 sends work to the other mob only from a seat an apply confirmed, and the
@@ -809,6 +923,13 @@ a `cause`:
 A row with nothing undelivered has no `not_carried`. It is the stdio
 gateway's read: a Console caller does not get it, whatever its roles.
 
+After a restart the gateway reads both orders again. Each pass uses the
+same relay rules to deliver work and to report what is waiting. With a
+mob offline it can follow a hand-over in the stored orders, but it waits
+for both mobs to be loaded before writing. A pass that finds a decision
+still to deliver can therefore report `decision` even when the offer has
+already arrived. A failed read of one order leaves the others moving.
+
 Nothing is delivered on a timer. The gateway makes a pass when an order
 of a row moves, at an apply, when the exchange is opened and when a mob
 comes up, so an order can wait for the next of those. An apply makes a
@@ -1007,7 +1128,7 @@ that commit and its key in place.
 |---------|---------------|------------|
 | `authority_not_known` | The gateway could not say, at that moment, whether your request stands: a member of the mob was being placed or retired just then, the gateway could not read the seat of the member you named, an apply of the declaration was writing or had not confirmed the seats yet or, on a sever, the mob was being loaded or unloaded. Nothing was written | Send the same request again with the same key. Between two mobs there are more causes: see [When the gateway cannot answer yet](#when-the-gateway-cannot-answer-yet) |
 | `authority_not_live` on a sever | The mob's record does not say that the holder's seat ended. Nothing is ended | A holder that is seated and holds the item is not this case (that sever answers `order_state_mismatch`). Ask whoever runs the host |
-| `authority_not_live` on an offer | The member or person you named cannot be offered work right now. The answer is the same in every case, on purpose: it does not say whether the name is a member's, whether that member is seated, or whether the host has confirmed it | Check the name, and send the same request again once: the member's own seat may have changed at the very moment of your offer. If it is still refused, ask whoever runs the host; they read `exchanges/get` |
+| `authority_not_live` on an offer | No assignment was made. The refusal can concern either party. It does not tell you whether the recipient exists or indicate a host outage | Check the recipient against the roster you may read. A member must not offer again this turn. A host or Console caller can retry the same request once with the same `operation_key` if the address is correct. If still refused, ask the host operator to check `exchanges/get` |
 | `private_member_workgraph_target` (code `-32602`) | The member you named is private to a person. Such a member takes no work order | Offer to another member |
 | `old_owner_mismatch` | The offerer does not hold the claim of the item: you, when you offer; the offerer, when you accept | Offering: claim the item first, as the party you offer as. Accepting: the offerer has to hold the item again and offer again |
 | `old_owner_lease_expired` | The offerer's claim on the item had a lease, and it ran out | The offerer claims the item again |

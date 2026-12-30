@@ -298,7 +298,7 @@ async fn the_default_mobs_gap_marker_needs_no_registration() {
         .await
         .expect("the watermark");
     let events = ConsoleEventStore::new();
-    recover_lagged_source_events(aggregator.inner.clone(), RUNTIME, &events)
+    recover_lagged_source_events(aggregator.inner.clone(), RUNTIME, &events, &mut None)
         .await
         .expect("the recovery");
     let markers: Vec<String> = aggregator

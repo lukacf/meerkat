@@ -7,6 +7,8 @@ description: "Build on the Meerkat agent platform (0.9 line). Covers every shipp
 
 Meerkat (`rkat`) is a library-first agent runtime exposed through multiple surfaces. One execution pipeline, realm-scoped state, runtime-backed semantics by default. This guide is task-oriented; deeper schemas live under `references/`.
 
+For team creation or roster updates, use the [team provisioning skill](https://github.com/lukacf/meerkat/blob/main/.claude/skills/meerkat-team-provisioning/SKILL.md): preview the changes, apply with the current spec digest, then check effective state and Console placement.
+
 ## Where to find details
 
 This guide is an overview. The reference documents below carry the detail; read the matching one before answering a detailed question. On a help surface (`rkat help`, JSON-RPC `help/ask`, REST `POST /help`, MCP `meerkat_help`), read a reference with the `skill_read_resource` tool, passing this skill's `source_uuid` and `skill_name` and the reference path as `path`; `skill_list_resources` lists them.
@@ -31,6 +33,16 @@ This guide is an overview. The reference documents below carry the detail; read 
 - `references/live_comms_mobs_mobs.md` - mob changes since 0.8.40 (through 0.9.4): stop, shutdown, destroy and admission close, member lifetime, member binding history, helpers, `fork_off`, council, profile keys, flows and runs, multi-host mobs, mobpacks and deploy, error codes.
 - `references/migration_0_9.md` - upgrading a 0.8 system to 0.9 (renames, config that no longer loads, behaviour changes), and 0.9.3 to 0.9.4.
 - `references/migration_0_5.md` - only if you're upgrading from 0.5 (`host_mode` → `keep_alive`, etc.).
+
+## Change instructions on a live or resumed session
+
+A Meta builder's `additional_instructions` are for a new conversation. A resume ignores them; it does **not** make the stored conversation's instructions immutable. Do not reset a session or add the same System text on every boot to change a standing rule.
+
+- **Set or revoke a standing rule.** For a standalone persistent session use `session/set_instruction`, `session/revoke_instruction` and `session/instruction_status`. For a mob member use the owning mob's `mob/` verbs, or `meta/set_instruction`, `meta/revoke_instruction` and `meta/instruction_status` on the Meta gateway. Write a higher revision of the same namespace and key. Check the member's **effective** status: a durable receipt is not delivery. On a supported route it applies at the next fresh run, not when an interrupted run resumes.
+- **Change a prompt rather than a rule.** `session/update_system_prompt` replaces the active version of one prompt key. `mob/append_system_context` adds an ordinary System row to the addressed member's session; it replaces nothing. Legacy `session/activate_instruction` appends an immutable revision at an idle boundary; prefer operator instructions for new standing policy.
+- **Clean up stale boot text.** `meta/prune_member_system_rows` removes explicitly selected ordinary rows in an audited edit; it does not revoke a standing rule. Compaction alone does not remove ordinary System rows.
+
+See [Changing instructions on an existing conversation](https://docs.rkat.ai/reference/session-contracts#changing-instructions-on-an-existing-conversation) for member selection, run boundaries and what survives compaction.
 
 ## Realm-first model
 
@@ -407,16 +419,20 @@ surface, not the old live-adapter/docs-refresh snapshot:
     as absence. See `references/security.md`.
   - `rkat-rpc` shuts down gracefully on SIGTERM or an interrupt, as on stdin
     EOF (with `--tcp`, connections drain first).
-- Default hosted text selections are OpenAI `gpt-6-astra` (backend availability
+- Default hosted text selections are OpenAI `gpt-6.3-astra` (backend availability
   remains independent; Azure, Copilot, and custom support are not implied),
-  Anthropic `claude-opus-5-5`, and Gemini `gemini-4-neon` (default; paid
-  Gemini API tiers only; `gemini-4-hydrogen`, in the catalog from 0.9.15, is
-  Google's fast Gemini 4 model and is also on the free tier;
+  Anthropic `claude-opus-5-6`, and Gemini `gemini-4-neon` (default; paid
+  Gemini API tiers only). On the native Gemini API, opt in to `gemini-helium`
+  for all five thinking levels from `minimal` through `xhigh`.
+  `gemini-4-hydrogen`, in the catalog from 0.9.15, is
+  Google's fast Gemini 4 model and is also on the free tier, and from 0.9.23
+  takes `xhigh` through `reasoning_effort` on the Gemini API and on Vertex AI
+  (Google documents Vertex AI support, which we have not verified live).
   `gemini-4-neon` has low/medium/high
-  thinking (provider default high; Meerkat does not yet send xhigh);
+  thinking (provider default high). Meerkat does not send xhigh for it.
   `gemini-3.8-flash` is the recommended Flash model,
   the free-tier choice, and the `rkat auth login google` / Copilot Gemini route
-  default).
+  default.
 - WorkGraph is available through agent `workgraph_*` tools plus host
   observability (`workgraph/list`, `ready`, `snapshot`, `events`,
   `goal/status`, `attention/list`, REST and SDK equivalents). CLI and trusted
@@ -469,7 +485,7 @@ surface, not the old live-adapter/docs-refresh snapshot:
   clients reporting a monotonic raw-event count through
   `stream_activity_count()`; `"disabled"` opts out. An explicit window applies
   to every model; omitted, each call uses the current model's own window
-  (`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon` 900s,
+  (`gemini-4-carbon`, `gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon` 900s, `gemini-helium` 1200s,
   `gpt-5.5-pro` 7200s, a
   self-hosted model's
   `stream_inactivity_timeout_secs`), else 300s. Stalls surface as retryable
@@ -601,7 +617,7 @@ and a `WireLiveChannelCapabilities` advert describing modalities, continuity,
 and tool semantics. Optional positive `seed_max_chars` requests a core-owned
 whole-turn seed suffix; omission preserves the full canonical seed.
 
-The catalog also has public `gpt-live-1.1` (the default since 0.9.20) and
+The catalog also has public `gpt-live-1.2`, `gpt-live-1.1` (the default since 0.9.20) and
 `gpt-live-1`, and experimental `gpt-live-1-codex`.
 Public GPT Live requires opt-in `openai-live` (including WebRTC and session-store
 dependencies), a supported OpenAI API backend with API-key material, WebRTC
@@ -662,8 +678,10 @@ registry rewrites require close + reopen, with rewrites reported as
 `refresh_transcript_rewrite_requires_reopen`.
 
 The `--live-ws` listener (`rkat-rpc --live-ws <addr>`) enables WebSocket
-bootstrap. WebRTC is non-default: build `rkat-rpc` with the `live-webrtc`
-feature and pass `--live-webrtc`. The client requests `transport: "webrtc"`,
+bootstrap. WebRTC needs an `rkat-rpc` built with the non-default `live-webrtc`
+feature (the Linux and macOS release binaries are; the Windows one and a
+`cargo install` are not) and started with `--live-webrtc`. The client
+requests `transport: "webrtc"`,
 creates a local SDP offer, calls the returned `answer_method` with the channel
 id, single-use token, and `offer_sdp`, then applies `answer_sdp`. Live methods
 are absent only when no live transport is configured. Each session keeps a
@@ -1146,7 +1164,7 @@ realm config; raw merge patch uses `rkat config patch --json '{...}'`.
 
 Every session resolves credentials through realm-scoped bindings. Two onramps:
 
-**Quick start - env keys**: Meerkat resolves API keys from provider-specific env vars. Anthropic: `RKAT_ANTHROPIC_API_KEY`, then `ANTHROPIC_API_KEY`. OpenAI: `RKAT_OPENAI_API_KEY`, then `OPENAI_API_KEY`. Gemini: `RKAT_GEMINI_API_KEY`, `GEMINI_API_KEY`, `RKAT_GOOGLE_API_KEY`, then `GOOGLE_API_KEY`. Azure OpenAI: `RKAT_AZURE_OPENAI_API_KEY` + `RKAT_AZURE_OPENAI_ENDPOINT`, then `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT` (used only when no OpenAI key is set or an `RKAT_AZURE_OPENAI_API_KEY`/`RKAT_AZURE_OPENAI_ENDPOINT` is set). Meerkat synthesizes an ephemeral env-default binding outside the persisted realm chain; it is tried last, after configured bindings for the same provider. Keys do not choose the provider: with no model/provider/binding hint the model is OpenAI `gpt-6-astra`, so pass `-m`/`-p` or set `rkat --default-model` to run on another provider's key.
+**Quick start - env keys**: Meerkat resolves API keys from provider-specific env vars. Anthropic: `RKAT_ANTHROPIC_API_KEY`, then `ANTHROPIC_API_KEY`. OpenAI: `RKAT_OPENAI_API_KEY`, then `OPENAI_API_KEY`. Gemini: `RKAT_GEMINI_API_KEY`, `GEMINI_API_KEY`, `RKAT_GOOGLE_API_KEY`, then `GOOGLE_API_KEY`. Azure OpenAI: `RKAT_AZURE_OPENAI_API_KEY` + `RKAT_AZURE_OPENAI_ENDPOINT`, then `AZURE_OPENAI_API_KEY` + `AZURE_OPENAI_ENDPOINT` (used only when no OpenAI key is set or an `RKAT_AZURE_OPENAI_API_KEY`/`RKAT_AZURE_OPENAI_ENDPOINT` is set). Meerkat synthesizes an ephemeral env-default binding outside the persisted realm chain; it is tried last, after configured bindings for the same provider. Keys do not choose the provider: with no model/provider/binding hint the model is OpenAI `gpt-6.3-astra`, so pass `-m`/`-p` or set `rkat --default-model` to run on another provider's key.
 
 **Realm bindings — OAuth, cloud IAM, multi-tenant**: declare `[realm.<id>.{backend,auth,binding}]` in config and select a binding with CLI `--auth-binding <realm>:<binding>[:profile]` or the surface's typed `auth_binding` field. CLI `rkat auth login <provider>` provisions the reserved `global` realm in the HOME-rooted doc (`~/.rkat/config.toml`), inherited through the chain tail. Direct-provider OAuth writes `global:anthropic_oauth`, `global:openai_oauth`, or `global:google_oauth`; non-interactive api-key login stores only a token under `global:default_<provider>` (no backend, auth or binding config is written; add a binding whose auth profile has `source = { kind = "managed_store" }` and select it with `--auth-binding global:default_<provider>`). With `copilot` compiled (default), `rkat auth login copilot` uses GitHub device OAuth and provisions `global:copilot_openai`, `global:copilot_anthropic`, and `global:copilot_gemini`. All three share the `github_copilot` credential account and route through their provider-specific backends; Copilot is not a fourth LLM provider family. For service accounts and CI, `auth_method = "github_copilot_token"` authenticates the same routes with a GitHub token from any credential source and no device sign-in, as GitHub Copilot CLI does with `COPILOT_GITHUB_TOKEN`: `rkat auth login copilot --non-interactive --from-env` writes routes that read `COPILOT_GITHUB_TOKEN`, then `GH_TOKEN`, then `GITHUB_TOKEN`; without `--from-env` it checks and stores a token from `--secret` or stdin. Fine-grained tokens with Copilot Requests, OAuth and GitHub App user tokens, and App installation tokens (preview) work; classic `ghp_` tokens are refused. Credential reads inherit down the chain; a binding's owning realm is where it is DEFINED. Legacy `dev`-realm logins migrate to `global` on the run path (token + `[realm.global]` section), idempotent and no-clobber, so an existing sign-in keeps working.
 
@@ -1154,7 +1172,7 @@ Every session resolves credentials through realm-scoped bindings. Two onramps:
 rkat auth login anthropic                                     # OAuth (PKCE S256) -> global
 rkat run --auth-binding global:anthropic_oauth "ship the release notes"   # uses the binding's default_model
 rkat run -m claude-opus-5-5 "ship the release notes"          # an Anthropic model also resolves global:anthropic_oauth via the chain tail
-# A plain `rkat run` uses the global default model gpt-6-astra (OpenAI), not this login.
+# A plain `rkat run` uses the global default model gpt-6.3-astra (OpenAI), not this login.
 ```
 
 Supported auth methods:
@@ -1253,13 +1271,13 @@ tools.
 
 ```toml
 # Default: three providers + Copilot backend; no persistent realm/comms/MCP/skills/memory/live activation
-meerkat = "=0.9.21"
+meerkat = "=0.9.41"
 
 # Single provider, minimal
-meerkat = { version = "=0.9.21", default-features = false, features = ["anthropic"] }
+meerkat = { version = "=0.9.41", default-features = false, features = ["anthropic"] }
 
 # Add persistence + memory + comms + live channels
-meerkat = { version = "=0.9.21", features = [
+meerkat = { version = "=0.9.41", features = [
     "jsonl-store", "session-store", "session-compaction",
     "memory-store-session", "comms", "mcp", "skills",
     "openai-realtime", "live", "live-webrtc"
@@ -1290,7 +1308,7 @@ surfaces. The default `rkat` feature set includes `memory-store` and
 builds:
 
 ```bash
-cargo install rkat --version "=0.9.21" --no-default-features --features "anthropic,openai,session-store,mcp"
+cargo install rkat --version "=0.9.41" --no-default-features --features "anthropic,openai,session-store,mcp"
 ```
 
 Disabled features return typed errors (e.g. `SessionError::PersistenceDisabled`) — no panics.
@@ -1399,7 +1417,7 @@ stream_inactivity_timeout = "120s"       # explicit window, every model
 The window is resolved for each model call, so a model switch or fallback
 uses the new model's window. The catalog sets one where a provider documents
 long silent responses (`gemini-4-carbon`, `gemini-4-argon`,
-`gemini-4-hydrogen` and `gemini-4-neon` 900s,
+`gemini-4-hydrogen` and `gemini-4-neon` 900s, `gemini-helium` 1200s,
 `gpt-5.5-pro` 7200s); a
 self-hosted model can set `stream_inactivity_timeout_secs` in
 `[self_hosted.models.<id>]` (at least 60, for a long prefill, for example).
@@ -1662,7 +1680,7 @@ names) and `read_only`, but no `allow`; the `[tools]` config section has no
   - `AgentBuildConfig.wait_for_mcp: bool` field for programmatic surface control
 - **Scoped tool grants** (0.9.9) - a build gates built-in tool families and tool names (`grant_gated_tools` on `SessionBuildOptions`, `AgentBuildConfig` or RPC `session/create`): they are mounted hidden and refused at dispatch (`policy_denied`, code `tool_grant_required`) until a live grant opens them for a bounded window (at most 24 hours by default): `MeerkatMachine::grant_tool`, RPC `tool_grants/grant|revoke|list|audit`, Python `grant_tool`, TypeScript `grantTool`. A host can instead ask for a grant a person approves (0.9.11): RPC `tool_grants/request`, Python `request_tool_grant`, TypeScript `requestToolGrant`; a gated build's agent asks through its `request_tool_grant` tool. A gate that covers `web_search` turns the provider's native tools off. Details: `references/mcp_tools_skills_tools.md`.
 - **Composition** — most-restrictive wins (allow-lists intersect, deny-lists union, deny beats allow).
-- **Agent awareness** - a `tool_config_changed` event is emitted on any change, and a typed system notice ("Tool configuration changed: ...") is added to the conversation when the tools the model is offered change; a change of the base list alone (a tool that joins or leaves behind a filter or the turn's overlay) writes the event only. Notices are typed transcript rows; the literal `[SYSTEM NOTICE]` text prefix no longer exists.
+- **Agent awareness** - a `tool_config_changed` event is emitted on any change, and a typed system notice ("Tool configuration changed at turn boundary: ...") is added to the conversation when the tools the model is offered change; a change of the base list alone (a tool that joins or leaves behind a filter or the turn's overlay) writes the event only, and so does a change that an agent finds before one of its model requests has been answered (a session that is resumed meets its tools in its next request). Notices are typed transcript rows; the literal `[SYSTEM NOTICE]` text prefix no longer exists.
 
 Surface availability:
 

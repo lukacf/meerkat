@@ -5,11 +5,11 @@
 export type Provider = "anthropic" | "openai" | "gemini";
 
 export const MODEL_PROVIDER: Record<string, Provider> = {
-  "claude-sonnet-5-5": "anthropic",
-  "claude-opus-5-5": "anthropic",
-  "gpt-6.2-astra": "openai",
+  "claude-sonnet-5-6": "anthropic",
+  "claude-opus-5-6": "anthropic",
+  "gpt-6.3-astra": "openai",
   "gemini-4-hydrogen": "gemini",
-  "gemini-4-argon": "gemini",
+  "gemini-4-carbon": "gemini",
 };
 
 export const ALL_MODELS = Object.keys(MODEL_PROVIDER);

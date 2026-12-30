@@ -18,7 +18,7 @@ const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 test("actual frontend build handles a relocated checkout with spaces and Unicode from another cwd", async () => {
   const temporary = await mkdtemp(join(tmpdir(), "launch-build-path-"));
   try {
-    const checkout = join(temporary, "Launch Projects - café 测试");
+    const checkout = join(temporary, "Launch Projects - café 测试", "meta");
     const web = join(checkout, "installer", "web");
     const assets = join(checkout, "installer", "assets");
     const launchkit = join(checkout, "installer", "launchkit");
@@ -41,6 +41,10 @@ test("actual frontend build handles a relocated checkout with spaces and Unicode
     await copyFile(sourceAsset, join(assets, "meerkat-transparent.png"));
     // state.mjs imports this known public planning input outside the flat web tree.
     await copyFile(sourceLimits, join(launchkit, "blueprint-limits.json"));
+    const encoder = "connect/crates/meerkat-connect/examples/workbook/xlsx.mjs";
+    const target = join(checkout, "..", encoder);
+    await mkdir(join(target, ".."), { recursive: true });
+    await copyFile(join(sourceRepository, "..", encoder), target);
     // The existing dependencies and shared components are read-only build inputs.
     await symlink(join(sourceWeb, "node_modules"), join(web, "node_modules"), "dir");
     await symlink(join(sourceRepository, "console"), join(checkout, "console"), "dir");

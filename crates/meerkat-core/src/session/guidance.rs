@@ -3,8 +3,9 @@
 //!
 //! Product guidance is a text of the product's own: a compiled-in skill
 //! that tells an agent how to use a family of tools. It is matched to a
-//! session by the session's own build (the build's composed tools include
-//! the tools the text is for), and no host, operator or caller passes it:
+//! session by the session's own build (the rule of the match is the
+//! product's, and the build states whether it matched), and no host,
+//! operator or caller passes it:
 //!
 //! - a session a build creates reads it in its first prompt (the build
 //!   preloads the skill); when that prompt is pinned to a member's portable
@@ -481,8 +482,7 @@ impl Session {
     /// Tell the session-document authority what a build of this session
     /// observed of `guidance`:
     ///
-    /// - `applicable`: the build's composed tools include the tools the
-    ///   guidance is for;
+    /// - `applicable`: this build matched the guidance;
     /// - `creates`: the build creates the session (it did not exist
     ///   before);
     /// - `born_with`: the build creates the session and its first prompt
@@ -1571,9 +1571,8 @@ mod tests {
     }
 
     /// The three ways a text comes to be due to a session that existed
-    /// before: its tools gained the tools the guidance is for; a compaction
-    /// folded the block away; a host replaced the first prompt that held
-    /// the text.
+    /// before: a build of it matched the guidance; a compaction folded the
+    /// block away; a host replaced the first prompt that held the text.
     fn sessions_owed_a_text_they_existed_before() -> Vec<(&'static str, Session)> {
         let mut folded = given_at_a_run_start();
         assert!(folded.fold_guidance(NAME).unwrap());

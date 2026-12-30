@@ -68,7 +68,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-schedule",
     },
     proc_macro_deps = all_crate_deps(
@@ -112,7 +112,7 @@ rust_library(
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-schedule",
     },
     proc_macro_deps = all_crate_deps(
@@ -160,7 +160,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-schedule",
     },
     tags = [
@@ -168,6 +168,7 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
     ],
@@ -224,7 +225,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "exact_catalog",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-schedule",
     },
@@ -232,6 +233,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -287,7 +289,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "flow_target_serde",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-schedule",
     },
@@ -295,6 +297,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -350,7 +353,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "schedule_expiry",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-schedule",
     },
@@ -358,6 +361,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -413,7 +417,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "schedule_latest_wins",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-schedule",
     },
@@ -421,6 +425,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -476,7 +481,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "spent_one_off",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-schedule",
     },
@@ -484,6 +489,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",

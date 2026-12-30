@@ -226,3 +226,117 @@ async fn another_method_on_a_webhook_route_is_answered_405_whatever_the_secret()
         }
     }
 }
+
+/// A body the external-events route reads, in which an object uses a key
+/// the JSON layer reserves for itself.
+const EVENT_WITH_A_RESERVED_KEY: &str = r#"{"kind":"generic_json","event_type":"check","payload":{"a":1,"$serde_json::private::RawValue":"{}"}}"#;
+
+/// A webhook `POST` like [`post`], whose body records whether anything asked
+/// it for its bytes.
+fn post_recording(
+    path: &str,
+    probe: &str,
+    secret: Option<&str>,
+    body: &'static str,
+) -> (Request<Body>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recorded = std::sync::Arc::clone(&read);
+    let bytes = futures::stream::once(async move {
+        recorded.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(body.as_bytes()))
+    });
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(webhook_handler_probe::HEADER, probe);
+    if let Some(secret) = secret {
+        request = request.header("x-webhook-secret", secret);
+    }
+    (request.body(Body::from_stream(bytes)).unwrap(), read)
+}
+
+/// The secret is asked for before anything reads a webhook's body: the
+/// handler's own parse, and the walk for a key the JSON layer reserves for
+/// itself, which reads the body of every other request in front of its
+/// route. Where a secret is configured, a `POST` without it is answered
+/// `401` whatever keys its body uses, and nothing asked the body for its
+/// bytes. With the secret, and where none is configured, a body with such a
+/// key is read and refused as a bad request before its handler runs.
+#[tokio::test]
+async fn a_webhook_without_the_secret_is_refused_unread_whatever_keys_its_body_uses() {
+    use std::sync::atomic::Ordering;
+
+    let temp = TempDir::new().unwrap();
+    let with_a_secret = app(&temp, secret_required()).await;
+
+    for (index, path) in [external_events(), peer_response_terminal()]
+        .iter()
+        .enumerate()
+    {
+        for (secret, case) in [(None, "missing"), (Some("another-secret"), "wrong")] {
+            for (body, holds) in [
+                (EVENT_WITH_A_RESERVED_KEY, "reserved-key"),
+                (EXTERNAL_EVENT, "no-reserved-key"),
+            ] {
+                let probe = format!("unread-{index}-{case}-{holds}");
+                let (request, read) = post_recording(path, &probe, secret, body);
+                let response = with_a_secret.clone().oneshot(request).await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "{path} with a {case} secret and a body with {holds}: the secret is asked \
+                     for first"
+                );
+                assert!(
+                    !read.load(Ordering::SeqCst),
+                    "{path} with a {case} secret and a body with {holds}: nothing reads the body"
+                );
+                assert!(
+                    !webhook_handler_probe::reached_handler(&probe),
+                    "{path} with a {case} secret and a body with {holds}: the request does not \
+                     reach its handler"
+                );
+            }
+        }
+    }
+
+    // With the secret, and where no secret is configured, the body is read
+    // and one with such a key is refused before its handler runs.
+    let other_temp = TempDir::new().unwrap();
+    let without_a_secret = app(&other_temp, webhook::WebhookAuth::None).await;
+    for (router, secret, configured) in [
+        (&with_a_secret, Some(SECRET), "with-the-secret"),
+        (&without_a_secret, None, "no-secret-configured"),
+    ] {
+        for (index, path) in [external_events(), peer_response_terminal()]
+            .iter()
+            .enumerate()
+        {
+            let probe = format!("read-{index}-{configured}");
+            let (request, read) = post_recording(path, &probe, secret, EVENT_WITH_A_RESERVED_KEY);
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::BAD_REQUEST,
+                "{path}, {configured}: a body with such a key is a bad request"
+            );
+            assert!(
+                read.load(Ordering::SeqCst),
+                "{path}, {configured}: the body is read"
+            );
+            assert!(
+                !webhook_handler_probe::reached_handler(&probe),
+                "{path}, {configured}: the request does not reach its handler"
+            );
+            let answer = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let answer = String::from_utf8_lossy(&answer);
+            assert!(
+                answer.contains("a key that begins with `$serde_json::private::`"),
+                "{path}, {configured}: the answer names the namespace: {answer}"
+            );
+        }
+    }
+}

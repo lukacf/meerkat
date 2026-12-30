@@ -33,6 +33,28 @@ guides give the conditional wording for Connect 0.9.14.
 
 ## [Unreleased]
 
+### Added
+
+- Channel adapters can record an outcome for each attachment and explain
+  a rejection in the original conversation even when no agent runs.
+- The Python toolkit can bind an authenticated upload or an authorized
+  provider reference to the original conversation, hand off a specific
+  revision and return a file privately. If a send may have succeeded,
+  the host can reconcile its receipt before risking a duplicate.
+
+### Changed
+
+- A Connect session that names no model takes the default of the OpenAI
+  route its realm serves it on, as Core's sessions do from 0.9.23: on an
+  OpenAI API key route `gpt-6.3-astra`, Core's OpenAI default from that
+  release; on a GitHub Copilot route, a ChatGPT sign-in route or Azure
+  OpenAI `gpt-6-astra`. Every model resolution of Connect reads the realm
+  the session is stored and built in, not the reserved `global` realm.
+  Setup beside a chosen Copilot route of another provider writes
+  `gpt-6-astra` into the OpenAI route it creates. A model chosen in setup,
+  a configured model and the `default_model` of a binding the request names
+  are read first, as before.
+
 ### Fixed
 
 - A member recorded on an earlier runtime builds on a later one. An

@@ -7,9 +7,9 @@
 use super::*;
 use crate::lifecycle::run_primitive::{
     AnthropicEffort, AnthropicProviderTag, AnthropicThinkingConfig, GeminiProviderTag,
-    GeminiThinkingConfig, GeminiThinkingLevel, OpaqueProviderBody, OpenAiProviderTag,
-    ProviderParamsOverride, ProviderTag, ReasoningEffort, ReasoningLoweringBaseline,
-    ReasoningLoweringOutcome, ReasoningMode, ReasoningNotAppliedReason,
+    GeminiResolvedThinkingLevel, GeminiThinkingConfig, GeminiThinkingLevel, OpaqueProviderBody,
+    OpenAiProviderTag, ProviderParamsOverride, ProviderTag, ReasoningEffort,
+    ReasoningLoweringBaseline, ReasoningLoweringOutcome, ReasoningMode, ReasoningNotAppliedReason,
     StructuredProviderExtension,
 };
 use crate::model_profile::capabilities::{
@@ -51,6 +51,9 @@ const ANTHROPIC_API: ReasoningBackend =
 const ANTHROPIC_COPILOT: ReasoningBackend =
     ReasoningBackend::Anthropic(AnthropicBackendKind::Copilot);
 const GOOGLE_GENAI: ReasoningBackend = ReasoningBackend::Google(GoogleBackendKind::GoogleGenAi);
+const GOOGLE_VERTEX: ReasoningBackend = ReasoningBackend::Google(GoogleBackendKind::VertexAi);
+const GOOGLE_CODE_ASSIST: ReasoningBackend =
+    ReasoningBackend::Google(GoogleBackendKind::GoogleCodeAssist);
 const GOOGLE_COPILOT: ReasoningBackend = ReasoningBackend::Google(GoogleBackendKind::Copilot);
 
 /// Every backend kind of the four families, in `ALL` order.
@@ -446,7 +449,24 @@ enum Golden {
 const OPENAI_EXPRESSIBLE: &[EffortLevel] = &[EffortLevel::None, Low, Medium, High, Xhigh, Max];
 const ANTHROPIC_EXPRESSIBLE: &[EffortLevel] = &[Low, Medium, High, Xhigh, Max];
 const GEMINI_CHAT_EXPRESSIBLE: &[EffortLevel] = &[Low, Medium, High];
-const GEMINI_GENERATE_EXPRESSIBLE: &[EffortLevel] = &[Minimal, Low, Medium, High];
+/// generateContent on a backend the provider documents its thinking levels
+/// for (the Gemini API, Vertex AI): the thinking level's own values and
+/// `xhigh`.
+const GEMINI_GENERATE_EXPRESSIBLE: &[EffortLevel] = &[Minimal, Low, Medium, High, Xhigh];
+/// generateContent on a backend with no such statement (Code Assist): the
+/// thinking level's own values.
+const GEMINI_GENERATE_TAG_EXPRESSIBLE: &[EffortLevel] = &[Minimal, Low, Medium, High];
+
+/// The levels the generateContent route of a Google backend kind can
+/// express, kind by kind.
+fn gemini_generate_expressible(kind: GoogleBackendKind) -> &'static [EffortLevel] {
+    match kind {
+        GoogleBackendKind::GoogleGenAi | GoogleBackendKind::VertexAi => GEMINI_GENERATE_EXPRESSIBLE,
+        GoogleBackendKind::GoogleCodeAssist | GoogleBackendKind::Copilot => {
+            GEMINI_GENERATE_TAG_EXPRESSIBLE
+        }
+    }
+}
 
 const RESPONSES_FIELDS: &[&str] = &["reasoning.effort"];
 const CHAT_FIELDS: &[&str] = &["reasoning_effort", "reasoning.effort"];
@@ -492,7 +512,8 @@ const ANTHROPIC_ON_COPILOT: [(ModelApi, Golden); 5] = [
     (ModelApi::Realtime, Golden::NoEffort),
 ];
 
-/// The golden table: every API for the Gemini family.
+/// The golden table: every API for the Gemini family on a backend the
+/// provider documents its thinking levels for (the Gemini API, Vertex AI).
 const GOOGLE_FAMILY: [(ModelApi, Golden); 5] = [
     (ModelApi::Responses, Golden::NoEffort),
     (
@@ -513,12 +534,40 @@ const GOOGLE_FAMILY: [(ModelApi, Golden); 5] = [
     (ModelApi::Realtime, Golden::NoEffort),
 ];
 
+/// The golden table: every API for the Gemini family on a backend with no
+/// statement of thinking levels beyond the thinking level's own values
+/// (Code Assist, and Copilot, which serves no generateContent route).
+const GOOGLE_FAMILY_TAG_LEVELS: [(ModelApi, Golden); 5] = [
+    (ModelApi::Responses, Golden::NoEffort),
+    (
+        ModelApi::ChatCompletions,
+        Golden::Gemini {
+            expressible: GEMINI_CHAT_EXPRESSIBLE,
+            fields: CHAT_FIELDS,
+        },
+    ),
+    (ModelApi::Messages, Golden::NoEffort),
+    (
+        ModelApi::GenerateContent,
+        Golden::Gemini {
+            expressible: GEMINI_GENERATE_TAG_EXPRESSIBLE,
+            fields: GENERATE_FIELDS,
+        },
+    ),
+    (ModelApi::Realtime, Golden::NoEffort),
+];
+
 fn golden_table(backend: ReasoningBackend) -> [(ModelApi, Golden); 5] {
     match backend {
         ReasoningBackend::OpenAi(_) | ReasoningBackend::SelfHosted(_) => OPENAI_FAMILY,
         ReasoningBackend::Anthropic(AnthropicBackendKind::Copilot) => ANTHROPIC_ON_COPILOT,
         ReasoningBackend::Anthropic(_) => ANTHROPIC_DIRECT,
-        ReasoningBackend::Google(_) => GOOGLE_FAMILY,
+        ReasoningBackend::Google(GoogleBackendKind::GoogleGenAi | GoogleBackendKind::VertexAi) => {
+            GOOGLE_FAMILY
+        }
+        ReasoningBackend::Google(
+            GoogleBackendKind::GoogleCodeAssist | GoogleBackendKind::Copilot,
+        ) => GOOGLE_FAMILY_TAG_LEVELS,
     }
 }
 
@@ -548,6 +597,12 @@ impl Golden {
             Self::OpenAi { .. } => openai(OpenAiProviderTag {
                 reasoning_effort: Some(typed_openai(level)),
                 reasoning_effort_resolved: true,
+                ..Default::default()
+            }),
+            // `xhigh` has no thinking level: it is the tag's request-local
+            // level, and neither thinking level is written.
+            Self::Gemini { .. } if level == Xhigh => gemini(GeminiProviderTag {
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
                 ..Default::default()
             }),
             Self::Gemini { .. } => gemini(GeminiProviderTag {
@@ -633,9 +688,10 @@ fn translation_table_covers_every_route_and_level() {
     }
     assert_eq!(cases, 15 * 5 * 7);
     // OpenAI and self-hosted kinds: 6 kinds, 2 APIs, 6 levels. Gemini: 4
-    // kinds, 3 levels on Chat Completions and 4 on generateContent.
+    // kinds, 3 levels on Chat Completions; on generateContent 5 levels on
+    // the Gemini API and Vertex AI and 4 on Code Assist and Copilot.
     // Anthropic: 5 kinds, 5 levels on Messages.
-    assert_eq!(written, 6 * 2 * 6 + 4 * (3 + 4) + 5 * 5);
+    assert_eq!(written, 6 * 2 * 6 + 4 * 3 + 2 * 5 + 2 * 4 + 5 * 5);
 }
 
 /// The realtime API takes no effort on any backend, whatever the sources
@@ -680,7 +736,7 @@ fn direct_routes() -> Vec<(ReasoningBackend, ModelApi, &'static [EffortLevel])> 
             routes.push((
                 ReasoningBackend::Google(*kind),
                 ModelApi::GenerateContent,
-                GEMINI_GENERATE_EXPRESSIBLE,
+                gemini_generate_expressible(*kind),
             ));
         }
     }
@@ -853,6 +909,227 @@ fn a_gemini_thinking_level_row_without_levels_is_unknown() {
         .expect_err("the row records no levels");
     assert_eq!(refusal.reason, Reason::SupportedLevelsUnknown);
     assert_eq!((refusal.supported, refusal.facts), (None, None));
+}
+
+/// `xhigh` on a Gemini row that states it, on generateContent. On a backend
+/// the provider documents the level for (the Gemini API, Vertex AI) it
+/// resolves and is written as the tag's request-local level: the copy
+/// carries it in place of the nested and the flat thinking level, its other
+/// fields stay, and nothing the params serialize names it. The conflicts of
+/// every other level hold for it. On Code Assist the route keeps the
+/// thinking level's own values, so the level is refused as unsupported and
+/// nothing is written.
+#[test]
+fn gemini_xhigh_is_written_request_locally_where_the_provider_documents_it() {
+    const LEVELS: &[EffortLevel] = &[Low, Medium, High, Xhigh];
+    let catalog_row = row(Provider::Gemini, LEVELS);
+    let nested = |level: Option<GeminiThinkingLevel>| GeminiThinkingConfig {
+        include_thoughts: Some(true),
+        thinking_level: level,
+        thinking_budget: None,
+    };
+    let resolved_only = gemini(GeminiProviderTag {
+        resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+        ..Default::default()
+    });
+
+    for backend in [GOOGLE_GENAI, GOOGLE_VERTEX] {
+        let context = backend.as_str();
+        let route = observation(backend, ModelApi::GenerateContent);
+        assert_eq!(
+            supported_reasoning_levels(Provider::Gemini, Some(&route), Some(&catalog_row)),
+            ReasoningLevelFacts::Stated {
+                levels: LEVELS.to_vec(),
+                source: ReasoningFactsSource::Catalog,
+            },
+            "{context}"
+        );
+
+        // Onto an absent copy: the tag carries the level and nothing else.
+        let mut params = None;
+        let resolution =
+            strict(Xhigh, &route, Some(&catalog_row), &mut params).expect("xhigh resolves");
+        assert_eq!(resolution.level, Xhigh, "{context}");
+        assert_eq!(resolution.fields, owned(GENERATE_FIELDS), "{context}");
+        assert_eq!(resolution.facts, ReasoningFactsSource::Catalog, "{context}");
+        assert_eq!(params, resolved_only, "{context}");
+        assert_eq!(
+            explicit_provider_effort(params.as_ref()),
+            Some(Xhigh),
+            "{context}: the copy carries the level"
+        );
+        assert_eq!(
+            serde_json::to_value(&params).expect("params serialize"),
+            serde_json::json!({"provider_tag": {"provider": "gemini"}}),
+            "{context}: nothing serialized names the level"
+        );
+
+        // The same level again is no conflict; another level conflicts with
+        // the request-local one, by its name, and writes nothing.
+        strict(Xhigh, &route, Some(&catalog_row), &mut params).expect("the same level again");
+        assert_eq!(params, resolved_only, "{context}");
+        let refusal =
+            strict(High, &route, Some(&catalog_row), &mut params).expect_err("a conflict");
+        assert_eq!(
+            conflict_of(&refusal),
+            conflict(
+                Reason::ConflictingProviderEffort,
+                "provider_params.provider_tag.resolved_thinking_level",
+                Some(Xhigh)
+            ),
+            "{context}"
+        );
+        assert_eq!(params, resolved_only, "{context}");
+
+        // A preference replaces the copy's thinking levels, nested and flat,
+        // and keeps its other fields.
+        let mut params = gemini(GeminiProviderTag {
+            thinking: Some(nested(Some(GeminiThinkingLevel::High))),
+            thinking_level: Some(GeminiThinkingLevel::Low),
+            top_k: Some(20),
+            ..Default::default()
+        });
+        let resolution =
+            preference(Xhigh, &route, Some(&catalog_row), &mut params).expect("replaced");
+        assert_eq!(resolution.decided_by, ReasoningEffortDecidedBy::Preference);
+        assert_eq!(
+            gemini_tag_of(&params),
+            &GeminiProviderTag {
+                thinking: Some(nested(None)),
+                top_k: Some(20),
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                ..Default::default()
+            },
+            "{context}"
+        );
+
+        // A later preference for a level the thinking level names clears
+        // the request-local one: the copy carries one level.
+        preference(Low, &route, Some(&catalog_row), &mut params).expect("replaced");
+        assert_eq!(
+            gemini_tag_of(&params),
+            &GeminiProviderTag {
+                thinking: Some(nested(Some(GeminiThinkingLevel::Low))),
+                top_k: Some(20),
+                ..Default::default()
+            },
+            "{context}"
+        );
+        assert_eq!(explicit_provider_effort(params.as_ref()), Some(Low));
+
+        // A budget and a level are two controls, for this level too.
+        for baseline in [
+            gemini(GeminiProviderTag {
+                thinking_budget: Some(4096),
+                ..Default::default()
+            }),
+            Some(ProviderParamsOverride {
+                thinking_budget_tokens: Some(4096),
+                ..Default::default()
+            }),
+        ] {
+            for mode in [
+                ReasoningResolveMode::Strict,
+                ReasoningResolveMode::Preference,
+            ] {
+                let mut params = baseline.clone();
+                let refusal = resolve(
+                    mode,
+                    Xhigh,
+                    Some(&route),
+                    Provider::Gemini,
+                    Some(&catalog_row),
+                    &mut params,
+                )
+                .expect_err("a budget beside the level");
+                assert_eq!(
+                    refusal.reason,
+                    Reason::ConflictingThinkingBudget,
+                    "{context} {mode:?}"
+                );
+                assert_eq!(params, baseline, "{context} {mode:?}");
+            }
+        }
+
+        // A row that does not state the level refuses it there too.
+        let low_to_high = row(Provider::Gemini, &[Low, Medium, High]);
+        let mut params = None;
+        let refusal = strict(Xhigh, &route, Some(&low_to_high), &mut params)
+            .expect_err("the row does not state xhigh");
+        assert_eq!(refusal.reason, Reason::UnsupportedLevel, "{context}");
+        assert_eq!(
+            refusal.supported,
+            Some(vec![Low, Medium, High]),
+            "{context}"
+        );
+        assert_eq!(params, None, "{context}");
+    }
+
+    // Code Assist reads the same row and keeps the thinking level's values.
+    let route = observation(GOOGLE_CODE_ASSIST, ModelApi::GenerateContent);
+    assert_eq!(
+        supported_reasoning_levels(Provider::Gemini, Some(&route), Some(&catalog_row)),
+        ReasoningLevelFacts::Stated {
+            levels: vec![Low, Medium, High],
+            source: ReasoningFactsSource::Catalog,
+        }
+    );
+    for mode in [
+        ReasoningResolveMode::Strict,
+        ReasoningResolveMode::Preference,
+    ] {
+        let mut params = None;
+        let refusal = resolve(
+            mode,
+            Xhigh,
+            Some(&route),
+            Provider::Gemini,
+            Some(&catalog_row),
+            &mut params,
+        )
+        .expect_err("the provider documents no xhigh for the backend");
+        assert_eq!(refusal.reason, Reason::UnsupportedLevel, "{mode:?}");
+        assert_eq!(refusal.supported, Some(vec![Low, Medium, High]), "{mode:?}");
+        assert_eq!(
+            refusal.facts,
+            Some(ReasoningFactsSource::Catalog),
+            "{mode:?}"
+        );
+        assert_eq!(params, None, "{mode:?}");
+
+        let mut params = None;
+        resolve(
+            mode,
+            High,
+            Some(&route),
+            Provider::Gemini,
+            Some(&catalog_row),
+            &mut params,
+        )
+        .expect("high resolves on Code Assist");
+        assert_eq!(
+            gemini_tag_of(&params).thinking_level,
+            Some(GeminiThinkingLevel::High),
+            "{mode:?}"
+        );
+    }
+
+    // The backend kinds decide, kind by kind.
+    for (kind, documents) in [
+        (GoogleBackendKind::GoogleGenAi, true),
+        (GoogleBackendKind::VertexAi, true),
+        (GoogleBackendKind::GoogleCodeAssist, false),
+        (GoogleBackendKind::Copilot, false),
+    ] {
+        assert!(GoogleBackendKind::ALL.contains(&kind));
+        assert_eq!(
+            kind.documents_extended_thinking_levels(),
+            documents,
+            "{}",
+            kind.as_str()
+        );
+    }
+    assert_eq!(GoogleBackendKind::ALL.len(), 4);
 }
 
 /// The Copilot routes of the three families and the levels each can
@@ -2940,6 +3217,13 @@ mod previous_lowering {
 /// request copy of the lowering it replaces, for every provider, catalog
 /// row shape, level and baseline: the catalog row decides on the direct
 /// route, so the copy carries no resolved marker either.
+///
+/// The wrapper is called here as for a client that reports no route, so the
+/// direct route is assumed, not observed. `xhigh` on a Gemini row that
+/// states it is therefore still not applied, as the previous lowering did
+/// not apply it: the tag's request-local level is written only on a route
+/// the serving client observes (`gemini_applies_xhigh_as_the_request_local_level`
+/// in the preference module has the observed routes).
 #[test]
 fn the_preference_wrapper_matches_the_previous_lowering() {
     use crate::agent::reasoning_preference::lower_reasoning_preference;
@@ -2985,6 +3269,7 @@ fn the_preference_wrapper_matches_the_previous_lowering() {
     let baselines = baselines();
     let mut cases = 0_u32;
     let mut applied = 0_u32;
+    let mut gemini_xhigh_on_a_row_that_states_it = 0_u32;
     let mut reasons = std::collections::BTreeSet::new();
     for provider in [
         Provider::OpenAI,
@@ -3012,6 +3297,16 @@ fn the_preference_wrapper_matches_the_previous_lowering() {
                         level,
                         &mut expected_params,
                     );
+                    if provider == Provider::Gemini
+                        && level == Xhigh
+                        && catalog_row.as_ref().is_some_and(|row| {
+                            row.provider == Provider::Gemini
+                                && row.thinking == ThinkingSupport::GeminiThinkingLevel
+                                && row.effort_levels.contains(&Xhigh)
+                        })
+                    {
+                        gemini_xhigh_on_a_row_that_states_it += 1;
+                    }
                     let mut params = baseline.clone();
                     let actual = lower_reasoning_preference(
                         catalog_row.as_ref(),
@@ -3038,6 +3333,10 @@ fn the_preference_wrapper_matches_the_previous_lowering() {
     assert_eq!(rows.len(), 1 + 3 + 5 * 5 * 5);
     assert_eq!(cases, 5 * (1 + 3 + 5 * 5 * 5) * 34 * 7);
     assert!(applied > 1000, "the grid applies levels ({applied})");
+    assert!(
+        gemini_xhigh_on_a_row_that_states_it > 0,
+        "the grid asks for xhigh on Gemini rows that state it"
+    );
     // The grid reaches every reason the previous lowering could give.
     assert_eq!(
         reasons.into_iter().collect::<Vec<_>>(),

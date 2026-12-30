@@ -11,10 +11,13 @@
  * A second row follows the notice to its end as a host would: with the id
  * the notice names it reads the set (`MobHandle.gatingQuestions`; a set's
  * `pendingId` is the decision's id) and answers it
- * (`MobHandle.gatingAnswer`). The set then leaves the open sets and its
- * decision is no longer open. Its launch names a roster (one long-term
- * agent that is never sent anything): a gateway serves and lists the
- * questions of its agents only for a launch with a roster.
+ * (`MobHandle.gatingAnswer`). Its first reply names a choice the first
+ * question does not have: the gateway refuses it with the answer named
+ * (`DecisionFieldInvalidError`), the set is still listed as it was, and the
+ * corrected reply on the same `pendingId` is taken. The set then leaves the
+ * open sets and its decision is no longer open. Its launch names a roster
+ * (one long-term agent that is never sent anything): a gateway serves and
+ * lists the questions of its agents only for a launch with a roster.
  *
  * A row between the two pins what a launch WITHOUT a roster does with that
  * same set, as the gateway is today: the notice still arrives, and it is
@@ -124,7 +127,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 
-import { Meta, RpcError } from "../src/index.js";
+import { DecisionFieldInvalidError, Meta, RpcError } from "../src/index.js";
 import type { MetaRuntime, RosterProvider } from "../src/index.js";
 
 const gatewayBin = (process.env.META_RPC_GATEWAY_BIN ?? "").trim();
@@ -146,6 +149,9 @@ const ROSTER_AGENT = "held-question-row-agent";
 // refuses.
 const SEEDED_QUESTION = "q1";
 const SEEDED_CHOICE = "a";
+// A choice no question of the seeded set has: what the answering row names
+// in the reply the gateway refuses for that one answer.
+const NO_SUCH_CHOICE = "not-a-choice";
 
 // How long a row waits for an observation it expects.
 const WAIT_MS = 30_000;
@@ -581,6 +587,53 @@ describe("a question set pending before the gateway starts", { skip }, () => {
         JSON.stringify(asked),
       );
       assert.equal(asked.subjectDigest, noticed.rendering_ref, JSON.stringify([asked, noticed]));
+
+      // A reply at fault in one answer does not end the request: the gateway
+      // names the answer, the set is listed as it was, and the same pending
+      // id takes the corrected reply below.
+      const first = asked.questions[0];
+      assert.ok(
+        first.choices.every((choice) => choice.id !== NO_SUCH_CHOICE),
+        JSON.stringify(first),
+      );
+      const refused: unknown = await answered(
+        handle
+          .gatingAnswer(asked.pendingId, {
+            approverId: ANSWERS_AS,
+            presentedDigest: asked.subjectDigest,
+            answers: [
+              { questionId: first.id, answer: { kind: "choice", choiceId: NO_SUCH_CHOICE } },
+            ],
+          })
+          .then(
+            (taken) => taken,
+            (error: unknown) => error,
+          ),
+        "the refusal of a reply at fault in one answer (gatingAnswer)",
+        note,
+      );
+      assert.ok(
+        refused instanceof DecisionFieldInvalidError,
+        `the reply was not refused with a DecisionFieldInvalidError: ${JSON.stringify(refused)}`,
+      );
+      assert.equal(refused.code, -32602, refused.message);
+      assert.deepEqual(
+        [refused.field, refused.questionId, refused.reason],
+        ["answer", first.id, "unknown_choice"],
+        JSON.stringify(refused.data),
+      );
+      const afterRefusal = await answered(
+        handle.gatingQuestions(),
+        "the open question sets after the refusal",
+        note,
+      );
+      assert.deepEqual(
+        afterRefusal
+          .filter((one) => one.pendingId === asked.pendingId)
+          .map((one) => one.subjectDigest),
+        [asked.subjectDigest],
+        JSON.stringify(afterRefusal),
+      );
 
       // The host answers every question with its first choice, as the set it
       // read offers them.

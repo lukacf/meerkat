@@ -450,6 +450,7 @@ PYTHON_DATACLASS_LATER_FIELDS: dict[str, list[str]] = {
         "condition",
         "successor",
     ],
+    "WorkItemClaim": ["claim_revision"],
 }
 
 PUBLIC_RPC_CATALOG_OBJECT_TYPES = [
@@ -764,6 +765,7 @@ WORKGRAPH_RPC_CONTRACT_TYPES = [
     # A work item answered with its targets beside its released members: the
     # released WorkItem above keeps the members it was released with.
     "WorkItemView",
+    "WorkWaitNote",
     # Work orders: what a party reads of an order and the page the two
     # reads answer, their request shapes and the error data of a refused
     # call. The stored order record and its ledger entry have no wire form
@@ -776,12 +778,15 @@ WORKGRAPH_RPC_CONTRACT_TYPES = [
     "WorkOrderIdParams",
     "WorkOrderRead",
     "WorkOrdersResult",
-    # The responsibility register's one read (`workgraph/register/read`):
-    # its request shape, the readback it answers and the error data of a
+    # Register history, fresh citation and keyed participant input.
+    # Their request shapes, readback, receipt and error data of a
     # refused call. Like the order reads these are outside the fail-closed
     # parser closure: the SDKs read them with hand-written parsers
     # (`work_register.py`, `work-register.ts`).
+    "WorkRegisterCitation",
+    "WorkRegisterCiteParams",
     "WorkRegisterErrorData",
+    "WorkRegisterInputParams",
     "WorkRegisterReadParams",
     "WorkRegisterReadback",
     "WorkWaitStatusPage",
@@ -842,9 +847,14 @@ WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
     "WorkParticipantRole",
     "WorkProposalState",
     "WorkRegisterRole",
+    "WorkRegisterStep",
+    "WorkAdmissionKey",
     "WorkResponsibilityState",
     "WorkRulingState",
     "WorkVerdict",
+    "WorkDecisionStrength",
+    "WorkDecisionCertainty",
+    "WorkDecisionDuration",
     # The text ids and the scope the register's records name, so the fields
     # that hold them stay typed. The topic stands before the scope that
     # lists it: a Python alias is evaluated where it is assigned.
@@ -854,6 +864,11 @@ WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
     "WorkProposalId",
     "WorkResponsibilityId",
     "WorkRulingId",
+    "WorkDecisionSubjectId",
+    "WorkDecisionSubject",
+    "WorkDecisionAuthority",
+    "WorkRegisterInput",
+    "WorkRegisterOutcome",
     "WorkWaitCondition",
     "WorkWaitEndedBy",
     "WorkWaitOn",
@@ -883,8 +898,12 @@ WORKGRAPH_RPC_CONTRACT_HELPER_TYPES = [
     # a proposal with its answers, a ruling as it is read with its grant and
     # exceptions, and a delegation.
     "WorkActorRecord",
+    "WorkAdmission",
     "WorkDeciderBinding",
+    "WorkDecisionIdentity",
+    "WorkDecisionTerms",
     "WorkDecisionGrant",
+    "WorkDecisionInterpretation",
     "WorkDelegationRead",
     "WorkEdge",
     "WorkEvidenceRef",
@@ -896,11 +915,14 @@ WORKGRAPH_RPC_CONTRACT_HELPER_TYPES = [
     "WorkParticipant",
     "WorkProposal",
     "WorkProposalAnswer",
+    "WorkRegisterReceipt",
     "WorkResponsibility",
     "WorkResponsibilityTenure",
     "WorkRuling",
     "WorkRulingException",
     "WorkRulingRead",
+    "WorkRulingRevocation",
+    "WorkRulingSpend",
 ]
 
 MOB_RPC_CONTRACT_ALIAS_TYPES = [
@@ -917,6 +939,8 @@ MOB_RPC_CONTRACT_ALIAS_TYPES = [
     "WireMobMemberStatus",
     "WireMemberReloadRefusal",
     "WireMobRuntimeMode",
+    # `kickoff_notices` of `mob/spawn` and of a `mob/spawn_many` spec.
+    "WireMobKickoffNotices",
     "MobSpawnManyFailureCause",
     "MobSpawnManyResultStatus",
     "MobSpawnManyResultPayload",
@@ -2304,6 +2328,7 @@ def _sdk_contract_type_roster() -> list[str]:
 WORKGRAPH_PARSER_ROOT_TYPES = [
     "WorkItem",
     "WorkItemView",
+    "WorkWaitNote",
     "WorkEdge",
     "WorkGraphEvent",
     "WorkGraphItemsResponse",
@@ -4066,11 +4091,18 @@ def _work_register_vocabularies(schemas: dict) -> dict[str, list[str]]:
         ("proposal_states", "WorkProposalState"),
         ("ruling_states", "WorkRulingState"),
         ("verdicts", "WorkVerdict"),
+        ("decision_strengths", "WorkDecisionStrength"),
+        ("decision_certainties", "WorkDecisionCertainty"),
+        ("decision_durations", "WorkDecisionDuration"),
     ):
         values = _flat_string_enum_values(defs.get(name))
         if not values:
             raise KeyError(f"{name} must be a string enum in wire-types.json")
         vocabularies[label] = values
+    steps = _flat_string_enum_values(wire_schema["WorkRegisterOutcome"]["$defs"]["WorkRegisterStep"])
+    if not steps:
+        raise KeyError("WorkRegisterStep must be a string enum in wire-types.json")
+    vocabularies["steps"] = steps
     vocabularies["refusal_codes"] = _refusal_code_tags(
         wire_schema, "WireWorkRegisterRefusal"
     )
@@ -4170,6 +4202,21 @@ def generate_python_types(schemas: dict, output_dir: Path, *, has_comms: bool = 
     types_content += "    schema_warnings: Optional[list[Any]] = None\n"
     types_content += "    skill_diagnostics: Optional[dict] = None\n"
     types_content += "    reasoning_effort: Optional[dict[str, Any]] = None\n\n\n"
+
+    # WireSkillResolutionFailure
+    types_content += "@dataclass\nclass WireSkillResolutionFailure:\n"
+    types_content += '    """A skill a session\'s build asked for and left out."""\n'
+    types_content += "    skill_key: Optional[dict[str, Any]] = None\n"
+    types_content += "    reason: Optional[dict[str, Any]] = None\n\n\n"
+
+    # WireRunAnswer
+    types_content += "@dataclass\nclass WireRunAnswer(WireRunResult):\n"
+    types_content += (
+        '    """Run result and, beside it, the skills the session\'s build left out."""\n'
+    )
+    types_content += (
+        "    skill_resolution_failures: Optional[list[WireSkillResolutionFailure]] = None\n\n\n"
+    )
 
     types_content += "@dataclass\nclass WireToolResult:\n"
     types_content += '    """Tool result transcript item."""\n'
@@ -5304,6 +5351,15 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
     )
     types_content += "}\n\n"
 
+    types_content += "export interface WireSkillResolutionFailure {\n"
+    types_content += "  skill_key?: SkillKey;\n"
+    types_content += "  reason: { reason_type: string } & Record<string, unknown>;\n"
+    types_content += "}\n\n"
+
+    types_content += "export interface WireRunAnswer extends WireRunResult {\n"
+    types_content += "  skill_resolution_failures?: WireSkillResolutionFailure[];\n"
+    types_content += "}\n\n"
+
     types_content += "export interface WireToolResult {\n"
     types_content += "  tool_use_id: string;\n"
     types_content += "  content: WireToolResultContent;\n"
@@ -5706,12 +5762,16 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
     # lists no value by hand.
     work_register_vocabularies = _work_register_vocabularies(schemas)
     for const_name, label in (
+        ("WORK_REGISTER_STEPS", "steps"),
         ("WORK_REGISTER_ROLES", "roles"),
         ("WORK_PARTICIPANT_ROLES", "participant_roles"),
         ("WORK_RESPONSIBILITY_STATES", "responsibility_states"),
         ("WORK_PROPOSAL_STATES", "proposal_states"),
         ("WORK_RULING_STATES", "ruling_states"),
         ("WORK_VERDICTS", "verdicts"),
+        ("WORK_DECISION_STRENGTHS", "decision_strengths"),
+        ("WORK_DECISION_CERTAINTIES", "decision_certainties"),
+        ("WORK_DECISION_DURATIONS", "decision_durations"),
         ("WORK_REGISTER_REFUSAL_CODES", "refusal_codes"),
     ):
         items = ", ".join(json.dumps(v) for v in work_register_vocabularies[label])
@@ -6643,9 +6703,15 @@ def generate_typescript_version_compat(schemas: dict, output_dir: Path) -> None:
         "//",
         f"// {_version_compat_doc()}",
         "",
-        "function coreParts(version: string): number[] {",
-        '  const core = version.split("-", 1)[0].split("+", 1)[0];',
-        '  return core.split(".").map(Number);',
+        "// ContractVersion::from_str strips the first '-' and its suffix, then parses three u32s.",
+        "function coreParts(version: string): number[] | null {",
+        '  if (typeof version !== "string") return null;',
+        '  const fields = version.split("-", 1)[0].split(".");',
+        r"  if (fields.length !== 3 || !fields.every((field) => /^\+?[0-9]+$/.test(field))) {",
+        "    return null;",
+        "  }",
+        "  const parts = fields.map(Number);",
+        "  return parts.every((part) => part <= 0xffffffff) ? parts : null;",
         "}",
         "",
         "/**",
@@ -6655,7 +6721,7 @@ def generate_typescript_version_compat(schemas: dict, output_dir: Path) -> None:
         "export function isCompatibleWith(server: string, client: string): boolean {",
         "  const s = coreParts(server);",
         "  const c = coreParts(client);",
-        "  if (s.some(Number.isNaN) || c.some(Number.isNaN) || s.length < 2 || c.length < 2) {",
+        "  if (s === null || c === null) {",
         "    return false;",
         "  }",
         "  if (s[0] === 0 && c[0] === 0) {",
@@ -6677,19 +6743,30 @@ def generate_python_version_compat(schemas: dict, output_dir: Path) -> None:
         f"{_version_compat_doc()}\n"
         '"""\n\n'
         "from __future__ import annotations\n\n\n"
-        "def _core_parts(version: str) -> list[int]:\n"
-        '    core = version.split("-", 1)[0].split("+", 1)[0]\n'
-        '    return [int(part) for part in core.split(".")]\n\n\n'
+        "def _core_parts(version: str) -> list[int] | None:\n"
+        "    # ContractVersion::from_str strips the first '-' and its suffix, then parses three u32s.\n"
+        "    if not isinstance(version, str):\n"
+        "        return None\n"
+        '    fields = version.partition("-")[0].split(".")\n'
+        "    if len(fields) != 3:\n"
+        "        return None\n"
+        "    parts = []\n"
+        "    for field in fields:\n"
+        '        digits = field.removeprefix("+")\n'
+        "        if not digits.isascii() or not digits.isdecimal():\n"
+        "            return None\n"
+        '        digits = digits.lstrip("0") or "0"\n'
+        "        if len(digits) > 10 or int(digits) > 0xFFFFFFFF:\n"
+        "            return None\n"
+        "        parts.append(int(digits))\n"
+        "    return parts\n\n\n"
         "def is_compatible_with(server: str, client: str) -> bool:\n"
         '    """True iff a server contract version is compatible with a client version.\n\n'
         "    Canonical rule: 0.x requires same major+minor; >=1.0 requires same major.\n"
         '    """\n'
-        "    try:\n"
-        "        s_parts = _core_parts(server)\n"
-        "        c_parts = _core_parts(client)\n"
-        "    except (ValueError, IndexError):\n"
-        "        return False\n"
-        "    if len(s_parts) < 2 or len(c_parts) < 2:\n"
+        "    s_parts = _core_parts(server)\n"
+        "    c_parts = _core_parts(client)\n"
+        "    if s_parts is None or c_parts is None:\n"
         "        return False\n"
         "    if s_parts[0] == 0 and c_parts[0] == 0:\n"
         "        return s_parts[1] == c_parts[1]\n"
@@ -8458,6 +8535,49 @@ def verify_contract_inventory_coverage(
     )
 
 
+def generate_meta_file_contract(schema: dict, output_root: Path) -> None:
+    """Project the service vocabulary used by both Meta SDKs and Console.
+
+    Only the common, typed control operations are in FileCommand. Transport
+    endpoints for binary frames and caller lookup belong to the gateway.
+    """
+    command = schema["FileCommand"]
+    response_defs = schema["FileReply"]["$defs"]
+
+    def tags(union: dict, field: str) -> list[str]:
+        return [variant["properties"][field]["const"] for variant in union["oneOf"]]
+
+    rights = command["$defs"]["FileRight"]["enum"]
+    if rights != response_defs["FileRight"]["enum"]:
+        raise ValueError("FileRight differs between request and response")
+    vocabulary = [
+        ("FILE_RIGHTS", "FileRight", rights),
+        ("FILE_OPERATIONS", "FileOperation", tags(command, "op")),
+        ("FILE_STATUSES", "FileStatus", tags(response_defs["FileStatus"], "status")),
+        ("FILE_ERROR_CODES", "FileErrorCode", schema["FileErrorCode"]["enum"]),
+    ]
+    header = "Generated from artifacts/schemas/files.json by make regen-schemas."
+    limit = f'MAX_CHUNK_BYTES = {schema["max_chunk_bytes"]}'
+    py = [f"# {header}", "from typing import Literal, get_args", "", limit]
+    ts = [f"// {header}", f"export const {limit};"]
+    for constant, name, values in vocabulary:
+        if not values or not all(isinstance(v, str) for v in values) or len(set(values)) != len(values):
+            raise ValueError(f"Expected unique string values for {name}")
+        items = "\n".join(f"    {json.dumps(value)}," for value in values)
+        py.extend(["", f"{name} = Literal[\n{items}\n]",
+                   f"{constant}: tuple[{name}, ...] = get_args({name})"])
+        ts.extend(["", f"export const {constant} = {json.dumps(values)} as const;",
+                   f"export type {name} = (typeof {constant})[number];"])
+    for path, lines in [
+        ("meta/sdk/python/meerkat_meta/_file_contract.py", py),
+        ("meta/sdk/typescript/src/file-contract.generated.ts", ts),
+        ("meta/console/src/lib/file-contract.generated.ts", ts),
+    ]:
+        output = output_root / path
+        output.parent.mkdir(parents=True, exist_ok=True)
+        _write_generated(output, "\n".join(lines) + "\n")
+
+
 def main():
     args = parse_args()
     root = (args.root or Path(__file__).resolve().parent.parent.parent).resolve()
@@ -8470,6 +8590,9 @@ def main():
 
     schemas = load_schemas(artifacts_dir)
     print(f"Loaded {len(schemas)} schema files")
+
+    generate_meta_file_contract(schemas["files"], output_root)
+    print("Generated Meta file contracts")
 
     # Load available capabilities for conditional codegen
     available_caps = load_available_capabilities(artifacts_dir)

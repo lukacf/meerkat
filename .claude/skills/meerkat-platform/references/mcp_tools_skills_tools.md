@@ -198,8 +198,11 @@ may run. A refused call is an ordinary `access_denied` tool error.
   tools; each name must be a composed tool, a built-in family tool, a mob tool,
   an MCP `tool_names` entry or a bundle tool, or the build fails with
   `DeclaredToolUnknown` (unknown names are left to the call-time gate while the
-  profile has an MCP server without `tool_names`). `deny` and `read_only` are
-  re-applied on every build, resume included; a spawn cannot widen them.
+  profile has an MCP server without `tool_names`, while the member's grant gate
+  names an MCP server the build does not configure or sets
+  `unconfigured_mcp_servers = true`, or while a bundle the profile opts into is
+  withheld). `deny` and `read_only` are re-applied on every build, resume
+  included; a spawn cannot widen them.
 - Profiles supplied by a model through agent mob tools cannot set
   `mcp_servers`, `rust_bundles` or host-path skills.
 

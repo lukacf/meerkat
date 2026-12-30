@@ -134,6 +134,7 @@ pub fn spawn_comms_drain(
                 return;
             }
         };
+        comms_runtime.set_peer_file_access(adapter.peer_file_access());
         if let Err(error) = async {
             adapter
                 .stage_local_endpoint_for_comms_runtime(&session_id, comms_runtime.as_ref())
@@ -919,6 +920,17 @@ pub fn spawn_comms_drain(
                                 &message_marks,
                             )
                             .await;
+                            if message_marks.files.is_some() {
+                                let parties = candidate.from_peer_id().zip(comms_runtime.peer_id())
+                                    .filter(|_| sender_authentication == meerkat_core::PeerIngressSenderAuthentication::InProcess);
+                                crate::peer_attachments::attach_file_notices(
+                                    adapter.peer_file_access().as_ref(),
+                                    parties,
+                                    &mut input,
+                                    &message_marks,
+                                )
+                                .await;
+                            }
                         }
                         let governed = governed_comms_origin(
                             &candidate,
@@ -2966,37 +2978,68 @@ async fn publish_supervisor_trust_from_generated_obligation(
     obligation: &crate::protocol_supervisor_trust_publish::SupervisorTrustPublishObligation,
 ) -> Result<(), String> {
     let trusted_peer = trusted_peer_descriptor_from_supervisor_publish_obligation(obligation)?;
-    // A same-peer/key authorize may legitimately advance only the route
-    // metadata. The source-attributed trust store deliberately rejects a
-    // divergent Add from an existing source, so the generated publish
-    // protocol owns the update as Remove(old source row) -> Add(new row).
-    // Mint fail-closed cleanup from a second exact restatement before
-    // spending the first removal; generated obligations allow each mutation
-    // kind only once. This cleanup removes the newly-added row if the machine
-    // rejects its publish ACK. It deliberately does not restore the obsolete
-    // descriptor; the pending publish remains retryable with no stale trust.
-    let failure_cleanup_obligation = supervisor_route_publish_obligation(
+    // Add first. The source-attributed trust store answers an add of the row
+    // this source already holds, with the same key, address and privacy, as
+    // `created: false` and touches nothing. So a publish whose route is the
+    // published one never takes the supervisor's row out of the store, and
+    // every supervisor command a member's drain takes, except the revoke and
+    // the observation of a rotation, publishes one. A removal before the add
+    // left the member without a row for its supervisor until the add: a send
+    // to that peer in between ended as an unknown peer.
+    //
+    // A same-peer/key authorize or route refresh may legitimately carry
+    // another address, and the store deliberately refuses a divergent add
+    // from a source that already holds the peer. Only then does the generated
+    // publish protocol replace the row as Remove(old source row) -> Add(new
+    // row). The replacement follows any refused add, without reading the
+    // refusal: at worst it is the sequence every publish ran before.
+    //
+    // Generated obligations allow each mutation kind only once, so the
+    // replacement's add and the fail-closed cleanup come from a second exact
+    // restatement. The cleanup is minted before anything is spent. It removes
+    // the row if the machine rejects its publish ACK, and deliberately does
+    // not restore an obsolete descriptor; the pending publish remains
+    // retryable with no stale trust.
+    let restated_obligation = supervisor_route_publish_obligation(
         adapter,
         session_id,
         &trusted_peer,
-        "supervisor trust route replacement failure cleanup",
+        "supervisor trust route publish restatement",
     )
     .await?;
-    let replacement_cleanup_authority = supervisor_publish_cleanup_authority(obligation)?;
-    let failure_cleanup_authority =
-        supervisor_publish_cleanup_authority(&failure_cleanup_obligation)?;
-    apply_generated_private_trust_remove(
+    let failure_cleanup_authority = supervisor_publish_cleanup_authority(&restated_obligation)?;
+    if let Err(refused_add) = apply_generated_private_trust_add(
         comms_runtime,
-        obligation.peer_id().clone(),
-        replacement_cleanup_authority,
-    )
-    .await?;
-    apply_generated_private_trust_add(
-        comms_runtime,
-        trusted_peer,
+        trusted_peer.clone(),
         supervisor_publish_authority(obligation)?,
     )
-    .await?;
+    .await
+    {
+        // Both halves of the replacement are minted before either is spent.
+        let replacement_cleanup_authority = supervisor_publish_cleanup_authority(obligation)?;
+        let replacement_publish_authority = supervisor_publish_authority(&restated_obligation)?;
+        tracing::debug!(
+            %session_id,
+            peer_id = %obligation.peer_id(),
+            epoch = obligation.epoch(),
+            refused_add = %refused_add,
+            "supervisor trust publish replaces the route row after a refused add"
+        );
+        apply_generated_private_trust_remove(
+            comms_runtime,
+            obligation.peer_id().clone(),
+            replacement_cleanup_authority,
+        )
+        .await
+        .map_err(|error| format!("{error}; the add before the replacement: {refused_add}"))?;
+        apply_generated_private_trust_add(
+            comms_runtime,
+            trusted_peer,
+            replacement_publish_authority,
+        )
+        .await
+        .map_err(|error| format!("{error}; the add before the replacement: {refused_add}"))?;
+    }
     if let Err(error) = adapter
         .stage_supervisor_trust_published(
             session_id,
@@ -9041,6 +9084,7 @@ mod tests {
     mod peer_attachment_lines;
     mod peer_input_ended_unrun;
     mod peer_message_marks;
+    mod supervisor_route_refresh;
 
     fn durable_direct_member_test_machine() -> Arc<MeerkatMachine> {
         Arc::new(
@@ -17463,6 +17507,100 @@ mod tests {
             trusted_peer_ids.lock().await.is_empty(),
             "invalid bootstrap must not temporarily publish supervisor trust just to route rejection"
         );
+    }
+
+    #[tokio::test]
+    async fn revoke_supervisor_cannot_spend_the_pending_rotation_remove() {
+        use crate::meerkat_machine::dsl::SupervisorRotationPhase;
+        use std::sync::atomic::Ordering;
+
+        let (adapter, session_id) = bind_material_adapter().await;
+        let carrier = bootstrap_runtime(PEER_ID_RECEIVER, "inproc://receiver", Some("token"));
+        let attempts = Arc::clone(&carrier.remove_attempts);
+        let trusted = Arc::clone(&carrier.trusted_peer_ids);
+        let replies = Arc::clone(&carrier.sent_commands);
+        let runtime: Arc<dyn CommsRuntime> = Arc::new(carrier);
+        let spec = current_supervisor_bridge_spec();
+        let previous = TrustedPeerDescriptor::try_from(spec.clone()).expect("previous supervisor");
+        bind_supervisor_for_materialized_session(
+            &adapter,
+            &session_id,
+            runtime.as_ref(),
+            &previous,
+            1,
+        )
+        .await
+        .expect("publish previous route");
+        let bound =
+            BoundSupervisorState::from_binding(&adapter.supervisor_binding(&session_id).await)
+                .expect("previous binding");
+        let operation_id = SupervisorRotationOperationId::new().to_string();
+        let next = trusted_supervisor_descriptor(0xbb);
+        let submission = adapter
+            .submit_supervisor_rotation(
+                &session_id,
+                GeneratedSupervisorRotationSubmit {
+                    operation_id: operation_id.clone(),
+                    next: GeneratedSupervisorBinding {
+                        name: next.name.to_string(),
+                        peer_id: next.peer_id.as_str(),
+                        address: next.address.to_string(),
+                        signing_public_key: signing_public_key_for_descriptor(&next),
+                        epoch: 2,
+                    },
+                    preflight_rejection: None,
+                    sender_peer_id: Some(bound.peer_id.clone()),
+                    sender_signing_public_key: Some(bound.signing_public_key.clone()),
+                },
+            )
+            .await
+            .expect("submit rotation without starting its worker");
+        assert!(matches!(submission, SupervisorRotationSubmission::New(_)));
+
+        // Both paths reply NotBound. Only a normal pending revoke may also
+        // spend the removal authority after replying.
+        let retry = bridge_candidate(
+            &bound.peer_id,
+            &BridgeCommand::RevokeSupervisor(BridgeSupervisorPayload {
+                supervisor: spec,
+                epoch: bound.epoch,
+                protocol_version: SUPERVISOR_BRIDGE_PROTOCOL_VERSION,
+            }),
+        );
+        assert!(
+            try_handle_supervisor_bridge_command(&adapter, &session_id, &runtime, &retry).await
+        );
+        assert!(matches!(
+            recorded_bridge_replies(&replies).await.as_slice(),
+            [(
+                _,
+                BridgeReply::Rejected {
+                    cause: BridgeRejectionCause::NotBound,
+                    ..
+                }
+            )]
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        assert!(trusted.lock().await.contains(&bound.peer_id));
+
+        drive_supervisor_rotation(
+            &adapter,
+            &session_id,
+            &runtime,
+            SupervisorRotationDriveContext {
+                operation_id: &operation_id,
+                previous: &bound,
+                next: &next,
+                next_epoch: 2,
+                phase: SupervisorRotationPhase::PreviousRevokePending,
+            },
+        )
+        .await
+        .expect("rotation owns the removal and the checkpoint");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let peers = trusted.lock().await;
+        assert!(!peers.contains(&bound.peer_id));
+        assert!(peers.contains(&next.peer_id.to_string()));
     }
 
     #[tokio::test]

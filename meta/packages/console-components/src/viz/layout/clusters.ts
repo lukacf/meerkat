@@ -23,7 +23,31 @@ export const CLUSTERS = {
   /** A bundle starts this far outside its rings, and passes other groups this far out. */
   bundleGap: 4,
   bundleClear: 14,
+  /** Above this, show the links of one group at a time by default. */
+  densePairs: 24,
 } as const;
+
+function along(cluster: PlacedCluster, towardX: number, towardY: number): LayoutPoint {
+  const length = Math.hypot(towardX - cluster.cx, towardY - cluster.cy) || 1;
+  const reach = cluster.r + CLUSTERS.bundleGap;
+  return { x: cluster.cx + ((towardX - cluster.cx) / length) * reach, y: cluster.cy + ((towardY - cluster.cy) / length) * reach };
+}
+
+/** A dense graph can have a link for every pair. Scanning every group for
+ * each link is cubic and the long arcs squeeze the groups out of the frame.
+ * Clip behind intervening groups when painting. A shallow bow separates
+ * longer links from adjacent ones, always within the reserved margin. */
+function denseRoute(a: PlacedCluster, b: PlacedCluster): BundleRoute {
+  const dx = b.cx - a.cx;
+  const dy = b.cy - a.cy;
+  const distance = Math.hypot(dx, dy) || 1;
+  const bend = Math.min(CLUSTERS.pad, Math.max(0, (distance - a.r - b.r - CLUSTERS.groupGap) / 4));
+  const cx = (a.cx + b.cx) / 2 - dy / distance * bend;
+  const cy = (a.cy + b.cy) / 2 + dx / distance * bend;
+  const start = along(a, cx, cy);
+  const end = along(b, cx, cy);
+  return { x0: start.x, y0: start.y, cx, cy, x1: end.x, y1: end.y, bowed: bend > 0 };
+}
 
 /**
  * The line between groups `a` and `b`: straight, unless a group of `others`
@@ -49,11 +73,6 @@ export function routeBundle(a: PlacedCluster, b: PlacedCluster, others: readonly
     // grazing their outer rings, stays straight (bowing would hit the other).
     if (Math.abs(d) < other.r - 2) blocking.push({ t, d, r: other.r });
   }
-  const along = (cluster: PlacedCluster, towardX: number, towardY: number): LayoutPoint => {
-    const length = Math.hypot(towardX - cluster.cx, towardY - cluster.cy) || 1;
-    const reach = cluster.r + CLUSTERS.bundleGap;
-    return { x: cluster.cx + ((towardX - cluster.cx) / length) * reach, y: cluster.cy + ((towardY - cluster.cy) / length) * reach };
-  };
   if (blocking.length === 0) {
     const start = along(a, b.cx, b.cy);
     const end = along(b, a.cx, a.cy);
@@ -200,18 +219,33 @@ export function layoutClusters(
     const height = arranged.reduce((sum, line) => sum + Math.max(...line.map((shape) => shape.r * 2)) + CLUSTERS.labelRoom, 0) + (arranged.length - 1) * (CLUSTERS.groupGap / 2);
     return { width: width + 2 * CLUSTERS.pad, height: height + 2 * CLUSTERS.pad };
   };
-  let rows = arrange(shapes.length);
+  let rows: Shape[][] = [];
   let best = -Infinity;
+  let bestScale = 1;
+  let firstWidth = 2 * CLUSTERS.pad - CLUSTERS.groupGap;
   for (let columns = 1; columns <= shapes.length; columns += 1) {
+    firstWidth += 2 * shapes[columns - 1]!.r + CLUSTERS.groupGap;
+    // The first row can only grow. Wider candidates cannot improve the fit.
+    if (frameW / firstWidth <= best + 1e-6) break;
     const arranged = arrange(columns);
     const { width, height } = extent(arranged);
     const scale = Math.min(frameW / width, frameH / height);
-    if (scale > best + 1e-6) {
-      best = scale;
+    // Prefer even rows to a nearly empty last line for a marginal gain
+    // in scale. Still give the groups room to breathe in a short frame.
+    const score = scale * Math.sqrt(shapes.length / (columns * arranged.length));
+    if (score > best + 1e-6) {
+      best = score;
+      bestScale = scale;
       rows = arranged;
     }
   }
-  const usable = extent(rows).width - 2 * CLUSTERS.pad;
+  const width = extent(rows).width;
+  // When height limits the fit, let longer names use the spare horizontal
+  // room. Cap the gap so small maps stay together on a wide monitor.
+  const gaps = rows[0]!.length - 1;
+  const spacing = gaps > 0 ? Math.min(CLUSTERS.groupGap, Math.max(0, (frameW / bestScale - width) / gaps)) : 0;
+  const usable = width - 2 * CLUSTERS.pad + gaps * spacing;
+  const gap = CLUSTERS.groupGap + spacing;
 
   const boxes = new Map<string, VizNodeBox>();
   const clusters: PlacedCluster[] = [];
@@ -220,7 +254,7 @@ export function layoutClusters(
   let maxX = 0;
   for (const line of rows) {
     const height = Math.max(...line.map((shape) => shape.r * 2));
-    const width = line.reduce((sum, shape) => sum + shape.r * 2, 0) + (line.length - 1) * CLUSTERS.groupGap;
+    const width = line.reduce((sum, shape) => sum + shape.r * 2, 0) + (line.length - 1) * gap;
     let x = CLUSTERS.pad + Math.max(0, (usable - width) / 2);
     for (const shape of line) {
       const cx = x + shape.r;
@@ -246,7 +280,7 @@ export function layoutClusters(
         count: shape.members.length + (shape.lead ? 1 : 0),
         lead: shape.lead?.id,
       });
-      x += shape.r * 2 + CLUSTERS.groupGap;
+      x += shape.r * 2 + gap;
       maxX = Math.max(maxX, cx + shape.r);
     }
     y += height + CLUSTERS.labelRoom + CLUSTERS.groupGap / 2;
@@ -265,7 +299,7 @@ export function layoutClusters(
       bundle.count += 1;
       if (!bundle.relations.includes(edge.relation)) bundle.relations.push(edge.relation);
     } else {
-      bundles.set(key, { id: `bundle:${from}:${to}`, from, to, count: 1, relations: [edge.relation as VizRelation], route: STRAIGHT });
+      bundles.set(key, { id: `bundle:${from.length}:${from}:${to}`, from, to, count: 1, relations: [edge.relation as VizRelation], route: STRAIGHT });
     }
   }
 
@@ -275,6 +309,10 @@ export function layoutClusters(
   for (const bundle of bundles.values()) {
     const a = clusterById.get(bundle.from)!;
     const b = clusterById.get(bundle.to)!;
+    if (bundles.size > CLUSTERS.densePairs) {
+      bundle.route = denseRoute(a, b);
+      continue;
+    }
     bundle.route = routeBundle(a, b, clusters, centre);
     if (!bundle.route.bowed) continue;
     const extent = routeExtent(bundle.route);

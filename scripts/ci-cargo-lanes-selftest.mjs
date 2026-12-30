@@ -38,9 +38,12 @@ import {
   GUARD_LANE_INPUTS,
   HOSTED_RUNNER_EXCLUDED_BINARIES,
   HOSTED_RUNNER_EXCLUDED_TESTS,
+  LIVE_ROUNDTRIP,
+  closureNoTests,
   MOB_CHAIN_CLIPPY_HEADS,
   MOB_CHAIN_INVALIDATED,
   PARTITIONED_UNIT_PACKAGES,
+  pairConnectConsole,
   PR_UNIT_BUDGET_MINUTES,
   RELEASE_CANDIDATE_PATHS,
   ROW_DURATIONS,
@@ -229,7 +232,7 @@ function unitPartLanes(rows, label) {
     const features = tokens[at + 1].split(",");
     for (const feature of added) assert.equal(features.filter((name) => name === feature).length, 1, `${label}: ${row.name} passes ${feature} once`);
     assert.deepEqual(
-      features.filter((name) => name === split.split || name.startsWith(split.part)),
+      features.filter((name) => name === split.split || name.startsWith(split.part) || split.subsets?.includes(name)),
       added,
       `${label}: ${row.name} passes the split feature and its own part only`,
     );
@@ -612,7 +615,7 @@ function assertHookParity(plan, label) {
   for (const row of plan.closure_test_rows) {
     assert.ok(row.binaries.length > 0, `${label}: ${row.name} names its binaries`);
     assert.ok(["ci-unit", "ci-integration"].includes(row.profile), `${label}: ${row.name} profile ${row.profile}`);
-    assert.ok(["warn", "fail"].includes(row.no_tests), `${label}: ${row.name} no-tests policy`);
+    assert.equal(row.no_tests, closureNoTests(row.binaries), `${label}: ${row.name} no-tests policy`);
     // Core's rows run on the hook's stack; a product's on its own test
     // stack (ci/products.json test_stack) when it sets one.
     const productStack = PRODUCTS.find((product) => product.name === row.product && product.name !== CORE)?.testStack;
@@ -768,8 +771,24 @@ if (section()) {
   assert.deepEqual(plan.unit_deferred, [], "runtime unit tests are not deferred");
   assert.ok(!plan.unit_deferred_chain.includes("meerkat-runtime"), "runtime remains outside the mob build chain");
   const runtimeRows = unitOf(plan).shards.filter((shard) => shard.packages.includes("meerkat-runtime"));
-  assert.ok(runtimeRows.length > 0, "runtime's unit lane has rows");
+  assert.equal(runtimeRows.length, 2, "runtime retains both hash partitions");
+  const runtime = plan.package_model["meerkat-runtime"];
+  const pkg = WORKSPACE_BY_NAME.get("meerkat-runtime");
+  const tests = join(dirname(pkg.manifest_path), "tests", "/");
+  const roots = new Set(pkg.targets.filter((target) => target.kind.includes("test")).map((target) => target.src_path));
+  let integrationLines = 0;
+  for (const file of roots) {
+    if (file.startsWith(tests) && !pkg.targets.some((target) => target.src_path === file && !target.kind.includes("test"))) {
+      integrationLines += readFileSync(file, "utf8").split("\n").length;
+    }
+  }
+  assert.ok(integrationLines > 0, "the runtime has independent integration binaries");
+  assert.equal(runtime.unit_lines, runtime.lines - integrationLines, "exclude only the integration target roots");
+  const cost = runtime.unit_lines + 8000 * runtime.dependency_closure;
+  assert.equal(runtime.unit_estimated_minutes, Math.round((1 + cost / 35000) * 10) / 10);
   for (const row of runtimeRows) {
+    assert.equal(row.estimated_cost, cost, "each partition builds the entire unit target with its dependencies");
+    assert.equal(row.estimated_minutes, runtime.unit_estimated_minutes);
     assert.equal(unitRowBudget(plan, row), 24, `${row.name}: a partition row has the lane's own cap`);
     assert.ok(row.estimated_minutes <= 24, `${row.name}: runtime's unit lane fits its cap`);
   }
@@ -941,7 +960,8 @@ if (section()) {
   for (const [name, model] of Object.entries(plan.package_model)) {
     if (!model.heavy_chain) {
       const budget = plan.pr_unit_lane_budget_minutes[name] ?? plan.pr_unit_budget_minutes;
-      assert.ok(model.estimated_minutes <= budget, `${name} models ${model.estimated_minutes} min alone, over its ${budget} min budget`);
+      const minutes = model.unit_estimated_minutes ?? model.estimated_minutes;
+      assert.ok(minutes <= budget, `${name} models ${minutes} min alone, over its ${budget} min budget`);
     }
   }
   for (const row of plan.unit_shards) {
@@ -1355,6 +1375,7 @@ for (const path of [
   "scripts/cargo-fast-nextest",
   "scripts/ci-cargo-lanes.mjs",
   "scripts/ci-hook-coverage.mjs",
+  "scripts/ci-connect-composition.sh",
   "scripts/ci-verify-row-binaries.mjs",
   "scripts/ci-non-rust-readers.mjs",
   // They decide when a release projection reuses its parent's evidence.
@@ -2021,6 +2042,9 @@ if (section()) {
     assert.deepEqual({ ...candidate, candidate: null }, plain, `${path}: a candidate's pull request is planned as without the flag`);
     assertLanes(candidate, `candidate pull request (${path})`);
   }
+  const marker = ["ci/release-candidate"];
+  assert.equal(planFor(marker, ["--event", "push", "--candidate-only"]).generated_contract, true);
+  assert.equal(planFor(marker, candidateArgs).generated_contract, false);
   // A push is never held back, and neither is a pull request whose diff is
   // unknown.
   const push = planFor([source], ["--event", "push", "--candidate-only"]);
@@ -2410,6 +2434,9 @@ if (section()) {
         const where = `${label}: ${key} ${row.name}`;
         // The unit jobs run `${TARGETS}` and refuse any other value.
         assert.ok(["--lib", "--bins", "--lib --bins"].includes(row.targets), `${where}: targets ${row.targets}`);
+        if (key.includes("feature") || row.filter || row.partition || row.unit_part || row.known_reds) {
+          assert.equal(row.empty_units, undefined, where);
+        }
         const flags = row.targets.split(" ");
         const lib = row.packages.some((name) => LIB_KINDS.some((kind) => kinds.get(name).has(kind)));
         const bins = row.packages.some((name) => kinds.get(name).has("bin"));
@@ -2429,6 +2456,16 @@ if (section()) {
     run(["--format", "github", "--", "Cargo.lock"]).stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
   );
   const mainRows = ["main_unit_shard_matrix", "main_unit_rest_shard_matrix"].flatMap((key) => JSON.parse(lines[key]).include);
+  // Keep a conformance-only PR's deferral and its push job for the gate.
+  // A light package like meerkat-client runs in the PR itself.
+  const conformance = ["meta/crates/meta-store-conformance/src/lib.rs"];
+  const pr = ["--event", "pull_request"];
+  assert.deepEqual(planFor(conformance, pr).unit_deferred, ["meta-store-conformance"]);
+  assert.deepEqual(planFor(conformance).main_unit_shards.map((row) => row.empty_units), ["meta-store-conformance"]);
+  const client = planFor(["crates/meerkat-client/src/lib.rs"], pr);
+  assert.deepEqual(client.unit_shards.map((row) => row.empty_units), ["meerkat-client"]);
+  assert.equal(mainRows.find((row) => row.name === "meta-store-conformance")?.empty_units, "meta-store-conformance");
+  assert.equal(mainRows.find((row) => row.packages === "-p rkat")?.empty_units, undefined);
   assert.equal(mainRows.find((row) => row.packages === "-p rkat")?.targets, "--bins", "the matrix carries a row's targets");
   // The three unit jobs run the row's targets.
   const workflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
@@ -2592,10 +2629,11 @@ if (section()) {
 
 // The two-wave lanes in ci.yml: each lane's rest wave is a copy of its job
 // that differs only in its key, its needs (the stagger job), its row count
-// and its matrix; the stagger job waits on a push only; the short lanes queue
-// behind it, the long single lanes do not; and the gate waits for every wave.
+// and its matrix. The short lanes wait for stagger on pushes and dispatches,
+// and accept its intentional skip on PRs. The gate waits for every wave.
 if (section()) {
   const workflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+  const ready = "!cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success')";
   for (const [job, firstCount, restCount, matrix, restMatrix] of [
     ["clippy", "shard_first_count", "shard_rest_count", "shard_matrix", "shard_rest_matrix"],
     ["main-unit", "main_unit_first_count", "main_unit_rest_count", "main_unit_shard_matrix", "main_unit_rest_shard_matrix"],
@@ -2611,7 +2649,8 @@ if (section()) {
       if (line === "    needs: changes") return assert.equal(twin, "    needs: [changes, stagger]", `${job}: the rest wave waits for the stagger job`);
       if (line.startsWith("    if: ")) {
         assert.ok(line.includes(`needs.changes.outputs.${firstCount} != '0'`), `${job}: the first wave runs when it holds rows`);
-        return assert.equal(twin, line.replace(firstCount, restCount), `${job}: the rest wave runs when it holds rows, on the job's condition`);
+        const condition = line.slice("    if: ${{ ".length, -3).replace(/^needs\.changes\.result == 'success' && /, "");
+        return assert.equal(twin, "    if: ${{ " + ready + " && (" + condition.replace(firstCount, restCount) + ") }}", `${job}: the rest wave runs when it holds rows, on the job's condition`);
       }
       if (line.startsWith("      matrix: ")) {
         assert.equal(line, `      matrix: \${{ fromJSON(needs.changes.outputs.${matrix}) }}`, `${job}: first-wave matrix`);
@@ -2620,11 +2659,10 @@ if (section()) {
       assert.fail(`${job}: the rest wave differs from the job in ${JSON.stringify(line)} / ${JSON.stringify(twin)}`);
     });
   }
-  // The push runner: a runs-on line that reads MEERKAT_CI_PUSH_RUNNER is one
-  // of two exact lines. A pull request evaluates either to ubuntu-24.04 or
-  // to the Meta unit runner, never to the push runner, so code from a fork
-  // never reaches a runner that variable names. The only other read is the
-  // record the attestation keeps of it.
+  // Only the release classifier may use the main-push form. All other
+  // reads in runs-on must match one of the two Cargo forms. A pull
+  // request resolves to ubuntu-24.04 or the Meta unit runner. This keeps
+  // fork code off the push pool. The attestation records the selector.
   const pushRunnerLines = new Set([
     "    runs-on: ${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}",
     "    runs-on: ${{ github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04') }}",
@@ -2632,8 +2670,18 @@ if (section()) {
   const pushRunnerReads = workflow
     .split("\n")
     .filter((line) => line.includes("vars.MEERKAT_CI_PUSH_RUNNER") && !line.trim().startsWith("#"));
-  const pushRunnerJobs = pushRunnerReads.filter((line) => line.startsWith("    runs-on: "));
-  assert.equal(pushRunnerJobs.length, 17, "seventeen jobs choose the push runner");
+  const releaseClassifier =
+    "    runs-on: \"${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release Core and Meta ') && contains(github.event.head_commit.message, 'CI-Plan: workspace') && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\\\"ubuntu-24.04\\\"') || 'ubuntu-24.04' }}\"";
+  assert.deepEqual(
+    jobLines(workflow, "changes").filter((line) => line.startsWith("    runs-on:")),
+    [releaseClassifier],
+    "only a release push to main can route change classification to the push runner",
+  );
+  const pushRunnerJobs = pushRunnerReads.filter(
+    (line) => line.startsWith("    runs-on: ") && line !== releaseClassifier,
+  );
+  assert.equal(pushRunnerReads.filter((line) => line === releaseClassifier).length, 1);
+  assert.equal(pushRunnerJobs.length, 17, "seventeen Cargo jobs choose the push runner");
   for (const line of pushRunnerJobs) {
     assert.ok(pushRunnerLines.has(line), `a runs-on line reads the push runner outside its two bound forms: ${line}`);
   }
@@ -2658,6 +2706,22 @@ if (section()) {
       `${job}: ${timeout?.trim() ?? "no timeout-minutes"}, not 120 (a feature row that is cold after a version bump takes over 60 minutes, and a longer cap only delays a hung row)`,
     );
   }
+  // A product's rustdoc row documents the product's whole dependency graph,
+  // and that graph grows with the products. `Rustdoc (connect 1/2, 5 crates,
+  // all features)` took 55m57s on main push 48281723968 and was cancelled at
+  // the old 60-minute cap on the next one, 48319089466, with no finding
+  // printed: a row without a verdict, where the round's product evidence
+  // needs one. Its neighbour ended 107 seconds under that cap. The job runs
+  // on a push or a dispatch only and allows exactly 90 minutes: room for such
+  // a row, and no more, so a hung row still fails.
+  {
+    const timeout = jobLines(workflow, "rustdoc").find((line) => /^    timeout-minutes: /.test(line));
+    assert.equal(
+      timeout,
+      "    timeout-minutes: 90",
+      `rustdoc: ${timeout?.trim() ?? "no timeout-minutes"}, not 90 (a product's row that took 56 minutes one push was cancelled at 60 on the next, and a longer cap only delays a hung row)`,
+    );
+  }
   // The integration suites, the example web suites and the confinement lane
   // compile cold on the first push or dispatch of a tree that changes
   // meerkat-core: a pull request keeps its caps, a push or dispatch gets
@@ -2665,7 +2729,7 @@ if (section()) {
   // published floor compiles cold on the first push after a Core release,
   // when the registry copies of the new version are in no cache yet.
   for (const [job, pullRequest, push] of [
-    ["integration", 30, 110],
+    ["integration", 30, 150],
     ["example-web", 25, 100],
     ["mcp-confinement-positive", 40, 50],
     ["published-floor", 60, 180],
@@ -2835,7 +2899,7 @@ if (section()) {
     );
     assert.ok(
       jobLines(workflow, "wasm-timers").includes(
-        "    if: ${{ (github.event_name == 'push' && needs.changes.outputs.release_projection != 'true' && needs.changes.outputs.core_paths_changed == 'true') || needs.changes.outputs.example_web_wasm == 'true' }}",
+        "    if: ${{ !cancelled() && needs.changes.result == 'success' && needs.stagger.result == (github.event_name == 'pull_request' && 'skipped' || 'success') && ((github.event_name == 'push' && needs.changes.outputs.release_projection != 'true' && needs.changes.outputs.core_paths_changed == 'true') || needs.changes.outputs.example_web_wasm == 'true') }}",
       ),
       "the WASM timer lane, which compiles the same closure, runs with the web wasm build (a push that changes only a product's tree runs neither)",
     );
@@ -2856,9 +2920,10 @@ if (section()) {
   );
   const stagger = jobLines(workflow, "stagger").join("\n");
   assert.match(stagger, /^    needs: changes$/m, "the stagger job follows the classification");
-  assert.match(stagger, /STAGGER_SECONDS: \$\{\{ github\.event_name == 'pull_request' && '0' \|\| '30' \}\}/, "it waits on a push only");
-  assert.match(stagger, /run: sleep "\$\{STAGGER_SECONDS\}"$/m);
-  for (const job of ["ratchets", "integration", "governed-jsonl", "sdk-host", "example-web", "wasm-timers", "bazel-graph"]) {
+  assert.match(stagger, /^    if: \$\{\{ github\.event_name != 'pull_request' \}\}$/m);
+  assert.match(stagger, /^        run: sleep 30$/m);
+  assert.ok(jobLines(workflow, "ratchets").includes("    if: ${{ " + ready + " }}"));
+  for (const job of ["ratchets", "integration", "governed-jsonl", "sdk-host", "example-web", "wasm-timers", "bazel-graph", "published-floor", "connect-checks"]) {
     assert.ok(jobLines(workflow, job).includes("    needs: [changes, stagger]"), `${job} is a short lane: it waits for the stagger job`);
   }
   for (const job of ["wasm-check", "governance-gates", "mcp-confinement-positive", "tlc-audits", "main-unit-archive-build", "clippy", "main-unit", "closure-tests", "feature-check", "rustdoc", "closure-check"]) {
@@ -3038,6 +3103,125 @@ if (section()) {
     workflow.includes("      closure_check_matrix: ${{ steps.plan.outputs.closure_check_matrix }}\n"),
     "the classification job exports closure_check_matrix",
   );
+}
+
+// A job that sets up sccache through the repository's action names its
+// compiler wrapper itself, in a RUSTC_WRAPPER of the job: sccache, or, in the
+// jobs of ci.yml that run the planner's rows over its packages (the two
+// Clippy jobs and the six that build or check those rows),
+// scripts/ci-clippy-sccache-wrapper. The action reads that name when it has
+// to leave a job without sccache (the release could not be downloaded, or its
+// server did not start): sccache becomes an empty wrapper, and the other
+// wrapper stays, over a pass-through, because a lint, a build or a check of
+// meerkat-meta's library test target aborts without the dependency graph
+// that wrapper gives it (scripts/test-setup-sccache-ci.sh runs both). So a
+// third kind of wrapper fails here until the action's fallback knows it,
+// those jobs must name that wrapper, and no step of a workflow that uses the
+// action may write a RUSTC_WRAPPER of its own. meta-ci.yml's three jobs that
+// build one part of the same target on a pull request keep sccache itself:
+// with the graph that compilation held 13.8 and 14.7 GiB on two hosts, too
+// much for their runner's 16 GiB. This row reads lines, so such a workflow
+// may name the variable in one spelling only, `RUSTC_WRAPPER: <wrapper>` on a
+// line of an `env`: a key in quotes, a flow mapping or a line of a script
+// that sets or unsets it would name or write a wrapper that was never
+// compared here, and fails for that. A line may read the variable, in the
+// forms `reads` lists: a read names no wrapper.
+if (section()) {
+  const workflows = resolve(root, ".github/workflows");
+  const clippyWrapper = "${{ github.workspace }}/scripts/ci-clippy-sccache-wrapper";
+  // `${RUSTC_WRAPPER}` and `${RUSTC_WRAPPER:-<word>}` in a script, and
+  // `env.RUSTC_WRAPPER` in an expression. A mention that is left on a line
+  // once these are taken out names, sets or unsets the variable (`:=` assigns)
+  // or reads it in a form that is not read here: `$RUSTC_WRAPPER`, or a
+  // default that is more than a word, since a command in it could write.
+  const reads = /\$\{RUSTC_WRAPPER(?::-[\w./-]*)?\}|\benv\.RUSTC_WRAPPER\b/g;
+  const withoutReads = (line) => line.replace(reads, "");
+  const namesTheVariable = (line) => !line.trim().startsWith("#") && withoutReads(line).includes("RUSTC_WRAPPER");
+  // The reading itself, on lines no workflow has today.
+  for (const [line, named] of [
+    ['echo "wrapper: ${RUSTC_WRAPPER}"', false],
+    ['echo "wrapper: ${RUSTC_WRAPPER:-none}"', false],
+    ['echo "${RUSTC_WRAPPER}" "${RUSTC_WRAPPER:-/usr/bin/sccache}"', false],
+    ["if: ${{ env.RUSTC_WRAPPER == 'sccache' }}", false],
+    ["# RUSTC_WRAPPER: sccache", false],
+    ['echo "wrapper: $RUSTC_WRAPPER"', true],
+    ['echo "wrapper: ${RUSTC_WRAPPER:-not set}"', true],
+    ['echo "wrapper: ${RUSTC_WRAPPER:-$(date)}"', true],
+    ['echo "${RUSTC_WRAPPER:+set}"', true],
+    [': "${RUSTC_WRAPPER:=sccache}"', true],
+    ["unset RUSTC_WRAPPER", true],
+    ["RUSTC_WRAPPER= cargo clippy", true],
+    ['"RUSTC_WRAPPER": sccache', true],
+    ["'RUSTC_WRAPPER': sccache", true],
+    ["env: { RUSTC_WRAPPER: sccache }", true],
+    ["CARGO_BUILD_RUSTC_WRAPPER: sccache", true],
+    ["RUSTC_WRAPPER: ${{ env.RUSTC_WRAPPER }}", true],
+    ["DIR: ${{ env.RUSTC_WRAPPER_DIR }}", true],
+  ]) {
+    assert.equal(
+      namesTheVariable(`          ${line}`),
+      named,
+      `${line}: ${named ? "names, sets or unsets the variable, or reads it in a form that is not read here" : "only reads the variable, or is a comment"}`,
+    );
+  }
+  const users = readdirSync(workflows)
+    .filter((name) => /\.ya?ml$/.test(name))
+    .map((name) => ({ name, text: readFileSync(join(workflows, name), "utf8") }))
+    .filter(({ text }) => text.includes("uses: ./.github/actions/setup-sccache-ci"));
+  assert.ok(users.some(({ name }) => name === "ci.yml"), "ci.yml sets up sccache through the repository's action");
+  for (const { name, text } of users) {
+    const mentions = text.split("\n").filter((line) => namesTheVariable(line));
+    assert.deepEqual(
+      mentions.filter((line) => withoutReads(line).includes("RUSTC_WRAPPER=")).map((line) => line.trim()),
+      [],
+      `${name}: no step of a workflow that uses the sccache action writes RUSTC_WRAPPER itself; a line that only prints it must not spell \`RUSTC_WRAPPER=\``,
+    );
+    assert.deepEqual(
+      mentions.filter((line) => !/^ +RUSTC_WRAPPER: \S/.test(line)).map((line) => line.trim()),
+      [],
+      `${name}: a workflow that uses the sccache action names RUSTC_WRAPPER only as \`RUSTC_WRAPPER: <wrapper>\` on a line of an env, and reads it only as \${RUSTC_WRAPPER}, \${RUSTC_WRAPPER:-<word>} or env.RUSTC_WRAPPER`,
+    );
+    const wrappers = mentions.map((line) => line.trim().slice("RUSTC_WRAPPER: ".length));
+    assert.ok(wrappers.length > 0, `${name}: a job that sets up sccache names its RUSTC_WRAPPER`);
+    assert.deepEqual(
+      [...new Set(wrappers.filter((wrapper) => wrapper !== "sccache" && wrapper !== clippyWrapper))],
+      [],
+      `${name}: a RUSTC_WRAPPER beside the sccache action is sccache or the Clippy wrapper`,
+    );
+  }
+  const ci = users.find(({ name }) => name === "ci.yml").text;
+  // The same wrapper gives meerkat-meta's library test target rustc's
+  // dependency graph in a build and in a check too: without it that one
+  // compilation passes the compiler's 32-bit task limit, as a unit row's did.
+  // So every job that runs the planner's rows over `${PACKAGES}` or
+  // `${CLOSURE}`, and so can be handed that package, names the wrapper.
+  const rowJobs = [...ci.matchAll(/^ {2}([a-z0-9-]+):$/gm)]
+    .map(([, job]) => job)
+    .filter((job) =>
+      jobLines(ci, job).some((line) => /repo-cargo (?:nextest (?:run|archive)|clippy|check) \$\{(?:PACKAGES|CLOSURE)\}/.test(line)),
+    );
+  assert.deepEqual(
+    rowJobs,
+    ["clippy", "clippy-rest", "unit", "integration", "main-unit", "main-unit-rest", "main-unit-archive-build", "closure-check"],
+    "the jobs of ci.yml that run the planner's rows over its packages",
+  );
+  for (const job of rowJobs) {
+    const lines = jobLines(ci, job);
+    assert.ok(lines.includes(`      RUSTC_WRAPPER: ${clippyWrapper}`), `${job}: the job's RUSTC_WRAPPER is the Clippy wrapper`);
+    // Once, for the whole job: a step that named a wrapper of its own, were
+    // it sccache itself, would lint, build or check without that wrapper.
+    // Every line of the job that names the variable counts, whatever its
+    // spelling.
+    assert.deepEqual(
+      lines.filter((line) => namesTheVariable(line)),
+      [`      RUSTC_WRAPPER: ${clippyWrapper}`],
+      `${job}: the job names its RUSTC_WRAPPER once, for the whole job, and no step of it names another`,
+    );
+    assert.ok(
+      lines.includes("        uses: ./.github/actions/setup-sccache-ci"),
+      `${job}: the job sets up sccache through the repository's action`,
+    );
+  }
 }
 
 // Format + governance ends with the Mintlify parse and link check of the docs
@@ -3261,17 +3445,22 @@ if (section()) {
     // build. The plan refuses them in the default set, behind another
     // feature, with an expansion of their own, in a workspace dependency,
     // and when the declared part features are not exactly the planned ones.
-    const names = [split.split, ...Array.from({ length: split.parts }, (_, index) => `${split.part}${index + 1}`)];
+    assert.deepEqual(split.subsets, ["unit-voice"]);
+    const names = [split.split, ...Array.from({ length: split.parts }, (_, index) => `${split.part}${index + 1}`), ...split.subsets];
     const real = WORKSPACE_BY_NAME.get("meerkat-meta");
     const withFeatures = (features) => new Map([...WORKSPACE_BY_NAME, ["meerkat-meta", { ...real, features }]]);
     const all = [...WORKSPACE_BY_NAME.values()];
     checkUnitSplitPackages(WORKSPACE_BY_NAME, all);
     assert.deepEqual(
-      Object.keys(real.features).filter((feature) => feature === split.split || feature.startsWith(split.part)).sort(),
+      Object.keys(real.features).filter((feature) => feature === split.split || feature.startsWith(split.part) || split.subsets.includes(feature)).sort(),
       [...names].sort(),
-      "meerkat-meta declares exactly the split feature and one feature per part",
+      "meerkat-meta declares the split feature, each numbered part and the voice subset",
     );
     for (const feature of names) assert.deepEqual(real.features[feature], [], `${feature} enables nothing`);
+    assert.throws(
+      () => checkUnitSplitPackages(withFeatures({ ...real.features, "openai-live": [...real.features["openai-live"], "unit-voice"] }), all),
+      /feature openai-live enables unit-voice: a unit split feature is named by a unit row only/,
+    );
     assert.throws(
       () => checkUnitSplitPackages(withFeatures({ ...real.features, default: [...(real.features.default ?? []), split.split] }), all),
       /feature default enables unit-split: a unit split feature is named by a unit row only, never by the default set/,
@@ -3502,6 +3691,11 @@ if (section()) {
     "mob runs the codegen parity suite and the gpt-live replays",
   );
   assert.deepEqual(names(planFor(["crates/meerkat-machine-codegen/tests/runtime_alphabet_parity.rs"])), ["meerkat-machine-codegen"]);
+  assert.deepEqual(
+    names(planFor(["crates/meerkat-files/src/lifecycle.rs"])),
+    ["meerkat-machine-codegen"],
+    "the file upload lifecycle runs the runtime schema parity suite",
+  );
   // The store and cold-restart suites follow every store backend change.
   assert.deepEqual(names(planFor(["crates/meerkat-sqlite/src/lib.rs"])), ["meerkat"]);
   const store = planFor(["crates/meerkat-store/src/lib.rs"]);
@@ -3526,12 +3720,33 @@ if (section()) {
     "connect/crates/meerkat-connect/tests/mobkit_setup_member.rs",
     "meta/crates/meerkat-meta/src/lib.rs",
   ]) {
-    const console = planFor([path], ["--event", "push"]).integration_suites.find(
-      (suite) => suite.name === "connect-console-composition",
-    );
+    const push = planFor([path], ["--event", "push"]);
+    const console = push.integration_suites.find((suite) => suite.name === "connect-console-composition");
     assert.ok(console, `${path} runs the Connect console composition suite`);
     assert.equal(console.package_flags, "-p meerkat-connect --features console");
     assert.equal(console.test_flags, "--test mobkit_setup_member");
+    assert.equal(console.paired_with, "connect[console]");
+    assert.ok(!push.row_products.integration.some((row) => row.name === console.name));
+    assert.ok(push.row_products.main_unit.some((row) => row.name === console.paired_with && row.product === "connect"));
+    const github = run(["--format", "github", "--event", "push", "--", path]);
+    assert.equal(github.status, 0, github.stderr);
+    const lines = Object.fromEntries(github.stdout.trim().split("\n").map((line) =>
+      [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
+    const paired = bothWaves(lines, "main_unit_shard_matrix", "main_unit_rest_shard_matrix")
+      .filter((row) => row.composition_tests);
+    assert.deepEqual(paired.map((row) => [row.name, row.packages, row.targets, row.composition_tests]), [
+      [console.paired_with, console.package_flags, "--lib --bins", console.test_flags],
+    ]);
+    assert.ok(!JSON.parse(lines.integration_matrix).include.some((row) => row.name === console.name));
+    // Any change in selection must leave the original integration job intact.
+    const { paired_with, ...suite } = console;
+    const { composition_tests, ...unit } = push.main_feature_unit_shards.find((row) => row.name === paired_with);
+    assert.equal(composition_tests, suite.test_flags);
+    for (const units of [[], [unit, unit], [{ ...unit, partition: "count:1/2" }], [{ ...unit, package_flags: "-p meerkat-connect" }]]) {
+      const separate = { ...suite };
+      pairConnectConsole({ event: "push", rust_changed: true, integration_suites: [separate], main_feature_unit_shards: units });
+      assert.equal(separate.paired_with, undefined);
+    }
   }
   const consolePr = planFor(["connect/crates/meerkat-connect/tests/mobkit_setup_member.rs"], ["--event", "pull_request"]);
   assert.ok(!names(consolePr).includes("meerkat-connect"), "a pull request runs no suite that compiles meerkat-mob");
@@ -3762,8 +3977,11 @@ if (section()) {
   const ciWorkflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
   const lint = "Clippy (changed packages, the shard's targets, all features)";
   const mainUnitTests = "Unit tests (workspace shard, lib and bin targets)";
+  const archive = ciWorkflow.split("cargo-nextest nextest run --archive-file")[1].split("\n\n")[0];
+  assert.match(archive, /--no-tests=fail --no-fail-fast --status-level fail --final-status-level fail$/);
+  assert.doesNotMatch(archive, /EMPTY_UNITS/);
   const unitRow = { PACKAGES: "-p a", TARGETS: "--lib --bins", MIN_STACK: "", PARTITION: "", FILTER: "", KNOWN_REDS: "", KNOWN_RED_COUNT: "" };
-  const unitCommand = "nextest run -p a --lib --bins --profile ci-pr --no-tests=pass --no-fail-fast --status-level fail --final-status-level fail";
+  const unitCommand = "nextest run -p a --lib --bins --profile ci-pr --no-tests=fail --no-fail-fast --status-level fail --final-status-level fail";
   const steps = [
     { job: "clippy", name: lint },
     { job: "clippy-rest", name: lint },
@@ -3805,7 +4023,16 @@ if (section()) {
   try {
     mkdirSync(join(scratch, "scripts"));
     const stub = (name, script) => writeFileSync(join(scratch, "scripts", name), `#!/usr/bin/env bash\n${script}\n`, { mode: 0o755 });
-    stub("repo-cargo", 'echo "${CARGO_BUILD_JOBS:+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} }$*"');
+    assert.equal(spawnSync("git", ["init", "-q", scratch]).status, 0);
+    symlinkSync(resolve(here, "ci-verify-row-binaries.mjs"), join(scratch, "scripts/ci-verify-row-binaries.mjs"));
+    symlinkSync(resolve(here, "ci-connect-composition.sh"), join(scratch, "scripts/ci-connect-composition.sh"));
+    stub("repo-cargo", [
+      'if [[ $2 == list ]]; then echo "$INVENTORY"; exit 0; fi',
+      'echo "${CARGO_BUILD_JOBS:+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} }$*"',
+      'if [[ " $* " == *" --no-run "* ]]; then exit "${BUILD_RC:-0}"; fi',
+      'if [[ " $* " == *" --test mobkit_setup_member "* ]]; then exit "${COMPOSITION_RC:-0}"; fi',
+      'exit "${RUN_RC:-0}"',
+    ].join("\n"));
     // Each prints a path for a row that needs it, and nothing for any other.
     stub("mcp-test-server-fixture", "exit 0");
     stub("connect-test-python", "exit 0");
@@ -3831,6 +4058,51 @@ if (section()) {
         if (!line.startsWith("          ")) break;
         body.push(line.slice(10));
       }
+      if (row === unitRow) {
+        assert.ok(lines.includes("          EMPTY_UNITS: ${{ matrix.empty_units }}"));
+        const id = "meta-store-conformance";
+        const empty = (overrides) => spawnSync("bash", ["-c", body.join("\n")], {
+          cwd: scratch,
+          encoding: "utf8",
+          env: {
+            ...callerEnv, ...row, META_ROW: "false", RUNNER_TEMP: scratch,
+            PACKAGES: "-p " + id, TARGETS: "--lib", EMPTY_UNITS: id, RUN_RC: "4",
+            INVENTORY: JSON.stringify({ "rust-suites": { [id]: { status: "listed", testcases: {} } } }),
+            ...overrides,
+          },
+        });
+        if (job !== "unit") {
+          assert.ok(lines.includes("          COMPOSITION_TESTS: ${{ matrix.composition_tests }}"));
+          const pair = (overrides) => empty({
+            PACKAGES: "-p meerkat-connect --features console", TARGETS: "--lib --bins", EMPTY_UNITS: "",
+            FILTER: "not test(=flaky)", COMPOSITION_TESTS: "--test mobkit_setup_member", RUN_RC: "0",
+            ...overrides,
+          });
+          const success = pair({});
+          assert.equal(success.status, 0, success.stderr);
+          const prefix = "nextest run -p meerkat-connect --features console";
+          assert.deepEqual(success.stdout.trim().split("\n"), [
+            prefix + " --lib --bins --test mobkit_setup_member --profile ci-pr --no-run",
+            prefix + " --test mobkit_setup_member --profile ci-pr --no-tests=fail --no-fail-fast --status-level slow --final-status-level slow",
+            prefix + " --lib --bins --profile ci-pr -E not test(=flaky) --no-tests=fail --no-fail-fast --status-level fail --final-status-level fail",
+          ]);
+          assert.equal(pair({ BUILD_RC: "101" }).status, 101);
+          for (const code of [4, 100]) {
+            assert.equal(pair({ RUN_RC: String(code) }).status, code);
+            const red = pair({ COMPOSITION_RC: String(code) });
+            assert.equal(red.status, code);
+            assert.equal(red.stdout.trim().split("\n").length, 3, "unit tests still ran");
+          }
+        }
+        const planned = empty({});
+        assert.equal(planned.status, 0, planned.stderr);
+        assert.match(planned.stdout, /::notice::0 selected by plan .*meta-store-conformance/);
+        assert.equal(empty({ EMPTY_UNITS: "" }).status, 4, "an unplanned zero fails");
+        assert.equal(empty({ FILTER: "test(foo)" }).status, 4, "a filtered zero fails");
+        assert.equal(empty({ RUN_RC: "100" }).status, 100, "test failure survives");
+        assert.notEqual(empty({ INVENTORY: "{}" }).status, 0, "a missing inventory fails");
+        console.log(`${job} fixture: unplanned zero failed (4), test failure preserved (100), ${planned.stdout.trim().split("\n").at(-1)}`);
+      }
       const output = (metaRow, memory) => {
         const result = spawnSync("bash", ["-c", body.join("\n")], {
           cwd: scratch,
@@ -3848,6 +4120,108 @@ if (section()) {
         );
         assert.deepEqual(output(false, memory), [command], `${job}: any other row, on ${label}, keeps Cargo's own job count`);
       }
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+// The step after a Meta row's tests, or its lint, prints the most memory the
+// row held, from the vmstat log its swap step started: "Most memory in use:
+// X GiB of Y GiB", on every runner. Above 14 GiB it also warns, on a runner
+// with less than 48 GiB only. 14 GiB is a hosted runner's figure (15 GiB of
+// memory, the size on which such rows were lost), and the warning's advice
+// is to add a unit part. From 48 GiB on the row builds with eight jobs (the
+// block above) and holds more by design: 19.51 GiB when the build of a part
+// 1 row was measured with eight. There the line is printed and no warning.
+// The six copies of the step's reading are run here, each with the runner's
+// memory file and the vmstat log replaced by files of this test's own.
+if (section()) {
+  const ciWorkflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+  const afterLint = "Show memory after the lint (meerkat-meta rows)";
+  const afterUnitTests = "Show memory after the unit tests (meerkat-meta rows)";
+  const steps = [
+    ["clippy", afterLint],
+    ["clippy-rest", afterLint],
+    ["unit", afterUnitTests],
+    ["main-unit", afterUnitTests],
+    ["main-unit-rest", afterUnitTests],
+    ["integration", "Show memory after the tests (meerkat-meta rows)"],
+  ];
+  const scratch = mkdtempSync(join(tmpdir(), "meta-row-memory-"));
+  try {
+    // Sizes in KiB, as /proc/meminfo and vmstat give them.
+    const gib = 1024 * 1024;
+    const file = (name, text) => {
+      const path = join(scratch, name);
+      writeFileSync(path, text);
+      return path;
+    };
+    const meminfo = (name, total) => file(name, `MemTotal:       ${total} kB\nMemFree:          1234 kB\n`);
+    // A vmstat log of two samples on a runner of `total`: 4 GiB in use, then
+    // `peak` in use with `swap` of it in swap. In use is the runner's memory
+    // less what is free, in buffers and in the cache, plus what is in swap.
+    const vmstat = (name, total, peak, swap) => {
+      const sample = (used, swpd) =>
+        ` 1  0 ${swpd} ${total - 400000 - used + swpd} 100000 300000    0    0     0     0    0    0  0  0 100  0  0  0 2026-12-08 18:02:45`;
+      return file(
+        name,
+        [
+          "procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu------- -----timestamp-----",
+          " r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st gu                 UTC",
+          sample(4 * gib, 0),
+          sample(peak, swap),
+          "",
+        ].join("\n"),
+      );
+    };
+    const hosted = 16379872;
+    const large = 123633908;
+    const cases = [
+      ["a hosted runner's 15.6 GiB with 15 GiB in use", hosted, 15 * gib, 0, true],
+      ["a hosted runner's 15.6 GiB with 15.5 GiB in use, 1 GiB of it in swap", hosted, 15.5 * gib, gib, true],
+      ["a hosted runner's 15.6 GiB with 13 GiB in use", hosted, 13 * gib, 0, false],
+      ["a runner of 117.9 GiB with 19.51 GiB in use", large, 20457718, 0, false],
+      ["a runner of 117.9 GiB with 100 GiB in use", large, 100 * gib, 0, false],
+      ["exactly 48 GiB with 20 GiB in use", 48 * gib, 20 * gib, 0, false],
+      ["one KiB under 48 GiB with 20 GiB in use", 48 * gib - 1, 20 * gib, 0, true],
+    ].map(([label, total, peak, swap, warns], index) => ({
+      label,
+      warns,
+      memory: meminfo(`meminfo-${index}`, total),
+      log: vmstat(`vmstat-${index}`, total, peak, swap),
+      reading: `Most memory in use: ${(peak / gib).toFixed(2)} GiB of ${(total / gib).toFixed(2)} GiB (free, buffers and cache left out, swap added).`,
+      warning:
+        `::warning title=Meta row memory::${(peak / gib).toFixed(2)} GiB in use at the peak, above 14 GiB on a runner of ${(total / gib).toFixed(2)} GiB: ` +
+        "a compile of meerkat-meta grows with the crate; for a unit row add a part (UNIT_SPLIT_PACKAGES) before a row is lost",
+    }));
+    const noTotal = file("meminfo-none", "MemFree:          1234 kB\n");
+    const noSamples = file("vmstat-none", "");
+    for (const [job, name] of steps) {
+      const lines = stepLines(ciWorkflow, job, name);
+      const start = lines.indexOf(`            awk -v total="$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)" '`);
+      assert.ok(start >= 0, `${job}: the step reads the runner's memory from /proc/meminfo for its reading of the vmstat log`);
+      const end = lines.indexOf(`            ' "\${vmstat_log}"`, start);
+      assert.ok(end > start, `${job}: the reading is one awk program over the vmstat log`);
+      const reading = lines.slice(start, end + 1).map((line) => line.slice(12)).join("\n");
+      assert.equal(reading.split("/proc/meminfo").length, 2, `${job}: the reading names /proc/meminfo once`);
+      const output = (memory, log) => {
+        const result = spawnSync("bash", ["-c", `set -euo pipefail\nvmstat_log='${log}'\n${reading.replace("/proc/meminfo", `'${memory}'`)}`], {
+          cwd: scratch,
+          encoding: "utf8",
+        });
+        assert.equal(result.status, 0, `${job}: the reading failed: ${result.stderr}`);
+        return result.stdout.split("\n").filter((line) => line !== "");
+      };
+      for (const { label, warns, memory, log, reading: line, warning } of cases) {
+        assert.deepEqual(
+          output(memory, log),
+          warns ? [line, warning] : [line],
+          `${job}: on ${label}, the step prints the reading ${warns ? "and the warning" : "and no warning"}`,
+        );
+      }
+      assert.deepEqual(output(noTotal, cases[0].log), [], `${job}: a memory file without a MemTotal line gives no reading`);
+      assert.deepEqual(output(cases[0].memory, noSamples), [], `${job}: a vmstat log without a sample gives no reading`);
     }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -4312,6 +4686,7 @@ if (section()) {
     "scripts/ci-cargo-lanes.mjs",
     "scripts/ci-cargo-lanes-selftest.mjs",
     "scripts/ci-hook-coverage.mjs",
+    "scripts/ci-connect-composition.sh",
     "scripts/ci-verify-row-binaries.mjs",
     "scripts/ci-non-rust-readers.mjs",
   ]) {
@@ -4925,6 +5300,38 @@ if (section()) {
   }
 }
 
+// Connect's default test lane uses the native setup host. Check the embedded
+// library separately, excluding test-only host fixtures. Connect gates its
+// Forge module on the setup feature, so check the root feature set too.
+if (section()) {
+  const tree = spawnSync(
+    join(root, "scripts/repo-cargo"),
+    ["tree", "--locked", "-p", "meerkat-connect", "--no-default-features", "-e", "normal,build", "--prefix", "none", "-f", "{p}|{f}"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(tree.status, 0, `embedded Connect dependency tree: ${tree.stderr}`);
+  assert.match(tree.stdout, /^meerkat-connect .+\|$/m, "embedded Connect enables no setup features");
+  assert.doesNotMatch(tree.stdout, /^(?:meerkat-meta|toolkit-mobkit|meerkat-forge) /m, "embedded Connect builds without Meta or Forge");
+  const mcp = spawnSync(
+    join(root, "scripts/repo-cargo"),
+    ["tree", "--locked", "-p", "meerkat-connect", "--no-default-features", "--features", "mcp-host", "-e", "normal,build", "--prefix", "none", "-f", "{p}|{f}"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(mcp.status, 0, `MCP host dependency tree: ${mcp.stderr}`);
+  assert.match(mcp.stdout, /^meerkat-connect .+\|mcp-host$/m, "only the MCP host feature is enabled");
+  assert.match(mcp.stdout, /^meerkat-mcp /m, "Core provides the MCP router");
+  assert.doesNotMatch(mcp.stdout, /^(?:meerkat-meta|toolkit-mobkit|meerkat-forge) /m, "MCP host builds without Meta or Forge");
+  const meta = spawnSync(
+    join(root, "scripts/repo-cargo"),
+    ["tree", "--locked", "-p", "meerkat-connect", "--no-default-features", "--features", "meta-host", "-e", "normal,build", "--prefix", "none", "-f", "{p}|{f}"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(meta.status, 0, `Meta host dependency tree: ${meta.stderr}`);
+  assert.match(meta.stdout, /^meerkat-connect .+\|mcp-host,meta-host,public-mcp$/m, "Meta host includes only the reviewed MCP adapters");
+  assert.match(meta.stdout, /^meerkat-meta /m, "Meta provides the session hook");
+  assert.doesNotMatch(meta.stdout, /^(?:toolkit-mobkit|meerkat-forge) /m, "Meta host needs no setup adapter");
+}
+
 // The job's runtime check: nextest must list exactly the planned binaries,
 // and no test of theirs may be filtered out by a profile.
 if (section()) {
@@ -4940,6 +5347,23 @@ if (section()) {
   const ignored = { "filter-match": { status: "mismatch", reason: "ignored" } };
   const defaultFiltered = { "filter-match": { status: "mismatch", reason: "default-filter" } };
   try {
+    const lib = "meta-store-conformance";
+    assert.equal(closureNoTests([lib, "p"]), "fail");
+    assert.equal(closureNoTests([LIVE_ROUNDTRIP]), "warn");
+    assert.equal(verify({ p: suite({}) }, ["p"]).status, 1);
+    assert.equal(verify({ p: suite({ t: ignored }) }, ["p"]).status, 1);
+    assert.equal(verify({ [lib]: suite({}), p: suite({}) }, [lib, "p"]).status, 1);
+    for (const invalid of [suite({ t: match }), suite({ t: ignored }), { status: "listed" }, suite({}, "skipped")]) {
+      assert.equal(verify({ [lib]: invalid }, ["--empty-units", lib]).status, 1);
+    }
+    assert.equal(verify({ [lib]: suite({}), p: suite({}) }, ["--empty-units", lib]).status, 1);
+    const live = { live_embedded_min_roundtrip: ignored, live_runtime_backed_min_roundtrip: ignored };
+    const checked = verify({ [LIVE_ROUNDTRIP]: suite(live) }, [LIVE_ROUNDTRIP]);
+    assert.equal(checked.status, 0, checked.stderr);
+    assert.match(checked.stdout, /0 selected by plan .*2 ignored/);
+    for (const invalid of [{}, { ...live, extra: ignored }, { one: ignored, two: ignored }]) {
+      assert.equal(verify({ [LIVE_ROUNDTRIP]: suite(invalid) }, [LIVE_ROUNDTRIP]).status, 1);
+    }
     assert.equal(verify({ "p::a": suite({ t1: match, t2: ignored }), p: suite({ t3: match }) }, ["p::a", "p"]).status, 0);
     assert.equal(verify({ "p::a": suite({ t1: match }) }, ["p::a", "p::b"]).status, 1, "a missing binary fails");
     assert.equal(verify({ "p::a": suite({ t1: match }), "q::a": suite({ t1: match }) }, ["p::a"]).status, 1, "an extra binary fails");
@@ -5094,12 +5518,24 @@ if (section()) {
       assert.ok(plan.products.floor_checks.includes(product), `${label}: the product's floor check runs`);
       assert.deepEqual(plan.reader_rows, [], `${label}: no Core reader row`);
       if (event === "push") {
-        // The push documents the product's packages the change reaches, in
-        // rows of its own, and no Core row.
+        // A product can have dependents in another product. In particular,
+        // Connect's optional meerkat-mobkit dependency names meerkat-meta.
+        // Check against the workspace edges independently of the plan so
+        // dropping a dependent from both closure and docs still fails.
+        const dependents = new Set([pkg]);
+        for (const upstream of dependents) {
+          for (const member of WORKSPACE_BY_NAME.values()) {
+            if (member.dependencies.some((dep) => dep.source === null && dep.name === upstream)) {
+              dependents.add(member.name);
+            }
+          }
+        }
+        assert.deepEqual([...plan.closure].sort(), [...dependents].sort(), `${label}: the exact reverse dependencies`);
+        const reached = productNames.filter((owner) => members(plan, owner).some((name) => dependents.has(name)));
         assert.deepEqual(
           [...new Set(plan.rustdoc_rows.map((row) => row.product))],
-          [product],
-          `${label}: the product's rustdoc rows only`,
+          reached,
+          `${label}: rustdoc covers each reached product and no other`,
         );
         assert.deepEqual(
           unitLanesOf(plan.main_unit_shards, label).flatMap((shard) => shard.packages).sort(),
@@ -5441,7 +5877,7 @@ if (section()) {
     const sizes = {
       clippy: plan.shards.length,
       main_unit: plan.main_unit_shards.length + plan.main_feature_unit_shards.length,
-      integration: plan.integration_suites.length + plan.reader_rows.length,
+      integration: plan.integration_suites.filter((row) => !row.paired_with).length + plan.reader_rows.length,
       closure_tests: plan.closure_test_rows.length,
       feature_check: plan.feature_check_jobs.length,
       main_archive_build: plan.main_archive_builds.length,
@@ -5456,6 +5892,61 @@ if (section()) {
     const rendered = Object.entries(lanes).flatMap(([lane, rows]) => rows.map((row) => LANE_JOBS[lane].name(row)));
     const repeated = rendered.filter((name, index) => rendered.indexOf(name) !== index);
     assert.deepEqual(repeated, [], `${paths}: rows of the plan share a job name`);
+  }
+  // The gate's record takes row_products for the rows the matrices hold: a
+  // planned row that no listed job stands for is recorded from it as one
+  // that did not run, and from nothing else, so a row a matrix holds and
+  // row_products lacks could fail to run unseen. Lane by lane, row_products
+  // therefore names exactly the rows of the matrices that the lane's jobs in
+  // ci.yml expand: both waves of a two-wave lane together, the placeholder
+  // of an empty matrix left out, by the job name each row renders, on a push
+  // and on a pull request. Which output a job expands is read from the job.
+  {
+    const workflow = readFileSync(resolve(root, ".github/workflows/ci.yml"), "utf8");
+    const expandedBy = (job) => {
+      const expanded = jobLines(workflow, job)
+        .map((line) => /^ {6}matrix: \$\{\{ fromJSON\(needs\.changes\.outputs\.(\w+)\) \}\}$/.exec(line))
+        .filter(Boolean);
+      assert.equal(expanded.length, 1, `ci.yml's ${job} job expands one matrix of the plan`);
+      return expanded[0][1];
+    };
+    const matrices = Object.fromEntries(Object.entries(LANE_JOBS).map(([lane, { jobs }]) => [lane, jobs.map(expandedBy)]));
+    const every = Object.values(matrices).flat();
+    assert.equal(new Set(every).size, every.length, "no two jobs of the planned lanes expand one matrix");
+    const withRows = new Set();
+    for (const paths of [
+      ["crates/meerkat-core/src/lib.rs"],
+      ["meta/crates/meerkat-meta/src/lib.rs"],
+      ["connect/crates/meerkat-connect/src/lib.rs"],
+      ["Cargo.lock", "Makefile"],
+    ]) {
+      for (const event of ["push", "pull_request"]) {
+        const github = run(["--format", "github", "--event", event, "--", ...paths]);
+        assert.equal(github.status, 0, github.stderr);
+        const lines = Object.fromEntries(
+          github.stdout.trim().split("\n").map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+        );
+        const lanes = JSON.parse(lines.row_products);
+        assert.deepEqual(
+          Object.keys(lanes).sort(),
+          Object.keys(LANE_JOBS).sort(),
+          `${paths} on ${event}: row_products has the lanes of the gate's record, and no other`,
+        );
+        for (const [lane, outputs] of Object.entries(matrices)) {
+          const held = outputs
+            .flatMap((output) => JSON.parse(lines[output]).include)
+            .filter((row) => row.name !== "none")
+            .map((row) => LANE_JOBS[lane].name(row))
+            .sort();
+          const named = lanes[lane].map((row) => LANE_JOBS[lane].name(row)).sort();
+          assert.deepEqual(named, held, `${paths} on ${event}: row_products.${lane} names the rows of ${outputs.join(" and ")}`);
+          if (held.length > 0) withRows.add(lane);
+        }
+      }
+    }
+    // An empty list beside an empty matrix holds nothing: each lane has rows
+    // in one of those plans.
+    assert.deepEqual([...withRows].sort(), Object.keys(LANE_JOBS).sort(), "each planned lane has rows in one of the plans compared");
   }
   // A push runs no downstream Clippy row: the products' closure-check rows
   // type-check them against a changed Core, so those are the downstream
@@ -5472,6 +5963,18 @@ if (section()) {
     "Core's own closure-check row is no downstream row",
   );
   const meta = planFor(["meta/crates/meerkat-meta/src/lib.rs"], ["--event", "push"]);
+  // Connect's console and native host depend on meerkat-meta through
+  // the meerkat-mobkit alias, even when a different Meta package has
+  // the widest build closure. Verify these two edges independently.
+  const connectDocs = meta.rustdoc_rows.filter((row) => row.product === "connect");
+  for (const consumer of ["meerkat-connect", "toolkit-mobkit"]) {
+    assert.ok(meta.closure.includes(consumer), `Meta reaches ${consumer} through the workspace alias`);
+    assert.equal(
+      connectDocs.filter((row) => row.flags.split(" ").includes(consumer)).length,
+      1,
+      `a Meta push documents ${consumer} exactly once`,
+    );
+  }
   assert.deepEqual(meta.row_products.closure_check.filter((row) => row.downstream), [], "without a Core change no row is downstream");
   // A Core change can break a product's test targets, which no pull request
   // row checks when it invalidates meerkat-mob's build: the products'

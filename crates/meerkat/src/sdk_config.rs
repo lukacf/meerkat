@@ -75,12 +75,26 @@ impl SdkConfigStore {
     }
 
     /// Persist the provided config.
+    ///
+    /// A skill resource declaration (`[skills.resources]`) that is wrong
+    /// without a look at the file system is refused with
+    /// [`ConfigError::Validation`], whose text names the configuration key
+    /// and the reason code
+    /// ([`crate::validate_skill_resource_declarations`]); nothing is
+    /// written. A write through [`Self::inner`] is not judged here.
     pub async fn set(&self, config: Config) -> Result<(), ConfigError> {
+        crate::validate_skill_resource_declarations(&config)?;
         self.store.set(config).await
     }
 
     /// Apply a config patch and return the updated config.
+    ///
+    /// The document the patch would write is judged as [`Self::set`] judges
+    /// one: a wrong skill resource declaration refuses the patch, and
+    /// nothing is written.
     pub async fn patch(&self, delta: ConfigDelta) -> Result<Config, ConfigError> {
+        let (preview, _warnings) = self.store.patch_preview(&delta).await?;
+        crate::validate_skill_resource_declarations(&preview)?;
         self.store.patch(delta).await
     }
 

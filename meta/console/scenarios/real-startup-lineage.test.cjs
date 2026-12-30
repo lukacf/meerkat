@@ -188,6 +188,22 @@ test("startup phase callers reject missing, foreign and reused rendered source I
   }
 });
 
+// These checks need one complete rejected observation, irrespective of how
+// long the worker waits to be scheduled. A second read expires the deadline
+// before it can replace the evidence. The wall-clock deadline has its own tests.
+function expireOnRetry(frames) {
+  const expiry = new AbortController();
+  let reads = 0;
+  return {
+    expiry: expiry.signal,
+    pollIntervalMs: 1,
+    timeline: async () => {
+      if (++reads === 2) expiry.abort();
+      return { frames };
+    },
+  };
+}
+
 test("startup initial and repeated phase callers require their actual accepted interaction", async t => {
   for (const phase of ["initial", "repeated"]) {
     await t.test(phase, async () => {
@@ -196,8 +212,8 @@ test("startup initial and repeated phase callers require their actual accepted i
       result[phase === "initial" ? "startupAccepted" : "accepted"].interaction_id = "missing-accepted-interaction";
       let renderedReads = 0;
       await assert.rejects(observeStartupPhase(phase, {
-        result, timeoutMs: 25, pollIntervalMs: 1,
-        timeline: async () => ({ frames: fixture.frames }), durableHistory: async () => fixture.history,
+        result, ...expireOnRetry(fixture.frames),
+        durableHistory: async () => fixture.history,
         readRendered: async () => { renderedReads++; return fixture.rendered; },
       }), /accepted startup interaction completed with exact durable lineage: missing-accepted-interaction/);
       assert.equal(renderedReads, 0, "an unrelated completed reply cannot advance to the rendering check");
@@ -225,8 +241,8 @@ test("startup reconnect and reload phase callers preserve every typed owner and 
         result.repeatedOwners = structuredClone(fixture.owners);
         result.repeatedOwners[1][changed] = changed === "historyOffset" ? 4 : `foreign-${changed}`;
         await assert.rejects(observeStartupPhase(phase, {
-          result, timeoutMs: 25, pollIntervalMs: 1,
-          timeline: async () => ({ frames: fixture.frames }), durableHistory: async () => fixture.history,
+          result, ...expireOnRetry(fixture.frames),
+          durableHistory: async () => fixture.history,
           readRendered: async () => fixture.rendered,
         }), /same durable startup owners and transcript positions after refresh/);
         assert.equal(result[`${phase}Owners`], undefined, "a changed owner cannot be published as a completed phase");
@@ -244,8 +260,9 @@ test("startup phase callers cancel a hanging DOM read under the same bounded dea
       const signals = [];
       let release;
       const stalled = new Promise(resolve => { release = resolve; });
+      const expiry = new AbortController();
       const pending = observeStartupPhase(phase, {
-        result, timeoutMs: 25, pollIntervalMs: 1,
+        result, expiry: expiry.signal,
         timeline: async ({ signal }) => {
           signals.push(signal);
           reads++;
@@ -254,6 +271,7 @@ test("startup phase callers cancel a hanging DOM read under the same bounded dea
         durableHistory: async (_, { signal }) => { signals.push(signal); return fixture.history; },
         readRendered: async ({ signal }) => {
           signals.push(signal);
+          queueMicrotask(() => expiry.abort());
           return stalled;
         },
       });
@@ -317,8 +335,8 @@ test("startup reconnect rejects unknown or reused rendered source owners", async
     const rendered = structuredClone(fixture.rendered);
     rendered.quotes[1].id = sourceId;
     await assert.rejects(waitForStartupLineage({
-      expectedOwners: fixture.owners, timeoutMs: 25, pollIntervalMs: 1,
-      timeline: async () => ({ frames: fixture.frames }), durableHistory: async () => fixture.history,
+      expectedOwners: fixture.owners, ...expireOnRetry(fixture.frames),
+      durableHistory: async () => fixture.history,
       readRendered: async () => rendered,
     }), /exact canonical run|one rendered owner/);
   }
@@ -330,8 +348,8 @@ test("startup reconnect rejects changed durable scope, occurrence, or transcript
     const expected = structuredClone(fixture.owners);
     expected[1][changed] = changed === "historyOffset" ? 4 : `other-${changed}`;
     await assert.rejects(waitForStartupLineage({
-      expectedOwners: expected, timeoutMs: 25, pollIntervalMs: 1,
-      timeline: async () => ({ frames: fixture.frames }), durableHistory: async () => fixture.history,
+      expectedOwners: expected, ...expireOnRetry(fixture.frames),
+      durableHistory: async () => fixture.history,
       readRendered: async () => fixture.rendered,
     }), /same durable startup owners/);
   }
@@ -341,8 +359,8 @@ test("startup reconnect rejects a canonical carrier with another assistant messa
   const fixture = reconnectFixture();
   fixture.frames.find(frame => frame.id === "run-b:history").payload.assistant_message_id = "foreign-assistant";
   await assert.rejects(waitForStartupLineage({
-    expectedOwners: fixture.owners, timeoutMs: 25, pollIntervalMs: 1,
-    timeline: async () => ({ frames: fixture.frames }), durableHistory: async () => fixture.history,
+    expectedOwners: fixture.owners, ...expireOnRetry(fixture.frames),
+    durableHistory: async () => fixture.history,
     readRendered: async () => fixture.rendered,
   }), /persisted assistant message owner/);
 });
@@ -369,8 +387,7 @@ test("startup readiness keeps deadline failure when no expected terminal ever ar
   const ready = runFrames("ready").map(frame => ({ ...frame, payload: { ...frame.payload, result: "Ready." } }));
   const observations = [];
   await assert.rejects(waitForStartupLineage({
-    timeoutMs: 25, pollIntervalMs: 1,
-    timeline: async () => ({ frames: ready }),
+    ...expireOnRetry(ready),
     durableHistory: async () => [{ ...historyPage(), message_count: 0, messages: [] }],
     onObservation: value => observations.push(value),
   }), /Timed out: .*actual completed Acceptance reply/);
@@ -382,8 +399,7 @@ test("startup readiness never accepts a durable owner mismatch or a changed sour
     const frames = runFrames("run-a");
     if (corrupt === "delta") frames.find(frame => frame.kind === "text_delta").payload.delta = "partial";
     await assert.rejects(waitForStartupLineage({
-      timeoutMs: 25, pollIntervalMs: 1,
-      timeline: async () => ({ frames }),
+      ...expireOnRetry(frames),
       durableHistory: async () => [historyPage(corrupt === "owner" ? "other-run" : "run-a")],
     }), corrupt === "owner" ? /exactly one actual committed reply/ : /kept delta row begins the text/);
   }
@@ -509,15 +525,18 @@ test("startup deadline preserves the last assertion while a later read hangs", a
   const ready = runFrames("ready").map(frame => ({ ...frame, payload: { ...frame.payload, result: "Ready." } }));
   const observations = [];
   let reads = 0;
+  const expiry = new AbortController();
   await assert.rejects(waitForStartupLineage({
-    timeoutMs: 25, pollIntervalMs: 1,
+    expiry: expiry.signal, pollIntervalMs: 1,
     timeline: async ({ signal }) => {
       if (++reads === 1) return { frames: ready };
+      queueMicrotask(() => expiry.abort());
       return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     },
     durableHistory: async () => [historyPage()],
     onObservation: value => observations.push(value),
   }), /Timed out: .*actual completed Acceptance reply/);
+  assert.equal(reads, 2);
   assert.deepEqual(observations.at(-1), { frames: ready, history: [historyPage()] });
 });
 
@@ -540,8 +559,8 @@ test("startup readiness rejects an unrelated completed reply while its accepted 
   const page = historyPage("other-run");
   page.messages[0].identity.interaction_id = "other-interaction";
   await assert.rejects(waitForStartupLineage({
-    expectedInteractionId: "accepted-interaction", timeoutMs: 25, pollIntervalMs: 1,
-    timeline: async () => ({ frames }), durableHistory: async () => [page],
+    expectedInteractionId: "accepted-interaction", ...expireOnRetry(frames),
+    durableHistory: async () => [page],
   }), /accepted startup interaction completed with exact durable lineage/);
 });
 

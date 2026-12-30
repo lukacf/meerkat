@@ -1,3 +1,4 @@
+use super::fresh_instruction_input;
 use std::sync::{Arc, OnceLock};
 
 use meerkat_core::lifecycle::core_executor::{
@@ -1650,7 +1651,129 @@ pub fn default_persistent_executor_with_workgraph_service<B: SessionAgentBuilder
     ))
 }
 
+/// A host's selection for one action. The register must be bound to the
+/// participant and have a current instruction reader. The executor supplies
+/// the destination session independently of the selection.
+#[derive(Clone)]
+pub struct WorkInstructionSelection {
+    /// Register authorized to read this instruction for this participant.
+    pub register: crate::WorkRegisterService,
+    /// Applied operator instruction in the destination session.
+    pub slot: meerkat_core::InstructionSlot,
+    /// Responsibility under which the instruction was proposed.
+    pub responsibility: crate::WorkResponsibilityId,
+    /// Proposal recording that instruction.
+    pub proposal: crate::WorkProposalId,
+    /// Particular approval to verify.
+    pub ruling: crate::WorkRulingId,
+    /// Work item the action affects.
+    pub work: crate::WorkItemId,
+    /// Topic of the action.
+    pub topic: crate::WorkDecisionTopic,
+}
+
+/// An action whose sole applicable ruling the model may see. The executor
+/// supplies the session. The register verifies the current instruction in
+/// that session and rejects ambiguity before delivering any reference.
+#[derive(Clone)]
+pub struct WorkInstructionAction {
+    /// Participant-bound register with an authorized current reader.
+    pub register: crate::WorkRegisterService,
+    /// Applied operator instruction in the destination session.
+    pub slot: meerkat_core::InstructionSlot,
+    /// Work item the action affects.
+    pub work: crate::WorkItemId,
+    /// Topic of this particular action.
+    pub topic: crate::WorkDecisionTopic,
+}
+
+/// An action whose ruling metadata the host may disclose to this model.
+/// The bound reader is checked again on every selected input. A digest
+/// cannot attest to an instruction in the destination session.
+#[derive(Clone)]
+pub struct WorkDecisionDigestSelection {
+    /// Register bound to the participant for this session.
+    pub register: crate::WorkRegisterService,
+    /// Work item affected by this action.
+    pub work: crate::WorkItemId,
+    /// Exact topic for the lookup.
+    pub topic: crate::WorkDecisionTopic,
+}
+
+enum InstructionLookup {
+    Exact(WorkInstructionSelection),
+    Action(WorkInstructionAction),
+    Digest(WorkDecisionDigestSelection),
+}
+
+type InstructionSelector = dyn Fn(&SessionId, &meerkat_core::lifecycle::InputId) -> Option<InstructionLookup>
+    + Send
+    + Sync;
+
+impl InstructionLookup {
+    async fn attach_current(&self, session: &SessionId, request: &mut StartTurnRequest) {
+        let reference = match self {
+            Self::Exact(selection) => selection
+                .register
+                .current_operator_instruction_context(&crate::WorkInstructionContextRequest {
+                    session,
+                    slot: &selection.slot,
+                    responsibility: &selection.responsibility,
+                    proposal: &selection.proposal,
+                    ruling: &selection.ruling,
+                    work: &selection.work,
+                    topic: &selection.topic,
+                })
+                .await
+                .ok(),
+            Self::Action(action) => action
+                .register
+                .current_operator_instruction_context_for_action(
+                    session,
+                    &action.slot,
+                    &action.work,
+                    &action.topic,
+                )
+                .await
+                .ok(),
+            Self::Digest(selection) => {
+                let Ok(snapshot) = selection
+                    .register
+                    .readback_for_work_in_seat(&selection.work)
+                    .await
+                else {
+                    return;
+                };
+                if snapshot
+                    .operative_for_action(&selection.work, &selection.topic)
+                    .next()
+                    .is_none()
+                {
+                    return;
+                }
+                snapshot
+                    .decision_digest_for_action(&selection.work, &selection.topic)
+                    .ok()
+            }
+        };
+        // This optional reference is informational. An unavailable or
+        // unrelated citation gives the model nothing and grants nothing.
+        let Some(reference) = reference else {
+            return;
+        };
+        let contexts = &mut request
+            .runtime
+            .turn_metadata
+            .get_or_insert_with(Default::default)
+            .request_only_context;
+        if !contexts.contains(&reference) {
+            contexts.push(reference);
+        }
+    }
+}
+
 pub struct PersistentRuntimeExecutor<B: SessionAgentBuilder> {
+    instruction_selector: Option<Box<InstructionSelector>>,
     service: Arc<PersistentSessionService<B>>,
     adapter: Arc<MeerkatMachine>,
     session_id: SessionId,
@@ -2213,6 +2336,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
             attachment_witness: None,
             workgraph_service: None,
             publication_actor: None,
+            instruction_selector: None,
             stated_first_dispatch: super::StatedRunFirstDispatch::default(),
         }
     }
@@ -2230,6 +2354,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
             attachment_witness: None,
             workgraph_service: Some(workgraph_service),
             publication_actor: None,
+            instruction_selector: None,
             stated_first_dispatch: super::StatedRunFirstDispatch::default(),
         }
     }
@@ -2257,8 +2382,86 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
                 expected_session_id: session_id,
                 slot: actor_witness_slot,
             }),
+            instruction_selector: None,
             stated_first_dispatch: super::StatedRunFirstDispatch::default(),
         }
+    }
+
+    /// Select a standing instruction for a fresh, single-input content turn.
+    ///
+    /// The host must authorize sharing the reference with the model for
+    /// this exact session and input. Return `None` for unknown inputs. Do
+    /// no blocking work in the selector. The executor reads the current
+    /// citation asynchronously before applying the turn. Reinstall this
+    /// selector when materializing a new executor.
+    ///
+    /// A failed read omits the reference. A successful one is request-only
+    /// for this turn, including after compaction. It carries no permission
+    /// and is not refreshed mid-turn. Never use it to authorize an action.
+    #[must_use]
+    pub fn with_instruction_selector(
+        mut self,
+        select: impl Fn(
+            &SessionId,
+            &meerkat_core::lifecycle::InputId,
+        ) -> Option<WorkInstructionSelection>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.instruction_selector = Some(Box::new(move |session, input| {
+            select(session, input).map(InstructionLookup::Exact)
+        }));
+        self
+    }
+
+    /// Look up one applicable ruling without preselecting decision IDs.
+    ///
+    /// Use the same fresh-input and disclosure requirements as
+    /// [`Self::with_instruction_selector`]. Only supply an action if the
+    /// model may see a verified reference for the specified work, topic
+    /// and slot. If more than one ruling applies, the executor delivers
+    /// none. Installing a selector replaces the previous one.
+    #[must_use]
+    pub fn with_instruction_action_selector(
+        mut self,
+        select: impl Fn(&SessionId, &meerkat_core::lifecycle::InputId) -> Option<WorkInstructionAction>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.instruction_selector = Some(Box::new(move |session, input| {
+            select(session, input).map(InstructionLookup::Action)
+        }));
+        self
+    }
+
+    /// Attach a bounded digest of operative rulings for one action.
+    ///
+    /// Use the fresh-input and model disclosure rules of
+    /// [Self::with_instruction_selector]. Select only for an authorized
+    /// destination and input, including after a session replacement. The
+    /// host supplies a current participant binding each time. Missing access,
+    /// a failed read or no applicable ruling yields no context.
+    ///
+    /// This replaces any installed instruction selector. It never falls
+    /// back from a failed source citation. The digest is request-only,
+    /// contains no source words and grants no permission.
+    #[must_use]
+    pub fn with_decision_digest_selector(
+        mut self,
+        select: impl Fn(
+            &SessionId,
+            &meerkat_core::lifecycle::InputId,
+        ) -> Option<WorkDecisionDigestSelection>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.instruction_selector = Some(Box::new(move |session, input| {
+            select(session, input).map(InstructionLookup::Digest)
+        }));
+        self
     }
 
     /// Bind terminal publication to one exact service-minted actor witness.
@@ -2513,6 +2716,12 @@ impl<B: SessionAgentBuilder + 'static> CoreExecutor for PersistentRuntimeExecuto
         let boundary = primitive.apply_boundary();
         let contributing_input_ids = primitive.contributing_input_ids().to_vec();
         let mut req = start_turn_request_from_primitive(&primitive)?;
+        if let Some(select) = &self.instruction_selector
+            && let Some(input) = fresh_instruction_input(first_dispatch, &primitive)
+            && let Some(selection) = select(&self.session_id, input)
+        {
+            selection.attach_current(&self.session_id, &mut req).await;
+        }
         let attention_turn = super::inject_checked_workgraph_attention_turn_overlay(
             attention_checked,
             self.service.as_ref(),
@@ -2723,6 +2932,51 @@ fn ensure_materialized_session_id_matches(
 mod typed_transcript_contract_tests {
     use super::*;
     use meerkat_core::lifecycle::run_primitive::CoreRenderable;
+
+    #[test]
+    fn instruction_selector_requires_one_fresh_input() {
+        use meerkat_core::lifecycle::run_primitive::{
+            RunApplyBoundary, RuntimeExecutionKind, StagedRunInput,
+        };
+        use meerkat_core::lifecycle::{InputId, RunFirstDispatch};
+
+        let input = InputId::new();
+        let mut staged = StagedRunInput {
+            boundary: RunApplyBoundary::RunStart,
+            appends: vec![],
+            contributing_input_ids: vec![input.clone()],
+            turn_metadata: None,
+        };
+        let shown = Some(RunFirstDispatch::Shown);
+        let selected = |first, staged: &StagedRunInput| {
+            fresh_instruction_input(first, &RunPrimitive::StagedInput(staged.clone())).cloned()
+        };
+        assert_eq!(selected(shown, &staged), Some(input));
+        assert_eq!(selected(None, &staged), None);
+        assert_eq!(selected(Some(RunFirstDispatch::NotShown), &staged), None);
+        for kind in [
+            RuntimeExecutionKind::ResumeRun,
+            RuntimeExecutionKind::ResumePending,
+        ] {
+            staged.turn_metadata = Some(RuntimeTurnMetadata {
+                execution_kind: Some(kind),
+                ..Default::default()
+            });
+            assert_eq!(selected(shown, &staged), None);
+        }
+        staged.turn_metadata = Some(RuntimeTurnMetadata {
+            execution_kind: Some(RuntimeExecutionKind::ContentTurn),
+            ..Default::default()
+        });
+        assert!(selected(shown, &staged).is_some());
+        staged.boundary = RunApplyBoundary::RunCheckpoint;
+        assert_eq!(selected(shown, &staged), None);
+        staged.boundary = RunApplyBoundary::RunStart;
+        staged.contributing_input_ids.push(InputId::new());
+        assert_eq!(selected(shown, &staged), None);
+        staged.contributing_input_ids.clear();
+        assert_eq!(selected(shown, &staged), None);
+    }
 
     #[test]
     fn start_turn_request_carries_typed_turn_appends() {
@@ -4460,6 +4714,135 @@ mod tests {
             .discard_live_session(&session_id)
             .await
             .expect("clean actor B fixture");
+    }
+
+    /// A session of the shipped runtime-backed service whose executor stop
+    /// the store could not record. The stop answers the reload refusal and
+    /// the registration requires a reload. That reload is taken: it replaces
+    /// the registration, removes the session actor the discarded registration
+    /// served, and the session is materialized again and runs a prompt in the
+    /// same process.
+    #[tokio::test]
+    async fn a_session_whose_stop_record_failed_is_reloaded_and_serves_again() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let jsonl_store = Arc::new(JsonlStore::new(temp.path().join("sessions")));
+        jsonl_store
+            .init()
+            .await
+            .expect("initialize the session projection");
+        let runtime_store = Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
+        let persistence = PersistenceBundle::new(
+            jsonl_store as Arc<dyn SessionStore>,
+            Arc::clone(&runtime_store) as Arc<dyn meerkat_runtime::RuntimeStore>,
+            Arc::new(MemoryBlobStore::new()),
+        )
+        .expect("construct runtime authority");
+        let factory = crate::AgentFactory::new(temp.path().join("sessions"));
+        let mut builder = FactoryAgentBuilder::new(factory, crate::Config::default());
+        builder.default_llm_client = Some(Arc::new(TestClient::for_provider(
+            meerkat_core::Provider::OpenAI,
+        )));
+        let (service, adapter) = build_runtime_backed_service(builder, 4, persistence)
+            .expect("compose the runtime-backed service");
+        let service = Arc::new(service);
+
+        let initial = Box::pin(materialize_session(
+            &service,
+            &adapter,
+            Session::new(),
+            make_request(SessionBuildOptions::default()),
+            {
+                let service = Arc::clone(&service);
+                let adapter = Arc::clone(&adapter);
+                move |session_id| default_persistent_executor(service, adapter, session_id)
+            },
+        ))
+        .await
+        .expect("materialize the runtime-backed session");
+        let session_id = initial.session_id;
+        expect_prompt_completion(&adapter, &session_id, "a prompt before the stop").await;
+        let registration = adapter
+            .current_session_registration_witness(&session_id)
+            .await
+            .expect("the session is registered");
+
+        runtime_store.fail_next_machine_lifecycle_commit();
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(30),
+            adapter.stop_runtime_executor(&session_id, "a stop whose record the store fails"),
+        )
+        .await
+        .expect("the stop answers");
+        assert!(
+            matches!(
+                stopped,
+                Err(RuntimeDriverError::RecoveryRepairBlocked { .. })
+            ),
+            "premise: a stop whose record fails answers the reload refusal, not {stopped:?}"
+        );
+        assert!(
+            adapter
+                .durability_reload_required(&session_id)
+                .await
+                .is_some(),
+            "premise: the failed record leaves the registration requiring a reload"
+        );
+
+        let reloaded = tokio::time::timeout(
+            Duration::from_secs(30),
+            adapter.recover_or_discard_reload_required_registration_if_current(&registration),
+        )
+        .await
+        .expect("the reload answers");
+        assert!(
+            matches!(
+                reloaded,
+                Ok(meerkat_runtime::ReloadRequiredRegistrationDisposition::Discarded)
+            ),
+            "the reload the failed stop asks for is taken: {reloaded:?}"
+        );
+        assert!(
+            adapter
+                .durability_reload_required(&session_id)
+                .await
+                .is_none(),
+            "the registration the reload put in place requires no reload"
+        );
+        assert!(
+            service
+                .live_session_actor_witness(&session_id)
+                .await
+                .is_none(),
+            "the reload removed the session actor the discarded registration served"
+        );
+
+        let persisted = service
+            .load_authoritative_session(&session_id)
+            .await
+            .expect("load authoritative session")
+            .expect("authoritative session should exist");
+        let recovered = build_recovered_session(
+            persisted.clone(),
+            &SurfaceSessionRecoveryOverrides::default(),
+            SurfaceSessionRecoveryContext::default(),
+        )
+        .expect("build recovered actor request");
+        let again = Box::pin(materialize_session(
+            &service,
+            &adapter,
+            persisted,
+            recovered.into_deferred_create_request(),
+            {
+                let service = Arc::clone(&service);
+                let adapter = Arc::clone(&adapter);
+                move |session_id| default_persistent_executor(service, adapter, session_id)
+            },
+        ))
+        .await
+        .expect("the session materializes again after the reload");
+        assert_eq!(again.session_id, session_id);
+        expect_prompt_completion(&adapter, &session_id, "a prompt after the reload").await;
+        expect_unregister_completion(&adapter, &session_id).await;
     }
 
     #[tokio::test]

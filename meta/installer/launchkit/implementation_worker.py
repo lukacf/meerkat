@@ -194,21 +194,25 @@ class BuildTools:
     def _selected_reference_sources(self):
         """Read selected SDK bytes as data, with the existing complete wheel checks."""
         from .runtime_candidates import _Inputs, MAX_WHEEL_BYTES, MAX_WHEEL_TOTAL, MAX_WHEEL_FILES
-        from .runtime_selection import (MetaToolkitRuntimeTarget, selected_runtime_artifacts,
+        from .runtime_selection import (PRODUCT_TARGET_TYPES, MetaRuntimeTarget, selected_runtime_artifacts,
             selected_runtime_version)
-        from .sdk_wheel_integrity import check_meta_toolkit_wheels, read_wheel_members
+        from .sdk_wheel_integrity import check_meta_wheel, check_meta_toolkit_wheels, read_wheel_members
         target = self._reference_target()
         if target is None:
             return None
         inputs, sources, versions = _Inputs(target.artifact_root), {}, {}
         artifacts = None
-        product = type(target) is MetaToolkitRuntimeTarget
+        product = type(target) in PRODUCT_TARGET_TYPES
         if product:
-            wheels = ((target.meta_wheel, target.meta), (target.toolkit_wheel, target.toolkit))
             contents = [inputs.read(pin.path, pin.sha256, MAX_WHEEL_BYTES, size=pin.size)[1]
-                for pin, _ in wheels]
-            check_meta_toolkit_wheels(*contents, meta=target.meta, toolkit=target.toolkit)
-            for (_, expected), content in zip(wheels, contents):
+                for pin in target.sdk_wheels]
+            if type(target) is MetaRuntimeTarget:
+                check_meta_wheel(*contents, meta=target.meta)
+                expectations = (target.meta,)
+            else:
+                check_meta_toolkit_wheels(*contents, meta=target.meta, toolkit=target.toolkit)
+                expectations = (target.meta, target.toolkit)
+            for expected, content in zip(expectations, contents, strict=True):
                 prefix = expected.distribution.replace("-", "_") + "-" + expected.version + ".dist-info/"
                 names = {row[0] for row in expected.source_payload} | {
                     prefix + row[0] for row in expected.metadata} | {prefix + "RECORD"}
@@ -393,7 +397,8 @@ class BuildTools:
                 path = package + "/" + filename
                 source_files[path] = digest
                 origins = [(path, i + 1, digest) for i in range(len(source.splitlines()))]
-            if snapshot is not None and product and selected in ("runtime", "messaging", "flows", "schedule", "roster"):
+            if (snapshot is not None and "meerkat-toolkit" in snapshot["metadata"]["selected_sdk_versions"]
+                    and selected in ("runtime", "messaging", "flows", "schedule", "roster")):
                 # Keep request types, aliases and clients with their runtime wrappers.
                 # Older selected wheels may predate the member-class module.
                 paths = ["meerkat_toolkit/host_control.py", "meerkat_toolkit/application_runtime.py"]

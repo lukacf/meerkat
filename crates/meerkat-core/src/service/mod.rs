@@ -221,6 +221,18 @@ pub enum SessionError {
     ForkInstructionRefused(crate::ForkInstructionRefusal),
 }
 
+/// The durable record whose generated restore authority rejected the snapshot.
+/// This closed set is safe to return without revealing any stored value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("Stored session settings could not be restored.")]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRestoreRecord {
+    Metadata,
+    DeferredTurn,
+    LifecycleTerminal,
+    BuildState,
+}
+
 /// Why a durable session refuses to serve a resume while its content stays
 /// intact on disk. Typed companion of
 /// [`SessionError::DurableTailHeldForRecovery`],
@@ -630,6 +642,43 @@ impl SessionError {
     /// Structured-data key carrying [`DurableResumeHold`] across every surface.
     pub const DURABLE_RESUME_HOLD_KEY: &'static str = "durable_resume_hold";
 
+    /// A rejected record cannot be treated as absent or retried unchanged.
+    /// Decoder diagnostics can include stored values and stay off the wire.
+    pub fn restore_rejected(record: SessionRestoreRecord) -> Self {
+        Self::FailedWithData {
+            message: record.to_string(),
+            data: serde_json::json!({
+                "kind": Self::RESTORE_REJECTED,
+                "record": record,
+                "retryable": false,
+            }),
+        }
+    }
+
+    const RESTORE_REJECTED: &'static str = "session_restore_rejected";
+
+    /// Recover the closed category across a transport boundary. Never
+    /// reconstruct an error from display text or copy arbitrary fields.
+    pub fn restore_rejection_record_from_data(
+        data: &serde_json::Value,
+    ) -> Option<SessionRestoreRecord> {
+        if data.get("kind")?.as_str()? != Self::RESTORE_REJECTED
+            || data.get("retryable")?.as_bool()?
+        {
+            return None;
+        }
+        SessionRestoreRecord::deserialize(data.get("record")?).ok()
+    }
+
+    /// True when a generated restore check rejected a durable session record.
+    pub fn is_restore_rejected(&self) -> bool {
+        matches!(
+            self.primary_error(),
+            Self::FailedWithData { data, .. }
+                if Self::restore_rejection_record_from_data(data).is_some()
+        )
+    }
+
     /// Preserve the typed class of an LLM identity/client construction
     /// failure across the generic session-builder boundary. Remote member
     /// materialization uses this to map a post-preflight credential TOCTOU
@@ -903,6 +952,39 @@ impl SessionError {
         )
     }
 
+    /// Structured-data `kind` of [`Self::session_limit_reached`].
+    pub const SESSION_LIMIT_REACHED_KIND: &'static str = "session_limit_reached";
+
+    /// A session service refused work for its limit on sessions with live
+    /// work: `active` of its `max_sessions` places were taken (by a session
+    /// being created, a first turn that waits to start, a turn that runs or
+    /// has been admitted). Nothing was created and nothing ran. A place is
+    /// free again when such work ends, so the same request can succeed
+    /// later; whether a caller asks again is the caller's decision. The
+    /// structured data carries the kind and both counts, so a host never
+    /// reads the message. The refusal keeps the codes it had as an agent
+    /// error ([`Self::code`], and the wire codes a surface answers it with).
+    pub fn session_limit_reached(active: usize, max_sessions: usize) -> Self {
+        Self::FailedWithData {
+            message: format!("Max sessions reached ({active}/{max_sessions})"),
+            data: serde_json::json!({
+                "kind": Self::SESSION_LIMIT_REACHED_KIND,
+                "active": active,
+                "max_sessions": max_sessions,
+            }),
+        }
+    }
+
+    /// Whether this error is a [`Self::session_limit_reached`].
+    pub fn is_session_limit_reached(&self) -> bool {
+        matches!(
+            self.primary_error(),
+            Self::FailedWithData { data, .. }
+                if data.get("kind").and_then(serde_json::Value::as_str)
+                    == Some(Self::SESSION_LIMIT_REACHED_KIND)
+        )
+    }
+
     /// Structured-data `kind` of [`Self::fork_source_build_state_missing`].
     pub const FORK_SOURCE_BUILD_STATE_MISSING_KIND: &'static str =
         "fork_source_build_state_missing";
@@ -1110,6 +1192,9 @@ impl SessionError {
             Self::ExternalWriteFenceBackoff { .. } => "SESSION_EXTERNAL_WRITE_FENCE_BACKOFF",
             Self::ForkInstructionRefused(_) => "FORK_INSTRUCTION_REFUSED",
             Self::Agent(_) => "AGENT_ERROR",
+            // A refusal for the session limit was an agent error before it
+            // was typed, and keeps that code.
+            Self::FailedWithData { .. } if self.is_session_limit_reached() => "AGENT_ERROR",
             Self::FailedWithData { .. } => "SESSION_ERROR",
             Self::CapabilityUnavailable(_) => "CAPABILITY_UNAVAILABLE",
         }
@@ -1856,6 +1941,14 @@ pub struct SessionBuildOptions {
     /// and recomputed on every build rather than persisted into the launch
     /// policy. Process-local like the build request itself.
     pub declared_tool_restriction: Option<crate::ops::DeclaredToolRestriction>,
+    /// What the host of this build says about tool discovery: whether the
+    /// build's tools may wait behind the deferred tool catalog, and which of
+    /// them are sent with every request all the same. Set by host code only
+    /// (a mob's member build sets it from the member's profile): it has no
+    /// wire form, no tool sets it, and nothing a model writes reaches it.
+    /// The default states nothing, and a build then does what it did before
+    /// the field existed. Recomputed on every build rather than persisted.
+    pub tool_discovery: crate::ToolDiscovery,
     /// Process-local authority awaited at the outermost actual tool-dispatch
     /// boundary. This carrier is intentionally absent from serialized
     /// contracts and durable metadata; its owner must reconstruct it from
@@ -1872,7 +1965,11 @@ pub struct SessionBuildOptions {
     /// tool name always, since it is gated from the moment it appears; a
     /// family when the build mounts it), and a family the build does not
     /// mount, or a name its tool policy refuses, is ignored. Set by the mob
-    /// runtime's member builds only.
+    /// runtime's member builds. A host may move here, from the own gate of a
+    /// member's build request, the name of a tool it mounts on the member's
+    /// session only after the build: a build that comes before the tool is
+    /// then not refused for the name, and the tool is gated from the moment
+    /// it appears.
     pub grant_gated_tools_where_mounted: Option<crate::tool_grant::GrantGatedTools>,
     /// Stable application consequence-policy identity for this session.
     pub application_tool_policy: crate::ApplicationToolPolicyBinding,
@@ -2737,6 +2834,11 @@ pub struct MobToolsBuildArgs {
     pub comms_runtime: Option<Arc<dyn crate::agent::CommsRuntime>>,
     /// Context for capturing a snapshot of the parent agent's visible tools.
     pub snapshot_context: MobToolSnapshotContext,
+    /// What the owning agent's build says about tool discovery
+    /// ([`SessionBuildOptions::tool_discovery`]), so that a mob tool surface
+    /// built for the agent reads the same choice as the rest of its build.
+    /// Host-set, like the build's own value.
+    pub tool_discovery: crate::ToolDiscovery,
 }
 
 /// Factory trait for late-binding mob tool construction.
@@ -2935,6 +3037,7 @@ impl Default for SessionBuildOptions {
             initial_tool_visibility_state: None,
             tool_access_policy: None,
             declared_tool_restriction: None,
+            tool_discovery: crate::ToolDiscovery::default(),
             tool_dispatch_admission: None,
             grant_gated_tools: None,
             grant_gated_tools_where_mounted: None,
@@ -4723,6 +4826,36 @@ pub trait SessionService: Send + Sync {
     /// Read the current state of a session.
     async fn read(&self, id: &SessionId) -> Result<SessionView, SessionError>;
 
+    /// The mob member a session was built as: the typed
+    /// [`crate::MobMemberBinding`] its build stated
+    /// ([`SessionBuildOptions::mob_member_binding`]), which a mob runtime
+    /// sets for a member's session and which no label, comms name or other
+    /// text of a caller sets. `Ok(None)` for a session built as no member.
+    ///
+    /// This is the read for a caller that must know whose session a session
+    /// is. A session's labels do not answer that: the standard mob member
+    /// labels are stamped from this binding on a member's build, and on any
+    /// other session they are only what its creator wrote.
+    ///
+    /// Answered for a session this service holds, live or stored, and
+    /// `NotFound` for any other. A stored session answers the binding its
+    /// metadata records. A live one answers that binding too, and where its
+    /// builder recorded none on the session, the binding its build stated:
+    /// a session service of a host's own answers the same way, so that a
+    /// member's session is not answered as built as no member because its
+    /// builder records nothing. The default answers that the read is
+    /// unavailable, so a wrapper that does not forward it fails where the
+    /// answer is needed and never answers that a member's session was built
+    /// as no member.
+    async fn read_mob_member_binding(
+        &self,
+        _id: &SessionId,
+    ) -> Result<Option<crate::MobMemberBinding>, SessionError> {
+        Err(SessionError::Unsupported(
+            "read_mob_member_binding".to_string(),
+        ))
+    }
+
     /// List sessions matching the query.
     async fn list(&self, query: SessionQuery) -> Result<Vec<SessionSummary>, SessionError>;
 
@@ -5553,6 +5686,45 @@ mod tests {
         );
     }
 
+    /// A refusal for the session limit is typed: its data names the kind
+    /// and both counts, its message is the limit's sentence, and its code is
+    /// the one it had as an agent error. The settlement diagnostics it may
+    /// carry change neither. Another structured failure is not this
+    /// refusal and keeps the structured failures' code.
+    #[test]
+    fn a_session_limit_refusal_is_typed_and_keeps_its_agent_error_code() {
+        let error = SessionError::session_limit_reached(16, 16);
+        assert!(error.is_session_limit_reached());
+        assert_eq!(
+            error.structured_data(),
+            Some(serde_json::json!({
+                "kind": SessionError::SESSION_LIMIT_REACHED_KIND,
+                "active": 16,
+                "max_sessions": 16,
+            }))
+        );
+        assert_eq!(error.to_string(), "Max sessions reached (16/16)");
+        assert_eq!(error.code(), "AGENT_ERROR");
+
+        let settled = error.with_settlement_failures(vec![settlement_marker()]);
+        assert!(settled.is_session_limit_reached());
+        assert_eq!(settled.code(), "AGENT_ERROR");
+
+        let other = SessionError::FailedWithData {
+            message: "other".to_string(),
+            data: serde_json::json!({"kind": "something_else"}),
+        };
+        assert!(!other.is_session_limit_reached());
+        assert_eq!(other.code(), "SESSION_ERROR");
+        assert!(
+            !SessionError::Agent(crate::error::AgentError::InternalError(
+                "Max sessions reached (16/16)".to_string()
+            ))
+            .is_session_limit_reached(),
+            "the refusal is read from its data, never from a message"
+        );
+    }
+
     /// Every hold class builds the typed session error that carries it, for
     /// the same session.
     #[test]
@@ -6269,6 +6441,21 @@ mod tests {
             .await
             .expect_err("default implementation should fail loudly");
         assert!(matches!(err, SessionError::Unsupported(name) if name == "has_live_session"));
+    }
+
+    /// A service that does not answer which member a session was built as
+    /// says so: the default never answers that a session was built as no
+    /// member.
+    #[tokio::test]
+    async fn read_mob_member_binding_defaults_to_unsupported() {
+        let service = UnsupportedSessionService;
+        let err = service
+            .read_mob_member_binding(&SessionId::new())
+            .await
+            .expect_err("default implementation should fail loudly");
+        assert!(
+            matches!(err, SessionError::Unsupported(name) if name == "read_mob_member_binding")
+        );
     }
 
     #[tokio::test]

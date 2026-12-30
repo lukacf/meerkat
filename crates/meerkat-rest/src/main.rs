@@ -117,10 +117,13 @@ impl From<RealmBackendArg> for RealmBackend {
 
 /// Filter applied when `RUST_LOG` is unset: the server's own events (its
 /// library's and this binary's, whose target is `rkat_rest`), the HTTP
-/// layer, and the host's confinement startup report
-/// (`meerkat::host_confinement`), which every host prints at startup.
-const DEFAULT_TRACE_FILTER: &str =
-    "meerkat_rest=info,rkat_rest=info,meerkat::host_confinement=info,tower_http=debug";
+/// layer, the host's confinement startup report
+/// (`meerkat::host_confinement`), which every host prints at startup, and
+/// the idle memory return's own lines
+/// (`meerkat_runtime::idle_memory_return`), which are written only when
+/// `RKAT_IDLE_MEMORY_RETURN_SECS` turned it on.
+const DEFAULT_TRACE_FILTER: &str = "meerkat_rest=info,rkat_rest=info,meerkat::host_confinement=info,\
+     meerkat_runtime::idle_memory_return=info,tower_http=debug";
 
 fn main() -> ExitCode {
     // SAFETY: the first statement of main: no other thread exists yet and
@@ -338,5 +341,59 @@ async fn shutdown_signal() {
         () = terminate => {
             tracing::info!("Received SIGTERM, shutting down...");
         },
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::DEFAULT_TRACE_FILTER;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    /// The default filter (`RUST_LOG` unset) shows the server's own INFO
+    /// lines and the idle memory return's own: an operator who turned the
+    /// idle memory return on reads that it is on, and each return it reports
+    /// at INFO. Its DEBUG lines (the small returns) and the rest of the
+    /// runtime's INFO lines stay out.
+    #[test]
+    fn default_trace_filter_shows_the_servers_own_lines_and_the_idle_memory_returns() {
+        let filter = tracing_subscriber::EnvFilter::try_new(DEFAULT_TRACE_FILTER)
+            .expect("the default filter parses");
+        let subscriber = tracing_subscriber::registry().with(filter);
+        // A second registered Dispatch keeps callsite interest from being
+        // cached `never` by threads without a subscriber.
+        let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: "rkat_rest", tracing::Level::INFO));
+            assert!(tracing::enabled!(
+                target: "meerkat_rest::handlers",
+                tracing::Level::INFO
+            ));
+            assert!(tracing::enabled!(
+                target: "meerkat::host_confinement",
+                tracing::Level::INFO
+            ));
+            assert!(
+                tracing::enabled!(
+                    target: "meerkat_runtime::idle_memory_return",
+                    tracing::Level::INFO
+                ),
+                "the idle memory return's INFO lines pass the default filter"
+            );
+            assert!(
+                !tracing::enabled!(
+                    target: "meerkat_runtime::idle_memory_return",
+                    tracing::Level::DEBUG
+                ),
+                "its DEBUG lines stay filtered"
+            );
+            assert!(
+                !tracing::enabled!(
+                    target: "meerkat_runtime::ops_lifecycle",
+                    tracing::Level::INFO
+                ),
+                "the rest of the runtime's INFO lines stay filtered"
+            );
+        });
     }
 }

@@ -34,7 +34,8 @@ import {
   identityChangeFlags,
   identityRefusalOf,
   instructionOutcomeWords,
-  keepFirstSchedules,
+  schedulesOweRetry,
+  noPickableProfileWords,
   outcomeWords,
   parseAgentPage,
   parseAgentRecord,
@@ -350,23 +351,228 @@ describe("reading the family's answers", () => {
     }
   });
 
+  it("keeps only model IDs listed on that profile, never inferring choices from defaults or peers", () => {
+    const page = parseIdentityDirectory({
+      model_choices: ["team/outside"],
+      profiles: [
+        { profile: "worker", verdict: "allowed", model: "team/base", model_choices: ["team/fast", "team/fast", null, "", " ", { id: "team/other" }, "team/deep"] },
+        { profile: "legacy", verdict: "allowed", model: "team/default", model_choices: "team/other" },
+        { profile: "blank", verdict: "allowed", model: {}, model_choices: [] },
+      ],
+      peers: [{ name: "helper", profile: "legacy", model_choices: ["team/fast"] }],
+    });
+    expect(page.profiles[0]).toMatchObject({ model: "team/base", modelChoices: ["team/fast", "team/deep"] });
+    expect(page.profiles[1]).toStrictEqual({ profile: "legacy", verdict: "allowed", lines: [], model: "team/default" });
+    expect(page.profiles[2]).toStrictEqual({ profile: "blank", verdict: "allowed", lines: [] });
+    expect(page.peers[0]).not.toHaveProperty("modelChoices");
+    expect(refusalFormField("create", "agents[0].model")).toBe("model");
+    expect(refusalFormField("update", "set.model")).toBe("model");
+    expect(refusalFormField("update", "set.clear_model")).toBe("model");
+  });
+
+  it("only offers edits from the member’s own model choices, preserving a reset-only offer", () => {
+    const source = createScriptedIdentityFamily().handle("meta/identity/get", { name: "warden" }).result;
+    const saved = { ...source, model: "fast", model_override: "fast", profile_model: "base" };
+    const read = parseAgentRecord({ ...saved, model_choices: ["fast", "deep", "fast"] })!;
+    expect(read).toMatchObject({ modelChoices: ["fast", "deep"], profileModel: "base", modelOverride: "fast" });
+    const draft = editDraftOf(read);
+    expect(draft.model).toBe("fast");
+    expect(updateAgentRequest(read, draft)).toMatchObject({ changed: false });
+    expect(updateAgentRequest(read, { ...draft, model: "deep" })).toEqual({
+      request: { name: read.name, expected_spec_digest: read.specDigest, set: { model: "deep" } },
+      changed: true,
+    });
+    const resetOnly = parseAgentRecord({ ...saved, model_choices: [] })!;
+    expect(updateAgentRequest(resetOnly, { ...draft, model: "" })).toEqual({
+      request: { name: read.name, expected_spec_digest: read.specDigest, set: { clear_model: true } },
+      changed: true,
+    });
+    expect(updateAgentRequest(resetOnly, { ...draft, model: "deep" })).toHaveProperty("modelError");
+    expect(updateAgentRequest(read, { ...draft, model: "deep", profile: "other" })).toHaveProperty("modelError");
+    for (const choices of [undefined, null, "fast", [" fast"], ["fast", false]]) {
+      const legacy = parseAgentRecord({ ...saved, model_choices: choices })!;
+      expect(legacy.modelChoices).toBeUndefined();
+      expect(editDraftOf(legacy).model).toBeUndefined();
+      expect(updateAgentRequest(legacy, { ...draft, model: "" })).toHaveProperty("modelError");
+    }
+  });
+
+  it("preserves untouched blank charter sections during a model-only update", () => {
+    const current = record({ displayName: " Keeper ", instructions: ["A", "", "  ", "B"], modelChoices: ["new"] });
+    const draft = { ...editDraftOf(current), model: "new" };
+    expect(updateAgentRequest(current, draft)).toEqual({
+      request: { name: current.name, expected_spec_digest: DIGEST, set: { model: "new" } },
+      changed: true,
+    });
+    expect(updateAgentRequest(current, { ...draft, instructions: ["", "", "  ", "B"] }))
+      .toMatchObject({ request: { set: { model: "new", instructions: ["", "  ", "B"] } } });
+  });
+
+  it("distinguishes a release still owed from a missing or malformed observation", () => {
+    const source = createScriptedIdentityFamily().handle("meta/identity/get", { name: "warden" }).result;
+    for (const value of [true, false, null, "false", 1, undefined]) {
+      expect(parseAgentRecord({ ...source, build_release_owed: value })?.buildReleaseOwed)
+        .toBe(typeof value === "boolean" ? value : undefined);
+    }
+  });
+
+  it("does not clear an unlisted saved override when editing the charter", () => {
+    const current = record({ modelOverride: "retired", modelChoices: ["new"] });
+    const draft = { ...editDraftOf(current), instructions: ["Inspect the report."] };
+    expect(updateAgentRequest(current, draft)).toEqual({
+      request: { name: current.name, expected_spec_digest: DIGEST, set: { instructions: draft.instructions } },
+      changed: true,
+    });
+  });
+
   it("reads the directory's flat verdict and says each in words", () => {
     const directory = parseIdentityDirectory(createScriptedIdentityFamily().handle("meta/identity/directory", {}).result);
     expect(directory.profiles).toEqual([
       { profile: "worker", verdict: "allowed", lines: [] },
       { profile: "reviewer", verdict: "needs_decision", lines: ["A person decides each new reviewer."] },
-      { profile: "operator", verdict: "not_allowed", lines: [], reason: "The host's rules keep operators to its configuration." },
+      { profile: "operator", verdict: "not_allowed", lines: [], cause: "rule_denies" },
     ]);
     expect(directory.peers.map((peer) => [peer.name, peer.displayName, peer.verdict])).toEqual([["helper", "Helper", "allowed"], ["warden", "The warden", "allowed"]]);
+    // A profile that is not allowed has no line under its verdict: a gateway
+    // gives a profile's entry no reason, and why is said once, over the list.
     expect(directory.profiles.map((profile) => verdictWords(profile))).toEqual([
       { label: "Allowed", tone: "ok", detail: [], pickable: true },
       { label: "Needs approval", tone: "warn", detail: ["A person decides each new reviewer."], pickable: true },
-      { label: "Not allowed", tone: "neutral", detail: ["The host's rules keep operators to its configuration."], pickable: false },
+      { label: "Not allowed", tone: "neutral", detail: [], pickable: false },
     ]);
+    // A peer that is not allowed keeps the reason its rule gives.
+    expect(verdictWords({ verdict: "not_allowed", lines: [], reason: "The host's rules keep the helper to its own desk." }))
+      .toEqual({ label: "Not allowed", tone: "neutral", detail: ["The host's rules keep the helper to its own desk."], pickable: false });
     // A verdict this console does not know is shown as it is and stays pickable.
     expect(verdictWords({ verdict: "probation", lines: [] })).toMatchObject({ label: "probation", pickable: true });
     // The verdict is a member of the entry itself: a nested one is none.
     expect(parseIdentityDirectory({ profiles: [{ profile: "worker", verdict: { verdict: "allowed" } }], peers: [] }).profiles[0].verdict).toBe("");
+  });
+
+  it("reads why a profile is refused and who asks, and keeps what it does not know", () => {
+    // The scripted family says who the caller is for the host's rules: a
+    // signed-in person by the kind alone, a Console that signs nobody in as
+    // the host on its surface.
+    expect(parseIdentityDirectory(createScriptedIdentityFamily().handle("meta/identity/directory", {}).result).requester)
+      .toEqual({ kind: "human" });
+    expect(parseIdentityDirectory(
+      createScriptedIdentityFamily({ requester: { kind: "host", id: "console" } }).handle("meta/identity/directory", {}).result,
+    ).requester).toEqual({ kind: "host", surface: "console" });
+
+    const page = parseIdentityDirectory({
+      requester: { kind: "service", surface: "batch", tenant: "north" },
+      profiles: [
+        { profile: "worker", verdict: "not_allowed", cause: "no_rule" },
+        { profile: "reviewer", verdict: "not_allowed", cause: "quota_reached" },
+        { profile: "operator", verdict: "allowed" },
+      ],
+      peers: [{ name: "helper", profile: "worker", verdict: "not_allowed", cause: "no_rule" }],
+    });
+    // Both are advisory: a kind and a cause this console does not know are
+    // kept as the gateway sent them.
+    expect(page.requester).toEqual({ kind: "service", surface: "batch" });
+    expect(page.profiles).toEqual([
+      { profile: "worker", verdict: "not_allowed", lines: [], cause: "no_rule" },
+      { profile: "reviewer", verdict: "not_allowed", lines: [], cause: "quota_reached" },
+      { profile: "operator", verdict: "allowed", lines: [] },
+    ]);
+    // A cause is a profile's: a peer's entry carries none.
+    expect("cause" in page.peers[0]).toBe(false);
+
+    // A gateway that says neither: the page carries neither.
+    const older = parseIdentityDirectory({ profiles: [{ profile: "worker", verdict: "not_allowed" }], peers: [] });
+    expect("requester" in older).toBe(false);
+    expect("cause" in older.profiles[0]).toBe(false);
+    // A requester that names no kind is none.
+    for (const requester of ["host", { surface: "console" }, { kind: 7 }, null]) {
+      expect("requester" in parseIdentityDirectory({ requester, profiles: [], peers: [] }), JSON.stringify(requester)).toBe(false);
+    }
+  });
+
+  it("says over the profiles why none of them can be picked, and what in the host's configuration changes it", () => {
+    const refused = (...causes: Array<string | undefined>) => causes.map((cause, index) => ({
+      profile: `profile-${index}`,
+      verdict: "not_allowed",
+      lines: [],
+      ...(cause ? { cause } : {}),
+    }));
+    const TITLE = "None of these profiles can be picked.";
+    const consoleHost = { kind: "host", surface: "console" };
+    const person = { kind: "human" };
+
+    // A rule may already cover the caller for a particular name. Report
+    // the default denial and the known requester, not a rule to add.
+    const denial = "For an unlisted name without authority labels, the host denies the request by default.";
+    const guidance = "Check how the host's identity policy (\"identity_creation\") covers this caller and these profiles.";
+    for (const [requester, reported] of [
+      [consoleHost, '{"kind": "host", "surface": "console"}'],
+      [person, '{"kind": "human"}'],
+      [{ kind: "agent" }, '{"kind": "agent"}'],
+      [{ kind: "host" }, '{"kind": "host"}'],
+      [{ kind: "host", surface: "rpc" }, '{"kind": "host", "surface": "rpc"}'],
+    ] as const) {
+      expect(noPickableProfileWords({ profiles: refused("no_rule", "no_rule"), requester })).toEqual({
+        title: TITLE,
+        lines: [denial, `${guidance} Reported requester: ${reported}.`],
+      });
+    }
+    // Do not guess an absent or unknown requester.
+    for (const requester of [undefined, { kind: "service", surface: "batch" }]) {
+      expect(noPickableProfileWords({ profiles: refused("no_rule"), ...(requester ? { requester } : {}) })).toEqual({
+        title: TITLE,
+        lines: [denial, guidance],
+      });
+    }
+
+    // A rule denies.
+    expect(noPickableProfileWords({ profiles: refused("rule_denies", "rule_denies"), requester: person })).toEqual({
+      title: TITLE,
+      lines: [
+        "A rule of the host denies a new agent of each of these profiles when a signed-in person asks for one.",
+        "To allow it, that rule is changed in the host's identity policy (\"identity_creation\").",
+      ],
+    });
+    // The rules ask for a decision that nobody can give.
+    expect(noPickableProfileWords({ profiles: refused("approval_unavailable"), requester: consoleHost })).toEqual({
+      title: TITLE,
+      lines: [
+        "The host needs an approver when this console asks for a new agent of these profiles, but cannot identify one.",
+        "Check the approver specified by the rule or default in the host's identity policy (\"identity_creation\").",
+      ],
+    });
+    // The launch has no policy: who asks changes nothing.
+    expect(noPickableProfileWords({ profiles: refused("no_policy", "no_policy"), requester: consoleHost })).toEqual({
+      title: TITLE,
+      lines: [
+        "This team runs without an enabled identity policy, so no agent is created or changed while it runs.",
+        "To allow it, the team is started with an identity policy (\"identity_creation\") that is enabled.",
+      ],
+    });
+    // Causes that differ, a cause this console does not know, and a gateway
+    // that gives none: what is common to them is said, and no more.
+    for (const profiles of [refused("no_rule", "rule_denies"), refused("quota_reached"), refused(undefined, undefined)]) {
+      expect(noPickableProfileWords({ profiles, requester: person })).toEqual({
+        title: TITLE,
+        lines: [
+          "The host's rules do not allow a new agent of any of these profiles when a signed-in person asks for one.",
+          "That is changed in the host's identity policy (\"identity_creation\").",
+        ],
+      });
+    }
+
+    // A list with a profile that can be picked says nothing over it, and so
+    // does a team that lists no profile: that has a hint of its own.
+    expect(noPickableProfileWords({
+      profiles: [...refused("no_rule"), { profile: "worker", verdict: "allowed", lines: [] }],
+      requester: person,
+    })).toBeNull();
+    expect(noPickableProfileWords({
+      profiles: [...refused("no_rule"), { profile: "reviewer", verdict: "needs_decision", lines: [] }],
+      requester: person,
+    })).toBeNull();
+    // A verdict this console does not know can be picked.
+    expect(noPickableProfileWords({ profiles: [...refused("no_rule"), { profile: "trial", verdict: "probation", lines: [] }] })).toBeNull();
+    expect(noPickableProfileWords({ profiles: [], requester: person })).toBeNull();
   });
 
   it("reads a plan as the family writes it and says its outcome in words", () => {
@@ -575,6 +781,12 @@ describe("an outcome in words", () => {
     expect(updated.title).toBe("Scout is updated");
     expect(updated.lines.join(" ")).toContain("at its next run");
     expect(outcomeWords("update", done("committed"), "Scout").lines).toEqual([]);
+    for (const build_release of ["deferred", "blocked"]) {
+      const result = outcomeWords("update", done("committed", { build_release }), "Scout");
+      expect(result.tone).toBe("warn");
+      expect(result.lines.join(" ")).toContain("Settings saved.");
+    }
+    expect(outcomeWords("update", done("committed", { build_release: "future" }), "Scout").lines).toEqual([]);
     expect(outcomeWords("archive", done("archived"), "Scout").title).toBe("Scout is archived");
     expect(outcomeWords("archive", done("archiving"), "Scout").title).toBe("Scout is stopping");
     expect(outcomeWords("unarchive", done("restored"), "Scout").title).toBe("Scout is back");
@@ -795,7 +1007,7 @@ describe("what a change did to an agent's schedules", () => {
       expect(schedulesWords(followed(effect, [morning, unnamed])).join(" ")).not.toMatch(/sched-0\d|_/);
     }
     // A change that had no schedule to follow, an answer without the
-    // member (a replay, a launch without schedules) and an effect this
+    // member (a superseded change, a launch without schedules) and an effect this
     // console does not know say nothing.
     expect(schedulesWords(followed("paused", []))).toEqual([]);
     expect(schedulesWords(undefined)).toEqual([]);
@@ -851,40 +1063,23 @@ describe("what a change did to an agent's schedules", () => {
     expect(words.lines.join(" ")).not.toContain("sched-0");
   });
 
-  it("keeps what the first answer said when the same request is answered again without it", () => {
-    const first = parseIdentityOutcome({
+  it("offers a retry for the latest partial result", () => {
+    const attempt = (schedules?: object) => parseIdentityOutcome({
       outcome: "done",
       operation_id: "human.x.r",
-      agents: [{ name: "scout", state: "archived", schedules: { effect: "paused", count: 1, schedules: [morning], incomplete: true } }],
+      agents: [{ name: "scout", state: "archived", schedules }],
     })!;
-    // A replay states the agent's state and nothing of its schedules.
-    const replay = parseIdentityOutcome({ outcome: "done", operation_id: "human.x.r", agents: [{ name: "scout", state: "archived" }] })!;
-    const kept = keepFirstSchedules(first, replay);
-    expect(kept).toMatchObject({
-      outcome: "done",
-      agents: [{ name: "scout", state: "archived", schedules: { effect: "paused", count: 1, incomplete: true, askedAgain: true } }],
-    });
-    expect(schedulesWords(kept.outcome === "done" ? kept.agents[0]!.schedules : undefined)).toEqual([
-      "Its schedule Morning report is paused until it is unarchived.",
-      "Not every schedule could be changed at first. The team was asked again to follow the rest.",
-    ]);
-    // An answer that says what became of the schedules itself is kept as it is.
-    const second = parseIdentityOutcome({
-      outcome: "done",
-      operation_id: "human.x.r",
-      agents: [{ name: "scout", state: "archived", schedules: { effect: "paused", count: 2, schedules: [morning, weekly] } }],
-    })!;
-    expect(keepFirstSchedules(first, second)).toEqual(second);
-    // Another agent's schedules are nobody else's, and an outcome that is
-    // no change's (a decision that waits) is kept as it is.
-    const other = parseIdentityOutcome({ outcome: "done", operation_id: "human.x.r", agents: [{ name: "ranger", state: "archived" }] })!;
-    expect(keepFirstSchedules(first, other)).toEqual(other);
-    const waiting = parseIdentityOutcome({ outcome: "pending_decision", operation_id: "x", decision_id: "d", deadline_ms: 9 })!;
-    expect(keepFirstSchedules(first, waiting)).toEqual(waiting);
-    expect(keepFirstSchedules(waiting, replay)).toEqual(replay);
+    expect(schedulesOweRetry(attempt({ effect: "paused", count: 0, incomplete: true }))).toBe(true);
+    const partial = attempt({ effect: "paused", count: 1, schedules: [morning], incomplete: true });
+    expect(schedulesOweRetry(partial)).toBe(true);
+    expect(outcomeWords("archive", partial, "Scout")).toMatchObject({ title: "Scout is archived", tone: "warn" });
+    const complete = attempt({ effect: "paused", count: 2, schedules: [morning, weekly] });
+    expect(schedulesOweRetry(complete)).toBe(false);
+    expect(outcomeWords("archive", complete, "Scout").tone).toBe("ok");
+    expect(schedulesOweRetry(attempt())).toBe(false);
   });
 
-  it("follows the scripted family: the first answer says it, a replay does not", () => {
+  it("retries schedules only while the recorded change still applies", () => {
     const family = createScriptedIdentityFamily();
     family.seed({ name: "scout", profile: "worker" });
     family.setSchedules("scout", [
@@ -901,13 +1096,16 @@ describe("what a change did to an agent's schedules", () => {
       effect: "paused", count: 2, schedules: [{ schedule_id: "sched-01", name: "Morning report" }, { schedule_id: "sched-03" }],
     });
     const again = family.handle("meta/identity/archive", archive).result;
-    expect("schedules" in again.agents[0]).toBe(false);
+    expect(again.agents[0].schedules).toEqual(first.agents[0].schedules);
     expect(again.agents[0].state).toBe(first.agents[0].state);
     // An unarchive resumes exactly the schedules the archive paused.
     const back = family.handle("meta/identity/unarchive", { request_id: "u-1", name: "scout", expected_spec_digest: digest() }).result;
     expect(back.agents[0].schedules.effect).toBe("resumed");
     expect(back.agents[0].schedules.schedules.map((schedule: { schedule_id: string }) => schedule.schedule_id)).toEqual(["sched-01", "sched-03"]);
     expect(family.schedulesOf("scout").map((schedule: { state: string }) => schedule.state)).toEqual(["active", "paused_by_name", "active"]);
+    const stale = family.handle("meta/identity/archive", archive).result;
+    expect(stale.agents[0].schedules).toBeUndefined();
+    expect(family.schedulesOf("scout")[0].state).toBe("active");
     // A removal ends every one. A pass that cannot read one says so, and
     // the same request asked again follows the rest.
     family.failSchedulesAfter("scout", 1);
@@ -915,7 +1113,7 @@ describe("what a change did to an agent's schedules", () => {
     const removed = family.handle("meta/identity/remove", remove).result;
     expect(removed.agents[0].schedules).toMatchObject({ effect: "ended", count: 1, incomplete: true });
     expect(family.schedulesOf("scout")).toHaveLength(2);
-    expect("schedules" in family.handle("meta/identity/remove", remove).result.agents[0]).toBe(false);
+    expect(family.handle("meta/identity/remove", remove).result.agents[0].schedules).toMatchObject({ effect: "ended", count: 2 });
     expect(family.schedulesOf("scout")).toHaveLength(0);
     // A family that is given no schedules says nothing of them.
     const plain = createScriptedIdentityFamily();

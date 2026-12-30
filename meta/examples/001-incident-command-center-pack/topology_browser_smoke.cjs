@@ -180,6 +180,9 @@ async function main() {
       record,
       `seeded delivery ${idempotencyKey} is not in the delivery history: the fixture's modules did not serve it: ${JSON.stringify(deliveryHistory)}`,
     );
+    assert.equal(record.receipt_contract, "adapter_receipt_v1");
+    assert.equal(record.status, "sent", `missing receipt for ${idempotencyKey}`);
+    assert.deepEqual(record.attempts, [{ attempt: 1, status: "sent", backoff_ms: 0 }]);
     assert.equal(
       record.sink_adapter,
       FIXTURE_DELIVERY_ADAPTER,
@@ -217,6 +220,12 @@ async function main() {
         "pairwise connect did not become authoritative",
         { actual: true, operator_added: true },
       );
+
+      // The direct query can see the write before the Console has refreshed
+      // the revision it will submit for the next edit.
+      await page.getByRole("button", {
+        name: /^Disconnect API Investigator from Incident Commander$/i,
+      }).waitFor({ state: "visible", timeout: 30000 });
 
       // A declared edge proves de-peer is a durable suppression, not merely a
       // one-shot physical unwire that discovery immediately heals.

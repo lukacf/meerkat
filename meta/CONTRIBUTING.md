@@ -50,6 +50,40 @@ required hosted-CI gate. See the monorepo's
 [`.github/workflows/meta-ci.yml`](../.github/workflows/meta-ci.yml) for the
 console, voice, TypeScript, and other required hosted checks.
 
+### Console MCP acceptance
+
+Run the following from the monorepo root. The browser test exercises
+the built Console against controlled responses and can save screenshots.
+The gateway test uses the same UI to issue a personal credential, then
+runs the official TypeScript MCP client against an isolated Rust fixture.
+It checks discovery, image transfers, escalation, question sets, alert
+acknowledgments, live access changes, agent and WorkGraph changes, goal
+confirmation, work orders, revocation and a full process restart without
+calling a provider. The default browser shards
+include both scenarios in the `mcp` family. The Python SDK's production
+gateway tests cover schedules and optional memory storage, which this
+library-mode fixture does not mount.
+
+```bash
+./scripts/repo-cargo build --locked -p meerkat-meta --example console_acceptance_fixture
+META_BROWSER_EVIDENCE=/tmp/console-mcp npm --prefix meta/console run test:mcp-access
+META_EXAMPLE_BIN_DIR=/absolute/path/to/debug/examples npm --prefix meta/console run e2e:mcp
+```
+
+Set `META_EXAMPLE_BIN_DIR` to the build's examples directory, or leave
+it unset to let the fixture runner build the example. Set
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to use an installed Chromium.
+For a larger offline test, set `META_MCP_SCALE=1` to create 2,001
+work items and page through them with the SDK. With the same setting,
+`sdk/python/tests/test_console_mcp_real_gateway.py` provisions a 550-agent
+roster for its pagination test. It normally uses 130 agents. Set
+`META_GATEWAY_BIN` to the built `rpc_gateway` for that suite.
+For an optional live conversation, set `META_MCP_LIVE=1`,
+`META_FIXTURE_MODEL` and the matching provider credential in the environment.
+This path makes billable calls for startup and one short turn. It omits
+the administrative changes. Keep tracing and HTTP body recording off when
+handling the one-time token.
+
 ## Branch Conventions
 
 - `main` — stable, PRs merge here
@@ -88,7 +122,9 @@ request starts only the root CI's jobs that run on every event, so that
 `CI gate` reports; no lane runs for it. The one status check the rulesets on
 `main` require of a pull request is `Builder check`
 (`.github/workflows/builder-check.yml`), which checks formatting on a pull
-request and compiles each product on the push to `main`. The root CI
+request and compiles each product on the push to `main`. Edits confined to
+Meta pages or their mirror can reuse the last verified full main build
+when all intervening changes were also such edits. The root CI
 (`.github/workflows/ci.yml`, planned by `scripts/ci-cargo-lanes.mjs`) runs
 Meta's Rust rows: rustfmt with the root's fmt check, Clippy on every pull
 request that changes Meta's crates, and on the push to main (or a release
@@ -235,6 +271,55 @@ a test module by it still do.
 - The split features are for unit rows only. They are in no default set, the
   planner refuses them behind another feature or in a dependency, and no
   release workflow may name them.
+
+#### Voice library tests
+
+The pull request voice lane can build a single harness with
+`--features openai-live,unit-split,unit-voice`. Its filter still selects
+`test(console_voice) | test(gateway_openai_live_registration)`. The split
+tool adds a `unit-voice` branch to the gates of matching modules and the
+helpers they use, recursively. Every test keeps its original numbered
+part. Shared tests still compile and run when they match.
+
+`python3 -I scripts/unit-test-parts.py voice-eligible` checks the gates and
+the recorded exclusions. CI uses all three numbered parts if this check
+fails or the PR changes the selector or its recorded inventory. An
+edit to an omitted module or a local macro can generate a new test name
+that a source scan would miss. The fast lane also checks the selected
+names against the recorded union before running tests.
+
+When the numbered jobs run, their existing timing artifacts also retain
+`voice-<GITHUB_SHA>-part<N>.json` for seven days. For a refresh on the
+same tested tree, use those three lists from one successful run and
+attempt as `1.json`, `2.json` and `3.json` below and skip the numbered
+build loop. Check the PR merge tree against your checkout first. If a
+list is missing or stale, build it locally. PASS logs omit ignored tests.
+
+To refresh that evidence, run the following from the repository root
+on Linux after `scripts/unit-test-parts.py apply`. Review the resulting
+diff and commit the inventory with the change. If a generated name
+would be omitted, put it under a matching module before refreshing.
+
+```bash
+set -euo pipefail
+tmp=$(mktemp -d)
+cases='test(console_voice) | test(gateway_openai_live_registration)'
+for part in 1 2 3; do
+  own=$(python3 -I scripts/unit-test-parts.py filter "$part")
+  selected="$cases"
+  if [[ -n "$own" ]]; then selected="($cases) & ($own)"; fi
+  ./scripts/repo-cargo nextest list --locked -p meerkat-meta --lib \
+    --features "openai-live,unit-split,unit-part-$part" \
+    -E "$selected" --message-format json > "$tmp/$part.json"
+done
+python3 -I scripts/unit-test-parts.py voice-inventory \
+  "$tmp/1.json" "$tmp/2.json" "$tmp/3.json" > "$tmp/union.json"
+mv "$tmp/union.json" scripts/unit-voice-tests.json
+./scripts/repo-cargo nextest list --locked -p meerkat-meta --lib \
+  --features openai-live,unit-split,unit-voice \
+  -E "$cases" --message-format json > "$tmp/voice.json"
+python3 -I scripts/unit-test-parts.py voice-verify "$tmp/voice.json"
+```
 
 ### Dependency builds for a Meerkat Core bump
 
@@ -414,6 +499,42 @@ make release-promote RELEASE_TAG=meta-vX.Y.Z \
 selection (or the published release) and refuse `TIER` with "TIER is only valid
 for candidate". Leave it off, and unset it if your shell still exports it from
 the candidate step: make reads `TIER` from the environment too.
+
+A promotion can add the trailing tier itself, so that no second dispatch is
+needed when the trailing candidate ends shortly after the core one. Name the
+trailing candidate's run, and its attempt when it is not the first:
+
+```bash
+make release-promote RELEASE_TAG=meta-vX.Y.Z \
+  ARTIFACT_SELECTION=/absolute/path/accepted-candidate.json \
+  TRAILING_CANDIDATE_RUN=<run id of the trailing candidate> \
+  TRAILING_CANDIDATE_ATTEMPT=<attempt; 1 when left out>
+```
+
+Once the core tier is public, the job `add_trailing_tier` reads that attempt
+for at most 20 minutes, every 30 seconds, until it has completed
+successfully. It then forms the selection that attempt printed (the id, ZIP
+digest and manifest hash of its manifest artifact, all read from the run),
+forming it again for at most 10 minutes when GitHub fails transiently
+meanwhile, and adds the tier by the same add-only recovery as
+`release-assets-recover`, with every check of that recovery. What authorizes
+the trailing bytes here
+is the run and attempt you named and the manifest's attestation by that
+attempt, not a selection file you saved: name them only if you would have
+accepted that selection. Only the named attempt is read. If the run is
+re-run after the dispatch, the newer attempt is never read and its bytes are
+never added: a named attempt that had failed adds nothing, and one whose
+artifacts the re-run removed adds nothing. No other job waits for this one
+and it never fails the run. If the candidate is late, did not succeed, or is
+not this release's trailing candidate, the job's warning and summary name
+the run and attempt it read, the time it gave up and why, and the tier is
+added as before with `release-assets-recover` and the trailing selection.
+While the job runs, the promotion's run is not over and holds the tag's
+release group: a recovery or a registry retry dispatched for the tag
+meanwhile starts once that run has ended, and GitHub keeps only the latest
+such dispatch waiting.
+`TRAILING_CANDIDATE_RUN` is refused by every other target, and a
+`REGISTRY_DRY_RUN=true` promotion skips the job.
 
 Promotion verifies the original signed provenance, including the certificate's
 source digest and workflow identity, run/attempt, artifact ZIP digests, archive

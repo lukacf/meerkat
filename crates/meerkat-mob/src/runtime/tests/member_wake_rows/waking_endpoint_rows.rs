@@ -231,7 +231,6 @@ async fn a_kickoff_notice_to_a_peer_whose_wake_has_not_bound_it_is_delivered_onc
         &fixture,
         std::slice::from_ref(&peer),
         std::slice::from_ref(&member),
-        WAIT,
     )
     .await;
     assert_eq!(

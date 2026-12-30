@@ -63,6 +63,23 @@ function assertCapturedSource(frames, source, label, { compacted = false } = {})
   }
 }
 
+// The saved frames of one turn (`session_history`) that each router's capture
+// holds: every router holds the saved prompt and the saved answer, and all
+// routers hold the same saved frames. Names the first router that lacks one,
+// or that holds other saved frames than the first router does.
+function assertSavedTurnOnEveryRouter(streams) {
+  const saved = streams.map(frames => frames.filter(frame => frame.source?.kind === "session_history"));
+  const held = frames => frames.map(frame => `${frame.cursor} ${frame.kind}`).join(", ") || "none";
+  for (const [index, frames] of saved.entries()) {
+    for (const kind of ["user_input", "text_complete"]) {
+      assert(frames.some(frame => frame.kind === kind), `router ${index} holds no saved ${kind} of the turn (saved frames it holds: ${held(frames)})`);
+    }
+  }
+  for (const [index, frames] of saved.entries()) {
+    assert.equal(held(frames), held(saved[0]), `router ${index} holds other saved frames of the turn than router 0 (${held(frames)} against ${held(saved[0])})`);
+  }
+}
+
 async function sharedOwnerStreamParity() {
   assert(process.env.META_EXAMPLE_BIN_DIR, "This acceptance must use the coordinator's prebuilt runtime.");
   const fixture = await startFixture();
@@ -91,8 +108,21 @@ async function sharedOwnerStreamParity() {
       capture.check();
       return relevant(capture).some(frame => frame.kind === "interaction_complete" && frame.source.kind === "console_event");
     }), "every router receives live terminal completion", 12_000);
-    // Freeze the proof before querying canonical history. The later query may
-    // backfill history but can never repair these captured raw stream arrays.
+    // The live terminal itself asks the console for a pass over the member's
+    // session history, and that pass sends every stream the turn's saved
+    // prompt and answer (`session_history` frames with the turn's interaction
+    // id) some milliseconds later, one stream after another. A freeze taken at
+    // the terminal can catch the streams at different places in those frames,
+    // so wait, still on the streams alone, until every router holds them. The
+    // pass runs at once or, where the member has not settled yet, at its next
+    // typed change, and the console asks again every five seconds.
+    await eventually(() => {
+      for (const capture of captures) capture.check();
+      assertSavedTurnOnEveryRouter(captures.map(relevant));
+      return true;
+    }, "every router receives the turn's saved prompt and answer");
+    // Freeze the proof before querying canonical history: the later query
+    // reads the log and can never repair these captured raw stream arrays.
     evidence.streams = captures.map(capture => structuredClone(relevant(capture)));
     await Promise.all(captures.map(capture => capture.close()));
     const ownerResponse = await fetch(`${fixture.backendUrl}/console/timeline?identity=router%3Amain&mode=recent&limit=1000`);
@@ -125,6 +155,6 @@ async function sharedOwnerStreamParity() {
   }
 }
 
-module.exports = { assertCapturedSource, apiScenarios: [
+module.exports = { assertCapturedSource, assertSavedTurnOnEveryRouter, apiScenarios: [
   { id: "api-dual-router-stream-parity", family: "transport", backend: "real", run: sharedOwnerStreamParity },
 ] };

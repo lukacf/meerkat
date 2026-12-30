@@ -763,6 +763,17 @@ impl PersistentRuntimeDriver {
         }
     }
 
+    /// Whether the session was marked as needing a durability reload while
+    /// a write of this driver is in flight. A write starts only on a ready
+    /// session, and while it runs it holds the session's gate and this
+    /// driver, so the one mark that can appear is its own commit outcome
+    /// deadline passing: the caller was answered then.
+    fn marked_while_writing(&self) -> bool {
+        self.durability_health
+            .as_ref()
+            .is_some_and(|health| health.require_ready().is_err())
+    }
+
     /// Clone the shared fail-closed handle for a cancellation guard that must
     /// outlive a borrow of this driver across an async durable commit.
     pub(crate) fn durability_health_handle(
@@ -2532,7 +2543,14 @@ impl PersistentRuntimeDriver {
         self.inner.contract_begin_run_authority(run_id)
     }
 
-    /// Get pending events (delegates to inner).
+    /// Take the runtime events recorded since the last drain, oldest first
+    /// (delegates to inner).
+    ///
+    /// The driver keeps at most the newest 256 undrained events: an event
+    /// recorded while 256 are undrained drops the oldest of them, so a
+    /// caller that drains less often than that receives the newest 256 and
+    /// not the ones before them. A drain empties the record. See
+    /// [`EphemeralRuntimeDriver::drain_events`].
     pub fn drain_events(&mut self) -> Vec<RuntimeEventEnvelope> {
         self.inner.drain_events()
     }
@@ -2802,11 +2820,47 @@ impl PersistentRuntimeDriver {
             let _ = reached.send(());
             let _ = release.await;
         }
-        if let Err(error) = self
+        // How many more times an admission's rows are written when the
+        // store answers that their write did not begin.
+        const ADMISSION_WRITE_FURTHER_ATTEMPTS: usize = 2;
+        let mut written = self
             .store
             .persist_input_states_atomically(&self.runtime_id, &records)
-            .await
+            .await;
+        // A write the store refused before it began wrote nothing, and
+        // `records` is still the exact delta of this admission, so it is
+        // written again in place: no rollback and no second authentication.
+        // Each attempt is bounded by the store's own busy wait, and none is
+        // started once this admission's commit outcome deadline has passed:
+        // its caller was answered then, and a further attempt could only
+        // admit the input late or fail later. Any other failure may have
+        // reached the store and is never written again.
+        let mut further_attempts = 0;
+        while further_attempts < ADMISSION_WRITE_FURTHER_ATTEMPTS
+            && matches!(
+                written,
+                Err(crate::store::RuntimeStoreError::WriteNotBegun { .. })
+            )
+            && !self.marked_while_writing()
         {
+            further_attempts += 1;
+            tracing::warn!(
+                runtime_id = %self.runtime_id,
+                further_attempt = further_attempts,
+                "the store did not begin an admission's write; writing the same rows again"
+            );
+            written = self
+                .store
+                .persist_input_states_atomically(&self.runtime_id, &records)
+                .await;
+        }
+        if let Err(error) = written {
+            // A write that still did not begin is a failed write, and is
+            // said with the backend's own answer as a failed write is.
+            let error = match error {
+                crate::store::RuntimeStoreError::WriteNotBegun { refusal } => *refusal,
+                other => other,
+            };
             // #1813 (ADR R6): the duplicate check above found no durable
             // holder of this key, and this driver admits serially, so a
             // conflict on the idempotency index after the transition is
@@ -6110,6 +6164,144 @@ mod tests {
             ],
             "the host saw exactly the undecided live check, then the durable retained \
              replay; never a first authentication"
+        );
+    }
+
+    /// An admission whose write did not begin is written again in place
+    /// without another authentication: the installed host is handed for it
+    /// exactly the lookups it is handed for an admission whose first write
+    /// went through.
+    #[tokio::test]
+    async fn an_admission_written_again_is_not_authenticated_again() {
+        use crate::input_authority::NativeReplayLookup;
+        let owner = crate::meerkat_machine::MeerkatMachine::ephemeral();
+        let host = Arc::new(crate::input_authority::tests::TestIngress::isolated(
+            owner.generated_auth_lease_handle(),
+        ));
+        let slot = Arc::new(std::sync::OnceLock::new());
+        assert!(
+            slot.set(
+                crate::meerkat_machine::credential_custody::NativeWorkAuthorizationAttachment::new(
+                    host.clone(),
+                    &owner,
+                )
+            )
+            .is_ok()
+        );
+        let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+        let mut driver = PersistentRuntimeDriver::new(
+            LogicalRuntimeId::new("native-test"),
+            store.clone(),
+            Arc::new(meerkat_store::MemoryBlobStore::new()),
+        );
+        driver.inner.set_work_authorization_host(slot);
+        driver.inner.set_executor_work_authorization_support(true);
+
+        let control = host.input("caller-a");
+        let control_id = control.id().clone();
+        let admitted = driver.accept_input(control).await.expect("the control");
+        assert!(
+            matches!(admitted, crate::accept::AcceptOutcome::Accepted { .. }),
+            "the control is admitted: {admitted:?}"
+        );
+        let told_for_the_control = host.observed_replay(&control_id);
+        assert!(
+            told_for_the_control.contains(&Some(NativeReplayLookup::FirstAuthentication)),
+            "the host authenticated the control as a first authentication: \
+             {told_for_the_control:?}"
+        );
+
+        store.refuse_next_atomic_input_persists([crate::store::RuntimeStoreError::WriteNotBegun {
+            refusal: Box::new(crate::store::RuntimeStoreError::WriteFailed(
+                "the database stayed busy".into(),
+            )),
+        }]);
+        store.count_next_atomic_input_write();
+        let written_again = host.input("caller-b");
+        let written_again_id = written_again.id().clone();
+        let admitted = driver
+            .accept_input(written_again)
+            .await
+            .expect("the admission whose write began at the second attempt");
+        assert!(
+            matches!(admitted, crate::accept::AcceptOutcome::Accepted { .. }),
+            "the admission is admitted: {admitted:?}"
+        );
+        assert_eq!(
+            store.counted_atomic_input_write_attempts(),
+            2,
+            "the store was asked twice for the one admission"
+        );
+        assert_eq!(
+            host.observed_replay(&written_again_id),
+            told_for_the_control,
+            "the host is handed for it what it is handed for an admission whose first write \
+             went through"
+        );
+    }
+
+    /// A durable operation that fails and rolls back removes the events it
+    /// recorded and keeps the ones recorded before it, through the
+    /// persistent driver's own rollback checkpoint. The control: the same
+    /// operation, committing, leaves more events to drain.
+    #[tokio::test]
+    async fn a_failed_durable_operation_removes_only_the_events_it_recorded() {
+        async fn driver_with_one_pending_input(name: &str) -> PersistentRuntimeDriver {
+            let store = Arc::new(crate::store::InMemoryRuntimeStore::new());
+            let blob_store: Arc<dyn BlobStore> = Arc::new(meerkat_store::MemoryBlobStore::new());
+            let mut driver =
+                PersistentRuntimeDriver::new(LogicalRuntimeId::new(name), store, blob_store);
+            let outcome = driver
+                .accept_input(make_prompt("pending work"))
+                .await
+                .unwrap();
+            assert!(outcome.is_accepted());
+            driver
+        }
+
+        // What the admission alone records.
+        let mut admitted = driver_with_one_pending_input("event-record-admitted").await;
+        let admission_events = admitted.drain_events().len();
+        assert!(admission_events > 0, "the admission records events");
+
+        // The control: an abandon that commits records more.
+        let mut committed = driver_with_one_pending_input("event-record-committed").await;
+        committed
+            .abandon_pending_inputs(InputAbandonReason::Reset)
+            .await
+            .unwrap();
+        let committed_events = committed.drain_events().len();
+        assert!(
+            committed_events > admission_events,
+            "a committed abandon records events of its own: {committed_events} after \
+             {admission_events}"
+        );
+
+        // The abandon that fails and rolls back leaves the admission's.
+        let mut failed = driver_with_one_pending_input("event-record-failed").await;
+        failed.force_input_snapshot_failure_for_test = true;
+        let result = failed
+            .abandon_pending_inputs(InputAbandonReason::Reset)
+            .await;
+        assert!(result.is_err(), "the forced failure propagates");
+        assert_eq!(
+            failed.drain_events().len(),
+            admission_events,
+            "the failed abandon's events are removed and the admission's stay"
+        );
+
+        // The same after a drain between the admission and the failed abandon.
+        let mut drained = driver_with_one_pending_input("event-record-drained").await;
+        assert_eq!(drained.drain_events().len(), admission_events);
+        drained.force_input_snapshot_failure_for_test = true;
+        let result = drained
+            .abandon_pending_inputs(InputAbandonReason::Reset)
+            .await;
+        assert!(result.is_err(), "the forced failure propagates");
+        assert_eq!(
+            drained.drain_events().len(),
+            0,
+            "the failed abandon's events are removed"
         );
     }
 }

@@ -8,6 +8,7 @@ import logging
 import time
 from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
+from . import _instruction_origin
 from .jobs import (
     CredentialResolver,
     DetachedJobAuthority,
@@ -18,6 +19,7 @@ from .jobs import (
     _DetachedJobReporter,
 )
 from .decisions import _enter_tool_callback, _leave_tool_callback
+from .host_tool_call import _CURRENT_HOST_TOOL_CALL, HostToolCall, _accepts_call
 from .errors import ContractMismatchError
 from .models import SessionBuildOptions
 from .live import LiveAssistantOutputAddress
@@ -140,6 +142,7 @@ class CallbackDispatcher:
     """
 
     def __init__(self) -> None:
+        self._instruction_origins: dict[str, _instruction_origin.Call] = {}
         self._builder: SessionAgentBuilder | None = None
         self._error_callback: Callable | None = None
         # Keyed by (scope_id, tool_name) to isolate concurrent sessions
@@ -331,6 +334,8 @@ class CallbackDispatcher:
             self._live_output_queues.pop(channel_id, None)
 
     async def handle_callback(self, method: str, params: dict[str, Any]) -> Any:
+        if method == _instruction_origin.ARCHIVE_METHOD:
+            return await _instruction_origin.dispatch(self._instruction_origins, params)
         if method == "meta/decisions/notice":
             # One open durable decision: written when it opens, once when
             # the connection starts, and once at the host's first list of
@@ -437,15 +442,25 @@ class CallbackDispatcher:
             # decide refuses inside it, and inside the tasks it starts.
             token = _enter_tool_callback()
             try:
+                keywords: dict[str, Any] = {}
                 if _accepts_requester(handler):
                     # The gateway names the run's requester here, never in the
                     # arguments; absent or malformed is no requester.
-                    result = handler(
-                        arguments,
-                        requester=ToolCallRequester.from_wire(params.get("requester")),
+                    keywords["requester"] = ToolCallRequester.from_wire(
+                        params.get("requester")
                     )
-                else:
-                    result = handler(arguments)
+                if _accepts_call(handler):
+                    # The call itself: what it has left, and its cut once
+                    # the gateway stopped waiting. The transport that
+                    # received the call made it; a call that came another
+                    # way is read from the request.
+                    call = _CURRENT_HOST_TOOL_CALL.get()
+                    keywords["call"] = (
+                        call
+                        if call is not None and call.tool == tool_name
+                        else HostToolCall._from_call_params(params)
+                    )
+                result = handler(arguments, **keywords)
                 if asyncio.iscoroutine(result):
                     result = await result
             finally:

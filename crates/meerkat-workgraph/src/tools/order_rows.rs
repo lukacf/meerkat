@@ -675,6 +675,13 @@ fn every_field_of_every_input() -> Vec<(&'static str, BTreeSet<String>)> {
         (
             "workgraph_order_close",
             field_names(&WorkOrderCloseArgs {
+                file_result: Some(
+                    serde_json::from_value(json!({
+                        "file":{"realm":"demo","artifact_id":"report","revision":1},
+                        "evidence_id":"ev", "operation_id":"61bb1c49-a849-4b16-a7e8-e654fdb41d13"
+                    }))
+                    .expect("file result"),
+                ),
                 realm_id: realm.clone(),
                 namespace: namespace.clone(),
                 order_id: order_id.clone(),
@@ -812,6 +819,7 @@ fn no_order_tool_has_an_argument_for_the_acting_party() {
                 "answer",
                 "evidence_ids",
                 "expected_version",
+                "file_result",
                 "input_key",
                 "namespace",
                 "order_id",
@@ -878,6 +886,37 @@ fn no_order_tool_has_an_argument_for_the_acting_party() {
     assert!(!offer.contains("counterpart_order"));
     assert!(!offer.contains("protocol"));
     assert!(!offer.contains("offerer"));
+}
+
+/// Agents can copy a roster identity for an offer. A list still filters by
+/// the party on a stored order, without a new shorthand or a roster read.
+#[test]
+fn only_offers_advertise_the_same_mob_member_form() {
+    let tools = work_order_tools_list();
+    let offer = listed(&tools, "workgraph_order_offer");
+    let acceptor = &offer["inputSchema"]["properties"]["acceptor"];
+    assert_eq!(
+        acceptor["properties"]["kind"]["enum"],
+        json!(["member_id", "identity", "local", "counterpart"])
+    );
+    assert_eq!(acceptor["properties"]["member_id"]["type"], "string");
+    assert_eq!(acceptor["properties"]["identity"]["type"], "string");
+    assert!(
+        acceptor["properties"]["member_id"]["description"]
+            .as_str()
+            .expect("instructions")
+            .contains("agent_identity")
+    );
+    let list = listed(&tools, "workgraph_order_list");
+    for property in ["acceptor", "offerer"] {
+        let filter = &list["inputSchema"]["properties"][property];
+        assert_eq!(
+            filter["properties"]["kind"]["enum"],
+            json!(["local", "counterpart"])
+        );
+        assert!(filter["properties"].get("member_id").is_none());
+        assert!(filter["properties"].get("identity").is_none());
+    }
 }
 
 /// The provider rules the item tools' schemas keep, kept by these: an
@@ -1784,6 +1823,66 @@ async fn a_list_ends_early_with_a_cursor_that_continues_it() {
 // Refusals and keys
 // ---------------------------------------------------------------------------
 
+/// A shorthand is scoped to a bound mob member. Neither a profile, a mob
+/// override nor a mixture of a designation and a member is a valid address.
+#[tokio::test]
+async fn member_offers_are_scoped_strict_and_replay_as_the_canonical_party() {
+    let (ada, ben) = (member_key("ada"), member_key("mk--ops_ctester"));
+    let rig = Rig::with_answers(
+        HostAnswers::default()
+            .seated(&ada, seat(1))
+            .seated(&ben, seat(2))
+            .apply(&ben, WorkOfferApplyFact::NotDeclared),
+    );
+    let tools = rig.tools_of(member_actor("ada", 1));
+    let offer = "workgraph_order_offer";
+    let item = rig.item_held_by(&ada, "review the report").await;
+    let explicit = transfer_args(&ben, &item, "review");
+    let mut args = explicit.clone();
+    for invalid in [
+        json!({"kind":"member","member":"ben"}),
+        json!({"kind":"identity","identity":"ben","member_id":"ben"}),
+        json!({"kind":"identity","identity":" ben"}),
+        json!({"kind":"identity","identity":"ben/joe"}),
+        json!({"kind":"identity","identity":""}),
+        json!({"kind":"identity","identity":"ops:\nreviewer"}),
+        json!({"kind":"member_id","member_id":"ops:tester"}),
+        json!({"kind":"member_id","member_id":"ben","identity":"ben"}),
+        json!({"kind":"member_id","member_id":""}),
+        json!(["member_id", "mk--ops_ctester"]),
+        json!({"kind":"member_id","member_id":"ops:\nreviewer"}),
+        json!({"kind":"member_id","member_id":"  "}),
+        json!({"kind":"member_id","member_id":"mob/other/agent/ben"}),
+        json!({"kind":"member_id","member_id":"ben","mob_id":"other"}),
+        json!({"kind":"member_id","member_id":"ben","key":ben}),
+        json!({"kind":"member_id","profile":"tester"}),
+        json!({"kind":"member_id","peer_id":"peer"}),
+        json!({"kind":"local","member_id":"ben","key":ben}),
+    ] {
+        args["acceptor"] = invalid;
+        let err = error(&tools, offer, args.clone()).await;
+        assert!(err.to_string().contains("invalid_arguments"), "{err:?}");
+    }
+    args["acceptor"] = json!({"kind":"member_id","member_id":"mk--ops_ctester"});
+    let refused = error(&rig.principal("principal"), offer, args.clone()).await;
+    assert!(refused.to_string().contains("invalid_arguments"));
+    let unbound = WorkGraphToolSurface::new(rig.unbound()).with_order_tools();
+    let refused = error(&unbound, offer, args.clone()).await;
+    assert_eq!(refusal_code(&refused), "actor_required");
+    assert_eq!(rig.stored_orders().await, 0);
+    let recorded = answer(&tools, offer, args).await;
+    assert_eq!(recorded["outcome"], "committed");
+    let mut by_identity = explicit.clone();
+    by_identity["acceptor"] = json!({"kind":"identity","identity":"ops:tester"});
+    let also = answer(&tools, offer, by_identity).await;
+    assert_eq!(also["outcome"], "replayed");
+    assert_eq!(also["receipt"], recorded["receipt"]);
+    let replay = answer(&tools, offer, explicit).await;
+    assert_eq!(replay["outcome"], "replayed");
+    assert_eq!(replay["receipt"], recorded["receipt"]);
+    assert_eq!(rig.stored_orders().await, 1);
+}
+
 /// Whatever is wrong on the other party's side is one answer. Through the
 /// tools it is one text and one typed value, byte for byte: for a member
 /// the host's declaration names and no apply reached, for a name nobody
@@ -1830,16 +1929,16 @@ async fn whatever_is_wrong_with_the_other_party_is_one_answer_byte_for_byte() {
     assert_eq!(
         one,
         WorkOrderToolError::Refused(WorkOrderRefusal::AuthorityNotLive)
-            .into_tool_error()
+            .for_tool(WorkOrderToolContract::Offer, &json!({}))
             .to_transcript_content()
     );
-    // The whole of it, pinned: the refusal's own text, its code, its typed
+    // The whole of it, pinned: the refusal, fixed offer guidance, its typed
     // form, and not a word of who was asked about.
     assert_eq!(
         serde_json::from_str::<Value>(&one).expect("payload"),
         json!({
             "error": "execution_failed",
-            "message": "Tool execution failed: the authority for this order input is not current (code authority_not_live)",
+            "message": "Tool execution failed: the authority for this order input is not current (code authority_not_live). No offer was recorded. This does not establish a host outage. For a teammate, check the exact member identity against your permitted roster (list_members agent_identity for member_id or Meta identity_list name for identity, when available). A profile or peer_id cannot substitute. Do not offer again this turn.",
             "data": { "refusal": { "code": "authority_not_live" } }
         })
     );
@@ -3090,5 +3189,96 @@ async fn a_committed_write_whose_read_is_refused_or_fails_is_answered_its_receip
         json!({
             "outcome": "conflict", "input_key": "k-offer", "order_id": order, "step": "offer"
         })
+    );
+}
+
+#[tokio::test]
+async fn local_file_assignment_through_tools_needs_the_registered_result_and_current_evidence() {
+    struct Files;
+    impl crate::WorkOrderFileAuthority for Files {
+        fn commit_while_authorized(
+            &self,
+            order: &crate::WorkOrder,
+            commit: &mut dyn FnMut(),
+        ) -> crate::WorkOrderHoldAnswer {
+            if let Some(result) = order
+                .closure
+                .as_ref()
+                .and_then(|closure| closure.file_result.as_ref())
+                && result.file.artifact_id.as_str() != "registered"
+            {
+                return crate::WorkOrderHoldAnswer::NotCurrent;
+            }
+            commit();
+            crate::WorkOrderHoldAnswer::Held
+        }
+        fn may_disclose(
+            &self,
+            _: &WorkActor,
+            _: &crate::WorkOrder,
+            _: &meerkat_core::artifact::FileRevision,
+        ) -> bool {
+            true
+        }
+    }
+
+    let rig = Rig::new();
+    let service = rig.service_of(principal_actor("alice"));
+    assert!(
+        service
+            .install_order_file_authority(Arc::new(Files))
+            .is_ok()
+    );
+    let bob = WorkGraphToolSurface::new(service.clone().bound_to(principal_actor("bob")))
+        .with_order_tools();
+    let alice = WorkGraphToolSurface::new(service).with_order_tools();
+    let files = json!({
+        "inputs":[{"realm":"test","artifact_id":"statement","revision":2}],
+        "rights":["read","derive"], "purpose":"total", "expires_at_ms":4102444800000_u64,
+        "result_required":true,"grant_temporary":true,
+        "return_to":{"kind":"personal_agent","id":"alice","qualification":{"kind":"qualified","trust_domain_id":"test"}}
+    });
+    let (id, version) = committed(
+        &answer(
+            &alice,
+            "workgraph_order_offer",
+            json!({
+                "kind":"assign", "acceptor":local(&principal_key("bob")), "input_key":"assign",
+                "subject":{"proposed":{"title":"produce totals"}}, "terms":{"files":files},
+            }),
+        )
+        .await,
+    );
+    let accepted = answer(
+        &bob,
+        "workgraph_order_accept",
+        full(accept_args(&id, version, "take")),
+    )
+    .await;
+    assert_eq!(accepted["order"]["terms"]["files"], files);
+    let item_id = &accepted["receipt"]["item"]["item_id"];
+    let item = answer(&bob, "workgraph_get", json!({"id":item_id})).await;
+    answer(&bob, "workgraph_add_evidence", json!({
+        "id":item_id, "expected_revision":item["item"]["revision"], "evidence":{"kind":"report","id":"ev"}
+    })).await;
+    let mut close = json!({
+        "order_id":id,"expected_version":accepted["receipt"]["order_version"],
+        "outcome":"completed","input_key":"done","evidence_ids":["ev"],
+        "file_result":{"file":{"realm":"test","artifact_id":"unregistered","revision":1},
+            "evidence_id":"ev","operation_id":uuid::Uuid::new_v4()}
+    });
+    let denied = error(&bob, "workgraph_order_close", close.clone()).await;
+    assert_eq!(refusal_code(&denied), "authority_not_live");
+    assert!(
+        denied
+            .to_transcript_content()
+            .contains("exact result registration")
+    );
+    close["file_result"]["file"]["artifact_id"] = json!("registered");
+    committed(&answer(&bob, "workgraph_order_close", close.clone()).await);
+    let received = answer(&alice, "workgraph_order_get", json!({"order_id":id})).await;
+    assert_eq!(
+        received["order"]["closure"]["file_result"],
+        close["file_result"]
     );
 }

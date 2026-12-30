@@ -930,11 +930,22 @@ fn the_two_tools_gain_the_attachments_argument() {
         !argument.to_string().contains("$ref"),
         "the argument names no other definition: {argument}"
     );
-    let entry = &argument["items"];
+    let alternatives = argument["items"]["anyOf"].as_array().expect("blob or file");
+    assert_eq!(alternatives.len(), 2);
+    let file = &alternatives[1];
+    assert_eq!(names(file, "properties"), ["file"]);
+    assert_eq!(names(file, "required"), ["file"]);
+    assert_eq!(file["additionalProperties"], json!(false));
+    assert_eq!(
+        names(&file["properties"]["file"], "required"),
+        ["artifact_id", "realm", "revision"]
+    );
+    let entry = &alternatives[0];
     assert_eq!(names(entry, "properties"), ["blob_id", "inline", "name"]);
     assert_eq!(names(entry, "required"), ["blob_id"]);
     assert_eq!(entry["additionalProperties"], json!(false));
 }
 
 mod send_attachment_delivery_rows;
+mod send_attachment_file_rows;
 mod send_attachment_with_a_brief_rows;

@@ -470,8 +470,8 @@ class ImplementationWorkspace:
         if type(runtime_refresh) is not bool or runtime_refresh and framework is None:
             raise WorkspaceError("A runtime refresh needs an exact accepted framework snapshot.")
         if runtime_target is not None:
-            from .runtime_selection import MetaToolkitRuntimeTarget
-            initial_product = type(runtime_target) is MetaToolkitRuntimeTarget and framework is None and not runtime_refresh
+            from .runtime_selection import PRODUCT_TARGET_TYPES
+            initial_product = type(runtime_target) in PRODUCT_TARGET_TYPES and framework is None and not runtime_refresh
             if not initial_product and (not runtime_refresh or not isinstance(framework, FrameworkSnapshot)):
                 raise WorkspaceError("A candidate requires an explicit runtime refresh of an accepted framework.")
         selection = None
@@ -597,7 +597,8 @@ class ImplementationWorkspace:
         A package document or authored file without signed provenance cannot
         establish a selected runtime.
         """
-        from .runtime_selection import (parse_candidate_selection, MetaToolkitRuntimeTarget,
+        from .compiler import product_sdk_pins
+        from .runtime_selection import (parse_candidate_selection, MetaToolkitRuntimeTarget, PRODUCT_TARGET_TYPES,
             selected_runtime_marker, selected_runtime_version, selected_runtime_platform)
         selected = {item.path: item for item in files}
         value = (state.get("framework") or {}).get("runtime_candidate")
@@ -610,9 +611,9 @@ class ImplementationWorkspace:
         target = parse_candidate_selection(value)
         expected = selected_runtime_marker(target)
         version = selected_runtime_version(target)
-        product = type(target) is MetaToolkitRuntimeTarget
+        product = type(target) in PRODUCT_TARGET_TYPES
         platforms = {"mac": "apple-darwin", "linux": "unknown-linux-gnu"}
-        if product and target.target == "linux-x86_64":
+        if type(target) is MetaToolkitRuntimeTarget and target.target == "linux-x86_64":
             platforms["gcp"] = "unknown-linux-gnu"
         if (not paths <= state["baseline"].keys() or not paths <= selected.keys()
                 or _json(json.loads(selected["runtime-candidate.json"].content)) != _json(value)
@@ -624,8 +625,7 @@ class ImplementationWorkspace:
                 or (not product and selected["requirements.txt"].content.splitlines().count(
                     "meerkat-mobkit==" + version) != 1)
                 or (product and any(selected["requirements.txt"].content.splitlines().count(line) != 1
-                    for line in (f"meerkat-meta=={target.meta.version} --hash=sha256:{target.meta.sha256}",
-                        f"meerkat-toolkit=={target.toolkit.version} --hash=sha256:{target.toolkit.sha256}")))):
+                    for line in product_sdk_pins(target)))):
             raise WorkspaceError("The protected candidate selection does not match its framework source.")
         return json.loads(_json(value))
 

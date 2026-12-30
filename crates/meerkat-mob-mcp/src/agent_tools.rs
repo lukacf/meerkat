@@ -494,6 +494,7 @@ pub struct AgentMobToolSurface {
     effective_authority: Arc<std::sync::RwLock<MobToolAuthorityContext>>,
     parent_tool_access_policy_source: ParentToolAccessPolicySource,
     tools: Arc<[Arc<ToolDef>]>,
+    tool_discovery: meerkat_core::ToolDiscovery,
     owner_bridge_session_id: SessionId,
     /// The model the owning agent was built on. A `delegate` runs its helper
     /// on the session's current route ([`Self::current_route`]); this one
@@ -779,6 +780,7 @@ impl AgentMobToolSurface {
             effective_authority,
             parent_tool_access_policy_source,
             tools,
+            tool_discovery: Default::default(),
             owner_bridge_session_id,
             model,
             provider,
@@ -792,6 +794,12 @@ impl AgentMobToolSurface {
             // v2 injection seam, not an ambient default at call sites.
             control_principal: meerkat_mob::MobControlPrincipal::Owner,
         }
+    }
+
+    /// Configure this source before the factory composes it for the member.
+    fn with_tool_discovery(mut self, discovery: meerkat_core::ToolDiscovery) -> Self {
+        self.tool_discovery = discovery;
+        self
     }
 
     /// Usage instructions for agent mob tools to be added to the system prompt.
@@ -2371,16 +2379,125 @@ impl AgentMobToolSurface {
         result["retirement_error"] = json!(execution.retirement_error());
         wait.describe(&mut result);
 
+        let mut notices = Vec::new();
         if first_delegate {
-            let notice = "Implicit delegation mob created. The exact helper result was captured \
-                          before retirement; the implicit mob persists across turns.";
-            result["system_notice"] = json!(notice);
+            notices.push(
+                "Implicit delegation mob created. The exact helper result was captured before \
+                 retirement; the implicit mob persists across turns."
+                    .to_string(),
+            );
+        }
+        // The helper's turn completed, and its retirement had not ended when
+        // the call had to answer. The result is the helper's all the same;
+        // it says that the helper's end is still under way, and what the
+        // caller can do about the helper. No other result says anything of
+        // the helper's end.
+        let pending =
+            execution.helper_retirement() == meerkat_mob::DelegationHelperRetirement::Pending;
+        if pending {
+            result["helper"] = json!(meerkat_mob::DelegationHelperEnd::EndPending.as_str());
+            // What the mob's member tool audience said of the helper when
+            // it was seated, with the labels of its roster row. The helper
+            // may have left the roster by now, and the call's wait is over:
+            // nothing is asked again.
+            let shown = execution.helper_hidden_from_caller() != Some(true);
+            notices.push(Self::delegate_result_end_pending_notice(
+                mob_id, identity, shown,
+            ));
+        }
+        if !notices.is_empty() {
+            result["system_notice"] = json!(notices.join(" "));
         }
 
-        self.record_successful_operator_action(&handle, call.name)
-            .await;
+        if pending {
+            // The call's wait is over, and the record of the call goes
+            // through the mob's actor, which a mob that is slow to retire a
+            // helper may be slow to answer: the call does not wait for it.
+            self.record_successful_operator_action_after_the_answer(&handle, call.name, identity);
+        } else {
+            self.record_successful_operator_action(&handle, call.name)
+                .await;
+        }
 
         Self::encode_result_with_effects(call, result, session_effects)
+    }
+
+    /// [`Self::record_successful_operator_action`] for a call that answers
+    /// without waiting for its record: the append runs to its end on a task
+    /// the state owns (a stand-down joins it), and one that fails is one
+    /// warning that names the member the call was about and the operation.
+    fn record_successful_operator_action_after_the_answer(
+        &self,
+        handle: &meerkat_mob::MobHandle,
+        tool_name: &str,
+        member: &AgentIdentity,
+    ) {
+        let authority_context = self.authority_context_snapshot();
+        let handle = handle.clone();
+        let mob_id = handle.definition().id.clone();
+        let operation = tool_name.to_string();
+        let member = member.clone();
+        let record = {
+            let (mob_id, operation, member) = (mob_id.clone(), operation.clone(), member.clone());
+            async move {
+                if let Err(error) = handle
+                    .record_operator_action_provenance(&operation, &authority_context)
+                    .await
+                {
+                    tracing::warn!(
+                        tool_name = %operation,
+                        mob_id = %mob_id,
+                        member = %member,
+                        error = %error,
+                        "agent mob operator provenance projection append failed after its \
+                         call was answered"
+                    );
+                }
+            }
+        };
+        let admitted = self.state.state_tasks.spawn(
+            crate::state_tasks::StateTaskKind::Owned,
+            "delegate operator provenance",
+            record,
+        );
+        if admitted.is_none() {
+            tracing::warn!(
+                tool_name = %operation,
+                mob_id = %mob_id,
+                member = %member,
+                "agent mob operator provenance projection was not appended: the state admits \
+                 no more work"
+            );
+        }
+    }
+
+    /// What a `delegate` result says about a helper whose retirement had not
+    /// ended when the call had to answer (`helper` is `end_pending`): the
+    /// retirement goes on without the call, and how the caller looks at the
+    /// helper. A result brings the calling session the manage scope over its
+    /// implicit mob, so the member tools reach the helper unless the host's
+    /// member tool audience hides it from the caller (`shown` is false).
+    fn delegate_result_end_pending_notice(
+        mob_id: &MobId,
+        identity: &AgentIdentity,
+        shown: bool,
+    ) -> String {
+        if shown {
+            format!(
+                "The helper's retirement had not finished when this result was returned and goes \
+                 on without this call: mob_check_member with mob_id `{mob_id}` and member_id \
+                 `{identity}` answers member_retired once the helper is gone, and \
+                 mob_retire_member with the same ids retires it if it stays."
+            )
+        } else {
+            format!(
+                "The helper's retirement had not finished when this result was returned and goes \
+                 on without this call: mob_check_member and mob_retire_member do not reach the \
+                 helper for this session (the host's member tool audience does not show it the \
+                 helper), and mob_id `{mob_id}` and member_id `{identity}` are for the host, \
+                 which can retire the helper if it stays."
+            )
+        }
     }
 
     /// The answer of a `delegate` whose run in the mob `handle` serves has
@@ -4663,7 +4780,8 @@ impl meerkat_core::service::MobToolsFactory for AgentMobToolSurfaceFactory {
             comms_peer_id,
             args.comms_runtime,
             args.snapshot_context,
-        );
+        )
+        .with_tool_discovery(args.tool_discovery);
         Ok(Arc::new(surface))
     }
 }
@@ -4688,6 +4806,13 @@ impl AgentToolDispatcher for EmptyAgentToolSurface {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AgentToolDispatcher for AgentMobToolSurface {
+    fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
+        meerkat_core::ToolCatalogCapabilities {
+            exact_catalog: self.tool_discovery.asks_for_deferral(),
+            may_require_catalog_control_plane: false,
+        }
+    }
+
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
         Arc::clone(&self.tools)
     }
@@ -4787,6 +4912,7 @@ impl AgentToolDispatcher for AgentMobToolSurface {
             parent_tool_access_policy_source: this.parent_tool_access_policy_source,
             control_principal: this.control_principal,
             tools: this.tools,
+            tool_discovery: this.tool_discovery,
             owner_bridge_session_id,
             model: this.model,
             provider: this.provider,
@@ -4881,7 +5007,14 @@ fn build_tool_defs_with_profile_support(
              The call returns once the exact admitted helper turn reaches its committed \
              terminal boundary. result_label names the returned bounded result and \
              max_text_bytes sets its UTF-8 byte ceiling. The response includes explicit \
-             truncation state, exact session attribution, usage, and any retirement cleanup debt.\n\n\
+             truncation state, exact session attribution, usage, and any retirement cleanup debt. \
+             A helper whose turn completed is answered as a result whatever its retirement \
+             then does. When that retirement had not finished by the time the call had to \
+             answer, the result also carries helper end_pending and a system_notice (no \
+             other result has a helper field): the retirement goes on without the call, \
+             mob_check_member with the result's mob_id and the helper's member_id answers \
+             member_retired once the helper is gone, mob_retire_member with the same ids \
+             retires it if it stays, and you get no later notice of its end.\n\n\
              HOW LONG IT WAITS, AND WHAT HAPPENS THEN:\n\
              The call waits as long as the call itself may run (its tool deadline, less a \
              short margin). max_run_secs sets a shorter wait; a longer one is clamped to what \
@@ -5274,7 +5407,14 @@ fn build_tool_defs_with_profile_support(
                tools.web_search is an optional bool: omit it to leave web search to the \
                member's build, true enables web search, false disables it. \
                read_only enforces at the execution gate that the member may only call tools \
-               declared read-only (shell and MCP tools are refused; a spawn cannot widen it).\n\
+               declared read-only (shell and MCP tools are refused; a spawn cannot widen it). \
+               tools.placed_work_orders is an optional bool: true gives the members of this \
+               profile that are placed on another host the four work order tools of a placed \
+               member (workgraph_order_pending, workgraph_order_get, workgraph_order_accept, \
+               workgraph_order_decline). It is read from the profile a role names, never from \
+               a spawn's own override profile, changes nothing for a member on this host, and \
+               needs a member host that serves work orders and a mob with a WorkGraph \
+               service.\n\
              - skills: Array of skill names to load.\n\
              - peer_description: Human-readable role description visible to other members.\n\
              - runtime_mode: \"autonomous_host\" (default) or \"turn_driven\".\n\
@@ -6389,10 +6529,11 @@ const PREVIEW_NOT_OBSERVED_WHILE_RETIRING_NOTE: &str = "The member is retiring, 
      read did not read its session: output_preview and tokens_used are missing, not empty or \
      zero. status is current.";
 
-const PREVIEW_STORE_REFUSED_NOTE: &str = "The store refuses to read the member's session until \
-     its realm is reopened, so output_preview and tokens_used are missing, not empty or zero, and \
-     checking again will not bring them back before that reopen. status and progress.run_state \
-     are current; the other progress fields may be from an earlier read.";
+const PREVIEW_STORE_REFUSED_NOTE: &str = "The store refuses to read the member's session now, so \
+     output_preview and tokens_used are missing, not empty or zero. A later check asks the store \
+     again; whether it answers then depends on the store (the refusal can last until the store is \
+     repaired or its realm is reopened). status and progress.run_state are current; the other \
+     progress fields may be from an earlier read.";
 
 /// The plain-language note a `mob_check_member` result carries, chosen from
 /// the typed status fields: it opens with the sentence of the member's
@@ -7165,6 +7306,219 @@ mod tests {
 
     const ED25519_PUBLIC_KEY_7: &str = "ed25519:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
 
+    fn assert_agent_mob_catalog_and_deadlines(dispatcher: &dyn AgentToolDispatcher) {
+        use meerkat_core::{
+            ToolDeadlineChain, ToolDeadlineContributor, ToolDeadlineOwner,
+            ToolExecutionResolutionContext,
+        };
+        use std::time::Duration;
+        let tools = dispatcher.tools();
+        let catalog = dispatcher.tool_catalog();
+        assert_eq!(catalog.len(), tools.len());
+        assert!(!catalog.is_empty());
+        let names = catalog
+            .iter()
+            .map(|entry| entry.tool.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(names.len(), tools.len());
+        let args = serde_json::value::RawValue::from_string("{}".to_string()).unwrap();
+        let resolution = ToolExecutionResolutionContext::new(
+            ToolDeadlineChain::new(vec![
+                ToolDeadlineContributor::finite(
+                    ToolDeadlineOwner::CoreToolDispatch,
+                    Duration::from_secs(10),
+                ),
+                ToolDeadlineContributor::finite(
+                    ToolDeadlineOwner::GatewayWire,
+                    Duration::from_secs(15),
+                ),
+            ])
+            .unwrap(),
+        );
+        for (entry, tool) in catalog.iter().zip(tools.iter()) {
+            assert_eq!(
+                serde_json::to_value(entry.tool.as_ref()).unwrap(),
+                serde_json::to_value(tool.as_ref()).unwrap()
+            );
+            assert_eq!(entry.plane, meerkat_core::ToolPlaneClass::Session);
+            assert_eq!(entry.callability, meerkat_core::ToolCallability::Callable);
+            assert_eq!(
+                entry.deferred_eligibility,
+                meerkat_core::ToolCatalogDeferredEligibility::InlineOnly
+            );
+            let owns_deadline = matches!(
+                tool.name.as_str(),
+                TOOL_DELEGATE | TOOL_FORK_OFF | TOOL_COUNCIL
+            );
+            let expected = if owns_deadline {
+                meerkat_core::ToolExecutionContract::default().with_tool_owned_deadline()
+            } else {
+                meerkat_core::ToolExecutionContract::default()
+            };
+            assert_eq!(entry.execution, expected, "{}", tool.name);
+            let plan = dispatcher
+                .resolve_execution_plan(
+                    ToolCallView {
+                        id: "catalog-deadline",
+                        name: tool.name.as_str(),
+                        args: &args,
+                    },
+                    &meerkat_core::ToolDispatchContext::default(),
+                    &resolution,
+                )
+                .expect("resolve the owner's contract");
+            assert_eq!(
+                plan.effective_timeout(),
+                Some(Duration::from_secs(if owns_deadline { 15 } else { 10 })),
+                "{}",
+                tool.name
+            );
+        }
+        for owner in [TOOL_DELEGATE, TOOL_FORK_OFF, TOOL_COUNCIL] {
+            assert!(
+                names.contains(owner),
+                "the fixture contains each lifetime owner"
+            );
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct AgentMobCatalogSnapshot {
+        definition: String,
+        plane: meerkat_core::ToolPlaneClass,
+        callability: meerkat_core::ToolCallability,
+        eligibility: meerkat_core::ToolCatalogDeferredEligibility,
+        execution: meerkat_core::ToolExecutionContract,
+        binding: meerkat_core::EphemeralToolBindingFingerprint,
+    }
+
+    fn agent_mob_catalog_snapshot(
+        dispatcher: &dyn AgentToolDispatcher,
+    ) -> Vec<AgentMobCatalogSnapshot> {
+        let tools = dispatcher.tools();
+        let catalog = dispatcher.tool_catalog();
+        assert_eq!(tools.len(), catalog.len());
+        tools
+            .iter()
+            .zip(catalog.iter())
+            .map(|(tool, entry)| {
+                let definition = serde_json::to_string(entry.tool.as_ref()).unwrap();
+                assert_eq!(
+                    definition,
+                    serde_json::to_string(tool.as_ref()).unwrap(),
+                    "tools and catalog retain the same ordered definitions"
+                );
+                AgentMobCatalogSnapshot {
+                    definition,
+                    plane: entry.plane,
+                    callability: entry.callability,
+                    eligibility: entry.deferred_eligibility.clone(),
+                    execution: entry.execution.clone(),
+                    binding: dispatcher
+                        .execution_binding_fingerprint(tool.name.as_str())
+                        .unwrap(),
+                }
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn agent_mob_catalog_is_exact_only_for_explicit_deferred_discovery() {
+        use meerkat_core::{ToolDiscovery, ToolDiscoveryMode};
+        let state = MobMcpState::new_in_memory();
+        let legacy = AgentMobToolSurface::new(
+            Arc::clone(&state),
+            None,
+            create_only_authority(),
+            "gpt-5.5".to_string(),
+            SessionId::new(),
+            None,
+            None,
+            None,
+        );
+        let original = agent_mob_catalog_snapshot(&legacy);
+        assert!(!original.is_empty());
+        assert_eq!(legacy.tool_catalog_capabilities(), Default::default());
+        assert_agent_mob_catalog_and_deadlines(&legacy);
+        let factory = AgentMobToolSurfaceFactory::new(state);
+        let mut pins_only = ToolDiscovery::default();
+        pins_only.inline.insert(TOOL_DELEGATE);
+        let mut exactness = Vec::new();
+        for (label, discovery, expected_exact) in [
+            ("unset", ToolDiscovery::default(), false),
+            (
+                "inline",
+                ToolDiscovery::with_mode(Some(ToolDiscoveryMode::Inline)),
+                false,
+            ),
+            (
+                "deferred",
+                ToolDiscovery::with_mode(Some(ToolDiscoveryMode::Deferred)),
+                true,
+            ),
+            ("pin without mode", pins_only, false),
+        ] {
+            let owner = SessionId::new();
+            let surface = factory
+                .build_mob_tools(meerkat_core::service::MobToolsBuildArgs {
+                    session_id: owner.clone(),
+                    model: "gpt-5.5".to_string(),
+                    provider: meerkat_core::Provider::OpenAI,
+                    self_hosted_server_id: None,
+                    authority_context: Some(create_only_authority()),
+                    effective_authority: None,
+                    comms_name: None,
+                    comms_runtime: None,
+                    snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                    tool_discovery: discovery,
+                })
+                .await
+                .expect("construct the actual source through its factory");
+            assert_eq!(
+                agent_mob_catalog_snapshot(surface.as_ref()),
+                original,
+                "{label}"
+            );
+            assert_agent_mob_catalog_and_deadlines(surface.as_ref());
+            let before_binding = surface.tool_catalog_capabilities();
+            assert!(!before_binding.may_require_catalog_control_plane);
+            let surface = surface
+                .bind_ops_lifecycle(
+                    Arc::new(meerkat_runtime::ops_lifecycle::RuntimeOpsLifecycleRegistry::new()),
+                    owner,
+                )
+                .expect("bind a uniquely held source")
+                .into_dispatcher();
+            assert_eq!(
+                agent_mob_catalog_snapshot(surface.as_ref()),
+                original,
+                "{label} after binding"
+            );
+            assert_agent_mob_catalog_and_deadlines(surface.as_ref());
+            assert_eq!(
+                surface.tool_catalog_capabilities(),
+                before_binding,
+                "ops binding retains the host's discovery choice for {label}"
+            );
+            let gateway = meerkat_core::ToolGatewayBuilder::new()
+                .add_dispatcher(surface)
+                .build()
+                .expect("compose the bound source");
+            assert_agent_mob_catalog_and_deadlines(&gateway);
+            exactness.push((
+                label,
+                before_binding.exact_catalog,
+                gateway.tool_catalog_capabilities().exact_catalog,
+                expected_exact,
+            ));
+        }
+        // Every mode has already passed the same catalogue and deadline
+        // controls before this assertion distinguishes the explicit opt-in.
+        for (label, leaf, gateway, expected) in exactness {
+            assert_eq!((leaf, gateway), (expected, expected), "{label}");
+        }
+    }
+
     /// The worker tools make workers. No worker tool's text sends a model to
     /// them for an agent that should stay: `delegate` and `mob_create` name
     /// `identity_create` for a long-term agent, as a tool a host may offer.
@@ -7633,14 +7987,15 @@ mod tests {
         assert!(retiring.contains("retiring"));
         assert!(!retiring.contains("progress"));
 
-        // A store that refuses the session until its realm is reopened: no
-        // check brings the preview back before that reopen, and the run
+        // A store that refuses the session read now: a later check asks the
+        // store again, with no promise that it answers then, and the run
         // state was still observed.
         let refused = note(Some(Marker::StoreRefused), Some(WireMemberRunState::Idle))
             .expect("a refused session read is called out");
         assert_eq!(refused, format!("{seated} {PREVIEW_STORE_REFUSED_NOTE}"));
-        assert!(refused.contains("until its realm is reopened"));
-        assert!(refused.contains("checking again will not bring them back"));
+        assert!(refused.contains("refuses to read the member's session now"));
+        assert!(refused.contains("A later check asks the store again"));
+        assert!(!refused.contains("checking again will not bring them back"));
         assert!(!refused.contains("Check again later"));
         assert!(refused.contains("status and progress.run_state are current"));
         assert_eq!(
@@ -10886,6 +11241,66 @@ mod tests {
         }
     }
 
+    /// A completed turn is the call's answer whatever the helper's
+    /// retirement does. The description says so, says what a result carries
+    /// when that retirement was still under way, and that no other result
+    /// has a `helper` field.
+    #[test]
+    fn the_delegate_description_says_that_a_completed_turn_is_always_answered_as_a_result() {
+        let defs = build_tool_defs();
+        let delegate = defs.iter().find(|d| d.name == "delegate").unwrap();
+        let text = delegate.description.as_str();
+        for needle in [
+            "A helper whose turn completed is answered as a result whatever its retirement then \
+             does",
+            "the result also carries helper end_pending and a system_notice",
+            "no other result has a helper field",
+            "answers member_retired once the helper is gone",
+            "you get no later notice of its end",
+        ] {
+            assert!(
+                text.contains(needle),
+                "the delegate tool's description does not say `{needle}`"
+            );
+        }
+    }
+
+    /// The notice of a result whose helper's retirement was still under way
+    /// says that the retirement goes on without the call, and what the
+    /// caller can do about the helper: the member tools with the ids when
+    /// they reach the helper, and that they do not when the host's member
+    /// tool audience hides the helper from the caller.
+    #[test]
+    fn a_result_whose_helpers_end_is_pending_says_what_the_caller_can_do() {
+        let mob_id = MobId::from("implicit-example");
+        let identity = AgentIdentity::from("helper-example");
+
+        let shown =
+            AgentMobToolSurface::delegate_result_end_pending_notice(&mob_id, &identity, true);
+        for needle in [
+            "goes on without this call",
+            "mob_check_member with mob_id `implicit-example` and member_id `helper-example`",
+            "answers member_retired once the helper is gone",
+            "mob_retire_member with the same ids retires it if it stays",
+        ] {
+            assert!(shown.contains(needle), "{needle} missing from: {shown}");
+        }
+
+        let hidden =
+            AgentMobToolSurface::delegate_result_end_pending_notice(&mob_id, &identity, false);
+        for needle in [
+            "goes on without this call",
+            "mob_check_member and mob_retire_member do not reach the helper for this session",
+            "mob_id `implicit-example` and member_id `helper-example` are for the host",
+        ] {
+            assert!(hidden.contains(needle), "{needle} missing from: {hidden}");
+        }
+        assert!(
+            !hidden.contains("answers member_retired"),
+            "a caller the helper is hidden from is not sent to the member tools: {hidden}"
+        );
+    }
+
     /// The usage text keeps its released line for `delegate` and says the
     /// same of an ended wait as the description: the cleanup is started,
     /// not promised.
@@ -11246,6 +11661,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -11275,6 +11691,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -11312,6 +11729,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -11369,6 +11787,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -11845,6 +12264,7 @@ mod tests {
                 comms_name: None,
                 comms_runtime: None,
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+                tool_discovery: meerkat_core::ToolDiscovery::default(),
             })
             .await
             .expect("build_mob_tools");
@@ -13771,6 +14191,138 @@ mod tests {
             unknown_profile_error,
             ToolError::AccessDenied { .. }
         ));
+    }
+
+    /// No agent-facing mob tool takes a spawn's `kickoff_notices`: it is a
+    /// host's option. No tool definition this surface lists names it. A call
+    /// that states it all the same is treated like any argument its tool
+    /// does not define: `mob_spawn_member`, `delegate` and `council` do not
+    /// read it, and `fork_off`, which refuses every argument it does not
+    /// define, refuses it.
+    #[test]
+    fn no_agent_facing_mob_tool_takes_kickoff_notices() {
+        let naming: Vec<String> = build_tool_defs()
+            .iter()
+            .filter(|definition| {
+                definition
+                    .input_schema
+                    .to_string()
+                    .contains("kickoff_notices")
+                    || definition.description.contains("kickoff_notices")
+            })
+            .map(|definition| definition.name.to_string())
+            .collect();
+        assert!(
+            naming.is_empty(),
+            "agent-facing tools that name kickoff_notices: {naming:?}"
+        );
+
+        let spawn: SpawnMemberArgs = serde_json::from_value(json!({
+            "mob_id": "mob",
+            "profile": "worker",
+            "member_id": "seated",
+            "kickoff_notices": "off"
+        }))
+        .expect("mob_spawn_member does not read an argument it does not define");
+        assert_eq!(spawn.member_id, "seated");
+        let delegate: DelegateArgs = serde_json::from_value(json!({
+            "task": "review",
+            "member_id": "reviewer",
+            "result_label": "review_result",
+            "max_text_bytes": 4096,
+            "kickoff_notices": "off"
+        }))
+        .expect("delegate does not read an argument it does not define");
+        assert_eq!(delegate.member_id.as_deref(), Some("reviewer"));
+        let council: CouncilArgs = serde_json::from_value(json!({
+            "topic": "a decision",
+            "participants": [
+                {"mob_id": "mob", "member_id": "a", "role": "first", "kickoff_notices": "off"},
+                {"mob_id": "mob", "member_id": "b", "role": "second"}
+            ],
+            "kickoff_notices": "off"
+        }))
+        .expect("council does not read an argument it does not define");
+        assert_eq!(council.participants.len(), 2);
+        let refused = serde_json::from_value::<ForkOffArgs>(json!({
+            "member_id": "child",
+            "kickoff_notices": "off"
+        }))
+        .err()
+        .map(|error| error.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|refused| refused.contains("kickoff_notices")),
+            "fork_off refuses an argument it does not define: {refused:?}"
+        );
+    }
+
+    /// A member an agent's `mob_spawn_member` call seats is recorded as
+    /// telling its wired peers, whatever the call states for
+    /// `kickoff_notices`: the argument is not read. The host's own spawn in
+    /// the same mob, which states `off`, is recorded with it.
+    #[tokio::test]
+    async fn a_member_an_agents_spawn_tool_seats_is_recorded_as_telling_its_wired_peers() {
+        let state = MobMcpState::new_in_memory();
+        let mob_id = state
+            .mob_create_definition(sample_definition("agent-kickoff-notices"))
+            .await
+            .expect("create mob");
+        let host = state.handle_for(&mob_id).await.expect("handle");
+        host.spawn_spec(
+            SpawnMemberSpec::new("worker", AgentIdentity::from("host-seated"))
+                .with_kickoff_notices(meerkat_mob::KickoffNotices::Off),
+        )
+        .await
+        .expect("the host's own spawn states the option");
+        let surface = AgentMobToolSurface::new(
+            Arc::clone(&state),
+            None,
+            spawn_profile_authority(
+                mob_id.as_str(),
+                live_incarnation(&state, &mob_id).await,
+                "worker",
+            ),
+            "claude-sonnet-4-5".to_string(),
+            SessionId::new(),
+            None,
+            None,
+            None,
+        );
+        let args = serde_json::value::RawValue::from_string(
+            json!({
+                "mob_id": mob_id,
+                "profile": "worker",
+                "member_id": "agent-seated",
+                "initial_message": "hello",
+                "kickoff_notices": "off"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        surface
+            .dispatch(ToolCallView {
+                id: "agent-kickoff-notices",
+                name: "mob_spawn_member",
+                args: &args,
+            })
+            .await
+            .expect("the agent's spawn is served: the argument is not read");
+        assert_eq!(
+            (
+                host.member_kickoff_notices(&AgentIdentity::from("agent-seated"))
+                    .await,
+                host.member_kickoff_notices(&AgentIdentity::from("host-seated"))
+                    .await,
+            ),
+            (
+                meerkat_mob::KickoffNotices::WiredPeers,
+                meerkat_mob::KickoffNotices::Off
+            ),
+            "the member the agent's tool seated, then the member the host seated with the \
+             option off"
+        );
     }
 
     /// Detached delivery follows the runtime's presence: a host with a
@@ -16556,6 +17108,155 @@ mod tests {
         )
         .await;
         assert_refused_as_argument_error(&bundles, "rust_bundles");
+    }
+
+    // A profile's work order choice for its placed members.
+
+    fn placed_work_orders_of(tools: &serde_json::Value) -> Option<bool> {
+        tools
+            .get("placed_work_orders")
+            .and_then(serde_json::Value::as_bool)
+    }
+
+    async fn dispatch_ok(
+        surface: &AgentMobToolSurface,
+        name: &'static str,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
+        let raw = serde_json::value::RawValue::from_string(args.to_string()).unwrap();
+        let outcome = surface
+            .dispatch(ToolCallView {
+                id: "placed-work-orders",
+                name,
+                args: &raw,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("{name} is accepted: {error:?}"));
+        serde_json::from_str(&outcome.result.text_content()).unwrap()
+    }
+
+    /// The profile tools take `tools.placed_work_orders` from an agent's
+    /// arguments: the stored profile holds the choice, and the answers show
+    /// the key only where it is set.
+    #[tokio::test]
+    async fn agent_profile_tools_take_and_show_the_placed_work_orders_key() {
+        let state = MobMcpState::new_in_memory();
+        let surface = surface_with_profiles(Arc::clone(&state));
+        let profile = |placed: bool| {
+            let mut profile = json!({ "model": "claude-sonnet-4-5", "tools": { "comms": true } });
+            if placed {
+                profile["tools"]["placed_work_orders"] = json!(true);
+            }
+            profile
+        };
+        for (name, placed) in [("order-taker", true), ("plain", false)] {
+            let expected = placed.then_some(true);
+            let created = dispatch_ok(
+                &surface,
+                "mob_profile_create",
+                json!({ "name": name, "profile": profile(placed) }),
+            )
+            .await;
+            assert_eq!(
+                placed_work_orders_of(&created["profile"]["tools"]),
+                expected,
+                "{name}: the create answers the profile as it was written: {created}"
+            );
+            let read = dispatch_ok(&surface, "mob_profile_get", json!({ "name": name })).await;
+            assert_eq!(
+                placed_work_orders_of(&read["profile"]["tools"]),
+                expected,
+                "{name}: a read shows the key only where it is set: {read}"
+            );
+            let stored = state
+                .realm_profile_get(name)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("{name} is stored"));
+            assert_eq!(
+                stored.profile.tools.placed_work_orders, placed,
+                "{name}: the stored profile holds the choice"
+            );
+        }
+        let updated = dispatch_ok(
+            &surface,
+            "mob_profile_update",
+            json!({ "name": "plain", "profile": profile(true), "expected_revision": 1 }),
+        )
+        .await;
+        assert_eq!(
+            placed_work_orders_of(&updated["profile"]["tools"]),
+            Some(true),
+            "an update can state the key: {updated}"
+        );
+    }
+
+    /// `mob_create` takes the key in a definition's profile, and the mob
+    /// holds it for that profile alone.
+    #[tokio::test]
+    async fn agent_mob_create_keeps_a_profiles_placed_work_orders_key() {
+        let state = MobMcpState::new_in_memory();
+        let surface = surface_with_profiles(Arc::clone(&state));
+        dispatch_ok(
+            &surface,
+            "mob_create",
+            json!({ "definition": {
+                "id": "agent-placed-work-orders",
+                "profiles": {
+                    "keeper": {
+                        "model": "claude-sonnet-4-5",
+                        "tools": { "comms": true, "placed_work_orders": true }
+                    },
+                    "clerk": { "model": "claude-sonnet-4-5", "tools": { "comms": true } }
+                }
+            } }),
+        )
+        .await;
+        let handle = state
+            .handle_for(&MobId::from("agent-placed-work-orders"))
+            .await
+            .expect("the created mob is served");
+        let held = serde_json::to_value(handle.definition()).expect("the definition serializes");
+        assert_eq!(
+            placed_work_orders_of(&held["profiles"]["keeper"]["tools"]),
+            Some(true),
+            "the mob holds the key for the profile that states it: {held}"
+        );
+        assert_eq!(
+            placed_work_orders_of(&held["profiles"]["clerk"]["tools"]),
+            None,
+            "and for no other: {held}"
+        );
+    }
+
+    /// A spawn's own inline profile may state the key: the tooling input
+    /// takes it, and the resolved spawn carries it in its own profile. The
+    /// mob asks the role's profile alone for the choice, so that profile
+    /// gives the spawned member no work order tool.
+    #[tokio::test]
+    async fn an_agent_spawns_own_profile_carries_the_placed_work_orders_key() {
+        let surface = surface_with_parent_tools().await;
+        let tooling: SpawnToolingInput = serde_json::from_value(json!({
+            "mode": "profile",
+            "source": {
+                "type": "inline",
+                "model": "claude-sonnet-4-5",
+                "tools": { "placed_work_orders": true }
+            }
+        }))
+        .expect("the tooling input takes the key");
+        let tooling = tooling.decode().expect("the inline profile decodes");
+        let resolved = surface
+            .resolve_spawn_tooling(&tooling)
+            .await
+            .expect("the tooling resolves");
+        let profile = resolved
+            .override_profile
+            .expect("an inline source is the spawn's own profile");
+        assert!(
+            profile.tools.placed_work_orders,
+            "the spawn's own profile carries the key as it was written"
+        );
     }
 
     fn surface_with_profiles(state: Arc<MobMcpState>) -> AgentMobToolSurface {

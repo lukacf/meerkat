@@ -1527,3 +1527,95 @@ async fn extraction_carries_no_tool_choice_even_with_plan_entries_left() {
         "extraction carries no tool choice"
     );
 }
+
+/// A schema that admits keys it does not name.
+fn open_schema() -> OutputSchema {
+    OutputSchema::new(json!({
+        "type": "object",
+        "properties": { "summary": {"type": "string"} },
+        "required": ["summary"]
+    }))
+    .expect("valid open schema")
+}
+
+/// Every event as it is written reads back as the event it is, and holds
+/// nothing of a reply that was not taken except as the text it is.
+fn assert_events_are_written_and_read_back(events: &[AgentEvent]) {
+    assert!(!events.is_empty(), "the run published events");
+    for event in events {
+        let written = serde_json::to_string(event)
+            .unwrap_or_else(|error| panic!("an event is written: {error}: {event:?}"));
+        let _: AgentEvent = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("an event reads back: {error}: {written}"));
+    }
+}
+
+/// A reply that passes the schema and uses a key that begins with
+/// `$serde_json::private::` is not a run's structured output: kept as a
+/// value, it would not be read back as it was written. The final reply is
+/// not taken, the model is asked for the output, and that reply is the
+/// output. When every reply uses such a key the extraction fails, the main
+/// run still completes without a structured output, and the failure names
+/// the namespace. No event of either run carries such a value.
+#[tokio::test]
+async fn a_reply_with_a_reserved_key_is_not_taken_as_the_structured_output() {
+    const WITH_KEY: &str = r#"{"summary":"private-notes","$serde_json::private::RawValue":"{}"}"#;
+    const CLEAN: &str = r#"{"summary":"ok"}"#;
+
+    let client = Arc::new(RecordingSchemaClient::new(
+        Provider::OpenAI,
+        vec![text(WITH_KEY), text(CLEAN)],
+    ));
+    let mut agent = build(&client, base_builder().output_schema(open_schema())).await;
+    let (result, events) = run_collecting(&mut agent, "q").await;
+    let result = result.expect("run completes");
+    assert_eq!(
+        client.call_count(),
+        2,
+        "the final reply is not taken; the model is asked for the output"
+    );
+    assert_eq!(result.structured_output, Some(json!({ "summary": "ok" })));
+    assert!(result.extraction_error.is_none());
+    let succeeded: Vec<Value> = events
+        .iter()
+        .filter_map(|event| match event {
+            AgentEvent::ExtractionSucceeded {
+                structured_output, ..
+            } => Some(structured_output.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(succeeded, vec![json!({ "summary": "ok" })]);
+    assert_events_are_written_and_read_back(&events);
+
+    let client = Arc::new(RecordingSchemaClient::new(
+        Provider::OpenAI,
+        vec![text(WITH_KEY), text(WITH_KEY), text(WITH_KEY)],
+    ));
+    let mut agent = build(
+        &client,
+        base_builder()
+            .output_schema(open_schema())
+            .structured_output_retries(1),
+    )
+    .await;
+    let (result, events) = run_collecting(&mut agent, "q").await;
+    let result = result.expect("an exhausted extraction still completes the main run");
+    assert_eq!(client.call_count(), 3, "main + two extraction attempts");
+    assert!(result.structured_output.is_none());
+    let error = result.extraction_error.expect("extraction error");
+    assert!(
+        error
+            .reason
+            .contains("a key that begins with `$serde_json::private::`"),
+        "{}",
+        error.reason
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AgentEvent::ExtractionSucceeded { .. })),
+        "no output is announced"
+    );
+    assert_events_are_written_and_read_back(&events);
+}

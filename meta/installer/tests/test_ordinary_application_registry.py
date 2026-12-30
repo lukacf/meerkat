@@ -593,7 +593,7 @@ async def test_helperless_application_installed_without_custody_starts_once_forg
     model configuration refuses with its guidance and launches nothing. After
     Forge restarts with that configuration, the same installation starts with it.
     """
-    from launchkit import connect_application_startup
+    from launchkit import meta_host_startup
     from launchkit.deployment_application_bootstrap import MANAGED_START_WITHOUT_CUSTODY, read_bootstrap_admission
     from test_managed_model_factory_selection import model_source
     f = ordinary_registry
@@ -603,11 +603,11 @@ async def test_helperless_application_installed_without_custody_starts_once_forg
     saved = f.store.save(saved, saved["version"])
     result = await build(f, saved)
     await accept_source_fixture(f, result)
-    assert connect_application_startup._managed_model_classes({"classes": saved["proposal"]["agent_classes"]})
+    assert meta_host_startup._managed_model_classes({"classes": saved["proposal"]["agent_classes"]})
     with monkeypatch.context() as earlier:
         # Forge 0.9.4 had no Install refusal for this plan. Only that check is
         # left out here, for this one Install.
-        earlier.setattr(connect_application_startup, "_managed_model_classes", lambda spec: ())
+        earlier.setattr(meta_host_startup, "_managed_model_classes", lambda spec: ())
         directory, _ = await install_fixture(f, saved, result, monkeypatch)
     before = len(f.service.launched)
     with pytest.raises(CustodyError) as refused:

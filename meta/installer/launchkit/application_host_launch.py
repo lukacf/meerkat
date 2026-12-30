@@ -29,7 +29,7 @@ FACTORY_ENV = "META_FORGE_APPLICATION_HOST_FACTORY"
 APPLICATION_MODEL_OWNERS_DIFFER = ("The application model custody configured for this Forge differs from the "
     "model owner its application host factory selected. Select one application model owner.")
 APPLICATION_MODEL_CUSTODY_UNCARRIED = ("The application model custody configured for this Forge cannot reach the "
-    "selection its application host factory returned. Return a Meta Toolkit product target, a "
+    "selection its application host factory returned. Return a Meta or Meta Toolkit product target, a "
     "ToolkitApplicationSelection or an OrdinaryMetaApplicationSelection, or start this host without configured "
     "custody.")
 
@@ -74,12 +74,16 @@ class OrdinaryMetaApplicationSelection:
     model_configuration: object = None
 
     def __post_init__(self):
-        from .connect_installer_caller import ExactFile
-        from .runtime_selection import MetaToolkitRuntimeTarget
-        if type(self.runtime_target) is not MetaToolkitRuntimeTarget or type(self.gateway) is not ExactFile:
+        from .meta_host_startup import ExactFile
+        from .runtime_selection import MetaRuntimeTarget, PRODUCT_TARGET_TYPES
+        if type(self.runtime_target) not in PRODUCT_TARGET_TYPES or type(self.gateway) is not ExactFile:
             raise TypeError("Select the exact ordinary Meta gateway and original accepted SDK product.")
+        if type(self.runtime_target) is MetaRuntimeTarget:
+            from .ordinary_application_source import selected_meta_gateway
+            if self.gateway != selected_meta_gateway(self.runtime_target):
+                raise TypeError("Select the ordinary Meta gateway pinned with this SDK.")
         if self.model_configuration is not None:
-            from .connect_application_startup import _ModelConfiguration
+            from .meta_host_startup import _ModelConfiguration
             if type(self.model_configuration) is not _ModelConfiguration:
                 raise TypeError("Select the original application model configuration owner.")
             self.model_configuration.require_environment()
@@ -104,7 +108,7 @@ class ToolkitApplicationSelection:
 
 
 def _require_toolkit_selection(selected):
-    from .connect_application_startup import _ModelConfiguration
+    from .meta_host_startup import _ModelConfiguration
     from .runtime_selection import MetaToolkitRuntimeTarget
     if (type(selected.runtime_target) is not MetaToolkitRuntimeTarget
             or type(selected.model_configuration) is not _ModelConfiguration):
@@ -125,7 +129,7 @@ def _configured_application_model_custody():
 
 def _with_configured_custody(selected, custody, target_type):
     """Carry configured application model custody into the factory's selection, or refuse."""
-    from .connect_installer_caller import CustodyError
+    from .meta_host_startup import CustodyError
     if type(selected) is target_type:
         return ToolkitApplicationSelection(selected, custody)
     if type(selected) is OrdinaryMetaApplicationSelection and selected.model_configuration is None:
@@ -155,16 +159,18 @@ def create_app():
     except (TypeError, ValueError) as error:
         raise TypeError(f"{FACTORY_ENV} must select a synchronous zero-argument factory.") from error
     host_type = importlib.import_module("launchkit.forge_application_host").ForgeApplicationHost
-    target_type = importlib.import_module("launchkit.runtime_selection").MetaToolkitRuntimeTarget
+    targets = importlib.import_module("launchkit.runtime_selection")
     selected = factory()
-    if type(selected) not in (host_type, target_type, ApplicationRuntimeSelection,
-            OrdinaryMetaApplicationSelection, ToolkitApplicationSelection):
+    if type(selected) not in (host_type, targets.MetaRuntimeTarget, targets.MetaToolkitRuntimeTarget,
+            ApplicationRuntimeSelection, OrdinaryMetaApplicationSelection, ToolkitApplicationSelection):
         if inspect.iscoroutine(selected):
             selected.close()
-        raise TypeError("The trusted factory must return an exact ForgeApplicationHost, MetaToolkitRuntimeTarget, ApplicationRuntimeSelection, OrdinaryMetaApplicationSelection or ToolkitApplicationSelection.")
+        raise TypeError("The trusted factory must return an exact ForgeApplicationHost, MetaRuntimeTarget, "
+            "MetaToolkitRuntimeTarget, ApplicationRuntimeSelection, OrdinaryMetaApplicationSelection "
+            "or ToolkitApplicationSelection.")
     custody = _configured_application_model_custody()
-    if custody is not None:
-        selected = _with_configured_custody(selected, custody, target_type)
+    if custody is not None and type(selected) is not targets.MetaRuntimeTarget:
+        selected = _with_configured_custody(selected, custody, targets.MetaToolkitRuntimeTarget)
     server = importlib.import_module("launchkit.server")
     if type(selected) is ToolkitApplicationSelection:
         _require_toolkit_selection(selected)
@@ -183,7 +189,11 @@ def create_app():
             selected.model_configuration.require_filesystem_current()
     elif type(selected) is ApplicationRuntimeSelection:
         server.select_product_application_runtime(selected)
-    elif type(selected) is target_type:
+    elif type(selected) is targets.MetaRuntimeTarget:
+        # The gateway is part of this launcher target. The server checks and
+        # retains the configured model owner before publishing the registry.
+        server.select_local_application_runtime(selected, model_configuration=custody)
+    elif type(selected) is targets.MetaToolkitRuntimeTarget:
         server.select_local_application_runtime(selected)
     else:
         server.select_application_host(selected)

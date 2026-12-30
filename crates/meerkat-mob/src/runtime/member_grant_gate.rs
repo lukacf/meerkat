@@ -57,6 +57,112 @@ pub enum MemberToolGrantError {
     NoRuntime,
 }
 
+/// What a member build that its host holds for tools it has not published
+/// yet (the `ToolsNotPublished` run-start hold) leaves to the release of
+/// that hold: the tool names of the build's own grant gate.
+///
+/// Such a build comes before the tools its host publishes for the member,
+/// so its own gate cannot tell a name the host is about to publish from a
+/// name that nothing will ever provide: judged at the build, a gate that
+/// named a host tool refused it, and the member was left broken. The build
+/// is therefore given each tool name of its own gate as an entry the gate
+/// installs where the build mounts the tool
+/// (`SessionBuildOptions::grant_gated_tools_where_mounted`): such an entry
+/// never refuses the build, and it gates the tool from the moment it
+/// appears. The names are judged where the host releases the hold
+/// (`meerkat::judge_held_member_grant_gate`), when it says the tools are
+/// published and before the member starts a run: a name nothing provides
+/// then, or one the build's tool policy refused, breaks the member with the
+/// gate's refusal, and the hold stays.
+///
+/// Only the tool names move. The families, the MCP servers and the
+/// unconfigured-servers mode of the own gate stay own entries and are
+/// judged at the build, as before: a family and a server are no host's to
+/// publish later. The own gate stays `Some`, emptied of its tool names or
+/// not: a member build always names its gate.
+#[cfg(feature = "runtime-adapter")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldBuildGate {
+    /// The tool names the build's own gate named.
+    pub(crate) names: BTreeSet<meerkat_core::types::ToolName>,
+    /// A tool source the build names may still provide a tool after the
+    /// build: an MCP server the gate gates that the build does not
+    /// configure, or a declared MCP server that maps no tool names. While
+    /// one may, a build refuses no gated name for being mounted nowhere,
+    /// and neither does the release.
+    pub(crate) sources_may_follow: bool,
+}
+
+#[cfg(feature = "runtime-adapter")]
+impl HeldBuildGate {
+    /// Move the tool names of `build`'s own grant gate to the entries its
+    /// gate installs where the build mounts the tool, and answer what the
+    /// release of the build's hold judges. `None`, with nothing moved, for
+    /// a build whose own gate names no tool.
+    pub(crate) fn leave_to_the_release(
+        build: &mut meerkat_core::service::SessionBuildOptions,
+    ) -> Option<Self> {
+        let own = build.grant_gated_tools.as_mut()?;
+        if own.tools.is_empty() {
+            return None;
+        }
+        let names: BTreeSet<meerkat_core::types::ToolName> = own.tools.iter().cloned().collect();
+        own.tools.clear();
+        let where_mounted = build
+            .grant_gated_tools_where_mounted
+            .get_or_insert_with(GrantGatedTools::default);
+        where_mounted.tools.extend(names.iter());
+        let configured: BTreeSet<&str> = build
+            .mcp_servers
+            .iter()
+            .map(|server| server.name.as_str())
+            .collect();
+        let sources_may_follow = own
+            .mcp_servers
+            .iter()
+            .chain(where_mounted.mcp_servers.iter())
+            .any(|server| !configured.contains(server.as_str()))
+            || build
+                .declared_tool_restriction
+                .as_ref()
+                .is_some_and(|restriction| !restriction.deferred_mcp_servers.is_empty());
+        Some(Self {
+            names,
+            sources_may_follow,
+        })
+    }
+}
+
+/// What a member build found where it read its host's `ToolsNotPublished`
+/// hold staged, as the member's provisioner keeps it for the release of
+/// that hold. A build that found no such hold keeps nothing.
+#[cfg(feature = "runtime-adapter")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HeldBuildRead {
+    /// The build left these tool names of its own gate to the release.
+    Left(HeldBuildGate),
+    /// The build's own gate names no tool: nothing is left to the release.
+    NothingLeft,
+}
+
+/// What the release of a member's `ToolsNotPublished` hold finds of the
+/// member's held build, read in one step with what the release does where
+/// nothing is left to it.
+#[cfg(feature = "runtime-adapter")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HeldBuildGateAtRelease {
+    /// A build left these names to this release, which judges them.
+    Left(HeldBuildGate),
+    /// The mob is waking the member, its hold stands staged, and the wake's
+    /// build has not read the hold yet. Released now, that build would find
+    /// no hold and judge its own gate before its host's tools exist: the
+    /// release is refused, and the staged hold is left as it is.
+    BuildNotRead,
+    /// Nothing is left to judge. The hold staged for the member's next
+    /// registration, if one was, has been cancelled: the release goes on.
+    NothingLeft,
+}
+
 /// The gate a member's next build resolves, split into what that build
 /// gates and the role entries it ignores as not mounted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -404,6 +510,157 @@ mod tests {
                 .named()
                 .gates_mcp_server("drive", &alone.ungated_servers),
             "without the mode an unnamed server is not gated"
+        );
+    }
+
+    /// A member build held for unpublished tools leaves the tool names of
+    /// its own gate to the release of its hold: they move to the entries
+    /// the gate installs where the build mounts the tool, beside the role's,
+    /// and are what the release judges. The families and the servers of the
+    /// own gate stay own entries, and the own gate stays named.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn a_held_build_leaves_the_tool_names_of_its_own_gate_to_the_release() {
+        use meerkat_core::types::ToolName;
+        let mut build = meerkat_core::service::SessionBuildOptions {
+            grant_gated_tools: Some(
+                GrantGatedTools::default()
+                    .with_family("shell")
+                    .with_tool("notes_lookup")
+                    .with_tool("deploy")
+                    .with_mcp_server("tickets"),
+            ),
+            grant_gated_tools_where_mounted: Some(
+                GrantGatedTools::default().with_tool("role_tool"),
+            ),
+            mcp_servers: vec![stdio("tickets")],
+            ..Default::default()
+        };
+
+        let left = HeldBuildGate::leave_to_the_release(&mut build);
+
+        assert_eq!(
+            left,
+            Some(HeldBuildGate {
+                names: BTreeSet::from([ToolName::from("deploy"), ToolName::from("notes_lookup")]),
+                sources_may_follow: false,
+            }),
+            "the release judges the own gate's tool names, and the one gated server is \
+             configured"
+        );
+        assert_eq!(
+            build.grant_gated_tools,
+            Some(
+                GrantGatedTools::default()
+                    .with_family("shell")
+                    .with_mcp_server("tickets")
+            ),
+            "the own gate keeps its families and servers, and stays named"
+        );
+        assert_eq!(
+            build.grant_gated_tools_where_mounted,
+            Some(
+                GrantGatedTools::default()
+                    .with_tool("role_tool")
+                    .with_tool("deploy")
+                    .with_tool("notes_lookup")
+            ),
+            "the names are installed where the build mounts the tool, beside the role's"
+        );
+    }
+
+    /// A held build whose own gate names no tool leaves nothing to the
+    /// release, and nothing of it moves: one with no gate, one with the
+    /// empty gate, and one that gates families and servers only.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn a_held_build_whose_own_gate_names_no_tool_leaves_nothing_to_the_release() {
+        for own in [
+            None,
+            Some(GrantGatedTools::default()),
+            Some(
+                GrantGatedTools::default()
+                    .with_family("shell")
+                    .with_mcp_server("tickets"),
+            ),
+        ] {
+            let mut build = meerkat_core::service::SessionBuildOptions {
+                grant_gated_tools: own.clone(),
+                ..Default::default()
+            };
+            assert_eq!(
+                HeldBuildGate::leave_to_the_release(&mut build),
+                None,
+                "{own:?}"
+            );
+            assert_eq!(build.grant_gated_tools, own);
+            assert_eq!(build.grant_gated_tools_where_mounted, None, "{own:?}");
+        }
+    }
+
+    /// What a held build leaves says whether a tool source the build names
+    /// may still provide a tool after it, as the build's own rule reads it:
+    /// an MCP server the gate gates, own or role, that the build does not
+    /// configure, and a declared MCP server that maps no tool names.
+    #[cfg(feature = "runtime-adapter")]
+    #[test]
+    fn a_held_build_says_whether_a_tool_source_it_names_may_follow() {
+        let held = |build: &mut meerkat_core::service::SessionBuildOptions| {
+            HeldBuildGate::leave_to_the_release(build).map(|left| left.sources_may_follow)
+        };
+        let gated = || meerkat_core::service::SessionBuildOptions {
+            grant_gated_tools: Some(GrantGatedTools::default().with_tool("notes_lookup")),
+            ..Default::default()
+        };
+
+        assert_eq!(held(&mut gated()), Some(false), "no source is named");
+
+        let mut own_server = gated();
+        own_server.grant_gated_tools = Some(
+            GrantGatedTools::default()
+                .with_tool("notes_lookup")
+                .with_mcp_server("drive"),
+        );
+        assert_eq!(
+            held(&mut own_server),
+            Some(true),
+            "a gated server the build does not configure"
+        );
+        let mut configured = gated();
+        configured.grant_gated_tools = Some(
+            GrantGatedTools::default()
+                .with_tool("notes_lookup")
+                .with_mcp_server("drive"),
+        );
+        configured.mcp_servers = vec![stdio("drive")];
+        assert_eq!(
+            held(&mut configured),
+            Some(false),
+            "a gated server the build configures"
+        );
+
+        let mut role_server = gated();
+        role_server.grant_gated_tools_where_mounted =
+            Some(GrantGatedTools::default().with_mcp_server("mail"));
+        assert_eq!(
+            held(&mut role_server),
+            Some(true),
+            "a role's gated server the build does not configure"
+        );
+
+        let mut deferred = gated();
+        deferred.declared_tool_restriction = Some(meerkat_core::ops::DeclaredToolRestriction {
+            declared_by: "worker".to_string(),
+            enabled_families: Vec::new(),
+            read_only: false,
+            deny: meerkat_core::types::ToolNameSet::new(),
+            vocabulary: std::collections::BTreeMap::new(),
+            deferred_mcp_servers: BTreeSet::from(["drive".to_string()]),
+        });
+        assert_eq!(
+            held(&mut deferred),
+            Some(true),
+            "a declared MCP server that maps no tool names"
         );
     }
 }

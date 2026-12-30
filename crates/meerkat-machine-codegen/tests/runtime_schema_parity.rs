@@ -1,12 +1,13 @@
 #![allow(clippy::expect_used)]
 
 use meerkat_machine_schema::catalog::dsl::{
-    dsl_auth_machine_production_schema, dsl_forked_participant_lifecycle_machine,
-    dsl_host_store_writer_fence_machine, dsl_meerkat_machine,
-    dsl_meerkat_machine_production_schema, dsl_mob_hosted_set_lifecycle_machine, dsl_mob_machine,
-    dsl_mob_machine_production_schema, dsl_mob_store_restore_lifecycle_machine,
-    dsl_occurrence_lifecycle_machine, dsl_schedule_lifecycle_machine,
-    dsl_temporary_council_lifecycle_machine, dsl_tool_grant_lifecycle_machine_production_schema,
+    dsl_auth_machine_production_schema, dsl_file_upload_lifecycle_machine,
+    dsl_forked_participant_lifecycle_machine, dsl_host_store_writer_fence_machine,
+    dsl_meerkat_machine, dsl_meerkat_machine_production_schema,
+    dsl_mob_hosted_set_lifecycle_machine, dsl_mob_machine, dsl_mob_machine_production_schema,
+    dsl_mob_store_restore_lifecycle_machine, dsl_occurrence_lifecycle_machine,
+    dsl_schedule_lifecycle_machine, dsl_temporary_council_lifecycle_machine,
+    dsl_tool_grant_lifecycle_machine_production_schema,
     dsl_work_attention_continuity_witness_machine, dsl_work_attention_lifecycle_machine,
     dsl_work_declared_rows_lifecycle_machine, dsl_work_exchange_lifecycle_machine,
     dsl_work_item_admission_machine, dsl_work_order_lifecycle_machine,
@@ -183,6 +184,11 @@ fn phase1_schema_parity_cases() -> Vec<SchemaParityCase> {
             catalog_schema: dsl_workgraph_lifecycle_machine,
             production_schema:
                 meerkat_workgraph::machine_schema_exports::workgraph_lifecycle_schema,
+        },
+        SchemaParityCase {
+            machine: "FileUploadLifecycleMachine",
+            catalog_schema: dsl_file_upload_lifecycle_machine,
+            production_schema: meerkat_files::machine_schema_exports::file_upload_lifecycle_schema,
         },
         SchemaParityCase {
             machine: "WorkItemAdmissionMachine",

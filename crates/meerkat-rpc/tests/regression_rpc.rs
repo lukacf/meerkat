@@ -581,6 +581,326 @@ async fn session_labels_roundtrip() {
 }
 
 // ---------------------------------------------------------------------------
+// 5b. the labels a session was created with, in the session list
+// ---------------------------------------------------------------------------
+
+/// The entry `session/list` answers for the session `sid`, or `None` when
+/// the list leaves the session out. `filter`, when given, is the list's
+/// `labels` parameter.
+async fn listed_session(
+    writer: &mut tokio::io::DuplexStream,
+    reader: &mut BufReader<tokio::io::DuplexStream>,
+    id: u64,
+    sid: &str,
+    filter: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let mut params = serde_json::Map::new();
+    if let Some(filter) = filter {
+        params.insert("labels".to_string(), filter);
+    }
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/list",
+        "params": params,
+    });
+    send_request(writer, &req).await;
+    let resp = read_response(reader).await;
+    assert!(resp["error"].is_null(), "session/list failed: {resp}");
+    resp["result"]["sessions"]
+        .as_array()
+        .expect("sessions should be array")
+        .iter()
+        .find(|session| session["session_id"] == sid)
+        .cloned()
+}
+
+/// Create a session with `labels` and run its first turn; answers its id.
+async fn create_labelled_session(
+    writer: &mut tokio::io::DuplexStream,
+    reader: &mut BufReader<tokio::io::DuplexStream>,
+    id: u64,
+    labels: &serde_json::Value,
+) -> String {
+    let req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/create",
+        "params": {"prompt": "Hello", "labels": labels}
+    });
+    send_request(writer, &req).await;
+    let resp = read_response(reader).await;
+    assert!(
+        resp["error"].is_null(),
+        "session/create with labels failed: {resp}"
+    );
+    resp["result"]["session_id"].as_str().unwrap().to_string()
+}
+
+// A session keeps the labels it was created with in the session list. The
+// list shows them while the session waits for its first turn, and it shows
+// them once that turn has run and the session is read from the store.
+#[tokio::test]
+async fn a_sessions_labels_are_in_the_list_before_and_after_its_first_turn() {
+    let (mut writer, mut reader, handle) = spawn_test_server();
+    let labels = serde_json::json!({"env": "test", "team": "backend"});
+
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {}
+    });
+    send_request(&mut writer, &init_req).await;
+    let init_resp = read_response(&mut reader).await;
+    assert!(
+        init_resp["error"].is_null(),
+        "initialize failed: {init_resp}"
+    );
+
+    let create_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/create",
+        "params": {"prompt": "Hello", "initial_turn": "deferred", "labels": &labels}
+    });
+    send_request(&mut writer, &create_req).await;
+    let create_resp = read_response(&mut reader).await;
+    assert!(
+        create_resp["error"].is_null(),
+        "deferred session/create with labels failed: {create_resp}"
+    );
+    let sid = create_resp["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let before = listed_session(&mut writer, &mut reader, 3, &sid, None)
+        .await
+        .expect("a session that waits for its first turn is listed");
+    assert_eq!(before["labels"], labels, "before the first turn: {before}");
+
+    let turn_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "turn/start",
+        "params": {"session_id": &sid, "prompt": "continue"}
+    });
+    send_request(&mut writer, &turn_req).await;
+    let turn_resp = read_response(&mut reader).await;
+    assert!(
+        turn_resp["error"].is_null(),
+        "turn/start failed: {turn_resp}"
+    );
+
+    let after = listed_session(&mut writer, &mut reader, 5, &sid, None)
+        .await
+        .expect("a session that has run is listed");
+    assert_eq!(after["labels"], labels, "after the first turn: {after}");
+
+    drop(writer);
+    handle.await.unwrap().unwrap();
+}
+
+// A list filtered by a label returns the sessions that carry it, a session
+// that has run among them, and leaves out a session with another value and
+// a session without labels.
+#[tokio::test]
+async fn a_session_list_filtered_by_a_label_returns_a_session_that_has_run() {
+    let (mut writer, mut reader, handle) = spawn_test_server();
+    let wanted = create_labelled_session(
+        &mut writer,
+        &mut reader,
+        1,
+        &serde_json::json!({"env": "test", "team": "backend"}),
+    )
+    .await;
+    let other = create_labelled_session(
+        &mut writer,
+        &mut reader,
+        2,
+        &serde_json::json!({"env": "production"}),
+    )
+    .await;
+    let (unlabelled, _) = create_session(&mut writer, &mut reader, 3, "Hello").await;
+
+    let filter = serde_json::json!({"env": "test"});
+    assert!(
+        listed_session(&mut writer, &mut reader, 4, &wanted, Some(filter.clone()))
+            .await
+            .is_some(),
+        "the list filtered by a label holds the session that carries it"
+    );
+    for (id, left_out) in [(5, &other), (6, &unlabelled)] {
+        assert!(
+            listed_session(&mut writer, &mut reader, id, left_out, Some(filter.clone()))
+                .await
+                .is_none(),
+            "the list filtered by a label leaves out a session without it"
+        );
+    }
+
+    drop(writer);
+    handle.await.unwrap().unwrap();
+}
+
+/// The realm the restart rows open.
+const LABELS_REALM: &str = "session-labels";
+
+/// The test server over a SQLite realm in `root`, with its runtime, so that
+/// a row can stop it and open the realm again as a restarted process does.
+async fn spawn_sqlite_test_server(
+    root: &std::path::Path,
+) -> (
+    tokio::io::DuplexStream,
+    BufReader<tokio::io::DuplexStream>,
+    tokio::task::JoinHandle<Result<(), meerkat_rpc::server::ServerError>>,
+    Arc<SessionRuntime>,
+) {
+    let (_manifest, bundle) = meerkat::open_realm_persistence_in(
+        root,
+        LABELS_REALM,
+        Some(meerkat_store::RealmBackend::Sqlite),
+        None,
+    )
+    .await
+    .expect("open the SQLite realm");
+    let runtime = SessionRuntime::new(
+        AgentFactory::new(root.join("sessions")),
+        Config::default(),
+        10,
+        bundle,
+        meerkat_rpc::router::NotificationSink::noop(),
+    )
+    .expect("compose the RPC session runtime");
+    runtime.set_realm_context(
+        Some(meerkat_core::connection::RealmId::parse(LABELS_REALM).expect("realm id")),
+        None,
+        None,
+    );
+    runtime.set_default_llm_client(Some(Arc::new(MockLlmClient)));
+    let runtime = Arc::new(runtime);
+    let config_store: Arc<dyn meerkat_core::ConfigStore> = Arc::new(MemoryConfigStore::new(
+        Config::default(),
+        meerkat_models::canonical(),
+    ));
+
+    let (server_reader, client_writer) = tokio::io::duplex(4096);
+    let (client_reader, server_writer) = tokio::io::duplex(4096);
+    let served = Arc::clone(&runtime);
+    let server_handle = tokio::spawn(async move {
+        let reader = BufReader::new(server_reader);
+        let mut server = RpcServer::new(reader, server_writer, served, config_store)
+            .expect("construct runtime authority");
+        server.run().await
+    });
+    (
+        client_writer,
+        BufReader::new(client_reader),
+        server_handle,
+        runtime,
+    )
+}
+
+// The labels are stored with the session, not kept by the process that
+// created it. Over a SQLite realm a session is created with labels and runs
+// its first turn; the server stops and a new one opens the same realm. The
+// list answers the labels there, a list filtered by one of them holds the
+// session, and `session/read` answers them, before the session runs again
+// and after it.
+#[tokio::test]
+async fn a_sessions_labels_are_in_the_list_and_in_its_read_after_a_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let labels = serde_json::json!({"env": "test", "team": "backend"});
+
+    let (mut writer, mut reader, handle, runtime) = spawn_sqlite_test_server(root.path()).await;
+    let sid = create_labelled_session(&mut writer, &mut reader, 1, &labels).await;
+    drop(writer);
+    handle.await.unwrap().unwrap();
+    runtime.shutdown().await;
+    drop(runtime);
+
+    let (mut writer, mut reader, handle, runtime) = spawn_sqlite_test_server(root.path()).await;
+    let listed = listed_session(&mut writer, &mut reader, 1, &sid, None)
+        .await
+        .expect("the stored session is listed after the restart");
+    assert_eq!(
+        listed["labels"], labels,
+        "the list after a restart: {listed}"
+    );
+    assert!(
+        listed_session(
+            &mut writer,
+            &mut reader,
+            2,
+            &sid,
+            Some(serde_json::json!({"team": "backend"}))
+        )
+        .await
+        .is_some(),
+        "the list filtered by a label holds the stored session"
+    );
+    let read_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/read",
+        "params": {"session_id": &sid}
+    });
+    send_request(&mut writer, &read_req).await;
+    let read_resp = read_response(&mut reader).await;
+    assert!(
+        read_resp["error"].is_null(),
+        "session/read failed: {read_resp}"
+    );
+    assert_eq!(
+        read_resp["result"]["labels"], labels,
+        "session/read after a restart: {read_resp}"
+    );
+
+    // The session runs again in the new process: what answers for it then
+    // is its live state, and that carries the stored labels too.
+    let turn_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "turn/start",
+        "params": {"session_id": &sid, "prompt": "continue"}
+    });
+    send_request(&mut writer, &turn_req).await;
+    let turn_resp = read_response(&mut reader).await;
+    assert!(
+        turn_resp["error"].is_null(),
+        "turn/start after a restart failed: {turn_resp}"
+    );
+    let read_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "session/read",
+        "params": {"session_id": &sid}
+    });
+    send_request(&mut writer, &read_req).await;
+    let read_resp = read_response(&mut reader).await;
+    assert!(
+        read_resp["error"].is_null(),
+        "session/read failed: {read_resp}"
+    );
+    assert_eq!(
+        read_resp["result"]["labels"], labels,
+        "session/read after the resumed session ran: {read_resp}"
+    );
+    let listed = listed_session(&mut writer, &mut reader, 6, &sid, None)
+        .await
+        .expect("the resumed session is listed");
+    assert_eq!(
+        listed["labels"], labels,
+        "the list after the resumed session ran: {listed}"
+    );
+
+    drop(writer);
+    handle.await.unwrap().unwrap();
+    runtime.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
 // 6. inject_context_via_rpc
 // ---------------------------------------------------------------------------
 
@@ -1926,6 +2246,138 @@ async fn mob_work_lane_rpcs_validate_params() {
     assert!(
         err_code.is_some() && err_code.unwrap() != -32601,
         "mob/cancel_all_work must be registered and reject incomplete params: {resp}",
+    );
+
+    drop(writer);
+    handle.await.unwrap().unwrap();
+}
+
+/// `mob/reconcile` on a stopped or completed mob is refused as a spawn there
+/// is, with the mob's state in the answer, and not answered from an earlier
+/// reconcile.
+#[cfg(feature = "mob")]
+#[tokio::test]
+async fn mob_reconcile_on_a_mob_that_does_not_run_is_refused() {
+    let (mut writer, mut reader, handle) = spawn_test_server();
+
+    send_request(
+        &mut writer,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "mob/create",
+            "params": {
+                "definition": {
+                    "id": "reconcile_stopped",
+                    "profiles": {
+                        "worker": {
+                            "model": "claude-sonnet-4-6",
+                            "tools": { "comms": true }
+                        }
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    let created = read_response(&mut reader).await;
+    assert!(created["error"].is_null(), "mob/create failed: {created}");
+    let mob_id = created["result"]["mob_id"]
+        .as_str()
+        .expect("mob_id should be string")
+        .to_string();
+
+    send_request(
+        &mut writer,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "mob/lifecycle",
+            "params": {"mob_id": &mob_id, "action": "stop"}
+        }),
+    )
+    .await;
+    let stopped = read_response(&mut reader).await;
+    assert!(
+        stopped["error"].is_null(),
+        "mob/lifecycle(stop) failed: {stopped}"
+    );
+
+    send_request(
+        &mut writer,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "mob/reconcile",
+            "params": {
+                "mob_id": &mob_id,
+                "desired": [],
+                "options": {"retire_stale": true}
+            }
+        }),
+    )
+    .await;
+    let refused = read_response(&mut reader).await;
+    assert!(
+        refused["result"].is_null(),
+        "a reconcile on a stopped mob must not answer a report: {refused}"
+    );
+    assert_eq!(
+        refused["error"]["code"].as_i64(),
+        Some(-32602),
+        "the refusal's code: {refused}"
+    );
+    assert_eq!(
+        refused["error"]["message"].as_str(),
+        Some("invalid state transition: Stopped -> Running"),
+        "the refusal names the mob's state: {refused}"
+    );
+
+    // What a caller does instead: resume, and the reconcile is taken. Then a
+    // completed mob refuses it the same way a stopped one did.
+    for (id, action) in [(4, "resume"), (5, "reconcile"), (6, "complete")] {
+        let request = if action == "reconcile" {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "mob/reconcile",
+                "params": {"mob_id": &mob_id, "desired": []}
+            })
+        } else {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "mob/lifecycle",
+                "params": {"mob_id": &mob_id, "action": action}
+            })
+        };
+        send_request(&mut writer, &request).await;
+        let moved = read_response(&mut reader).await;
+        assert!(
+            moved["error"].is_null() && !moved["result"].is_null(),
+            "{action} on the resumed mob is taken: {moved}"
+        );
+    }
+    send_request(
+        &mut writer,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "mob/reconcile",
+            "params": {"mob_id": &mob_id, "desired": []}
+        }),
+    )
+    .await;
+    let refused = read_response(&mut reader).await;
+    assert!(
+        refused["result"].is_null(),
+        "a reconcile on a completed mob must not answer a report: {refused}"
+    );
+    assert_eq!(refused["error"]["code"].as_i64(), Some(-32602), "{refused}");
+    assert_eq!(
+        refused["error"]["message"].as_str(),
+        Some("invalid state transition: Completed -> Running"),
+        "{refused}"
     );
 
     drop(writer);

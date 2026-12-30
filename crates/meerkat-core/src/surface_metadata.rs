@@ -16,6 +16,32 @@ const MEERKAT_NAMESPACE_TOKEN: &str = "meerkat";
 /// Mob discovery labels that are stamped by the mob runtime.
 pub const RESERVED_MOB_LABEL_KEYS: [&str; 4] = ["mob_id", "role", "meerkat_id", "agent_identity"];
 
+/// The label keys a mob stamps on its member's build: the four
+/// [`RESERVED_MOB_LABEL_KEYS`] and `profile_name`.
+///
+/// On a member's build the mob runtime writes each of them from the member's
+/// own typed binding ([`crate::MobMemberBinding`]), over any label of the same
+/// key the member's creator passed, so there they name the member being
+/// built and nothing else. They are a mob's to state: a door that builds a
+/// session from a spec its writer chose (a schedule's create spec) takes
+/// none of them ([`is_stamped_mob_member_label_key`]).
+pub const STAMPED_MOB_MEMBER_LABEL_KEYS: [&str; 5] = [
+    "mob_id",
+    "role",
+    "profile_name",
+    "meerkat_id",
+    "agent_identity",
+];
+
+/// Whether `key` is one of the [`STAMPED_MOB_MEMBER_LABEL_KEYS`], without
+/// regard to letter case (label keys are judged case-insensitively, as
+/// [`ReservedMetadataKey::classify`] judges them).
+#[must_use]
+pub fn is_stamped_mob_member_label_key(key: &str) -> bool {
+    let normalized = key.to_ascii_lowercase();
+    STAMPED_MOB_MEMBER_LABEL_KEYS.contains(&normalized.as_str())
+}
+
 /// Typed classification of *why* a metadata key is reserved for Meerkat.
 ///
 /// This is the single owner of the reserved-key-space distinction. It replaces
@@ -343,5 +369,42 @@ mod tests {
         assert!(is_reserved_meerkat_label_key("agent_identity"));
         assert!(is_reserved_meerkat_label_key("meerkat.foo"));
         assert!(!is_reserved_meerkat_label_key("client.thread_id"));
+    }
+
+    /// The keys a mob stamps on its member's build are the four reserved mob
+    /// label keys and `profile_name`, each once, judged without regard to
+    /// letter case. The fifth key is no reserved public label: the public
+    /// label rule takes it, and a door that takes none of the stamped keys
+    /// asks [`is_stamped_mob_member_label_key`].
+    #[test]
+    fn the_stamped_member_keys_are_the_reserved_mob_keys_and_the_profile_name() {
+        use std::collections::BTreeSet;
+
+        let stamped: BTreeSet<&str> = STAMPED_MOB_MEMBER_LABEL_KEYS.into_iter().collect();
+        let mut expected: BTreeSet<&str> = RESERVED_MOB_LABEL_KEYS.into_iter().collect();
+        expected.insert("profile_name");
+        assert_eq!(stamped, expected);
+        assert_eq!(
+            stamped.len(),
+            STAMPED_MOB_MEMBER_LABEL_KEYS.len(),
+            "no key is listed twice"
+        );
+
+        for key in STAMPED_MOB_MEMBER_LABEL_KEYS {
+            assert!(is_stamped_mob_member_label_key(key), "{key}");
+            assert!(
+                is_stamped_mob_member_label_key(&key.to_ascii_uppercase()),
+                "{key} in upper case"
+            );
+        }
+        assert!(is_stamped_mob_member_label_key("Profile_Name"));
+        assert!(!is_stamped_mob_member_label_key("team"));
+        assert!(!is_stamped_mob_member_label_key("meerkat.runtime_id"));
+
+        assert!(
+            !is_reserved_meerkat_label_key("profile_name"),
+            "the public label rule takes the fifth key"
+        );
+        assert_eq!(ReservedMetadataKey::classify("profile_name"), None);
     }
 }

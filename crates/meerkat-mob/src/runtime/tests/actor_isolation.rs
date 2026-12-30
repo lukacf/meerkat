@@ -2686,6 +2686,91 @@ async fn reload_is_refused_typed_while_durable_authority_is_unreadable() {
     mob.wait_for_executed_prompts(0, 2).await;
 }
 
+/// A reload of a degraded member whose session the store refuses (a poisoned
+/// scope here) is refused typed before the live shell is discarded, as often
+/// as it is asked, and the member stays degraded and repairable, never
+/// Broken: the reload keeps nothing of the refusal. Once the store answers
+/// again (a host store serves a poisoned scope again when its writer holds
+/// the fence again), the next reload succeeds and the member takes work.
+///
+/// The store here is the mob's session service double, which refuses and
+/// answers the durable authority read on command: the row proves what the
+/// reload does with the store's answer, not the store's recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_the_store_refuses_leaves_the_member_degraded_and_succeeds_once_the_store_answers()
+{
+    let mob = create_isolation_mob(2).await;
+    mob.degrade_member(0).await;
+    mob.service
+        .refuse_resume_authority_observes(mob.session(0), || {
+            SessionError::Store(Box::new(
+                meerkat_runtime::store::RuntimeStoreError::ScopeRefused {
+                    scopes: vec![meerkat_runtime::store::RefusedScope::new(
+                        "rt:refused",
+                        "the store refused a batch",
+                    )],
+                },
+            ))
+        });
+
+    for attempt in 1..=2 {
+        let refused = tokio::time::timeout(
+            Duration::from_secs(5),
+            mob.handle.reload_member_registration(mob.member(0)),
+        )
+        .await
+        .expect("reload answers");
+        assert!(
+            matches!(
+                &refused,
+                Err(MobError::MemberReloadRefused { session_id, .. })
+                    if session_id == mob.session(0)
+            ),
+            "reload {attempt} is refused typed while the store refuses: {refused:?}"
+        );
+        assert!(
+            mob.adapter
+                .durability_reload_required(mob.session(0))
+                .await
+                .is_some(),
+            "reload {attempt}: the degraded registration is retained, not discarded"
+        );
+        assert_ne!(
+            mob.handle
+                .member_status(mob.member(0))
+                .await
+                .expect("member status")
+                .status,
+            crate::runtime::handle::MobMemberStatus::Broken,
+            "reload {attempt}: the member is never Broken for the store's refusal"
+        );
+        assert!(
+            matches!(
+                mob.send(0, "still degraded").await,
+                Err(MobError::MemberReloadRequired { .. })
+            ),
+            "reload {attempt}: the member stays degraded and repairable"
+        );
+    }
+
+    // The store answers again, and its commits succeed again: the reload
+    // proceeds.
+    mob.service.answer_resume_authority_observes(mob.session(0));
+    mob.store.fail_commit(mob.session(0), false);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(5),
+        mob.handle.reload_member_registration(mob.member(0)),
+    )
+    .await
+    .expect("reload completes")
+    .expect("the reload succeeds once the store answers again");
+    assert_eq!(outcome.disposition, MemberReloadDisposition::Discarded);
+    mob.send(0, "after reload")
+        .await
+        .expect("delivery after reload");
+    mob.wait_for_executed_prompts(0, 2).await;
+}
+
 /// Degrade member 0 through a failed boundary commit, reload its runtime
 /// registration in place, and deliver again on the same session and
 /// generation. A second reload is a typed no-op.

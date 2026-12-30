@@ -1418,11 +1418,18 @@ pub mod dsl;
 pub(crate) mod dsl_authority;
 mod dsl_effects;
 mod durability_health;
+#[cfg(not(target_arch = "wasm32"))]
+mod idle_pass;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use idle_pass::process_idle_look;
 #[cfg(feature = "live")]
 mod live_context_preparation;
 mod llm_reconfigure;
 mod mcp_attachment;
 mod mcp_observation;
+/// Scoped fault injection at the real cold-recovery candidate boundary.
+#[cfg(any(test, feature = "test-support"))]
+pub mod recovery_candidate_test_support;
 pub use mcp_observation::McpObservationRefusal;
 mod admitted_original;
 pub use admitted_original::{
@@ -1437,6 +1444,8 @@ pub use arrival_acknowledgement::{
 pub(crate) mod peer_send_read;
 mod queued_input_recall;
 mod quiescence_read;
+mod registration_store;
+use registration_store::RegistrationStore;
 mod resumed_run;
 mod retained_resume;
 pub(crate) use retained_resume::SettledRefusedResumes;
@@ -1453,10 +1462,12 @@ mod session_management;
 mod session_mutation_gate;
 mod terminal_receipt;
 mod tool_grants;
+pub use tool_grants::BuildUpdateGuard;
 mod traits;
 mod visibility;
 
 pub(crate) use durability_health::{DurabilityHealthHandle, DurabilityReloadRequired};
+pub use session_mutation_gate::BuildReleaseIngressGuard;
 pub(crate) use session_mutation_gate::{
     SessionMutationGate, SettledGateWait, WeakSessionMutationGate,
 };
@@ -1466,7 +1477,7 @@ pub(crate) use session_mutation_gate::{
 pub(crate) use session_mutation_gate::SessionMutationGateWait;
 
 pub(crate) use session_management::{
-    DeleteOpsFinalizationAuthority, RetainOpsFinalizationAuthority,
+    DeleteOpsFinalizationAuthority, RetainOpsFinalizationAuthority, RuntimeLoopTeardownFinish,
     RuntimeLoopTeardownUnregisterAdmission,
 };
 
@@ -1966,6 +1977,21 @@ pub enum StoppedRegistrationTakeover {
     StopCleanupPending,
 }
 
+/// What
+/// [`MeerkatMachine::prepare_local_session_bindings_or_take_over_stopped_residue`]
+/// did for one session.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum LocalBindingsOrStoppedResidue {
+    /// The session is registered and these are its local bindings, as
+    /// [`MeerkatMachine::prepare_local_session_bindings`] answers them.
+    Bindings(meerkat_core::SessionRuntimeBindings),
+    /// The session's registration was the completed residue of a stopped
+    /// attachment. It was taken over: its canonical unregister completed,
+    /// and nothing was registered in its place.
+    TookOverStoppedResidue,
+}
+
 /// Where a detached registration's machine-owned unregister stands.
 #[derive(Debug, Clone)]
 pub enum RuntimeDetachedUnregister {
@@ -2167,6 +2193,12 @@ struct RuntimeSessionEntry {
     run_start_window: crate::run_progress::SharedRunStartWindowCell,
     /// Shared async-operation lifecycle registry for this runtime/session.
     ops_lifecycle: Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry>,
+    /// The store handle this registration writes through
+    /// ([`RegistrationStore`]): its driver holds the same handle, its
+    /// operations snapshot worker is started on it, and a reload seals this
+    /// registration's snapshot through it. It holds no handle only on a
+    /// machine without a store.
+    registration_store: RegistrationStore,
     /// Joinable durability worker for `ops_lifecycle`. Never detached: final
     /// unregister must prove it has observed the closed producer before the
     /// store records the epoch tombstone.
@@ -2269,7 +2301,7 @@ struct RuntimeSessionEntry {
     /// Exact prepared-materialization transaction that installed the
     /// provisional interrupt/cleanup pair. A stale binding cannot replace or
     /// clear another transaction's provisional ownership.
-    provisional_materialization_claim_id: Option<uuid::Uuid>,
+    provisional_materialization_claim_id: Option<crate::ActorClaimId>,
     /// DSL authority for coarse lifecycle phase transitions.
     /// Sync field — validates transitions, writes back phase.
     ///
@@ -2318,7 +2350,7 @@ struct RuntimeSessionEntry {
     /// captured endpoint across awaits instead of looking up a successor.
     composition_signal_dispatcher: Option<composition::MeerkatCompositionSignalDispatcher>,
     /// Exact installer custody for failed materialization compensation.
-    composition_materialization_claim_id: Option<uuid::Uuid>,
+    composition_materialization_claim_id: Option<crate::ActorClaimId>,
 }
 
 /// Fully recovered persistent session entry that has not yet been published
@@ -2494,11 +2526,10 @@ pub enum LocalSessionMaterializationMode {
 pub struct PreparedSessionMaterialization {
     machine: Arc<MeerkatMachine>,
     bindings: meerkat_core::SessionRuntimeBindings,
-    claim_id: uuid::Uuid,
+    claim_id: crate::ActorClaimId,
     claim_state: Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
     inserted_registration: bool,
     cleanup_spawner: MachineCleanupTaskSpawner,
-    archived_resume_authorization_issued: bool,
     armed: bool,
 }
 
@@ -2513,7 +2544,7 @@ pub struct PreparedArchivedResumeCommitLease {
     machine: Arc<MeerkatMachine>,
     session_id: SessionId,
     epoch_id: meerkat_core::RuntimeEpochId,
-    claim_id: uuid::Uuid,
+    claim_id: crate::ActorClaimId,
     claim_state: Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
     _mutation_guard: crate::tokio::sync::OwnedMutexGuard<()>,
 }
@@ -2571,13 +2602,13 @@ impl AuthorizedArchivedResumeCommitLease {
 /// machine. It carries the exact claim and registration identities, while
 /// [`begin_session_runtime_actor_materialization_for_archived_resume`](crate::begin_session_runtime_actor_materialization_for_archived_resume)
 /// acquires the current machine mutation gate and revalidates those identities
-/// plus the exact `Retired` lifecycle phase before actor construction starts.
+/// plus the current revival boundary before actor construction starts.
 #[must_use = "archived-resume authorization must be consumed by actor materialization"]
 pub struct ArchivedSessionActorMaterializationAuthorization {
     machine: Arc<MeerkatMachine>,
     session_id: SessionId,
     epoch_id: meerkat_core::RuntimeEpochId,
-    claim_id: uuid::Uuid,
+    claim_id: crate::ActorClaimId,
     claim_state: Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
     dsl_authority: Arc<std::sync::Mutex<dsl::MeerkatMachineAuthority>>,
     teardown_gate: Arc<crate::handles::HandleTeardownGate>,
@@ -2592,7 +2623,7 @@ impl ArchivedSessionActorMaterializationAuthorization {
         let binding_authority = crate::validated_session_runtime_bindings_authority(bindings)?;
         if bindings.session_id() != &self.session_id
             || bindings.epoch_id() != &self.epoch_id
-            || binding_authority.materialization_claim_id != Some(self.claim_id)
+            || binding_authority.actor_binding.claim_id() != Some(self.claim_id)
             || !Arc::ptr_eq(
                 &binding_authority.materialization_claim_state,
                 &self.claim_state,
@@ -2622,27 +2653,12 @@ impl ArchivedSessionActorMaterializationAuthorization {
                 && Arc::ptr_eq(&entry.handle_teardown_gate, &self.teardown_gate)
                 && entry.provisional_materialization_claim_id == Some(self.claim_id)
                 && !entry.physical_attachment_is_live();
-            let exact_claim = self
-                .claim_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .exact_claim_is(
-                    self.claim_id,
-                    &[
-                        crate::RuntimeActorMaterializationClaimPhase::Prepared,
-                        crate::RuntimeActorMaterializationClaimPhase::Staged,
-                    ],
-                );
-            if !exact_registration || !exact_claim {
+            if !exact_registration {
                 return Err(crate::RuntimeActorMaterializationError::RegistrationClosed);
             }
         }
 
-        crate::begin_session_runtime_actor_materialization_with_phase_policy(
-            bindings,
-            crate::RuntimeActorMaterializationPhasePolicy::RequireArchivedRevivalBoundary,
-            Some(mutation_guard),
-        )
+        crate::begin_actor_build(bindings, crate::BuildRoute::Revival, Some(mutation_guard))
     }
 }
 
@@ -2656,9 +2672,8 @@ impl ArchivedSessionActorMaterializationAuthorization {
 pub struct PreparedAttachedSessionActorRecovery {
     bindings: meerkat_core::SessionRuntimeBindings,
     witness: RuntimeExecutorAttachmentWitness,
-    claim_id: uuid::Uuid,
+    claim_id: crate::ActorClaimId,
     claim_state: Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
-    previous_phase: crate::RuntimeActorMaterializationClaimPhase,
     mutation_guard: Option<crate::tokio::sync::OwnedMutexGuard<()>>,
     armed: bool,
 }
@@ -2669,7 +2684,7 @@ pub struct PreparedAttachedSessionActorRecovery {
 /// comparing claim identifiers themselves.
 #[derive(Clone)]
 struct RuntimeExecutorAttachmentMaterializationClaim {
-    claim_id: uuid::Uuid,
+    claim_id: crate::ActorClaimId,
     claim_state: Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
     epoch_id: meerkat_core::RuntimeEpochId,
 }
@@ -2823,6 +2838,14 @@ impl RuntimeSessionRegistrationWitness {
 
     pub fn epoch_id(&self) -> &meerkat_core::RuntimeEpochId {
         &self.epoch_id
+    }
+
+    /// A comparison key unique to this registration, even across rebuilds
+    /// that retain its durable epoch. It grants no authority. A caller
+    /// recovering an obligation must still acquire a current witness and
+    /// submit it through the ordinary registration-checked operation.
+    pub fn incarnation_id(&self) -> uuid::Uuid {
+        self.registration_gate.incarnation_id
     }
 
     /// Whether this exact registration has ended for good: its runtime entry
@@ -6062,9 +6085,8 @@ impl PreparedAttachedSessionActorRecovery {
     fn new(
         bindings: meerkat_core::SessionRuntimeBindings,
         witness: RuntimeExecutorAttachmentWitness,
-        claim_id: uuid::Uuid,
+        claim_id: crate::ActorClaimId,
         claim_state: Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
-        previous_phase: crate::RuntimeActorMaterializationClaimPhase,
         mutation_guard: crate::tokio::sync::OwnedMutexGuard<()>,
     ) -> Self {
         Self {
@@ -6072,7 +6094,6 @@ impl PreparedAttachedSessionActorRecovery {
             witness,
             claim_id,
             claim_state,
-            previous_phase,
             mutation_guard: Some(mutation_guard),
             armed: true,
         }
@@ -6136,10 +6157,7 @@ impl PreparedAttachedSessionActorRecovery {
             .claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .exact_claim_is(
-                self.claim_id,
-                &[crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit],
-            );
+            .is_built(self.claim_id);
         if !exact_attachment || !exact_actor_commit {
             return Err(RuntimeDriverError::StaleAuthority {
                 reason: format!(
@@ -6160,15 +6178,12 @@ impl PreparedAttachedSessionActorRecovery {
                 reason: "attached actor-recovery lease is no longer active".to_string(),
             });
         }
-        let changed = {
+        {
             let mut state = self
                 .claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !state.exact_claim_is(
-                self.claim_id,
-                &[crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit],
-            ) {
+            if !state.retain(self.claim_id) {
                 return Err(RuntimeDriverError::StaleAuthority {
                     reason: format!(
                         "actor recovery for session {} did not retain its exact materialization claim",
@@ -6176,11 +6191,7 @@ impl PreparedAttachedSessionActorRecovery {
                     ),
                 });
             }
-            state.current = None;
-            state.phase = crate::RuntimeActorMaterializationClaimPhase::RetainedActor;
-            Arc::clone(&state.changed)
-        };
-        changed.notify_waiters();
+        }
         self.armed = false;
         self.mutation_guard.take();
         Ok(())
@@ -6192,28 +6203,10 @@ impl Drop for PreparedAttachedSessionActorRecovery {
         if !self.armed {
             return;
         }
-        let changed = {
-            let mut state = self
-                .claim_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.current == Some(self.claim_id) {
-                state.current = None;
-                state.phase = if state.phase
-                    == crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit
-                {
-                    crate::RuntimeActorMaterializationClaimPhase::RetainedActor
-                } else {
-                    self.previous_phase
-                };
-                Some(Arc::clone(&state.changed))
-            } else {
-                None
-            }
-        };
-        if let Some(changed) = changed {
-            changed.notify_waiters();
-        }
+        self.claim_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .end_recovery(self.claim_id);
         self.armed = false;
         self.mutation_guard.take();
     }
@@ -6223,7 +6216,7 @@ impl PreparedSessionMaterialization {
     fn new(
         machine: Arc<MeerkatMachine>,
         bindings: meerkat_core::SessionRuntimeBindings,
-        claim_id: uuid::Uuid,
+        claim_id: crate::ActorClaimId,
         inserted_registration: bool,
         cleanup_spawner: MachineCleanupTaskSpawner,
     ) -> Result<Self, RuntimeDriverError> {
@@ -6233,7 +6226,7 @@ impl PreparedSessionMaterialization {
             .ok_or_else(|| RuntimeDriverError::ValidationFailed {
                 reason: "prepared materialization lacks MeerkatMachine authority".to_string(),
             })?;
-        if authority.materialization_claim_id != Some(claim_id) {
+        if authority.actor_binding.claim_id() != Some(claim_id) {
             return Err(RuntimeDriverError::StaleAuthority {
                 reason: "prepared materialization binding lost its exact claim".to_string(),
             });
@@ -6246,7 +6239,6 @@ impl PreparedSessionMaterialization {
             claim_state,
             inserted_registration,
             cleanup_spawner,
-            archived_resume_authorization_issued: false,
             armed: true,
         })
     }
@@ -6311,13 +6303,7 @@ impl PreparedSessionMaterialization {
                 .claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .exact_claim_is(
-                    self.claim_id,
-                    &[
-                        crate::RuntimeActorMaterializationClaimPhase::Prepared,
-                        crate::RuntimeActorMaterializationClaimPhase::Staged,
-                    ],
-                )
+                .is_unserved(self.claim_id)
         {
             return Err(RuntimeDriverError::StaleAuthority {
                 reason: "composition endpoint requires the exact unserved materialization claim"
@@ -6396,10 +6382,7 @@ impl PreparedSessionMaterialization {
                     !Arc::ptr_eq(current, &dispatcher)
                         && current.transport_is_closed() != Some(true)
                 })
-            || !claim.exact_claim_is(
-                self.claim_id,
-                &[crate::RuntimeActorMaterializationClaimPhase::Prepared],
-            )
+            || !claim.commit_composition(self.claim_id)
         {
             return Err(RuntimeDriverError::StaleAuthority {
                 reason: "composition recovery requires its exact unbound prepared claim and delivery custody".into(),
@@ -6407,10 +6390,6 @@ impl PreparedSessionMaterialization {
         }
         entry.composition_signal_dispatcher = Some(dispatcher);
         entry.composition_materialization_claim_id = None;
-        claim.current = None;
-        claim.phase = crate::RuntimeActorMaterializationClaimPhase::Vacant;
-        claim.rollback_registration_available = false;
-        claim.changed.notify_waiters();
         self.armed = false;
         Ok(())
     }
@@ -6449,16 +6428,7 @@ impl PreparedSessionMaterialization {
                         .claim_state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .exact_claim_is(
-                            self.claim_id,
-                            &[
-                                crate::RuntimeActorMaterializationClaimPhase::Prepared,
-                                crate::RuntimeActorMaterializationClaimPhase::Staged,
-                                crate::RuntimeActorMaterializationClaimPhase::ActorCreating,
-                                crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit,
-                                crate::RuntimeActorMaterializationClaimPhase::Aborting,
-                            ],
-                        )
+                        .owns(self.claim_id)
             })
             .map(|entry| {
                 RuntimeSessionRegistrationWitness::new(
@@ -6562,16 +6532,7 @@ impl PreparedSessionMaterialization {
                         .claim_state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .exact_claim_is(
-                            self.claim_id,
-                            &[
-                                crate::RuntimeActorMaterializationClaimPhase::Prepared,
-                                crate::RuntimeActorMaterializationClaimPhase::Staged,
-                                crate::RuntimeActorMaterializationClaimPhase::ActorCreating,
-                                crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit,
-                                crate::RuntimeActorMaterializationClaimPhase::Aborting,
-                            ],
-                        )
+                        .owns(self.claim_id)
             })
         };
         if !claim_is_current {
@@ -6591,7 +6552,7 @@ impl PreparedSessionMaterialization {
     ///
     /// The returned token is useful only while this prepared lease still owns
     /// the same claim. Consumption revalidates the current machine entry,
-    /// provisional cleanup installation, and exact Retired phase under the
+    /// provisional cleanup installation, and the revival boundary under the
     /// session mutation gate.
     pub fn archived_resume_authorization(
         &mut self,
@@ -6604,14 +6565,6 @@ impl PreparedSessionMaterialization {
                 ),
             });
         }
-        if self.archived_resume_authorization_issued {
-            return Err(RuntimeDriverError::StaleAuthority {
-                reason: format!(
-                    "prepared materialization for session {} already issued its one-shot archived-resume authorization",
-                    self.session_id()
-                ),
-            });
-        }
         let authority = self
             .bindings
             .__runtime_authority()
@@ -6620,12 +6573,25 @@ impl PreparedSessionMaterialization {
                 reason: "prepared archived-resume materialization lacks machine authority"
                     .to_string(),
             })?;
-        if authority.materialization_claim_id != Some(self.claim_id)
+        if authority.actor_binding.claim_id() != Some(self.claim_id)
             || !Arc::ptr_eq(&authority.materialization_claim_state, &self.claim_state)
         {
             return Err(RuntimeDriverError::StaleAuthority {
                 reason: format!(
                     "prepared archived-resume claim for session {} is no longer exact",
+                    self.session_id()
+                ),
+            });
+        }
+        if !self
+            .claim_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .offer_revival(self.claim_id)
+        {
+            return Err(RuntimeDriverError::StaleAuthority {
+                reason: format!(
+                    "session {} has no unspent archived-resume preparation",
                     self.session_id()
                 ),
             });
@@ -6639,18 +6605,16 @@ impl PreparedSessionMaterialization {
             dsl_authority: Arc::clone(&authority.dsl_authority),
             teardown_gate: Arc::clone(&authority.teardown_gate),
         };
-        self.archived_resume_authorization_issued = true;
         Ok(authorization)
     }
 
     /// Acquire the exact post-actor commit lease for archived revival.
     /// Actor construction must already have consumed the one-shot
-    /// authorization and committed the exact claim into
-    /// `ActorMaterializedPendingCommit`.
+    /// authorization and committed the exact actor to its slot.
     pub async fn acquire_archived_resume_commit_lease(
         &mut self,
     ) -> Result<PreparedArchivedResumeCommitLease, RuntimeDriverError> {
-        if !self.armed || !self.archived_resume_authorization_issued {
+        if !self.armed {
             return Err(RuntimeDriverError::StaleAuthority {
                 reason: format!(
                     "prepared materialization for session {} does not own post-actor archived-resume authority",
@@ -6677,18 +6641,9 @@ impl PreparedSessionMaterialization {
                 entry.epoch_id == *self.bindings.epoch_id()
                     && Arc::ptr_eq(&entry.materialization_claim_state, &self.claim_state)
                     && !entry.physical_attachment_is_live()
-                    && matches!(
-                        entry.control_snapshot().phase,
-                        RuntimeState::Retired | RuntimeState::Idle
-                    )
-                    && self
-                        .claim_state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .exact_claim_is(
-                            self.claim_id,
-                            &[crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit],
-                        )
+                    && entry
+                        .revival_step(self.session_id(), self.claim_id)
+                        .is_some()
             })
         };
         if !exact {
@@ -6799,20 +6754,7 @@ impl PreparedSessionMaterialization {
             .claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.exact_claim_is(
-            self.claim_id,
-            &[
-                crate::RuntimeActorMaterializationClaimPhase::Prepared,
-                crate::RuntimeActorMaterializationClaimPhase::Staged,
-                crate::RuntimeActorMaterializationClaimPhase::ActorCreating,
-                crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit,
-                crate::RuntimeActorMaterializationClaimPhase::Aborting,
-            ],
-        ) {
-            return false;
-        }
-        state.phase = crate::RuntimeActorMaterializationClaimPhase::Aborting;
-        true
+        state.abort(self.claim_id)
     }
 
     /// Roll back this exact materialization now. A pre-existing runtime entry is
@@ -6939,7 +6881,7 @@ impl Drop for PreparedSessionMaterialization {
 pub(super) struct PendingPreparedMaterialization {
     machine: Arc<MeerkatMachine>,
     session_id: SessionId,
-    claim_id: uuid::Uuid,
+    claim_id: crate::ActorClaimId,
     cleanup_spawner: MachineCleanupTaskSpawner,
     claim_state_slot: Arc<
         std::sync::Mutex<
@@ -6953,7 +6895,7 @@ impl PendingPreparedMaterialization {
     pub(super) fn new(
         machine: Arc<MeerkatMachine>,
         session_id: SessionId,
-        claim_id: uuid::Uuid,
+        claim_id: crate::ActorClaimId,
     ) -> Result<Self, RuntimeDriverError> {
         Ok(Self {
             machine,
@@ -6998,11 +6940,7 @@ impl Drop for PendingPreparedMaterialization {
             let mut state = claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.current == Some(self.claim_id)
-                && state.phase != crate::RuntimeActorMaterializationClaimPhase::RetainedActor
-            {
-                state.phase = crate::RuntimeActorMaterializationClaimPhase::Aborting;
-            }
+            state.abort(self.claim_id);
         }
         let machine = Arc::clone(&self.machine);
         let session_id = self.session_id.clone();
@@ -7274,7 +7212,7 @@ struct PendingUserInterruptDispatch {
     dispatch_id: uuid::Uuid,
     expected_run_id: RunId,
     attachment_id: Option<RuntimeLoopAttachmentId>,
-    provisional_materialization_claim_id: Option<uuid::Uuid>,
+    provisional_materialization_claim_id: Option<crate::ActorClaimId>,
     interrupt_handle: Arc<dyn meerkat_core::lifecycle::CoreExecutorInterruptHandle>,
     expected_member: Option<meerkat_contracts::wire::supervisor_bridge::BridgeMemberIncarnation>,
     result_rx: crate::tokio::sync::watch::Receiver<Option<Result<bool, RuntimeDriverError>>>,
@@ -7288,6 +7226,30 @@ enum RuntimeLoopAttachmentSlot {
 }
 
 impl RuntimeSessionEntry {
+    /// Ask again after the store handoff. A previously observed phase
+    /// cannot carry a reset across a change to the entry.
+    fn revival_step(
+        &self,
+        session_id: &SessionId,
+        id: crate::ActorClaimId,
+    ) -> Option<crate::actor_materialization::RevivalStep> {
+        let session = self
+            .dsl_authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read = crate::read_materialization_registration(
+            session_id,
+            &self.epoch_id,
+            &self.handle_teardown_gate,
+            &session,
+        )
+        .ok()?;
+        self.materialization_claim_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .check_revival(id, read)
+    }
+
     /// The winning publication of this registration, or an accepted reuse
     /// of it, completes its owner-loss reservation, which the issuing consent
     /// owner settled: the lineage's settlement is complete and the entry
@@ -7315,8 +7277,7 @@ impl RuntimeSessionEntry {
         self.materialization_claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .changed
-            .notify_waiters();
+            .remove();
     }
 }
 
@@ -7735,45 +7696,23 @@ impl RuntimeSessionEntry {
         {
             return Err(spawned_loop);
         }
-        let claim_changed = {
+        {
             let mut state = self
                 .materialization_claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match expected_materialization_claim {
+            let expected = match expected_materialization_claim {
                 Some(expected)
-                    if Arc::ptr_eq(
-                        &self.materialization_claim_state,
-                        &expected.claim_state,
-                    ) && state.exact_claim_is(
-                        expected.claim_id,
-                        &[crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit],
-                    ) => {}
+                    if Arc::ptr_eq(&self.materialization_claim_state, &expected.claim_state) =>
+                {
+                    Some(expected.claim_id)
+                }
                 Some(_) => return Err(spawned_loop),
-                None
-                    if state.current.is_none()
-                        && matches!(
-                            state.phase,
-                            crate::RuntimeActorMaterializationClaimPhase::Vacant
-                                | crate::RuntimeActorMaterializationClaimPhase::RetainedActor
-                        ) => {}
-                None => return Err(spawned_loop),
-            }
-            let Some(next_legacy_generation) = state.legacy_capability_generation.checked_add(1)
-            else {
-                return Err(spawned_loop);
+                None => None,
             };
-            state.legacy_capability_generation = next_legacy_generation;
-            // A `RetainedActor` claim has no current id; its release to
-            // Vacant is still a claim change that release waiters observe.
-            let claim_changed = state.current.take().is_some()
-                || state.phase != crate::RuntimeActorMaterializationClaimPhase::Vacant;
-            state.phase = crate::RuntimeActorMaterializationClaimPhase::Vacant;
-            state.rollback_registration_available = false;
-            claim_changed.then(|| Arc::clone(&state.changed))
-        };
-        if let Some(changed) = claim_changed {
-            changed.notify_waiters();
+            if !state.attach(expected) {
+                return Err(spawned_loop);
+            }
         }
         let crate::runtime_loop::SpawnedRuntimeLoop {
             loop_handle,
@@ -7994,7 +7933,7 @@ impl RuntimeSessionEntry {
 
     fn install_provisional_interrupt_handle(
         &mut self,
-        claim_id: uuid::Uuid,
+        claim_id: crate::ActorClaimId,
         handle: Arc<dyn meerkat_core::lifecycle::CoreExecutorInterruptHandle>,
     ) {
         if !self.physical_attachment_is_live() {
@@ -8005,7 +7944,7 @@ impl RuntimeSessionEntry {
 
     fn install_provisional_post_stop_cleanup_handle(
         &mut self,
-        claim_id: uuid::Uuid,
+        claim_id: crate::ActorClaimId,
         handle: Arc<dyn meerkat_core::lifecycle::CoreExecutorPostStopCleanupHandle>,
     ) {
         if !self.physical_attachment_is_live() {
@@ -9392,9 +9331,11 @@ impl MeerkatMachine {
     }
 
     /// Persist the exact current operation registry using the registration's
-    /// own durable epoch and cursor authority. This is a deterministic fault
-    /// fixture seam: cancellation tests snapshot the real pre-fault authority
-    /// before injecting ReloadRequired, so cold recovery cannot be vacuous.
+    /// own durable epoch and cursor authority, through the handle the
+    /// registration writes through, as its own snapshot worker does. This is
+    /// a deterministic fault fixture seam: cancellation tests snapshot the
+    /// real pre-fault authority before injecting ReloadRequired, so cold
+    /// recovery cannot be vacuous.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub async fn persist_current_ops_lifecycle_for_test(
@@ -9402,14 +9343,15 @@ impl MeerkatMachine {
         session_id: &SessionId,
     ) -> Result<(), String> {
         let (store, runtime_id, snapshot) = {
-            let store = self
-                .store
-                .clone()
-                .ok_or_else(|| "runtime has no durable store".to_string())?;
             let sessions = self.sessions.read().await;
             let entry = sessions
                 .get(session_id)
                 .ok_or_else(|| format!("session {session_id} is not registered"))?;
+            let store = entry
+                .registration_store
+                .handle()
+                .cloned()
+                .ok_or_else(|| "runtime has no durable store".to_string())?;
             let snapshot = entry
                 .ops_lifecycle
                 .capture_persistence_snapshot(entry.epoch_id.clone(), &entry.cursor_state)
@@ -11287,6 +11229,7 @@ pub struct LiveProviderTurnStartedAuthority {
     binding: crate::live_execution::LiveDelegationRuntimeBinding,
     interaction_id: meerkat_core::InteractionId,
     provider_turn_ref: String,
+    superseded_held_turn: bool,
 }
 
 #[cfg(feature = "live")]
@@ -11304,6 +11247,21 @@ impl LiveProviderTurnStartedAuthority {
     #[must_use]
     pub fn provider_turn_ref(&self) -> &str {
         &self.provider_turn_ref
+    }
+
+    /// Whether this start took the place of a turn the channel still
+    /// recorded as open.
+    ///
+    /// A provider holds one user turn open per channel, so a fresh turn's
+    /// start says the held one has ended although its end never reached the
+    /// machine. The machine abandoned the held turn's interaction with this
+    /// start (the generated `LiveHeldProviderTurnAbandoned` effect). A holder
+    /// of a record of the channel's open turn replaces that record with this
+    /// turn when this is true; the held turn's own end, should it still
+    /// arrive, is refused.
+    #[must_use]
+    pub const fn superseded_held_turn(&self) -> bool {
+        self.superseded_held_turn
     }
 }
 
@@ -12514,6 +12472,42 @@ impl Drop for RunStartHoldInFlightForTest<'_> {
     }
 }
 
+// Session entries and pending publications can point back at their own
+// machine. Check their thread bounds once at construction so async callers
+// need not walk the recursive graph to prove each of their futures Send.
+// The same locks are borrowed in place, including during exclusive teardown.
+#[cfg(not(target_arch = "wasm32"))]
+struct MachineField<T>(Box<dyn std::borrow::BorrowMut<T> + Send + Sync>);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn machine_field<T: Send + Sync + 'static>(value: T) -> MachineField<T> {
+    MachineField(Box::new(value))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: 'static> std::ops::Deref for MachineField<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().borrow()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: 'static> std::ops::DerefMut for MachineField<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().borrow_mut()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+type MachineField<T> = T;
+
+#[cfg(target_arch = "wasm32")]
+fn machine_field<T>(value: T) -> MachineField<T> {
+    value
+}
+
 /// Session-scoped execution kernel for the Meerkat runtime.
 ///
 /// Owns per-session runtime state (driver, ops registry, completion waiters,
@@ -12523,6 +12517,7 @@ impl Drop for RunStartHoldInFlightForTest<'_> {
 #[doc(hidden)]
 pub struct MeerkatMachineShared {
     native_work_authorization_host: crate::input_authority::NativeWorkAuthorizationSlot,
+    peer_files: Arc<crate::peer_attachments::PeerFileHost>,
     /// The grant owner this machine's realm open restored, installed by that
     /// composition before any session is registered. The realm's terminal
     /// close ends its custody ([`MeerkatMachine::release_realm_custody`]).
@@ -12534,6 +12529,12 @@ pub struct MeerkatMachineShared {
     /// Source of [`RuntimeSessionRegistrationUse`] stamps: one machine-wide
     /// sequence, so no two stamps this machine hands out are equal.
     registration_use_sequence: std::sync::atomic::AtomicU64,
+    /// Whether this machine is on the process's list for the idle pass
+    /// (`idle_pass`). Its first registration sets it and takes the list's
+    /// lock; every later registration reads it here and takes no lock that
+    /// machines share.
+    #[cfg(not(target_arch = "wasm32"))]
+    idle_pass_membership: idle_pass::Membership,
     /// The issuing consent owner's owner-loss settlement, installed by the
     /// composition before any session is registered. Empty: nothing is
     /// settled and nothing is recorded as settled.
@@ -12554,10 +12555,10 @@ pub struct MeerkatMachineShared {
     /// refused a session this one hosts.
     hosting_owner: meerkat_core::session_hosting::HostingOwner,
     /// Per-session entries.
-    sessions: RwLock<HashMap<SessionId, RuntimeSessionEntry>>,
+    sessions: MachineField<RwLock<HashMap<SessionId, RuntimeSessionEntry>>>,
     #[cfg(not(target_arch = "wasm32"))]
     credential_release_observer:
-        std::sync::OnceLock<Arc<credential_custody::NativeCredentialReleaseObserver>>,
+        std::sync::OnceLock<Arc<dyn crate::handles::AuthLeaseReleaseObserver>>,
     /// Once-per-distinct-payload panic log gate for the attachment
     /// `catch_unwind` boundaries (executor factory, surface activation,
     /// surface publication). See `crate::panic_boundary` for the 2026-07-29
@@ -12577,7 +12578,7 @@ pub struct MeerkatMachineShared {
     /// Keys are stable Arc identities for driver incarnations; values retain
     /// that Arc, preventing address reuse while a dispatch remains pending.
     pending_runless_terminal_publications:
-        StdMutex<HashMap<usize, PendingRunlessTerminalPublicationDispatch>>,
+        MachineField<StdMutex<HashMap<usize, PendingRunlessTerminalPublicationDispatch>>>,
     /// Per-session single-flight for process-owned archive lease preparation.
     /// Followers wait on the leader's completion instead of accumulating tasks
     /// behind a wedged registration transaction or injected RuntimeStore read.
@@ -12775,7 +12776,7 @@ pub struct MeerkatMachineShared {
     /// One-shot hold armed by a test: the next unregister teardown saga this
     /// machine starts waits here (entered, release) before it tears down.
     /// Per-machine unregister caller grace override set by a test.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     test_unregister_caller_wait_grace: StdMutex<Option<std::time::Duration>>,
     #[cfg(feature = "test-support")]
     test_unregister_saga_hold: StdMutex<
@@ -12896,6 +12897,9 @@ pub struct MeerkatMachineShared {
     /// of retaining or fabricating that consumed guard.
     #[cfg(test)]
     test_fail_post_stop_unregister_after_fence: StdMutex<Option<SessionId>>,
+    /// Fail one cold replacement's persistence worker start before publication.
+    #[cfg(test)]
+    test_fail_next_reload_worker_start: std::sync::atomic::AtomicBool,
     /// One-shot fault at the typed DSL apply boundary after generated state
     /// commits but before routed effects settle. This proves callers can
     /// reconcile a committed transition after a recoverable dispatch error.
@@ -13630,6 +13634,19 @@ impl MeerkatMachine {
     #[must_use]
     pub fn session_control_authority(&self) -> MachineSessionControlAuthority {
         MachineSessionControlAuthority { _private: () }
+    }
+
+    /// Install the host that projects file metadata to its local members.
+    /// Already running drains and routers observe the binding on every use.
+    pub fn set_peer_file_access(
+        &self,
+        host: std::sync::Weak<dyn meerkat_core::comms::PeerFileAccess>,
+    ) {
+        self.peer_files.install(host);
+    }
+
+    pub(crate) fn peer_file_access(&self) -> Arc<dyn meerkat_core::comms::PeerFileAccess> {
+        self.peer_files.clone()
     }
 
     /// Install the machine-wide member-observation host (multi-host mobs
@@ -14856,14 +14873,17 @@ impl MeerkatMachine {
         Self {
             shared: Arc::new(MeerkatMachineShared {
                 native_work_authorization_host: Arc::new(std::sync::OnceLock::new()),
+                peer_files: Arc::default(),
                 #[cfg(feature = "local-authorization")]
                 realm_grant_custody: std::sync::OnceLock::new(),
                 consent_owner_loss_settlement: std::sync::OnceLock::new(),
                 starter_job_end_carrier: std::sync::OnceLock::new(),
                 peer_ingress_binder: std::sync::OnceLock::new(),
                 registration_use_sequence: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(not(target_arch = "wasm32"))]
+                idle_pass_membership: idle_pass::Membership::default(),
                 hosting_owner: meerkat_core::session_hosting::HostingOwner::mint(),
-                sessions: RwLock::new(HashMap::new()),
+                sessions: machine_field(RwLock::new(HashMap::new())),
                 unsettled_run_last_completed_count: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(not(target_arch = "wasm32"))]
                 credential_release_observer: std::sync::OnceLock::new(),
@@ -14871,7 +14891,7 @@ impl MeerkatMachine {
                 ),
                 attachment_commits: crate::tokio::sync::watch::Sender::new(0),
                 registration_transaction_slots: StdRwLock::new(HashMap::new()),
-                pending_runless_terminal_publications: StdMutex::new(HashMap::new()),
+                pending_runless_terminal_publications: machine_field(StdMutex::new(HashMap::new())),
                 pending_session_archive_lease_preparations: StdMutex::new(HashMap::new()),
                 pending_predecessor_settlements: StdMutex::new(HashMap::new()),
                 pending_direct_member_bind_admissions: StdMutex::new(HashMap::new()),
@@ -14942,7 +14962,7 @@ impl MeerkatMachine {
                 test_unregister_wait_witness: StdMutex::new(None),
                 #[cfg(feature = "test-support")]
                 test_unregister_saga_live_lease_signal: StdMutex::new(None),
-                #[cfg(feature = "test-support")]
+                #[cfg(any(test, feature = "test-support"))]
                 test_unregister_caller_wait_grace: StdMutex::new(None),
                 #[cfg(any(test, feature = "test-support"))]
                 test_user_interrupt_ack_timeout: StdMutex::new(USER_INTERRUPT_ACK_TIMEOUT),
@@ -14964,6 +14984,8 @@ impl MeerkatMachine {
                 test_registration_transaction_contention_probe: StdMutex::new(None),
                 #[cfg(test)]
                 test_fail_post_stop_unregister_after_fence: StdMutex::new(None),
+                #[cfg(test)]
+                test_fail_next_reload_worker_start: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 test_fail_next_typed_dsl_post_commit_dispatch: std::sync::atomic::AtomicBool::new(
                     false,
@@ -15152,14 +15174,17 @@ impl MeerkatMachine {
         Ok(Self {
             shared: Arc::new(MeerkatMachineShared {
                 native_work_authorization_host: Arc::new(std::sync::OnceLock::new()),
+                peer_files: Arc::default(),
                 #[cfg(feature = "local-authorization")]
                 realm_grant_custody: std::sync::OnceLock::new(),
                 consent_owner_loss_settlement: std::sync::OnceLock::new(),
                 starter_job_end_carrier: std::sync::OnceLock::new(),
                 peer_ingress_binder: std::sync::OnceLock::new(),
                 registration_use_sequence: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(not(target_arch = "wasm32"))]
+                idle_pass_membership: idle_pass::Membership::default(),
                 hosting_owner: meerkat_core::session_hosting::HostingOwner::mint(),
-                sessions: RwLock::new(HashMap::new()),
+                sessions: machine_field(RwLock::new(HashMap::new())),
                 unsettled_run_last_completed_count: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(not(target_arch = "wasm32"))]
                 credential_release_observer: std::sync::OnceLock::new(),
@@ -15167,7 +15192,7 @@ impl MeerkatMachine {
                 ),
                 attachment_commits: crate::tokio::sync::watch::Sender::new(0),
                 registration_transaction_slots: StdRwLock::new(HashMap::new()),
-                pending_runless_terminal_publications: StdMutex::new(HashMap::new()),
+                pending_runless_terminal_publications: machine_field(StdMutex::new(HashMap::new())),
                 pending_session_archive_lease_preparations: StdMutex::new(HashMap::new()),
                 pending_predecessor_settlements: StdMutex::new(HashMap::new()),
                 pending_direct_member_bind_admissions: StdMutex::new(HashMap::new()),
@@ -15238,7 +15263,7 @@ impl MeerkatMachine {
                 test_unregister_wait_witness: StdMutex::new(None),
                 #[cfg(feature = "test-support")]
                 test_unregister_saga_live_lease_signal: StdMutex::new(None),
-                #[cfg(feature = "test-support")]
+                #[cfg(any(test, feature = "test-support"))]
                 test_unregister_caller_wait_grace: StdMutex::new(None),
                 #[cfg(any(test, feature = "test-support"))]
                 test_user_interrupt_ack_timeout: StdMutex::new(USER_INTERRUPT_ACK_TIMEOUT),
@@ -15260,6 +15285,8 @@ impl MeerkatMachine {
                 test_registration_transaction_contention_probe: StdMutex::new(None),
                 #[cfg(test)]
                 test_fail_post_stop_unregister_after_fence: StdMutex::new(None),
+                #[cfg(test)]
+                test_fail_next_reload_worker_start: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 test_fail_next_typed_dsl_post_commit_dispatch: std::sync::atomic::AtomicBool::new(
                     false,
@@ -15638,11 +15665,7 @@ impl MeerkatMachine {
             .materialization_claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !matches!(
-            claim.phase,
-            crate::RuntimeActorMaterializationClaimPhase::Vacant
-                | crate::RuntimeActorMaterializationClaimPhase::RetainedActor
-        ) {
+        if !claim.is_unclaimed() {
             return Err(RuntimeDriverError::StaleAuthority {
                 reason: "composition recovery cannot take an unfinished materialization claim"
                     .into(),
@@ -15780,11 +15803,7 @@ impl MeerkatMachine {
                 .materialization_claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !matches!(
-                claim.phase,
-                crate::RuntimeActorMaterializationClaimPhase::Vacant
-                    | crate::RuntimeActorMaterializationClaimPhase::RetainedActor
-            ) {
+            if !claim.is_unclaimed() {
                 return None;
             }
         }
@@ -15894,10 +15913,36 @@ impl MeerkatMachine {
         }
     }
 
+    /// The store handle a registration of `runtime_id` built now writes
+    /// through ([`RegistrationStore`]).
+    ///
+    /// Asked before a registration is built from the store: before its
+    /// operations state is recovered, its driver built and anything of the
+    /// registration written. On one road it is not the first store call:
+    /// the conditional registration compares and swaps the runtime's
+    /// lifecycle row first, through the machine's own handle. That is a
+    /// compared write of the store's row and no write of the registration.
+    /// A store that keeps writer generations
+    /// ([`RuntimeStore::open_runtime_generation`]) answers a handle stamped
+    /// with the runtime's generation: once that generation advances, the
+    /// store refuses whatever this registration still writes. A store that
+    /// keeps none answers nothing, and the registration writes through the
+    /// machine's own handle as before.
+    async fn open_registration_store(
+        &self,
+        session_id: &SessionId,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Result<RegistrationStore, RuntimeDriverError> {
+        RegistrationStore::open(self.store.as_ref(), session_id, runtime_id).await
+    }
+
     /// Create a driver entry for a session.
     ///
     /// `quiescence` is the counter created with `dsl_authority` for the
-    /// session entry this driver is built for.
+    /// session entry this driver is built for. `registration_store` is the
+    /// handle the registration writes through
+    /// ([`Self::open_registration_store`]); a registration on a machine
+    /// without a store has none and gets an ephemeral driver.
     fn make_driver(
         &self,
         runtime_id: LogicalRuntimeId,
@@ -15905,6 +15950,7 @@ impl MeerkatMachine {
         quiescence: crate::session_quiescence::SessionQuiescenceCounter,
         initial_runtime_state: RuntimeState,
         durability_health: Option<DurabilityHealthHandle>,
+        registration_store: &RegistrationStore,
     ) -> Result<DriverEntry, RuntimeDriverError> {
         let control_projection = Arc::new(StdRwLock::new(
             crate::driver::ephemeral::RuntimeControlProjection {
@@ -15913,7 +15959,7 @@ impl MeerkatMachine {
                 pre_run_phase: None,
             },
         ));
-        match (&self.store, &self.blob_store) {
+        match (registration_store.handle(), &self.blob_store) {
             (Some(store), Some(blob_store)) => {
                 let durability_health =
                     durability_health.ok_or_else(|| RuntimeDriverError::Internal(
@@ -15970,10 +16016,13 @@ impl MeerkatMachine {
     /// and `ensure_session_with_executor()`'s cold path call this to create
     /// epoch-local state. If a durable store is available, attempts to load
     /// the persisted snapshot; otherwise creates fresh state with a new epoch.
+    /// `registration_store` is the handle the registration being built
+    /// writes through ([`Self::open_registration_store`]).
     async fn recover_or_create_ops_state(
         &self,
         session_id: &SessionId,
         runtime_id: &LogicalRuntimeId,
+        registration_store: &RegistrationStore,
     ) -> Result<
         (
             Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry>,
@@ -15982,7 +16031,7 @@ impl MeerkatMachine {
         ),
         RuntimeDriverError,
     > {
-        if let Some(ref store) = self.store {
+        if let Some(store) = registration_store.handle() {
             let (registry, epoch_id, cursor_state) = Self::fresh_ops_state();
             // The epoch is an owner witness embedded in durable input/outbox
             // records. Atomically initialize its empty authority image before
@@ -16251,8 +16300,14 @@ mod registration_use_tests;
 #[cfg(test)]
 mod quiescence_read_tests;
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod idle_pass_tests;
+
 #[cfg(test)]
 mod durability_gate_wait_tests;
+
+#[cfg(test)]
+mod reload_after_stop_tests;
 
 #[cfg(test)]
 mod commit_deadline_tests;
@@ -16263,8 +16318,17 @@ mod pending_resumed_run_read_tests;
 #[cfg(test)]
 mod lost_admission_ack_tests;
 
+#[cfg(test)]
+mod admission_write_not_begun_tests;
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod retained_run_fence_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod host_store_refused_scope_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod writer_generation_tests;
 
 #[cfg(all(test, feature = "live", feature = "test-support"))]
 mod live_bridge_original_work_tests;
@@ -16277,6 +16341,9 @@ impl Drop for MeerkatMachineShared {
     /// (an exported configured-attachment authority) may still observe one of
     /// its agent bindings as current.
     fn drop(&mut self) {
+        // The process's list of machines names this one no longer.
+        #[cfg(not(target_arch = "wasm32"))]
+        idle_pass::delist(self);
         for entry in self.sessions.get_mut().values() {
             entry.agent_binding.retire();
             entry.tool_surface_gate.retire();
@@ -16287,15 +16354,31 @@ impl Drop for MeerkatMachineShared {
     }
 }
 
-impl MeerkatMachineShared {
+impl MeerkatMachine {
     /// A fresh [`RuntimeSessionRegistrationUse`] stamp value: the next value
     /// of the machine-wide sequence.
+    ///
+    /// Every registration of a session takes its stamp here, a new one and
+    /// an adopted one alike, so this is also where a machine joins the
+    /// process's list for the idle pass (`idle_pass`): at its first
+    /// registration, when it first has a session to look at. Only that first
+    /// registration takes the list's lock, the one lock the machines of a
+    /// process share; every later one reads the machine's own word that it
+    /// is listed. A machine that was only built is not listed: it is still
+    /// its builder's alone, and the installation of a work authorization
+    /// host proves exactly that by taking the machine's shared state
+    /// exclusively, which a handle on a list would refuse. On wasm32, which
+    /// has no idle memory return, nothing is listed.
     fn next_registration_use(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        idle_pass::enlist(&self.shared);
         self.registration_use_sequence
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1
     }
+}
 
+impl MeerkatMachineShared {
     fn require_governed_execution_custody(&self) -> Result<(), RuntimeDriverError> {
         if self.store.is_none()
             || self
@@ -16390,3 +16473,6 @@ impl Drop for LiveChannelCloseInFlightGuard {
         self.registry.ended.notify_waiters();
     }
 }
+
+#[cfg(all(test, feature = "sqlite-store"))]
+mod supervisor_rotation_durable_recovery_tests;

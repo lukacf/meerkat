@@ -10,6 +10,19 @@ pub(crate) struct LocalFence {
     path: PathBuf,
 }
 
+/// Each reservation has its own open file description. A concurrent child
+/// launch can keep a copy of its descriptor until exec. Explicitly unlock
+/// when the bounded operation ends so that copy cannot prolong the lock.
+#[must_use]
+pub(super) struct Reservation(File);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        // If unlocking fails, closing the final descriptor still releases it.
+        let _ = self.0.unlock();
+    }
+}
+
 impl LocalFence {
     pub(crate) fn open(path: PathBuf) -> Result<Self, HostLifetimeError> {
         let parent = path
@@ -55,18 +68,18 @@ impl LocalFence {
         Ok(file)
     }
 
-    pub(crate) fn shared(&self) -> Result<File, HostLifetimeError> {
+    pub(super) fn shared(&self) -> Result<Reservation, HostLifetimeError> {
         let file = self.file()?;
         file.try_lock_shared()
             .map_err(|_| HostLifetimeError::Unavailable)?;
-        Ok(file)
+        Ok(Reservation(file))
     }
 
-    pub(crate) fn exclusive(&self) -> Result<File, HostLifetimeError> {
+    pub(super) fn exclusive(&self) -> Result<Reservation, HostLifetimeError> {
         let file = self.file()?;
         file.try_lock()
             .map_err(|_| HostLifetimeError::Unavailable)?;
-        Ok(file)
+        Ok(Reservation(file))
     }
 }
 
@@ -80,4 +93,29 @@ fn same_identity(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
     // The current Python/native adapter composes POSIX flock on inherited
     // local process authority. Other physical profiles need their own adapter.
     false
+}
+
+#[cfg(all(test, unix))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn incidental_descriptor_copies_do_not_extend_a_reservation() {
+    let directory = tempfile::tempdir().unwrap();
+    let fence = LocalFence::open(directory.path().join("deny.lock")).unwrap();
+    let first = fence.shared().unwrap();
+    let second = fence.shared().unwrap();
+    // Model a concurrent process launch retaining a copy until exec.
+    let reader_copy = first.0.try_clone().unwrap();
+    assert!(fence.exclusive().is_err());
+    drop(first);
+    assert!(
+        fence.exclusive().is_err(),
+        "the other reader still holds its own lock"
+    );
+    drop(second);
+    let writer = fence.exclusive().unwrap();
+    let writer_copy = writer.0.try_clone().unwrap();
+    assert!(fence.shared().is_err());
+    drop(writer);
+    let next = fence.shared().unwrap();
+    drop((reader_copy, writer_copy, next));
 }

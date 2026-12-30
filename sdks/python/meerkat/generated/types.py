@@ -2,7 +2,7 @@ from __future__ import annotations
 
 """Generated wire types for Meerkat SDK.
 
-Contract version: 0.9.21
+Contract version: 0.9.41
 """
 
 import sys
@@ -17,7 +17,7 @@ else:
 from .errors import MeerkatError
 
 
-CONTRACT_VERSION = "0.9.21"
+CONTRACT_VERSION = "0.9.41"
 
 
 Value = Any
@@ -57,6 +57,19 @@ class WireRunResult:
     schema_warnings: Optional[list[Any]] = None
     skill_diagnostics: Optional[dict] = None
     reasoning_effort: Optional[dict[str, Any]] = None
+
+
+@dataclass
+class WireSkillResolutionFailure:
+    """A skill a session's build asked for and left out."""
+    skill_key: Optional[dict[str, Any]] = None
+    reason: Optional[dict[str, Any]] = None
+
+
+@dataclass
+class WireRunAnswer(WireRunResult):
+    """Run result and, beside it, the skills the session's build left out."""
+    skill_resolution_failures: Optional[list[WireSkillResolutionFailure]] = None
 
 
 @dataclass
@@ -3530,6 +3543,7 @@ class MobSpawnParams:
     context: Optional[Any] = None
     inherited_tool_filter: Optional[WireToolFilter] = None
     initial_message: Optional[WireContentInput] = None
+    kickoff_notices: Optional[WireMobKickoffNotices] = None
     labels: Optional[dict[str, str]] = None
     launch_mode: Optional[WireMemberLaunchMode] = None
     model_override: Optional[str] = None
@@ -3558,6 +3572,7 @@ class MobSpawnSpecParams:
     backend: Optional[WireMobBackendKind] = None
     context: Optional[Any] = None
     initial_message: Optional[WireContentInput] = None
+    kickoff_notices: Optional[WireMobKickoffNotices] = None
     labels: Optional[dict[str, str]] = None
     model_override: Optional[str] = None
     placement: Optional[WireHostRef] = None
@@ -3668,6 +3683,7 @@ class WireMobToolConfig:
     mcp: Optional[list[str]] = None
     memory: Optional[bool] = None
     mob: Optional[bool] = None
+    placed_work_orders: Optional[bool] = None
     read_only: Optional[bool] = None
     schedule: Optional[bool] = None
     shell: Optional[bool] = None
@@ -4808,6 +4824,7 @@ advertising a provider this build's enum lacks must stay representable
     protocol_max: int
     protocol_min: int
     live_endpoint: Optional[str] = None
+    member_work_orders: Optional[bool] = None
     resolvable_providers: Optional[list[str]] = None
     tracked_input_cancel: Optional[bool] = None
 
@@ -5170,6 +5187,7 @@ class MobToolConfigInput:
     mcp: Optional[list[str]] = None
     memory: Optional[bool] = None
     mob: Optional[bool] = None
+    placed_work_orders: Optional[bool] = None
     read_only: Optional[bool] = None
     schedule: Optional[bool] = None
     shell: Optional[bool] = None
@@ -6004,6 +6022,7 @@ item members and, beside them, each target that is set."""
     owner: Optional[WorkItemOwner] = None
     snoozed_until: Optional[str] = None
     terminal_at: Optional[str] = None
+    wait_note: Optional[WorkWaitNote] = None
 
     @classmethod
     def from_wire(cls, value: Any) -> "WorkItemView":
@@ -6036,6 +6055,26 @@ item members and, beside them, each target that is set."""
             terminal_at=(_expect_wire_str(data['terminal_at'], 'WorkItemView.terminal_at') if data.get('terminal_at') is not None else None),
             title=_expect_wire_str(_require_wire_field(data, 'title', 'WorkItemView'), 'WorkItemView.title'),
             updated_at=_expect_wire_str(_require_wire_field(data, 'updated_at', 'WorkItemView'), 'WorkItemView.updated_at'),
+            wait_note=(WorkWaitNote.from_wire(data['wait_note']) if data.get('wait_note') is not None else None),
+        )
+
+
+@dataclass
+class WorkWaitNote:
+    """Operator instructions retained with an item. Neither field changes
+eligibility, proves progress or schedules an automatic wake."""
+    reason: str
+    resume_when: str
+
+    @classmethod
+    def from_wire(cls, value: Any) -> "WorkWaitNote":
+        """Fail-closed wire parser (K21): raises MeerkatError
+        (INVALID_RESPONSE) on missing or mistyped fields.
+        """
+        data = _expect_wire_object(value, 'WorkWaitNote')
+        return cls(
+            reason=_expect_wire_str(_require_wire_field(data, 'reason', 'WorkWaitNote'), 'WorkWaitNote.reason'),
+            resume_when=_expect_wire_str(_require_wire_field(data, 'resume_when', 'WorkWaitNote'), 'WorkWaitNote.resume_when'),
         )
 
 
@@ -6114,6 +6153,7 @@ decisions are cut down to what the other side of the exchange is told
     closure: Optional[dict[str, Any]] = None
     counterpart_order: Optional[str] = None
     decisions: Optional[list[dict[str, Any]]] = None
+    files_unavailable: Optional[bool] = None
     parent: Optional[dict[str, Any]] = None
     superseded_by: Optional[str] = None
     supersedes: Optional[str] = None
@@ -6130,11 +6170,49 @@ orders, newest first, each as that reader may have it."""
 
 
 @dataclass
+class WorkRegisterCitation:
+    """A point-in-time citation of the exact operator words. An instruction
+does not identify the original speaker. Neither the proposer nor the
+deciding party can be substituted for that person. This grants nothing."""
+    approval: WorkRuling
+    body_bytes: int
+    content_sha256: str
+    key: str
+    namespace: str
+    original_speaker: str
+    proposed_by: WorkActorRecord
+    revision: str
+    session_id: str
+    words: str
+
+
+@dataclass
+class WorkRegisterCiteParams:
+    """Check one specific ruling against its work, topic and operator slot.
+The host alone identifies the authenticated reader and source session."""
+    key: str
+    namespace: str
+    proposal_id: WorkProposalId
+    responsibility_id: WorkResponsibilityId
+    ruling_id: WorkRulingId
+    topic: WorkDecisionTopic
+    work_id: str
+
+
+@dataclass
 class WorkRegisterErrorData:
     """The `data` of a JSON-RPC error that refuses a register call: the
 refusal as a caller may see it, whose `code` is the stable error code
 string."""
     work_register_refusal: WireWorkRegisterRefusal
+
+
+@dataclass
+class WorkRegisterInputParams:
+    """A keyed input for the authenticated party the host has bound. Retry
+with the same key and input to recover the original receipt."""
+    input: WorkRegisterInput
+    input_key: WorkAdmissionKey
 
 
 @dataclass
@@ -6160,8 +6238,12 @@ and every superseded ruling with the one that replaced it."""
     reader_role: WorkRegisterRole
     responsibility: WorkResponsibility
     delegated: Optional[list[WorkDelegationRead]] = None
+    deleted: Optional[list[WorkRulingRead]] = None
+    lapsed: Optional[list[WorkRulingRead]] = None
     operative: Optional[list[WorkRulingRead]] = None
     proposals: Optional[list[WorkProposal]] = None
+    revoked: Optional[list[WorkRulingRead]] = None
+    spent: Optional[list[WorkRulingRead]] = None
     superseded: Optional[list[WorkRulingRead]] = None
 
 
@@ -6304,6 +6386,19 @@ a [`WorkActor`]."""
 
 
 @dataclass
+class WorkAdmission:
+    """The exact identity of one keyed admission: its key and the canonical digest
+of the complete scope-resolved creation request.
+
+[`crate::WorkGraphService::admission_identity`] computes it without touching
+the store, and a [`crate::WorkGraphAdmissionFence`] receives it so the host
+can bind its current authority to this exact admission. Holding it grants no
+creation, replay or namespace permission."""
+    key: WorkAdmissionKey
+    request_digest: str
+
+
+@dataclass
 class WorkDeciderBinding:
     """The authorized scoped decider of a responsibility."""
     at: str
@@ -6314,12 +6409,41 @@ class WorkDeciderBinding:
 
 
 @dataclass
+class WorkDecisionIdentity:
+    """A host's qualified decision maker. An identity identifies a person
+only. It grants neither a role nor access to a private original."""
+    principal: PrincipalRef
+
+
+@dataclass
+class WorkDecisionTerms:
+    """Host-owned, operative terms. The earliest deadline ends applicability.
+Ratification requires a fresh ruling with its own held grant."""
+    authority: WorkDecisionAuthority
+    duration: WorkDecisionDuration
+    subject: WorkDecisionSubject
+    expires_at: Optional[str] = None
+    review_at: Optional[str] = None
+
+
+@dataclass
 class WorkDecisionGrant:
     """The grant a decision right rests on, with its source. Only a host
 answer produces one ([`WorkDecisionGrantAnswer::Granted`]); no request
 carries it."""
     reference: WorkGrantRef
     source: WorkGrantSource
+
+
+@dataclass
+class WorkDecisionInterpretation:
+    """A participant's reading of a proposal. The answer records who supplied
+this interpretation. It confers no authority and decides nothing."""
+    certainty: WorkDecisionCertainty
+    context: str
+    duration: WorkDecisionDuration
+    quote: str
+    strength: WorkDecisionStrength
 
 
 @dataclass
@@ -6532,6 +6656,21 @@ class WorkProposalAnswer:
     by: WorkActorRecord
     role: WorkRegisterRole
     text: str
+    interpretation: Optional[WorkDecisionInterpretation] = None
+
+
+@dataclass
+class WorkRegisterReceipt:
+    """What a committed register input wrote."""
+    at: str
+    identity: WorkAdmission
+    responsibility_id: WorkResponsibilityId
+    responsibility_version: int
+    step: WorkRegisterStep
+    child_id: Optional[WorkResponsibilityId] = None
+    proposal_id: Optional[WorkProposalId] = None
+    ruling_id: Optional[WorkRulingId] = None
+    supersedes: Optional[WorkRulingId] = None
 
 
 @dataclass
@@ -6575,7 +6714,11 @@ class WorkRuling:
     state: WorkRulingState
     statement: str
     verdict: WorkVerdict
+    deletion: Optional[WorkRulingRevocation] = None
     exceptions: Optional[list[WorkRulingException]] = None
+    reason: Optional[str] = None
+    revocation: Optional[WorkRulingRevocation] = None
+    spend: Optional[WorkRulingSpend] = None
     superseded_by: Optional[WorkRulingId] = None
     supersedes: Optional[WorkRulingId] = None
 
@@ -6595,12 +6738,33 @@ class WorkRulingRead:
 
 
 @dataclass
+class WorkRulingRevocation:
+    """Revocation of a ruling, separate from the original decision."""
+    actor: WorkActorRecord
+    at: str
+    grant: WorkDecisionGrant
+    reason: str
+    responsibility_version: int
+
+
+@dataclass
+class WorkRulingSpend:
+    """The single recorded use of a one-time approval."""
+    action_id: str
+    actor: WorkActorRecord
+    at: str
+    grant: WorkDecisionGrant
+    responsibility_version: int
+
+
+@dataclass
 class WorkItemClaim:
     """Promoted inline object type WorkItemClaim."""
     claimed_at: str
     owner: WorkItemOwner
     expiry_observed_at: Optional[str] = None
     lease_expires_at: Optional[str] = None
+    claim_revision: Optional[int] = None
 
     @classmethod
     def from_wire(cls, value: Any) -> "WorkItemClaim":
@@ -6609,6 +6773,7 @@ class WorkItemClaim:
         """
         data = _expect_wire_object(value, 'WorkItemClaim')
         return cls(
+            claim_revision=(_expect_wire_int(data['claim_revision'], 'WorkItemClaim.claim_revision') if data.get('claim_revision') is not None else None),
             claimed_at=_expect_wire_str(_require_wire_field(data, 'claimed_at', 'WorkItemClaim'), 'WorkItemClaim.claimed_at'),
             expiry_observed_at=(_expect_wire_str(data['expiry_observed_at'], 'WorkItemClaim.expiry_observed_at') if data.get('expiry_observed_at') is not None else None),
             lease_expires_at=(_expect_wire_str(data['lease_expires_at'], 'WorkItemClaim.lease_expires_at') if data.get('lease_expires_at') is not None else None),
@@ -6696,6 +6861,7 @@ class BridgeCapabilities:
     hard_cancel_member: Optional[bool] = None
     interrupt_member: Optional[bool] = None
     mcp: Optional[bool] = None
+    member_work_orders: Optional[bool] = None
     memory_store: Optional[bool] = None
     observe_member: Optional[bool] = None
     resolvable_providers: Optional[list[Provider]] = None
@@ -9005,6 +9171,15 @@ WireMemberReloadRefusal = WireMemberReloadRefusalRepairBlocked | WireMemberReloa
 # Mob RPC helper wire type for WireMobRuntimeMode.
 WireMobRuntimeMode = Literal['autonomous_host', 'turn_driven']
 
+# Whether a spawned member's kickoff phases are told to its wired peers:
+# `kickoff_notices` of `mob/spawn` and of a `mob/spawn_many` spec.
+#
+# The host states it per spawn. It is recorded with the member, and the
+# member's respawn keeps it. The kickoff itself is the same for both
+# values: the first message runs once, also after a process death, and the
+# member's own status holds the phase.
+WireMobKickoffNotices = Literal['wired_peers', 'off']
+
 # Typed failure cause for one failed `mob/spawn_many` member row.
 MobSpawnManyFailureCause = Literal['profile_not_found', 'member_not_found', 'member_already_exists', 'not_externally_addressable', 'invalid_transition', 'wiring_error', 'bridge_command_rejected', 'member_restore_failed', 'kickoff_wait_timed_out', 'ready_wait_timed_out', 'definition_error', 'flow_not_found', 'flow_failed', 'run_not_found', 'run_canceled', 'flow_turn_timed_out', 'frame_depth_limit_exceeded', 'frame_atomic_persistence_unavailable', 'spec_revision_conflict', 'schema_validation', 'insufficient_targets', 'topology_violation', 'bridge_delivery_rejected', 'supervisor_escalation', 'unsupported_for_mode', 'missing_member_capability', 'reset_barrier', 'storage_error', 'session_error', 'comms_error', 'callback_pending', 'stale_fence_token', 'stale_event_cursor', 'work_not_found', 'internal']
 
@@ -10175,7 +10350,7 @@ WorkEvidenceKind = Literal['host_confirmation', 'principal_confirmation', 'super
 WorkExchangeId = str
 
 # WorkGraph RPC helper wire type for WorkGraphEventKind.
-WorkGraphEventKind = Literal['created', 'updated', 'readiness_observed', 'claimed', 'released', 'blocked', 'closed', 'linked', 'evidence_added', 'attention_created', 'attention_updated', 'execution_bound', 'execution_transitioned']
+WorkGraphEventKind = Literal['created', 'updated', 'readiness_observed', 'claimed', 'released', 'blocked', 'unblocked', 'closed', 'linked', 'evidence_added', 'attention_created', 'attention_updated', 'execution_bound', 'execution_transitioned']
 
 # A work order refusal as a caller may see it: `code` is the stable error
 # code string and the fields beside it are that refusal's own.
@@ -10478,7 +10653,17 @@ class WorkGrantSourcePrincipal(TypedDict, total=False):
     key: Required[WorkOwnerKey]
     kind: Required[Literal['principal']]
 
-WorkGrantSource = WorkGrantSourceHostDeclaration | WorkGrantSourcePrincipal
+class WorkGrantSourceHostDeclarationWithTerms(TypedDict, total=False):
+    kind: Required[Literal['host_declaration_with_terms']]
+    reference: Required[str]
+    terms: Required[WorkDecisionTerms]
+
+class WorkGrantSourcePrincipalWithTerms(TypedDict, total=False):
+    key: Required[WorkOwnerKey]
+    kind: Required[Literal['principal_with_terms']]
+    terms: Required[WorkDecisionTerms]
+
+WorkGrantSource = WorkGrantSourceHostDeclaration | WorkGrantSourcePrincipal | WorkGrantSourceHostDeclarationWithTerms | WorkGrantSourcePrincipalWithTerms
 
 # The two roles a responsible party can name a participant in.
 WorkParticipantRole = Literal['consulted', 'informed']
@@ -10489,14 +10674,41 @@ WorkProposalState = Literal['open', 'ruled']
 # How a party takes part in a responsibility.
 WorkRegisterRole = Literal['responsible', 'decider', 'consulted', 'informed']
 
+# The step a register input takes.
+WorkRegisterStep = Literal['open', 'delegate', 'name', 'bind_decider', 'propose', 'answer', 'rule', 'take_over', 'revoke', 'delete', 'spend']
+
+# Caller-owned key that makes one work item admission exact and durable.
+#
+# Within a realm and namespace the key admits at most one item. Repeating a
+# keyed create with the same request returns that item
+# ([`WorkAdmissionOutcome::Replayed`]); the same key with a different request
+# is a typed [`WorkAdmissionOutcome::Conflict`], never a silent duplicate or an
+# overwrite. The key is admission identity only: it grants no authority and is
+# not a display or provenance reference (use [`ExternalWorkRef`] for those).
+#
+# Unlike [`WorkItemId`], the value must already be canonical: surrounding
+# whitespace is rejected rather than trimmed, so two distinct caller strings
+# can never collapse onto one admission.
+WorkAdmissionKey = str
+
 # The state of a responsibility.
 WorkResponsibilityState = Literal['held']
 
 # The state of a ruling.
-WorkRulingState = Literal['operative', 'superseded']
+WorkRulingState = Literal['operative', 'superseded', 'revoked', 'spent', 'deleted']
 
 # What a ruling says to its proposal.
 WorkVerdict = Literal['approved', 'rejected']
+
+# How the participant understands the force of the quoted words.
+WorkDecisionStrength = Literal['preference', 'request', 'requirement', 'prohibition', 'permission', 'uncertain']
+
+# The participant's confidence in this interpretation.
+WorkDecisionCertainty = Literal['high', 'medium', 'low']
+
+# How long a decision applies. On an interpretation this is the
+# participant's reading only. A host grant must specify once or standing.
+WorkDecisionDuration = Literal['once', 'standing', 'unspecified']
 
 # One topic a decision can be about, as the host names it. Core
 # compares topics for equality and never reads a meaning from one.
@@ -10525,6 +10737,155 @@ WorkResponsibilityId = str
 # Identity of one ruling within its realm and namespace. Minted by the
 # service when the ruling commits.
 WorkRulingId = str
+
+# A lasting host identity within the register's realm and namespace.
+WorkDecisionSubjectId = str
+
+# An additional, stable subject within this responsibility's namespace.
+# Host IDs identify the enduring subject, never a session or seat token.
+class WorkDecisionSubjectAgent(TypedDict, total=False):
+    id: Required[WorkDecisionSubjectId]
+    kind: Required[Literal['agent']]
+
+class WorkDecisionSubjectProfile(TypedDict, total=False):
+    id: Required[WorkDecisionSubjectId]
+    kind: Required[Literal['profile']]
+
+class WorkDecisionSubjectMob(TypedDict, total=False):
+    id: Required[WorkDecisionSubjectId]
+    kind: Required[Literal['mob']]
+
+class WorkDecisionSubjectHousehold(TypedDict, total=False):
+    id: Required[WorkDecisionSubjectId]
+    kind: Required[Literal['household']]
+
+class WorkDecisionSubjectTopic(TypedDict, total=False):
+    id: Required[WorkDecisionTopic]
+    kind: Required[Literal['topic']]
+
+WorkDecisionSubject = WorkDecisionSubjectAgent | WorkDecisionSubjectProfile | WorkDecisionSubjectMob | WorkDecisionSubjectHousehold | WorkDecisionSubjectTopic
+
+# How the host establishes the decision maker's authority. A grant
+# issuer and a quoted speaker can both differ from the decision maker.
+class WorkDecisionAuthorityPerson(TypedDict, total=False):
+    identity: Required[WorkDecisionIdentity]
+    kind: Required[Literal['person']]
+
+class WorkDecisionAuthorityHostDeclaration(TypedDict, total=False):
+    kind: Required[Literal['host_declaration']]
+
+class WorkDecisionAuthorityDelegatedAgent(TypedDict, total=False):
+    grant_ends_at: Required[str]
+    kind: Required[Literal['delegated_agent']]
+
+class WorkDecisionAuthorityAgentConvention(TypedDict, total=False):
+    kind: Required[Literal['agent_convention']]
+
+class WorkDecisionAuthorityNonDecidingSource(TypedDict, total=False):
+    kind: Required[Literal['non_deciding_source']]
+
+WorkDecisionAuthority = WorkDecisionAuthorityPerson | WorkDecisionAuthorityHostDeclaration | WorkDecisionAuthorityDelegatedAgent | WorkDecisionAuthorityAgentConvention | WorkDecisionAuthorityNonDecidingSource
+
+# One input to the register.
+#
+# Every input but `open` names the responsibility or its work and the version
+# it was made on. A request names parties by designation; the commit pins
+# them from the host's answers.
+class WorkRegisterInputOpen(TypedDict, total=False):
+    step: Required[Literal['open']]
+    work_id: Required[str]
+
+class WorkRegisterInputDelegate(TypedDict, total=False):
+    child_work_id: Required[str]
+    expected_version: Required[int]
+    responsibility_id: Required[WorkResponsibilityId]
+    step: Required[Literal['delegate']]
+    to: Required[WorkOrderDesignation]
+
+class WorkRegisterInputName(TypedDict, total=False):
+    expected_version: Required[int]
+    participant: Required[WorkOrderDesignation]
+    responsibility_id: Required[WorkResponsibilityId]
+    role: Required[WorkParticipantRole]
+    step: Required[Literal['name']]
+
+class WorkRegisterInputBindDecider(TypedDict, total=False):
+    decider: Required[WorkOrderDesignation]
+    expected_version: Required[int]
+    responsibility_id: Required[WorkResponsibilityId]
+    scope: Required[WorkDecisionScope]
+    step: Required[Literal['bind_decider']]
+
+class WorkRegisterInputPropose(TypedDict, total=False):
+    affects: NotRequired[list[str]]
+    expected_version: Required[int]
+    question: Required[str]
+    responsibility_id: Required[WorkResponsibilityId]
+    scope: Required[WorkDecisionScope]
+    step: Required[Literal['propose']]
+
+class WorkRegisterInputAnswer(TypedDict, total=False):
+    expected_version: Required[int]
+    interpretation: NotRequired[Optional[WorkDecisionInterpretation]]
+    proposal_id: Required[WorkProposalId]
+    responsibility_id: Required[WorkResponsibilityId]
+    step: Required[Literal['answer']]
+    text: Required[str]
+
+class WorkRegisterInputRule(TypedDict, total=False):
+    exceptions: NotRequired[list[WorkRulingException]]
+    expected_version: Required[int]
+    proposal_id: Required[WorkProposalId]
+    reason: NotRequired[Optional[str]]
+    responsibility_id: Required[WorkResponsibilityId]
+    statement: Required[str]
+    step: Required[Literal['rule']]
+    supersedes: NotRequired[Optional[WorkRulingId]]
+    verdict: Required[WorkVerdict]
+
+class WorkRegisterInputTakeOver(TypedDict, total=False):
+    expected_version: Required[int]
+    step: Required[Literal['take_over']]
+    work_id: Required[str]
+
+class WorkRegisterInputRevoke(TypedDict, total=False):
+    expected_version: Required[int]
+    reason: Required[str]
+    responsibility_id: Required[WorkResponsibilityId]
+    ruling_id: Required[WorkRulingId]
+    step: Required[Literal['revoke']]
+
+class WorkRegisterInputDelete(TypedDict, total=False):
+    expected_version: Required[int]
+    reason: Required[str]
+    responsibility_id: Required[WorkResponsibilityId]
+    ruling_id: Required[WorkRulingId]
+    step: Required[Literal['delete']]
+
+class WorkRegisterInputSpend(TypedDict, total=False):
+    action_id: Required[str]
+    expected_version: Required[int]
+    responsibility_id: Required[WorkResponsibilityId]
+    ruling_id: Required[WorkRulingId]
+    step: Required[Literal['spend']]
+
+WorkRegisterInput = WorkRegisterInputOpen | WorkRegisterInputDelegate | WorkRegisterInputName | WorkRegisterInputBindDecider | WorkRegisterInputPropose | WorkRegisterInputAnswer | WorkRegisterInputRule | WorkRegisterInputTakeOver | WorkRegisterInputRevoke | WorkRegisterInputDelete | WorkRegisterInputSpend
+
+# Result of a keyed register input that was not refused.
+class WorkRegisterOutcomeCommitted(TypedDict, total=False):
+    outcome: Required[Literal['committed']]
+    receipt: Required[WorkRegisterReceipt]
+
+class WorkRegisterOutcomeReplayed(TypedDict, total=False):
+    outcome: Required[Literal['replayed']]
+    receipt: Required[WorkRegisterReceipt]
+
+class WorkRegisterOutcomeConflict(TypedDict, total=False):
+    input_key: Required[WorkAdmissionKey]
+    outcome: Required[Literal['conflict']]
+    step: Required[WorkRegisterStep]
+
+WorkRegisterOutcome = WorkRegisterOutcomeCommitted | WorkRegisterOutcomeReplayed | WorkRegisterOutcomeConflict
 
 # What a wait is waiting for.
 # A status word: the values listed are the ones this version knows, and a
@@ -12686,7 +13047,7 @@ def parse_work_edge_kind(value: Any) -> "WorkEdgeKind":
 
 def parse_work_graph_event_kind(value: Any) -> "WorkGraphEventKind":
     """Fail-closed wire parser for WorkGraphEventKind (K21)."""
-    return _expect_wire_enum(value, ('created', 'updated', 'readiness_observed', 'claimed', 'released', 'blocked', 'closed', 'linked', 'evidence_added', 'attention_created', 'attention_updated', 'execution_bound', 'execution_transitioned',), 'WorkGraphEventKind')
+    return _expect_wire_enum(value, ('created', 'updated', 'readiness_observed', 'claimed', 'released', 'blocked', 'unblocked', 'closed', 'linked', 'evidence_added', 'attention_created', 'attention_updated', 'execution_bound', 'execution_transitioned',), 'WorkGraphEventKind')
 
 
 def parse_attention_continuity_view(value: Any) -> "AttentionContinuityView":

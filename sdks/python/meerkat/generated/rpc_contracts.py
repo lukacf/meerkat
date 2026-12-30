@@ -331,6 +331,7 @@ from .types import (
     WireProvisionApiKeyResult,
     WireRealmConnectionSet,
     WireRealmList,
+    WireRunAnswer,
     WireRunResult,
     WireSessionHistory,
     WireSessionInfo,
@@ -348,6 +349,10 @@ from .types import (
     WorkOrderIdParams,
     WorkOrderRead,
     WorkOrdersResult,
+    WorkRegisterCitation,
+    WorkRegisterCiteParams,
+    WorkRegisterInputParams,
+    WorkRegisterOutcome,
     WorkRegisterReadParams,
     WorkRegisterReadback,
     WorkWaitStatusPage,
@@ -514,7 +519,7 @@ class RpcRequest(Protocol):
         method: Literal["session/create"],
         params: dict[str, Any],
         /,
-    ) -> Awaitable[WireRunResult | DeferredCreateResult]: ...
+    ) -> Awaitable[WireRunAnswer | DeferredCreateResult]: ...
 
     @overload
     def __call__(
@@ -658,7 +663,7 @@ class RpcRequest(Protocol):
         method: Literal["turn/start"],
         params: dict[str, Any],
         /,
-    ) -> Awaitable[WireRunResult]: ...
+    ) -> Awaitable[WireRunAnswer]: ...
 
     @overload
     def __call__(
@@ -2011,3 +2016,19 @@ class RpcRequest(Protocol):
         params: SessionGuidanceStatusParams,
         /,
     ) -> Awaitable[SessionGuidanceStatusResult]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["workgraph/register/cite"],
+        params: WorkRegisterCiteParams,
+        /,
+    ) -> Awaitable[WorkRegisterCitation]: ...
+
+    @overload
+    def __call__(
+        self,
+        method: Literal["workgraph/register/input"],
+        params: WorkRegisterInputParams,
+        /,
+    ) -> Awaitable[WorkRegisterOutcome]: ...

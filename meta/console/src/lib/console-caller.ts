@@ -71,16 +71,21 @@ export function subscribeConsoleCaller(
 /** What a failed console request says about the caller: the login ended
  * (a 401, a sign-in redirect, `unauthenticated` or `caller_not_current`),
  * or the gateway now serves another caller (`caller_changed`). A REST
- * refusal carries its kind at the top (`kind`, the body's `error`). */
-export function consoleCallerFailure(error: unknown): "sign_in" | "caller_changed" | null {
+ * refusal carries its kind at the top (`kind`, the body's `error`).
+ * `remote_reach_refused`: a gateway the host lists beside its own refuses
+ * this page while its access control is off; the fetch layer typed it from
+ * the answer, and no view of that gateway can be shown until it is on. */
+export function consoleCallerFailure(error: unknown): "sign_in" | "caller_changed" | "remote_reach_refused" | null {
   if (!error || typeof error !== "object") return null;
   const typed = error as {
     httpStatus?: unknown;
     transportFailure?: unknown;
+    remoteReachRefused?: unknown;
     kind?: unknown;
     rpcError?: { data?: { kind?: unknown } | null } | null;
     responseRpcError?: { data?: { kind?: unknown } | null } | null;
   };
+  if (typed.remoteReachRefused === true) return "remote_reach_refused";
   const kind = typed.rpcError?.data?.kind ?? typed.responseRpcError?.data?.kind ?? typed.kind;
   if (kind === "caller_changed") return "caller_changed";
   if (typed.httpStatus === 401 || typed.transportFailure === "sign_in_redirect"

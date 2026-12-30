@@ -1395,6 +1395,69 @@ async fn a_deferred_live_close_settlement_reads_deferred_until_it_is_settled() {
     assert_eq!(settled.live_opens_admitted, 1);
 }
 
+#[cfg(feature = "live")]
+#[tokio::test]
+async fn live_playback_owner_requires_current_lease_and_no_active_or_deferred_ownership() {
+    let machine = Arc::new(MeerkatMachine::ephemeral());
+    let (session_id, _comms) = registered_with_drain(&machine).await;
+    let lease = machine
+        .acquire_live_open_lifecycle_lease(&session_id)
+        .await
+        .expect("hold the open lease");
+    let channel = meerkat_live::LiveChannelId::new("playback-a");
+    let other = meerkat_live::LiveChannelId::new("playback-b");
+    let orphaned = || machine.live_playback_owner_is_orphaned(&lease, &channel);
+    let other_orphaned = || machine.live_playback_owner_is_orphaned(&lease, &other);
+    assert!(orphaned().await, "cold open after loss of the provider");
+
+    let replacement = MeerkatMachine::ephemeral();
+    let stale = || replacement.live_playback_owner_is_orphaned(&lease, &channel);
+    assert!(!stale().await, "a missing registration proves nothing");
+    replacement
+        .register_session(session_id.clone())
+        .await
+        .expect("register the same session id with another lifecycle gate");
+    assert!(!stale().await, "same id, different registration");
+
+    let custody = machine.begin_live_close_replay(&session_id, &channel).await;
+    assert!(!custody.is_recorded(), "no channel was ever bound");
+    assert!(!orphaned().await, "unrecorded replay still owns playback");
+    custody.finish().await;
+    assert!(orphaned().await);
+
+    assert!(resolve_live_open(&machine, &session_id, channel.as_str()).await);
+    assert!(!orphaned().await, "the original channel is active");
+    assert!(!other_orphaned().await, "active channel blocks repair");
+    machine
+        .__begin_live_close_replay_for_test(&session_id, channel.as_str())
+        .await
+        .expect("record replay without process custody");
+    record_live_close(&machine, &session_id, channel.as_str()).await;
+    assert!(!orphaned().await, "the unbound channel is replaying");
+    assert!(!other_orphaned().await, "replay covers the session");
+    machine
+        .__end_live_close_replay_for_test(
+            &session_id,
+            channel.as_str(),
+            dsl::LiveCloseReplayOutcome::Clean,
+        )
+        .await
+        .expect("end replay");
+    assert!(orphaned().await, "warm open after replay ended");
+
+    machine
+        .defer_live_close_settlement(&session_id, &channel)
+        .await
+        .expect("record the outstanding settlement");
+    assert!(!orphaned().await, "the settlement still owns this target");
+    assert!(other_orphaned().await, "deferral is channel-specific");
+    machine
+        .resolve_live_close_settlement(&session_id, &channel)
+        .await
+        .expect("resolve settlement");
+    assert!(orphaned().await);
+}
+
 /// The same two facts through the shipped methods and a live host (no
 /// provider): the admission, the close result, the deferral and the
 /// settlement.
@@ -1412,6 +1475,25 @@ async fn the_shipped_live_open_close_and_settlement_methods_show_in_the_read() {
         auth_binding: None,
     };
     let channel_id = meerkat_live::LiveChannelId::new("live-quiescence-read");
+
+    // A caller cannot reserve a future channel by announcing a close
+    // settlement before the first admission. The same id must still open.
+    let before = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(matches!(
+        machine
+            .defer_live_close_settlement(&session_id, &channel_id)
+            .await,
+        Err(crate::RuntimeDriverError::ValidationFailed { .. })
+    ));
+    let refused = registered(machine.session_quiescence(&session_id, &comms));
+    assert!(!refused.live_close_settlement_deferred, "{refused:#?}");
+    assert_eq!(before.live_opens_admitted, refused.live_opens_admitted);
+    assert!(
+        machine
+            .live_close_settlement_deferred_channels(&session_id)
+            .await
+            .is_empty()
+    );
 
     let open_authority = machine
         .resolve_live_open_admission(&session_id, &channel_id, &identity)
@@ -1595,13 +1677,25 @@ async fn the_counter_moves_at_r4_the_restore_after_a_claim_that_grants_no_regist
 }
 
 /// R5 (session_management.rs `normalize_missing_live_session_materialization`):
-/// a normalization that fails restores the state it started from. The
-/// normalization checks the session's shape under the map, lets the map go
-/// and waits for the driver; the row holds the driver across that wait and
-/// starts a run meanwhile, so the normalization's second look at the shape,
-/// under its own hold of the authority, refuses and restores.
+/// normalization first checks the actor claim and the session under the
+/// map, then drops the map to wait for the driver. Either can change.
 #[tokio::test]
 async fn the_counter_moves_at_r5_the_restore_after_a_failed_missing_live_normalization() {
+    check_missing_live_restore(WhileWaiting::StartRun).await;
+}
+
+#[tokio::test]
+async fn a_withdrawn_materialization_claim_cannot_reset_an_idle_session_at_r5() {
+    check_missing_live_restore(WhileWaiting::WithdrawClaim).await;
+}
+
+#[derive(Clone, Copy)]
+enum WhileWaiting {
+    StartRun,
+    WithdrawClaim,
+}
+
+async fn check_missing_live_restore(change: WhileWaiting) {
     let machine = Arc::new(MeerkatMachine::ephemeral());
     let (session_id, _comms) = registered_with_drain(&machine).await;
     let parts = entry_parts(&machine, &session_id).await;
@@ -1614,13 +1708,15 @@ async fn the_counter_moves_at_r5_the_restore_after_a_failed_missing_live_normali
         )
     };
     // The caller of the normalization owns the entry's prepared claim.
-    let claim_id = uuid::Uuid::from_u128(0x5e55_10e5);
+    let claim_id = crate::ActorClaimId(uuid::Uuid::from_u128(0x5e55_10e5));
     {
         let mut claim = claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        claim.current = Some(claim_id);
-        claim.phase = crate::RuntimeActorMaterializationClaimPhase::Prepared;
+        let binding = claim
+            .bind(Some(claim_id), false, false)
+            .expect("the slot accepts preparation on the unattached session");
+        assert_eq!(binding.claim_id(), Some(claim_id));
     }
     let mutation_guard = machine
         .lock_current_durability_ready_session_mutation_gate(&session_id)
@@ -1628,33 +1724,41 @@ async fn the_counter_moves_at_r5_the_restore_after_a_failed_missing_live_normali
         .expect("the session's mutation gate");
 
     let mut driver = parts.driver.lock().await;
-    let normalization = tokio::spawn({
-        let machine = Arc::clone(&machine);
-        let session_id = session_id.clone();
-        async move {
-            machine
-                .normalize_missing_live_session_materialization(
-                    &session_id,
-                    &epoch,
-                    claim_id,
-                    &claim_state,
-                    &mutation_guard,
-                )
-                .await
-        }
-    });
-    // Let the normalization pass its first check (the idle shape, under the
-    // map) and reach its wait for the driver this row holds.
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    // No yield between observing the unlocked map and polling through to
+    // the held driver. This places the change after the first admission.
+    assert!(machine.sessions.try_write().is_ok());
+    let mut normalization = std::pin::pin!(tokio::task::unconstrained(
+        machine.normalize_missing_live_session_materialization(
+            &session_id,
+            &epoch,
+            claim_id,
+            &claim_state,
+            &mutation_guard,
+        )
+    ));
     assert!(
-        !normalization.is_finished(),
-        "the normalization waits for the driver"
+        std::future::Future::poll(
+            normalization.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        )
+        .is_pending()
     );
-    let begun = super::driver::machine_begin_run(&mut driver, RunId::new())
-        .expect("the idle session starts a run");
-    assert!(matches!(begun, super::driver::BeginRunOutcome::Started));
+    assert!(machine.sessions.try_write().is_ok());
+    match change {
+        WhileWaiting::StartRun => {
+            let begun = super::driver::machine_begin_run(&mut driver, RunId::new())
+                .expect("the idle session starts a run");
+            assert!(matches!(begun, super::driver::BeginRunOutcome::Started));
+        }
+        WhileWaiting::WithdrawClaim => {
+            assert!(
+                claim_state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .abort(claim_id)
+            );
+        }
+    }
     let state_before = parts
         .authority
         .lock()
@@ -1666,17 +1770,22 @@ async fn the_counter_moves_at_r5_the_restore_after_a_failed_missing_live_normali
 
     let normalized = tokio::time::timeout(ROW_BOUND, normalization)
         .await
-        .expect("the normalization answers")
-        .expect("the normalization task ends");
-    assert!(
-        matches!(
-            normalized,
-            Err(RuntimeDriverError::NotReady {
-                state: RuntimeState::Running
-            })
+        .expect("the normalization answers");
+    match change {
+        WhileWaiting::StartRun => assert!(
+            matches!(
+                normalized,
+                Err(RuntimeDriverError::NotReady {
+                    state: RuntimeState::Running
+                })
+            ),
+            "the second session check refuses a running session: {normalized:?}"
         ),
-        "the second look at the shape refuses a running session: {normalized:?}"
-    );
+        WhileWaiting::WithdrawClaim => assert!(
+            matches!(normalized, Err(RuntimeDriverError::StaleAuthority { .. })),
+            "the second slot check refuses a withdrawn claim: {normalized:?}"
+        ),
+    }
     assert_eq!(
         parts.counter.load(),
         before + 1,

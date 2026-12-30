@@ -679,6 +679,16 @@ fn millis_to_datetime(ms: u64) -> Option<DateTime<Utc>> {
     DateTime::from_timestamp_millis(i64::try_from(ms).ok()?)
 }
 
+/// The first instant at which an observation counts `deadline_at` as
+/// passed: the deadline in the machine's milliseconds, rounded up
+/// ([`deadline_to_millis`]). An observation counts in whole milliseconds,
+/// rounded down, so one before this instant never reads the wait as due and
+/// one at or after it always does. `None` for a time no wait holds as its
+/// deadline (one before the Unix epoch).
+pub(crate) fn deadline_due_at(deadline_at: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    deadline_to_millis(deadline_at).and_then(millis_to_datetime)
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {

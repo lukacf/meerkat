@@ -1940,6 +1940,16 @@ class InstalledConsoleBoundaryTests(unittest.TestCase):
         self.assertEqual(v.original_catalog_history(with_notice, request, operation, 0,
             allow_controller_recovery=True), len(with_notice) - 1)
         boundaries.append(with_notice)
+        # A Core that states the change once sends the first line alone.
+        stated_once = {"role": "user", "content": notice["content"].split("\n")[0]}
+        with_stated_once = boundaries[1][:-1] + [stated_once, rows[-1]]
+        self.assertEqual(v.original_catalog_history(with_stated_once, request, operation, 0,
+            allow_controller_recovery=True), len(with_stated_once) - 1)
+        self.assertEqual(v.original_tool_notice(stated_once["content"], operation), "boundary")
+        self.assertEqual(v.original_tool_notice(notice["content"], operation), "boundary")
+        self.assertIsNone(v.original_tool_notice(
+            stated_once["content"] + "\nTool configuration changed: boundary_applied("
+            "base_changed=false,visible_changed=true,revision=1)", operation))
         with self.assertRaises(AssertionError):
             v.original_catalog_history(rows, request, operation, 0)
         state = self.controller_reprepare_state()

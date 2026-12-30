@@ -10,6 +10,7 @@ import asyncio
 from contextvars import ContextVar
 import os
 import signal
+import sys
 import threading
 import time
 
@@ -19,6 +20,31 @@ owned_job_deadline = ContextVar("owned_job_deadline", default=None)
 EXIT_OBSERVATION_TIMEOUT = 1
 _owned_worker_entry = False
 _owner_loss_bound = None
+
+
+_worker_import_roots = ()
+
+
+def select_worker_import_roots(root):
+    """Carry a verified download's private libraries into Forge's Python workers."""
+    global _worker_import_roots
+    roots = (str(root), str(root / "python"))
+    if _worker_import_roots and _worker_import_roots != roots:
+        raise RuntimeError("Forge already selected a different Python library tree.")
+    _worker_import_roots = roots
+
+
+def worker_command(option, entry, *args):
+    """Only for the host's own -m modules and fixed -c entry points."""
+    if not _worker_import_roots:
+        return [sys.executable, option, entry, *args]
+    prefix = f"import sys; sys.path.extend({_worker_import_roots!r}); "
+    if option == "-m":
+        prefix += "import runpy; runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)"
+        return [sys.executable, "-I", "-B", "-S", "-c", prefix, entry, *args]
+    if option == "-c":
+        return [sys.executable, "-I", "-B", "-S", "-c", prefix + entry, *args]
+    raise ValueError("Unknown Forge worker entry point.")
 
 
 def serve_as_owned_worker():

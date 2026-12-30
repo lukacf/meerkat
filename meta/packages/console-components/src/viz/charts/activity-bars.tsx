@@ -3,11 +3,12 @@ import { useState, type KeyboardEvent, type PointerEvent } from "react";
 import { ChartTooltip } from "../../panel-kit/chart-tooltip";
 import { cx } from "../../panel-kit/cx";
 import { createTimeScale, formatTimeTick, placeAxisLabel, placeTickLabels } from "./time-axis";
+import { useChartWidth } from "./use-chart-width";
 
 const HOUR = 3_600_000;
 
 /**
- * A day of activity (spec A3.8): 24 or 48 bins ending now, bars in
+ * A day of activity or a multi-day forecast (spec A3.8). Bars in
  * `--_cc-viz-mid` on a 1 px grid baseline, mono hour ticks (00 06 12 18 on
  * the local clock) and "now" at the right edge; the current bin takes the
  * accent when `live`, a zero bin is a 1 px faint tick. Drawer and tile
@@ -17,12 +18,13 @@ export function ActivityBars({
   values,
   end,
   span = 24 * HOUR,
-  width = 300,
+  width: requestedWidth = 300,
   height = 44,
   live,
   label,
   ticks = true,
   unit = "events",
+  upcoming = false,
   className,
   testId,
 }: {
@@ -32,7 +34,8 @@ export function ActivityBars({
   end?: number;
   /** The whole window in ms (24 h by default). */
   span?: number;
-  width?: number;
+  /** Fit the containing section, including the axis and tooltip positions. */
+  width?: number | "auto";
   height?: number;
   live?: boolean;
   /** The numbers in words ("46 turns in the last 24 hours, most at 14:00"). */
@@ -40,15 +43,21 @@ export function ActivityBars({
   ticks?: boolean;
   /** The word after a count in the tooltip ("12 turns"). */
   unit?: string;
+  /** A forecast starts now and keyboard navigation starts at the left. */
+  upcoming?: boolean;
   className?: string;
   testId?: string;
 }) {
+  const [root, measured] = useChartWidth<HTMLSpanElement>(300, requestedWidth === "auto");
+  const width = requestedWidth === "auto" ? measured : requestedWidth;
   const [hover, setHover] = useState<number | null>(null);
   const n = values.length;
   const stop = end ?? Date.now();
   const start = stop - span;
   // "now" names the right end only when the window ends now (within a bin).
-  const endsNow = end === undefined || Math.abs(Date.now() - stop) <= span / Math.max(1, n);
+  const endsNow = !upcoming && (end === undefined || Math.abs(Date.now() - stop) <= span / Math.max(1, n));
+  const multiDay = span > 48 * HOUR;
+  const initial = upcoming ? 0 : n - 1;
   const tickH = ticks ? 12 : 0;
   const plotH = Math.max(4, height - tickH - 1);
   const baseline = plotH + 0.5;
@@ -58,10 +67,10 @@ export function ActivityBars({
   const scale = createTimeScale({ start, end: stop, range: [0, width] });
   // Hour labels centre on their ticks, slide inside at the edges and keep
   // clear of the "now" label (the same tick-label pass as DotStrip).
-  const nowLabel = ticks && endsNow ? placeAxisLabel(width, "now", width) : null;
-  const hourTicks = ticks
+  const nowLabel = ticks && (endsNow || upcoming) ? placeAxisLabel(upcoming ? 0 : width, "now", width) : null;
+  const axis = ticks
     ? placeTickLabels(
-        scale.ticks({ step: 6 * HOUR, format: "hour" }).filter((tick) => tick.x >= 0 && tick.x <= width),
+        scale.ticks(multiDay ? { step: 24 * HOUR, format: "day" } : { step: 6 * HOUR, format: "hour" }).filter((tick) => tick.x >= 0 && tick.x <= width),
         width,
         { avoid: nowLabel ? [nowLabel] : [] },
       )
@@ -75,29 +84,39 @@ export function ActivityBars({
   const onKeyDown = (event: KeyboardEvent<SVGSVGElement>) => {
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key) || n === 0) return;
     event.preventDefault();
-    const current = hover ?? n - 1;
+    const current = hover ?? initial;
     setHover(event.key === "Home" ? 0 : event.key === "End" ? n - 1 : event.key === "ArrowLeft" ? Math.max(0, current - 1) : Math.min(n - 1, current + 1));
   };
-  const tip = hover !== null && hover < n
-    ? `${values[hover] ?? 0} ${unit} · ${formatTimeTick(binStart(hover), "clock")}-${formatTimeTick(binStart(hover + 1), "clock")}`
-    : null;
+  function rangeTip(index: number) {
+    const from = binStart(index);
+    const to = binStart(index + 1);
+    const day = multiDay ? formatTimeTick(from, "day") : "";
+    const endDay = multiDay ? formatTimeTick(to, "day") : "";
+    const name = values[index] === 1 && ["events", "turns", "messages", "runs"].includes(unit) ? unit.slice(0, -1) : unit;
+    return `${(values[index] ?? 0).toLocaleString()} ${name} · ${day && day + " "}${formatTimeTick(from, "clock")}–`
+      + `${endDay === day ? "" : endDay + " "}${formatTimeTick(to, "clock")}`;
+  }
+  const tip = hover !== null && hover < n ? rangeTip(hover) : null;
   return (
-    <span className={cx("cc-activity", className)} data-testid={testId} style={{ width, height }}>
+    <span ref={root} className={cx("cc-activity", className)} data-testid={testId} style={{ width: requestedWidth === "auto" ? "100%" : width, height }}>
       <svg
         className="cc-activity__svg"
         width={width}
         height={height}
-        style={{ width, height }}
+        style={{ width, height, maxWidth: "100%" }}
         viewBox={`0 0 ${width} ${height}`}
         role="img"
-        aria-label={label}
+        aria-label={tip ? `${label}. ${tip}` : label}
         tabIndex={n > 0 ? 0 : undefined}
         onPointerMove={(event: PointerEvent<SVGSVGElement>) => n > 0 && setHover(pick(event.clientX, event.currentTarget))}
         onPointerLeave={() => setHover(null)}
-        onFocus={() => setHover((current) => current ?? (n > 0 ? n - 1 : null))}
+        onFocus={() => setHover((current) => current ?? (n > 0 ? initial : null))}
         onBlur={() => setHover(null)}
         onKeyDown={onKeyDown}
       >
+        {tip !== null && hover !== null && !values[hover] ? (
+          <rect className="cc-activity__zero" x={hover * (barW + gap)} width={barW} height={plotH} opacity={0.45} />
+        ) : null}
         <line className="cc-activity__base" x1={0} x2={width} y1={baseline} y2={baseline} />
         {values.map((raw, index) => {
           const value = Number.isFinite(raw) ? Math.max(0, raw) : 0;
@@ -107,7 +126,7 @@ export function ActivityBars({
           return (
             <rect
               key={index}
-              className={cx("cc-activity__bar", live && index === n - 1 && "is-live", hover === index && "is-hover")}
+              className={cx("cc-activity__bar", live && index === initial && "is-live", hover === index && "is-hover")}
               x={x}
               y={plotH - h}
               width={barW}
@@ -116,7 +135,7 @@ export function ActivityBars({
             />
           );
         })}
-        {hourTicks.map((tick) => (
+        {axis.map((tick) => (
           <text key={tick.t} className="cc-viz-tick" x={tick.labelX} y={height - 1} textAnchor="middle">
             {tick.label}
           </text>

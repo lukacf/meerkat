@@ -141,6 +141,17 @@ export function normalizePendingApproval(value: unknown): PendingApproval | null
   };
 }
 
+/** The pending queue soonest deadline first; requests without a deadline
+ * after them, oldest first. */
+export function approvalsByDeadline(requests: readonly PendingApproval[]): PendingApproval[] {
+  return [...requests].sort((a, b) => {
+    const ad = a.deadlineAtMs ?? Infinity;
+    const bd = b.deadlineAtMs ?? Infinity;
+    if (ad !== bd) return ad - bd;
+    return (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0);
+  });
+}
+
 /** Actor names and human labels are not a conversation-correlation authority. */
 export function approvalMatchesConversation(
   request: PendingApproval,
@@ -338,7 +349,9 @@ export function createPendingApprovalResource(input: {
         }
       } finally {
         activeRead = undefined;
-        if (invalidated && !disposed && !denied) { invalidated = false; void refresh(false); }
+        // A refresh that joined this poll also requested the next read.
+        // Its caller should stay busy until that read has settled.
+        if (invalidated && !disposed && !denied) { invalidated = false; await refresh(false); }
       }
     })();
     return activeRead;

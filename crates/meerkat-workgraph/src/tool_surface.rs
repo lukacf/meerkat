@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::register_service::WorkRegisterService;
 use crate::tools::{
-    LinkScope, MutationAnswer, WorkGraphToolRefusal, WorkOrderToolContract, WorkOrderToolError,
+    LinkScope, MutationAnswer, WorkGraphToolRefusal, WorkOrderToolContract,
     WorkRegisterToolContract, WorkRegisterToolError, all_workgraph_tool_definitions,
     answer_workgraph_tools_call, handle_work_order_tools_call, handle_work_register_tools_call,
     refusal_text_for_caller, say_of_the_caller, work_order_tools_list, work_register_tools_list,
@@ -197,9 +197,8 @@ pub struct WorkGraphToolSurface {
     /// The same tools without the wait, offered while no host has a timer
     /// installed for the service's store.
     tool_defs_without_wait: Arc<[Arc<ToolDef>]>,
-    /// The same tools without any hosted tool, offered over a store that
-    /// keeps no waits a host can serve.
-    tool_defs_without_hosted: Arc<[Arc<ToolDef>]>,
+    /// The same tools without either wait tool, for stores that keep no waits.
+    tool_defs_without_wait_tools: Arc<[Arc<ToolDef>]>,
     attention_projection: Option<AttentionContextProjection>,
     /// Whether this surface offers the work order tools. Set only by
     /// [`Self::with_order_tools`]; a surface without it neither lists nor
@@ -209,6 +208,10 @@ pub struct WorkGraphToolSurface {
     /// tools. Set only by [`Self::with_register_tools`]; a surface without
     /// it neither lists nor dispatches one.
     register: Option<WorkRegisterService>,
+    /// The caller of every call this surface dispatches for a session, where
+    /// the host stated it. Set only by [`Self::with_caller`]; a surface
+    /// without it asks the service's resolver for each such call.
+    caller: Option<crate::WorkOwnerKey>,
 }
 
 impl WorkGraphToolSurface {
@@ -217,11 +220,12 @@ impl WorkGraphToolSurface {
         Self {
             service,
             tool_defs_without_wait: without_wait(&tool_defs),
-            tool_defs_without_hosted: without_hosted(&tool_defs),
+            tool_defs_without_wait_tools: without_wait_tools(&tool_defs),
             tool_defs,
             attention_projection: None,
             order_tools: false,
             register: None,
+            caller: None,
         }
     }
 
@@ -234,12 +238,39 @@ impl WorkGraphToolSurface {
         Self {
             service,
             tool_defs_without_wait: without_wait(&tool_defs),
-            tool_defs_without_hosted: without_hosted(&tool_defs),
+            tool_defs_without_wait_tools: without_wait_tools(&tool_defs),
             tool_defs,
             attention_projection: Some(projection),
             order_tools: false,
             register: None,
+            caller: None,
         }
+    }
+
+    /// The same surface with `caller` stated as the caller of every call it
+    /// dispatches for a session.
+    ///
+    /// Host code only: a host calls this where the surface is one agent's
+    /// own and the host built it knowing who that agent is, as a mob does
+    /// for each member it seats. `caller` is the host's own fact, never a
+    /// value read from a request or a session. A call dispatched in a
+    /// session is then bound to `caller`
+    /// ([`WorkGraphService::for_caller_in_session`]) and nothing is asked of
+    /// the service's resolver
+    /// ([`WorkGraphService::with_attention_realm_resolver`]), so the call
+    /// does not wait on a read of the session it is dispatched in. A surface
+    /// without a stated caller asks the resolver for each such call
+    /// ([`WorkGraphService::for_session_caller`]).
+    ///
+    /// Which calls are bound to a caller is the same with and without it: a
+    /// call whose answer depends on its caller, and every call once the
+    /// host said anything about audiences on the surface's service. A
+    /// dispatch with no session acts for no caller. Stated again, the later
+    /// caller is the one that holds.
+    #[must_use]
+    pub fn with_caller(mut self, caller: crate::WorkOwnerKey) -> Self {
+        self.caller = Some(caller);
+        self
     }
 
     /// The same surface with the work order tools (`workgraph_order_*`)
@@ -276,7 +307,7 @@ impl WorkGraphToolSurface {
     }
 
     /// Add `tools` after the tools this surface has, in every list it offers
-    /// from: the whole list and the two that leave hosted tools out. The
+    /// from: the whole list and the two that leave wait tools out. The
     /// order and register tools are served whether or not a host serves the
     /// store's waits, so each of the three lists holds them.
     fn add_tool_defs(&mut self, tools: Vec<Value>) {
@@ -289,7 +320,7 @@ impl WorkGraphToolSurface {
             .collect::<Vec<_>>()
             .into();
         self.tool_defs_without_wait = without_wait(&self.tool_defs);
-        self.tool_defs_without_hosted = without_hosted(&self.tool_defs);
+        self.tool_defs_without_wait_tools = without_wait_tools(&self.tool_defs);
     }
 
     /// Whether this surface offers the work order tools.
@@ -313,9 +344,9 @@ impl WorkGraphToolSurface {
     /// A refusal goes out as the service gave it, with its typed form
     /// beside the text.
     ///
-    /// Nothing of the register is built or read here: this adds ten static
-    /// tool definitions and keeps the service, which is reached only when
-    /// a register tool is called. Asked again, the tools stay listed once
+    /// This adds deferred catalog entries and keeps the service, which
+    /// reads the register only when a register tool is called.
+    /// Asked again, the tools stay listed once
     /// and the later service is the one that answers.
     ///
     /// The register tools follow the item tools' family rule and add
@@ -352,7 +383,7 @@ impl WorkGraphToolSurface {
     /// which of the lists is offered is read from the store's timer slot
     /// each time the list is asked for: every tool while a host has a timer
     /// installed, every tool but the wait while the store keeps waits and
-    /// no timer is installed (the status read stays), and no hosted tool
+    /// no timer is installed (the status read stays), and neither wait tool
     /// over a store that keeps no waits.
     fn offered_tool_defs(&self) -> &Arc<[Arc<ToolDef>]> {
         if WorkGraphHostedToolContract::Wait.is_offered(&self.service) {
@@ -360,7 +391,7 @@ impl WorkGraphToolSurface {
         } else if WorkGraphHostedToolContract::WaitStatus.is_offered(&self.service) {
             &self.tool_defs_without_wait
         } else {
-            &self.tool_defs_without_hosted
+            &self.tool_defs_without_wait_tools
         }
     }
 
@@ -445,7 +476,8 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
                 if matches!(
                     tool.name.as_str(),
                     "workgraph_attention_reassign" | "workgraph_policy_escalate"
-                ) {
+                ) || WorkRegisterToolContract::from_name(tool.name.as_str()).is_some()
+                {
                     ToolCatalogEntry::session_deferred(
                         Arc::clone(tool),
                         true,
@@ -538,19 +570,28 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
         // no session only: a bound caller takes nothing of it, so a
         // session's reads are answered from its bound copy as its writes
         // are, and one session is never judged by two grants.
+        //
+        // Where the host built this surface for one agent and stated its
+        // caller, that is the caller of every such call: nothing is asked
+        // of the resolver, so the call does not wait on a read of the
+        // session it is dispatched in.
         let bound;
         let service = match context.origin_session_id() {
             Some(session_id)
                 if call_depends_on_caller(call.name, &args)
                     || self.service.audiences_are_judged_per_caller() =>
             {
-                bound = self
-                    .service
-                    .for_session_caller(session_id)
-                    .await
-                    .map_err(|error| ToolError::ExecutionFailed {
-                        message: error.to_string(),
-                    })?;
+                bound = match self.caller.as_ref() {
+                    Some(caller) => {
+                        self.service
+                            .for_caller_in_session(caller.clone(), session_id)
+                            .await
+                    }
+                    None => self.service.for_session_caller(session_id).await,
+                }
+                .map_err(|error| ToolError::ExecutionFailed {
+                    message: error.to_string(),
+                })?;
                 &bound
             }
             _ => &self.service,
@@ -621,7 +662,9 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             say_of_the_caller(service, &mut result);
             return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
         }
-        if self.order_tools && WorkOrderToolContract::from_name(call.name).is_some() {
+        if self.order_tools
+            && let Some(tool) = WorkOrderToolContract::from_name(call.name)
+        {
             // The order service decides, as the actor the host bound on
             // this surface's service. A refusal goes out as the service
             // gave it. A step is written through the view of the caller
@@ -629,7 +672,7 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             // ledger it appends name that caller, as a plain write's do.
             let result = handle_work_order_tools_call(service, call.name, &args)
                 .await
-                .map_err(WorkOrderToolError::into_tool_error)?;
+                .map_err(|error| error.for_tool(tool, &args))?;
             return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
         }
         if let Some(register) = &self.register
@@ -763,11 +806,16 @@ fn without_wait(tool_defs: &Arc<[Arc<ToolDef>]>) -> Arc<[Arc<ToolDef>]> {
         .into()
 }
 
-/// `tool_defs` without any hosted tool, sharing every other definition.
-fn without_hosted(tool_defs: &Arc<[Arc<ToolDef>]>) -> Arc<[Arc<ToolDef>]> {
+/// Stores without waits still offer the hosted item writes.
+fn without_wait_tools(tool_defs: &Arc<[Arc<ToolDef>]>) -> Arc<[Arc<ToolDef>]> {
     tool_defs
         .iter()
-        .filter(|tool| WorkGraphHostedToolContract::from_name(tool.name.as_str()).is_none())
+        .filter(|tool| {
+            !matches!(
+                WorkGraphHostedToolContract::from_name(tool.name.as_str()),
+                Some(WorkGraphHostedToolContract::Wait | WorkGraphHostedToolContract::WaitStatus)
+            )
+        })
         .cloned()
         .collect::<Vec<_>>()
         .into()
@@ -834,6 +882,7 @@ fn allowed_tools_for_projection(projection: &AttentionContextProjection) -> BTre
     }
     if authority.can_block {
         allowed.insert("workgraph_block");
+        allowed.insert("workgraph_unblock");
     }
     if authority.can_create {
         allowed.insert("workgraph_create");
@@ -885,6 +934,7 @@ fn validate_attention_scoped_call(
             | "workgraph_update"
             | "workgraph_policy_escalate"
             | "workgraph_block"
+            | "workgraph_unblock"
             | "workgraph_close"
             | "workgraph_add_evidence"
     ) {
@@ -1132,7 +1182,7 @@ mod tests {
             );
         }
 
-        // Pursue: get + release + update + block + add_evidence, plus close iff
+        // Pursue: get + release + update + block/unblock + add_evidence, plus close iff
         // close-if-policy-allows was delegated.
         assert_eq!(
             allow_set_for(Pursue, AddEvidence).await,
@@ -1142,6 +1192,7 @@ mod tests {
                 "workgraph_update",
                 "workgraph_policy_escalate",
                 "workgraph_block",
+                "workgraph_unblock",
                 "workgraph_add_evidence",
             ]),
             "Pursue without close authority"
@@ -1154,6 +1205,7 @@ mod tests {
                 "workgraph_update",
                 "workgraph_policy_escalate",
                 "workgraph_block",
+                "workgraph_unblock",
                 "workgraph_add_evidence",
                 "workgraph_close",
             ]),
@@ -1284,6 +1336,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn register_tools_are_deferred_with_workgraph_provenance_only_when_offered() {
+        use meerkat_core::ToolCatalogDeferredEligibility::{DeferredEligible, InlineOnly};
+
+        let store = Arc::new(MemoryWorkGraphStore::new());
+        let graph = WorkGraphService::new(store.clone());
+        let register = WorkRegisterService::new(
+            graph.clone(),
+            Arc::new(crate::MemoryWorkRegisterStore::beside(store)),
+        );
+        let surface = WorkGraphToolSurface::new(graph);
+        let names = crate::tools::work_register_tool_names();
+        assert!(
+            surface
+                .tool_catalog()
+                .iter()
+                .all(|entry| { !names.contains(&entry.tool.name.as_str()) })
+        );
+        let catalog = surface.with_register_tools(register).tool_catalog();
+        for name in names {
+            let entry = catalog.iter().find(|e| e.tool.name == name).unwrap();
+            assert!(entry.currently_callable());
+            let DeferredEligible { provenance } = &entry.deferred_eligibility else {
+                panic!("{name} would be offered inline in a deferred catalog");
+            };
+            assert_eq!(provenance.kind, ToolSourceKind::WorkGraph);
+            assert_eq!(provenance.source_id, WORKGRAPH_SOURCE_ID);
+            assert_eq!(entry.tool.provenance.as_ref(), Some(provenance));
+        }
+        assert!(catalog.iter().any(|e| {
+            e.tool.name == "workgraph_get" && matches!(e.deferred_eligibility, InlineOnly)
+        }));
+    }
+
     #[tokio::test]
     async fn workgraph_tool_surface_dispatches_tools() {
         let surface =
@@ -1356,6 +1442,8 @@ mod tests {
             ),
             ("workgraph_update", json!({ "title": "a renamed item" })),
             ("workgraph_release", json!({})),
+            ("workgraph_block", json!({})),
+            ("workgraph_unblock", json!({})),
             ("workgraph_block", json!({})),
         ];
         let mut answered = surface_text(
@@ -1919,6 +2007,22 @@ mod tests {
         .await;
         assert_eq!(blocked["receipt"]["status"], "blocked");
         assert!(blocked["receipt"].get("seq").is_none(), "{blocked}");
+        assert!(
+            unreadable
+                .tools()
+                .iter()
+                .any(|tool| tool.name == "workgraph_unblock"),
+            "manual blocks can be lifted even on a store without waits"
+        );
+        let (opened, _) = surface_call(
+            &unreadable,
+            "workgraph_unblock",
+            json!({ "id": id, "expected_revision": blocked["receipt"]["revision"] }),
+        )
+        .await;
+        assert_eq!(opened["receipt"]["changed"]["kind"], "unblocked");
+        assert_eq!(opened["receipt"]["status"], "open");
+        assert!(opened["receipt"].get("seq").is_none(), "{opened}");
 
         let readable =
             WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new())));
@@ -3152,6 +3256,60 @@ mod tests {
         .await;
         assert_eq!(whole["links_total"], 2, "{whole}");
         assert!(whole.to_string().contains("AN OUTSIDE TITLE"));
+    }
+
+    #[tokio::test]
+    async fn a_pursuing_session_can_unblock_only_its_current_item() {
+        let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));
+        let goal = scoped_goal(
+            &service,
+            "A goal under a manual hold",
+            "019e63c2-0000-7000-8000-000000000051",
+            WorkAttentionMode::Pursue,
+            WorkCompletionPolicy::SelfAttest,
+            AttentionDelegatedAuthority::AddEvidence,
+        )
+        .await;
+        let before = scoped_surface(&service, &goal.attention.binding_id).await;
+        let (blocked, _) = surface_call(
+            &before,
+            "workgraph_block",
+            json!({ "id": goal.item.id, "expected_revision": goal.item.revision }),
+        )
+        .await;
+        let current = scoped_surface(&service, &goal.attention.binding_id).await;
+        let outside = service
+            .create(
+                serde_json::from_value(json!({ "title": "outside", "status": "blocked" })).unwrap(),
+            )
+            .await
+            .unwrap();
+        let own =
+            json!({ "id": goal.item.id, "expected_revision": blocked["receipt"]["revision"] });
+        for (surface, args) in [
+            (&before, own.clone()),
+            (
+                &current,
+                json!({ "id": outside.id, "expected_revision": outside.revision }),
+            ),
+        ] {
+            let raw = serde_json::value::RawValue::from_string(args.to_string()).unwrap();
+            surface
+                .dispatch(ToolCallView {
+                    id: "scoped-unblock",
+                    name: "workgraph_unblock",
+                    args: &raw,
+                })
+                .await
+                .expect_err("unblock requires the current projection and its own item");
+        }
+        let (opened, _) = surface_call(&current, "workgraph_unblock", own).await;
+        assert_eq!(opened["receipt"]["status"], "open");
+        assert_eq!(opened["receipt"]["changed"]["kind"], "unblocked");
+        assert_eq!(
+            service.get(None, None, outside.id.clone()).await.unwrap(),
+            outside
+        );
     }
 
     /// THE SCOPED CLOSE ANSWERS WHAT EVERY CLOSE ANSWERS. A session that may

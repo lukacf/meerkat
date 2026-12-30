@@ -234,6 +234,14 @@ const ALLOWLIST: &[Listed] = &[
         Reason::LocalAuthority("a preview recovered from a copy of the session authority's state"),
     ),
     listed(
+        "meerkat_machine/dispatch_ingress.rs",
+        "let transition = dsl::MeerkatMachineMutator::apply(",
+        0,
+        Reason::LocalAuthority(
+            "projection_authority: a fresh authority only classifies build release ingress",
+        ),
+    ),
+    listed(
         "meerkat_machine/driver.rs",
         "crate::meerkat_machine::dsl::MeerkatMachineMutator::apply(&mut preview, input)",
         0,
@@ -1472,6 +1480,22 @@ fn crate_source() -> PathBuf {
             .expect("CARGO_MANIFEST_DIR is set for test processes"),
     )
     .join("src")
+}
+
+/// The listed call is local only while it borrows a fresh projection.
+/// Changing the argument alone would leave the listed opening line intact.
+#[test]
+fn build_release_ingress_classifies_on_a_fresh_projection() {
+    let path = crate_source().join("meerkat_machine/dispatch_ingress.rs");
+    let source = std::fs::read_to_string(path).expect("dispatch_ingress.rs is readable");
+    let mut code = source.lines().map(code_part).map(str::trim);
+    let opening = "let transition = dsl::MeerkatMachineMutator::apply(";
+    assert!(code.any(|line| line == opening));
+    assert_eq!(code.next(), Some("&mut projection_authority(),"));
+    assert_eq!(
+        code.next(),
+        Some("dsl::MeerkatMachineInput::ClassifyBuildReleaseIngress {")
+    );
 }
 
 #[test]

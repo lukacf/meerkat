@@ -9,7 +9,7 @@ import hashlib
 
 import pytest
 
-from launchkit.connect_installer_caller import CustodyError, ExactFile
+from launchkit.meta_host_startup import CustodyError, ExactFile
 from launchkit.ordinary_meta_startup import OrdinaryMetaStartup
 from meerkat_meta.builder import MetaBuilderConfig
 
@@ -315,3 +315,65 @@ async def test_changed_gateway_refuses_at_actual_native_factory(case):
     with pytest.raises(CustodyError, match='changed before native construction'):
         runtime._make_gateway_transport()
     assert case.owner.runtime is None and case.app.context.runtime is None
+
+
+def test_ordinary_host_starts_with_only_meta_and_no_connect_files(case):
+    """Exercise the SDK builder and startup lifecycle with no site packages."""
+    from pathlib import Path
+    import shutil
+    import subprocess
+    import sys
+    import meerkat_meta
+
+    isolated = case.root / "isolated"
+    package = isolated / "launchkit"
+    package.mkdir(parents=True)
+    for name in ("__init__.py", "meta_host_startup.py", "ordinary_meta_startup.py"):
+        shutil.copyfile(Path(__file__).parents[1] / "launchkit" / name, package / name)
+    (isolated / "meerkat_meta").symlink_to(Path(meerkat_meta.__file__).parent, target_is_directory=True)
+    script = """
+import asyncio
+from importlib.util import find_spec
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root / "isolated"))
+from launchkit.meta_host_startup import ExactFile, shutdown_joined
+from launchkit.ordinary_meta_startup import OrdinaryMetaStartup
+from meerkat_meta.runtime import MetaRuntime
+
+assert find_spec("meerkat_toolkit") is None
+assert find_spec("launchkit.connect_application_startup") is None
+assert find_spec("launchkit.connect_installer_caller") is None
+
+async def run():
+    current = lambda: None
+    source = SimpleNamespace(receipt={"destination": str(root)}, require_owner_current=current,
+        require_current=current, require_filesystem_current=current, require_current_async=AsyncMock())
+    app = SimpleNamespace(context=SimpleNamespace(root=root, runtime=None), dynamic=False,
+        _application_callbacks=None, bind_schedule_runnables=lambda runtime: None)
+    owner = OrdinaryMetaStartup(project_lease=SimpleNamespace(root=root, require_current=current),
+        accepted_source=source, gateway=ExactFile(root / "ordinary-rpc", sys.argv[2]),
+        definition=ExactFile(root / "config/mob.toml", sys.argv[3]), compiled_policies=(),
+        startup_timeout=30)
+    assert owner.requires_toolkit is False
+    await owner.prepare(app)
+    config = owner.builder_config(persistent_state=str(root / ".mobkit/state"),
+        roster_provider=app, topology_provider=app, session_builder=object())
+    with patch.object(MetaRuntime, "connect") as connect, patch.object(MetaRuntime, "shutdown") as stop:
+        runtime = await owner.connect(config, app)
+        assert runtime is app.context.runtime
+        source.require_current_async.assert_awaited()
+        await owner.shutdown(runtime)
+        await owner.shutdown(runtime)
+        connect.assert_awaited_once()
+        stop.assert_awaited_once()
+        assert shutdown_joined(owner)
+
+asyncio.run(run())
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-c", script, str(case.root),
+        case.gateway.sha256, case.definition.sha256], check=True, timeout=30)

@@ -2316,6 +2316,37 @@ async fn build_agent_workgraph_enabled_without_namespace_grant_fails_closed() {
     );
 }
 
+/// The whole text of that refusal. A mob says the same words where it
+/// refuses to place a member that would be given the work order tools while
+/// the mob holds no WorkGraph service (meerkat-mob's
+/// `placed_work_orders_without_a_workgraph`): such a member has no build on
+/// the controlling host, so the mob repeats what a local member's build
+/// ends with. A change of this text is a change of that one.
+#[tokio::test]
+async fn the_missing_namespace_grant_refusal_keeps_its_whole_text() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = temp_factory(&temp);
+    let config = Config::default();
+
+    let build_config = AgentBuildConfig {
+        llm_client_override: Some(Arc::new(MockLlmClient)),
+        provider: Some(Provider::Anthropic),
+        max_tokens: Some(1024),
+        realm_id: Some(meerkat_core::RealmId::parse("dev").expect("valid realm")),
+        override_workgraph: ToolCategoryOverride::Enable,
+        workgraph_tools: Some(test_workgraph_tools()),
+        ..AgentBuildConfig::new("claude-sonnet-4-5")
+    };
+
+    let Err(error) = factory.build_agent(build_config, &config).await else {
+        panic!("WorkGraph enable without a namespace grant must fail the build closed");
+    };
+    assert_eq!(
+        error.to_string(),
+        "Config error: WorkGraph tools enabled without a host-issued namespace grant"
+    );
+}
+
 #[tokio::test]
 async fn build_agent_with_resume_preserves_explicit_override_masked_fields() {
     let temp = tempfile::tempdir().unwrap();
@@ -3270,6 +3301,239 @@ async fn test_resume_does_not_mutate_persisted_active_skills_when_current_surfac
                 .expect("valid skill name"),
         )]),
         "resume may drop unavailable skills from the live surface projection, but it must not rewrite durable session behavior truth"
+    );
+}
+
+/// Every `skill_resolution_failed` the build queued on its event channel:
+/// the key it names and its reason, in order.
+#[cfg(feature = "skills")]
+fn skill_resolution_failures(
+    events: &mut tokio::sync::mpsc::Receiver<meerkat::AgentEvent>,
+) -> Vec<(
+    Option<meerkat_core::skills::SkillKey>,
+    meerkat_core::SkillResolutionFailureReason,
+)> {
+    let mut failures = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let meerkat::AgentEvent::SkillResolutionFailed { skill_key, reason } = event {
+            failures.push((skill_key, reason));
+        }
+    }
+    failures
+}
+
+/// A project with one skill, `valid-skill`, in its `.rkat/skills`.
+#[cfg(feature = "skills")]
+async fn project_with_one_skill() -> (tempfile::TempDir, meerkat_core::skills::SkillKey) {
+    let temp = tempfile::tempdir().unwrap();
+    let skill = temp.path().join(".rkat/skills/valid-skill");
+    tokio::fs::create_dir_all(&skill).await.unwrap();
+    tokio::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: valid-skill\ndescription: Valid skill\n---\n\n# Valid",
+    )
+    .await
+    .unwrap();
+    let key = meerkat_core::skills::SkillKey::new(
+        meerkat_core::skills::SourceUuid::project_local(),
+        meerkat_core::skills::SkillName::parse("valid-skill").expect("valid skill name"),
+    );
+    (temp, key)
+}
+
+/// A preloaded skill that does not resolve does not fail a build that is
+/// given a session to build on, and every stock surface gives a new session
+/// one: it mints under an id assigned beforehand. The session starts with
+/// the preloaded skills that resolve. The build reports each one it left
+/// out with a typed `skill_resolution_failed` event that carries the key as
+/// it was asked for, and its warning names that key.
+#[cfg(feature = "skills")]
+#[tokio::test]
+async fn a_mint_on_a_carried_session_leaves_an_unresolvable_preload_out_and_reports_it() {
+    let sink = LogSink::default();
+    let make_subscriber = |sink: LogSink| {
+        tracing_subscriber::fmt()
+            .with_writer(sink)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish()
+    };
+    // Register both dispatchers through the same concrete subscriber factory.
+    let _anchor = tracing::Dispatch::new(make_subscriber(LogSink::default()));
+    let _guard = tracing::subscriber::set_default(make_subscriber(sink.clone()));
+
+    let (temp, valid) = project_with_one_skill().await;
+    let factory = temp_factory(&temp).project_root(temp.path());
+    let missing = meerkat_core::skills::SkillKey::builtin(
+        meerkat_core::skills::SkillName::parse("nonexistent-skill").expect("valid skill name"),
+    );
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+    // The session a runtime-backed surface assigns before the build: empty,
+    // with its runtime's bindings.
+    let session = Session::new();
+    let machine = Arc::new(meerkat_runtime::MeerkatMachine::ephemeral());
+    let bindings = machine
+        .prepare_bindings(session.id().clone())
+        .await
+        .expect("runtime bindings");
+
+    let agent = factory
+        .build_agent(
+            AgentBuildConfig {
+                llm_client_override: Some(Arc::new(MockLlmClient)),
+                resume_session: Some(session),
+                resume_session_intent: meerkat_core::SessionBuildIntent::Mint,
+                runtime_build_mode: meerkat_core::RuntimeBuildMode::SessionOwned(bindings),
+                preload_skills: Some(vec![valid.clone(), missing.clone()]),
+                event_tx: Some(event_tx),
+                ..AgentBuildConfig::new("claude-sonnet-4-5")
+            },
+            &Config::default(),
+        )
+        .await
+        .expect("the build leaves the unresolvable skill out and builds");
+
+    assert_eq!(
+        agent
+            .session()
+            .session_metadata()
+            .expect("session metadata")
+            .tooling
+            .active_skills,
+        Some(vec![valid]),
+        "the session starts with the preloaded skill that resolves"
+    );
+    assert_eq!(
+        skill_resolution_failures(&mut event_rx),
+        vec![(
+            Some(missing.clone()),
+            meerkat_core::SkillResolutionFailureReason::NotFound {
+                key: missing.clone()
+            }
+        )],
+        "the build reports the skill it left out, once"
+    );
+    let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains(&missing.to_string()),
+        "the warning names the skill that was left out: {log}"
+    );
+}
+
+/// A true resume is as lenient: a stored active skill the current surface
+/// cannot load is left out of the rebuilt agent and reported with the same
+/// typed event, and the build does not fail.
+#[cfg(feature = "skills")]
+#[tokio::test]
+async fn a_resume_leaves_an_unresolvable_stored_skill_out_and_reports_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let factory = temp_factory(&temp);
+    let stored = meerkat_core::skills::SkillKey::builtin(
+        meerkat_core::skills::SkillName::parse("nonexistent-legacy-skill")
+            .expect("valid skill name"),
+    );
+    let mut resumed = Session::new();
+    resumed.push(meerkat::Message::User(UserMessage::text(
+        "Remember the codename ResumeOtter.",
+    )));
+    resumed
+        .set_session_metadata(SessionMetadata {
+            model_fallback: None,
+            schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+            model: "claude-sonnet-4-5".into(),
+            max_tokens: 2048,
+            structured_output_retries: 2,
+            provider: Provider::Anthropic,
+            provider_params: None,
+            self_hosted_server_id: None,
+            tooling: SessionTooling {
+                builtins: ToolCategoryOverride::Disable,
+                shell: ToolCategoryOverride::Disable,
+                comms: ToolCategoryOverride::Disable,
+                mob: ToolCategoryOverride::Disable,
+                memory: ToolCategoryOverride::Disable,
+                schedule: ToolCategoryOverride::Inherit,
+                workgraph: ToolCategoryOverride::Inherit,
+                image_generation: ToolCategoryOverride::Inherit,
+                web_search: ToolCategoryOverride::Inherit,
+                tool_access_policy: None,
+                spawn_tool_access_policy: None,
+                application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
+                active_skills: Some(vec![stored.clone()]),
+                grant_gated: Default::default(),
+            },
+            keep_alive: false,
+            comms_name: None,
+            peer_meta: None,
+            realm_id: None,
+            instance_id: None,
+            backend: None,
+            config_generation: None,
+            auth_binding: None,
+            mob_member_binding: None,
+        })
+        .expect("resume metadata");
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+
+    factory
+        .build_agent(
+            AgentBuildConfig {
+                llm_client_override: Some(Arc::new(MockLlmClient)),
+                resume_session: Some(resumed),
+                event_tx: Some(event_tx),
+                ..AgentBuildConfig::new("claude-sonnet-4-5")
+            },
+            &Config::default(),
+        )
+        .await
+        .expect("the resume leaves the unresolvable stored skill out and builds");
+
+    assert_eq!(
+        skill_resolution_failures(&mut event_rx),
+        vec![(
+            Some(stored.clone()),
+            meerkat_core::SkillResolutionFailureReason::NotFound { key: stored }
+        )],
+        "the resume reports the stored skill it left out, once"
+    );
+}
+
+/// A build that is given no session to build on keeps the strict rule: a
+/// preloaded skill that does not resolve fails it, and nothing is reported
+/// as left out, because nothing was built.
+#[cfg(feature = "skills")]
+#[tokio::test]
+async fn a_build_on_no_session_refuses_an_unresolvable_preload() {
+    let (temp, valid) = project_with_one_skill().await;
+    let factory = temp_factory(&temp).project_root(temp.path());
+    let missing = meerkat_core::skills::SkillKey::builtin(
+        meerkat_core::skills::SkillName::parse("nonexistent-skill").expect("valid skill name"),
+    );
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(64);
+
+    let refused = factory
+        .build_agent(
+            AgentBuildConfig {
+                llm_client_override: Some(Arc::new(MockLlmClient)),
+                preload_skills: Some(vec![valid, missing]),
+                event_tx: Some(event_tx),
+                ..AgentBuildConfig::new("claude-sonnet-4-5")
+            },
+            &Config::default(),
+        )
+        .await;
+
+    match refused {
+        Err(BuildAgentError::Config(message)) => assert!(
+            message.starts_with("Failed to preload skill"),
+            "the refusal says a preload failed: {message}"
+        ),
+        Err(other) => panic!("a preload refusal is a configuration error, got {other}"),
+        Ok(_) => panic!("a build on no session refuses an unresolvable preload"),
+    }
+    assert!(
+        skill_resolution_failures(&mut event_rx).is_empty(),
+        "a refused build reports no skill as left out"
     );
 }
 
@@ -5946,12 +6210,16 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
 #[tokio::test]
 async fn declared_deny_defers_unknown_names_while_a_declared_mcp_server_maps_no_tools() {
     let sink = LogSink::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(sink.clone())
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let make_subscriber = |sink: LogSink| {
+        tracing_subscriber::fmt()
+            .with_writer(sink)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish()
+    };
+    // Register both dispatchers through the same concrete subscriber factory.
+    let _anchor = tracing::Dispatch::new(make_subscriber(LogSink::default()));
+    let _guard = tracing::subscriber::set_default(make_subscriber(sink.clone()));
 
     let temp = tempfile::tempdir().unwrap();
     let dispatched = Arc::new(Mutex::new(Vec::new()));
@@ -5984,6 +6252,30 @@ async fn declared_deny_defers_unknown_names_while_a_declared_mcp_server_maps_no_
     assert!(!gate_admits(&mut agent, "raw_lookup").await);
     assert!(gate_admits(&mut agent, "echo").await);
     assert_eq!(*dispatched.lock().unwrap(), ["echo"]);
+
+    // A callsite first reached on an unsubscribed thread must still be
+    // visible to this capture on its own thread.
+    fn capture_probe() {
+        tracing::info!(
+            "facade capture probe: declared_deny_defers_unknown_names_while_a_declared_mcp_server_maps_no_tools"
+        );
+    }
+    std::thread::spawn(capture_probe)
+        .join()
+        .expect("unsubscribed capture probe");
+    capture_probe();
+    let captured = String::from_utf8(
+        sink.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone(),
+    )
+    .expect("capture probe is text");
+    assert_eq!(
+        captured.matches("facade capture probe: declared_deny_defers_unknown_names_while_a_declared_mcp_server_maps_no_tools").count(),
+        1,
+        "the capture sees the probe exactly once: {captured}"
+    );
 }
 
 /// External tools outside every vocabulary (a host's undeclared MCP or
@@ -6475,6 +6767,200 @@ mod scoped_tool_grants {
                 }
             }
         }
+    }
+
+    /// A host's tools with an exact catalog, for the discovery rows below:
+    /// each may wait behind the deferred catalog, or none does.
+    struct DeskTools {
+        tools: Arc<[Arc<ToolDef>]>,
+        may_wait: bool,
+    }
+
+    impl DeskTools {
+        fn source() -> meerkat_core::types::ToolProvenance {
+            meerkat_core::types::ToolProvenance {
+                kind: meerkat_core::types::ToolSourceKind::Callback,
+                source_id: "order-desk-host".into(),
+                artifact: None,
+            }
+        }
+
+        fn of(names: &[&str], may_wait: bool) -> Arc<dyn AgentToolDispatcher> {
+            Arc::new(Self {
+                tools: names
+                    .iter()
+                    .map(|name| {
+                        let mut tool = ToolDef::new(
+                            *name,
+                            format!("{name} of the order desk"),
+                            json!({"type": "object"}),
+                        );
+                        tool.provenance = Some(Self::source());
+                        Arc::new(tool)
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+                may_wait,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl AgentToolDispatcher for DeskTools {
+        fn tools(&self) -> Arc<[Arc<ToolDef>]> {
+            Arc::clone(&self.tools)
+        }
+
+        fn tool_catalog_capabilities(&self) -> meerkat_core::ToolCatalogCapabilities {
+            meerkat_core::ToolCatalogCapabilities {
+                exact_catalog: true,
+                may_require_catalog_control_plane: false,
+            }
+        }
+
+        fn tool_catalog(&self) -> Arc<[meerkat_core::ToolCatalogEntry]> {
+            self.tools
+                .iter()
+                .map(|tool| {
+                    if self.may_wait {
+                        meerkat_core::ToolCatalogEntry::session_deferred(
+                            Arc::clone(tool),
+                            true,
+                            Self::source(),
+                        )
+                    } else {
+                        meerkat_core::ToolCatalogEntry::session_inline(Arc::clone(tool), true)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into()
+        }
+
+        async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+            Err(ToolError::not_found(call.name))
+        }
+    }
+
+    const GATED: &str = "orders_refund";
+
+    /// A runtime-backed build whose gate names one of a host's four
+    /// deferrable tools and whose host states `discovery`. Before a grant,
+    /// the tools in `beside` are offered (the choice is in force), those in
+    /// `waiting` are not, and the gated tool is not offered either: the
+    /// session's filters hide a gated name before they look at whether it
+    /// may wait. A grant then opens it, and it is offered without a load.
+    async fn a_gated_tool_is_offered_only_once_a_grant_opens_it(
+        label: &str,
+        discovery: meerkat_core::ToolDiscovery,
+        beside: &[&str],
+        waiting: &[&str],
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let session = Session::new();
+        let session_id = session.id().clone();
+        let mut build = gated_runtime_build(
+            &machine,
+            session,
+            meerkat_core::SessionBuildIntent::Mint,
+            Some(GrantGatedTools::default().with_tool(GATED)),
+        )
+        .await;
+        // One external tool that never waits gives the build a base with an
+        // exact catalog; the four that may wait are the host's own. Four, so
+        // that two are left behind the catalog when two are pinned: the
+        // catalog does not defer a single small tool.
+        build.external_tools = Some(DeskTools::of(&["desk_status"], false));
+        build.host_tools = Some(DeskTools::of(
+            &["orders_lookup", GATED, "stock_count", "stock_reserve"],
+            true,
+        ));
+        build.tool_discovery = discovery;
+        let RuntimeBuildModeGrants(grants) = RuntimeBuildModeGrants::of(&build);
+        let agent = temp_factory(&temp)
+            .build_agent(build, &Config::default())
+            .await
+            .expect("a gated build with a discovery choice builds");
+
+        let (base, visible) = names(&agent);
+        assert!(
+            base.iter().any(|name| name == GATED),
+            "{label}: the gated tool is mounted: {base:?}"
+        );
+        for name in beside {
+            assert!(
+                visible.contains(*name),
+                "{label}: {name} is offered, so the choice is in force: {visible:?}"
+            );
+        }
+        for name in waiting {
+            assert!(
+                !visible.contains(*name),
+                "{label}: {name} waits: {visible:?}"
+            );
+        }
+        assert!(
+            !visible.contains(GATED),
+            "{label}: the gated tool is not offered while its gate is closed: {visible:?}"
+        );
+
+        machine
+            .grant_tool(
+                ToolGrantRequest {
+                    subject: ToolGrantSubject::session(session_id),
+                    target: ToolGrantTarget::Tool {
+                        name: ToolName::from(GATED),
+                    },
+                    issuer: ToolGrantIssuer::operator(),
+                    reason: None,
+                    window: ToolGrantWindow::For(std::time::Duration::from_mins(10)),
+                    run_scope: None,
+                },
+                None,
+            )
+            .await
+            .expect("grant");
+        let view = GatedToolView::new(BTreeSet::from([ToolName::from(GATED)]), BTreeMap::new());
+        let open = grants.open_names(&view, None).await.expect("grants read");
+        agent
+            .tool_scope()
+            .apply_tool_grant_open_set(open.into_inner().into_iter().collect())
+            .expect("the open set applies");
+        let (_, visible) = names(&agent);
+        assert!(
+            visible.contains(GATED),
+            "{label}: the grant opens it, and it is offered without a load: {visible:?}"
+        );
+    }
+
+    /// Tool discovery opens no gate: a gated tool that the build's host pins
+    /// inline is offered only once a grant opens it, while the pinned tool
+    /// beside it that has no gate is offered from the start.
+    #[tokio::test]
+    async fn a_pinned_gated_tool_is_offered_only_once_a_grant_opens_it() {
+        let mut pinned = meerkat_core::ToolDiscovery::default();
+        pinned.inline.insert(GATED);
+        pinned.inline.insert("orders_lookup");
+        a_gated_tool_is_offered_only_once_a_grant_opens_it(
+            "pinned",
+            pinned,
+            &["orders_lookup"],
+            &["stock_count", "stock_reserve"],
+        )
+        .await;
+    }
+
+    /// The same under mode `inline`: every tool that has no gate is offered
+    /// from the start, and the gated tool only once a grant opens it.
+    #[tokio::test]
+    async fn a_gated_tool_under_mode_inline_is_offered_only_once_a_grant_opens_it() {
+        a_gated_tool_is_offered_only_once_a_grant_opens_it(
+            "mode inline",
+            meerkat_core::ToolDiscovery::with_mode(Some(meerkat_core::ToolDiscoveryMode::Inline)),
+            &["orders_lookup", "stock_count", "stock_reserve"],
+            &[],
+        )
+        .await;
     }
 
     #[tokio::test]

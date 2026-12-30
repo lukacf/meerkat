@@ -13,12 +13,21 @@
  * ```
  */
 
+import { AsyncResource } from "node:async_hooks";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
+import { GatingDecision, GatingMethod } from "./approval-operations.js";
 import type { MetaBuilderConfig } from "./builder.js";
+import { FilesClient } from "./files.js";
+import {
+  confirmOrigin, originResult, reserveOrigin,
+  type InstructionOriginArchive, type InstructionOriginLink, type InstructionOriginReader,
+  type InstructionOriginReservation, type ReserveInstructionOriginOptions,
+} from "./instruction-origin.js";
+import { RETENTION_KEYS as EVENT_LOG_RETENTION_KEYS } from "./config/event-log.js";
 import {
   CallbackDispatcher,
   type DecisionNoticeHandler,
@@ -28,9 +37,11 @@ import {
 import {
   type DecisionDecideOptions,
   type DecisionListOptions,
+  type DecisionPresentation,
   decisionDecideParams,
   decisionIngressesOption,
   decisionListParams,
+  decisionPresentationWire,
   refuseInsideToolCallback,
 } from "./decisions.js";
 import {
@@ -79,6 +90,8 @@ import {
 } from "./identities.js";
 import {
   MOB_EVENTS_STALE_CURSOR_CODE,
+  EVENT_LOG_CURSOR_REFUSED_CODE,
+  EventLogCursorRefusedError,
   CAPABILITY_UNAVAILABLE_CODE,
   CONSOLE_TIMELINE_REPLAY_UNAVAILABLE_CODE,
   STALE_DELIVERY_SCOPE_CODE,
@@ -94,6 +107,7 @@ import {
   SYSTEM_ROW_PRUNE_REFUSED_KIND,
   TRANSCRIPT_REVISION_CONFLICT_KIND,
   TOOL_GRANT_REQUEST_REFUSED_KIND,
+  MOB_HOST_OUTCOME_UNCERTAIN_KIND,
   REALM_MCP_OUTCOME_UNKNOWN_KIND,
   REALM_MCP_REFUSED_KIND,
   REALM_MCP_UNAVAILABLE_KIND,
@@ -119,6 +133,9 @@ import {
   SystemRowPruneRefusedError,
   TranscriptRevisionConflictError,
   ToolGrantRequestRefusedError,
+  DecisionFieldInvalidError,
+  parseDecisionFieldRefusal,
+  MobHostOutcomeUncertainError,
   RealmMcpOutcomeUnknownError,
   RealmMcpRefusedError,
   RealmMcpUnavailableError,
@@ -188,6 +205,7 @@ import {
   PersistentTransport,
   type TransportTermination,
   buildJsonRpcRequest,
+  checkedInitProgressHandler,
 } from "./transport.js";
 import { parseSseStream, type SseEvent } from "./sse.js";
 import {
@@ -236,6 +254,8 @@ import {
   parseCapabilitiesResult,
   parseReconcileResult,
   parseSpawnResult,
+  parseProfileMemberSpawnResult,
+  KICKOFF_NOTICES,
   parseSubscribeResult,
   parseSendMessageResult,
   parseRoutingResolution,
@@ -250,6 +270,7 @@ import {
   parseAgentMemoryKeepResult,
   parseAgentMemoryUpdateResult,
   parseAgentMemoryManifestResult,
+  parsePendingMemoryPromotionsResult,
   parseMemoryStoreInfo,
   parseMemoryIndexResult,
   parseCallToolResult,
@@ -302,6 +323,7 @@ import {
   eventQueryToDict,
   parseIdentityStatus,
   parseIdentityInspection,
+  parseConsoleIdentityRecord,
   parseOptionalCompletionCursor,
   parseIdentityBootstrapStatus,
   type IdentityBootstrapStatus,
@@ -349,6 +371,8 @@ import {
   type CapabilitiesResult,
   type ReconcileResult,
   type SpawnResult,
+  type ProfileMemberSpawnOptions,
+  type ProfileMemberSpawnResult,
   type SubscribeResult,
   type SendMessageResult,
   type RoutingResolution,
@@ -357,6 +381,7 @@ import {
   type MemoryQueryResult,
   type AgentMemoryRecord,
   type AgentMemoryRecordMeta,
+  type PendingMemoryPromotion,
   type AgentMemoryForgetResult,
   type AgentMemoryPurgeResult,
   type AgentMemoryVerdictsPage,
@@ -374,6 +399,7 @@ import {
   type GatingDecisionResult,
   type GatingWithdrawResult,
   type GatingAuditEntry,
+  type GatingAuditPage,
   type GatingPendingEntry,
   type GatingQuestionAnswer,
   type GatingQuestionSet,
@@ -414,6 +440,7 @@ import {
   type EventQuery,
   type IdentityStatus,
   type IdentityInspection,
+  type ConsoleIdentityRecord,
   type AwaitedTurn,
   type SendResult,
   type KeyedSendResult,
@@ -490,6 +517,8 @@ import {
   type AnnouncementSourceView,
   type SourceAdvanceResult,
   type AnnouncementAuditEntry,
+  EVENT_LOG_RETENTION,
+  type QueryEventsOptions,
   FLOW_ROLE_TARGETS,
   supportsFlowRoleTargets,
   FLOW_RUN_IDEMPOTENCY_KEY,
@@ -498,16 +527,27 @@ import {
   MOB_ADDRESSING,
   MOB_STANDING,
   parseHostedMob,
+  parseMobBindHostResult,
   parseMobDestroyResult,
+  parseMobHosts,
   parseMobLifecycleResult,
   parseMobRedefineResult,
+  parseMobRevokeHostResult,
   parseMobStanding,
   type HostedMob,
+  type MobBindHostResult,
   type MobDestroyResult,
+  type MobHostStatus,
   type MobLifecycleResult,
   type MobRedefineResult,
+  type MobRevokeHostResult,
   type MobStanding,
 } from "./types.js";
+
+interface RpcOptions {
+  transportTimeoutMs?: number;
+  origin?: (request: unknown) => Promise<boolean>;
+}
 
 // -- Request ID counter ---------------------------------------------------
 
@@ -652,6 +692,15 @@ const COMPACT_MEMBER_DEFAULT_TIMEOUT_MS = 60_000;
  * in-place rebuilds of the member and the transcript reads around them).
  */
 const COMPACT_MEMBER_TRANSPORT_HEADROOM_MS = 30_000;
+/**
+ * A bind or a revoke of a member host has the gateway wait for the host's
+ * answer before it answers: up to a minute for a bind, and up to two for a
+ * revoke, which has the host end the members placed on it first. The
+ * transport is told to wait at least this long for the answer: a caller that
+ * gives up first cannot tell a change that committed from one that did not.
+ */
+const MOB_HOST_BIND_TRANSPORT_FLOOR_MS = 90_000;
+const MOB_HOST_REVOKE_TRANSPORT_FLOOR_MS = 150_000;
 // Backoff between exact-ticket observation retries after an admitted
 // delivery's wait failed for a transport or RPC reason; bounded by the
 // caller's remaining deadline.
@@ -778,6 +827,17 @@ export interface RememberAgentMemoryOptions {
   readonly body: string;
   readonly tags?: readonly string[];
   readonly realm?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch: the
+   * time after which it is due for a second look. A record past its time
+   * is still recalled and listed, after the records that are not past
+   * theirs. The record is written first and its time second: the result's
+   * `reviewByMs` is the time the record holds then, and where the time
+   * could not be stored the record is written all the same and
+   * `reviewByNotStored` says why (`reviewByNotStoredKind` is the reason as
+   * a token).
+   */
+  readonly reviewByMs?: number;
 }
 
 export interface RecallAgentMemoryOptions {
@@ -835,6 +895,16 @@ export interface UpdateAgentMemoryOptions {
    * to name the record by this id alone.
    */
   readonly recordId?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch. A
+   * number sets or moves it, `null` clears it, and an update that leaves
+   * the member out keeps the time as it is. The record is updated first
+   * and its time second: the result's `reviewByMs` is the time the record
+   * holds then (`null` once cleared), and where the change could not be
+   * stored the update stands and `reviewByNotStored` says why
+   * (`reviewByNotStoredKind` is the reason as a token).
+   */
+  readonly reviewByMs?: number | null;
 }
 
 export interface ManifestAgentMemoryOptions {
@@ -1007,6 +1077,50 @@ export class IdentitiesHandle {
     return outcome;
   }
 
+  private async _instructionOrigin(
+    method: string, params: Record<string, unknown>, origin: (request: unknown) => Promise<boolean>,
+  ): Promise<unknown> {
+    try {
+      refuseInsideToolCallback();
+    } catch {
+      throw new ContractMismatchError("Instruction origins require a host call");
+    }
+    // The stdio reader is shared. Each archive decision needs the async
+    // context of its own caller, including any host authentication context.
+    return this.runtime._rpc(method, params, { origin: AsyncResource.bind(origin, "InstructionOriginArchive") });
+  }
+
+  /**
+   * Reserve and submit one whole-message update, explicitly including forks.
+   * Supply a native UTC source as emitted by the gateway. A committed change can
+   * have no pending link. Reconcile uncertain results before considering a retry.
+   */
+  instructionOriginReserve(
+    options: ReserveInstructionOriginOptions, archive: InstructionOriginArchive,
+  ): Promise<InstructionOriginReservation> {
+    const mobId = MOB_VIEWS.get(this.runtime)?.mobId;
+    return reserveOrigin(this._instructionOrigin.bind(this), options, archive, mobId);
+  }
+
+  /** Complete an independently archived commit after the instruction has taken effect. */
+  async instructionOriginComplete(
+    pending: InstructionOriginLink, archive: InstructionOriginArchive,
+  ): Promise<{ link: InstructionOriginLink }> {
+    const mobId = MOB_VIEWS.get(this.runtime)?.mobId;
+    const link = await confirmOrigin(this._instructionOrigin.bind(this), pending, archive, null, mobId);
+    return { link };
+  }
+
+  /** Recheck a qualified reader's access on every call. The host alone supplies the original. */
+  async instructionOriginVerify(
+    reader: InstructionOriginReader, link: InstructionOriginLink, archive: InstructionOriginArchive,
+  ): Promise<{ verified: true }> {
+    if (reader == null) throw new ContractMismatchError("Instruction origins require a reader");
+    const mobId = MOB_VIEWS.get(this.runtime)?.mobId;
+    await confirmOrigin(this._instructionOrigin.bind(this), link, archive, reader, mobId);
+    return { verified: true };
+  }
+
   /**
    * Create 1 to 256 long-term agents, all or nothing.
    *
@@ -1061,9 +1175,9 @@ export class IdentitiesHandle {
    * leaves, it is owed the harvest and distillation of its last
    * conversation, an exit interview and the retirement hook (cause
    * `unlisted`); no order is promised between them and this answer. The
-   * schedules that target it are paused with it: the first answer's agent
-   * names the schedules that are paused for it (`schedules`); a replay
-   * states none. While it is archived no schedule is pointed at it through
+   * schedules that target it are paused with it. Each attempt while archived
+   * reports the schedules paused for it (`schedules`).
+   * While it is archived no schedule is pointed at it through
    * Meta: the agents' schedule tools and the Console refuse a create or an
    * update that would (`identity_archived`).
    */
@@ -1074,8 +1188,8 @@ export class IdentitiesHandle {
   /**
    * Bring an archived agent back, on its archived conversation and its
    * current instructions. Refused `not_archived` for an agent that is not
-   * archived. The schedules its archive paused are resumed, and the first
-   * answer's agent names the agent's schedules that are active after the
+   * archived. The schedules its archive paused are resumed, and each
+   * attempt reports the agent's schedules that are active after the
    * call (`schedules`), one somebody resumed by name while it was archived
    * included; a schedule somebody paused by name stays paused.
    */
@@ -1089,7 +1203,7 @@ export class IdentitiesHandle {
    * It is owed what an archive owes (the harvest and distillation of its
    * last conversation, an exit interview, the retirement hook); a removal of
    * an archived agent owes nothing more. Every schedule that targets it is
-   * ended (the first answer's agent says which, `schedules`). An agent that
+   * ended. Each pass reports what it ended (`schedules`). An agent that
    * still owns mobs it created is not removed: the call is refused
    * `owns_mobs`, as its archive is, and nothing is changed. Use
    * {@link IdentitiesHandle.archive} when it may be needed later.
@@ -1741,6 +1855,9 @@ function rpcErrorFromPayload(
   if (code === -32602 && dataKind === REALM_MCP_REFUSED_KIND) {
     return new RealmMcpRefusedError(message, rid, method, err.data);
   }
+  if (code === -32602 && dataKind === MOB_HOST_OUTCOME_UNCERTAIN_KIND) {
+    return new MobHostOutcomeUncertainError(message, rid, method, err.data);
+  }
   if (code === CAPABILITY_UNAVAILABLE_CODE) {
     return new CapabilityUnavailableError(message, rid, method, err.data);
   }
@@ -1813,6 +1930,13 @@ function rpcErrorFromPayload(
   ) {
     return new ToolGrantRequestRefusedError(message, rid, method, err.data);
   }
+  if (code === -32602) {
+    // A field or a rule this SDK does not list stays the plain error below.
+    const refusal = parseDecisionFieldRefusal(err.data);
+    if (refusal !== null) {
+      return new DecisionFieldInvalidError(message, refusal, rid, method, err.data);
+    }
+  }
   if (code === WORKGRAPH_UNAVAILABLE_CODE) {
     return new WorkGraphUnavailableError(message, rid, method, err.data);
   }
@@ -1864,7 +1988,64 @@ function rpcErrorFromPayload(
   if (code === MOB_EVENTS_STALE_CURSOR_CODE) {
     return MobEventsStaleError.fromRpcError(rpcError);
   }
+  if (code === EVENT_LOG_CURSOR_REFUSED_CODE) {
+    // A kind this SDK does not list stays the plain error.
+    const cursorRefused = EventLogCursorRefusedError.fromRpcError(rpcError);
+    if (cursorRefused !== null) return cursorRefused;
+  }
   return rpcError;
+}
+
+/**
+ * The result of a JSON-RPC call made over the gateway's Console HTTP route
+ * (`POST /console/rpc`), read from the route's answer. `what` names the call
+ * in a failure's sentence.
+ *
+ * A JSON-RPC error in the body is the SDK's typed error whatever the HTTP
+ * status: the route refuses a caller it does not admit with a status and
+ * such a body. Every other answer that is no result is a
+ * {@link TransportError}. The multipart call reads its answer in this order
+ * too.
+ */
+async function consoleRouteResult(
+  response: Response,
+  what: string,
+  id: string,
+  method: string,
+): Promise<unknown> {
+  const responseText = await response.text();
+  let body: Record<string, unknown> | null = null;
+  if (responseText.trim() !== "") {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(responseText);
+    } catch {
+      if (!response.ok) {
+        throw new TransportError(`${what} failed (status=${response.status}): ${responseText}`);
+      }
+      throw new TransportError(`${what} returned non-JSON response`);
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      if (!response.ok) {
+        throw new TransportError(`${what} failed (status=${response.status}): ${responseText}`);
+      }
+      throw new TransportError(`${what} returned a response that is no JSON object`);
+    }
+    body = parsed as Record<string, unknown>;
+  }
+  if (!response.ok && body === null) {
+    throw new TransportError(`${what} failed (status=${response.status}): ${response.statusText}`);
+  }
+  if (body === null) {
+    throw new TransportError(`${what} returned an empty response`);
+  }
+  if ("error" in body) {
+    throw rpcErrorFromPayload(body.error as Record<string, unknown>, id, method);
+  }
+  if (!response.ok) {
+    throw new TransportError(`${what} failed (status=${response.status}): ${responseText}`);
+  }
+  return body.result;
 }
 
 /**
@@ -2048,6 +2229,19 @@ export class MetaRuntime {
   }
 
   /**
+   * How long this runtime's gateway waits for the answer to one host tool
+   * call, in milliseconds, as it advertised it: 120000 with the stock
+   * gateway. A tool handler that outlasts it is cut: the agent is given a
+   * tool timeout and the call's signal aborts (see {@link HostToolCall}).
+   * One call can have less, for one under a shorter `tools.tool_timeouts`
+   * entry; `HostToolCall.timeLimitMs` is what that call has. `null` without
+   * a running gateway or when the gateway advertised none.
+   */
+  get hostToolCallTimeLimitMs(): number | null {
+    return this._transport?.advertisedHostToolCallTimeLimitMs() ?? null;
+  }
+
+  /**
    * Compose the gateway transport for one connect, before any init request:
    * the configured `gatewayTransport()` factory, else the transport given to
    * the constructor, else a default `PersistentTransport`. Subclasses may
@@ -2069,6 +2263,9 @@ export class MetaRuntime {
   }
 
   private async _bootstrap(): Promise<void> {
+    // An init progress observer a config was given directly is refused here,
+    // before anything is spawned: a refusal costs nothing to clean up.
+    checkedInitProgressHandler(this._config.initProgressHandler);
     if (this._config.gatewayBin) {
       const transport = this._makeGatewayTransport(this._config.gatewayBin);
       this._transport = transport;
@@ -2154,6 +2351,10 @@ export class MetaRuntime {
           `meta/init failed: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
+      // A gateway that does not read how much the event log keeps took the
+      // declaration and ignored it: the launch is refused, and the gateway
+      // stopped, before anything runs on a log with no bound.
+      await this._requireEventLogRetention();
     } else if (this._config.sessionBuilder) {
       this._dispatcher.registerBuilder(this._config.sessionBuilder);
     } else {
@@ -2183,6 +2384,10 @@ export class MetaRuntime {
     params.init_id = initId;
     const watch = transport.openInitWatch(initId);
     try {
+      // The observer is attached to the watch the transport returned, before
+      // the request is written: no phase can precede it.
+      const progressHandler = this._config.initProgressHandler ?? null;
+      if (progressHandler !== null) watch.observeProgress(progressHandler);
       return await this._initWithWatch(transport, watch, params);
     } finally {
       transport.closeInitWatch(watch);
@@ -2345,6 +2550,10 @@ export class MetaRuntime {
       runtimeOptions.provider_credentials_root =
         this._config.providerCredentialsRoot;
     }
+    if (this._config.sessionIdentityConfigRoot) {
+      runtimeOptions.session_identity_config_root =
+        this._config.sessionIdentityConfigRoot;
+    }
     if (this._config.nativeRealm) {
       runtimeOptions.native_realm = nativeRealmToWire(this._config.nativeRealm);
     }
@@ -2360,9 +2569,20 @@ export class MetaRuntime {
     if (this._config.consoleReadOnly !== null) {
       runtimeOptions.console_read_only = this._config.consoleReadOnly;
     }
+    if (this._config.consoleAllowedOrigins && this._config.consoleAllowedOrigins.length > 0) {
+      runtimeOptions.console_allowed_origins = [...this._config.consoleAllowedOrigins];
+    }
     if (this._config.consoleListNestedMobs !== null) {
       runtimeOptions.console_list_nested_mobs =
         this._config.consoleListNestedMobs;
+    }
+    if (this._config.consoleMcp != null) {
+      runtimeOptions.console_mcp = this._config.consoleMcp;
+    }
+    if (this._config.consoleLogRetentionMs !== null) {
+      runtimeOptions.console_log = {
+        retention_ms: this._config.consoleLogRetentionMs,
+      };
     }
     if (this._config.httpListen) {
       runtimeOptions.http_listen = this._config.httpListen;
@@ -2408,6 +2628,7 @@ export class MetaRuntime {
     if (this._config.consoleVoiceConfig != null) {
       runtimeOptions.console_voice = openAiLiveGatewayConfigToWire(
         this._config.consoleVoiceConfig,
+        "console_voice",
       );
     }
     const expectedRevision = this._config.declareSpecUpdateExpectedRevision;
@@ -2439,7 +2660,7 @@ export class MetaRuntime {
   async _rpc(
     method: string,
     params?: Record<string, unknown>,
-    options: { transportTimeoutMs?: number } = {},
+    options: RpcOptions = {},
   ): Promise<unknown> {
     if (!this._running) {
       throw new NotConnectedError(
@@ -2449,10 +2670,23 @@ export class MetaRuntime {
     return this._rpcUnchecked(method, params, options);
   }
 
+  /**
+   * How long the transport waits for the answer of a request that names no
+   * wait of its own, in milliseconds; `undefined` when the transport does
+   * not say (or there is none).
+   *
+   * @internal
+   */
+  _transportRequestTimeoutMs(): number | undefined {
+    const configured = (this._transport as { requestTimeoutMs?: unknown } | null)
+      ?.requestTimeoutMs;
+    return typeof configured === "number" && Number.isFinite(configured) ? configured : undefined;
+  }
+
   private async _rpcUnchecked(
     method: string,
     params?: Record<string, unknown>,
-    options: { transportTimeoutMs?: number } = {},
+    options: RpcOptions = {},
   ): Promise<unknown> {
     if (this._transport === null) {
       throw new NotConnectedError(
@@ -2461,6 +2695,15 @@ export class MetaRuntime {
     }
     const rid = nextRequestId(method);
     const request = buildJsonRpcRequest(rid, method, params ?? {});
+    if (options.origin) {
+      let reply: unknown;
+      try {
+        reply = await this._transport.sendAsync({ ...request }, { origin: options.origin });
+      } catch {
+        throw new TransportError("Instruction origin outcome unknown. Reconcile before retrying.");
+      }
+      return originResult(reply, rid, method);
+    }
     const response = (await this._transport.sendAsync(
       request as unknown as Record<string, unknown>,
       { timeoutMs: options.transportTimeoutMs },
@@ -2470,6 +2713,14 @@ export class MetaRuntime {
       throw rpcErrorFromPayload(response.error as Record<string, unknown>, rid, method);
     }
     return response.result;
+  }
+
+  /** Authenticated file transfers for the launch mob over this gateway's HTTP origin. */
+  files(bearerToken: string): FilesClient {
+    if (MOB_VIEWS.has(this)) {
+      throw new NotConnectedError("File transfers require the launch mob");
+    }
+    return new FilesClient(() => this.rustHttpBaseUrl, bearerToken);
   }
 
   get rustHttpBaseUrl(): string | null {
@@ -2486,6 +2737,19 @@ export class MetaRuntime {
    */
   get rustHttpPublicBaseUrl(): string | null {
     return this._rustHttpPublicBase ?? this._rustHttpBase;
+  }
+
+  /**
+   * The address of the Console's MCP door, `POST /console/mcp`:
+   * `rustHttpPublicBaseUrl` with the door's path, the address an MCP client
+   * outside this process is given. `null` before a gateway is started. A
+   * gateway serves the door only when its launch asked for it
+   * (`MetaBuilder.consoleMcp`); whether this one does is its `console_mcp`
+   * feature capability (`supportsConsoleMcp`).
+   */
+  get consoleMcpUrl(): string | null {
+    const base = this.rustHttpPublicBaseUrl;
+    return base ? `${base.replace(/\/+$/, "")}/console/mcp` : null;
   }
 
   setRustHttpBase(url: string): void {
@@ -2543,6 +2807,43 @@ export class MetaRuntime {
         { capability },
       );
     }
+  }
+
+  /**
+   * Refuse a launch that declared how much its event log keeps on a gateway
+   * that does not read the declaration.
+   *
+   * `max_events`, `max_bytes` and `unbounded` are read by a gateway that
+   * lists the `event_log_retention` feature capability. An earlier gateway
+   * takes the declaration, ignores those keys and keeps every event: the
+   * caller asked for a bound and would have none. The capability can only be
+   * read once `meta/init` has settled, so the refusal comes after the
+   * gateway started; the caller's start rejects with
+   * {@link CapabilityUnavailableError} and the gateway is stopped.
+   */
+  private async _requireEventLogRetention(): Promise<void> {
+    if (!this._config.eventLog) return;
+    const declared = serializeConfig(this._config.eventLog);
+    if (typeof declared !== "object" || declared === null) return;
+    const named = EVENT_LOG_RETENTION_KEYS.filter(
+      (key) => key in (declared as Record<string, unknown>),
+    );
+    if (named.length === 0) return;
+    // The runtime takes no ordinary request before its start has ended: the
+    // gateway is asked on the start's own path.
+    const raw = await this._rpcUnchecked("meta/capabilities");
+    const listed =
+      typeof raw === "object" && raw !== null
+        ? (raw as Record<string, unknown>).feature_capabilities
+        : undefined;
+    if (Array.isArray(listed) && listed.includes(EVENT_LOG_RETENTION)) return;
+    throw new CapabilityUnavailableError(
+      `capability ${EVENT_LOG_RETENTION} is not available: this gateway does not read ` +
+        `${named.join(", ")} in the event log declaration and would keep every event`,
+      "",
+      "meta/init",
+      { capability: EVENT_LOG_RETENTION },
+    );
   }
 
   /** The handle of the mob the launch names. Its requests name no mob. */
@@ -3559,6 +3860,74 @@ export class MetaRuntime {
     return this.waitForCompletion(identity, baseline, options);
   }
 
+  /**
+   * The roster as the Console lists it (`meta/console/list_identities`):
+   * one {@link ConsoleIdentityRecord} per member, with its current session
+   * binding, its labels, its addressability and its health. This is the
+   * supported identity to session map.
+   *
+   * `labels` are display data, as the Console shows them: under `role` the
+   * member's role in its mob (the name of its profile), whatever label
+   * named `role` the member carries. No label is instruction authority.
+   *
+   * The gateway serves it on its Console HTTP route alone, so the call
+   * needs `rustHttpBaseUrl` (set once the gateway is started) and throws
+   * {@link NotConnectedError} without it. The call carries no token, so
+   * only a Console the host opened (`consoleAuthRequired(false)`) answers
+   * it. A Console that requires a signed-in caller, which is the default,
+   * refuses it with the gateway's error (an {@link RpcError}, `-32600`,
+   * data `kind` `unauthenticated`).
+   *
+   * The listing is a read model, and for a moment after a change it can
+   * lag: an answer can predate an agent created a moment before, or hold
+   * only that agent's member record (its name in place of its display name
+   * and of its runtime id, and no `memberId`). A caller that lists right
+   * after a create reads again until the record names its `memberId`. Call
+   * it outside build and tool callbacks, once around a start or a
+   * reconcile, not per member build.
+   */
+  async listIdentities(): Promise<ConsoleIdentityRecord[]> {
+    const raw = await this._consoleRpc("meta/console/list_identities", {});
+    const listed =
+      typeof raw === "object" && raw !== null
+        ? (raw as Record<string, unknown>).identities
+        : undefined;
+    return (Array.isArray(listed) ? listed : [])
+      .filter((record) => typeof record === "object" && record !== null)
+      .map(parseConsoleIdentityRecord);
+  }
+
+  /**
+   * One JSON-RPC call over the gateway's Console HTTP route
+   * (`POST /console/rpc`), for a method that route alone serves.
+   *
+   * @internal
+   */
+  async _consoleRpc(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const baseUrl = this.rustHttpBaseUrl;
+    if (baseUrl === null) {
+      throw new NotConnectedError(
+        `${method} is served over the Console HTTP route and requires rustHttpBaseUrl: ` +
+          "start the gateway or call runtime.setRustHttpBase(...)",
+      );
+    }
+    const id = nextRequestId(method);
+    let response: Response;
+    try {
+      response = await fetch(`${baseUrl.replace(/\/$/, "")}/console/rpc`, {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify(buildJsonRpcRequest(id, method, params)),
+      });
+    } catch (error) {
+      throw new TransportError(
+        `console RPC ${method} failed: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error },
+      );
+    }
+    return consoleRouteResult(response, `console RPC ${method}`, id, method);
+  }
+
   /** Subscribe to events for an identity. */
   async subscribe(identity: string): Promise<unknown> {
     return this._rpc("meta/subscribe", { identity });
@@ -4185,11 +4554,12 @@ async function addressedParams(
  * A runtime as one mob of its host sees it: every request names the mob.
  *
  * The view of `runtime` for the mob `mobId` sends through the runtime's own
- * paths and adds `mob_id` on each of them: the JSON-RPC requests, the
- * multipart upload and the event streams. Before the first of them it has
- * the runtime read the gateway's `mob_addressing` capability (once per
- * started transport) and refuses, typed, without it. A request that names a
- * mob already (a method's own `mobId`) is sent as the caller wrote it.
+ * paths and adds `mob_id` on each of them: the JSON-RPC requests, the JSON
+ * call on the Console route, the multipart upload and the event streams.
+ * Before the first of them it has the runtime read the gateway's
+ * `mob_addressing` capability (once per started transport) and refuses,
+ * typed, without it. A request that names a mob already (a method's own
+ * `mobId`) is sent as the caller wrote it.
  *
  * It holds no state: everything it reads is the runtime's, live (the runtime
  * is its prototype), and it is frozen, so it refuses every write. It is how
@@ -4202,9 +4572,15 @@ function mobView(runtime: MetaRuntime, mobId: string): MetaRuntime {
       value: async (
         method: string,
         params?: Record<string, unknown>,
-        options: { transportTimeoutMs?: number } = {},
+        options: RpcOptions = {},
       ): Promise<unknown> =>
         runtime._rpc(method, await addressedParams(runtime, mobId, method, params), options),
+    },
+    // No call of a handle takes this path today. The view answers for it all
+    // the same, so that a call which takes it later names its mob.
+    _consoleRpc: {
+      value: async (method: string, params: Record<string, unknown>): Promise<unknown> =>
+        runtime._consoleRpc(method, await addressedParams(runtime, mobId, method, params)),
     },
     sseBridge: { value: (): SseBridge => new SseBridge(runtime, mobId) },
   }) as MetaRuntime;
@@ -4497,6 +4873,46 @@ export class MobHandle {
     );
   }
 
+  /**
+   * Spawn a member from one of the mob's profiles.
+   *
+   * This is the member form of `meta/spawn_member`: `profile` names a
+   * profile of the mob's definition, `meerkatId` names the member, and
+   * `options.initialMessage` is the member's first message, when it has
+   * one. The member is not a roster agent: nothing is declared, and the
+   * member is gone once it is retired.
+   *
+   * `options.kickoffNotices` says whether the phases of the member's kickoff
+   * are told to its wired peers. `"wired_peers"` is what a spawn that states
+   * nothing does. `"off"` tells them nothing and changes nothing else: the
+   * first message is recorded and run once as before, and the member's own
+   * status holds the kickoff's phase. The option is per spawn and is
+   * recorded with the member. A value outside the two throws a `TypeError`
+   * before anything is sent. A gateway of 0.9.22 or earlier does not read
+   * the option: the notices are sent there.
+   */
+  async spawnProfileMember(
+    profile: string,
+    meerkatId: string,
+    options: ProfileMemberSpawnOptions = {},
+  ): Promise<ProfileMemberSpawnResult> {
+    const params: Record<string, unknown> = { profile, meerkat_id: meerkatId };
+    if (options.initialMessage !== undefined) {
+      params.initial_message = options.initialMessage;
+    }
+    if (options.kickoffNotices !== undefined) {
+      if (!KICKOFF_NOTICES.includes(options.kickoffNotices)) {
+        throw new TypeError(
+          `kickoffNotices: expected "wired_peers" or "off", got ${JSON.stringify(options.kickoffNotices)}`,
+        );
+      }
+      params.kickoff_notices = options.kickoffNotices;
+    }
+    return parseProfileMemberSpawnResult(
+      await this._runtime._rpc("meta/spawn_member", params),
+    );
+  }
+
   async reconcile(modules: string[]): Promise<ReconcileResult> {
     return parseReconcileResult(
       await this._runtime._rpc("meta/reconcile", { modules }),
@@ -4549,11 +4965,42 @@ export class MobHandle {
    * {@link CapabilityUnavailableError} and the query is not sent. A query
    * that names no mob on that handle reads no capability.
    *
+   * **Paging.** `query.afterSeq` is the cursor: pass the `seq` of the last
+   * row you read and the rows after it are returned in `seq` order. The log
+   * keeps its newest rows within its limits (see the `eventLog` config
+   * module), so a reader can fall behind the rows kept. It is then told,
+   * never answered short: a query whose `afterSeq` is 1 or more rejects
+   * with `EventLogHistoryTrimmedError` when a row it could have selected
+   * was dropped after that cursor, and with `EventLogCursorAheadError` when
+   * the cursor is past the newest row (a cursor kept from a gateway process
+   * that has since stopped). Both are {@link EventLogCursorRefusedError};
+   * its `resumeAfterSeq` is the cursor the gateway names to read on with:
+   * pass it as the next query's `afterSeq` (`undefined` sends no cursor),
+   * and that query is answered. A reader of a mob, a member or event types
+   * that lost no row is not refused while other rows are dropped.
+   *
+   * **From the start.** A query with no `afterSeq` (or with 0) is answered
+   * the rows the log holds, whether or not older rows were dropped. Pass
+   * `{ requireComplete: true }` as the second argument when the answer must
+   * hold the selection from its first row on, to sum it for one: the query
+   * then rejects with `EventLogHistoryTrimmedError` (`afterSeq` 0) when
+   * rows of its selection were dropped. A gateway without the
+   * `event_log_retention` feature capability ignores the key, and it keeps
+   * every event, so its answer is complete.
+   *
    * A gateway with no event log configured answers an empty list: an empty
    * result does not show that no event happened.
    */
-  async queryEvents(query?: EventQuery): Promise<PersistedEvent[]> {
+  async queryEvents(
+    query?: EventQuery,
+    options?: QueryEventsOptions,
+  ): Promise<PersistedEvent[]> {
+    const requireComplete = options?.requireComplete;
+    if (requireComplete !== undefined && typeof requireComplete !== "boolean") {
+      throw new TypeError("queryEvents: requireComplete must be a boolean");
+    }
     const params = query ? eventQueryToDict(query) : {};
+    if (requireComplete === true) params.require_complete = true;
     if (query?.mobId !== undefined && this.mobId === null) {
       // A named handle asks through its view; the launch's handle asks here.
       await this._runtime._requireFeature(
@@ -5545,6 +5992,7 @@ export class MobHandle {
     };
     if (memory.realm !== undefined) params.realm = memory.realm;
     if (memory.tags !== undefined) params.tags = [...memory.tags];
+    if (memory.reviewByMs !== undefined) params.review_by_ms = memory.reviewByMs;
     return parseAgentMemoryRecord(
       await this._runtime._rpc("meta/agent_memory/remember", params),
     );
@@ -5726,6 +6174,7 @@ export class MobHandle {
     if (memory.recordId !== undefined) params.record_id = memory.recordId;
     if (memory.realm !== undefined) params.realm = memory.realm;
     if (memory.tags !== undefined) params.tags = [...memory.tags];
+    if (memory.reviewByMs !== undefined) params.review_by_ms = memory.reviewByMs;
     return parseAgentMemoryUpdateResult(
       await this._runtime._rpc("meta/agent_memory/update", params),
     );
@@ -5734,7 +6183,9 @@ export class MobHandle {
   /**
    * List durable memory record metadata (id/kind/title/description/age/rank
    * — never bodies). Tier "working_set" (default) returns the top-K ranked
-   * records plus the recent/unranked slice; "full" returns everything.
+   * records plus the recent/unranked slice; "full" returns everything. A
+   * row of a record that holds a review-by time carries it as `reviewByMs`,
+   * and the rows of records past their time come after the others.
    */
   async manifestAgentMemory(
     identity: string,
@@ -5748,6 +6199,30 @@ export class MobHandle {
       await this._runtime._rpc("meta/agent_memory/manifest", params),
     );
     return [...result.records];
+  }
+
+  /**
+   * List the promotions into shared memory that wait on a gate. A steward
+   * dream that judges a note fit for a mob's shared memory raises a gate;
+   * the promotion is committed only when the gate is approved
+   * (`gatingDecide`, as the approver the gate names where it names one).
+   * Each entry carries the gate's id, the approver it names and its
+   * deadline, the steward's rationale and the source whole, oldest first.
+   * A timeout approves nothing.
+   *
+   * The sources and rationales are content agents wrote, possibly from
+   * sessions that read untrusted material: show them as data, and do not
+   * paste them into an agent's ordinary input.
+   */
+  async pendingAgentMemoryPromotions(
+    options: { realm?: string } = {},
+  ): Promise<PendingMemoryPromotion[]> {
+    const params: Record<string, unknown> = {};
+    if (options.realm !== undefined) params.realm = options.realm;
+    const result = parsePendingMemoryPromotionsResult(
+      await this._runtime._rpc("meta/agent_memory/pending_promotions", params),
+    );
+    return [...result.promotions];
   }
 
   // -- Tools --------------------------------------------------------------
@@ -5782,7 +6257,7 @@ export class MobHandle {
     options?: Record<string, unknown>,
   ): Promise<GatingEvaluateResult> {
     return parseGatingEvaluateResult(
-      await this._runtime._rpc("meta/gating/evaluate", {
+      await this._runtime._rpc(GatingMethod.Evaluate, {
         action,
         actor_id: actorId,
         ...(options ?? {}),
@@ -5791,7 +6266,7 @@ export class MobHandle {
   }
 
   async gatingPending(): Promise<GatingPendingEntry[]> {
-    const raw = await this._runtime._rpc("meta/gating/pending");
+    const raw = await this._runtime._rpc(GatingMethod.Pending);
     const entries =
       typeof raw === "object" && raw !== null
         ? (((raw as Record<string, unknown>).pending as unknown[]) ?? [])
@@ -5799,6 +6274,13 @@ export class MobHandle {
     return (entries as unknown[]).map(parseGatingPendingEntry);
   }
 
+  /**
+   * Approve, reject or escalate a pending gating action. A request that
+   * names an approver takes that approver's decision only: a decision made
+   * as another id is refused with an `RpcError` whose `data` is
+   * `{ kind: "approver_mismatch" }`. Tell the refusal apart by that kind,
+   * not by the message.
+   */
   async gatingDecide(
     pendingId: string,
     decision: string,
@@ -5806,7 +6288,7 @@ export class MobHandle {
     options?: Record<string, unknown>,
   ): Promise<GatingDecisionResult> {
     return parseGatingDecisionResult(
-      await this._runtime._rpc("meta/gating/decide", {
+      await this._runtime._rpc(GatingMethod.Decide, {
         pending_id: pendingId,
         decision,
         approver_id: approverId,
@@ -5822,17 +6304,17 @@ export class MobHandle {
    * followed along its escalations to the live successor, which is
    * withdrawn; the result's `pendingId` names the id actually withdrawn. A
    * request already decided, timed out or withdrawn (or whose escalation
-   * chain ended so) answers an unknown id. The chain is read from the gating
-   * audit, which keeps only the last 512 records: if the escalation record
-   * has aged out, withdrawing the original id answers an unknown id although
-   * the successor is still pending, so withdraw the successor by its own id.
+   * chain ended so) answers an unknown id. The owner retains every ID while
+   * a chain stays open. For a legacy snapshot with missing escalation
+   * records, use the current pending ID. Refresh pending requests before
+   * retrying a withdrawal with an unconfirmed commit.
    */
   async gatingWithdraw(
     pendingId: string,
     reason?: string,
   ): Promise<GatingWithdrawResult> {
     return parseGatingWithdrawResult(
-      await this._runtime._rpc("meta/gating/withdraw", {
+      await this._runtime._rpc(GatingMethod.Withdraw, {
         pending_id: pendingId,
         ...(reason === undefined ? {} : { reason }),
       }),
@@ -5840,12 +6322,21 @@ export class MobHandle {
   }
 
   async gatingAudit(limit = 100): Promise<GatingAuditEntry[]> {
-    const raw = await this._runtime._rpc("meta/gating/audit", { limit });
-    const entries =
-      typeof raw === "object" && raw !== null
-        ? (((raw as Record<string, unknown>).entries as unknown[]) ?? [])
-        : [];
-    return (entries as unknown[]).map(parseGatingAuditEntry);
+    return (await this.gatingAuditPage(limit)).entries;
+  }
+
+  /** Resume with nextCursor. A gap means the cursor fell outside the retained log. */
+  async gatingAuditPage(limit = 100, afterAuditId?: string): Promise<GatingAuditPage> {
+    const params: Record<string, unknown> = { limit };
+    if (afterAuditId !== undefined) params.after_audit_id = afterAuditId;
+    const raw = await this._runtime._rpc(GatingMethod.Audit, params);
+    const page = (raw ?? {}) as Record<string, unknown>;
+    return {
+      entries: Array.isArray(page.entries) ? page.entries.map(parseGatingAuditEntry) : [],
+      nextCursor: typeof page.next_cursor === "string" ? page.next_cursor : null,
+      gap: page.gap !== false,
+      retention: typeof page.retention === "string" ? page.retention : "unknown",
+    };
   }
 
   /**
@@ -5856,7 +6347,7 @@ export class MobHandle {
    * deadline.
    */
   async gatingQuestions(): Promise<GatingQuestionSet[]> {
-    const raw = await this._runtime._rpc("meta/gating/questions");
+    const raw = await this._runtime._rpc(GatingMethod.Questions);
     const entries =
       typeof raw === "object" && raw !== null
         ? (((raw as Record<string, unknown>).question_sets as unknown[]) ?? [])
@@ -5869,8 +6360,12 @@ export class MobHandle {
    * asking agent then receives the typed answers. `presentedDigest` is the
    * set's `subjectDigest`. `answers` holds one entry per answered question;
    * at least one is needed, and a question left out reaches the agent as
-   * `unanswered`. The gateway refuses an invalid answer set and a set that
-   * is no longer open as invalid params.
+   * `unanswered`. The gateway refuses a set that is no longer open as
+   * invalid params. A request for an open set that is at fault in one field
+   * rejects with {@link DecisionFieldInvalidError}, which names the field
+   * (for one answer, the question it answers) and the rule it breaks:
+   * nothing was decided, and the same `pendingId` takes the corrected
+   * request.
    */
   async gatingAnswer(
     pendingId: string,
@@ -5884,9 +6379,9 @@ export class MobHandle {
       throw new Error("gatingAnswer needs at least one answer");
     }
     return parseGatingQuestionSetResult(
-      await this._runtime._rpc("meta/gating/decide", {
+      await this._runtime._rpc(GatingMethod.Decide, {
         pending_id: pendingId,
-        decision: "approve",
+        decision: GatingDecision.Approve,
         approver_id: options.approverId,
         presented_digest: options.presentedDigest,
         answers: options.answers.map(gatingQuestionAnswerToWire),
@@ -5904,9 +6399,9 @@ export class MobHandle {
     options: { approverId: string; presentedDigest: string },
   ): Promise<GatingQuestionSetResult> {
     return parseGatingQuestionSetResult(
-      await this._runtime._rpc("meta/gating/decide", {
+      await this._runtime._rpc(GatingMethod.Decide, {
         pending_id: pendingId,
-        decision: "reject",
+        decision: GatingDecision.Reject,
         approver_id: options.approverId,
         presented_digest: options.presentedDigest,
       }),
@@ -5921,7 +6416,7 @@ export class MobHandle {
    * its deadline. A gateway older than alerts answers method not found.
    */
   async gatingAlerts(): Promise<GatingAlert[]> {
-    const raw = await this._runtime._rpc("meta/gating/alerts");
+    const raw = await this._runtime._rpc(GatingMethod.Alerts);
     const entries =
       typeof raw === "object" && raw !== null
         ? (((raw as Record<string, unknown>).alerts as unknown[]) ?? [])
@@ -5935,16 +6430,17 @@ export class MobHandle {
    * alert was acknowledged and when, never by whom. `presentedDigest` is the
    * alert's `subjectDigest`. An alert takes no other decision: there is no
    * call that rejects one. The gateway refuses an alert that is no longer
-   * open as invalid params.
+   * open as invalid params, and a request for an open alert that is at
+   * fault in one field with {@link DecisionFieldInvalidError}.
    */
   async gatingAcknowledge(
     pendingId: string,
     options: { approverId: string; presentedDigest: string },
   ): Promise<GatingAlertResult> {
     return parseGatingAlertResult(
-      await this._runtime._rpc("meta/gating/decide", {
+      await this._runtime._rpc(GatingMethod.Decide, {
         pending_id: pendingId,
-        decision: "approve",
+        decision: GatingDecision.Approve,
         approver_id: options.approverId,
         presented_digest: options.presentedDigest,
       }),
@@ -6002,14 +6498,18 @@ export class MobHandle {
    * Record what the host presenter showed on its channel: the audience, the
    * subject digest, the parts shown, the channel and message references, and
    * the host clock reading `at_ms`.
+   *
+   * `presentation` is a `DecisionPresentation`, which was checked when it was
+   * built, or a record in the gateway's own request shape, which is sent as
+   * it is and read by the gateway alone.
    */
   async decisionsPresent(
     decisionId: string,
-    presentation: Record<string, unknown>,
+    presentation: DecisionPresentation | Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
     return (await this._runtime._rpc("meta/decisions/present", {
       decision_id: decisionId,
-      presentation,
+      presentation: decisionPresentationWire(presentation),
     })) as Record<string, unknown>;
   }
 
@@ -6208,6 +6708,21 @@ export class MobHandle {
     };
     if (options?.namespace !== undefined) params.namespace = options.namespace;
     const raw = await this._runtime._rpc("meta/workgraph/block", params);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
+  }
+
+  /** Reopen a blocked WorkGraph item at the expected revision. */
+  async workgraphUnblock(
+    id: string,
+    expectedRevision: number,
+    options?: { namespace?: string },
+  ): Promise<WorkGraphItem> {
+    const params: Record<string, unknown> = {
+      id,
+      expected_revision: expectedRevision,
+    };
+    if (options?.namespace !== undefined) params.namespace = options.namespace;
+    const raw = await this._runtime._rpc("meta/workgraph/unblock", params);
     return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
@@ -7333,14 +7848,28 @@ export class MobHandle {
     return asWireRecord(raw);
   }
 
-  /** Open a live channel and parse the strict typed channel handle. */
+  /**
+   * Execution identity opens require WebRTC and select it when omitted.
+   * Ordinary opens keep the gateway transport default.
+   */
   async liveOpenTyped(
     identity: string,
     executionIdentity?: LiveExecutionIdentityV1,
     options?: Record<string, unknown>,
   ): Promise<LiveChannelHandle | PendingLiveChannelHandle> {
     let advertisedFeatureCapabilities: readonly string[] = [];
+    const params: Record<string, unknown> = {
+      identity,
+      ...(options ?? {}),
+    };
     if (executionIdentity !== undefined) {
+      if (params.identity !== identity) {
+        throw new TypeError("experimental live/open cannot override the target identity");
+      }
+      if ("transport" in params && params.transport !== "webrtc") {
+        throw new TypeError("experimental live/open requires transport='webrtc'");
+      }
+      params.transport = "webrtc";
       const forbidden = [
         "mode",
         "execution_mode",
@@ -7365,21 +7894,18 @@ export class MobHandle {
         "instructions",
         "member_id",
         "session_id",
-      ].find((field) => Object.prototype.hasOwnProperty.call(options ?? {}, field));
+      ].find((field) => Object.prototype.hasOwnProperty.call(params, field));
       if (forbidden !== undefined) {
         throw new TypeError(`experimental live/open does not accept ${forbidden}`);
       }
-    }
-    if (
-      executionIdentity !== undefined &&
-      (Object.prototype.hasOwnProperty.call(options ?? {}, "model") ||
-        Object.prototype.hasOwnProperty.call(options ?? {}, "provider"))
-    ) {
-      throw new TypeError(
-        "executionIdentity conflicts with legacy top-level model/provider",
-      );
-    }
-    if (executionIdentity !== undefined) {
+      if (
+        Object.prototype.hasOwnProperty.call(params, "model") ||
+        Object.prototype.hasOwnProperty.call(params, "provider")
+      ) {
+        throw new TypeError(
+          "executionIdentity conflicts with legacy top-level model/provider",
+        );
+      }
       const capabilities = await this.capabilities();
       advertisedFeatureCapabilities = capabilities.featureCapabilities;
       if (!supportsLiveExecutionIdentityV1(capabilities)) {
@@ -7390,12 +7916,6 @@ export class MobHandle {
           { capability: LIVE_EXECUTION_IDENTITY_V1 },
         );
       }
-    }
-    const params: Record<string, unknown> = {
-      identity,
-      ...(options ?? {}),
-    };
-    if (executionIdentity !== undefined) {
       Object.assign(
         params,
         liveOpenExecutionIdentityParams(executionIdentity),
@@ -7506,6 +8026,7 @@ export class MobHandle {
     return status;
   }
 
+  /** Connect over WebRTC. An explicit transport must be "webrtc". */
   async liveConnect(
     identity: string,
     executionIdentity: LiveExecutionIdentityV1,
@@ -7515,6 +8036,9 @@ export class MobHandle {
       readonly activationAttempts?: number;
     },
   ): Promise<ActiveLiveChannelConnection> {
+    if (executionIdentity === undefined || executionIdentity === null) {
+      throw new TypeError("liveConnect requires an executionIdentity");
+    }
     const activationPollIntervalMs = options?.activationPollIntervalMs ?? 50;
     const activationAttempts = options?.activationAttempts ?? 200;
     if (!Number.isFinite(activationPollIntervalMs) || activationPollIntervalMs < 0) {
@@ -8270,6 +8794,149 @@ export class MobHandle {
   /** Remove the label set for `runId`. */
   async deleteRunLabels(runId: string): Promise<void> {
     await this._runtime._rpc("meta/run_labels/delete", { run_id: runId });
+  }
+
+  // -- Member hosts: bind, list and revoke on the running mob ------------
+
+  /**
+   * How long the transport waits for the answer of a bind or a revoke: its
+   * own request timeout, and never less than `floorMs`, the time the gateway
+   * may wait for the member host and a margin.
+   */
+  private _hostAnswerTransportTimeoutMs(floorMs: number): number {
+    const configured = this._runtime._transportRequestTimeoutMs();
+    return configured !== undefined && configured > floorMs ? configured : floorMs;
+  }
+
+  /**
+   * List the member hosts this mob tracks (`meta/mob_hosts/list`).
+   *
+   * One {@link MobHostStatus} for each host a bind was started for: a bound
+   * host with its endpoint, authority epoch and declared capabilities, and a
+   * host whose bind is open, was refused or is unfinished
+   * (`bindPhase === "requested"`) with none of them. The read asks no host
+   * anything, changes nothing, and is served by a candidate launch. A mob no
+   * host was bound to answers an empty list.
+   */
+  async hosts(): Promise<MobHostStatus[]> {
+    return parseMobHosts(await this._runtime._rpc("meta/mob_hosts/list", {}));
+  }
+
+  /**
+   * Bind a member host to this running mob (`meta/mob_hosts/bind`).
+   *
+   * `descriptor` is the binding descriptor the member host wrote when it
+   * started (`rkat mob host --descriptor-out`), as the object its JSON
+   * holds: `kind` (`"host"`), `address`, `identity`, `bootstrap_token` and,
+   * for a host that serves live channels, `live_endpoint`. The mob and its
+   * members are left as they are: nothing is stopped, recreated or built
+   * again. The answer's `hostId` is the `placement` of an agent to be placed
+   * on the host, and what {@link revokeHost} takes.
+   *
+   * The descriptor holds the host's one-time bootstrap token. It is sent
+   * once, in this request, and nothing of it is kept: no property, no cache,
+   * no log line. Read it from the host's file when you call this and do not
+   * store it elsewhere.
+   *
+   * The call reaches what the gateway's own connection may do and no more.
+   * What the mob answers is thrown as the `RpcError` the gateway answered,
+   * with the mob's code, data and message. A candidate launch refuses every
+   * bind (`-32047`, `kind` `candidate_launch`).
+   *
+   * A refusal binds nothing, and the mob keeps running. `-32026` with `data`
+   * `{host: hostId}`: the bind made no connection to the descriptor's
+   * address and nothing was sent. `-32602` with no data: the host rejected
+   * it (a token that is not the host's or that an earlier bind used, or a
+   * host another mob of the same id holds). `-32028`: the host has since
+   * ended the binding the mob's entry was made against. After each the host
+   * is listed as `requested`, and {@link revokeHost} clears it. The host
+   * writes a new descriptor once a bind has used its token, so read the file
+   * again for a bind after a revoke. Binding a host that is already bound to
+   * this mob answers the same binding.
+   *
+   * An outcome that is not known is not a refusal: when the host's address
+   * took the bind and no usable answer came, this throws
+   * `MobHostOutcomeUncertainError`, the mob's actor has stopped, and the
+   * gateway has to be started again before the mob takes any work. A bind of
+   * the same host at the same address then settles it.
+   *
+   * The gateway waits for the member host before it answers, so the
+   * transport waits at least 90 seconds for this answer. A caller whose wait
+   * ends first reads {@link hosts} to learn what the mob holds.
+   */
+  async bindHost(descriptor: Readonly<Record<string, unknown>>): Promise<MobBindHostResult> {
+    if (typeof descriptor !== "object" || descriptor === null || Array.isArray(descriptor)) {
+      // Nothing of the argument is quoted: a caller may have passed the
+      // descriptor's text, which holds the token.
+      throw new TypeError(
+        "descriptor must be the object of a member host's binding descriptor " +
+          "(parse the file's JSON first)",
+      );
+    }
+    return parseMobBindHostResult(
+      await this._runtime._rpc(
+        "meta/mob_hosts/bind",
+        { descriptor: { ...descriptor } },
+        {
+          transportTimeoutMs: this._hostAnswerTransportTimeoutMs(
+            MOB_HOST_BIND_TRANSPORT_FLOOR_MS,
+          ),
+        },
+      ),
+    );
+  }
+
+  /**
+   * Revoke a member host of this running mob (`meta/mob_hosts/revoke`).
+   *
+   * `hostId` is the host's id, as {@link bindHost} and {@link hosts} answer
+   * it. A bound host is told first and ends the members the mob placed on
+   * it; the answer names them (`releasedMembers`). Their placement stays
+   * recorded: the mob does not move them to another host. A host that is
+   * only `requested` is cleared without a word to any host. The mob's other
+   * members are left as they are.
+   *
+   * A candidate launch refuses every revoke (`-32047`, `kind`
+   * `candidate_launch`), and what the mob answers is thrown as the `RpcError`
+   * the gateway answered.
+   *
+   * A bound host that is down cannot be revoked: the mob ends a binding only
+   * with the host's answer. The revoke is refused `-32026` with `data`
+   * `{host: hostId}`, nothing was sent, the host stays `bound` and the mob
+   * keeps running. The revoke is then owed: a bind of that host is refused
+   * until it has gone through. Call this again once the host serves at its
+   * address again. A gateway that is started again sends the owed revoke
+   * itself, and tries again while nothing takes a connection at the host's
+   * address: started while the host is down, it still lists the host as
+   * bound, and the revoke is still owed.
+   *
+   * When the host's address took the revoke and no usable answer came, the
+   * outcome is not known and this throws `MobHostOutcomeUncertainError`: the
+   * mob's actor has stopped. The gateway that is started again sends the
+   * revoke again itself, and the mob runs once the host answers it or
+   * nothing listens at the host's address. While the host takes connections
+   * and does not answer, the mob does not run.
+   *
+   * The gateway waits for a bound host to end its members before it answers,
+   * so the transport waits at least 150 seconds for this answer. A caller
+   * whose wait ends first reads {@link hosts} to learn whether the mob still
+   * tracks the host.
+   */
+  async revokeHost(hostId: string): Promise<MobRevokeHostResult> {
+    if (typeof hostId !== "string" || hostId === "") {
+      throw new TypeError("hostId must be a non-empty string: a host's id");
+    }
+    return parseMobRevokeHostResult(
+      await this._runtime._rpc(
+        "meta/mob_hosts/revoke",
+        { host_id: hostId },
+        {
+          transportTimeoutMs: this._hostAnswerTransportTimeoutMs(
+            MOB_HOST_REVOKE_TRANSPORT_FLOOR_MS,
+          ),
+        },
+      ),
+    );
   }
 }
 

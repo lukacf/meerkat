@@ -200,6 +200,16 @@ impl SessionToolGrants for RuntimeSessionToolGrants {
         })
     }
 
+    async fn hold_ungranted_mcp_server(
+        &self,
+        server: &str,
+        exposed: &BTreeSet<meerkat_core::types::ToolName>,
+    ) -> Result<Box<dyn Send>, meerkat_core::mcp_attachment::McpAttachmentRefusal> {
+        self.service
+            .hold_ungranted_mcp_server(&self.subjects, server, exposed)
+            .await
+    }
+
     async fn granted_servers(
         &self,
         servers: &BTreeSet<String>,

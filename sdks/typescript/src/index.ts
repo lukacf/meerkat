@@ -59,6 +59,9 @@ export type {
 export { LiveChannel } from "./live.js";
 export type { LiveChannelOptions } from "./live.js";
 export {
+  answerGptLiveVideoOffer,
+  prepareGptLiveCamera,
+  waitForLiveWebrtcIce,
   answerLiveWebrtcOffer,
   applyLiveAssistantPlaybackHint,
   isLiveWebrtcBootstrap,
@@ -70,6 +73,10 @@ export {
   liveWebrtcMediaConstraints,
 } from "./live_webrtc.js";
 export type {
+  GptLiveVideo,
+  GptLiveVideoOptions,
+  GptLiveVideoPeer,
+  GptLiveVideoSource,
   LiveAssistantPlaybackGateOptions,
   LiveAssistantPlaybackHint,
   LiveAudioParamLike,
@@ -274,6 +281,7 @@ export type {
   SystemPromptVersionIdentity,
   SessionToolResult,
   SkillQuarantineDiagnostic,
+  SkillResolutionFailure,
   SkillRuntimeDiagnostics,
   SkillKey,
   SkillRef,
@@ -467,10 +475,13 @@ export type { BinaryIntegrityFailure } from "./binary-errors.js";
 
 export { CONTRACT_VERSION } from "./generated/types.js";
 export {
+  AUTH_REAUTH_REQUIRED_REASON,
   WIRE_AUTH_ERROR_DETAILS,
   WIRE_AUTH_ERROR_REASONS,
   authErrorDetail,
   authErrorReason,
+  signInRequired,
+  type SignInRequired,
 } from "./auth-errors.js";
 export type { WireAuthErrorDetail, WireAuthErrorReason } from "./generated/types.js";
 export { INSTRUCTION_SET_ERROR_CODES, instructionSetCode } from "./instructions.js";
@@ -508,26 +519,47 @@ export type {
   WorkOrderState,
   WorkOrdersResult,
 } from "./types.js";
-// The responsibility register: the read's types, the closed vocabularies
-// and the checked readers.
+// The responsibility register's keyed inputs, history and citations.
+export { WorkRegisterClient, type WorkRegisterTransport } from "./work-register-client.js";
+export { parseWorkRegisterOutcome } from "./work-register-input.js";
 export {
+  WORK_DECISION_CERTAINTIES,
+  WORK_DECISION_DURATIONS,
+  WORK_DECISION_STRENGTHS,
   WORK_PARTICIPANT_ROLES,
   WORK_PROPOSAL_STATES,
   WORK_REGISTER_REFUSAL_CODES,
   WORK_REGISTER_ROLES,
+  WORK_REGISTER_STEPS,
   WORK_RESPONSIBILITY_STATES,
   WORK_RULING_STATES,
   WORK_VERDICTS,
+  decisionTraceById,
+  operativeWorkRulings,
+  parseWorkRegisterCitation,
   parseWorkRegisterReadback,
   parseWorkRegisterRefusal,
   workRegisterRefusal,
+  workRulingById,
 } from "./work-register.js";
+export type { WorkDecisionTrace } from "./work-register.js";
+export type {
+  WorkDecisionCertainty,
+  WorkDecisionDuration,
+  WorkDecisionInterpretation,
+  WorkDecisionStrength,
+} from "./generated/types.js";
 export type {
   WireWorkRegisterRefusal,
   WorkActorRecord,
   WorkActorSource,
+  WorkAdmission,
   WorkDeciderBinding,
+  WorkDecisionAuthority,
   WorkDecisionGrant,
+  WorkDecisionIdentity,
+  WorkDecisionSubject,
+  WorkDecisionTerms,
   WorkDelegationRead,
   WorkGrantSource,
   WorkParticipant,
@@ -536,7 +568,14 @@ export type {
   WorkProposalAnswer,
   WorkProposalState,
   WorkRegisterErrorData,
+  WorkRegisterInput,
+  WorkRegisterInputParams,
+  WorkRegisterOutcome,
+  WorkRegisterReceipt,
+  WorkRegisterStep,
   WorkRegisterReadParams,
+  WorkRegisterCitation,
+  WorkRegisterCiteParams,
   WorkRegisterReadback,
   WorkRegisterRefusalCode,
   WorkRegisterRole,
@@ -546,6 +585,8 @@ export type {
   WorkRuling,
   WorkRulingException,
   WorkRulingRead,
+  WorkRulingRevocation,
+  WorkRulingSpend,
   WorkRulingState,
   WorkVerdict,
 } from "./types.js";
@@ -829,6 +870,7 @@ export type {
   WireMobDestroyIncompleteData,
   WireMobDestroyMemberRefusal,
   WireMobDestroyReport,
+  WireMobKickoffNotices,
   WireMobMemberStatus,
   WireMobProfile,
   WireMobRuntimeMode,
@@ -921,6 +963,12 @@ export type {
   ExternalToolDeltaPhase,
   MalformedEvent,
   UnknownEvent,
+  ModelFallbackEvent,
+  ModelFallbackStagedEvent,
+  ModelFallbackSkippedEvent,
+  ModelFallbackCommittedEvent,
+  ModelFallbackTargetFailedEvent,
+  ModelFallbackSkipReason,
   ProviderTokenAccounting,
   StopReason,
   ToolCallArguments,
@@ -940,4 +988,11 @@ export {
   isExtractionSucceeded,
   isExtractionFailed,
   isRunFailed,
+  isSkillResolutionFailed,
+  MODEL_FALLBACK_SKIP_REASONS,
+  isModelFallbackEvent,
+  isModelFallbackStaged,
+  isModelFallbackSkipped,
+  isModelFallbackCommitted,
+  isModelFallbackTargetFailed,
 } from "./events.js";

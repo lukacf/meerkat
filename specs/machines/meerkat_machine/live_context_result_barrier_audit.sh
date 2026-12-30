@@ -70,7 +70,7 @@ cp "${ci_cfg}" "${audit_cfg}"
 replace_exact_line "SPECIFICATION Spec" "SPECIFICATION AuditSpec" "${audit_cfg}"
 replace_exact_line "  SessionIdValues = {}" '  SessionIdValues = {"sessionid_1"}' "${audit_cfg}"
 replace_exact_line "  AgentRuntimeIdValues = {}" '  AgentRuntimeIdValues = {"runtime_1"}' "${audit_cfg}"
-replace_exact_line "  SessionLlmIdentityValues = {}" '  SessionLlmIdentityValues = {"identity_1"}' "${audit_cfg}"
+replace_exact_line "  SessionLlmIdentityValues <- SessionLlmIdentityValuesCi" '  SessionLlmIdentityValues <- AuditIdentityValues' "${audit_cfg}"
 replace_exact_line "  OperationIdValues = {}" '  OperationIdValues = {"operation_1"}' "${audit_cfg}"
 replace_exact_line "  StringValues = {}" '  StringValues = {"", "channel_a", "profile_1", "pending_a", "owner_1", "ready_1", "activation_a", "lease_1", "digest_s", "append_boot", "append_2", "digest_1", "commit_1", "interaction_1", "turn_1", "worker_1", "result_1"}' "${audit_cfg}"
 replace_exact_line "INVARIANTS" "INVARIANTS

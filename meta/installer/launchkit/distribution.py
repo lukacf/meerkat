@@ -49,8 +49,10 @@ def _published(version):
     raise DistributionError("The published runtime version is unsupported.")
 
 
-TOP_LEVEL = {"start.sh", "README.md", "GETTING_STARTED.md", "FRONTEND_INTEGRATION.md",
+TOP_LEVEL = {"start.sh", "meta-forge", "README.md", "GETTING_STARTED.md", "FRONTEND_INTEGRATION.md",
     "pyproject.toml", "requirements-standalone.txt"}
+# Launchers run directly (./meta-forge) as well as through bash.
+EXECUTABLE = {"start.sh", "meta-forge"}
 REQUIRED = (TOP_LEVEL - {"GETTING_STARTED.md", "FRONTEND_INTEGRATION.md"}) | {"launchkit/distribution.py", "launchkit/server.py",
     "launchkit/bootstrap.py", "launchkit/generator.py",
     "web/freeform-animation.mjs", "web/dist/index.html", "web/dist/app.js", "web/dist/app.css"}
@@ -62,6 +64,15 @@ MAX_TOTAL = 64 * 1024 * 1024
 
 class DistributionError(ValueError):
     pass
+
+
+class PairingRefusal(DistributionError):
+    """A refusal that names both sides of a mismatch between releases.
+
+    Its sentence is built from versions, digest prefixes and fixed words
+    only, so the entry point prints it as it is, where every other refusal is
+    answered with one general sentence.
+    """
 
 
 def _public_path(name):
@@ -91,6 +102,9 @@ def _digest(content):
     return hashlib.sha256(content).hexdigest()
 
 
+WORKBOOK_ENCODER = "connect/crates/meerkat-connect/examples/workbook/xlsx.mjs"
+
+
 def _frontend_inputs(root):
     """Require the prebuilt assets to contain the current public source inputs."""
     inputs = {}
@@ -106,9 +120,14 @@ def _frontend_inputs(root):
                 raise DistributionError("The prebuilt frontend source map is invalid.")
             path = source_map.parent / name
             resolved = path.resolve()
-            if not resolved.is_relative_to(repo):
+            # One shared public source lives in Connect. Bind its exact
+            # checkout path and bytes, leaving every other sibling out.
+            if name == f"../../../../{WORKBOOK_ENCODER}" and resolved == repo.parent / WORKBOOK_ENCODER:
+                located = Path(WORKBOOK_ENCODER)
+            elif resolved.is_relative_to(repo):
+                located = resolved.relative_to(repo)
+            else:
                 raise DistributionError("The prebuilt frontend is stale. Build it from the current checkout first.")
-            located = resolved.relative_to(repo)
             # Installed packages are not public source inputs: package-lock.json
             # pins them, and their own source maps can name files the packages
             # do not ship (inline-style-parser's index.js, the MCP SDK's
@@ -273,7 +292,7 @@ def package(root, wheel, output):
         for name, content in sorted(files.items()):
             info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
-            info.external_attr = (stat.S_IFREG | dom_modes.get(name, 0o755 if name == "start.sh" else 0o644)) << 16
+            info.external_attr = (stat.S_IFREG | dom_modes.get(name, 0o755 if name in EXECUTABLE else 0o644)) << 16
             archive.writestr(info, content)
     return {"archive": str(output), "sha256": _digest(output.read_bytes()), "files": len(files),
         "sdk_wheel_sha256": manifest["files"][wheel_name], "sdk_version": version, "native_executed": False}
@@ -419,6 +438,8 @@ def main():
             print(json.dumps(package(args.root, args.sdk_wheel, args.output), sort_keys=True))
         else:
             parser.error("Supply --verify, or both --sdk-wheel and --output.")
+    except PairingRefusal as refusal:
+        parser.exit(1, f"{refusal}\n")
     except (DistributionError, OSError, ValueError, KeyError, zipfile.BadZipFile):
         parser.exit(1, "Standalone preparation could not verify its public package inputs. Unpack a fresh bundle or rebuild from the complete source checkout.\n")
 

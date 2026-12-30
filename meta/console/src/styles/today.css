@@ -5,6 +5,10 @@
    Header, glance strip, then a body that does not scroll itself: the
    drawer layout's main column scrolls (the day lanes, the filters and the
    story), and the detail drawer stays beside it. */
+@container cc-pane (max-width: 470px) or (max-height: 620px) {
+  .today .cc-glance-toggle { display: flex; }
+  .today .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
+}
 .today__body {
   display: flex;
   flex-direction: column;
@@ -12,6 +16,7 @@
   padding-bottom: 0;
 }
 .today__body > .cc-drawer-layout { flex: 1 1 auto; min-height: 0; }
+.today__body .cc-drawer-layout__main { overflow-anchor: none; }
 .today__main {
   display: flex;
   flex-direction: column;
@@ -20,13 +25,101 @@
 
 /* The day lanes: full bleed, the label column inset like the panel. */
 .today__lanes {
+  position: relative;
   flex: none;
-  padding: 10px 0 12px;
+  padding: 10px clamp(8px, 2%, 18px) 12px 0;
   border-bottom: 1px solid var(--_cc-border-soft);
   background: var(--_cc-surface-raised);
 }
-.today__lanes .cc-lanes { padding-right: var(--_cc-panel-pad-x); box-sizing: border-box; }
 .today__lanes .cc-skeleton { padding: 0 var(--_cc-panel-pad-x); }
+
+.today__lane-controls,
+.today__lane-controls > button {
+  display: flex;
+  align-items: center;
+}
+.today__lane-controls {
+  flex-wrap: wrap;
+  min-height: 32px;
+  padding-inline-start: var(--_cc-panel-pad-x);
+  justify-content: space-between;
+  margin: -6px 0 3px;
+  gap: 4px;
+  font-size: 12px;
+}
+.today__lanes:has(.today__lane-controls > button:first-child[aria-expanded=false]) { padding-bottom: 4px; }
+.today__lane-controls > button {
+  white-space: nowrap;
+  min-height: 28px;
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--_cc-foreground);
+  gap: 4px;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+}
+/* On one page the empty corner above the lane names has room for
+   the disclosure. Keep it in the tab order without adding a row. */
+.today__lane-controls.is-inline {
+  position: absolute;
+  top: 2px;
+  left: 0;
+  min-height: 28px;
+  margin: 0;
+  z-index: 1;
+}
+@container cc-panel (max-width: 470px) {
+  .today__lane-controls.is-inline .today__lane-prefix { display: none; }
+}
+@container cc-panel (max-width: 295px) {
+  .today__lane-prefix { display: none; }
+  .today__lane-controls .cc-pages { margin-left: auto; }
+}
+.today__lane-controls > button:first-child > span::first-letter { text-transform: uppercase; }
+.today__lane-controls > button:hover { color: var(--_cc-member-accent); }
+.today__lane-controls > button svg { width: 14px; height: 14px; }
+.today__lane-controls > button:first-child[aria-expanded=false] svg { transform: rotate(-90deg); }
+.today__lane-controls .today__fit-time {
+  justify-content: center;
+  color: var(--_cc-foreground-muted);
+  font-weight: 500;
+  min-width: 28px;
+  margin-left: 6px;
+  padding-inline: 5px;
+  border-radius: var(--_cc-radius-sm);
+}
+.today__lane-controls .today__fit-time:hover { background: var(--_cc-surface-hover); }
+.today__lane-controls .today__fit-time[aria-pressed=true] {
+  background: var(--_cc-member-accent-soft);
+  color: var(--_cc-accent-ink);
+}
+.today__lane-chart { position: relative; }
+.today__fit-range {
+  position: absolute;
+  left: var(--_cc-panel-pad-x);
+  top: 2px;
+  color: var(--_cc-accent-ink);
+  font: 500 11px/14px var(--_cc-font-mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+@container cc-panel (max-width: 405px) {
+  .today__lane-controls:has(.today__find-agent) .today__fit-time span { display: none; }
+}
+@container cc-panel (max-width: 334px) {
+  .today__lane-controls:has(.today__fit-time) .today__lane-prefix { display: none; }
+}
+.today__nearby {
+  padding: 4px 8px;
+  background: var(--_cc-surface-raised);
+  border-block-end: 1px solid var(--_cc-border-soft);
+}
+.today__nearby .cc-pages { justify-content: space-between; }
+.today__nearby .cc-pages__range { min-width: 0; }
+.today__nearby .today__find-mark { max-width: 100%; }
+
 
 .today__filters {
   position: sticky;
@@ -34,6 +127,82 @@
   z-index: 3;
   background: var(--_cc-surface-card);
 }
+
+/* Keep the search and counts together when one more digit or a Clear
+   action would otherwise push the entire chip group onto its own row. */
+@container cc-panel (min-width: 480px) {
+  .today__filters .cc-filterbar__search {
+    min-width: 0;
+    flex: 1 1 168px;
+    max-width: 320px;
+  }
+  .today__filters .cc-filterbar__search :is(.cc-search__box, .cc-search__input) {
+    min-width: 0;
+    width: 100%;
+  }
+}
+@container cc-panel (min-width: 480px) and (max-width: 819px) {
+  .today__filters .cc-filterbar__search { flex-basis: 100%; max-width: none; }
+  .today__filters .cc-filterbar__search:has(~ .cc-filterbar__clear) { padding-right: 60px; }
+  .today__filters .cc-filterbar__clear { position: absolute; top: 11px; right: var(--_cc-panel-pad-x); }
+}
+
+/* In a very short split, the collapsed chart and the event filters can
+   share a row. Leave the search field and the first event in sight. */
+.today__main.is-short .today__filters {
+  position: relative;
+  padding: 5px 8px;
+  flex-wrap: nowrap;
+  gap: 5px;
+}
+.today__main.is-short .cc-filterbar__search {
+  flex: 1 1 100%;
+  max-width: 320px;
+  min-width: 0;
+  padding-right: 0;
+}
+.today__main.is-short .cc-filterbar__search :is(.cc-search__box, .cc-search__input) {
+  min-width: 0;
+  width: 100%;
+}
+.today__main.is-short .cc-filterbar__clear {
+  position: static;
+  flex: none;
+  padding-inline: 5px;
+}
+.today__event-type { flex: none; }
+.today__main.is-short .today__hour { padding-block: 4px; }
+.today__main.is-inline {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.today__main.is-inline .today__lanes {
+  display: flex;
+  align-items: center;
+  background: var(--_cc-surface-card);
+  padding: 4px 0 4px 8px;
+}
+.today__main.is-inline .today__lane-controls { padding: 0; margin: 0; gap: 6px; }
+.today__main.is-inline .today__story { grid-column: 1 / -1; }
+@container cc-panel (max-width: 580px) {
+  .today__main.is-short .cc-search__key,
+  .today__main.is-inline .today__lane-prefix,
+  .today__main.is-inline .cc-search-picker__caption { display: none; }
+  .today__main.is-inline .today__find-agent { width: 28px; padding: 0; }
+  .today__main.is-short .cc-search__input:placeholder-shown { padding-right: 4px; }
+}
+/* Find agent stays in the chart on a narrow phone. */
+@container cc-panel (max-width: 414px) {
+  .today__main.is-inline .today__find-agent { display: none; }
+  .today__main.is-inline .cc-filterbar__clear { padding-inline: 1px; }
+  .today__main.is-inline .today__event-type .cc-select__control { padding-inline: 7px 18px; font-size: 11.5px; }
+  .today__main.is-inline .today__event-type .cc-select__chevron { right: 6px; }
+}
+@container cc-panel (max-width: 290px) {
+  .today__main.is-inline:has(.cc-filterbar__clear) { display: flex; }
+}
+.today__main.is-inline .cc-search__icon { display: none; }
+.today__main.is-inline .cc-search__input { padding-left: 8px; }
 
 /* ── The story ─────────────────────────────────────────────────── */
 .today__story {
@@ -242,9 +411,70 @@
 .today__drawer-arrow { width: 14px; height: 14px; color: var(--_cc-foreground-meta); }
 .today__drawer-words .cc-agent { display: inline; }
 
+/* Allow the title, time span and two actions to share the row on a phone. */
+@container cc-panel (max-width: 359px) {
+  .today .cc-panel-head--v2:not(:has(.cc-panel-head__lead)) .cc-panel-head__actions {
+    max-width: calc(100cqw - 96px);
+  }
+  .today .cc-panel-head__view { margin-right: 0; }
+}
+
 /* Narrow panes: the time column shrinks, the rail stays. */
 @container cc-panel (max-width: 479px) {
   .today__row { grid-template-columns: 36px 12px minmax(0, 1fr) auto; column-gap: 8px; }
   .today__meta { padding-left: 0; }
   .today__lead > .cc-agent__avatar { display: none; }
+}
+
+.logs__agent.cc-btn { max-width: min(100%, 220px); }
+.today__lane-controls .today__find-agent {
+  margin-left: auto;
+  font-weight: 500;
+  min-width: 28px;
+  max-width: min(42%, 260px);
+}
+.today__lane-controls .today__find-agent svg { flex: none; }
+@container cc-panel (max-width: 519px) {
+  .today__lane-controls .today__find-agent { width: 28px; padding: 0; }
+  .today__find-agent .cc-search-picker__caption { display: none; }
+  .today__lane-controls { column-gap: 0; }
+  .today .cc-pages { gap: 0; }
+}
+
+/* Recent-history coverage is shared by Today and Logs. */
+.activity-history__trigger {
+  appearance: none;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  color: inherit;
+  background: none;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  text-decoration: underline dotted var(--_cc-border-strong);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.activity-history__trigger svg { width: 13px; height: 13px; vertical-align: -2px; }
+.activity-history__trigger:hover, .activity-history__trigger[aria-expanded="true"] { color: var(--_cc-member-accent); }
+.activity-history__trigger:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: -2px; }
+.cc-popover.activity-history {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 14px 14px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.activity-history > * { flex: none; }
+.activity-history p { margin: 0; color: var(--_cc-foreground-meta); }
+.activity-history p.activity-history__failed { color: var(--_cc-warning-ink); }
+.activity-history__head, .activity-history__actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.activity-history__head { font-size: 14px; justify-content: space-between; }
+.activity-history__bar { margin-top: 5px; background: var(--_cc-border-soft); border-radius: 2px; overflow: hidden; }
+.activity-history__bar > span { display: block; height: 4px; background: var(--_cc-member-accent); }
+
+@container cc-pane (max-height: 460px) and (max-width: 332px) {
+  .today .cc-panel-head__view .cc-seg__btn { padding-inline: 5px; }
 }

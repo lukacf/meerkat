@@ -4,13 +4,18 @@ description: "Give agents the integrations they need to get work done."
 icon: "toolbox"
 ---
 
-Meerkat Connect lets agents find, configure and use integrations. Describe the work you need done; the setup agent selects the software, prepares its configuration and brings the required installation and access decisions to you.
+An agent can discover a missing tool, ask you to review it and use it to
+finish the task in the same conversation. For example, ask for a shipment
+report in Excel. You choose where the writer may save the file and review
+the operation before the agent can write it.
 
-Connect includes 100 service integrations and can research Python, Node and MCP packages beyond its library. Use it from the terminal, embed setup in your application's Console, or use its SDKs directly.
+Use [Connect for a running agent](/quickstart#give-one-agent-a-tool) from
+the terminal or link the optional Rust library into your host. Forge uses
+Connect when a team needs a service. You can use Connect on its own.
 
 <CardGroup cols={2}>
-  <Card title="Install Connect" icon="terminal" href="/quickstart">
-    Set up your first integration and use it from a Meerkat agent.
+  <Card title="Choose a setup" icon="terminal" href="/quickstart">
+    Try one agent first, or configure a realm for later use.
   </Card>
   <Card title="Explore the library" icon="boxes-stacked" href="/library/adoption">
     Connect communication, development, research, data and business services.
@@ -27,7 +32,7 @@ Connect includes 100 service integrations and can research Python, Node and MCP 
 
 Ask for an outcome: "Read last week's updates from these Slack channels and draft a summary for the team." The agent works out which integrations and operations the task needs. You review the selected software, account and access before it is used.
 
-In the **CLI**, choose a realm, complete setup, then use the integration through an ordinary `rkat` agent in that realm. In an **integrated Console**, the application presents setup alongside the original conversation and manages the return to that task.
+With the **standalone realm CLI** from a `connect-v` release, choose a realm, complete setup, then use the integration through an ordinary `rkat` agent in that realm. In an **integrated Console**, the application presents setup alongside the original conversation and manages the return to that task.
 
 ## Control the access
 

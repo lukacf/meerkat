@@ -59,21 +59,24 @@ test("only a present and completed blocker resolves", () => {
   assert.equal(target.ready, false);
 });
 
-test("ready comes from the server's ready ids, cross-checked against blockers and the stored count", () => {
+test("ready comes from the server's ready ids, cross-checked against the blockers the snapshot holds", () => {
   const items = [
     item("free", at(0)),
     item("waiting", at(1)),
     item("blocker", at(2), { status: "in_progress" }),
-    item("stale", at(3), { machine_state: { unresolved_blocker_count: 2 } }),
+    item("counted", at(3), { machine_state: { unresolved_blocker_count: 2 } }),
   ];
   const edges = [blocks("blocker", "waiting")];
-  const model = buildWorkGraphModel({ items, edges, readyItemIds: ["free", "waiting", "stale"], now: NOW });
+  const model = buildWorkGraphModel({ items, edges, readyItemIds: ["free", "waiting", "counted"], now: NOW });
   assert.equal(model.readySource, "server");
   assert.equal(model.items.get("free")!.ready, true);
   assert.equal(model.items.get("waiting")!.ready, false, "an unresolved blocker in the snapshot overrides the set");
-  assert.equal(model.items.get("stale")!.ready, false, "a stored unresolved count overrides the set");
+  // The count an item stores is what the runtime counted when it last
+  // checked that item (at a claim, or at a host's readiness sweep). The
+  // ready ids are its word at this read, judged from every item and link.
+  assert.equal(model.items.get("counted")!.ready, true, "a stored blocker count does not override the set");
   assert.equal(model.items.get("blocker")!.ready, false, "items outside the set are not ready");
-  assert.equal(model.counts.ready, 1);
+  assert.equal(model.counts.ready, 2);
 
   // An empty set is an answer, not a missing field: nothing is ready.
   const none = buildWorkGraphModel({ items, edges, readyItemIds: [], now: NOW });
@@ -99,6 +102,76 @@ test("without ready ids the client rule applies: open, unblocked, children done,
   assert.equal(model.readySource, "client");
   const ready = [...model.items.values()].filter((entry) => entry.ready).map((entry) => entry.id);
   assert.deepEqual(ready, ["plain", "due-past"]);
+});
+
+test("without ready ids an in-progress item needs an expired lease as well as a clear path", () => {
+  const claimed = (id: string, expiry: number, hasOwner = true) => item(id, new Date(NOW - 10000).toISOString(), {
+    status: "in_progress", claim: {
+      owner: hasOwner ? { key: { id: "agent-a", kind: "identity" } } : undefined,
+      lease_expires_at: new Date(expiry).toISOString(),
+    },
+  });
+  const items = [
+    claimed("expired", NOW), claimed("existing", NOW + 1000), claimed("blocked", NOW - 1), claimed("no owner", NOW - 1, false),
+  ];
+  const edges = [{ kind: "blocks", from_id: "existing", to_id: "blocked" }];
+  const model = buildWorkGraphModel({ items, edges, now: NOW });
+  assert.deepEqual([...model.items.values()].filter(item => item.ready).map(item => item.id), ["expired"]);
+  const server = buildWorkGraphModel({ items, edges, now: NOW, readyItemIds: [] });
+  assert.equal(server.counts.ready, 0);
+});
+
+test("an item waits on one that is not shown only where the ready ids leave an open item out", () => {
+  const items = [
+    item("started", at(0), { status: "in_progress", machine_state: { unresolved_blocker_count: 1 } }),
+    item("held", at(1), { status: "blocked", machine_state: { unresolved_blocker_count: 1 } }),
+    item("counted", at(2), { machine_state: { unresolved_blocker_count: 1 } }),
+    item("left-out", at(3)),
+    item("free", at(4)),
+    item("named", at(5)),
+  ];
+  const edges = [blocks("started", "named")];
+  const model = buildWorkGraphModel({ items, edges, readyItemIds: ["counted", "free"], now: NOW });
+  const waits = (id: string) => model.items.get(id)!.waitsUnseen;
+  // The runtime's word at the read: open, not among the ready ids, and
+  // nothing held says why.
+  assert.equal(waits("left-out"), true);
+  assert.equal(waits("free"), false);
+  // Among the ready ids: the runtime says it can start. The count an item
+  // stores is what the runtime counted at an earlier check of that item.
+  assert.equal(waits("counted"), false, "an item the runtime calls ready does not wait");
+  // The ready ids say nothing of an item in progress or blocked, and the
+  // stored count may be old: nothing is said.
+  assert.equal(waits("started"), false, "in progress");
+  assert.equal(waits("held"), false, "blocked");
+  // Its blocker is held: the blocker is named instead.
+  assert.equal(waits("named"), false, "a held blocker says why");
+  assert.deepEqual(model.items.get("named")!.unresolvedBlockerIds, ["started"]);
+
+  // A runtime that sends no ready ids says nothing of the kind.
+  const older = buildWorkGraphModel({ items, edges, readyItemIds: null, now: NOW });
+  for (const entry of items) assert.equal(older.items.get(entry.id!)!.waitsUnseen, false, entry.id);
+});
+
+test("whether an item waits on one that is not shown is judged at the time of the read", () => {
+  // The runtime read at 12:00 and left three open items out of the ready
+  // ids. Two may not start yet: their own time says why.
+  const capturedAt = "2026-07-08T12:00:00Z";
+  const items = [
+    item("later", at(0), { not_before: "2026-07-08T12:00:30Z" }),
+    item("snoozed", at(1), { snoozed_until: "2026-07-08T12:00:10Z" }),
+    item("unexplained", at(2)),
+  ];
+  // The reader's clock is a minute past the read: both times have passed on it.
+  const readerClock = Date.parse(capturedAt) + 60_000;
+  const model = buildWorkGraphModel({ items, edges: [], readyItemIds: [], capturedAt, now: readerClock });
+  assert.equal(model.items.get("later")!.waitsUnseen, false, "not before a time after the read");
+  assert.equal(model.items.get("snoozed")!.waitsUnseen, false, "snoozed past the read");
+  assert.equal(model.items.get("unexplained")!.waitsUnseen, true);
+
+  // A read that carries no time is judged at the reader's clock.
+  const untimed = buildWorkGraphModel({ items, edges: [], readyItemIds: [], now: readerClock });
+  assert.equal(untimed.items.get("later")!.waitsUnseen, true);
 });
 
 // ── Critical path ────────────────────────────────────────────────────────
@@ -300,7 +373,7 @@ test("graph edges carry their kind and words; done goals fold and cancelled item
   fixture.items.push(item("dropped", at(14), { status: "cancelled" }));
   fixture.edges.push(parent("dropped", "vendor"));
   const model = buildWorkGraphModel({ ...fixture, now: NOW });
-  const graph = buildWorkGraphGraph(model, { now: NOW });
+  const graph = buildWorkGraphGraph(model, { now: NOW, crossFrameLinks: "all" });
   assert.deepEqual(graph.edges.map((edge) => [edge.id, edge.label, edge.attributes?.["data-kind"]]), [
     ["blocks:freeze:regression", "blocks", "blocks"],
     ["blocks:regression:publish", "blocks", "blocks"],
@@ -309,6 +382,35 @@ test("graph edges carry their kind and words; done goals fold and cancelled item
     ["parent:announce:vendor", "also under", "parent"],
   ]);
   assert.equal(graph.edgeLabels, "always");
+  assert.equal(graph.crossFrameHidden, 0);
+  // A link between two frames is left out until one of its ends is selected,
+  // and counted on both cards until then.
+  const quiet = buildWorkGraphGraph(model, { now: NOW });
+  assert.deepEqual(quiet.edges.map((edge) => edge.id), [
+    "blocks:freeze:regression",
+    "blocks:regression:publish",
+    "blocks:publish:announce",
+  ]);
+  assert.equal(quiet.crossFrameHidden, 2);
+  assert.equal(quiet.nodes.find((node) => node.id === "announce")!.data?.crossLinks, 1);
+  assert.match(quiet.nodes.find((node) => node.id === "announce")!.title ?? "", /1 link to other goals/);
+  assert.equal(quiet.nodes.find((node) => node.id === "announce")!.ariaLabel, "announce, Open, 1 link to other goals");
+  assert.deepEqual(
+    buildWorkGraphGraph(model, { now: NOW, selectedId: "loose" }).edges.map((edge) => edge.id).filter((id) => id.includes("loose")),
+    ["supersedes:docs-api:loose"],
+  );
+  // The critical path is no exception: its cards carry the accent, its link
+  // between two frames is drawn with the others, and the focus draws it whole.
+  const chain = buildWorkGraphModel({
+    items: [item("g1", at(0)), item("a", at(1)), item("g2", at(2)), item("b", at(3))],
+    edges: [parent("a", "g1"), parent("b", "g2"), blocks("a", "b")],
+    now: NOW,
+  });
+  const accented = buildWorkGraphGraph(chain, { now: NOW, highlightCriticalPath: true });
+  assert.deepEqual(accented.edges, []);
+  assert.deepEqual(accented.accentPath, { nodes: ["a", "b"], edges: [] });
+  const focused = buildWorkGraphGraph(chain, { now: NOW, highlightCriticalPath: true, focusId: "a" });
+  assert.deepEqual(focused.accentPath, { nodes: ["a", "b"], edges: ["blocks:a:b"] });
   const oldGoal = graph.frames.find((frame) => frame.id === "old-goal")!;
   assert.equal(oldGoal.collapsed, true);
   assert.equal(oldGoal.meta, "2 of 2 done · collapsed");
@@ -337,7 +439,9 @@ test("card meta says priority, what holds the item, who has it, where it sits an
   assert.equal(meta("regression"), "High · Research analyst · 3h");
   assert.equal(meta("freeze"), "Done · 3h");
   assert.equal(meta("freeze", new Map([["freeze", "Release Manager"]])), "Done by Release Manager · 3h");
-  assert.equal(meta("docs-api-examples"), "Unassigned · Under docs-api · 3h");
+  // Open, not in the runtime's ready set, and nothing held here says why:
+  // the card says that it waits on an item that is not shown.
+  assert.equal(meta("docs-api-examples"), "Waits on an item that is not shown · Unassigned · Under docs-api · 3h");
   // A blocked-by item is never also "Ready", whatever the server says.
   assert.equal(meta("announce"), "Low · Blocked by publish · Unassigned · 3h");
 });
@@ -366,8 +470,16 @@ test("very large graphs draw only what decides the finish, and say how much they
   assert.equal(graph.frames.find((frame) => frame.id === "done-goal")!.collapsed, true, "done goals fold even when shown");
   const goalFrame = graph.frames.find((frame) => frame.id === "goal")!;
   const hidden = WORKGRAPH_LARGE_ITEM_COUNT + 20 - expected.length;
-  assert.equal(goalFrame.meta, `0 of ${WORKGRAPH_LARGE_ITEM_COUNT + 20} done · +${hidden} items`);
+  assert.equal(goalFrame.meta, `0 of ${WORKGRAPH_LARGE_ITEM_COUNT + 20} done · ${hidden} not drawn`);
   assert.equal(graph.notDrawn, hidden);
+
+  // The Console supplies a filtered view. Count the cards omitted by
+  // the hard cap under their own goal as well as in the graph total.
+  const limited = buildWorkGraphGraph(model, {
+    now: NOW, visible: new Set(["goal", ...items.slice(1, 21).map(row => row.id!)]), cap: 12,
+  });
+  assert.equal(limited.notDrawn, 9);
+  assert.match(limited.frames.find(frame => frame.id === "goal")!.meta!, /9 not drawn/);
 
   // The selected item is drawn whatever the level of detail.
   const selected = buildWorkGraphGraph(model, { now: NOW, selectedId: "i7" });
@@ -406,14 +518,16 @@ test("more than 40 labelled edges show their words on hover only", () => {
 
 // ── Views, figures and activity ──────────────────────────────────────────
 
-test("the default view: Graph from 720 px and 3 items, Outline otherwise, unmeasured or very large", () => {
+test("the default view is Graph from 720 px and 3 items, even above the canvas limit", () => {
   assert.equal(workGraphDefaultView(null, 50), "tree");
   assert.equal(workGraphDefaultView(0, 50), "tree");
   assert.equal(workGraphDefaultView(719, 50), "tree");
   assert.equal(workGraphDefaultView(720, 3), "graph");
   assert.equal(workGraphDefaultView(1020, 2), "tree");
   assert.equal(workGraphDefaultView(1020, WORKGRAPH_LARGE_ITEM_COUNT - 1), "graph");
-  assert.equal(workGraphDefaultView(1020, WORKGRAPH_LARGE_ITEM_COUNT), "tree");
+  assert.equal(workGraphDefaultView(1020, WORKGRAPH_LARGE_ITEM_COUNT), "graph");
+  assert.equal(workGraphDefaultView(1020, 1738), "graph");
+  assert.equal(workGraphDefaultView(390, 1738), "tree");
 });
 
 test("the blocked figure names the one blocker the blocked items wait on", () => {
@@ -427,6 +541,11 @@ test("the blocked figure names the one blocker the blocked items wait on", () =>
   assert.equal(workGraphBlockedFoot(two), "waiting on 2 items");
   const marked = buildWorkGraphModel({ items: [item("a", at(0), { status: "blocked" })], edges: [], now: NOW });
   assert.equal(workGraphBlockedFoot(marked), "marked blocked");
+  const waiting = buildWorkGraphModel({
+    items: [item("x", at(0)), item("y", at(1))], edges: [blocks("x", "y")], now: NOW,
+  });
+  assert.deepEqual(waiting.items.get("y")?.unresolvedBlockerIds, ["x"]);
+  assert.equal(workGraphBlockedFoot(waiting), "none marked blocked");
 });
 
 test("counts: statuses, ready and the distinct owners of work in progress", () => {

@@ -116,7 +116,7 @@
       "description": "Create session + run first turn",
       "name": "session/create",
       "params_type": "CreateSessionParams",
-      "result_type": "WireRunResult | DeferredCreateResult"
+      "result_type": "WireRunAnswer | DeferredCreateResult"
     },
     {
       "description": "List active sessions",
@@ -224,7 +224,7 @@
       "description": "Start a new turn on existing session",
       "name": "turn/start",
       "params_type": "StartTurnParams",
-      "result_type": "WireRunResult"
+      "result_type": "WireRunAnswer"
     },
     {
       "description": "Cancel in-flight turn",
@@ -1228,6 +1228,18 @@
       "name": "session/guidance_status",
       "params_type": "SessionGuidanceStatusParams",
       "result_type": "SessionGuidanceStatusResult"
+    },
+    {
+      "description": "Recheck approved operator words against their source, work and topic",
+      "name": "workgraph/register/cite",
+      "params_type": "WorkRegisterCiteParams",
+      "result_type": "WorkRegisterCitation"
+    },
+    {
+      "description": "Submit one keyed input as the participant the host authorized on this connection",
+      "name": "workgraph/register/input",
+      "params_type": "WorkRegisterInputParams",
+      "result_type": "WorkRegisterOutcome"
     }
   ],
   "notifications": [

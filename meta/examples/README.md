@@ -26,7 +26,7 @@ Host programs:
 - `009-mob-announcements` (Python and TypeScript; no console; a provider key for the steps in which agents run)
 - `010-ask-the-user` (Python and TypeScript; an agent asks a person and goes on with the answer; no console; needs a provider key)
 - `011-cross-gateway-peers` (Python; two local gateways, a signed peer message and reply; requires a provider key)
-- [012-agent-workgraph](012-agent-workgraph/) (Python; a member claims a task and attaches its output as evidence)
+- [012-agent-workgraph](012-agent-workgraph/) (Python; claim a task, or transfer it to a peer and read its evidence-backed result)
 - [013-reset-one-agent](013-reset-one-agent/) (Node.js; reset one idle member and verify its sibling keeps its session; no provider key)
 - [014-switch-local-reviewer](014-switch-local-reviewer/) (Node.js; change one local peer relationship and inspect both sides; no provider key)
 - [TypeScript host runnable](../sdk/typescript/examples/README.md)

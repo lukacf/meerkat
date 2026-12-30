@@ -4,6 +4,474 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.41
+
+### Upgrade
+
+- Use the 0.9.41 SDK with the matching Meta gateway. The client API is unchanged.
+
+## 0.9.40
+
+### Upgrade
+
+- Use the 0.9.40 SDK with the matching Meta gateway. The client API is unchanged.
+
+## 0.9.39
+
+### Upgrade
+
+- Use the 0.9.39 SDK with the matching Meta gateway. The client API is unchanged.
+
+## 0.9.38
+
+### Upgrade
+
+- Use the 0.9.38 SDK with the matching Meta gateway. The client API is unchanged.
+
+## 0.9.37
+
+### Upgrade
+
+- Use the 0.9.37 SDK with the matching Meta gateway. The client API is unchanged.
+
+## 0.9.36
+
+### Upgrade
+
+- Use this SDK with the 0.9.36 gateway to pick up the GPT Live playback
+  recovery fix. The client API is unchanged.
+
+## 0.9.35
+
+### Upgrade
+
+- Pair this SDK with the 0.9.35 gateway. To keep using a specific
+  Anthropic model, supply its ID explicitly. The gateway now selects
+  `claude-opus-5-6` when only the provider is specified.
+
+## 0.9.34
+
+### Added
+
+- With a matching 0.9.34 stdio gateway, `runtime.identities` offers
+  `instruction_origin_reserve`, `instruction_origin_complete` and
+  `instruction_origin_verify`. The writing host supplies a private
+  archive callback for each call. Existing edits stay unattributed.
+- Reserve submits the change. If `pending` is `None`, check the operation
+  and archive before considering another save. Complete only after the
+  instruction takes effect. Verify checks access for one named reader
+  and returns no message text.
+
+### Upgrade
+
+- Existing 0.9.33 clients can keep using ordinary instruction edits.
+  To opt in, obtain consent to replace the instruction with one whole
+  message, including forks (`include_forks=True`). Save the request ID
+  before submitting. After a timeout, compare the archive with
+  `await runtime.identities.operation(request_id=request_id)`
+  before retrying.
+
+## 0.9.33
+
+### Upgrade
+
+- Pair `meerkat-meta` with the 0.9.33 gateway. Existing 0.9.32 Python
+  clients need no source changes. The optional instruction source
+  checks run in the Rust host and require a host-managed archive.
+
+## 0.9.32
+
+### Upgrade
+
+- Pair `meerkat-meta` with the 0.9.32 gateway. Moving from 0.9.31
+  requires no Python SDK API changes.
+- To reconnect a stored worker after a restart, save `current_session_id`
+  from `await handle.member_status(name)` before retirement. With the same
+  mob and persistent state, check that the worker is absent, then call
+  `await handle.attach_session(role, name, saved_session_id)`. Pass the
+  original profile first.
+
+## 0.9.31
+
+### Upgrade
+
+- Pair `meerkat-meta` with the 0.9.31 gateway. No SDK API changes
+  are required when moving from 0.9.30.
+- If upgrading from an earlier version, check hosted GPT Live calls.
+  With an execution identity, `live_open_typed` defaults to WebRTC
+  and rejects other transports. See the 0.9.30 upgrade guide.
+
+## 0.9.30
+
+### Upgrade
+
+- With a 0.9.30 gateway, closing the last blocker can make another item
+  ready without changing its revision. Use `await mob.workgraph_ready()`
+  to check what is ready to claim. On hosts using the optional attention
+  ledger, a qualifying close can prompt a new paid turn on an existing
+  `pursue` binding. Check for work already underway before resubmitting.
+- Back up the store before upgrading an opted-in host. Once it records
+  dependency progress on a pursuit, a 0.9.29 gateway cannot resume that
+  binding. Restore the pre-upgrade state, declare the restore and reconcile
+  the ledger with the host stopped. Keep the separate continuity witness
+  current.
+- `AgentToolsPage.session_id` identifies the session that answered a live
+  read. Check each `AgentToolEntry` for `active` and `usable`. The SDK
+  returns `None` for missing observations. A saved change can still be
+  waiting for the previous run to finish.
+
+## 0.9.29
+
+### Added
+
+- Set `webrtc_camera=True` on `builder.console_voice(config, ...)` or
+  `builder.openai_live(config, ...)` to select GPT Live 1.2 for WebRTC.
+  Voice defaults to 1.1. Console asks the caller to choose a camera or
+  screen. An application with its own peer controls capture and consent.
+  See the [headless video example](examples/headless_video/README.md).
+- On `console_voice`, set `instant_connect="automatic"` to prepare
+  transport without a webhook. `True` selects signed webhook startup.
+  The independent `external_live_session_instructions` option lets a
+  trusted application use Console's registration with its own guidance.
+  Live handles can identify the previous owner in `superseded`.
+- On standalone `openai_live`, choose
+  `playback_policy="provider_managed_unmeasured"` for a speaker without
+  exact playback receipts. The default remains `caller_confirmed_snapshots`.
+
+### Breaking
+
+- In `AgentMemoryRecordUsage`, `injected_count`, `explicit_recall_count`
+  and `judged_useful_count` can be `None`. Check `usage.status` for
+  `"unreadable"` or `"unmeasured"` before doing arithmetic. Zero remains
+  a measured value. `turn_injections` remains available independently.
+
+### Fixed
+
+- When the gateway manages schedules, retries of an archive, unarchive
+  or removal report the latest applicable attempt in `schedules`.
+  Compare `operation_id`, `state` and `spec_digest` across attempts.
+  A removal count covers only that pass.
+
+## 0.9.28
+
+### Added
+
+- POSIX hosts can opt into `PersistentTransport(..., start_new_session=True)`
+  to handle Ctrl+C themselves and shut down the gateway over stdio.
+- Use `MobHandle.workgraph_unblock` to reopen a manually blocked item
+  at its expected revision. Check `workgraph_ready` before claiming it.
+  Dependencies and time limits still apply.
+
+### Upgrade
+
+- **Stop all WorkGraph writers and back up the whole store before upgrading.**
+  Upgrade readers and writers together before resuming work. A 0.9.27 reader
+  can show an earlier order as current after the same worker reclaims an item.
+  A 0.9.27 writer can erase the new claim revision, leaving that order
+  apparently current even after returning to 0.9.28. To roll back, stop
+  writers, restore the matching pre-upgrade backup and reconcile later work.
+
+## 0.9.27
+
+### Added
+
+- Use `files(bearer_token=...)` on the launch mob with an HTTP gateway
+  to transfer a file, read a range or share a specific revision. Pin a
+  revision on a work order to keep its inputs stable across retries.
+
+### Breaking
+
+- Upgrade all participants before sending a work order with file
+  references. Version 0.9.26 cannot read orders containing `terms.files`
+  or list a page containing one of these orders.
+- Read delivery `status` and `attempts` in place of `delivered`.
+  Check an `unconfirmed` result with the adapter before retrying.
+  Results from older gateways without explicit receipts are unconfirmed.
+
+## 0.9.26
+
+### Changed
+
+- With a Meta 0.9.26 gateway, the existing `Meta.builder().console_mcp()`
+  option serves the expanded Console MCP tools. In **MCP access**, choose
+  permissions and a lifetime for each named personal token. A client with
+  **Decide approvals** can act on your behalf within your Console access.
+  Existing credentials keep their original tools.
+
+## 0.9.25
+
+### Added
+
+- Use `AgentSpec.presentation_group` or `AgentSet.presentation_group` to group
+  agents in the Console without changing labels. Read the value on
+  `AgentSummary`, `AgentRecord` and `ConsoleIdentityRecord`, or clear it with
+  `clear_presentation_group=True`. The legacy `display_group` helper still
+  writes the `group` label.
+
+## 0.9.24
+
+### Added
+
+- `AgentSpec.model` requests an override when planning or creating an agent.
+  Omit it to inherit the profile's model. See `DirectoryProfile.model_choices`
+  for available IDs and `AgentRecord.model_override` for the saved choice.
+- The identity directory exposes `DirectoryProfile.cause` on a denial
+  and `AgentDirectoryPage.requester` for the caller's role in the policy.
+- Call `Meta.builder().console_mcp()` to serve Console operations over
+  Streamable HTTP. Check the gateway's capabilities with `supports_console_mcp`
+  and use `runtime.console_mcp_url` to get the endpoint. Signed-in
+  operators can create personal MCP tokens in the Console.
+
+### Changed
+
+- A rule that allows creation under a particular name can make the
+  profile selectable. The gateway still checks the submitted name.
+
+## 0.9.23
+
+### Added
+
+- `DecisionPresentation`, with `DecisionApproverAudience`,
+  `DecisionReviewerAudience` (the alias `DecisionAudience` names the two),
+  `DecisionCanonicalPart` and `DecisionPresentationLink`: what a host showed
+  of a durable decision, as a typed value. `MobHandle.decisions_present` and
+  `DecisionAttestation.presentation` take it beside the mapping they took
+  before; `to_dict()` gives the request object.
+  - `DecisionPresentation.from_rendering(rendering, audience=, channel_ref=,
+    message_ref=, at_ms=, link=None)` builds the presentation of a rendering
+    that was shown whole from the answer of `decisions_rendering`. The
+    answer's `subject_digest`, `max_part_bytes` and `parts` are carried over
+    as they are, and none of the three is taken beside the answer. It adds
+    nothing: an answer that holds no part builds a presentation that shows
+    none.
+  - The value is checked when it is built, before anything is sent, and
+    cannot be changed afterwards. A member of the wrong type raises
+    `TypeError`. An integer outside the width the request carries, a digest
+    that is not `sha256:` and 64 lowercase hex digits, an empty
+    `approver_id`, `reviewer`, `channel_ref`, `message_ref` or link
+    `reference`, and a `max_part_bytes` of `0` raise `ValueError`. The
+    message begins with the member at fault.
+  - The gateway decides the rest, as before, and answers with an `RpcError`:
+    the length and the characters of a text, the form of a reviewer's
+    principal key, and whether the presentation counts for the held decision
+    (`data["decision_refusal"]["kind"]`).
+  - A mapping is sent as it is, with none of these checks.
+- `event_log.memory()` takes `max_events`, `max_bytes` and `unbounded`: how
+  much the gateway's in-memory event log keeps. The log keeps its newest
+  events within both limits; a limit left out has the gateway's default,
+  and `unbounded=True` keeps every event and cannot be combined with a
+  limit. `MemoryEventLogConfig` has the three fields after its two
+  existing ones, and the keyword form
+  `event_log(storage="memory", max_events=...)` sends them too.
+  - The typed declaration sends only what was named: `unbounded=False` sends
+    nothing, as leaving it out does.
+  - A limit that is not a positive integer, an `unbounded` that is not a bool,
+    and `unbounded=True` beside a limit raise `ValueError` when the typed
+    declaration is made.
+  - The keyword form sends its keys as they are written, and the SDK checks
+    none of them: `unbounded=False` is sent there, and names the key.
+  - A gateway reads the three keys when it lists the `event_log_retention`
+    feature capability (`EVENT_LOG_RETENTION`,
+    `supports_event_log_retention`). An earlier gateway ignores them and
+    keeps every event, so a start that names one of them against a gateway
+    without the capability raises `CapabilityUnavailableError`
+    (`data["capability"] == "event_log_retention"`, `method`
+    `"meta/init"`) once `meta/init` has settled, and the gateway is
+    stopped. A declaration that names none of them asks the gateway
+    nothing.
+- `query_events` raises the gateway's refusal of a cursor (`-32063`) typed:
+  `EventLogHistoryTrimmedError` when a row the query could have selected
+  was dropped after its `after_seq`, and `EventLogCursorAheadError` when
+  `after_seq` is past the newest row. Both are an
+  `EventLogCursorRefusedError`, an `RpcError`, with `after_seq`,
+  `earliest_retained_seq`, `latest_seq` and `resume_after_seq`, the cursor
+  the gateway names to read on with (one below the oldest row kept; `None`
+  while the log holds no row: send no `after_seq`). Catch the base class
+  and pass `resume_after_seq` as the next query's `after_seq`: one branch
+  handles both. A refusal of a kind this SDK does not list stays the plain
+  `RpcError`. `EVENT_LOG_CURSOR_REFUSED_CODE`,
+  `EVENT_LOG_HISTORY_TRIMMED_KIND` and `EVENT_LOG_CURSOR_AHEAD_KIND` are
+  exported with the three classes.
+- `query_events` takes `require_complete`. With `require_complete=True` a
+  query with no `after_seq` raises `EventLogHistoryTrimmedError`
+  (`after_seq` 0) when rows of its selection were dropped, where it is
+  otherwise answered the rows the log holds. The key is sent only when it
+  is `True`; a gateway that does not know it ignores it. A value that is
+  not a bool raises `TypeError` and sends nothing.
+- See the Meta changelog for what changes for a reader of a gateway's
+  event log on an upgrade.
+- `MetaBuilder.session_identity_config_root(path)`: the root of the members'
+  comms key pairs, sent as `runtime_options.session_identity_config_root`.
+  With it the gateway keeps each member session's key pair under
+  `<path>/.rkat/session_comms_identity` and looks nowhere else; without it
+  they stay under the per-user default of the account that runs the gateway,
+  as before. The gateway already takes the option, and the Rust builder sets
+  it; the Python builder had no setter, so a host could send the key only
+  from a hand-built `meta/init` payload. A host
+  that keeps its state directory on storage that moves between machines can
+  now keep the key pairs with it: a restored member's comms endpoint must
+  match the one its state recorded, and a start that does not find the key
+  pairs brings every restored member up broken. Turning it on, or changing it,
+  for members whose key pairs are elsewhere brings each of them up broken at
+  the next start: copy their per-session directories into
+  `<path>/.rkat/session_comms_identity` first. An empty path is a
+  `ValueError`. The TypeScript builder has the same method,
+  `sessionIdentityConfigRoot(path)`.
+- `AgentSpec.display_group` and `AgentSet.display_group`: an agent's display
+  group, the section the Console lists it in, named by a member of its own
+  on a create and on an update. `AgentSet.clear_display_group` takes it off,
+  and `AgentRecord.display_group` reads it back, `None` where the agent has
+  none. `display_group` writes the label `group`: a host whose access rules
+  select agents by that label reads a display group as an access attribute
+  too. Apart from that it is display only, and a `console_group` that the
+  host's declaration gives an agent wins in the Console. No request member
+  is new: the gateway is sent the label, as before.
+  - The value is trimmed at its ends (space, tab, line feed, carriage
+    return, vertical tab, form feed) and checked before anything is sent: a
+    value that is not a text, that is empty then, or that holds a control
+    character raises `ValueError`.
+  - The member beside a `labels["group"]` that names another group raises
+    `ValueError`, as do a set together with a clear, and a set or a clear
+    that `labels` or `labels_remove` contradicts. The same group named
+    twice is fine.
+  - `labels={"group": ...}` is sent as it is given, with none of these
+    checks: the raw label still takes an empty value, and the Console reads
+    a `group` that is empty after trimming as no display group, as
+    `AgentRecord.display_group` does.
+  - `DISPLAY_GROUP_LABEL` is the label's name. The TypeScript SDK has the
+    same members, `displayGroup` and `clearDisplayGroup`, with the same
+    rule.
+- `HostToolCall.dedupe_key`: the dedupe key of a host tool call, for a
+  handler that declares a `call` parameter. It is a `ToolCallDedupeKey`
+  (`run_id`, `round`, `call_id`, `call_digest`), frozen, so two keys of one
+  call are equal and hash alike. A run that is resumed after a restart sends
+  a call again under the same key; a tool whose effect must not happen twice
+  deduplicates on all four fields. It is `None` for a call made outside a
+  run's tool round, under a gateway that sends no key, and where the key
+  that arrived is not complete: the key never fails a call.
+  `ToolCallDedupeKey` is exported, and `ToolCallDedupeKey.from_wire` reads
+  the `dedupe_key` object of a `callback/call_tool` request. A handler that
+  does not declare `call` is called as before.
+- Typed model-fallback events: `ModelFallbackSkipped` (`target`, `reason`,
+  `context`), `ModelFallbackStaged` and `ModelFallbackCommitted`
+  (`previous`, `target`) and `ModelFallbackTargetFailed` (`previous`,
+  `target`, `error`, `error_class`), with the base `ModelFallbackEvent`
+  (`attempt`), `ModelFallbackModel` (`provider`, `model`) and the set
+  `MODEL_FALLBACK_SKIP_REASONS`. Each is a subclass of `UnknownEvent` with
+  the `type` and `data` it had, so code written against `UnknownEvent` is
+  unchanged; a payload the SDK cannot type arrives as the plain
+  `UnknownEvent`.
+- `MobHandle.spawn_profile_member(profile, meerkat_id, *,
+  initial_message=None, kickoff_notices=None)`: the typed call for the
+  member form of `meta/spawn_member`, which spawns a member from a profile
+  of the mob's definition that no roster row declares. It answers a
+  `ProfileMemberSpawnResult` (`accepted`, and `meerkat_id`, the member the
+  gateway seated).
+  - `kickoff_notices` is `"wired_peers"` or `"off"` (the type
+    `KickoffNotices`; `KICKOFF_NOTICES` holds the two): whether the phases
+    of the member's kickoff are told to its wired peers. Left out, the spawn
+    states nothing and the peers are told. With `"off"` they are told
+    nothing, and nothing else changes: the first message is recorded and run
+    as before. A value outside the two raises `ValueError` before anything
+    is sent. A gateway of 0.9.22 or earlier does not read the option: the
+    request is served and the notices are sent.
+  - The option is per spawn and exists on this method only. A long-term
+    agent's kickoff notices are sent as before, and so are those of a member
+    `ensure_member()` spawns.
+- `RichMemberSnapshot.kickoff`: the member's kickoff state as the gateway
+  answers it in `meta/member_status` (`phase`, `error` when the kickoff
+  failed, `updated_at`), or `None` for a member that has no kickoff. The
+  typed snapshot left it out before. It is where a host that turned a
+  member's kickoff notices off reads the kickoff's outcome.
+- `MetaBuilder.on_init_progress(handler)`, with `InitProgress`: a host
+  observes the gateway's startup phases while `connect()` waits. The handler
+  is called once for each `meta/init_progress` phase the gateway names
+  (`storage`, `owner_publication`, `prepare`, `roster`, `register_owners`,
+  `activate`, `restore`, `schedules`, `serve`, and `cleanup` before a failed
+  settlement) with an `InitProgress` holding `init_id` and `phase` as the
+  gateway sent them. Calls come in the gateway's order, on the event loop
+  that runs `connect()`, all before `connect()` returns or raises.
+  - The handler only observes. Its return value is ignored and an exception
+    it raises is logged as a warning and dropped. The gateway asks for no
+    answer to a progress line, so it never waits for the handler itself.
+  - Keep it short: a handler that blocks holds up the event loop that runs
+    `connect()`. That loop also runs the provider callbacks the gateway
+    makes during startup, so one that arrives meanwhile starts only when the
+    handler returns, while the gateway's bound on it keeps running. It also
+    notices `init_deadline`: a deadline that passes meanwhile is noticed
+    when the handler returns, and an init that has settled by then is
+    reported as it settled, not as `InitOutcomeUnknownError`.
+  - If the wait ends with `InitOutcomeUnknownError`, the error's
+    `last_phase` is the last phase the handler was given.
+  - It is a plain function: a coroutine function, or an object whose
+    `__call__` is one, is refused with `TypeError`, since nothing would
+    await it, and a coroutine that a plain function returns is closed
+    without running, with a warning. `None` removes it. A config built
+    without the builder takes the same value as
+    `MetaBuilderConfig.init_progress_handler`, and `connect()` refuses a
+    value that is no function before it starts a gateway.
+  - An older gateway that answers `meta/init` once sends no phases, so the
+    handler is never called.
+- `MetaBuilder.console_allowed_origins(origins)`: the origins of other
+  gateways' console pages that this gateway's console answers, sent as
+  `runtime_options.console_allowed_origins`. The strings are passed on as
+  given and the gateway refuses the launch for a value outside the form
+  (at most 32 `http` or `https` origins with no path); one string in place
+  of the list, or an entry that is not a non-empty string, raises
+  `ValueError`. Without the call, or with an empty list, nothing is sent.
+  Listing an origin lets that origin's pages act at this gateway as whoever
+  is signed in here, within its rules, and only while access control is on.
+  A gateway older than the option refuses the launch as an unsupported
+  runtime option. `MetaBuilderConfig` gains the field
+  `console_allowed_origins`, after the fields it had.
+- `StatusResult.retrying_members`, with `RetryingMember` (`member_id`,
+  `kind`): the members whose last wake ended for a cause that clears on its
+  own and that have not come up since, as `meta/status` names them. Such a
+  member is not broken; it serves nothing until a wake of it ends live. The
+  list is empty when the gateway names none, and for a gateway that predates
+  the field. `kind` is the kind of the failure, never its text
+  (`resume_gate_unavailable`, `wake_timed_out`, `build_preparation_refused`;
+  `hosting_claim_held` is reserved), and a later gateway may name another
+  kind. `StatusResult.retrying_members_error` is the gateway's text when it
+  could not list them, and `None` otherwise: an error text beside an empty
+  list means the list is unknown, not empty. The TypeScript SDK has the same
+  two members as `retryingMembers` and `retryingMembersError`.
+
+### Changed
+
+- `DecisionAttestation.presentation` is typed
+  `DecisionPresentation | dict[str, Any] | None`. Passing a `dict` is
+  unchanged, and nothing changes at run time. Code that reads `presentation`
+  back from an attestation it built narrows it first, for example with
+  `isinstance(attestation.presentation, dict)`: without that a type checker
+  reports the read of a `dict` member.
+
+### Fixed
+
+- `work_order_member(name)`, and an offer whose acceptor is a member's
+  name, reach a member whose name is no member id. A member id starts with
+  an ASCII letter or `_` and holds ASCII letters, digits, `-` and `_`; a
+  member whose name has another shape (a colon, a dot or a non-ASCII letter
+  in it, or a digit first) is seated under the id the mob's name rule gives
+  the name (`team:alice` under `mk--team_calice`). A 0.9.21 or 0.9.22
+  gateway lowered the name into the member's key as it was written, so an
+  offer by the name was answered `authority_not_live` and only the member
+  id was admitted. The gateway now reads the name by that rule: the offer
+  is admitted, and the member finds the order pending and can accept it.
+  The member id is admitted as before, and a name that begins with `mk--`
+  is read as a member id. The change is the gateway's; the SDK sends what
+  it sent.
+- `init_deadline(seconds)` no longer fails an init that the gateway settled
+  while the event loop that runs `connect()` was busy. The deadline is noticed
+  on that loop. Held by other work (blocking code in a task of the host), the
+  loop noticed it late, after the settlement had arrived, and `connect()`
+  still raised `InitOutcomeUnknownError` and asked the gateway to shut down.
+  An init that has settled by the time the deadline is noticed is now reported
+  as it settled, `ready` or `failed`, also when an `on_init_progress` handler
+  holds the loop.
+
+## 0.9.22
+
 ### Added
 
 - `RunCompleted` and `TurnCompleted` gain an optional `usage` field.
@@ -24,6 +492,29 @@ All notable changes to the Python SDK are documented here.
   - `usage` is the last field in each class, so existing positional
     arguments and positional patterns keep their meaning.
   - See the Meta changelog for what to add up and what not to.
+- `.agent_memory(distiller={...}, steward={...})` takes `guidance` in both
+  blocks: a deployment's text, at most 4096 bytes of UTF-8, on what belongs
+  in agent memory and what belongs in another system. The builder sends
+  the value as written; the gateway checks it at init and refuses a text
+  that is longer, empty, no string or holds a marker of its own section.
+  See the Meta changelog.
+- A review-by time on an agent's memory records: the time after which a
+  record is due for a second look. `remember_agent_memory` takes
+  `review_by_ms` (milliseconds since the Unix epoch).
+  `update_agent_memory` takes `review_by_ms` to set or move the time and
+  `clear_review_by=True` to clear it; an update that names neither keeps
+  the time as it is, and one that names both raises `ValueError` before
+  anything is sent. `AgentMemoryRecord`, `AgentMemoryUpdateResult` and
+  `AgentMemoryRecordMeta` carry `review_by_ms`, the time the record holds
+  (`None` where it holds none), so a recall and a manifest show it. The
+  record is written first and its time second: where the time could not
+  be stored the write stands, and `review_by_not_stored` on
+  `AgentMemoryRecord` and `AgentMemoryUpdateResult` says why, with
+  `review_by_not_stored_kind` as its token (`held`,
+  `storage_of_a_later_version`, `not_supported`, `refused` or `failed`; a
+  token of a newer gateway is kept as it is). A gateway that keeps no
+  review-by times ignores the param, and its answer names none of these
+  members.
 - `handle.list_agent_memory_verdicts(identity, *, realm=None, cursor=None, limit=None)`
   reads the records of an identity that an open usage-audit verdict of the
   memory steward stands against (`meta/agent_memory/verdicts`). It returns
@@ -45,6 +536,19 @@ All notable changes to the Python SDK are documented here.
     not know is kept as it came, and its keep was not applied either.
   - An answer that says both `kept` and `not_applied` is refused.
   - The six types are exported.
+- The time limit of a host tool call is readable and its cut is typed.
+  `MetaRuntime.host_tool_call_time_limit_ms` is the limit the gateway
+  advertised (120000 with the stock gateway; `None` from a gateway that
+  advertises none). A tool handler that declares a `call` parameter receives
+  a `HostToolCall`: `tool`, `time_limit_ms` (what the call had left when the
+  gateway sent it) and `cut`. When the gateway tells the host that it
+  stopped waiting for a call (`callback/call_tool/cut`), the SDK sets
+  `call.cut` (a `HostToolCallCut`: `reason`, `limit_ms`), cancels the
+  handler's task, logs one warning and sends no answer; a handler without a
+  `call` parameter is cancelled the same way. The SDK's own 125-second wait
+  for a handler stays as the backstop under a gateway that tells of no cut,
+  and sets `call.cut` with the reason `host_completion_deadline`.
+  `HostToolCall` and `HostToolCallCut` are exported.
 
 - `identities.launch_preview()` reads what the next start of the mob would
   do with each agent of the launch's roster, without starting anything
@@ -64,6 +568,66 @@ All notable changes to the Python SDK are documented here.
   start, and it names the listed agents only: a stored agent the roster no
   longer lists is not in it. The call takes no roster. A candidate launch
   answers it too; it wakes no agent and writes nothing.
+- `MobHandle.hosts()`, `MobHandle.bind_host(descriptor)` and
+  `MobHandle.revoke_host(host_id)` list, bind and revoke the member hosts
+  (`rkat mob host`) of a running mob (`meta/mob_hosts/list`,
+  `meta/mob_hosts/bind` and `meta/mob_hosts/revoke`), on the handle of the
+  launch's mob and on the handle of a named mob. The mob is not recreated
+  and its agents keep their sessions. They need a gateway that serves the
+  three methods.
+  - `hosts()` returns a `MobHostStatus` for each host a bind was started
+    for: `host_id`, `bind_phase` (`"bound"` or `"requested"`, also
+    `MOB_HOST_BIND_PHASE_BOUND` and `MOB_HOST_BIND_PHASE_REQUESTED`),
+    `bound`, `materialized_member_count`, and for a bound host `endpoint`,
+    `authority_epoch`, `capabilities` (a `MobHostCapabilities`) and what
+    the mob observed of it (`control_reachability`, `last_seen_ms`,
+    `freshness_reason`).
+  - `bind_host` takes the object of the binding descriptor file the member
+    host wrote and returns a `MobBindHostResult` (`host_id`, `capabilities`,
+    `authority_epoch`); `host_id` is the `placement` of an agent to be
+    placed on the host. `revoke_host` returns a `MobRevokeHostResult`
+    (`host_id`, `released_members`).
+  - The descriptor holds the host's one-time bootstrap token. It is sent
+    once, in the bind request, and nothing of it is kept or quoted: no
+    attribute, no cache, no log record, no exception.
+  - What the mob answers is raised as the `RpcError` the gateway answered,
+    with the mob's code, data and message: `-32026` with the host named
+    when the request made no connection to the host's address, `-32602`
+    when the host rejected the bind, `-32028` when the host has since ended
+    the binding the mob's entry names. The mob keeps running after each. A
+    candidate launch's refusal of a bind or a revoke is raised as
+    `AnnouncementRefusedError` (`candidate_launch`).
+  - `MobHostOutcomeUncertainError` (an `RpcError`, `-32602` with data
+    `kind` `MOB_HOST_OUTCOME_UNCERTAIN_KIND`) is raised when the host's
+    address took a bind or a revoke and no usable answer came: the outcome
+    is not known, and the mob's actor has stopped until the gateway is
+    started again. It has `command`, `host_id` and `actor_stopped`.
+  - The transport waits at least 90 seconds for the answer of a bind and
+    150 for that of a revoke.
+- `DecisionFieldInvalidError`: `gating_answer()`, `gating_dismiss()` and
+  `gating_acknowledge()` raise it when the gateway refuses a request for an
+  open question set or alert that is at fault in one field (`-32602` with
+  data `kind` `decision_field_invalid`). `field` names the field (one of
+  `DECISION_FIELD_NAMES`), `question_id` the question an `answer` belongs
+  to (`None` for every other field), and `reason` the rule the field breaks
+  (one of `DECISION_FIELD_REASONS`). Nothing was decided or recorded:
+  correct the field and call again with the same `pending_id`. It is an
+  `RpcError` with the same code and message, so code that catches
+  `RpcError` is unaffected. Both vocabularies are closed and the error is
+  raised only for a field and a rule of them: a gateway that names another,
+  and a gateway that does not name fields yet, raise the plain `RpcError`
+  with the gateway's `data` kept. A set or an alert that is no longer open
+  names no field and raises as before.
+
+### Changed
+
+- `agent_memory`: a stage (`distiller`, `steward`, `hygienist`) that is
+  given `max_output_tokens` and `maxOutputTokens` with different values is
+  refused with a `ValueError` (`agent_memory <stage> got max_output_tokens
+  and maxOutputTokens with different values`). Such a call passed until
+  now, and `max_output_tokens` won without a word. The same value under
+  both spellings is forwarded, and either spelling alone is forwarded as
+  before.
 
 ## 0.9.21
 

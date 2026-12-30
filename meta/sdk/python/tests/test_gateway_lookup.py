@@ -230,4 +230,4 @@ def test_two_more_files_start_a_built_gateway(temporary_home: Path) -> None:
     )
     assert run.returncode == 1, run.stdout + run.stderr
     assert not [line for line in run.stdout.splitlines() if line.startswith("SKIPPED")], run.stdout
-    assert "3 failed" in run.stdout.splitlines()[-1], run.stdout
+    assert "4 failed" in run.stdout.splitlines()[-1], run.stdout

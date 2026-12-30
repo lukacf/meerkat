@@ -522,6 +522,15 @@ pub enum TurnExecutionInput {
         run_id: RunId,
     },
     ForceCancelNoRun,
+    /// Receipt of a queued request. The machine consumes stale ones
+    /// without disturbing the current turn. Direct requests stay strict.
+    ObserveBoundaryCancellation {
+        run_id: RunId,
+    },
+    /// Ask whether to run completion hooks before returning BoundaryComplete.
+    PlanBoundaryCompletion {
+        run_id: RunId,
+    },
 }
 
 /// Side effects emitted by turn transitions.
@@ -544,7 +553,9 @@ pub enum TurnExecutionEffect {
     RunCancelled {
         run_id: RunId,
     },
-    CheckCompaction,
+    CheckCompaction {
+        run_id: RunId,
+    },
     /// P0 Dogma Invariant 1: machine-owned LLM-failure recovery verdict. The
     /// agent loop mirrors this verdict instead of deciding fatal/exhaustion
     /// itself.
@@ -563,6 +574,14 @@ pub enum TurnExecutionEffect {
     CallTimeoutClassified {
         verdict: CallTimeoutVerdict,
         timeout_ms: u64,
+    },
+    /// Only BoundaryComplete can decide how this turn actually ends.
+    BoundaryCompletionPlanned {
+        run_id: RunId,
+        run_hooks: bool,
+    },
+    ExtractionEntered {
+        run_id: RunId,
     },
 }
 

@@ -69,6 +69,7 @@ const ALL_WORKGRAPH_METHODS: &[&str] = &[
     "meta/workgraph/release",
     "meta/workgraph/close",
     "meta/workgraph/block",
+    "meta/workgraph/unblock",
     "meta/workgraph/link",
     "meta/workgraph/evidence/add",
     "meta/workgraph/policy/escalate",
@@ -409,6 +410,84 @@ async fn item_lifecycle_end_to_end() {
     .await;
     let item = result(&response)["item"].clone();
     assert_eq!(item["status"], json!("completed"), "default close status");
+    runtime.mob_handle().stop().await.expect("stop");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unblock_reopens_owned_then_blocked_work_without_reclaiming_it() {
+    let runtime = build_runtime().await;
+    let item = create_item(&runtime, "wait for a decision").await;
+    let id = &item["id"];
+    let claim = |revision: &Value| {
+        json!({
+            "id": id,
+            "expected_revision": revision,
+            "owner": { "key": { "kind": "agent", "id": "helper" } },
+        })
+    };
+    let claimed = rpc(&runtime, "meta/workgraph/claim", claim(&item["revision"])).await;
+    let prior = &result(&claimed)["item"]["revision"];
+    let response = rpc(
+        &runtime,
+        "meta/workgraph/block",
+        json!({ "id": id, "expected_revision": prior }),
+    )
+    .await;
+    let blocked = &result(&response)["item"];
+    assert_eq!(blocked["status"], "blocked");
+    assert!(blocked["claim"].is_null());
+    let rejected = rpc(
+        &runtime,
+        "meta/workgraph/claim",
+        claim(&blocked["revision"]),
+    )
+    .await;
+    assert_eq!(rejected["error"]["data"]["kind"], "workgraph_error");
+
+    let method = "meta/workgraph/unblock";
+    let stale = rpc(
+        &runtime,
+        method,
+        json!({ "id": id, "expected_revision": prior }),
+    )
+    .await;
+    assert_eq!(error_code(&stale), -32042);
+    let pin = json!({
+        "namespace": blocked["namespace"], "id": id, "expected_revision": blocked["revision"]
+    });
+    let mut extra = pin.clone();
+    extra["wait_note"] = Value::Null;
+    assert_eq!(error_code(&rpc(&runtime, method, extra).await), -32602);
+    let response = rpc(&runtime, method, pin.clone()).await;
+    let reopened = &result(&response)["item"];
+    assert_eq!(reopened["id"], *id);
+    assert_eq!(reopened["status"], "open");
+    assert!(reopened["claim"].is_null());
+    assert_eq!(
+        reopened["revision"],
+        blocked["revision"].as_u64().unwrap() + 1
+    );
+    assert_eq!(error_code(&rpc(&runtime, method, pin).await), -32042);
+    let events = rpc(&runtime, "meta/workgraph/events", json!({})).await;
+    assert_eq!(
+        result(&events)["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["kind"] == "unblocked" && event["item_id"] == *id)
+            .count(),
+        1
+    );
+    let reclaimed = rpc(
+        &runtime,
+        "meta/workgraph/claim",
+        claim(&reopened["revision"]),
+    )
+    .await;
+    assert_eq!(
+        result(&reclaimed)["item"]["claim"]["owner"]["key"]["id"],
+        "helper"
+    );
     runtime.mob_handle().stop().await.expect("stop");
 }
 
@@ -2679,6 +2758,7 @@ async fn console_dispatch_and_capabilities() {
     let methods = caps["result"]["methods"].to_string();
     assert!(methods.contains("meta/workgraph/snapshot"));
     assert!(methods.contains("meta/workgraph/goal/create"));
+    assert!(methods.contains("meta/workgraph/unblock"));
 
     let created = console_rpc(
         &app,
@@ -2713,6 +2793,8 @@ async fn console_read_only_blocks_workgraph_mutations() {
     let denied = console_rpc(&app, "meta/workgraph/create", json!({ "title": "nope" })).await;
     assert_eq!(denied["error"]["code"], json!(-32010), "{denied:#?}");
     assert_eq!(denied["error"]["data"]["kind"], json!("read_only"));
+    let denied = console_rpc(&app, "meta/workgraph/unblock", json!({})).await;
+    assert_eq!(error_code(&denied), -32010);
 
     // Reads still work.
     let snapshot = console_rpc(&app, "meta/workgraph/snapshot", json!({})).await;
@@ -2723,6 +2805,7 @@ async fn console_read_only_blocks_workgraph_mutations() {
     let methods = caps["result"]["methods"].to_string();
     assert!(methods.contains("meta/workgraph/snapshot"));
     assert!(!methods.contains("meta/workgraph/goal/create"));
+    assert!(!methods.contains("meta/workgraph/unblock"));
     runtime.mob_handle().stop().await.expect("stop");
 }
 
@@ -2746,10 +2829,14 @@ async fn console_abac_gates_view_and_manage() {
         assert_eq!(denied["error"]["code"], json!(-32030), "{denied:#?}");
         assert_eq!(denied["error"]["data"]["kind"], json!("access_denied"));
         assert_eq!(denied["error"]["data"]["action"], json!("workgraph.manage"));
+        let denied = console_rpc(&app, "meta/workgraph/unblock", json!({})).await;
+        assert_eq!(error_code(&denied), -32030);
+        assert_eq!(denied["error"]["data"]["action"], "workgraph.manage");
 
         let caps = console_rpc(&app, "meta/capabilities", json!({})).await;
         let methods = caps["result"]["methods"].to_string();
         assert!(methods.contains("meta/workgraph/snapshot"));
+        assert!(!methods.contains("meta/workgraph/unblock"));
         assert!(
             !methods.contains("meta/workgraph/create"),
             "grant intersection must strip unusable mutate methods: {methods}"

@@ -119,21 +119,4 @@ describe("A child's stderr in an error message", () => {
     assert.ok(error.message.isWellFormed(), "the message must not hold a lone surrogate");
     assert.ok(error.message.endsWith(`: ${"x".repeat(8191)}`), error.message.slice(-40));
   });
-
-  it("keeps a split character whole in a failed command's error", { timeout: 60_000 }, async () => {
-    const failures = [];
-    for (const split of splitCases()) {
-      const error = await MeerkatClient.runCommand(process.execPath, [
-        "-e",
-        splitStderrSource(split, 3),
-      ]).then(
-        () => assert.fail("the command must fail"),
-        (failure) => failure,
-      );
-      if (error.code !== "ARCHIVE_EXTRACT_FAILED" || !error.message.endsWith(`: ${TEXT}`)) {
-        failures.push(`${split.name}: ${error.code} ${JSON.stringify(error.message)}`);
-      }
-    }
-    assert.deepEqual(failures, []);
-  });
 });

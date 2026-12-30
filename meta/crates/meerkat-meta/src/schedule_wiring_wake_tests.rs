@@ -234,6 +234,7 @@ async fn a_dormant_members_fire_on_the_internal_lane_wakes_it_before_its_work_it
             lane: MobInternalLane {
                 handle: handle.clone(),
                 identity_runtime: None,
+                fires: None,
             },
         }),
     )
@@ -572,6 +573,7 @@ comms = true
             lane: MobInternalLane {
                 handle: handle.clone(),
                 identity_runtime,
+                fires: None,
             },
         }),
     );
@@ -751,6 +753,7 @@ async fn a_wake_of_a_form_no_lane_delivers_resolves_no_mob_of_the_host() {
         first.mob_handle(),
         None,
         Some(resolver.clone()),
+        None,
     );
 
     let schedule_service = meerkat::ScheduleService::new(Arc::new(

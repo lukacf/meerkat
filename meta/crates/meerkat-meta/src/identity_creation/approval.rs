@@ -222,6 +222,44 @@ enum Asked {
     Tools,
 }
 
+/// Who gave an outcome among the strictest: a rule that governs the change,
+/// or the default, which answers a change that no rule governs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Given {
+    /// A rule that governs the change.
+    ByRule,
+    /// The default outcome: no rule governed the change.
+    ByDefault,
+}
+
+/// One of the strictest outcomes of a request: the outcome, what it was
+/// given for, and who gave it.
+type Tied<'a> = (&'a OutcomeRule, Asked, Given);
+
+/// A request the rules refuse: the refusal its caller is answered, and
+/// whether the default outcome was what denied it. The refusal is boxed:
+/// this is the error of the planner's own functions, and a refusal with a
+/// flag beside it would make each of their results a large one.
+#[derive(Debug)]
+pub(crate) struct PlanRefused {
+    /// The refusal.
+    pub(crate) refusal: Box<IdentityRefusal>,
+    /// Whether the outcome that denied the request was the default's: no
+    /// rule governed the change it answered. `false` where a rule denied
+    /// it, and for every refusal that is no denial.
+    pub(crate) denied_by_default: bool,
+}
+
+impl From<IdentityRefusal> for PlanRefused {
+    /// A refusal that is no denial by the default outcome.
+    fn from(refusal: IdentityRefusal) -> Self {
+        Self {
+            refusal: Box::new(refusal),
+            denied_by_default: false,
+        }
+    }
+}
+
 /// What the rules give a request: the outcome, what it was given for, and
 /// what the rules for a change of tools gave by themselves where they were
 /// asked.
@@ -245,12 +283,24 @@ pub fn plan_approval(
     requester: &RequesterFacts,
     request: &PlanRequest<'_>,
 ) -> Result<ApprovalPlan, IdentityRefusal> {
-    let planned = plan(policy, requester, request, None)?;
+    plan_approval_told(policy, requester, request).map_err(|refused| *refused.refusal)
+}
+
+/// [`plan_approval`], which says of a request the rules deny whether the
+/// default outcome denied it or a rule did ([`PlanRefused`]). The plan and
+/// the refusal are the ones [`plan_approval`] answers.
+pub(crate) fn plan_approval_told(
+    policy: &ApprovalPolicy,
+    requester: &RequesterFacts,
+    request: &PlanRequest<'_>,
+) -> Result<ApprovalPlan, PlanRefused> {
+    let planned = plan_told(policy, requester, request, None)?;
     let Asked::Class(change) = planned.decided else {
         // No change of tools was asked, so a class decided.
         return Err(IdentityRefusal::new(IdentityRefusalKind::InvalidRequest {
             problem: RequestProblem::Empty,
-        }));
+        })
+        .into());
     };
     Ok(ApprovalPlan {
         outcome: planned.outcome,
@@ -330,6 +380,17 @@ fn plan(
     request: &PlanRequest<'_>,
     tools: Option<&[PlanTarget<'_>]>,
 ) -> Result<Planned, IdentityRefusal> {
+    plan_told(policy, requester, request, tools).map_err(|refused| *refused.refusal)
+}
+
+/// [`plan`], which says of a request the rules deny whether the default
+/// outcome denied it or a rule did ([`PlanRefused`]).
+fn plan_told(
+    policy: &ApprovalPolicy,
+    requester: &RequesterFacts,
+    request: &PlanRequest<'_>,
+    tools: Option<&[PlanTarget<'_>]>,
+) -> Result<Planned, PlanRefused> {
     // The strictest outcomes over every change of every target, in change
     // class order, then target order, then declaration order.
     //
@@ -350,8 +411,8 @@ fn plan(
     // first (the first of the equals gives the decision its time limit).
     let names_only_tighten = policy.names_agents_only_to_tighten();
     let names_no_agent = |rule: &ApprovalRule| !(names_only_tighten && rule.names_agents());
-    let mut tied: Vec<(&OutcomeRule, Asked)> = Vec::new();
-    let mut tied_by_name: Vec<(&OutcomeRule, Asked)> = Vec::new();
+    let mut tied: Vec<Tied<'_>> = Vec::new();
+    let mut tied_by_name: Vec<Tied<'_>> = Vec::new();
     for change in request.classes {
         for target in request.targets {
             let governing: Vec<&ApprovalRule> = policy
@@ -373,24 +434,39 @@ fn plan(
                 .map(|rule| rule.outcome().kind())
                 .max();
             if without_a_name.is_none() {
-                keep_strictest(&mut tied, policy.default_outcome(), Asked::Class(*change));
+                keep_strictest(
+                    &mut tied,
+                    policy.default_outcome(),
+                    Asked::Class(*change),
+                    Given::ByDefault,
+                );
             }
             let without_a_name = without_a_name.unwrap_or_else(|| policy.default_outcome().kind());
             for rule in governing {
                 if names_no_agent(rule) {
-                    keep_strictest(&mut tied, rule.outcome(), Asked::Class(*change));
+                    keep_strictest(
+                        &mut tied,
+                        rule.outcome(),
+                        Asked::Class(*change),
+                        Given::ByRule,
+                    );
                 } else if rule.outcome().kind() > without_a_name {
-                    keep_strictest(&mut tied_by_name, rule.outcome(), Asked::Class(*change));
+                    keep_strictest(
+                        &mut tied_by_name,
+                        rule.outcome(),
+                        Asked::Class(*change),
+                        Given::ByRule,
+                    );
                 }
             }
         }
     }
-    for (outcome, asked) in tied_by_name {
-        keep_strictest(&mut tied, outcome, asked);
+    for (outcome, asked, given) in tied_by_name {
+        keep_strictest(&mut tied, outcome, asked, given);
     }
     // The class a plan names: the first among the strictest outcomes of
     // the classes alone, as it is for a request that changes no tools.
-    let class = tied.first().and_then(|(_, asked)| match asked {
+    let class = tied.first().and_then(|(_, asked, _)| match asked {
         Asked::Class(change) => Some(*change),
         Asked::Tools => None,
     });
@@ -400,8 +476,8 @@ fn plan(
     // tightens tightens nothing there.
     let mut tools_kind = None;
     if let Some(tools) = tools {
-        let mut tied_tools: Vec<(&OutcomeRule, Asked)> = Vec::new();
-        let mut tied_tools_by_name: Vec<(&OutcomeRule, Asked)> = Vec::new();
+        let mut tied_tools: Vec<Tied<'_>> = Vec::new();
+        let mut tied_tools_by_name: Vec<Tied<'_>> = Vec::new();
         for target in tools {
             let governing: Vec<&ApprovalRule> = policy
                 .tools_rules()
@@ -421,32 +497,45 @@ fn plan(
                 .map(|rule| rule.outcome().kind())
                 .max()
             else {
-                return Err(IdentityRefusal::new(IdentityRefusalKind::ToolsChangeDenied));
+                return Err(IdentityRefusal::new(IdentityRefusalKind::ToolsChangeDenied).into());
             };
             for rule in governing {
                 if names_no_agent(rule) {
-                    keep_strictest(&mut tied_tools, rule.outcome(), Asked::Tools);
+                    keep_strictest(&mut tied_tools, rule.outcome(), Asked::Tools, Given::ByRule);
                 } else if rule.outcome().kind() > without_a_name {
-                    keep_strictest(&mut tied_tools_by_name, rule.outcome(), Asked::Tools);
+                    keep_strictest(
+                        &mut tied_tools_by_name,
+                        rule.outcome(),
+                        Asked::Tools,
+                        Given::ByRule,
+                    );
                 }
             }
         }
-        for (outcome, asked) in tied_tools_by_name {
-            keep_strictest(&mut tied_tools, outcome, asked);
+        for (outcome, asked, given) in tied_tools_by_name {
+            keep_strictest(&mut tied_tools, outcome, asked, given);
         }
-        tools_kind = tied_tools.first().map(|(outcome, _)| outcome.kind());
-        for (outcome, asked) in tied_tools {
-            keep_strictest(&mut tied, outcome, asked);
+        tools_kind = tied_tools.first().map(|(outcome, _, _)| outcome.kind());
+        for (outcome, asked, given) in tied_tools {
+            keep_strictest(&mut tied, outcome, asked, given);
         }
     }
-    let Some(&(rule, decided)) = tied.first() else {
+    let Some(&(rule, decided, given)) = tied.first() else {
         return Err(IdentityRefusal::new(IdentityRefusalKind::InvalidRequest {
             problem: RequestProblem::Empty,
-        }));
+        })
+        .into());
     };
-    let denied = || match decided {
-        Asked::Class(change) => IdentityRefusal::new(IdentityRefusalKind::ChangeDenied { change }),
-        Asked::Tools => IdentityRefusal::new(IdentityRefusalKind::ToolsChangeDenied),
+    // A denial says who gave it: the default, where no rule governed the
+    // change that the first of the strictest outcomes answers, or a rule.
+    let denied = || PlanRefused {
+        refusal: Box::new(match decided {
+            Asked::Class(change) => {
+                IdentityRefusal::new(IdentityRefusalKind::ChangeDenied { change })
+            }
+            Asked::Tools => IdentityRefusal::new(IdentityRefusalKind::ToolsChangeDenied),
+        }),
+        denied_by_default: given == Given::ByDefault,
     };
     if rule.kind() == ApprovalKind::Deny {
         return Err(denied());
@@ -460,11 +549,12 @@ fn plan(
     if outcome_kind != ApprovalKind::RequireApproval
         && let Some(key) = request.authority_field
     {
-        return Err(IdentityRefusal::new(
-            IdentityRefusalKind::AuthorityFieldNeedsApproval {
+        return Err(
+            IdentityRefusal::new(IdentityRefusalKind::AuthorityFieldNeedsApproval {
                 key: key.to_owned(),
-            },
-        ));
+            })
+            .into(),
+        );
     }
     let labels = &requester.authority_labels;
     let outcome = match outcome_kind {
@@ -495,22 +585,24 @@ fn plan(
     })
 }
 
-/// Keep `outcome`, given for `asked`, among the strictest outcomes `tied`:
-/// a stricter one replaces them, and an equally strict one joins them.
+/// Keep `outcome`, given for `asked` by `given`, among the strictest
+/// outcomes `tied`: a stricter one replaces them, and an equally strict one
+/// joins them.
 fn keep_strictest<'a>(
-    tied: &mut Vec<(&'a OutcomeRule, Asked)>,
+    tied: &mut Vec<Tied<'a>>,
     outcome: &'a OutcomeRule,
     asked: Asked,
+    given: Given,
 ) {
     match tied
         .first()
-        .map(|(current, _)| outcome.kind().cmp(&current.kind()))
+        .map(|(current, _, _)| outcome.kind().cmp(&current.kind()))
     {
         Some(Ordering::Less) => {}
-        Some(Ordering::Equal) => tied.push((outcome, asked)),
+        Some(Ordering::Equal) => tied.push((outcome, asked, given)),
         Some(Ordering::Greater) | None => {
             tied.clear();
-            tied.push((outcome, asked));
+            tied.push((outcome, asked, given));
         }
     }
 }
@@ -524,11 +616,11 @@ fn unavailable() -> IdentityRefusal {
 /// `approval_unavailable` when one names none, or when they name different
 /// approvers, since no one approver may then decide the whole request.
 fn one_approver(
-    tied: &[(&OutcomeRule, Asked)],
+    tied: &[Tied<'_>],
     labels: &BTreeMap<String, String>,
 ) -> Result<String, IdentityRefusal> {
     let mut chosen: Option<String> = None;
-    for (rule, _) in tied {
+    for (rule, _, _) in tied {
         let approver = approver_id(rule.approver(), labels)?;
         if chosen.as_ref().is_some_and(|current| *current != approver) {
             return Err(unavailable());
@@ -541,13 +633,10 @@ fn one_approver(
 /// The one reviewer the equally strict reviews `tied` name, who is not the
 /// requester: `approval_unavailable` when one names none or the requester,
 /// or when they name different reviewers.
-fn one_reviewer(
-    tied: &[(&OutcomeRule, Asked)],
-    requester: &RequesterFacts,
-) -> Result<String, IdentityRefusal> {
+fn one_reviewer(tied: &[Tied<'_>], requester: &RequesterFacts) -> Result<String, IdentityRefusal> {
     let requester_identity = requester.requester.agent_identity();
     let mut chosen: Option<&str> = None;
-    for (rule, _) in tied {
+    for (rule, _, _) in tied {
         let reviewer = rule
             .reviewer()
             .filter(|reviewer| Some(*reviewer) != requester_identity)

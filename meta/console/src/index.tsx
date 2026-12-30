@@ -9,6 +9,7 @@ export interface CreateConsoleAppOptions {
   customPanels?: readonly import("@console-core").ConsolePanelDefinition[];
   panelService?: import("@console-core").ConsolePanelService;
   baseUrl?: string;
+  allowScheduleLinks?: boolean;
   /** Opaque host scope covering authority/runtime, realm and principal. */
   storageNamespace?: string;
   /** Host decisions for Markdown links and images. Default images stay disabled. */
@@ -25,7 +26,7 @@ export function createConsoleApp(
 
   const baseUrl = options.baseUrl || "";
   const root = createRoot(target);
-  root.render(<ConsoleApp mcpAppsHost={options.mcpAppsHost} customPanels={options.customPanels} panelService={options.panelService} baseUrl={baseUrl} storageNamespace={options.storageNamespace} markdownUrlPolicy={options.markdownUrlPolicy} />);
+  root.render(<ConsoleApp allowScheduleLinks={options.allowScheduleLinks} mcpAppsHost={options.mcpAppsHost} customPanels={options.customPanels} panelService={options.panelService} baseUrl={baseUrl} storageNamespace={options.storageNamespace} markdownUrlPolicy={options.markdownUrlPolicy} />);
 
   return {
     unmount() {

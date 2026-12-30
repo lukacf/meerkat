@@ -28,17 +28,17 @@ use meerkat_core::lifecycle::run_receipt::RunBoundaryReceiptDraft;
 use crate::store::{DEFAULT_COMMIT_OUTCOME_DEADLINE, InMemoryRuntimeStore};
 
 /// How long an admission, a settlement or a hand-off may take to answer.
-const ANSWER_BOUND: Duration = Duration::from_secs(5);
+pub(super) const ANSWER_BOUND: Duration = Duration::from_secs(5);
 /// How long a reload may take to settle. Before the fix it never did: the
 /// bound turns that hang into a failure.
-const RELOAD_BOUND: Duration = Duration::from_secs(10);
+pub(super) const RELOAD_BOUND: Duration = Duration::from_secs(10);
 
 const LOST_ACK_TEXT: &str = "an admission whose acknowledgement is lost";
 const LOST_ACK_KEY: &str = "lost-admission-acknowledgement";
 
 /// The two ways an admission writes its delta.
 #[derive(Clone, Copy, Debug)]
-enum AdmissionWritePath {
+pub(super) enum AdmissionWritePath {
     /// The store declares no commit outcome deadline: the admission writes
     /// inline, holding M and the driver.
     Inline,
@@ -51,7 +51,7 @@ enum AdmissionWritePath {
 /// A persistent machine over `inner` through `write_path`. `inner` stays
 /// the test's handle on the store: its scripted acknowledgement loss and its
 /// rows are the machine's.
-fn machine_over(
+pub(super) fn machine_over(
     inner: &InMemoryRuntimeStore,
     write_path: AdmissionWritePath,
 ) -> Arc<MeerkatMachine> {
@@ -101,7 +101,7 @@ impl CoreExecutor for IdleExecutor {
     }
 }
 
-async fn registered_with_runtime_loop(machine: &Arc<MeerkatMachine>) -> SessionId {
+pub(super) async fn registered_with_runtime_loop(machine: &Arc<MeerkatMachine>) -> SessionId {
     let session_id = SessionId::new();
     machine
         .register_session_with_executor(session_id.clone(), Box::new(IdleExecutor))
@@ -147,7 +147,7 @@ where
 }
 
 /// A prompt that carries `key` as its idempotency key.
-fn keyed_prompt(text: &str, key: &str) -> crate::Input {
+pub(super) fn keyed_prompt(text: &str, key: &str) -> crate::Input {
     let mut input = crate::Input::Prompt(crate::PromptInput::new(text, None));
     input.header_mut().idempotency_key = Some(crate::identifiers::IdempotencyKey::new(key));
     input

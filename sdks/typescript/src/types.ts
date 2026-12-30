@@ -26,6 +26,7 @@ import type {
   WireMemberLaunchMode,
   Provider,
   WireMobBackendKind,
+  WireMobKickoffNotices,
   WireMobProfile,
   WireMobResumeOverrideField,
   WireMobRuntimeMode,
@@ -40,7 +41,12 @@ import type {
   ReasoningEffortReport,
   ReasoningEffortTurnOverride,
 } from "./reasoning-effort.js";
-import type { RealtimeMessageOrigin, TurnTerminalCauseKind, Usage } from "./events.js";
+import type {
+  RealtimeMessageOrigin,
+  SkillResolutionFailureReason,
+  TurnTerminalCauseKind,
+  Usage,
+} from "./events.js";
 
 export type { ProviderTokenAccounting, TurnTerminalCauseKind, Usage } from "./events.js";
 export type {
@@ -113,6 +119,15 @@ export interface SkillKey {
 
 /** A structured skill reference. */
 export type SkillRef = SkillKey;
+
+/**
+ * A skill that a session's build asked for and left out: the skill and why.
+ * These are the two members of the `skill_resolution_failed` event.
+ */
+export interface SkillResolutionFailure {
+  readonly skillKey?: SkillKey;
+  readonly reason?: SkillResolutionFailureReason;
+}
 
 /** Inline image content accepted by input-bearing APIs. */
 export interface InlineImageBlock {
@@ -250,6 +265,12 @@ export interface RunResult {
   readonly extractionError?: ExtractionError;
   readonly schemaWarnings?: readonly SchemaWarning[];
   readonly skillDiagnostics?: SkillRuntimeDiagnostics;
+  /**
+   * The skills the session's build asked for and left out. The run went on
+   * without them. Absent when nothing was reported; a server before 0.9.23
+   * never reports on a call that does not stream.
+   */
+  readonly skillResolutionFailures?: readonly SkillResolutionFailure[];
 }
 
 export interface ExtractionError {
@@ -841,6 +862,15 @@ export interface SpawnManySpec {
   readonly placement?: WireHostRef;
   readonly authBinding?: WireAuthBindingRef;
   readonly modelOverride?: string;
+  /**
+   * Whether the phases of the member's kickoff are told to its wired peers:
+   * `"wired_peers"` (what a spec that omits it does, as before) or `"off"`.
+   * With `"off"` no peer is sent a kickoff notice; the first message is
+   * still recorded with the membership and run once, and the member's own
+   * status holds the kickoff's phase. A server older than this member
+   * refuses a request that states it.
+   */
+  readonly kickoffNotices?: WireMobKickoffNotices;
 }
 
 export interface SpawnSpec extends SpawnManySpec {
@@ -1676,15 +1706,19 @@ export type {
   WorkOrdersResult,
 } from "./generated/types.js";
 
-// Generated wire types for the responsibility register's read
-// (`workgraph/register/read`). The hand-written readers that check them are
-// in `./work-register.ts`.
+// Generated register wire types for keyed inputs, history and citation.
+// Checked by work-register.ts and work-register-input.ts.
 export type {
   WireWorkRegisterRefusal,
   WorkActorRecord,
   WorkActorSource,
+  WorkAdmission,
   WorkDeciderBinding,
+  WorkDecisionAuthority,
   WorkDecisionGrant,
+  WorkDecisionIdentity,
+  WorkDecisionSubject,
+  WorkDecisionTerms,
   WorkDelegationRead,
   WorkGrantSource,
   WorkParticipant,
@@ -1693,7 +1727,14 @@ export type {
   WorkProposalAnswer,
   WorkProposalState,
   WorkRegisterErrorData,
+  WorkRegisterInput,
+  WorkRegisterInputParams,
+  WorkRegisterOutcome,
+  WorkRegisterReceipt,
+  WorkRegisterStep,
   WorkRegisterReadParams,
+  WorkRegisterCitation,
+  WorkRegisterCiteParams,
   WorkRegisterReadback,
   WorkRegisterRefusalCode,
   WorkRegisterRole,
@@ -1703,6 +1744,8 @@ export type {
   WorkRuling,
   WorkRulingException,
   WorkRulingRead,
+  WorkRulingRevocation,
+  WorkRulingSpend,
   WorkRulingState,
   WorkVerdict,
 } from "./generated/types.js";

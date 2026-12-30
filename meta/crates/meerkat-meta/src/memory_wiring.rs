@@ -37,15 +37,16 @@ use crate::MemberAgentEventSink;
 use crate::identity_first::agent_memory::{AgentMemoryConfig, AgentMemoryProvider};
 use crate::memory::capabilities::{MemoryPanelStore, StewardStore};
 use crate::memory::distiller::{
-    DistillerConfig, DistillerEngine, DistillerError, DistillerProfile, DistillerTriggers,
-    FactoryDistillerHandle, HnswDiscardSource, SessionStoreTranscriptSource, TranscriptSource,
+    DistillerConfig, DistillerEngine, DistillerError, DistillerOptions, DistillerProfile,
+    DistillerTriggers, FactoryDistillerHandle, HnswDiscardSource, SessionStoreTranscriptSource,
+    TranscriptSource,
 };
 use crate::memory::events::MemoryEventSink;
 use crate::memory::sqlite_store::SqliteAgentMemoryStore;
 use crate::memory::steward::{
     FactoryStewardHandle, MemoryConflictBridge, MemoryGatingBridge, MobPurposeSource,
     PrivateMemberSource, SessionStoreEvidenceResolver, StewardConfig, StewardEngine,
-    StewardProfile, StewardTriggers,
+    StewardOptions, StewardProfile, StewardTriggers,
 };
 use crate::memory::taint::{SessionTaintTracker, TaintLlmWriteGate};
 
@@ -56,6 +57,36 @@ use crate::memory::taint::{SessionTaintTracker, TaintLlmWriteGate};
 pub struct MemoryEnginesConfig {
     pub distiller: DistillerConfig,
     pub steward: StewardConfig,
+}
+
+/// What the engines of a stack are given beside their
+/// [`MemoryEnginesConfig`] and the Steward's write limit: each stage's own
+/// options. The default is engines with none of it, the engines the doors
+/// that take no options assemble; a new option is a new member of a stage's
+/// options, so the doors that take this value do not change with it.
+#[derive(Debug, Clone, Default, PartialEq)]
+#[non_exhaustive]
+pub struct MemoryEnginesOptions {
+    /// The Distiller's options.
+    pub distiller: DistillerOptions,
+    /// The Steward's options.
+    pub steward: StewardOptions,
+}
+
+impl MemoryEnginesOptions {
+    /// These options with `distiller` as the Distiller's.
+    #[must_use]
+    pub fn with_distiller(mut self, distiller: DistillerOptions) -> Self {
+        self.distiller = distiller;
+        self
+    }
+
+    /// These options with `steward` as the Steward's.
+    #[must_use]
+    pub fn with_steward(mut self, steward: StewardOptions) -> Self {
+        self.steward = steward;
+        self
+    }
 }
 
 /// Resolve the exact Distiller profile used by stack assembly.
@@ -208,6 +239,30 @@ pub fn attach_memory_engines_with_write_scopes(
     provider_auth_persistence: Option<meerkat::ProviderAuthPersistence>,
     write_scopes: crate::memory::StewardWriteScopes,
 ) -> Result<AgentMemoryStack, String> {
+    attach_memory_engines_with_options(
+        provider,
+        config,
+        engines,
+        seams,
+        provider_auth_persistence,
+        write_scopes,
+        MemoryEnginesOptions::default(),
+    )
+}
+
+/// [`attach_memory_engines_with_write_scopes`] with the engines' options:
+/// what each stage is given beside its config, such as the deployment's
+/// guidance for it ([`crate::memory::StageGuidance`]). The default options
+/// assemble the engines the doors above assemble.
+pub fn attach_memory_engines_with_options(
+    provider: Arc<dyn AgentMemoryProvider>,
+    config: &AgentMemoryConfig,
+    engines: &MemoryEnginesConfig,
+    seams: MemoryStackSeams,
+    provider_auth_persistence: Option<meerkat::ProviderAuthPersistence>,
+    write_scopes: crate::memory::StewardWriteScopes,
+    options: MemoryEnginesOptions,
+) -> Result<AgentMemoryStack, String> {
     assemble_memory_stack(
         provider,
         config,
@@ -216,6 +271,7 @@ pub fn attach_memory_engines_with_write_scopes(
         provider_auth_persistence,
         MemoryStackOver {
             steward_write_scopes: write_scopes,
+            engines_options: options,
             ..Default::default()
         },
     )
@@ -226,6 +282,8 @@ pub fn attach_memory_engines_with_write_scopes(
 #[derive(Default)]
 pub(crate) struct MemoryStackOver {
     pub(crate) steward_write_scopes: crate::memory::StewardWriteScopes,
+    /// What each engine is given beside its config.
+    pub(crate) engines_options: MemoryEnginesOptions,
     /// The tracker the store's write gate answers from: one that outlives
     /// this assembly, as the tracker of a mob that is unloaded and loaded
     /// again does. `None`: a tracker of this stack's own.
@@ -319,19 +377,22 @@ pub(crate) fn assemble_memory_stack(
         let handle = clients_in_tests
             .as_ref()
             .map_or(handle, |clients| Arc::clone(&clients.distiller));
-        let engine = Arc::new(DistillerEngine::new(
-            profile,
-            engines.distiller.clone(),
-            handle,
-            provider.clone(),
-            tombstones,
-            transcripts,
-            // Meerkat's session semantic memory lives at
-            // <persistent_state>/memory; absent dir ⇒ nothing preserved.
-            Some(Arc::new(HnswDiscardSource::new(state.join("memory")))),
-            Some(taint.clone()),
-            realm.clone(),
-        ));
+        let engine = Arc::new(
+            DistillerEngine::new(
+                profile,
+                engines.distiller.clone(),
+                handle,
+                provider.clone(),
+                tombstones,
+                transcripts,
+                // Meerkat's session semantic memory lives at
+                // <persistent_state>/memory; absent dir ⇒ nothing preserved.
+                Some(Arc::new(HnswDiscardSource::new(state.join("memory")))),
+                Some(taint.clone()),
+                realm.clone(),
+            )
+            .with_options(over.engines_options.distiller),
+        );
         engine.set_event_sink(event_sink.clone());
         sinks.push(Arc::new(DistillerTriggers::new(engine.clone())));
         Some(engine)
@@ -377,6 +438,7 @@ pub(crate) fn assemble_memory_stack(
             realm,
         )
         .with_write_scopes(over.steward_write_scopes)
+        .with_options(over.engines_options.steward)
         .with_events(event_sink.clone())
         .with_operator_routing(
             config.operator_scope
@@ -1109,6 +1171,11 @@ impl BoundSessions for JournalInTests {
 }
 
 #[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+#[allow(clippy::expect_used)]
+mod stage_guidance_tests;
+
+#[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used)]
 mod tests {
@@ -1254,6 +1321,7 @@ mod tests {
             None,
             MemoryStackOver {
                 steward_write_scopes: crate::memory::StewardWriteScopes::OwnIdentity,
+                engines_options: MemoryEnginesOptions::default(),
                 taint: None,
                 transcripts: Some(Arc::clone(&source)),
                 clients: None,

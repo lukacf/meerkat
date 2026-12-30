@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   createIdentityLogCore,
+  hasSortedPrefix,
   insertSorted,
   mergeFrameUpdate,
   pushFrame,
@@ -15,6 +16,27 @@ function frame(id: string, timestampMs: number, extra: Partial<ConsoleFrame> = {
 }
 
 describe("identity log core", () => {
+  it("only reuses a folded prefix on a true append to the sorted view", () => {
+    const log = createIdentityLogCore();
+    const snapshot = () => ({ sortedFrames: sortedEvents(log), version: log.version, length: log.events.length });
+    pushFrame(log, "a", frame("a", 30));
+    pushFrame(log, "b", frame("b", 10));
+    let before = snapshot();
+    expect(hasSortedPrefix(log, before)).toBe(true);
+    pushFrame(log, "c", frame("c", 40));
+    pushFrame(log, "d", frame("d", 41));
+    expect(hasSortedPrefix(log, before)).toBe(true);
+    pushFrame(log, "late", frame("late", 20));
+    expect(hasSortedPrefix(log, before)).toBe(false);
+    before = snapshot();
+    mergeFrameUpdate(log, frame("a", 30, { frameVersion: 2, status: "completed" }));
+    pushFrame(log, "e", frame("e", 42));
+    expect(hasSortedPrefix(log, before)).toBe(false);
+    before = snapshot();
+    trimIdentityLogCore(log, 2, f => f.id!);
+    expect(hasSortedPrefix(log, before)).toBe(false);
+  });
+
   it("maintains the sorted view on append and keeps existing frames first on ties", () => {
     const log = createIdentityLogCore();
     pushFrame(log, "a", frame("a", 30));

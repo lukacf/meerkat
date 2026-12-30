@@ -46,11 +46,16 @@ final round, in which the model answers without calling tools, ends the run
 with the usual end-of-run save, which also removes the cursor.
 Structured-output extraction takes no round commits.
 
-The one exception is a round whose model response contains an image: the run
-cursor cannot hold images, so that round takes only the second commit. If the
-process stops during its tools, the run asks the model again for that round,
-as it does when the process stops during a model call, and the new
-response's tool calls are dispatched as new calls.
+Two kinds of round take only the second commit. The first is a round whose
+model response contains an image: the run cursor cannot hold images. The
+second is a round with a tool call whose arguments are refused where they
+enter, because they use a reserved key (an object key that begins with
+`$serde_json::private::`) or nest arrays and objects more than 96 deep: that
+call is answered with a tool error and is not run, and the run cursor cannot
+hold the refusal.
+If the process stops during the tools of such a round, the run asks the model
+again for that round, as it does when the process stops during a model call,
+and the new response's tool calls are dispatched as new calls.
 
 If a round commit fails, the run ends with the error. When the first commit
 fails, none of the round's tools has run.
@@ -77,12 +82,22 @@ store, so its cost depends on the backend:
 |-------|---------------|------------------------|
 | `sqlite` | HeadCanonical | The rows the round added |
 | `jsonl` | WholeBlob | The whole session document |
-| host store | WholeBlob | The whole session document |
+| host store | WholeBlob | The whole session document, or the parts of it the round changed when the store declares segmented session documents |
 
 A WholeBlob realm writes the whole document twice per tool round, so over a
 run of N rounds the bytes it writes grow with N squared. Long, tool-heavy
 runs are cheapest on a `sqlite` realm. A round without tool calls adds no
 commit.
+
+A host store can declare segmented session documents
+(`HostStore::session_document_layout`, from 0.9.22). Core then keeps a
+session's document as segments in the session's own scope, and a commit
+writes the segments the round changed and a small manifest, in one batch,
+however long the session is. The declaration is off by default, because
+0.9.21 and earlier cannot read a session saved that way. A host that
+declared it and goes back to such a release first withdraws the declaration
+and saves every session document whole again with one call: see
+[Going Back To A Release Without Segments](/reference/host-store-spi#going-back-to-a-release-without-segments).
 
 ## After A Crash
 
@@ -93,7 +108,7 @@ Meerkat does not look for open runs at start-up; a session nobody opens keeps
 its open run until its next open.
 
 <Warning>
-Known issue, noted 2026-11-13. On Meerkat 0.6.0 through 0.9.14, a stored
+Fixed in 0.9.15; upgrading does not restore lost mobs. On Meerkat 0.6.0 through 0.9.14, a stored
 session that is not running, which is the state of every session after a
 host restart, is rebuilt by the first turn sent to it. If that rebuild fails
 because something the session needs is unavailable at that moment, the
@@ -269,9 +284,9 @@ that is killed leaves its runs as any crash does.
 | Situation | What recovery does |
 |-----------|--------------------|
 | A bound input was already settled, for example by a stop | Closes the run as interrupted, with its content kept |
-| An ordinary run failed and its inputs were queued for another attempt | Its round commits were discarded first, so its inputs run again as a new run; a tail left behind with requeued inputs is closed as interrupted, and the inputs its run cursor binds are consumed with it, so they do not run twice |
-| A resumed run's dispatch failed inside the session service's own start of the turn, for one a dispatch it refused before the run ran (the restart's actor cannot be proved to continue the run) | A resumed run's inputs are never queued for another attempt, because a call of its rounds may already have run: the session service answers a stop, the runtime stops with the run's round commits kept, and the next start repairs the run as interrupted, with its content kept, or resumes it if the stop had not yet ended the run's inputs |
-| A resumed run failed ahead of the session service, in a way the runtime would replay for an ordinary run (a step of the host's executor refused the dispatch before the session's turn started), or its request was refused with nothing applied | The runtime settles the run in the same process and does not stop: every input the run's cursor binds ends abandoned with the stored reason `resumed_run_failed` and the failed run's own receipt, none is queued or dispatched again by the runtime, the run is closed as interrupted, with its content kept, and work queued behind it runs. `session/input_status` reads such an input `abandoned`, without the reason; that does not say the input did not run, so do not send it again on that reading alone (see [Session contracts](/reference/session-contracts)). Where the run cannot be closed safely in the process, the session's registration is marked for a reload and takes no further work: with a steer kept in the run's session image nothing of the run is settled there, and a reload resumes the run from its tail; with an input of another run beside its tail the run's own input ends with the run and the tail is held for reconciliation (see [Storage Operations](/guides/storage-operations#resolve-a-durable-tail-held-for-recovery)). A parked consent whose notice input ended this way stays parked until it expires or is withdrawn by its own owner; it is not withdrawn because of this failure, and it is not granted by it |
+| An ordinary run failed before it committed work of its own (it asked for no tool and never re-based), in a way the runtime answers by queueing its inputs for another attempt | What the run saved is discarded first, so its inputs run again as a new run; a tail left behind with requeued inputs is closed as interrupted, and the inputs its run cursor binds are consumed with it, so they do not run twice |
+| A run failed in that way after it committed work of its own: a tool round, whose call may have run, or a re-base, which put its inputs into the committed transcript. Or the run that failed in that way was a resumed run, whatever it had committed, or a resumed run's request was refused with nothing applied | The run's inputs are never queued for another attempt. The runtime settles the run in the same process and does not stop, on every store: every input of the run ends abandoned with the stored reason `resumed_run_failed` and the failed run's own receipt, so a caller that waits for one is told the run's failure with its cause; none is queued or dispatched again by the runtime; the run is closed as interrupted, with its content kept; and work queued behind it runs. The stored reason keeps its name and ends the inputs of every run settled this way, resumed or not. `session/input_status` reads such an input `abandoned`, without the reason; that does not say the input did not run, so do not send it again on that reading alone (see [Session contracts](/reference/session-contracts)). Where the run cannot be closed safely in the process, the session's registration is marked for a reload and takes no further work: with a steer kept in the run's session image, or a store that cannot be asked what the run committed, nothing of the run is settled there, and a reload resumes the run from its tail or closes it; with an input of another run beside its tail the run's own input ends with the run and the tail is held for reconciliation (see [Storage Operations](/guides/storage-operations#resolve-a-durable-tail-held-for-recovery)). A parked consent whose notice input ended this way stays parked until it expires or is withdrawn by its own owner; it is not withdrawn because of this failure, and it is not granted by it |
+| A re-based run failed in that way with a failure that requires a reload of the session's runtime, after a re-base whose outcome the store could not settle, or with a tail that the store does not show as holding committed work or cannot be asked about | The session service answers a stop: the runtime stops with what the run committed kept, the run's inputs and the session's other unfinished inputs end as stopped (a caller that waits for one is told `runtime stopped`), and the next start closes the run as interrupted, with its content kept |
 | The runtime was retired | Closes the run as interrupted, with its content kept |
 | The run has no bound inputs (a direct or machine-service turn) | Closes the run as interrupted, with its content kept |
 | Every input of the run is ephemeral: an input a restart discards, such as a peer's response progress | The store never holds an ephemeral input as bound to its run (its stored row stays the queued row its admission wrote until its terminal row), so recovery finds the run's cursor naming no input that is bound: it closes the run as interrupted, with its content kept, discards the ephemeral inputs and runs the work queued behind it. A response progress that arrives while a run is running is not taken by that run, so it does not put the run here |
@@ -288,8 +303,9 @@ with an `outcome_uncertain` tool error for each of its calls, as for
 [calls answered as interrupted](#calls-answered-as-interrupted), because
 those calls may have run. A notice then tells the model that the run was
 interrupted, and the run's inputs do not run again. Only a run whose inputs
-are queued for another attempt (a failed run's replay, or a run released to
-ordinary requeue) drops its round commits.
+are queued for another attempt drops what it saved: an ordinary run that
+failed before it committed work of its own, or a run released to ordinary
+requeue.
 
 The run's inputs are the inputs its run cursor binds: every input the run
 wrote into its turn, its first batch and each steer or peer input that joined
@@ -302,7 +318,12 @@ interrupted as soon as its cancellation commits, so the session's next turn
 runs over it. A steer that a round commit of the cancelled run listed ends
 with the run although the cancel had put it back in its queue: its content
 is already in the transcript, and its waiter fails with
-`CompletionWaitError::ConsumedWithInterruptedRun`. An input beside the
+`CompletionWaitError::ConsumedWithInterruptedRun`. A failed run that is
+settled in the process is closed the same way, and it saves once more as it
+ends: a steer that is in what the run saved, by a round commit or by that
+last save, ends consumed with the run, its content in the transcript once,
+and its waiter fails with the same error; a steer that is not runs once
+after the run. An input beside the
 run that names another run keeps the run's tail held for reconciliation
 (see [Storage Operations](/guides/storage-operations#an-interrupted-tail-held-beside-a-stranded-input)).
 
@@ -361,9 +382,9 @@ committed. Four steps, per member:
    On a host store realm, a settlement write whose batch the store refused,
    or left unsettled, poisons the session's scopes while the realm keeps its
    fence (see [Failures](#failures)): that member's settle then answers
-   `MemberReloadRequired` every time and its reload fails until the realm is
-   opened again, so reloading and settling again cannot succeed in this
-   process (see step 4).
+   `MemberReloadRequired` every time and its reload fails while the store
+   refuses the session's scope, so reloading and settling again cannot
+   succeed meanwhile (see step 4).
    When the registration no longer keeps the run but an input of the run
    reads no committed terminal yet (the read of its stored row failed, for
    one), the answer is `MobError::MemberInputTerminalNotYetReadable`: settle
@@ -392,15 +413,42 @@ committed. Four steps, per member:
    `MemberSessionNotLive`: the realm refuses this process's reads and writes
    until it is opened again, so no wake, reload or cold read here can serve
    a member, and the realm's next owner recovers the runs (this process
-   recovers them only after it opens the realm again). One case ends a
-   single member's recovery in this process while the realm keeps its
-   fence: a settlement write of that member whose batch the store refused,
-   or left unsettled, poisoned its session's scopes (`SpiRealm::poisoned_scopes`
-   lists them). Its settle answers `MemberReloadRequired` every time, and its
-   reload fails until the realm is opened again. The member stays held and
-   nothing of its run runs; opening the realm again (in a new process, or
-   with a new open of the realm in this one) lifts the poison, and a start
-   over the reopened realm, under the hold again, recovers it.
+   recovers them only after it opens the realm again). One case holds a
+   single member's recovery while the realm keeps its fence: a settlement
+   write of that member whose batch the store refused, or left unsettled,
+   poisoned its session's scopes (`SpiRealm::poisoned_scopes` lists them).
+   Its settle answers `MemberReloadRequired` every time, and its reload
+   fails while the store refuses the scope. The member stays held and
+   nothing of its run runs. A reload the store refuses leaves the member as
+   it was, degraded and not Broken, and keeps nothing of the refusal: ask
+   it again once the store serves the scope, and it succeeds. The store
+   serves the scope again, at the next
+   call that needs it, once the realm's writer has stopped and acquired its
+   fence again since the poison (see [Failures](#failures)); a scope
+   poisoned under a writer that never stopped stays refused until the realm
+   is opened again (in a new process, or with a new open of the realm in
+   this one), and a start over the reopened realm, under the hold again,
+   recovers the member. A member that is woken while the store refuses its
+   session for a poisoned scope (for example by a delivery or a schedule)
+   is not recorded Broken: its wake is refused for a retry and it stays
+   dormant, as it does when the store cannot serve the session now, and a
+   member that owes boot work is woken again on the owed retry's backoff
+   until the store serves the scope. Its status reads `store_refused`
+   meanwhile, its identity entry (when the member is one) reads
+   `wake_retrying: resume_gate_unavailable`, one warning names the refusal
+   however many attempts meet it, and one more line says when the store
+   serves the session again. If the
+   store never serves the scope again in this process, the member is woken
+   and refused on that backoff without end and is never recorded Broken:
+   its host sees the one warning and `store_refused`, and the way out is to
+   open the realm again (a restart of the process does), after which the
+   start recovers the member. A member
+   that is woken while its scope is quarantined, or while its realm is
+   lost, is recorded Broken, and its host revives it: those refusals last
+   until the realm is reopened. The mob's own read of a session's resume
+   authority hands the store's refusal on as the store answered it, typed,
+   so that a restore, a dormant seat and a declared apply can ask the store
+   which of the three it is.
 
 ```rust
 use meerkat_mob::{AgentIdentity, HostRunStartHoldReason, MobBuilder, MobError, MobHandle};
@@ -508,10 +556,12 @@ its run is settled or none is kept and its hold is released, or once the mob
 no longer holds it or the hold never applied to it; and a round leaves none
 when the mob's actor is gone or the realm lost its fence, which ends the
 recovery in this process (see step 4). On a host store realm, a member whose
-settlement write the store refused, or left unsettled, never leaves it in
-this process: the loop does not empty for that member until the realm is
-opened again (see step 4), so stop settling it once
-`SpiRealm::poisoned_scopes` lists a scope of its session, and keep its hold.
+settlement write the store refused, or left unsettled, does not leave it
+while the store refuses its session's scope: its reload fails meanwhile
+(see step 4), which leaves the member degraded, and a reload asked again
+once the store serves the scope succeeds. Keep its hold, and settle it only
+after a reload has succeeded; `SpiRealm::poisoned_scopes` lists the scope
+until the store has recovered it.
 
 A retry is safe. A settle that arrives while an earlier one is still
 settling the same run joins it and gets the same answer. A retry after the
@@ -532,8 +582,9 @@ repair the reloaded registration keeps no run, so that settle answers
 `NotRetained`). On a host store realm, a settlement write whose batch the
 store refused, or left unsettled, poisons the session's scopes while the
 realm keeps its fence: the settle then answers `RecoveryRepairBlocked` every
-time and the reload fails until the realm is opened again, so the session
-stays held, and nothing of its run runs, until the realm's next open. A
+time and the reload fails while the store cannot recover the scope (see
+[Failures](#failures)), so the session stays held, and nothing of its run
+runs, until a reload succeeds or the realm is opened again. A
 writer whose host store realm lost its fence (another
 writer took it, or the realm stopped itself) is refused as a session that
 leaves this process at every settle, `RuntimeDriverError::StaleAuthority`:
@@ -548,7 +599,9 @@ the round's tool calls are dispatched again under the same call ids. Each one
 goes through authorization, approval review and pre- and post-tool hooks
 again; no approval given before the crash is reused. MCP tools and host callback tools
 are dispatched again the same way, and a callback request to a client is
-sent again.
+sent again. The calls that are not dispatched again, a staged call whose
+arguments use a reserved key among them, are listed under
+[Calls Answered As Interrupted](#calls-answered-as-interrupted).
 
 A run that a store fence gap suspends (see
 [One writer, fenced](#one-writer-fenced)) resumes the same way, in the same
@@ -571,7 +624,12 @@ not the session commits per round:
 
 A call dispatched again carries the same key as its first dispatch. A tool
 whose effect must not happen twice records the key with the effect, and
-skips a call whose key it has already seen, comparing all four fields.
+skips a call whose key it has already seen, comparing all four fields. It
+records the call's result with the key too, and answers the repeated call
+with that result: the model is given whatever the repeated call answers, so
+a repeat that only reports what it finds now can mislead it. A tool that
+sent an approved message, for one, would find the approval used up, answer
+that it is waiting for approval, and so have the person asked a second time.
 
 Core delivers the key to every kind of tool, unchanged:
 
@@ -596,6 +654,13 @@ Core delivers the key to every kind of tool, unchanged:
   with the Web runtime's `register_tool_callback` gets it as a JSON string
   in its second argument, which `parseToolCallDedupeKey` reads. A missing
   or malformed key is no key; the call still runs.
+- A host tool served through Meerkat Meta's gateway receives it the same
+  way: as `dedupe_key`, an object with the four fields, in the gateway's
+  `callback/call_tool` request. Meta's SDKs hand it to the tool's handler
+  on its call object, typed: `call.dedupe_key` in Python and
+  `call.dedupeKey` in TypeScript (see the pages of Meta's
+  [Python](/meta/sdks/python) and [TypeScript](/meta/sdks/typescript)
+  SDKs). A missing or malformed key is no key there too.
 
 A call made outside a run's tool round carries no key, such as a call the
 host dispatches itself between rounds. Neither does a callback tool that
@@ -634,7 +699,19 @@ This applies to:
 - a call to one of Core's comms tools that sends to another agent (every
   comms tool except the roster read);
 - a call that would run as a detached job under a runner that declares it
-  cannot resume or repeat work.
+  cannot resume or repeat work;
+- a call whose staged arguments use a reserved key (an object key that
+  begins with `$serde_json::private::`) or nest arrays and objects more
+  than 96 deep, whatever its tool, also where the process custody records
+  say that its process never started. The error names the namespace or
+  the bound. A round with such a call takes no first
+  commit (see [What A Round Commits](#what-a-round-commits)), so only a
+  run that a release without that check staged holds one, and that run may
+  have run the call.
+
+Process custody records are not kept on every host. Where there are none,
+the first case does not apply and a foreground shell call is dispatched
+again (see [What A Restart Repeats](#what-a-restart-repeats)).
 
 Process custody still stops the earlier process before the agent is rebuilt.
 A foreground shell call answered this way, whether the run continues or is
@@ -646,6 +723,73 @@ not say how the process ended.
 
 Meerkat does not provide exactly-once external effects. A tool whose effect
 must not happen twice deduplicates on the key above.
+
+## What A Restart Repeats
+
+After a restart Meerkat repeats work only under the identity it had before:
+a tool call under its call id and dedupe key, a turn sent to a member on
+another host under its input id, a schedule occurrence under its delivery
+identity. Delivery is at least once, so the receiver of a repeat tells it
+from new work by that identity. Three kinds of call are not repeated,
+because no key would make the repeat safe: a call whose process may have
+run, a message to another agent, and a detached job whose runner cannot
+resume or repeat work. The model is told that their outcome is uncertain
+(see [Calls Answered As Interrupted](#calls-answered-as-interrupted)). Two
+things run that are not a repeat of an interrupted call: the notice a mob's
+orchestrator receives when its mob resumes, which is new work at every
+resume, and a monitor whose owner declared that it may be run again, which
+is started again as the same job.
+
+| What the restart found | What Meerkat does | Repeated under |
+|------------------------|-------------------|----------------|
+| The tool calls of a round whose results were not committed | Dispatches them again when the session is next opened (see [Tools That Run Again](#tools-that-run-again)) | The same call id and dedupe key |
+| Among them, a call whose process may have run by Core's process custody records, a message to another agent, a detached job whose runner cannot resume | Does not dispatch it again; the model gets `outcome_uncertain` | Not repeated |
+| An input whose run had committed no round | Runs it again as a new run, and asks the model again. Not so when that run had started a tool process (a shell command, a background job, a monitor, a command hook) on a host that keeps process custody records: its inputs are then ended as interrupted and do not run again, and the model is told, with the run's requests | The same input id; the new run's tool calls carry new dedupe keys |
+| A turn sent to a member on another host, whose outcome is not yet recorded | Delivers the same directive again; a host that already accepted the input starts no second turn | The same input id |
+| A schedule occurrence whose executor was lost | Reclaims it once its lease has lapsed, under the schedule's misfire policy. Where the earlier attempt's admission is recorded, a session or mob target finds that admission and starts no second run; a host runnable keeps no admission record and runs again (see [Executor Lease And Crash Recovery](/guides/scheduling#executor-lease-and-crash-recovery)) | The same delivery identity (`delivery_idempotency_key` for a host runnable) |
+| A monitor declared `replayable`, or `checkpoint_resumable` with a recorded checkpoint | Runs it again at its session's next shell job call, while that session may still start a monitor (see [Shell tools](/reference/builtin-tools#shell-tools)) | The same job |
+| A background shell command, a `non_resumable` monitor | Does not run it again; it ends as `worker_lost` | Not repeated |
+| A flow run that was active | Does not continue it. A step whose turn went to a member on another host is settled first, as the row on such a turn says: the directive is delivered again and its outcome awaited, and a recorded failure of it ends the run `Failed`. Otherwise every unfinished step is cancelled and the run ends `Canceled` with the cancel cause `execution_custody_lost`. No step is dispatched again as new work | Not repeated |
+| A mob with an orchestrator, at every resume | Tells the orchestrator that the mob resumed, as a message in its inbox or as a turn; an orchestrator that could not be restored gets none, and a mob built with `notify_orchestrator_on_resume(false)` sends none | New work: a new input at every resume |
+
+A detached job other than a monitor follows its runner's restart class (see
+[Lifecycle And Restart Contract](/guides/durable-jobs#lifecycle-and-restart-contract)).
+
+Two of these need a host's attention, because the repeat can cause a second
+effect that the dedupe key does not catch.
+
+**Process custody records are not kept on every host.** Core records the
+processes a session's shell calls start on Linux and macOS, when the agent
+factory has a runtime root (`AgentFactory::runtime_root`; the CLI, the RPC,
+REST and MCP servers and Meerkat Meta's gateways set one). On Windows, and
+in a Rust embedding whose factory has no runtime root, Core holds no record
+that a call's process may have run. A foreground shell call of the
+interrupted round is then dispatched again like any other call, under the
+same call id and dedupe key. A command whose effect must not happen twice
+has to be safe to repeat on such a host.
+
+**A new run has new keys.** An input runs again as a new run when its run
+had committed no round: the process stopped during the run's first model
+call, or during the tools of a first round that took no first commit, as a
+round whose model response contains an image does (see
+[What A Round Commits](#what-a-round-commits)). The new run has a new run
+id and the model answers again, so its tool calls carry new call ids and new
+dedupe keys. A tool cannot match them to the calls of the run that was
+lost; only the input id is the same. One case is caught: where the host
+keeps process custody records and the lost run had started a tool process
+(a shell command, a background job, a monitor or a command hook), the
+run's inputs are ended as interrupted and do not run again, and the model
+is told that the run was interrupted, with the requests it had been given.
+A tool that starts no such process, an MCP tool for one, is not caught this
+way, and neither is any tool on a host without those records. A restart
+does not start a run that had committed a round again this way: that run
+continues, or it is closed as interrupted and its inputs do not run again
+(see [When A Run Does Not Continue](#when-a-run-does-not-continue)). An
+ordinary run that failed before it committed work of its own, and whose
+inputs were queued for another attempt, runs again as a new run too, and
+its calls carry new keys. One that failed after it committed a tool round
+is not started again: it is closed as interrupted in the same process, and
+the call that ran is not asked for a second time.
 
 ## Durable Workers
 
@@ -709,6 +853,8 @@ its own Rust code, in the process that hosts the mob:
 - `MobHandle::members_with_pending_resumed_runs()` lists locally seated
   members whose sessions either mark a run or could not be read. Each
   entry includes the member’s identity.
+  A member placed on another host is not listed: its session lives on its
+  host.
 - `MeerkatMachine::pending_resumed_run(&session_id)` checks one session.
   `MeerkatMachine::pending_resumed_runs()` checks all registered sessions
   in this process and returns entries in session ID order.
@@ -816,8 +962,8 @@ fence:
   round it was writing is done again on resume, as after a crash. A commit
   whose batch is not settled, or not yet sent, when the holder's window
   closes stops there instead: it fails typed, its scopes are
-  poisoned, and writing them again is refused until the realm is opened
-  again (see Failures below). A
+  poisoned, and writing them again is refused until they are recovered or
+  the realm is opened again (see Failures below). A
   closing save (the write after the run's final answer) waits and is
   written again the same way, but it cannot suspend the run, whose turn
   has already ended: a closing save still refused after its one wait keeps
@@ -916,13 +1062,46 @@ lists every read and the re-base rule.
   holds instead of the run failing as an internal error, and the waiters of
   its kept inputs are told they stay queued (`RequeuedAcrossStop`) for the
   next start. Those scopes refuse
-  every later call that needs them, with a typed refusal, until the realm is
-  opened again, which reloads them from your store. Everything else keeps
+  every later call that needs them, with a typed refusal, until they are
+  recovered or the realm is opened again, which reloads them from your
+  store. Everything else keeps
   serving: other sessions and mobs, and the reads across sessions, which
   count a poisoned session's runtime as holding work and its deliveries as
   unavailable. Only the session listing, the controller custody of governed
   administration and the delivery backlog total refuse while a session's
   scope is poisoned.
+- **Recovery without a restart.** A poisoned session scope is served again
+  in the same process once what your store holds for it is final: when the
+  holder has stopped and acquired the fence again since the scope was
+  poisoned, your store refuses the batch in doubt from then on. The next
+  call through the store that needs the scope then drops what the process
+  holds for the session, loads what your store holds and serves the scope
+  again, and store handles taken before are refused from then on. A scope
+  poisoned under a holder that never stopped stays refused until the realm
+  is opened again: the holder still has the token the batch carried, and
+  that batch may still land. So do a scope whose stored body Core could not
+  import, a conflicted scope, and every scope that is not a session's; a
+  delivery under a continuation key whose batch was left in doubt cannot be
+  retried under that key before the realm is opened again. The
+  [Host Store SPI reference](/reference/host-store-spi#recovering-a-poisoned-scope)
+  has the whole rule. Recovering the scope does not reload the session's
+  registration: a session-owned session whose registration degraded while
+  its scope was refused still needs a fresh process. On the JSON-RPC server
+  its next turn answers the registration's own refusal ("Runtime recovery
+  is repair-blocked: durability reload required ..."), and the facade
+  refuses to materialize it; the REST and MCP servers build a session on
+  the same path. A Rust host reloads such a registration itself, with
+  `MeerkatMachine::recover_or_discard_reload_required_registration_if_current`.
+  A mob asks the reload to keep the member's operation. The replacement
+  checks that the operation is still live and has the requested operation ID,
+  owner session, kind and source. It reads through its own handle. Once
+  your store refuses the old handle, the old registration writes nothing.
+  If the operation ended or the stored row belongs to another epoch, a
+  retirement, destroy or shutdown can retry without that operation. This
+  requires a refusal naming the exact session and operation. An owner,
+  kind or source mismatch stops the teardown.
+  A session whose unregister had already begun in the store when its
+  registration degraded is refused in this process either way.
 - **Conflicted scope.** If your store ends up holding two batches at one
   version of a scope (a batch that reached it outside the contract) and
   fails the scope's load with a typed conflict, Core quarantines that scope
@@ -947,7 +1126,9 @@ lists every read and the re-base rule.
   restart or a takeover, start the login again. Completed credentials are not
   affected.
 - **Write volume.** A host-store realm's runtime store is WholeBlob (see
-  [Cost By Realm Backend](#cost-by-realm-backend)).
+  [Cost By Realm Backend](#cost-by-realm-backend)): unless the store declares
+  segmented session documents, every commit writes the whole session
+  document.
 
 Before you run a host store in production, run the host store chapter of the
 `meerkat-store-conformance` crate against it (see
@@ -961,15 +1142,18 @@ Before you run a host store in production, run the host store chapter of the
   dedupe key.
 - A run that crashes before its first commit runs its input again as a new
   run.
-- A round whose model response contains an image takes no first commit; a
-  crash during its tools asks the model again for that round.
+- A round whose model response contains an image, or a tool call whose
+  arguments use a reserved key, takes no first commit; a crash during its
+  tools asks the model again for that round.
 - Round commits serve crash recovery only. A run that fails and whose inputs
   are queued for another attempt discards its round commits and starts again
   from its inputs, as before 0.9.5. On a WholeBlob realm, once a round
   commit after a compaction has made the compacted document the committed
   base, the run's inputs are committed with it, so a later failure ends the
   run without running its inputs again.
-- A WholeBlob realm writes the whole session document at every commit.
+- A WholeBlob realm writes the whole session document at every commit,
+  except a host store that declares segmented session documents (see
+  [Cost By Realm Backend](#cost-by-realm-backend)).
 - On a `jsonl` or host-store realm, a run whose final save follows a
   compaction with no round commit since, and whose process stops before the
   run ends, is closed as interrupted although its transcript is whole: it

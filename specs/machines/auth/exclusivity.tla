@@ -34,6 +34,7 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveOAuthLoginCredentialDispo
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveSourceCredentialPublication " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:MarkPublicationRefused " \o IF ((0..2) # {} /\ (OptionStringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveStoredPublicationAdoption " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveFallbackResumeAdmission " \o IF (TRUE) THEN "eligible" ELSE "empty")
 
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
@@ -93,11 +94,11 @@ GuardEnabled_CompleteRefresh(new_expires_at, now_ts) ==
 
 GuardEnabled_ResolveRefreshFailureDispositionTransientRefreshing(http_status, oauth_error_code, local_credential_unusable) ==
     /\ phase = "Refreshing"
-    /\ ((local_credential_unusable = FALSE) /\ (http_status # Some(401)) /\ (http_status # Some(403)) /\ (oauth_error_code # Some("invalid_grant")) /\ (oauth_error_code # Some("invalid_client")) /\ (oauth_error_code # Some("unauthorized_client")) /\ (oauth_error_code # Some("invalid_scope")) /\ (oauth_error_code # Some("access_denied")) /\ (oauth_error_code # Some("permission_denied")) /\ (oauth_error_code # Some("expired_token")))
+    /\ ((local_credential_unusable = FALSE) /\ (http_status # Some(401)) /\ (http_status # Some(403)) /\ (oauth_error_code # Some("invalid_grant")) /\ (oauth_error_code # Some("invalid_client")) /\ (oauth_error_code # Some("unauthorized_client")) /\ (oauth_error_code # Some("invalid_scope")) /\ (oauth_error_code # Some("access_denied")) /\ (oauth_error_code # Some("permission_denied")) /\ (oauth_error_code # Some("expired_token")) /\ (oauth_error_code # Some("bad_refresh_token")))
 
 GuardEnabled_ResolveRefreshFailureDispositionPermanentRefreshing(http_status, oauth_error_code, local_credential_unusable) ==
     /\ phase = "Refreshing"
-    /\ (IF (local_credential_unusable = TRUE) THEN TRUE ELSE (IF (http_status = Some(401)) THEN TRUE ELSE (IF (http_status = Some(403)) THEN TRUE ELSE (IF (oauth_error_code = Some("invalid_grant")) THEN TRUE ELSE (IF (oauth_error_code = Some("invalid_client")) THEN TRUE ELSE (IF (oauth_error_code = Some("unauthorized_client")) THEN TRUE ELSE (IF (oauth_error_code = Some("invalid_scope")) THEN TRUE ELSE (IF (oauth_error_code = Some("access_denied")) THEN TRUE ELSE (IF (oauth_error_code = Some("permission_denied")) THEN TRUE ELSE (oauth_error_code = Some("expired_token")))))))))))
+    /\ (IF (local_credential_unusable = TRUE) THEN TRUE ELSE (IF (http_status = Some(401)) THEN TRUE ELSE (IF (http_status = Some(403)) THEN TRUE ELSE (IF (oauth_error_code = Some("invalid_grant")) THEN TRUE ELSE (IF (oauth_error_code = Some("invalid_client")) THEN TRUE ELSE (IF (oauth_error_code = Some("unauthorized_client")) THEN TRUE ELSE (IF (oauth_error_code = Some("invalid_scope")) THEN TRUE ELSE (IF (oauth_error_code = Some("access_denied")) THEN TRUE ELSE (IF (oauth_error_code = Some("permission_denied")) THEN TRUE ELSE (IF (oauth_error_code = Some("expired_token")) THEN TRUE ELSE (oauth_error_code = Some("bad_refresh_token"))))))))))))
 
 GuardEnabled_RefreshFailedTransient(disposition) ==
     /\ phase = "Refreshing"
@@ -962,6 +963,44 @@ GuardEnabled_ResolveStoredPublicationAdoptionKeepRefreshing ==
     /\ phase = "Refreshing"
 
 GuardEnabled_ResolveStoredPublicationAdoptionKeepReleased ==
+    /\ phase = "Released"
+
+GuardEnabled_ResolveFallbackResumeAdmissionAdmitValid ==
+    /\ phase = "Valid"
+    /\ credential_present
+
+GuardEnabled_ResolveFallbackResumeAdmissionAdmitExpiring ==
+    /\ phase = "Expiring"
+    /\ credential_present
+
+GuardEnabled_ResolveFallbackResumeAdmissionAdmitExpired ==
+    /\ phase = "Expired"
+    /\ credential_present
+
+GuardEnabled_ResolveFallbackResumeAdmissionAdmitRefreshing ==
+    /\ phase = "Refreshing"
+    /\ credential_present
+
+GuardEnabled_ResolveFallbackResumeAdmissionHoldNoCredentialValid ==
+    /\ phase = "Valid"
+    /\ (credential_present = FALSE)
+
+GuardEnabled_ResolveFallbackResumeAdmissionHoldNoCredentialExpiring ==
+    /\ phase = "Expiring"
+    /\ (credential_present = FALSE)
+
+GuardEnabled_ResolveFallbackResumeAdmissionHoldNoCredentialExpired ==
+    /\ phase = "Expired"
+    /\ (credential_present = FALSE)
+
+GuardEnabled_ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing ==
+    /\ phase = "Refreshing"
+    /\ (credential_present = FALSE)
+
+GuardEnabled_ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired ==
+    /\ phase = "ReauthRequired"
+
+GuardEnabled_ResolveFallbackResumeAdmissionHoldAbsentReleased ==
     /\ phase = "Released"
 
 Checked_Acquire(expires_at_ts, arg_credential_published_at_millis, arg_credential_material_fingerprint) ==
@@ -2240,6 +2279,78 @@ Checked_ResolveStoredPublicationAdoptionKeepReleased(stored_published_at_millis)
     /\ ResolveStoredPublicationAdoptionKeepReleased(stored_published_at_millis)
     /\ ambiguous_transition' = FALSE
 
+Checked_ResolveFallbackResumeAdmissionAdmitValid ==
+    /\ GuardEnabled_ResolveFallbackResumeAdmissionAdmitValid
+    /\ IF ((GuardEnabled_ResolveFallbackResumeAdmissionHoldNoCredentialValid))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ResolveFallbackResumeAdmissionAdmitValid
+            /\ ambiguous_transition' = FALSE
+
+Checked_ResolveFallbackResumeAdmissionAdmitExpiring ==
+    /\ GuardEnabled_ResolveFallbackResumeAdmissionAdmitExpiring
+    /\ IF ((GuardEnabled_ResolveFallbackResumeAdmissionHoldNoCredentialExpiring))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ResolveFallbackResumeAdmissionAdmitExpiring
+            /\ ambiguous_transition' = FALSE
+
+Checked_ResolveFallbackResumeAdmissionAdmitExpired ==
+    /\ GuardEnabled_ResolveFallbackResumeAdmissionAdmitExpired
+    /\ IF ((GuardEnabled_ResolveFallbackResumeAdmissionHoldNoCredentialExpired))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ResolveFallbackResumeAdmissionAdmitExpired
+            /\ ambiguous_transition' = FALSE
+
+Checked_ResolveFallbackResumeAdmissionAdmitRefreshing ==
+    /\ GuardEnabled_ResolveFallbackResumeAdmissionAdmitRefreshing
+    /\ IF ((GuardEnabled_ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ResolveFallbackResumeAdmissionAdmitRefreshing
+            /\ ambiguous_transition' = FALSE
+
+Checked_ResolveFallbackResumeAdmissionHoldNoCredentialValid ==
+    /\ GuardEnabled_ResolveFallbackResumeAdmissionHoldNoCredentialValid
+    /\ IF ((GuardEnabled_ResolveFallbackResumeAdmissionAdmitValid))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ResolveFallbackResumeAdmissionHoldNoCredentialValid
+            /\ ambiguous_transition' = FALSE
+
+Checked_ResolveFallbackResumeAdmissionHoldNoCredentialExpiring ==
+    /\ GuardEnabled_ResolveFallbackResumeAdmissionHoldNoCredentialExpiring
+    /\ IF ((GuardEnabled_ResolveFallbackResumeAdmissionAdmitExpiring))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ResolveFallbackResumeAdmissionHoldNoCredentialExpiring
+            /\ ambiguous_transition' = FALSE
+
+Checked_ResolveFallbackResumeAdmissionHoldNoCredentialExpired ==
+    /\ GuardEnabled_ResolveFallbackResumeAdmissionHoldNoCredentialExpired
+    /\ IF ((GuardEnabled_ResolveFallbackResumeAdmissionAdmitExpired))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ResolveFallbackResumeAdmissionHoldNoCredentialExpired
+            /\ ambiguous_transition' = FALSE
+
+Checked_ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing ==
+    /\ GuardEnabled_ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing
+    /\ IF ((GuardEnabled_ResolveFallbackResumeAdmissionAdmitRefreshing))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing
+            /\ ambiguous_transition' = FALSE
+
+Checked_ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired ==
+    /\ ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired
+    /\ ambiguous_transition' = FALSE
+
+Checked_ResolveFallbackResumeAdmissionHoldAbsentReleased ==
+    /\ ResolveFallbackResumeAdmissionHoldAbsentReleased
+    /\ ambiguous_transition' = FALSE
+
 ExclusivityTerminalStutter == TerminalStutter /\ UNCHANGED ambiguous_transition
 
 ExclusivityNext ==
@@ -2447,6 +2558,16 @@ ExclusivityNext ==
     \/ (phase = "Expired") /\ \E stored_published_at_millis \in 0..2 : Checked_ResolveStoredPublicationAdoptionKeepExpired(stored_published_at_millis)
     \/ (phase = "Refreshing") /\ \E stored_published_at_millis \in 0..2 : Checked_ResolveStoredPublicationAdoptionKeepRefreshing(stored_published_at_millis)
     \/ (phase = "Released") /\ \E stored_published_at_millis \in 0..2 : Checked_ResolveStoredPublicationAdoptionKeepReleased(stored_published_at_millis)
+    \/ Checked_ResolveFallbackResumeAdmissionAdmitValid
+    \/ Checked_ResolveFallbackResumeAdmissionAdmitExpiring
+    \/ Checked_ResolveFallbackResumeAdmissionAdmitExpired
+    \/ Checked_ResolveFallbackResumeAdmissionAdmitRefreshing
+    \/ Checked_ResolveFallbackResumeAdmissionHoldNoCredentialValid
+    \/ Checked_ResolveFallbackResumeAdmissionHoldNoCredentialExpiring
+    \/ Checked_ResolveFallbackResumeAdmissionHoldNoCredentialExpired
+    \/ Checked_ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing
+    \/ Checked_ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired
+    \/ Checked_ResolveFallbackResumeAdmissionHoldAbsentReleased
     \/ ExclusivityTerminalStutter
 
 \* Every explored input is checked against its sibling guards.

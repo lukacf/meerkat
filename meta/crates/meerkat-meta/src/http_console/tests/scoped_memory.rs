@@ -23,7 +23,10 @@ fn forget_in_scope_requires_mob_memory_delete() {
                 "meta/agent_memory/forget_in_scope",
                 &params
             ),
-            Some(vec![(crate::access::ACTION_MOB_MEMORY_DELETE, None)]),
+            Some(vec![(
+                crate::access::ACTION_MOB_MEMORY_DELETE,
+                super::super::ConsoleRequirementTarget::NoAgent
+            )]),
             "{params}"
         );
     }
@@ -45,7 +48,10 @@ fn forget_in_scope_of_a_realm_record_requires_the_unscoped_delete_grant() {
             "meta/agent_memory/forget_in_scope",
             &json!({ "realm": REALM, "scope": { "kind": "realm" }, "memory_id": "mem-realm" }),
         ),
-        Some(vec![(crate::access::ACTION_AGENT_MEMORY_DELETE, None)])
+        Some(vec![(
+            crate::access::ACTION_AGENT_MEMORY_DELETE,
+            super::super::ConsoleRequirementTarget::NoAgent
+        )])
     );
 }
 

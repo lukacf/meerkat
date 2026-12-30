@@ -153,9 +153,12 @@ AuditPrefix ==
        /\ RecoverAdmittedInputIdle(AuditBound, "Prompt", "RunStart", "ContentTurn", None, "Queue")
        /\ KeepHistory
     \/ model_step_count = 6
-       /\ RecoverInputLifecycleIdle(AuditBound, "Staged", None, None, None, None, 0, 1,
-             Some(AuditRunKept), None, Some(2), None, Some("Queue"), None, None, None, None,
-             FALSE, None)
+       \* Offer the missing association too. If recovery accepts it,
+       \* staged_inputs_have_run_association must fail before settlement.
+       /\ \E run \in {None, Some(AuditRunKept)} :
+             RecoverInputLifecycleIdle(AuditBound, "Staged", None, None, None, None, 0, 1,
+                 run, None, Some(2), None, Some("Queue"), None, None, None, None,
+                 FALSE, None)
        /\ KeepHistory
 
 SettleAccepted(o) ==
@@ -234,7 +237,9 @@ AuditCompletionUnsettled ==
 \* held), the resume of the kept run, a stop of the kept run, the
 \* abandonment of an input, the start of an unregister, a retire, a retired
 \* runtime's recovery of an unresolved completion result and its two drain
-\* starts, the exit of the runtime executor, and a destroy.
+\* starts, the exit of the runtime executor, and a destroy. The audit binds
+\* no runtime, so its retire and its destroy are the unbound arms; the bound
+\* ones are listed with them and never fire.
 AuditRunStep ==
     \/ EnsureSessionWithExecutorIdle(AuditSession)
     \/ \E r \in AuditRuns :
@@ -257,6 +262,7 @@ AuditRunStep ==
     \/ RuntimeExecutorExitedFromIdle
     \/ RuntimeExecutorExitedFromAttached
     \/ Destroy(AuditSession)
+    \/ DestroyUnbound(AuditSession)
 
 \* A settle the registration cannot serve now, recorded with its phase.
 AuditBusyNotServing(o) ==

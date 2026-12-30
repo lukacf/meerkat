@@ -63,13 +63,14 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-comms",
     },
     proc_macro_deps = all_crate_deps(
@@ -106,6 +107,7 @@ rust_library(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -114,7 +116,7 @@ rust_library(
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-comms",
     },
     proc_macro_deps = all_crate_deps(
@@ -152,13 +154,14 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-comms",
     },
     tags = [
@@ -166,6 +169,7 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-contracts:package_runfiles",
         ":package_runfiles",
@@ -212,6 +216,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -220,7 +225,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "e2e",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-comms",
     },
@@ -273,6 +278,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -281,7 +287,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "embedded_skill_registration",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-comms",
     },
@@ -289,6 +295,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -333,6 +340,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -341,7 +349,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "inbox_admission_toctou",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-comms",
     },
@@ -349,6 +357,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -393,6 +402,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -401,7 +411,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "inproc_canonical_peer_routing",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-comms",
     },
@@ -409,6 +419,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -453,6 +464,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -461,7 +473,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "router_ambiguous_name_typed_error",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-comms",
     },
@@ -469,6 +481,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -513,6 +526,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -521,7 +535,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "router_integration",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-comms",
     },
@@ -573,6 +587,7 @@ rust_test(
     rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
     compile_data = [
         "Cargo.toml",
+        "skills/mob-communication-core/SKILL.md",
         "skills/mob-communication/SKILL.md",
         "skills/multi-agent-comms/SKILL.md",
     ],
@@ -581,7 +596,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "trust_duplicate_name_ok_duplicate_id_rejected",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-comms",
     },
@@ -589,6 +604,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",

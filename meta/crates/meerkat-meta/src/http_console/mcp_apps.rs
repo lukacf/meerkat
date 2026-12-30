@@ -856,6 +856,9 @@ mod tests {
             durable_decisions: Default::default(),
             console_audit: None,
             console_attention: None,
+            allowed_origins: Default::default(),
+            listed_gateways: Default::default(),
+            mcp_door: crate::http_console::ConsoleMcpDoor::Off,
         }
     }
 

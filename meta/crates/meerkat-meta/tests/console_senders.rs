@@ -6,6 +6,12 @@
 //! internal emitters.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+#[path = "console_senders/files.rs"]
+mod files;
+#[path = "support/state_directory.rs"]
+mod state_directory;
+use state_directory::{close_mob_state, new_state_directory, shutdown_runtime};
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -117,6 +123,10 @@ fn service_bearer() -> String {
 
 /// A persistent composition over `state`, as a gateway boots one.
 async fn boot(state: &Path, mob_id: &str) -> UnifiedRuntime {
+    boot_with_tools(state, mob_id, "").await
+}
+
+async fn boot_with_tools(state: &Path, mob_id: &str, tools: &str) -> UnifiedRuntime {
     UnifiedRuntimeBuilder::default()
         .definition(
             MobDefinition::from_toml(&format!(
@@ -129,6 +139,7 @@ external_addressable = true
 runtime_mode = "autonomous_host"
 [profiles.agent.tools]
 comms = true
+{tools}
 "#
             ))
             .expect("definition"),
@@ -143,7 +154,10 @@ comms = true
 
 /// A booted composition with the one member every row sends to.
 async fn boot_with_member(state: &Path, mob_id: &str) -> UnifiedRuntime {
-    let runtime = boot(state, mob_id).await;
+    spawn_member(boot(state, mob_id).await).await
+}
+
+async fn spawn_member(runtime: UnifiedRuntime) -> UnifiedRuntime {
     runtime
         .spawn(SpawnMemberSpec::from_wire(
             "agent".to_string(),
@@ -162,7 +176,7 @@ fn mob_id(row: &str) -> String {
 }
 
 fn state_dir() -> tempfile::TempDir {
-    tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap()
+    new_state_directory().unwrap()
 }
 
 async fn json_of(response: axum::response::Response) -> (StatusCode, Value) {
@@ -472,10 +486,10 @@ async fn two_people_one_member_distinct_senders() {
         vec![Some(TurnRequester::direct(person(BOB)))],
         "bob's turn names bob as its direct requester"
     );
-
-    let _ = runtime.shutdown().await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
     drop(app);
     drop(runtime);
+    released_runtime.wait().await;
     let runtime = boot(state.path(), &mob).await;
     let app = runtime.build_reference_app_router(decisions(true));
     let frames = user_inputs(&app, &person_bearer(BOB)).await;
@@ -489,7 +503,10 @@ async fn two_people_one_member_distinct_senders() {
         person_sender(BOB, &bob_scope),
         "a restart keeps bob's sender: {frames:#?}"
     );
-    let _ = runtime.shutdown().await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
+    drop((app, runtime));
+    released_runtime.wait().await;
+    close_mob_state(state, WAIT).await;
 }
 
 /// The origin kinds of Meerkat's internal emitters (scheduler, connector,
@@ -552,7 +569,10 @@ async fn http_send_refuses_reserved_origin_kind() {
         frame_with(&frames, "as an operator")["payload"]["origin_kind"],
         "operator"
     );
-    let _ = runtime.shutdown().await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
+    drop((app, runtime));
+    released_runtime.wait().await;
+    close_mob_state(state, WAIT).await;
 }
 
 /// An operator probe is the caller's own label for an automated check: the
@@ -588,7 +608,10 @@ async fn http_send_keeps_operator_probe_with_its_sender() {
         vec![Some(TurnRequester::direct(person(ALICE)))],
         "the probe's turn names its person as its direct requester"
     );
-    let _ = runtime.shutdown().await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
+    drop((app, runtime));
+    released_runtime.wait().await;
+    close_mob_state(state, WAIT).await;
 }
 
 /// A service is no person: its send's frame names the service, and the run
@@ -624,7 +647,10 @@ async fn service_send_names_no_requester() {
         None,
         "a service's message carries no human sender label"
     );
-    let _ = runtime.shutdown().await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
+    drop((app, runtime));
+    released_runtime.wait().await;
+    close_mob_state(state, WAIT).await;
 }
 
 /// On an Open console no send names a requester, a person's who volunteered
@@ -666,7 +692,10 @@ async fn open_console_person_send_names_no_requester() {
         None,
         "an open console labels no sender for the model"
     );
-    let _ = runtime.shutdown().await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
+    drop((app, runtime));
+    released_runtime.wait().await;
+    close_mob_state(state, WAIT).await;
 }
 
 /// On an open console a send without a token, and one whose token does not
@@ -700,7 +729,10 @@ async fn open_console_unverified_send_names_no_requester() {
         vec![None],
         "a send whose token does not verify names no requester"
     );
-    let _ = runtime.shutdown().await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
+    drop((app, runtime));
+    released_runtime.wait().await;
+    close_mob_state(state, WAIT).await;
 }
 
 /// On a console that requires sign-in, a person's send reaches the member's
@@ -719,7 +751,10 @@ async fn person_send_carries_its_sender_label() {
         Some(format!("Message from {ALICE}").as_str()),
         "the person's message carries their sender label"
     );
-    let _ = runtime.shutdown().await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
+    drop((app, runtime));
+    released_runtime.wait().await;
+    close_mob_state(state, WAIT).await;
 }
 
 /// The JSON pointers in `value` that name a requester (a non-null
@@ -907,7 +942,10 @@ async fn no_timeline_frame_another_viewer_reads_names_the_requester() {
         json!(ALICE),
         "the sender's display name stays"
     );
-    let _ = runtime.shutdown().await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
+    drop((app, runtime));
+    released_runtime.wait().await;
+    close_mob_state(state, WAIT).await;
 }
 
 /// Another viewer reads the run of a person's send on the agent's event
@@ -939,7 +977,10 @@ async fn the_agent_event_stream_names_no_requester() {
         leaked.is_empty(),
         "agent stream events bob reads name alice's requester at {leaked:?}: {events:#?}"
     );
-    let _ = runtime.shutdown().await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
+    drop((app, runtime));
+    released_runtime.wait().await;
+    close_mob_state(state, WAIT).await;
 }
 
 /// A mob observer reads the run of a person's send on the mob-wide stream
@@ -969,5 +1010,8 @@ async fn the_mob_event_stream_names_no_requester() {
         leaked.is_empty(),
         "mob stream events bob reads name alice's requester at {leaked:?}: {events:#?}"
     );
-    let _ = runtime.shutdown().await;
+    let released_runtime = shutdown_runtime(&runtime, WAIT).await;
+    drop((app, runtime));
+    released_runtime.wait().await;
+    close_mob_state(state, WAIT).await;
 }

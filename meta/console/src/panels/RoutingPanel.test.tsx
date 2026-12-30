@@ -162,7 +162,7 @@ describe("RoutingPanel", () => {
     expect(text.includes("dlv_01JBX7S1UH3K9M5")).toBe(false);
     expect(text.includes("Release Manager")).toBe(true);
     expect(text.includes("Delivered")).toBe(true);
-    // Attempts are synthetic: a delivered message never counts them.
+    // A delivered message never shows a retry count.
     expect(/attempt|retried/.test(text)).toBe(false);
     expect(titles(delivery).some((title) => title.includes("Delivery dlv_01JBX7S1UH3K9M5"))).toBe(true);
     // The flow marks the same delivery on the route's strip.
@@ -181,7 +181,7 @@ describe("RoutingPanel", () => {
     const view = renderRouting();
     const strip = view.getByTestId("routing-dots:release.approvals");
     expect(strip.querySelectorAll("[data-testid^='routing-delivery:']").length).toBe(1);
-    expect(view.getByTestId("routing-route:release.approvals").textContent?.includes("1 delivered")).toBe(true);
+    expect(view.getByTestId("routing-route:release.approvals").textContent?.includes("1 accepted")).toBe(true);
     // An exact match needs no caveat.
     expect(view.getByTestId("routing-flow").textContent?.includes("matched by recipient")).toBe(false);
   });
@@ -194,7 +194,7 @@ describe("RoutingPanel with real delivery records", () => {
     // Five alerts were sent, three of them failed.
     expect(alerts.textContent?.includes("3 of 5 failed")).toBe(true);
     expect(alerts.getAttribute("data-state")).toBe("failing");
-    expect(view.getByTestId("routing-route:billing-escalations").textContent?.includes("5 delivered")).toBe(true);
+    expect(view.getByTestId("routing-route:billing-escalations").textContent?.includes("5 accepted")).toBe(true);
     expect(view.getByTestId("routing-route:incident-webhook").textContent?.includes("No deliveries yet")).toBe(false);
     expect(view.queryAllByText("No recent deliveries").length).toBe(0);
     expect(view.getByTestId("routing-dots:all-alerts").querySelectorAll("[data-shape='diamond']").length).toBe(3);
@@ -299,5 +299,82 @@ describe("RoutingPanel navigation", () => {
     fireEvent.click(view.getByTestId("routing-drawer-close"));
     expect(view.queryByTestId("routing-drawer") === null).toBe(true);
     expect(view.getByTestId("routing-flow")).toBeTruthy();
+  });
+});
+
+describe("RoutingPanel in a large colony", () => {
+  function colony(): RoutingSectionView {
+    return {
+      routes: Array.from({ length: 520 }, (_, i) => ({
+        ...data.routes[0], channel: "dispatch.review", recipient: "agent-" + i,
+        route_key: "manifest-" + String(i).padStart(3, "0"),
+      })),
+      deliveries: Array.from({ length: 64 }, (_, i) => ({
+        ...data.deliveries[0], delivery_id: "delivery-" + i,
+        route_id: "resolution-" + i, recipient: "agent-519",
+        first_attempt_ms: NOW - 1000 - i, final_attempt_ms: NOW - i,
+        status: i === 3 ? "failed" : i % 2 ? "queued" : "delivered",
+      })),
+    };
+  }
+
+  it("counts unique recipients and distinguishes queueing from successful deliveries in the folded channel", () => {
+    const source = colony();
+    const routes = [...source.routes, { ...source.routes[519], route_key: "second-route" }];
+    const deliveries = source.deliveries.filter(item => item.status !== "failed");
+    const view = renderRouting({ data: { routes, deliveries } });
+    const fold = view.getByTestId("routing-fold:dispatch.review");
+    expect(fold.textContent).toContain("520 recipients");
+    expect(fold.textContent).toContain("31 of 63 waiting");
+    expect(fold.textContent).not.toContain("63 accepted");
+  });
+
+  it("bounds the route rows, filters across pages and keeps the channel control in focus when it folds", () => {
+    const view = renderRouting({ data: colony() });
+    const open = "Show the 520 routes of Dispatch review";
+    fireEvent.click(view.getByLabelText(open));
+    const rows = () => view.container.querySelectorAll("[data-route-key]").length;
+    expect(rows()).toBe(24);
+    fireEvent.change(view.getByLabelText("Select range of route rows"), { target: { value: "21" } });
+    expect(rows()).toBe(16);
+    expect(view.getByTestId("routing-route:manifest-519")).toBeTruthy();
+    fireEvent.click(view.getByLabelText("Fold the 520 routes of Dispatch review"));
+    expect(document.activeElement === view.getByLabelText(open)).toBe(true);
+    fireEvent.click(view.getByTestId("routing-filter:failing"));
+    expect(rows()).toBe(1);
+    expect(view.getByTestId("routing-route:manifest-519")).toBeTruthy();
+    fireEvent.click(view.getByTestId("routing-filter:failing"));
+    fireEvent.change(view.getByTestId("routing-search"), { target: { value: "519 Dispatch" } });
+    expect(rows()).toBe(1);
+  });
+
+  it("opens a linked route when its channel arrives later and the route falls on the last page", () => {
+    const done = vi.fn();
+    const wrapper = (source: RoutingSectionView) => (
+      <NavigationFocusProvider value={{ request: { kind: "route", id: "manifest-519", serial: 2 }, done }}>
+        <RoutingPanel data={source} />
+      </NavigationFocusProvider>
+    );
+    const view = render(wrapper({ routes: [], deliveries: [] }));
+    view.rerender(wrapper(colony()));
+    expect(view.getByTestId("routing-drawer").getAttribute("aria-label")).toBe("Route manifest-519");
+    expect(view.getByTestId("routing-route:manifest-519").classList.contains("is-selected")).toBe(true);
+    expect((view.getByLabelText("Select range of route rows") as HTMLSelectElement).value).toBe("21");
+  });
+
+  it("takes the earliest dot to its record and keeps the rest of the delivery history reachable", () => {
+    const view = renderRouting({ data: colony() });
+    fireEvent.click(view.getByTestId("routing-filter:failing"));
+    const mark = view.getByTestId("routing-delivery:delivery-15");
+    fireEvent.focus(mark);
+    fireEvent.keyDown(mark, { key: "Enter" });
+    const row = view.getByTestId("routing-drawer-delivery:delivery-15");
+    expect(document.activeElement === row).toBe(true);
+    expect(row.getAttribute("aria-current")).toBe("true");
+    fireEvent.change(view.getByLabelText("Select range of deliveries"), { target: { value: "5" } });
+    expect(view.getByTestId("routing-drawer-delivery:delivery-63")).toBeTruthy();
+    fireEvent.click(view.getByTestId("routing-deliveries-failed"));
+    expect(view.getByTestId("routing-drawer-delivery:delivery-3").getAttribute("data-outcome")).toBe("failed");
+    expect(view.container.querySelectorAll(".routing__delivery").length).toBe(1);
   });
 });

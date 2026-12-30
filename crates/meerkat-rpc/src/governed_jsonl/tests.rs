@@ -3978,7 +3978,10 @@ async fn the_governed_pipe_catalog_lists_decision_decide_and_plain_stdio_does_no
         let (operator_notices, _unread) = tokio::sync::mpsc::channel(1);
         let operator = crate::handlers::decision::operator::DecisionOperator::for_local_operator(
             &RealmId::parse(PLAIN_REALM).unwrap(),
-            operator_notices,
+            crate::server::AcknowledgedNotificationSender {
+                tx: operator_notices,
+                admission: crate::protocol::RpcOutboundAdmission::isolated_production(),
+            },
         )
         .expect("this process's user operates the connection");
         let router = crate::router::MethodRouter::new(

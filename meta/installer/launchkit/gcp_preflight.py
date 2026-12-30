@@ -102,13 +102,14 @@ class GcloudReadOnly:
         self.executable = str(Path(found).absolute()) if found else None
         self.timeout, self.output_limit = timeout, output_limit
         self.environment = _environment()
+        self.unavailable_reason = None
         self._pending_groups = set()
         self._pending_processes = {}
         self._unresolved_spawn = False
 
     @property
     def available(self):
-        return bool(self.executable)
+        return bool(self.executable) and self.unavailable_reason is None
 
     @property
     def cleanup_pending(self):
@@ -126,7 +127,7 @@ class GcloudReadOnly:
 
     async def command(self, arguments, *, secret=False):
         if not self.available:
-            raise ProbeUnavailable("Google Cloud CLI is not installed.")
+            raise ProbeUnavailable(self.unavailable_reason or "Google Cloud CLI is not installed.")
         process = None
         spawning = asyncio.create_task(asyncio.create_subprocess_exec(
             self.executable, *arguments, env=self.environment, stdin=asyncio.subprocess.DEVNULL,
@@ -441,6 +442,9 @@ class GcpPreflightService:
 
     async def _accounts(self, selected=None):
         if not self.command.available:
+            if reason := getattr(self.command, "unavailable_reason", None):
+                return [], [_check("cli", "Google Cloud CLI", "blocked", reason,
+                    action="Use supported absolute paths for your home, Forge data, Cloud SDK configuration and gcloud, then restart Forge.")], False
             return [], [_check("cli", "Google Cloud CLI", "blocked", "Google Cloud CLI was not detected when Forge started.", action="Install Google Cloud CLI on this computer and sign in, then restart Forge and reopen this saved setup before checking cloud access again.")], False
         try:
             # A projection of unset override fields serializes as null even
@@ -515,7 +519,7 @@ class GcpPreflightService:
             if not accounts and all(row["status"] == "checked" for row in checks):
                 checks.append(_check("account", "Signed-in account", "blocked", "No signed-in Google Cloud account is available.", action="Sign in separately with Google Cloud CLI, then reload accounts."))
             return {"cli": {"available": bool(self.command.available), "status": cli_status,
-                    "detail": "Google Cloud CLI is installed." if self.command.available else "Google Cloud CLI was not detected when Forge started."},
+                    "detail": "Google Cloud CLI is installed." if self.command.available else checks[0]["detail"]},
                 "accounts": accounts, "truncated": truncated, "checks": [self._package_check(supported), *checks]}
         return await self._run(guide_id, build_id, None, operation)
 

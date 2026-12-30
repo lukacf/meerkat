@@ -22,20 +22,18 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import http.client
-import io
 import json
 import logging
 import os
 import platform
 import shutil
 import sys
-import tarfile
 import tempfile
+import time
 import urllib.parse
 import urllib.request
 import warnings
-import zipfile
-from collections.abc import Iterator
+from collections.abc import Awaitable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
@@ -48,10 +46,16 @@ if sys.version_info >= (3, 11):
 else:
     from typing_extensions import NotRequired, TypedDict
 
-from . import _rkat_rpc_digests
+from . import _release_archive, _rkat_rpc_digests
 from .errors import BinaryIntegrityError, CapabilityUnavailableError, MeerkatError
 from .event_envelope import parse_agent_event_envelope
-from .events import RealtimeMessageOrigin, Usage, _parse_usage
+from .events import (
+    RealtimeMessageOrigin,
+    Usage,
+    _parse_skill_key,
+    _parse_skill_resolution_failure_reason,
+    _parse_usage,
+)
 from .guidance import SessionGuidanceStatus, parse_session_guidance_status
 from .instructions import (
     InstructionTarget,
@@ -87,6 +91,7 @@ from .generated.types import (
     ConfigWriteResult,
     CreateProfileParams,
     CreateScheduleRequest,
+    DecisionPresentationRequest,
     DeviceStartParams,
     EventsLatestCursorParams,
     EventsListSinceParams,
@@ -233,6 +238,7 @@ from .generated.types import (
     WireMemberLaunchMode,
     WireMemberProgressSnapshot,
     WireMobBackendKind,
+    WireMobKickoffNotices,
     WireMobProfile,
     WireMobRuntimeMode,
     WireProjectionProvenance,
@@ -372,6 +378,7 @@ from .types import (
     SessionTranscriptRewriteResult,
     SkillQuarantineDiagnostic,
     SkillRef,
+    SkillResolutionFailure,
     SkillRuntimeDiagnostics,
     SourceHealthSnapshot,
     StoredMobProfile,
@@ -397,11 +404,21 @@ from .types import (
     WorkOrderIdParams,
     WorkOrderRead,
     WorkOrdersResult,
+    WorkRegisterCitation,
+    WorkRegisterCiteParams,
+    WorkRegisterInput,
+    WorkRegisterInputParams,
+    WorkRegisterOutcome,
     WorkRegisterReadback,
     WorkRegisterReadParams,
 )
 from .work_orders import parse_work_order, parse_work_orders_result
-from .work_register import parse_work_register_readback
+from .work_register import (
+    check_work_register_input,
+    parse_work_register_citation,
+    parse_work_register_outcome,
+    parse_work_register_readback,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -494,6 +511,13 @@ _MEERKAT_BINARY_CACHE_ROOT = (
 _RELEASE_DOWNLOAD_MAX_REDIRECTS = 5
 # The rkat-rpc release archives are about 100 MB; a far larger body is not one.
 _RKAT_RPC_ARCHIVE_MAX_BYTES = 256 * 1024 * 1024
+# The binary inside is about 400 MB; the reader stops at this size.
+_RKAT_RPC_BINARY_MAX_BYTES = 1024 * 1024 * 1024
+# The download goes to disk in pieces of this size; it is never held whole.
+_RKAT_RPC_DOWNLOAD_PIECE_BYTES = 64 * 1024
+# The Linux release binaries are built against this glibc (see the deploying
+# guide, "Linux glibc floor"); no musl target is published.
+_RKAT_RPC_GLIBC_FLOOR = (2, 31)
 
 
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -602,43 +626,6 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _copy_with_sha256(source: IO[bytes], destination: Path) -> str:
-    digest = hashlib.sha256()
-    with destination.open("wb") as out:
-        for chunk in iter(lambda: source.read(1 << 20), b""):
-            digest.update(chunk)
-            out.write(chunk)
-    return digest.hexdigest()
-
-
-def _extract_release_binary(
-    payload: bytes, release: _RkatRpcRelease, destination: Path
-) -> str:
-    """Copy the archive's one ``rkat-rpc`` file to ``destination``; its sha256."""
-    if release.archive_ext == "tar.gz":
-        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
-            members = [
-                member
-                for member in archive.getmembers()
-                if member.isfile() and Path(member.name).name == release.binary_name
-            ]
-            source = archive.extractfile(members[0]) if len(members) == 1 else None
-            if source is None:
-                raise _archive_lacks_binary(release)
-            with source:
-                return _copy_with_sha256(source, destination)
-    with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-        entries = [
-            entry
-            for entry in archive.infolist()
-            if not entry.is_dir() and Path(entry.filename).name == release.binary_name
-        ]
-        if len(entries) != 1:
-            raise _archive_lacks_binary(release)
-        with archive.open(entries[0]) as source:
-            return _copy_with_sha256(source, destination)
-
-
 def _archive_too_large(url: str) -> MeerkatError:
     return MeerkatError(
         "BINARY_DOWNLOAD_TOO_LARGE",
@@ -648,10 +635,112 @@ def _archive_too_large(url: str) -> MeerkatError:
     )
 
 
-def _archive_lacks_binary(release: _RkatRpcRelease) -> MeerkatError:
+def _archive_refused(
+    release: _RkatRpcRelease, error: _release_archive.ReleaseArchiveError
+) -> MeerkatError:
     return MeerkatError(
         "BINARY_DOWNLOAD_FAILED",
-        f"{release.artifact} does not contain exactly one '{release.binary_name}' file.",
+        f"{release.artifact} is not an archive this SDK installs "
+        f"'{release.binary_name}' from: {error}. Nothing was installed.",
+    )
+
+
+def _binary_not_written(
+    release: _RkatRpcRelease, error: _release_archive.ReleaseBinaryWriteError
+) -> MeerkatError:
+    # The archive matched its pin and was being read: what failed is the
+    # write, usually a disk that filled.
+    return MeerkatError(
+        "BINARY_DOWNLOAD_FAILED",
+        f"The '{release.binary_name}' in {release.artifact} could not be written "
+        f"to {error.destination}: {error.error}. Nothing was installed.",
+    )
+
+
+@contextmanager
+def _staged_download(url: str, destination: Path) -> Iterator[Callable[[bytes], None]]:
+    """Yield the writer of a download's staging file.
+
+    What the file refuses (it cannot be opened, the disk is full, it cannot be
+    closed) is the host's fault and not the connection's, so it is reported as
+    such, with the place: ``MeerkatError`` is no ``OSError``, and passes the
+    handler that turns a transport fault into a failed download.
+    """
+
+    def not_written(error: OSError) -> MeerkatError:
+        return MeerkatError(
+            "BINARY_DOWNLOAD_FAILED",
+            f"The download of {url} could not be written to {destination}: "
+            f"{error}. Nothing was installed.",
+        )
+
+    try:
+        out = destination.open("wb")
+    except OSError as error:
+        raise not_written(error) from error
+
+    def write(piece: bytes) -> None:
+        try:
+            out.write(piece)
+        except OSError as error:
+            raise not_written(error) from error
+
+    try:
+        yield write
+    except BaseException:
+        # What ended the download says more than a failed close.
+        try:
+            out.close()
+        except OSError:
+            pass
+        raise
+    try:
+        out.close()
+    except OSError as error:
+        raise not_written(error) from error
+
+
+def _remove_staging(staging: Path) -> None:
+    """Remove a staging directory; never fail an install over it.
+
+    On Windows another program (a scanner, an indexer) can hold a file that
+    was just written for a moment, so the removal is tried three times. A
+    directory that still cannot be removed is left where it is, with a
+    warning that names it: a verified binary that is already in place stays
+    installed, and a refusal on its way out is not replaced.
+    """
+    error: OSError | None = None
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.1)
+        try:
+            shutil.rmtree(staging)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            error = exc
+    _logger.warning(
+        "Could not remove the staging directory %s (%s). It holds a downloaded "
+        "%s release archive and can be deleted.",
+        staging,
+        error,
+        _MEERKAT_BINARY,
+    )
+
+
+def _libc_unsupported(found: str) -> MeerkatError:
+    floor = ".".join(str(part) for part in _RKAT_RPC_GLIBC_FLOOR)
+    # The SDK runs only a binary of its own version, so the advice names it.
+    return MeerkatError(
+        "UNSUPPORTED_PLATFORM",
+        f"The {_MEERKAT_BINARY} release binary for Linux needs glibc {floor} or "
+        f"newer, and this host has {found}, so it was not downloaded. Build "
+        f"{_MEERKAT_BINARY} on this host (cargo install meerkat-rpc --version "
+        f"{CONTRACT_VERSION}) or use an "
+        f"image with glibc {floor} or newer (for example debian:bookworm-slim), "
+        f"then put {_MEERKAT_BINARY} on PATH or set MEERKAT_BIN_PATH or rkat_path "
+        "to it.",
     )
 
 
@@ -919,6 +1008,57 @@ def _literal_values(literal_type: Any) -> frozenset[Any]:
     return frozenset(values)
 
 
+# The vocabularies the history validators accept for system notices and user
+# rows. They are written out so the validators read as the contract, and
+# tests/test_system_notice_vocabulary.py holds each equal to the generated
+# vocabulary (SystemNoticeKind, the type tags of SystemNoticeBlock,
+# SystemNoticeDirection, the kind tags of WireTranscriptSource, WireStopReason,
+# TranscriptUserRole), so a value Core adds fails that test until it is added
+# here.
+_SYSTEM_NOTICE_KINDS: frozenset[str] = frozenset({
+    "generic",
+    "comms",
+    "external_event",
+    "mcp_pending",
+    "mcp",
+    "background_job",
+    "tool_scope",
+    "tool_scope_warning",
+    "auth_reauth_required",
+    "tool_process_recovery",
+})
+_SYSTEM_NOTICE_BLOCK_TYPES: frozenset[str] = frozenset({
+    "comms",
+    "external_event",
+    "tool_config",
+    "mcp",
+    "background_job",
+    "auth",
+    "runtime_notice",
+    "tool_process_interrupted",
+    "fork_boundary",
+    "unknown",
+})
+_SYSTEM_NOTICE_DIRECTIONS: frozenset[str] = frozenset({"incoming", "outgoing", "internal"})
+_TRANSCRIPT_SOURCE_KINDS: frozenset[str] = frozenset({"spoken", "spoken_unmeasured", "unknown"})
+_WIRE_STOP_REASONS: frozenset[str] = frozenset({
+    "end_turn",
+    "tool_use",
+    "max_tokens",
+    "stop_sequence",
+    "content_filter",
+    "cancelled",
+    "refusal",
+    "pause_turn",
+    "context_window_exceeded",
+})
+_TRANSCRIPT_USER_ROLES: frozenset[str] = frozenset({
+    "conversational",
+    "compaction_summary",
+    "injected_context",
+})
+
+
 # `delivery` on every peer `comms/send` receipt is the generated
 # `PeerDeliveryOutcome`: a unit variant name, or `durably_resolved` carrying a
 # `PeerIngressTerminalOutcomeKind`.
@@ -926,7 +1066,126 @@ _PEER_DELIVERY_UNIT_OUTCOMES = _literal_values(PeerDeliveryOutcome)
 _PEER_INGRESS_TERMINAL_OUTCOMES = _literal_values(PeerIngressTerminalOutcomeKind)
 
 
-class MeerkatClient:
+WorkRegisterTransport = Callable[
+    [
+        Literal[
+            "workgraph/register/read", "workgraph/register/input", "workgraph/register/cite"
+        ],
+        dict[str, Any],
+    ],
+    Awaitable[Any],
+]
+
+
+class _WorkRegisterMethods:
+    """Both clients use identical request and response checks."""
+
+    _request: Callable[..., Awaitable[Any]]
+
+    async def submit_workgraph_register_input(
+        self, *, input_key: str, input: WorkRegisterInput
+    ) -> WorkRegisterOutcome:
+        """Submit one keyed register step for the party bound by the host.
+
+        For writes use ``MeerkatClient.for_work_register`` with a participant
+        connection. The stock stdio server refuses writes with ``actor_required``.
+
+        Use the responsibility's current ``expected_version`` for every step
+        except ``open``. Retry an uncertain write with the same key and input.
+        ``committed`` and ``replayed`` carry the original receipt. A ``conflict``
+        reports the step already using that key. For a refused call, inspect
+        :func:`meerkat.work_register_refusal` on the raised error.
+        """
+        params = _wire_params(WorkRegisterInputParams(input_key=input_key, input=input))
+        check_work_register_input(input_key, params.get("input"))
+        raw = await self._request("workgraph/register/input", params)
+        return parse_work_register_outcome(raw, input_key, params["input"])
+
+    async def read_workgraph_register(
+        self,
+        *,
+        responsibility_id: str | None = None,
+        work_id: str | None = None,
+    ) -> WorkRegisterReadback:
+        """Read one responsibility of the responsibility register, as the
+        party the host bound takes part in it.
+
+        Name the responsibility by its id or by the work item it stands
+        for: exactly one of ``responsibility_id`` and ``work_id``
+        (``ValueError`` otherwise, and nothing is sent). The readback is the
+        whole of what stands: the responsibility with its parties, the role
+        the reader has (``reader_role``), what was delegated, every
+        operative ruling with its exceptions, the proposals and the history
+        of superseded, lapsed, revoked, spent and soft-deleted rulings.
+
+        The RPC makes both register reads for the party the
+        HOST bound on the server; no request names the party. It is served
+        where a host binds one: a plain ``rkat-rpc`` binds none and refuses
+        ``actor_required``. A responsibility the party takes no part in is
+        refused ``responsibility_not_found``, exactly as one that does not
+        exist. :func:`meerkat.work_register_refusal` reads the typed refusal
+        from the raised :class:`MeerkatError`. The register is unstable: its
+        names and shapes may change in any release.
+
+        The roles, the states, a ruling's verdict and each party's ``kind``
+        are closed: a value this SDK does not know fails the read
+        (``INVALID_RESPONSE``). The source of a decision grant is kept as
+        the server sent it.
+        """
+        if (responsibility_id is None) == (work_id is None):
+            raise ValueError(
+                "exactly one of responsibility_id or work_id must be provided"
+            )
+        params = WorkRegisterReadParams(
+            responsibility_id=responsibility_id, work_id=work_id
+        )
+        raw = await self._request("workgraph/register/read", _wire_params(params))
+        return parse_work_register_readback(raw)
+
+    async def cite_workgraph_instruction(
+        self,
+        *,
+        responsibility_id: str,
+        proposal_id: str,
+        ruling_id: str,
+        work_id: str,
+        topic: str,
+        namespace: str,
+        key: str,
+    ) -> WorkRegisterCitation:
+        """Recheck approved operator words with the host's current source.
+
+        The server must bind a participating principal and a source owner.
+        This snapshot conveys no permission. Recheck before relying on it.
+        """
+        params = WorkRegisterCiteParams(
+            responsibility_id=responsibility_id,
+            proposal_id=proposal_id,
+            ruling_id=ruling_id,
+            work_id=work_id,
+            topic=topic,
+            namespace=namespace,
+            key=key,
+        )
+        raw = await self._request("workgraph/register/cite", _wire_params(params))
+        return parse_work_register_citation(raw, params)
+
+
+class WorkRegisterClient(_WorkRegisterMethods):
+    """Three register operations on an authenticated, host-owned connection.
+
+    The transport accepts a method and JSON-compatible parameters. It returns
+    the JSON-RPC result or raises MeerkatError with the server's error data
+    in details. The caller owns authentication, framing and connection lifetime.
+    """
+
+    def __init__(self, request: WorkRegisterTransport) -> None:
+        if not callable(request):
+            raise TypeError("a register transport is required")
+        self._request = request
+
+
+class MeerkatClient(_WorkRegisterMethods):
     """Async client that manages a Meerkat agent runtime via rkat-rpc.
 
     Use as an async context manager for automatic cleanup::
@@ -962,6 +1221,15 @@ class MeerkatClient:
         self._live_notification_listeners: list[Callable[[LiveNotification], None]] = []
         self._consent_notice_listeners: list[Callable[[ConsentNoticeParams], None]] = []
         self._request = cast(RpcRequest, self._request_impl)
+
+    @staticmethod
+    def for_work_register(request: WorkRegisterTransport) -> WorkRegisterClient:
+        """Use an existing host connection without starting a stdio process.
+
+        The server must bind a participant to the connection for writes.
+        Supplying a transport grants no authority.
+        """
+        return WorkRegisterClient(request)
 
     # -- Tool registration -------------------------------------------------
 
@@ -1155,6 +1423,25 @@ class MeerkatClient:
             )
         )
 
+        # Failed context entry skips __aexit__. Release the new child here,
+        # including when the caller cancels a pending handshake.
+        child = self._process
+        try:
+            return await self._finish_connect()
+        except BaseException:
+            if self._process is child:
+                if self._dispatcher and self._dispatcher.transport_fault is not None:
+                    # Keep the terminal fault and stderr available to subsequent
+                    # requests until close(), even if only stdout went away.
+                    transport = self._child_transport
+                    await _terminate_child(child, self._child_exited)
+                    if transport is not None:
+                        transport.close()
+                else:
+                    await self.close()
+            raise
+
+    async def _finish_connect(self) -> MeerkatClient:
         # `initialize` returns the generated `ServerCapabilities` contract.
         result: ServerCapabilities | dict[str, Any] = await self._request(
             "initialize", {}
@@ -1234,22 +1521,22 @@ class MeerkatClient:
         caller's ``finally`` after the ``MeerkatError`` that explained the
         exit, so it must never raise ``ProcessLookupError`` over that error.
         """
-        if self._child_exit_watch is not None:
-            self._child_exit_watch.cancel()
+        # Detach this connection before the first await. A retry can install
+        # its own dispatcher and child while the old pipes are draining.
+        watch, self._child_exit_watch = self._child_exit_watch, None
+        dispatcher, self._dispatcher = self._dispatcher, None
+        process, self._process = self._process, None
+        transport, self._child_transport = self._child_transport, None
+        exited, self._child_exited = self._child_exited, None
+        stderr, self._stderr_tail = self._stderr_tail, None
+        if watch is not None:
+            watch.cancel()
             try:
-                await self._child_exit_watch
+                await watch
             except asyncio.CancelledError:
                 pass
-            self._child_exit_watch = None
-        if self._dispatcher:
-            await self._dispatcher.stop()
-            self._dispatcher = None
-        process = self._process
-        self._process = None
-        transport = self._child_transport
-        self._child_transport = None
-        exited = self._child_exited
-        self._child_exited = None
+        if dispatcher:
+            await dispatcher.stop()
         if process is not None:
             if process.stdin:
                 process.stdin.close()
@@ -1260,9 +1547,8 @@ class MeerkatClient:
             transport.close()
         # Stop the stderr drain after the child is gone so it reads the pipe
         # to EOF while the child is still shutting down.
-        if self._stderr_tail:
-            await self._stderr_tail.stop()
-            self._stderr_tail = None
+        if stderr:
+            await stderr.stop()
 
     @staticmethod
     async def _settle_child_exit(
@@ -3300,7 +3586,9 @@ class MeerkatClient:
             return await self._request("decision/rendering", params)
 
     async def present_decision(
-        self, decision_id: str, presentation: dict[str, Any]
+        self,
+        decision_id: str,
+        presentation: DecisionPresentationRequest | dict[str, Any],
     ) -> dict[str, Any]:
         """Record what a host presenter showed of a durable decision.
 
@@ -3311,14 +3599,27 @@ class MeerkatClient:
         ``at_ms``; a summary a surface with a size limit showed adds the
         ``link`` it carried (``{"reference": ..., "served_digest": ...}``).
         It counts only when it shows every canonical part, or its link
-        served the held rendering, to the party that decides now. Returns
-        ``{"decision": {...}}``. Needs a Meerkat 0.9.11 or newer server: an
-        older one answers method not found (``-32601``), raised as a
-        :class:`MeerkatError` that names the method.
+        served the held rendering, to the party that decides now.
+
+        It is a mapping in that shape, or the generated
+        ``DecisionPresentationRequest`` of ``meerkat.generated.types``, whose
+        parts are ``WireCanonicalPart`` values and whose link is a
+        ``WirePresentationLink``; its audience is a mapping in both forms. A
+        mapping is sent as it is. The typed value is sent as the same
+        request, with ``link`` and ``max_part_bytes`` left out when they are
+        ``None``.
+
+        Returns ``{"decision": {...}}``. Needs a Meerkat 0.9.11 or newer
+        server: an older one answers method not found (``-32601``), raised
+        as a :class:`MeerkatError` that names the method.
         """
         params: dict[str, Any] = {
             "decision_id": decision_id,
-            "presentation": presentation,
+            "presentation": (
+                _wire_value(presentation)
+                if isinstance(presentation, DecisionPresentationRequest)
+                else presentation
+            ),
         }
         with _decision_method_served("decision/present"):
             return await self._request("decision/present", params)
@@ -3689,47 +3990,6 @@ class MeerkatClient:
         """
         raw = await self._request("workgraph/orders/list", _wire_params(filter or {}))
         return parse_work_orders_result(raw)
-
-    async def read_workgraph_register(
-        self,
-        *,
-        responsibility_id: str | None = None,
-        work_id: str | None = None,
-    ) -> WorkRegisterReadback:
-        """Read one responsibility of the responsibility register, as the
-        party the host bound takes part in it.
-
-        Name the responsibility by its id or by the work item it stands
-        for: exactly one of ``responsibility_id`` and ``work_id``
-        (``ValueError`` otherwise, and nothing is sent). The readback is the
-        whole of what stands: the responsibility with its parties, the role
-        the reader has (``reader_role``), what was delegated, every
-        operative ruling with its exceptions, every superseded ruling with
-        the one that replaced it, and the proposals.
-
-        The RPC serves this one register method, made for the party the
-        HOST bound on the server; no request names the party. It is served
-        where a host binds one: a plain ``rkat-rpc`` binds none and refuses
-        ``actor_required``. A responsibility the party takes no part in is
-        refused ``responsibility_not_found``, exactly as one that does not
-        exist. :func:`meerkat.work_register_refusal` reads the typed refusal
-        from the raised :class:`MeerkatError`. The register is unstable: its
-        names and shapes may change in any release.
-
-        The roles, the states, a ruling's verdict and each party's ``kind``
-        are closed: a value this SDK does not know fails the read
-        (``INVALID_RESPONSE``). The source of a decision grant is kept as
-        the server sent it.
-        """
-        if (responsibility_id is None) == (work_id is None):
-            raise ValueError(
-                "exactly one of responsibility_id or work_id must be provided"
-            )
-        params = WorkRegisterReadParams(
-            responsibility_id=responsibility_id, work_id=work_id
-        )
-        raw = await self._request("workgraph/register/read", _wire_params(params))
-        return parse_work_register_readback(raw)
 
     async def mcp_add(
         self,
@@ -4311,7 +4571,18 @@ class MeerkatClient:
         override_profile: WireMobProfile | dict[str, Any] | None = None,
         model_override: str | None = None,
         auth_binding: WireAuthBindingRef | dict[str, str] | None = None,
+        kickoff_notices: WireMobKickoffNotices | None = None,
     ) -> MobSpawnResult:
+        """Spawn a member of a mob.
+
+        ``kickoff_notices`` says whether the phases of the member's kickoff
+        are told to its wired peers: ``"wired_peers"`` (what a spawn that
+        leaves it ``None`` does, as before) or ``"off"``. With ``"off"`` no
+        peer is sent a kickoff notice; the first message is still recorded
+        with the membership and run once, and the member's own status holds
+        the kickoff's phase. A server older than this member refuses a
+        request that states it.
+        """
         params: dict[str, Any] = {
             "mob_id": mob_id,
             "profile": profile,
@@ -4334,6 +4605,7 @@ class MeerkatClient:
             "override_profile": override_profile,
             "model_override": model_override,
             "auth_binding": auth_binding,
+            "kickoff_notices": kickoff_notices,
         }.items():
             if value is not None:
                 params[key] = _wire_value(value)
@@ -7005,7 +7277,9 @@ class MeerkatClient:
     ) -> dict[str, Any]:
         """Declarative reconcile: converge roster to the desired spec list.
 
-        Wraps `mob/reconcile`.
+        Wraps `mob/reconcile`. A mob that does not run (stopped, completed
+        or destroyed) refuses it with an error, as it refuses a spawn, and
+        spawns or retires nothing; resume a stopped mob first.
         """
         params: dict[str, Any] = {"mob_id": mob_id, "desired": desired}
         if options is not None:
@@ -7091,24 +7365,17 @@ class MeerkatClient:
         if candidate is not None:
             return str(candidate), False
 
-        try:
-            return await self._download_rkat_rpc_binary(), False
-        except BinaryIntegrityError:
-            # A digest mismatch is a tamper signal: surface it instead of
-            # quietly running another binary in its place.
-            raise
-        except MeerkatError:
-            if shutil.which("rkat"):
-                return "rkat", True
-            raise
+        # Current rkat treats "rpc" as a prompt. Only an explicit legacy
+        # selection above may use that subcommand.
+        return await self._download_rkat_rpc_binary(), False
 
     @staticmethod
     def _resolve_candidate_path(command_or_path: str) -> str | None:
         if "/" in command_or_path or "\\" in command_or_path:
-            candidate = Path(command_or_path).expanduser()
-            if candidate.is_file():
-                return str(candidate)
-            return None
+            # Keep a leading "./" so exec uses the file we checked instead
+            # of searching PATH. Preserve the caller's symlink name too.
+            candidate = os.path.expanduser(command_or_path)
+            return candidate if os.path.isfile(candidate) else None
         return shutil.which(command_or_path)
 
     @staticmethod
@@ -7195,13 +7462,51 @@ class MeerkatClient:
         return entry["archive_sha256"], entry["binary_sha256"]
 
     @staticmethod
-    def _fetch_rkat_rpc_archive(url: str) -> bytes:
-        """Download one release archive over HTTPS only, redirects included.
+    def _host_libc() -> tuple[str | None, tuple[int, int] | None]:
+        """The C library of this Linux host: ``("glibc", (major, minor))``,
+        ``("musl", None)``, or ``(None, None)`` when it cannot be told."""
+        try:
+            described = os.confstr("CS_GNU_LIBC_VERSION")
+        except (AttributeError, ValueError, OSError):
+            described = None
+        if described and described.startswith("glibc "):
+            parts = described.split()[1].split(".")
+            try:
+                return "glibc", (int(parts[0]), int(parts[1]))
+            except (ValueError, IndexError):
+                return "glibc", None
+        try:
+            if any(Path("/lib").glob("ld-musl-*")):
+                return "musl", None
+        except OSError:
+            pass
+        return None, None
 
-        A transport fault the SDK can detect, a cut-off body included, is a
-        download failure and never reaches the digest check as tamper; a body
-        over the size cap is refused, by its declared length before anything
-        is read. Every read is bounded at one byte past the cap.
+    @staticmethod
+    def _require_supported_libc(target: str) -> None:
+        """Refuse a Linux host the release binary cannot run on, before any
+        download: musl, or a glibc older than the release is built against.
+        A host whose C library cannot be told is not refused."""
+        if not target.endswith("-unknown-linux-gnu"):
+            return
+        family, version = MeerkatClient._host_libc()
+        if family == "musl":
+            raise _libc_unsupported("musl, not glibc")
+        if family == "glibc" and version is not None and version < _RKAT_RPC_GLIBC_FLOOR:
+            raise _libc_unsupported(f"glibc {version[0]}.{version[1]}")
+
+    @staticmethod
+    def _fetch_rkat_rpc_archive(url: str, destination: Path) -> str:
+        """Download one release archive to ``destination``; return its sha256.
+
+        HTTPS only, redirects included. The body goes to disk in pieces while
+        its sha256 is taken, so it is never held whole in memory. A transport
+        fault the SDK can detect, a cut-off body included, is a download
+        failure and never reaches the digest check as tamper; a body over the
+        size cap is refused, by its declared length before anything is read.
+        Every read is bounded at one byte past what the cap still allows. A
+        staging file that cannot be written (a full disk) is reported as that,
+        with its place, and not as a failed connection.
         """
         if urllib.parse.urlsplit(url).scheme != "https":
             raise MeerkatError(
@@ -7210,6 +7515,8 @@ class MeerkatClient:
             )
         limit = _RKAT_RPC_ARCHIVE_MAX_BYTES
         opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+        digest = hashlib.sha256()
+        received = 0
         try:
             with opener.open(url, timeout=30) as response:
                 declared = response.headers.get("Content-Length", "")
@@ -7218,38 +7525,51 @@ class MeerkatClient:
                 # read: str.isdigit() also admits digits int() reads
                 # differently or not at all, and int() refuses more than 4300.
                 if not (declared.isascii() and declared.isdigit() and len(declared) <= 20):
-                    payload = response.read(limit + 1)
+                    expected = None
                 elif int(declared) > limit:
                     raise _archive_too_large(url)
                 else:
-                    # A bounded read can return a cut-off body without an
-                    # error, so the length check below is what catches it.
-                    payload = response.read(limit + 1)
-                    if len(payload) != int(declared):
-                        raise MeerkatError(
-                            "BINARY_DOWNLOAD_FAILED",
-                            f"Failed to download {_MEERKAT_BINARY} from {url}: the "
-                            f"connection closed after {len(payload)} of {declared} bytes",
+                    expected = int(declared)
+                with _staged_download(url, destination) as write:
+                    while received <= limit:
+                        piece = response.read(
+                            min(_RKAT_RPC_DOWNLOAD_PIECE_BYTES, limit + 1 - received)
                         )
+                        if not piece:
+                            break
+                        received += len(piece)
+                        digest.update(piece)
+                        write(piece)
+                # A bounded read can return a cut-off body without an error,
+                # so the length check is what catches it.
+                if expected is not None and received != expected:
+                    raise MeerkatError(
+                        "BINARY_DOWNLOAD_FAILED",
+                        f"Failed to download {_MEERKAT_BINARY} from {url}: the "
+                        f"connection closed after {received} of {declared} bytes",
+                    )
         except (URLError, OSError, http.client.HTTPException) as exc:
             raise MeerkatError(
                 "BINARY_DOWNLOAD_FAILED",
                 f"Failed to download {_MEERKAT_BINARY} from {url}: {exc}",
             ) from exc
-        if len(payload) > limit:
+        if received > limit:
             raise _archive_too_large(url)
-        return payload
+        return digest.hexdigest()
 
     @staticmethod
     async def _download_rkat_rpc_binary() -> str:
         """This SDK version's release ``rkat-rpc``, verified before it can run.
 
-        The downloaded archive must match its pinned sha256 before anything
-        is written or extracted, and the binary inside it must match its own
-        pin before it is installed. A cached binary is re-verified on every
-        reuse; one that no longer matches is deleted and refused.
+        The download is staged beside the cache entry and must match its
+        pinned sha256 before it is opened. It is then read once, for the one
+        binary it may hold (see ``meerkat._release_archive``), and that binary
+        must match its own pin before it is installed. A cached binary is
+        re-verified on every reuse; one that no longer matches is deleted and
+        refused.
         """
         target, archive_ext, binary_name = MeerkatClient._platform_target()
+        MeerkatClient._require_supported_libc(target)
         version = CONTRACT_VERSION
         artifact, url = MeerkatClient._rkat_rpc_release_asset(
             version, target, archive_ext
@@ -7298,23 +7618,38 @@ class MeerkatClient:
 
     @staticmethod
     def _install_rkat_rpc(release: _RkatRpcRelease, cached: Path) -> str:
-        payload = MeerkatClient._fetch_rkat_rpc_archive(release.url)
-        actual = hashlib.sha256(payload).hexdigest()
-        if actual != release.archive_sha256:
-            raise BinaryIntegrityError(
-                f"The downloaded {release.artifact} does not match the sha256 this "
-                "SDK pins for it; it was discarded without being extracted.",
-                asset=release.artifact,
-                path=None,
-                expected_sha256=release.archive_sha256,
-                actual_sha256=actual,
-            )
-        # Extract beside the cache entry, check the binary against its own
-        # pin, then move it into place in one rename.
+        # Stage beside the cache entry: the download, then the one binary read
+        # out of it. Each is checked against its own pin, and only then is the
+        # binary moved into place in one rename. The staging directory is
+        # removed whatever happens; one that cannot be removed fails nothing
+        # (see _remove_staging).
         cached.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=cached.parent, prefix=".download-") as staging:
-            staged = Path(staging) / release.binary_name
-            actual = _extract_release_binary(payload, release, staged)
+        staging = Path(tempfile.mkdtemp(dir=cached.parent, prefix=".download-"))
+        try:
+            archive = staging / release.artifact
+            actual = MeerkatClient._fetch_rkat_rpc_archive(release.url, archive)
+            if actual != release.archive_sha256:
+                raise BinaryIntegrityError(
+                    f"The downloaded {release.artifact} does not match the sha256 this "
+                    "SDK pins for it; it was discarded without being extracted.",
+                    asset=release.artifact,
+                    path=None,
+                    expected_sha256=release.archive_sha256,
+                    actual_sha256=actual,
+                )
+            staged = staging / release.binary_name
+            try:
+                actual = _release_archive.extract_release_binary(
+                    archive,
+                    release.archive_ext,
+                    release.binary_name,
+                    staged,
+                    _RKAT_RPC_BINARY_MAX_BYTES,
+                )
+            except _release_archive.ReleaseArchiveError as error:
+                raise _archive_refused(release, error) from error
+            except _release_archive.ReleaseBinaryWriteError as error:
+                raise _binary_not_written(release, error) from error
             if actual != release.binary_sha256:
                 raise BinaryIntegrityError(
                     f"The {release.binary_name} in {release.artifact} does not match "
@@ -7327,6 +7662,8 @@ class MeerkatClient:
             if os.name != "nt":
                 staged.chmod(0o755)
             staged.replace(cached)
+        finally:
+            _remove_staging(staging)
         return str(cached)
 
     # -- Helpers -----------------------------------------------------------
@@ -8206,16 +8543,7 @@ class MeerkatClient:
     def _validate_system_notice_block(raw: Any, context: str) -> None:
         block = MeerkatClient._require_dict(raw, "system notice block", context)
         block_type = MeerkatClient._require_string_field(block, "type", context)
-        if block_type not in {
-            "comms",
-            "external_event",
-            "tool_config",
-            "mcp",
-            "background_job",
-            "auth",
-            "runtime_notice",
-            "unknown",
-        }:
+        if block_type not in _SYSTEM_NOTICE_BLOCK_TYPES:
             raise MeerkatError(
                 "INVALID_RESPONSE",
                 f"{context}: unsupported system-notice block {block_type!r}",
@@ -8242,7 +8570,7 @@ class MeerkatClient:
                 "direction",
                 context,
             )
-            if direction not in {"incoming", "outgoing", "internal"}:
+            if direction not in _SYSTEM_NOTICE_DIRECTIONS:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported comms direction {direction!r}",
@@ -8346,6 +8674,24 @@ class MeerkatClient:
             MeerkatClient._require_present_string_field(block, "category", context)
             MeerkatClient._validate_nullable_response_string(block, "detail", context)
             validate_content()
+        elif block_type == "tool_process_interrupted":
+            MeerkatClient._require_present_string_field(block, "run_id", context)
+            MeerkatClient._validate_nullable_response_string(block, "tool_call_id", context)
+            # Core decodes a variant it does not know as unknown, so only the
+            # tag is required here: a newer kind is not a malformed row.
+            for field in ("spawner", "cessation", "disposition"):
+                tagged = MeerkatClient._require_dict(
+                    block.get(field), field, f"{context}: {field}"
+                )
+                MeerkatClient._require_string_field(tagged, "kind", f"{context}: {field}")
+        elif block_type == "fork_boundary":
+            for field in ("child_session_id", "summary"):
+                MeerkatClient._require_present_string_field(block, field, context)
+            for field in ("fork", "source_system_prompt"):
+                MeerkatClient._require_string_field(block, field, context)
+            MeerkatClient._require_dict(block.get("source"), "source", f"{context}: source")
+            tools = MeerkatClient._require_dict(block.get("tools"), "tools", f"{context}: tools")
+            MeerkatClient._require_string_field(tools, "comparison", f"{context}: tools")
         else:
             MeerkatClient._validate_nullable_response_string(block, "summary", context)
 
@@ -8532,7 +8878,7 @@ class MeerkatClient:
                     "debug",
                     f"{data_context}: source",
                 )
-            elif source_kind != "spoken":
+            elif source_kind not in _TRANSCRIPT_SOURCE_KINDS:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported transcript source {source_kind!r}",
@@ -8648,17 +8994,7 @@ class MeerkatClient:
             MeerkatClient._require_present_string_field(row, "content", context)
         elif role == "system_notice":
             kind = MeerkatClient._require_string_field(row, "kind", context)
-            if kind not in {
-                "generic",
-                "comms",
-                "external_event",
-                "mcp_pending",
-                "mcp",
-                "background_job",
-                "tool_scope",
-                "tool_scope_warning",
-                "auth_reauth_required",
-            }:
+            if kind not in _SYSTEM_NOTICE_KINDS:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported system-notice kind {kind!r}",
@@ -8694,12 +9030,12 @@ class MeerkatClient:
                     "INVALID_RESPONSE",
                     f"{context}: content must be a string or block list",
                 )
-            transcript_role = row.get("transcript_role")
-            if transcript_role is not None and transcript_role not in {
-                "conversational",
-                "compaction_summary",
-                "injected_context",
-            }:
+            transcript_role = None
+            if row.get("transcript_role") is not None:
+                transcript_role = MeerkatClient._require_string_field(
+                    row, "transcript_role", context
+                )
+            if transcript_role is not None and transcript_role not in _TRANSCRIPT_USER_ROLES:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported transcript_role {transcript_role!r}",
@@ -8721,22 +9057,14 @@ class MeerkatClient:
                     block,
                     f"{context}: blocks[{index}]",
                 )
-            stop_reason = MeerkatClient._require_string_field(
-                row,
-                "stop_reason",
-                context,
-            )
-            if stop_reason not in {
-                "end_turn",
-                "tool_use",
-                "max_tokens",
-                "stop_sequence",
-                "content_filter",
-                "cancelled",
-                "refusal",
-                "pause_turn",
-                "context_window_exceeded",
-            }:
+            # A nonterminal snapshot (a voice turn still speaking) carries no
+            # stop reason; the wire type has it optional.
+            stop_reason = None
+            if row.get("stop_reason") is not None:
+                stop_reason = MeerkatClient._require_string_field(
+                    row, "stop_reason", context
+                )
+            if stop_reason is not None and stop_reason not in _WIRE_STOP_REASONS:
                 raise MeerkatError(
                     "INVALID_RESPONSE",
                     f"{context}: unsupported stop_reason {stop_reason!r}",
@@ -8909,6 +9237,14 @@ class MeerkatClient:
                 "tracked_input_cancel",
                 context,
             )
+        # A host that declared nothing leaves the member out.
+        member_work_orders = False
+        if "member_work_orders" in capabilities:
+            member_work_orders = MeerkatClient._require_bool_field(
+                capabilities,
+                "member_work_orders",
+                context,
+            )
         return WireHostCapabilityFlags(
             approval_forwarding=MeerkatClient._require_bool_field(
                 capabilities,
@@ -8944,6 +9280,7 @@ class MeerkatClient:
             protocol_max=protocol_max,
             protocol_min=protocol_min,
             live_endpoint=live_endpoint,
+            member_work_orders=member_work_orders,
             resolvable_providers=resolvable_providers,
             tracked_input_cancel=tracked_input_cancel,
         )
@@ -10159,7 +10496,40 @@ class MeerkatClient:
             skill_diagnostics=MeerkatClient._parse_skill_diagnostics(
                 data.get("skill_diagnostics")
             ),
+            skill_resolution_failures=MeerkatClient._parse_skill_resolution_failures(
+                data.get("skill_resolution_failures"), context
+            ),
         )
+
+    @staticmethod
+    def _parse_skill_resolution_failures(
+        raw: Any, context: str
+    ) -> list[SkillResolutionFailure] | None:
+        """The skills an answer says its session's build left out.
+
+        The answer names them in ``skill_resolution_failures``, beside the
+        run result, on a call that did not take the turn's events.  ``None``
+        when the answer has no such member: nothing was reported.
+        """
+        if raw is None:
+            return None
+        rows = MeerkatClient._require_list_field(
+            {"skill_resolution_failures": raw}, "skill_resolution_failures", context
+        )
+        failures: list[SkillResolutionFailure] = []
+        for index, row in enumerate(rows):
+            entry = MeerkatClient._require_dict(
+                row, f"skill_resolution_failures[{index}]", context
+            )
+            # The two members of the `skill_resolution_failed` event, read
+            # as the event's own parser reads them.
+            failures.append(
+                SkillResolutionFailure(
+                    skill_key=_parse_skill_key(entry.get("skill_key")),
+                    reason=_parse_skill_resolution_failure_reason(entry.get("reason")),
+                )
+            )
+        return failures or None
 
     @staticmethod
     def _parse_session_history(data: Any) -> SessionHistory:

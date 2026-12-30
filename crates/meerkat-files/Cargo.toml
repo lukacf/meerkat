@@ -1,0 +1,39 @@
+[package]
+name = "meerkat-files"
+description = "Versioned file transfers and revision-scoped access for Meerkat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+machine-schema-exports = []
+
+[dependencies]
+meerkat-authorization.workspace = true
+meerkat-authorization-contracts.workspace = true
+meerkat-core = { workspace = true, features = ["schema"] }
+meerkat-machine-schema.workspace = true
+meerkat-sqlite.workspace = true
+parking_lot.workspace = true
+rusqlite = { workspace = true, features = ["blob"] }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+jsonschema.workspace = true
+meerkat-contracts = { workspace = true, features = ["schema"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

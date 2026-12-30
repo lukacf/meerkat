@@ -42,6 +42,10 @@ use crate::runtime::RuntimeDecisionState;
 use crate::schedule_wiring::ScheduleFiringHostBinding;
 use meerkat_mob::MobId;
 
+/// The boxed `Send` future an `#[async_trait]` method returns. The schedule
+/// host's runnables below name it where they write such a method out by hand.
+type BoxedSend<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
 /// The host runnable every console schedule targets. Reserved: Meta
 /// registers it with the schedule host, and no SDK or host runnable may
 /// take the name.
@@ -578,7 +582,17 @@ pub(crate) trait ConsoleScheduleDoor: Send + Sync {
     /// Send `send` as its sender, deduplicated under `delivery_key` (the
     /// occurrence's delivery idempotency key) in the sender's scope. `Err`
     /// carries why the Console refused it; nothing was sent then.
-    async fn send(&self, send: &ConsoleScheduledSend, delivery_key: &str) -> Result<(), String>;
+    ///
+    /// With `fire`, the send path has the send's fire read against the
+    /// member it finds for the send, before it reserves or records anything
+    /// for it ([`crate::schedule_wiring::ConsoleFire`]): a fire that read
+    /// does not let through is not sent, and `Err` carries why.
+    async fn send(
+        &self,
+        send: &ConsoleScheduledSend,
+        delivery_key: &str,
+        fire: Option<crate::schedule_wiring::ConsoleFireOf>,
+    ) -> Result<(), String>;
 
     /// Whether a person can decide on this Console: it can identify a
     /// person and it takes changes. On one that cannot, nobody answers what
@@ -673,6 +687,10 @@ struct ConsoleScheduleRunnable {
     /// build: [`CONSOLE_DOOR_WAIT`] after the runnable was composed, as the
     /// gateway's schedule host started.
     wait_until: std::time::Instant,
+    /// What the Console's send path has a fire read by against the member
+    /// it sends to ([`crate::schedule_wiring::LaneFires`]); `None` on a
+    /// host composed without the guard of the fires addressed to a name.
+    fires: Option<crate::schedule_wiring::LaneFires>,
 }
 
 impl ConsoleScheduleRunnable {
@@ -710,8 +728,12 @@ impl HostRunnable for ConsoleScheduleRunnable {
             .as_deref()
             .and_then(|params| ConsoleScheduledSend::from_params(params.get()))
             .ok_or_else(|| failed("the console schedule's send cannot be read".to_string()))?;
+        // Before the send path finds the member it sends to.
+        let fire = self.fires.as_ref().map(|read| {
+            read.console_fire(&invocation.schedule_id, &invocation.occurrence_id, &send)
+        });
         let door = self.door().await.map_err(failed)?;
-        door.send(&send, &invocation.delivery_idempotency_key)
+        door.send(&send, &invocation.delivery_idempotency_key, fire)
             .await
             .map_err(failed)?;
         Ok(HostRunnableOutcome::completed())
@@ -725,7 +747,6 @@ struct WithConsoleScheduleRunnable {
     inner: Option<Arc<dyn ScheduleRunnableHost>>,
 }
 
-#[async_trait]
 impl ScheduleRunnableHost for WithConsoleScheduleRunnable {
     fn probe_runnable(&self, runnable: &HostRunnableName) -> RunnableProbe {
         if runnable.as_str() == CONSOLE_SCHEDULE_RUNNABLE {
@@ -736,31 +757,58 @@ impl ScheduleRunnableHost for WithConsoleScheduleRunnable {
         })
     }
 
-    async fn run_occurrence(
+    fn run_occurrence<'life0, 'async_trait>(
+        &'life0 self,
+        invocation: HostRunnableInvocation,
+    ) -> BoxedSend<'async_trait, Result<HostRunnableOutcome, HostRunnableError>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.run_occurrence_boxed(invocation)
+    }
+}
+
+/// The body of [`WithConsoleScheduleRunnable`]'s schedule runnable host method.
+///
+/// The impl above carries no `#[async_trait]`: its async method is the
+/// attribute's expansion written out, and hands its body on to the method
+/// of the same name here. A body is boxed in a method without lifetime
+/// bounds, so the proof that its future is `Send` is made once for the
+/// crate; under the bounds of the trait's method the compiler makes it
+/// again for every method. A method added to that impl as an `async fn`
+/// does not compile: write it in the same two parts.
+impl WithConsoleScheduleRunnable {
+    fn run_occurrence_boxed(
         &self,
         invocation: HostRunnableInvocation,
-    ) -> Result<HostRunnableOutcome, HostRunnableError> {
-        if invocation.runnable.as_str() == CONSOLE_SCHEDULE_RUNNABLE {
-            return self.console.run(invocation).await;
-        }
-        match &self.inner {
-            Some(inner) => inner.run_occurrence(invocation).await,
-            None => Err(HostRunnableError::Unregistered {
-                name: invocation.runnable,
-            }),
-        }
+    ) -> BoxedSend<'_, Result<HostRunnableOutcome, HostRunnableError>> {
+        Box::pin(async move {
+            if invocation.runnable.as_str() == CONSOLE_SCHEDULE_RUNNABLE {
+                return self.console.run(invocation).await;
+            }
+            match &self.inner {
+                Some(inner) => inner.run_occurrence(invocation).await,
+                None => Err(HostRunnableError::Unregistered {
+                    name: invocation.runnable,
+                }),
+            }
+        })
     }
 }
 
 /// `runnable_host` with the console schedules' runnable composed in front,
 /// sending through the Console send path `doors` holds. Composed as the
 /// gateway's schedule host starts: a fire claimed before the console router
-/// is built waits for it until [`CONSOLE_DOOR_WAIT`] after now.
+/// is built waits for it until [`CONSOLE_DOOR_WAIT`] after now. With
+/// `fires`, the send path has each fire read against the member it sends
+/// to ([`crate::schedule_wiring::ConsoleFire`]).
 pub(crate) fn with_console_schedule_runnable(
     runnable_host: Option<Arc<dyn ScheduleRunnableHost>>,
     doors: &ConsoleScheduleDoorSlot,
+    fires: Option<crate::schedule_wiring::LaneFires>,
 ) -> Arc<dyn ScheduleRunnableHost> {
-    console_schedule_runnable_waiting(runnable_host, doors, CONSOLE_DOOR_WAIT)
+    console_schedule_runnable_waiting(runnable_host, doors, CONSOLE_DOOR_WAIT, fires)
 }
 
 /// [`with_console_schedule_runnable`] whose fires wait for a console router
@@ -769,11 +817,13 @@ fn console_schedule_runnable_waiting(
     runnable_host: Option<Arc<dyn ScheduleRunnableHost>>,
     doors: &ConsoleScheduleDoorSlot,
     wait: Duration,
+    fires: Option<crate::schedule_wiring::LaneFires>,
 ) -> Arc<dyn ScheduleRunnableHost> {
     Arc::new(WithConsoleScheduleRunnable {
         console: ConsoleScheduleRunnable {
             doors: doors.downgrade(),
             wait_until: std::time::Instant::now() + wait,
+            fires,
         },
         inner: runnable_host,
     })
@@ -4023,6 +4073,7 @@ mod tests {
             &self,
             send: &ConsoleScheduledSend,
             delivery_key: &str,
+            _fire: Option<crate::schedule_wiring::ConsoleFireOf>,
         ) -> Result<(), String> {
             self.0
                 .lock()
@@ -4049,7 +4100,7 @@ mod tests {
     #[tokio::test]
     async fn the_console_runnable_sends_through_the_installed_door() {
         let doors = ConsoleScheduleDoorSlot::default();
-        let host = with_console_schedule_runnable(None, &doors);
+        let host = with_console_schedule_runnable(None, &doors, None);
         assert_eq!(
             host.probe_runnable(&HostRunnableName::parse(CONSOLE_SCHEDULE_RUNNABLE).unwrap()),
             RunnableProbe::Registered
@@ -4093,7 +4144,7 @@ mod tests {
     #[tokio::test]
     async fn a_fire_after_the_runtime_stopped_is_refused() {
         let doors = ConsoleScheduleDoorSlot::default();
-        let host = with_console_schedule_runnable(None, &doors);
+        let host = with_console_schedule_runnable(None, &doors, None);
         drop(doors);
         let detail = match host
             .run_occurrence(invocation(
@@ -4116,7 +4167,7 @@ mod tests {
     #[tokio::test]
     async fn a_fire_claimed_before_the_console_router_waits_for_it() {
         let doors = ConsoleScheduleDoorSlot::default();
-        let host = with_console_schedule_runnable(None, &doors);
+        let host = with_console_schedule_runnable(None, &doors, None);
         let pending = tokio::spawn({
             let host = Arc::clone(&host);
             async move {
@@ -4148,7 +4199,7 @@ mod tests {
     #[tokio::test]
     async fn a_fire_without_a_console_send_path_fails_at_once() {
         let doors = ConsoleScheduleDoorSlot::default();
-        let host = console_schedule_runnable_waiting(None, &doors, Duration::ZERO);
+        let host = console_schedule_runnable_waiting(None, &doors, Duration::ZERO, None);
         let fire = || {
             host.run_occurrence(invocation(
                 CONSOLE_SCHEDULE_RUNNABLE,

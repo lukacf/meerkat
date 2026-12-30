@@ -6,8 +6,8 @@ which is the one member the application talks to, and a researcher the editor
 asks for facts. [038](../038-mob-control-py/) is the same program in
 Python.
 
-Use the 0.9.15 SDK and runtime or later (see
-[Stop and cancel](#stop-and-cancel) for why).
+Use the 0.9.30 SDK and runtime or later for Claude Sonnet 5.6. See
+[Stop and cancel](#stop-and-cancel) for earlier cancellation behavior.
 
 ## Concepts
 - `client.createMob({ definition })`: profiles are the roles; only a profile

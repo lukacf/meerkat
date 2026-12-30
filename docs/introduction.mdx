@@ -11,19 +11,36 @@ runtime supports each approach, with the capabilities you choose to include.
 
 A **colony** is a deployed multi-agent system built with Meerkat Core and Meerkat Meta.
 
-<CardGroup cols={3}>
-  <Card title="Use the CLI" icon="terminal" href="/quickstart">
-    Install rkat, give it a task, and use tools, files and structured output
-    from your shell.
+<CardGroup cols={2}>
+  <Card title="Run your first agent" icon="terminal" href="/quickstart">
+    Install the Core CLI, choose a provider and check your first reply.
+  </Card>
+  <Card title="Run a team without building from source" icon="users" href="/meta/forge/quickstart">
+    Check the Mac and Linux requirements, download Connect and Forge,
+    and use the browser to set up a local team.
   </Card>
   <Card title="Build into your application" icon="code" href="#use-it-from-anywhere">
     Choose Rust, Python, TypeScript, browser/WASM or a service API.
   </Card>
-  <Card title="Operate an agent system" icon="users" href="/meta/introduction">
-    Combine agent identities, memory, routing, policy and an adaptable console
-    with Meerkat Meta.
+  <Card title="Build a team with Meta" icon="layer-group" href="/meta/quickstart">
+    Start a runtime, open the console and keep agents across sessions.
   </Card>
 </CardGroup>
+
+## Before you install
+
+**Which download do I need?** Start with the CLI or an SDK for one agent.
+For the packaged team setup, use the [Forge quickstart](/meta/forge/quickstart#run-a-local-colony).
+The combined Connect and Forge download has its own version and platform
+requirements. It is not the standalone Forge ZIP or part of the CLI install.
+
+**Will it run on my computer?** Match the operating system, CPU and Python
+requirements on the download page. A checksum verifies a file against a
+digest. A GitHub build attestation identifies the build that produced it.
+Neither guarantees [macOS will allow the download to run](/guides/deploying#other-platforms).
+
+**Already running Meerkat?** Follow the [upgrade guide](/guides/upgrading)
+before replacing binaries or opening existing sessions with a new version.
 
 Read [how Meerkat differs from Claude Code and Codex](/why-meerkat): an
 operational agent platform spanning minimal automation and persistent,
@@ -122,3 +139,15 @@ Start with the [quickstart](/quickstart), explore the
 [examples gallery](/examples/gallery), or follow the
 [concepts overview](/concepts/overview). The [architecture reference](/reference/architecture)
 explains how execution, storage, providers and orchestration fit together.
+
+## Get help
+
+- [Troubleshoot a first run](/quickstart#if-the-first-run-fails) or
+  [check a Forge setup](/meta/forge/troubleshooting).
+- For a reproducible, non-sensitive bug, [search existing issues](https://github.com/lukacf/meerkat/issues)
+  and [follow the reporting guide](https://github.com/lukacf/meerkat#reporting-a-bug).
+- For a suspected vulnerability, do not open a public issue. On the
+  [GitHub Security page](https://github.com/lukacf/meerkat/security), choose
+  **Report a vulnerability** and sign in to GitHub if prompted.
+
+Remove API keys, tokens and private project data from reports and screenshots.

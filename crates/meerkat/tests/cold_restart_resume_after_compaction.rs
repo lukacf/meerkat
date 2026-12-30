@@ -602,6 +602,14 @@ mod tests {
             self.inner.append_envelopes(session_id, envelopes).await
         }
 
+        fn unreadable_row(
+            &self,
+            session_id: &meerkat::SessionId,
+            envelope: &meerkat_core::event::EventEnvelope<meerkat_core::AgentEvent>,
+        ) -> Option<meerkat_session::event_store::UnreadableEventRow> {
+            self.inner.unreadable_row(session_id, envelope)
+        }
+
         async fn append_transcript_rewrite_receipt_exact(
             &self,
             session_id: &meerkat::SessionId,

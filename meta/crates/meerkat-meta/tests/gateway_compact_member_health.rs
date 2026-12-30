@@ -9,6 +9,16 @@
 //! the compaction applied, the next turn completes and reaches the model with
 //! the compacted transcript, and after a restart the identity resumes that
 //! session, still compacted.
+//!
+//! A second row kills the gateway while the verb's temporary threshold is on
+//! the identity's seat: the loopback model holds the first request the
+//! maintenance turn sends, and the process is killed there. The state
+//! directory's metadata store then lists one record of that threshold. A
+//! gateway started over the same directory runs the maintenance turn the
+//! killed call left, its compaction included, and takes the threshold off at
+//! the first delivery that finds the member without work: the identity is
+//! seated once more, the turns after it run without a compaction, and the
+//! record is gone.
 
 #![allow(
     clippy::expect_used,
@@ -132,6 +142,11 @@ fn roster_spec() -> Value {
 #[derive(Default)]
 struct ModelLog {
     requests: Vec<Value>,
+    /// While set, a request waits here once it is logged, until the row
+    /// releases it or the gateway that sent it is gone.
+    hold: Option<Arc<tokio::sync::Notify>>,
+    /// The requests that reached the hold.
+    held: usize,
 }
 
 fn message_text(message: &Value) -> String {
@@ -163,7 +178,18 @@ async fn chat_completions(
     axum::extract::State(log): axum::extract::State<Arc<Mutex<ModelLog>>>,
     axum::Json(request): axum::Json<Value>,
 ) -> impl axum::response::IntoResponse {
-    log.lock().unwrap().requests.push(request);
+    let hold = {
+        let mut log = log.lock().unwrap();
+        log.requests.push(request);
+        let hold = log.hold.clone();
+        if hold.is_some() {
+            log.held += 1;
+        }
+        hold
+    };
+    if let Some(hold) = hold {
+        hold.notified().await;
+    }
     let payload = format!(
         "data: {{\"choices\":[{{\"delta\":{{\"content\":\"ok\"}}}}]}}\n\n\
          data: {{\"choices\":[{{\"finish_reason\":\"stop\"}}],\
@@ -352,6 +378,28 @@ impl Gateway {
         response["result"].clone()
     }
 
+    /// Send a request and do not wait for its answer.
+    fn send_unanswered(&mut self, method: &str, params: Value) {
+        self.next_id += 1;
+        let id = format!("{}-{}", self.label, self.next_id);
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+    }
+
+    /// Kill the gateway process where it stands, as a host's failure does.
+    fn kill(&mut self) {
+        self.child.kill().expect("kill the gateway");
+        self.child.wait().expect("reap the killed gateway");
+        drop(self.stdin.take());
+    }
+
+    /// The generation of Core's last binding of the identity.
+    fn generation(&mut self) -> u64 {
+        let status = self.status();
+        status["generation"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("[{}] the identity has no generation: {status}", self.label))
+    }
+
     fn answer_callback(&mut self, message: &Value) {
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             return;
@@ -419,8 +467,8 @@ impl Gateway {
         self.call("meta/status_identity", json!({ "identity": IDENTITY }))
     }
 
-    /// One tracked turn, waited until it completes.
-    fn turn(&mut self, text: &str) {
+    /// One tracked turn, waited until it ends: the wait's answer.
+    fn turn_end(&mut self, text: &str) -> Value {
         let sent = self.call(
             "meta/send",
             json!({ "identity": IDENTITY, "content": text, "track_turn": true }),
@@ -429,11 +477,16 @@ impl Gateway {
             .as_str()
             .unwrap_or_else(|| panic!("[{}] untracked turn: {sent}", self.label))
             .to_string();
-        let waited = self.request(
+        self.request(
             "meta/wait_for_turn",
             json!({ "identity": IDENTITY, "ticket": ticket, "timeout_ms": 90_000 }),
             Duration::from_mins(2),
-        );
+        )
+    }
+
+    /// One tracked turn, waited until it completes.
+    fn turn(&mut self, text: &str) {
+        let waited = self.turn_end(text);
         assert_eq!(
             waited["result"]["state"],
             json!("completed"),
@@ -565,4 +618,176 @@ fn compact_member_on_a_fresh_gateway_keeps_the_identity_healthy() {
     gateway.turn(AFTER_RESTART_TEXT);
     assert_turn_saw_the_compacted_transcript(&log, from, AFTER_RESTART_TEXT);
     gateway.shutdown_and_reap();
+}
+
+/// The metadata database a persistent gateway keeps under `state`.
+fn metadata_db(state: &Path) -> std::path::PathBuf {
+    let mut pending = vec![state.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read a state directory") {
+            let path = entry.expect("a state directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "meta_metadata.sqlite3")
+            {
+                return path;
+            }
+        }
+    }
+    panic!(
+        "no metadata database under the state directory {}",
+        state.display()
+    )
+}
+
+/// (identity, threshold) of every record of a temporary compaction
+/// threshold the gateway's metadata store under `state` lists for the mob.
+/// Read while no gateway runs over the directory.
+fn recorded_thresholds(state: &Path) -> Vec<(String, u64)> {
+    use meerkat_meta::PersistentMetadataStore as _;
+    let store = meerkat_meta::SqliteMetadataStore::open(metadata_db(state))
+        .expect("open the gateway's metadata store");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the store read");
+    // The record type is named through the crate root, as a host with a
+    // store of its own names it.
+    let records: Vec<meerkat_meta::CompactionFloorRecord> = runtime
+        .block_on(store.compaction_floor_records(MOB_ID))
+        .expect("the compaction floor records list");
+    records
+        .into_iter()
+        .map(|record| (record.identity, record.floor.get()))
+        .collect()
+}
+
+/// A gateway that is killed while `meta/compact_member` has its temporary
+/// threshold on the identity's seat leaves a threshold the next gateway
+/// takes off. The loopback model holds the first request the maintenance
+/// turn sends, and the gateway process is killed at that point: between the
+/// call's two rebuilds, with the member seated on the threshold. The state
+/// directory's metadata store lists one record, for the identity and the
+/// threshold.
+///
+/// A gateway started over the same directory keeps the identity active on
+/// its session and runs the maintenance turn the killed call left, its
+/// compaction included: the first delivery after the start reaches the
+/// model with the compaction's summary, which the killed gateway never
+/// received. The first delivery that finds the member without work seats it
+/// once more, without the threshold: the four turns after it ask the model
+/// once each, so no compaction runs, the identity is not seated again, and
+/// the store lists no record once the gateway has stopped.
+///
+/// RED without the read of a stopped gateway's records: the identity is not
+/// seated again by any delivery.
+#[test]
+fn a_gateway_killed_inside_compact_member_leaves_a_threshold_the_next_gateway_takes_off() {
+    let log = Arc::new(Mutex::new(ModelLog::default()));
+    let base_url = start_model(Arc::clone(&log));
+    let scratch = tempfile::tempdir().expect("scratch dir");
+    let state = scratch.path().join("state");
+    let host_config = scratch.path().join("config.toml");
+    std::fs::write(&host_config, host_config_text(&base_url)).expect("write host config");
+
+    let mut gateway = boot("kill-1", &state, &host_config);
+    gateway.turn(FIRST_TURN_TEXT);
+    gateway.turn("SECOND-TURN list the blockers");
+    gateway.turn("THIRD-TURN name the owners");
+    let session = gateway.status()["session_id"]
+        .as_str()
+        .expect("the identity has a session after three turns")
+        .to_string();
+
+    // The model holds the next request it gets: the first one of the verb's
+    // maintenance turn, which runs on the seat with the threshold.
+    let hold = Arc::new(tokio::sync::Notify::new());
+    log.lock().unwrap().hold = Some(Arc::clone(&hold));
+    gateway.send_unanswered(
+        "meta/compact_member",
+        json!({
+            "identity": IDENTITY,
+            "floor_tokens": COMPACTION_FLOOR_TOKENS,
+            "timeout_ms": 60_000
+        }),
+    );
+    let asked = Instant::now();
+    while log.lock().unwrap().held == 0 {
+        assert!(
+            asked.elapsed() < VERB_TIMEOUT,
+            "the maintenance turn must reach the model within {VERB_TIMEOUT:?}\n{}",
+            gateway.stderr_tail()
+        );
+        gateway.pump();
+        thread::sleep(Duration::from_millis(25));
+    }
+    gateway.kill();
+    log.lock().unwrap().hold = None;
+    hold.notify_waiters();
+    drop(gateway);
+
+    assert_eq!(
+        recorded_thresholds(&state),
+        vec![(IDENTITY.to_string(), COMPACTION_FLOOR_TOKENS)],
+        "(identity, threshold) of each record the killed gateway's metadata store lists"
+    );
+
+    let at_restart = log.lock().unwrap().requests.len();
+    let mut gateway = boot("kill-2", &state, &host_config);
+    assert_active_on(&mut gateway, &session, "after the kill and a restart");
+    let seated = gateway.generation();
+    // Deliveries until one finds the member without work: that one seats
+    // the identity once more, without the threshold.
+    let mut delivered = Vec::new();
+    while gateway.generation() == seated {
+        assert!(
+            delivered.len() < 4,
+            "no delivery of {} seated the identity again, so the threshold is still on its \
+             seat; (model requests, end) of each delivery: {delivered:?}\n{}",
+            delivered.len(),
+            gateway.stderr_tail()
+        );
+        let from = log.lock().unwrap().requests.len();
+        let end = gateway.turn_end(&format!("AFTER-KILL turn {}", delivered.len()));
+        let asked = log.lock().unwrap().requests.len() - from;
+        delivered.push((asked, end["result"]["state"].clone()));
+    }
+    let reseated = gateway.generation();
+    assert_eq!(
+        reseated,
+        seated + 1,
+        "the removal seats the identity exactly once more; (model requests, end) of each \
+         delivery before it: {delivered:?}"
+    );
+    assert!(
+        delivered.iter().all(|(_, end)| end == &json!("completed")),
+        "every delivery after the start completes; (model requests, end) of each: {delivered:?}\n{}",
+        gateway.stderr_tail()
+    );
+    // The compaction the killed call asked for was carried out by this
+    // gateway: the killed one never received the summary.
+    assert_turn_saw_the_compacted_transcript(&log, at_restart, "AFTER-KILL turn 0");
+
+    let mut asked_per_turn = Vec::new();
+    for turn in 0..4 {
+        let from = log.lock().unwrap().requests.len();
+        gateway.turn(&format!("SETTLED turn {turn}"));
+        asked_per_turn.push(log.lock().unwrap().requests.len() - from);
+    }
+    assert_eq!(
+        (asked_per_turn, gateway.generation()),
+        (vec![1, 1, 1, 1], reseated),
+        "(the model requests of each of four turns after the removal: one each, so no \
+         compaction ran; the identity's generation: not seated again)"
+    );
+    assert_active_on(&mut gateway, &session, "after the removal");
+    gateway.shutdown_and_reap();
+
+    assert_eq!(
+        recorded_thresholds(&state),
+        Vec::<(String, u64)>::new(),
+        "(identity, threshold) of each record the metadata store lists after the removal"
+    );
 }

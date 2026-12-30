@@ -259,6 +259,9 @@ struct RuntimePreAdmissionEntry {
 /// data only; nothing of it is read back from a sentence.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TurnFirstApplyFailure {
+    /// The exact snapshot selected at apply can differ from the one
+    /// checked before admission. Keep only the rejected record category.
+    RestoreRejected(meerkat_core::service::SessionRestoreRecord),
     /// Provider authentication prevented the build, or the client build of
     /// the reconfiguration before the turn (with what the provider runtime
     /// added to the failure's kind).
@@ -278,6 +281,9 @@ impl TurnFirstApplyFailure {
     /// members. `None` for an apply that failed any other way.
     pub(crate) fn from_apply_error(error: &RpcError) -> Option<Self> {
         let data = error.data.as_ref()?;
+        if let Some(record) = SessionError::restore_rejection_record_from_data(data) {
+            return Some(Self::RestoreRejected(record));
+        }
         if let Some(failure) = SessionError::detailed_provider_auth_failure_from_data(data) {
             return Some(Self::ProviderAuth(failure));
         }
@@ -295,6 +301,7 @@ impl TurnFirstApplyFailure {
     /// The session error a session build answers this failure with.
     fn into_session_error(self) -> SessionError {
         match self {
+            Self::RestoreRejected(record) => SessionError::restore_rejected(record),
             Self::ProviderAuth(failure) => {
                 SessionError::provider_auth_failure_with_detail(failure.failure, failure.detail)
             }
@@ -372,9 +379,96 @@ fn push_session_event_sink(
     }
 }
 
+/// What a runtime-backed turn answers the request that waited on it: the
+/// run result, and the skills the session's build left out when the turn
+/// that applied the request's input was the first one after that build.
+///
+/// The list is not part of the run result and is stored nowhere. The build
+/// reports each skill with a `skill_resolution_failed` event; a request
+/// that took its turn's events has them there, and the handler writes the
+/// list only for a request that did not.
+pub(crate) struct RuntimeTurnAnswer {
+    pub(crate) result: RunResult,
+    pub(crate) skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
+}
+
+impl RuntimeTurnAnswer {
+    /// The answer on the wire: the run result with its session ref, and the
+    /// list beside it when `session_events` is false. With nothing left
+    /// out, or for a request that took its events, it is the run result's
+    /// own JSON.
+    pub(crate) fn into_wire(
+        self,
+        realm_id: Option<meerkat_core::connection::RealmId>,
+        session_events: bool,
+    ) -> meerkat_contracts::WireRunAnswer {
+        let mut result: meerkat_contracts::WireRunResult = self.result.into();
+        result.session_ref =
+            realm_id.map(|realm| meerkat_contracts::format_session_ref(&realm, &result.session_id));
+        let skill_resolution_failures = if session_events {
+            Vec::new()
+        } else {
+            self.skill_resolution_failures
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        };
+        meerkat_contracts::WireRunAnswer::new(result, skill_resolution_failures)
+    }
+}
+
 /// Per session, the signal to the `keep_alive` create waiting for that
 /// session's first build (see [`SessionRuntime::first_build_wait`]).
 type FirstBuildWaiters = Arc<StdMutex<HashMap<SessionId, tokio::sync::oneshot::Sender<()>>>>;
+
+/// Per session, how many holds stand on the capacity of a session that is
+/// staged again after its first turn (see [`StagedTakeoverHold`]).
+type StagedTakeoverHolds = Arc<StdMutex<HashMap<SessionId, usize>>>;
+
+/// A hold on the capacity of a session that is staged again after a first
+/// turn that did not build it. While one stands, a request that waited for
+/// that turn's build does not take the session over
+/// ([`SessionRuntime::first_turn_still_building`]). Two holders:
+///
+/// - an admitted input, from before its completion is waited for until the
+///   cleanup its admitting request runs after it has returned. That cleanup
+///   retires the runtime of a turn whose build failed, with every input
+///   queued on it;
+/// - a `session/create` that runs the session's first turn itself, until it
+///   has answered. Refused before a build, it leaves no session.
+pub(crate) struct StagedTakeoverHold {
+    holds: StagedTakeoverHolds,
+    session_id: SessionId,
+}
+
+impl StagedTakeoverHold {
+    fn new(holds: &StagedTakeoverHolds, session_id: &SessionId) -> Self {
+        *holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(session_id.clone())
+            .or_insert(0) += 1;
+        Self {
+            holds: Arc::clone(holds),
+            session_id: session_id.clone(),
+        }
+    }
+}
+
+impl Drop for StagedTakeoverHold {
+    fn drop(&mut self) {
+        let mut holds = self
+            .holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = holds.get_mut(&self.session_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                holds.remove(&self.session_id);
+            }
+        }
+    }
+}
 
 /// A test's hold on one turn's input admission: the sender reports that the
 /// turn reached its admission, the receiver lets the admission go on.
@@ -667,7 +761,13 @@ struct PendingPromotionPreTurnHook {
 
 /// Test-only: holds a staged session's runtime-routed first turn after its
 /// input was admitted and before the staged promotion builds the session
-/// (see [`SessionRuntime::pause_first_turns_before_promotion`]).
+/// (see [`SessionRuntime::pause_first_turns_before_promotion`]), a
+/// request that waits for such a turn's build, before it asks again (see
+/// [`SessionRuntime::pause_waits_for_first_turn_build`]), a create whose
+/// first turn was refused for its level, before it removes its session
+/// (see [`SessionRuntime::pause_refused_creates_before_removal`]), or the
+/// cleanup after an admitted input's completion, before it starts (see
+/// [`SessionRuntime::pause_next_completion_cleanup`]).
 #[cfg(test)]
 pub(crate) struct PrePromotionPause {
     slot: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
@@ -676,7 +776,8 @@ pub(crate) struct PrePromotionPause {
 
 #[cfg(test)]
 impl PrePromotionPause {
-    /// Resolves once a first turn waits at the pause.
+    /// Resolves once a turn, a request, a create or a cleanup waits at the
+    /// pause.
     pub(crate) async fn reached(&self) {
         loop {
             // A `notify_waiters` after this future exists wakes it, polled
@@ -693,7 +794,8 @@ impl PrePromotionPause {
         }
     }
 
-    /// Lets the waiting turn go on; later turns pass without a pause.
+    /// Lets what waits at the pause go on; whatever comes later passes
+    /// without a pause.
     pub(crate) fn release(&self) {
         *self
             .slot
@@ -1257,6 +1359,13 @@ impl SessionService for RpcMobSessionService {
         id: &meerkat_core::SessionId,
     ) -> Result<Option<meerkat_core::NoActionRecord>, meerkat_core::service::SessionError> {
         self.service.read_no_action_record(id).await
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError> {
+        self.service.read_mob_member_binding(id).await
     }
 
     async fn read_tool_application_observations(
@@ -2970,6 +3079,13 @@ pub(crate) fn runtime_driver_error_to_rpc(err: RuntimeDriverError) -> RpcError {
             },
         };
     }
+    if let Some(busy) = meerkat::surface::build_release_busy_error(&err) {
+        return RpcError {
+            code: busy.code.jsonrpc_code(),
+            message: busy.message.into_owned(),
+            data: busy.details,
+        };
+    }
     // A teardown that outlived its bounded wait is still running: answer the
     // retryable busy class with its typed data, not an internal error.
     if let Some(in_progress) = err.teardown_in_progress_session_error() {
@@ -3444,10 +3560,29 @@ pub struct SessionRuntime {
     /// The `keep_alive` create waiting for each staged session's first
     /// build, while that create waits (see [`FirstBuildWait`]).
     first_build_waiters: FirstBuildWaiters,
+    /// The holds that stand on sessions staged again after a first turn, by
+    /// session (see [`StagedTakeoverHold`]).
+    staged_takeover_holds: StagedTakeoverHolds,
     runtime_registration_locks: Arc<StdMutex<HashMap<SessionId, Weak<Mutex<()>>>>>,
     runtime_actor_witness_slots:
         Arc<StdRwLock<HashMap<SessionId, meerkat::LiveSessionActorWitnessSlot>>>,
     runtime_publication_handles: Arc<StdRwLock<HashMap<SessionId, RpcPublicationAttachment>>>,
+    /// Replaces the bound and the interval of a request's wait for a first
+    /// turn's build ([`Self::first_turn_build_wait`]).
+    #[cfg(test)]
+    first_turn_build_wait_for_testing: StdMutex<Option<(std::time::Duration, std::time::Duration)>>,
+    /// Holds a request that waits for a first turn's build before it asks
+    /// again.
+    #[cfg(test)]
+    first_turn_build_wait_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
+    /// Holds a create whose first turn was refused for its level before it
+    /// removes its session.
+    #[cfg(test)]
+    refused_create_removal_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
+    /// Holds the next cleanup after an admitted input's completion before
+    /// it starts.
+    #[cfg(test)]
+    completion_cleanup_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
     #[cfg(test)]
     pending_promotion_pre_turn_hook: Arc<StdMutex<Option<Arc<PendingPromotionPreTurnHook>>>>,
     #[cfg(test)]
@@ -3898,21 +4033,24 @@ impl meerkat::RuntimeDeliveryHost for SessionRuntimeDeliveryHost {
         let base: Arc<dyn meerkat::JobDeliverySink> = Arc::new(SessionRuntimeJobDeliverySink {
             runtime: Arc::clone(&runtime),
         });
-        let sink: Arc<dyn meerkat::JobDeliverySink> = match runtime
-            .runtime_adapter
-            .ops_lifecycle_registry(session_id)
-            .await
-        {
-            Some(operations) => Arc::new(meerkat::JobAwaitDeliverySink::new(
-                meerkat::JobAwaitCoordinator::new(
-                    self.realm_id.clone(),
-                    runtime.detached_job_service(),
-                    operations,
-                ),
-                base,
-            )),
-            None => base,
-        };
+        let machine: Arc<MeerkatMachine> = Arc::clone(&runtime.runtime_adapter);
+        let sink: Arc<dyn meerkat::JobDeliverySink> =
+            match machine.ops_lifecycle_registry(session_id).await {
+                // The registry is the one of the session's registration at this
+                // moment. A registration can leave the session before the
+                // delivery is applied, so the sink asks the runtime again when
+                // it meets a registry that is no longer the session's.
+                Some(operations) => Arc::new(meerkat::JobAwaitDeliverySink::with_registration_now(
+                    meerkat::JobAwaitCoordinator::new(
+                        self.realm_id.clone(),
+                        runtime.detached_job_service(),
+                        operations,
+                    ),
+                    machine,
+                    base,
+                )),
+                None => base,
+            };
         Some(match serving {
             meerkat_runtime::SessionServing::HeldHere => meerkat::DeliveryRoute::ServedHere(sink),
             meerkat_runtime::SessionServing::NotHeldInThisProcess => {
@@ -4108,11 +4246,12 @@ impl meerkat::JobDeliverySink for SessionRuntimeJobDeliverySink {
     }
 }
 
-fn session_metadata_marks_mob_member(session: &Session) -> bool {
-    session
-        .session_metadata()
+fn session_metadata_marks_mob_member(session: &Session) -> Result<bool, RpcError> {
+    Ok(session
+        .restored_metadata()
+        .map_err(session_error_to_rpc)?
         .and_then(|metadata| metadata.peer_meta)
-        .is_some_and(|peer_meta| peer_meta.labels.contains_key("mob_id"))
+        .is_some_and(|peer_meta| peer_meta.labels.contains_key("mob_id")))
 }
 
 /// Construct the wire replay envelope from the durable stored-event identity.
@@ -4369,11 +4508,14 @@ impl SessionRuntime {
             .load_persisted_session_tolerating_tail(session_id)
             .await?
             .ok_or_else(|| Self::session_not_found_rpc(session_id))?;
-        let metadata = session.session_metadata().ok_or_else(|| RpcError {
-            code: error::INTERNAL_ERROR,
-            message: format!("session {session_id} is missing session metadata"),
-            data: None,
-        })?;
+        let metadata = session
+            .restored_metadata()
+            .map_err(session_error_to_rpc)?
+            .ok_or_else(|| RpcError {
+                code: error::INTERNAL_ERROR,
+                message: format!("session {session_id} is missing session metadata"),
+                data: None,
+            })?;
         Ok(metadata.keep_alive)
     }
 
@@ -4591,9 +4733,9 @@ impl SessionRuntime {
         } else {
             None
         };
-        let help_session = self.refuse_cold_help_session(session_id).await;
+        let resume = self.validate_cold_resume(session_id).await;
         self.refuse_admission_after_shutdown(session_id)?;
-        help_session?;
+        resume?;
         Ok(rematerialization_hosting)
     }
 
@@ -4737,10 +4879,19 @@ impl SessionRuntime {
             turn_session_event_routes: TurnSessionEventRoutes::default(),
             session_event_holders: StdRwLock::new(HashMap::new()),
             first_build_waiters: FirstBuildWaiters::default(),
+            staged_takeover_holds: StagedTakeoverHolds::default(),
             runtime_registration_locks: Arc::new(StdMutex::new(HashMap::new())),
             commissioned_config_store: None,
             runtime_actor_witness_slots: Arc::new(StdRwLock::new(HashMap::new())),
             runtime_publication_handles: Arc::new(StdRwLock::new(HashMap::new())),
+            #[cfg(test)]
+            first_turn_build_wait_for_testing: StdMutex::new(None),
+            #[cfg(test)]
+            first_turn_build_wait_hook: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            refused_create_removal_hook: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            completion_cleanup_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pending_promotion_pre_turn_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -4967,10 +5118,19 @@ impl SessionRuntime {
             turn_session_event_routes: TurnSessionEventRoutes::default(),
             session_event_holders: StdRwLock::new(HashMap::new()),
             first_build_waiters: FirstBuildWaiters::default(),
+            staged_takeover_holds: StagedTakeoverHolds::default(),
             runtime_registration_locks: Arc::new(StdMutex::new(HashMap::new())),
             commissioned_config_store: None,
             runtime_actor_witness_slots: Arc::new(StdRwLock::new(HashMap::new())),
             runtime_publication_handles: Arc::new(StdRwLock::new(HashMap::new())),
+            #[cfg(test)]
+            first_turn_build_wait_for_testing: StdMutex::new(None),
+            #[cfg(test)]
+            first_turn_build_wait_hook: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            refused_create_removal_hook: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            completion_cleanup_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pending_promotion_pre_turn_hook: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -5310,6 +5470,119 @@ impl SessionRuntime {
         }
     }
 
+    /// How long a request that needs the capacity of a session created with
+    /// a deferred first turn waits while another request's first turn is
+    /// building that session, before it is answered that the session is busy
+    /// (`SESSION_BUSY`, retryable).
+    const FIRST_TURN_BUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// How often such a request asks again. It asks at an interval and waits
+    /// on no signal: a build that fails stages the session again and gives
+    /// its capacity back from the promotion's own task, and the request that
+    /// sent the turn then retires the turn's runtime in its cleanup; nothing
+    /// signals the end of those steps. The one signal there is
+    /// ([`Self::materialized_session_callback`]) reports a successful build,
+    /// to one waiter.
+    const FIRST_TURN_BUILD_RECHECK: std::time::Duration = std::time::Duration::from_millis(20);
+
+    /// The bound and the interval of [`Self::lock_registration_after_first_turn_build`].
+    fn first_turn_build_wait(&self) -> (std::time::Duration, std::time::Duration) {
+        #[cfg(test)]
+        if let Some(wait) = *self
+            .first_turn_build_wait_for_testing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return wait;
+        }
+        (Self::FIRST_TURN_BUILD_WAIT, Self::FIRST_TURN_BUILD_RECHECK)
+    }
+
+    /// Take the registration lock of `session_id` for a request that reserves
+    /// the session's capacity under it, once no first turn is building the
+    /// session.
+    ///
+    /// A session created with a deferred first turn is staged with its
+    /// capacity. The first request that needs the capacity takes it, and its
+    /// turn builds the session. Until that build has made the session live
+    /// the session service does not know the session, so a second request
+    /// that reserved in that time was answered that the session does not
+    /// exist. Such a request waits here instead, and is then admitted as one
+    /// sent later is: behind the first turn once the session is built, or as
+    /// the session's first turn when the build failed.
+    ///
+    /// The lock is given back while the request waits. The request that sent
+    /// the first turn takes it for the cleanup after that turn
+    /// ([`Self::cleanup_runtime_after_completion_outcome`]), which retires
+    /// the runtime of a turn whose build failed, with every input queued on
+    /// it; a request that has waited therefore takes the session over only
+    /// after that cleanup ([`StagedTakeoverHold`]).
+    ///
+    /// A wait that outlasts [`Self::FIRST_TURN_BUILD_WAIT`] is answered the
+    /// typed, retryable `SESSION_BUSY`.
+    async fn lock_registration_after_first_turn_build<'a>(
+        &self,
+        registration_lock: &'a RuntimeRegistrationLockLease,
+        session_id: &SessionId,
+    ) -> Result<tokio::sync::MutexGuard<'a, ()>, RpcError> {
+        let (bound, recheck) = self.first_turn_build_wait();
+        let deadline = tokio::time::Instant::now() + bound;
+        let mut waited = false;
+        loop {
+            let guard = registration_lock.mutex().lock().await;
+            if !self.first_turn_still_building(session_id, waited).await {
+                return Ok(guard);
+            }
+            drop(guard);
+            waited = true;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(RpcError {
+                    code: error::SESSION_BUSY,
+                    message: format!("session {session_id} is already being materialized"),
+                    data: None,
+                });
+            }
+            #[cfg(test)]
+            Self::wait_pending_promotion_pre_turn_hook(&self.first_turn_build_wait_hook).await;
+            tokio::time::sleep(recheck.min(deadline - now)).await;
+            // A shutdown may have begun during the wait.
+            self.refuse_admission_after_shutdown(session_id)?;
+        }
+    }
+
+    /// Whether a request that reserves the capacity of `session_id` waits
+    /// for a first turn: the session is staged and its capacity is with a
+    /// turn that has not built it yet or, for a request that has `waited`
+    /// already, the session is staged again and a hold still stands on it
+    /// ([`StagedTakeoverHold`]). Asked under the session's registration
+    /// lock.
+    async fn first_turn_still_building(&self, session_id: &SessionId, waited: bool) -> bool {
+        if !self.staged_sessions.contains(session_id).await {
+            return false;
+        }
+        if self.has_staged_capacity_admission(session_id) {
+            // The session holds its capacity: no turn has taken it, or the
+            // turn that had has given it back.
+            return waited
+                && self
+                    .staged_takeover_holds
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_key(session_id);
+        }
+        // A first turn has the capacity. The session is built once the
+        // session service takes a turn for it. The admission asked for here
+        // is given back at once: the caller reserves its own under the same
+        // hold of the lock.
+        matches!(
+            self.service
+                .reserve_runtime_turn_admission(session_id)
+                .await,
+            Err(SessionError::NotFound { .. })
+        )
+    }
+
     async fn reserve_active_turn(
         &self,
         session_id: &SessionId,
@@ -5453,6 +5726,32 @@ impl SessionRuntime {
             session_id: session_id.clone(),
             built,
         }
+    }
+
+    /// Hold `session_id` for the `session/create` that runs its first turn,
+    /// for as long as the returned guard lasts. A create whose first turn is
+    /// refused before a build leaves no session; until the create has
+    /// answered, a request that waited for that turn's build does not take
+    /// the staged-again session over ([`StagedTakeoverHold`]).
+    pub(crate) fn hold_staged_session_for_create(
+        &self,
+        session_id: &SessionId,
+    ) -> StagedTakeoverHold {
+        StagedTakeoverHold::new(&self.staged_takeover_holds, session_id)
+    }
+
+    /// The skills the build of `session_id` left out, for an answer written
+    /// when the build is done and not for a turn: the `keep_alive` create's.
+    /// An answer that names a skill settles what the build owes, so no
+    /// turn's answer names it again. Call it only for an answer that writes
+    /// the list.
+    pub(crate) async fn settle_build_skill_resolution_failures(
+        &self,
+        session_id: &SessionId,
+    ) -> Vec<meerkat_core::SkillResolutionFailure> {
+        self.service
+            .settle_build_skill_resolution_failures(session_id)
+            .await
     }
 
     /// The connections the turn applying `input_ids` writes its
@@ -5668,7 +5967,8 @@ impl SessionRuntime {
     ) -> Option<meerkat_core::service::DetailedProviderAuthFailure> {
         match self.take_turn_first_apply_failure(session_id, input_id)? {
             TurnFirstApplyFailure::ProviderAuth(failure) => Some(failure),
-            TurnFirstApplyFailure::AccountModel { .. } => None,
+            TurnFirstApplyFailure::AccountModel { .. }
+            | TurnFirstApplyFailure::RestoreRejected(_) => None,
         }
     }
 
@@ -5682,8 +5982,8 @@ impl SessionRuntime {
 
     /// The answer of a turn request whose runtime completion is `outcome`.
     ///
-    /// A turn whose session build was refused for provider authentication,
-    /// or because the account behind its route does not serve its model,
+    /// A turn whose session build failed to restore settings, authenticate
+    /// with its provider, or select a model served by its account
     /// answers what a session build answers, from the typed failure its
     /// executor recorded, when three typed facts hold. The request ADMITTED
     /// the input: `admitted_input_id` is the input this request's own accept
@@ -6167,8 +6467,14 @@ impl SessionRuntime {
     > {
         let runtime = Arc::clone(self);
         let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+        // Held from before the input can complete until the cleanup below
+        // has run: a request that waits for a first turn's build takes the
+        // session over only then (see `first_turn_still_building`).
+        let takeover_hold = StagedTakeoverHold::new(&self.staged_takeover_holds, &session_id);
         tokio::spawn(async move {
             let completion = handle.try_wait_with_cleanup_observation().await;
+            #[cfg(test)]
+            runtime.wait_completion_cleanup_hook().await;
             match completion {
                 Ok((release, cleanup_observation)) => {
                     let cleanup_result = runtime
@@ -6182,6 +6488,9 @@ impl SessionRuntime {
                                     &input_id,
                                 );
                             }
+                            // The cleanup is done before the request is
+                            // answered, here and in the arms below.
+                            drop(takeover_hold);
                             // The result payload is released (or its
                             // disclosure refused) only after cleanup.
                             let _ = outcome_tx.send(release.release().await);
@@ -6199,6 +6508,7 @@ impl SessionRuntime {
                                 error = %cleanup_failure.error,
                                 "runtime completion outcome withheld because required cleanup failed"
                             );
+                            drop(takeover_hold);
                             let _ = outcome_tx.send(Err(cleanup_failure.error));
                         }
                     }
@@ -6217,6 +6527,7 @@ impl SessionRuntime {
                         error = %error,
                         "runtime completion waiter failed before RPC completion cleanup"
                     );
+                    drop(takeover_hold);
                     let _ = outcome_tx.send(Err(error));
                 }
             }
@@ -6650,14 +6961,19 @@ impl SessionRuntime {
     /// a party. The binding is the server's, not a connection's: every
     /// request this server answers reads as that party, so a host binds a
     /// service only on a server whose every caller is that one party.
+    /// This binding never admits register inputs. A host using
+    /// `serve_tcp_connection_with_register` supplies a separate resolver
+    /// for that connection, which replaces this binding for reads too.
     /// A binding for a mob member is for the seat the service is bound in
     /// and does not outlive it: each read judges that seat against the
     /// seat the host answers now, and once the host has moved the member
     /// or seats it nowhere the server reads as a party with no part until
     /// the host binds the member's present seat. Nothing is bound unless a
     /// host calls this, and a server with none answers
-    /// `workgraph/register/read` with the typed refusal `actor_required`
-    /// and reads nothing.
+    /// `workgraph/register/read` and `workgraph/register/cite` with `actor_required`
+    /// and reads nothing. Citation also requires a host principal and an
+    /// explicit `WorkRegisterService::with_instruction_reader`. Each call
+    /// opens a new read from the source owner.
     pub fn set_work_register_service(&self, service: Option<meerkat::WorkRegisterService>) {
         *self
             .work_register_service
@@ -6667,7 +6983,7 @@ impl SessionRuntime {
 
     /// The responsibility register service the host bound
     /// ([`Self::set_work_register_service`]), if it bound one. Read by the
-    /// `workgraph/register/read` handler only: the bound service also makes
+    /// register read handlers only: the bound service also makes
     /// inputs, so it is handed to nobody else.
     pub(crate) fn work_register_service(&self) -> Option<meerkat::WorkRegisterService> {
         self.work_register_service
@@ -7401,6 +7717,9 @@ impl SessionRuntime {
                     data: None,
                 }
             }
+            RecoveryError::Recovery(SurfaceSessionRecoveryError::RestoreRejected(record)) => {
+                session_error_to_rpc(SessionError::restore_rejected(record))
+            }
             RecoveryError::Recovery(other) => RpcError {
                 code: error::INTERNAL_ERROR,
                 message: other.to_string(),
@@ -7470,14 +7789,16 @@ impl SessionRuntime {
         })
     }
 
-    /// Refuse an input that would rebuild a help session from storage, before
-    /// the input is admitted: a session that is neither live nor staged is
-    /// rebuilt from its stored state.
-    async fn refuse_cold_help_session(&self, session_id: &SessionId) -> Result<(), RpcError> {
-        match self.stored_session_not_live_here(session_id).await? {
-            Some(session) => Self::refuse_help_session_rebuild(&session),
-            None => Ok(()),
+    /// A cold input will rebuild the stored session. Check it before
+    /// admitting the input, then check the exact snapshot again at rebuild.
+    async fn validate_cold_resume(&self, session_id: &SessionId) -> Result<(), RpcError> {
+        if let Some(session) = self.stored_session_not_live_here(session_id).await? {
+            Self::refuse_help_session_rebuild(&session)?;
+            session
+                .validate_for_resume()
+                .map_err(session_error_to_rpc)?;
         }
+        Ok(())
     }
 
     /// The stored record of a session this runtime would rebuild from
@@ -8231,13 +8552,16 @@ impl SessionRuntime {
                         message: format!("session not found: {session_id}"),
                         data: None,
                     })?;
-                let metadata = session.session_metadata().ok_or_else(|| RpcError {
-                    code: error::INTERNAL_ERROR,
-                    message: format!(
-                        "session {session_id} is missing durable llm identity metadata"
-                    ),
-                    data: None,
-                })?;
+                let metadata = session
+                    .restored_metadata()
+                    .map_err(session_error_to_rpc)?
+                    .ok_or_else(|| RpcError {
+                        code: error::INTERNAL_ERROR,
+                        message: format!(
+                            "session {session_id} is missing durable llm identity metadata"
+                        ),
+                        data: None,
+                    })?;
                 Ok(metadata.llm_identity())
             }
             Err(err) => Err(session_error_to_rpc(err)),
@@ -8364,7 +8688,7 @@ impl SessionRuntime {
         }
         // A session whose task ended with the host's runtime it ran on is
         // not live, and the live read asks the lost actor and fails: that is
-        // asked first, without the actor, as `refuse_cold_help_session`
+        // asked first, without the actor, as `validate_cold_resume`
         // asks it. Any other failure of the live read is the caller's
         // answer: a session whose liveness cannot be read is not judged as
         // one that is not live.
@@ -10598,6 +10922,7 @@ impl SessionRuntime {
             session_events,
         )
         .await
+        .map(|answer| answer.result)
     }
 
     /// [`Self::start_turn_via_runtime_with_request_context`] for a request
@@ -10606,6 +10931,10 @@ impl SessionRuntime {
     /// `session_events` is false), and once the input is admitted the
     /// connection takes the session's route when no open connection holds it
     /// (see `Self::turn_session_event_sinks`).
+    ///
+    /// The answer also carries the skills the session's build left out, when
+    /// the turn that applied this request's input was the first one after
+    /// that build.
     #[allow(clippy::too_many_arguments, unused_variables)]
     pub(crate) async fn start_turn_via_runtime_on_connection(
         self: &Arc<Self>,
@@ -10620,7 +10949,7 @@ impl SessionRuntime {
         request_context: Option<RequestContext>,
         connection: Option<crate::router::NotificationSink>,
         session_events: bool,
-    ) -> Result<RunResult, RpcError> {
+    ) -> Result<RuntimeTurnAnswer, RpcError> {
         use meerkat_runtime::accept::AcceptOutcome;
         use meerkat_runtime::input::{Input, PromptInput};
         #[allow(unused_mut)]
@@ -10712,12 +11041,18 @@ impl SessionRuntime {
         };
         // A help session continues only on its live session: refuse to
         // rebuild it from storage before the turn is admitted.
-        let help_session = self.refuse_cold_help_session(session_id).await;
+        let resume = self.validate_cold_resume(session_id).await;
         self.refuse_admission_after_shutdown(session_id)?;
-        help_session?;
+        resume?;
 
         let runtime_registration_lock = self.runtime_registration_lock(session_id);
-        let runtime_registration_guard = runtime_registration_lock.mutex().lock().await;
+        // A turn start reserves the session's capacity under this lock. While
+        // the first turn of a session created with a deferred first turn is
+        // still building it, the lock is taken only once that build has
+        // ended.
+        let runtime_registration_guard = self
+            .lock_registration_after_first_turn_build(&runtime_registration_lock, session_id)
+            .await?;
         // AN ADMISSION RESTRICTION, NOT THE DESIGN. A level is judged before
         // admission and again when the turn starts. A level refused at a
         // turn's start ends that turn alone while the session is live, but
@@ -11197,7 +11532,20 @@ impl SessionRuntime {
                     .await);
             }
         };
-        self.turn_completion_to_rpc_result(outcome, session_id, admitted_input_id.as_ref())
+        let result =
+            self.turn_completion_to_rpc_result(outcome, session_id, admitted_input_id.as_ref())?;
+        // Read by the input this request waited on, so that every request
+        // the first turn after the build applied reads the build's report
+        // and a request a later turn applied reads none, whichever answer
+        // is written first.
+        let skill_resolution_failures = self
+            .service
+            .build_skill_resolution_failures_for_input(session_id, &waited_input_id)
+            .await;
+        Ok(RuntimeTurnAnswer {
+            result,
+            skill_resolution_failures,
+        })
     }
 
     /// Admit a canonical external event through the runtime-backed path.
@@ -11312,9 +11660,9 @@ impl SessionRuntime {
         } else {
             None
         };
-        let help_session = self.refuse_cold_help_session(session_id).await;
+        let resume = self.validate_cold_resume(session_id).await;
         self.refuse_admission_after_shutdown(session_id)?;
-        help_session?;
+        resume?;
         if let Err(primary) = self.ensure_runtime_executor(session_id).await {
             return Err(self
                 .unregister_new_runtime_registration_after_rpc_error(
@@ -12246,6 +12594,9 @@ impl SessionRuntime {
         // A help session continues only on its live session: refuse the
         // rebuild before the turn is admitted or any tool is composed.
         Self::refuse_help_session_rebuild(&stored_session)?;
+        stored_session
+            .validate_for_resume()
+            .map_err(session_error_to_rpc)?;
         let recovery_overrides =
             self.recovery_overrides_from_turn(overrides.as_ref(), keep_alive)?;
         let active_turn = match pre_admission.as_mut() {
@@ -12256,7 +12607,8 @@ impl SessionRuntime {
         };
         #[cfg(feature = "mcp")]
         let mcp_attachment_intents = stored_session
-            .build_state()
+            .restored_build_state()
+            .map_err(session_error_to_rpc)?
             .map(|state| state.mcp_attachment_intents)
             .unwrap_or_default();
         #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
@@ -12549,10 +12901,12 @@ impl SessionRuntime {
                     runtime
                         .reject_archived_persisted_session_without_live(&id)
                         .await?;
-                    runtime
+                    let stored = runtime
                         .load_persisted_session(&id)
                         .await?
-                        .ok_or_else(|| Self::session_not_found_rpc(&id))?
+                        .ok_or_else(|| Self::session_not_found_rpc(&id))?;
+                    stored.validate_for_resume().map_err(session_error_to_rpc)?;
+                    stored
                 } else {
                     seed
                 };
@@ -12743,7 +13097,8 @@ impl SessionRuntime {
             let (event_tx, _) = mpsc::channel(1);
             let build = AgentBuildConfig::from_create_session_request(&request, event_tx);
             let intents = session
-                .build_state()
+                .restored_build_state()
+                .map_err(session_error_to_rpc)?
                 .map(|state| state.mcp_attachment_intents)
                 .unwrap_or_default();
             let build = self
@@ -14084,7 +14439,7 @@ impl SessionRuntime {
         }
 
         if let Some(session) = self.load_persisted_session(session_id).await? {
-            if session_metadata_marks_mob_member(&session) {
+            if session_metadata_marks_mob_member(&session)? {
                 #[cfg(feature = "mob")]
                 if let Some(mob_state) = self.mob_state() {
                     let owns_mob_session = mob_state.owns_live_bridge_session(session_id).await
@@ -14397,29 +14752,24 @@ impl SessionRuntime {
             }
         }
 
-        // Use `list()` instead of `read()` to avoid blocking on a
-        // `ReadSnapshot` command while a turn is in progress. `list()`
-        // reads state from non-blocking watch receivers.
-        let summaries = self
+        // The session's own summary, not `read()` and not a listing: one
+        // entry of the catalog, read without waiting for a running turn,
+        // and without reading (or, over a host store, waiting for) any
+        // other session.
+        let summary = self
             .service
-            .list(Default::default())
+            .session_summary(session_id)
             .await
             .map_err(session_error_to_rpc)?;
-        for summary in summaries {
-            if summary.session_id == *session_id {
-                return Ok(Some(SessionInfo {
-                    session_id: summary.session_id,
-                    state: if summary.is_active {
-                        SessionState::Running
-                    } else {
-                        SessionState::Idle
-                    },
-                    labels: summary.labels,
-                }));
-            }
-        }
-
-        Ok(None)
+        Ok(summary.map(|summary| SessionInfo {
+            session_id: summary.session_id,
+            state: if summary.is_active {
+                SessionState::Running
+            } else {
+                SessionState::Idle
+            },
+            labels: summary.labels,
+        }))
     }
 
     pub async fn pending_session_exists(&self, session_id: &SessionId) -> bool {
@@ -14824,9 +15174,13 @@ impl SessionRuntime {
     /// Read a session as a canonical wire info object, checking pending and materialized.
     ///
     /// Returns `Ok(None)` only when the session genuinely does not exist. A
-    /// store-layer failure on `list()` or `read()` is surfaced as a typed
-    /// `RpcError` rather than collapsed to `Ok(None)`: collapsing would launder
-    /// a control-plane fault into a "session not found" at the wire boundary.
+    /// store-layer failure of the session's summary or of `read()` is
+    /// surfaced as a typed `RpcError` rather than collapsed to `Ok(None)`:
+    /// collapsing would launder a control-plane fault into a "session not
+    /// found" at the wire boundary.
+    ///
+    /// It asks for this session alone: its summary is the session's own
+    /// entry of the catalog, not a listing of every session.
     pub async fn read_session_rich(
         &self,
         session_id: &SessionId,
@@ -14854,63 +15208,61 @@ impl SessionRuntime {
             return Ok(Some(wire));
         }
 
-        // Try list() first — non-blocking (uses watch receivers).
-        let summaries = self
+        // The session's own summary first: one entry of the catalog, read
+        // without waiting for a running turn and without reading any other
+        // session.
+        let summary = self
             .service
-            .list(Default::default())
+            .session_summary(session_id)
             .await
             .map_err(session_error_to_rpc)?;
-        for summary in summaries {
-            if summary.session_id == *session_id {
-                if !summary.is_active {
-                    // Idle session: safe to call read() without blocking,
-                    // which provides last_assistant_text.
-                    match self.service.read(session_id).await {
-                        Ok(view) => {
-                            let mut info = view.state.into();
-                            self.attach_resolved_capabilities_to_wire_info(&mut info)
-                                .await?;
-                            return Ok(Some(info));
-                        }
-                        // The session was archived between list() and read():
-                        // fall through to build from the summary below.
-                        Err(SessionError::NotFound { .. }) => {}
-                        // Any other store failure is a genuine control-plane
-                        // fault and must not be laundered into a summary-only
-                        // success or a not-found.
-                        Err(other) => return Err(session_error_to_rpc(other)),
-                    }
+        if let Some(summary) = summary {
+            // The session's full read, in a run as at rest: it provides
+            // last_assistant_text, which the summary does not carry.
+            match self.service.read(session_id).await {
+                Ok(view) => {
+                    let mut info = view.state.into();
+                    self.attach_resolved_capabilities_to_wire_info(&mut info)
+                        .await?;
+                    return Ok(Some(info));
                 }
-                // Active session: return summary without last_assistant_text
-                // to avoid blocking the caller during a running turn.
-                let wire: meerkat_contracts::WireSessionSummary = summary.into();
-                let llm_identity = self
-                    .service
-                    .live_session_llm_identity(session_id)
-                    .await
-                    .map_err(session_error_to_rpc)?;
-                let mut info = meerkat_contracts::WireSessionInfo {
-                    session_id: wire.session_id,
-                    session_ref: None,
-                    created_at: wire.created_at,
-                    updated_at: wire.updated_at,
-                    message_count: wire.message_count,
-                    is_active: wire.is_active,
-                    model: llm_identity.model,
-                    provider: llm_identity.provider.as_str().to_string(),
-                    last_assistant_text: None,
-                    resolved_capabilities: None,
-                    labels: wire.labels,
-                };
-                self.attach_resolved_capabilities_to_wire_info(&mut info)
-                    .await?;
-                return Ok(Some(info));
+                // The session was archived between the summary and
+                // read(): fall through to build from the summary below.
+                Err(SessionError::NotFound { .. }) => {}
+                // Any other store failure is a genuine control-plane
+                // fault and must not be laundered into a summary-only
+                // success or a not-found.
+                Err(other) => return Err(session_error_to_rpc(other)),
             }
+            // The summary alone, without last_assistant_text.
+            let wire: meerkat_contracts::WireSessionSummary = summary.into();
+            let llm_identity = self
+                .service
+                .live_session_llm_identity(session_id)
+                .await
+                .map_err(session_error_to_rpc)?;
+            let mut info = meerkat_contracts::WireSessionInfo {
+                session_id: wire.session_id,
+                session_ref: None,
+                created_at: wire.created_at,
+                updated_at: wire.updated_at,
+                message_count: wire.message_count,
+                is_active: wire.is_active,
+                model: llm_identity.model,
+                provider: llm_identity.provider.as_str().to_string(),
+                last_assistant_text: None,
+                resolved_capabilities: None,
+                labels: wire.labels,
+            };
+            self.attach_resolved_capabilities_to_wire_info(&mut info)
+                .await?;
+            return Ok(Some(info));
         }
 
-        // Fallback: try read() for archived/persisted sessions not in the live
-        // list. A genuine not-found is reported as Ok(None); any other store
-        // failure is surfaced as a typed error.
+        // Fallback: try read() for a session the summary leaves out (an
+        // archived one, or one whose runtime retired or was destroyed). A
+        // genuine not-found is reported as Ok(None); any other store failure
+        // is surfaced as a typed error.
         match self.service.read(session_id).await {
             Ok(view) => {
                 let mut info = view.state.into();
@@ -15930,6 +16282,94 @@ impl SessionRuntime {
             slot: Arc::clone(&self.runtime_routed_pre_promotion_hook),
             hook,
         }
+    }
+
+    /// Replaces the bound and the interval of a request's wait for a first
+    /// turn's build ([`Self::FIRST_TURN_BUILD_WAIT`],
+    /// [`Self::FIRST_TURN_BUILD_RECHECK`]).
+    #[cfg(test)]
+    pub(crate) fn set_first_turn_build_wait_for_testing(
+        &self,
+        bound: std::time::Duration,
+        recheck: std::time::Duration,
+    ) {
+        *self
+            .first_turn_build_wait_for_testing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((bound, recheck));
+    }
+
+    /// Holds every request that waits for a first turn's build, each time
+    /// before it asks again, until the returned pause is released.
+    #[cfg(test)]
+    pub(crate) fn pause_waits_for_first_turn_build(&self) -> PrePromotionPause {
+        let hook = Arc::new(PendingPromotionPreTurnHook::default());
+        *self
+            .first_turn_build_wait_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
+        PrePromotionPause {
+            slot: Arc::clone(&self.first_turn_build_wait_hook),
+            hook,
+        }
+    }
+
+    /// Holds every create whose first turn was refused for its level,
+    /// before it removes its session, until the returned pause is released.
+    #[cfg(test)]
+    pub(crate) fn pause_refused_creates_before_removal(&self) -> PrePromotionPause {
+        let hook = Arc::new(PendingPromotionPreTurnHook::default());
+        *self
+            .refused_create_removal_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
+        PrePromotionPause {
+            slot: Arc::clone(&self.refused_create_removal_hook),
+            hook,
+        }
+    }
+
+    /// Where a create whose first turn was refused for its level waits at
+    /// the pause of [`Self::pause_refused_creates_before_removal`].
+    #[cfg(test)]
+    pub(crate) async fn wait_refused_create_removal_hook(&self) {
+        Self::wait_pending_promotion_pre_turn_hook(&self.refused_create_removal_hook).await;
+    }
+
+    /// Holds the next cleanup after an admitted input's completion, before
+    /// it starts, until the returned pause is released. The first cleanup to
+    /// come takes the pause with it: cleanups that come while it is held,
+    /// and later, pass.
+    #[cfg(test)]
+    pub(crate) fn pause_next_completion_cleanup(&self) -> PrePromotionPause {
+        let hook = Arc::new(PendingPromotionPreTurnHook::default());
+        *self
+            .completion_cleanup_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&hook));
+        PrePromotionPause {
+            slot: Arc::clone(&self.completion_cleanup_hook),
+            hook,
+        }
+    }
+
+    /// Where the cleanup after an admitted input's completion waits at the
+    /// pause of [`Self::pause_next_completion_cleanup`].
+    #[cfg(test)]
+    async fn wait_completion_cleanup_hook(&self) {
+        let hook = self
+            .completion_cleanup_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(hook) = hook else {
+            return;
+        };
+        let released = hook.release.notified();
+        hook.reached_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        hook.reached.notify_waiters();
+        released.await;
     }
 
     /// How many `keep_alive` creates wait for a session's first build.
@@ -17159,13 +17599,11 @@ impl SessionRuntime {
         match service
             .load_committed_session_tolerating_tail(session_id)
             .await
-        {
-            Ok(Some(session)) => Some(
-                session
-                    .build_state()
-                    .map(|state| state.mcp_attachment_intents)
-                    .unwrap_or_default(),
-            ),
+            .and_then(|session| match session {
+                Some(session) => session.restored_build_state(),
+                None => Ok(None),
+            }) {
+            Ok(Some(state)) => Some(state.mcp_attachment_intents),
             Ok(None) => Some(Vec::new()),
             Err(error) => {
                 tracing::warn!(%session_id, %error, "could not read the session's MCP attachment intents");
@@ -17873,6 +18311,13 @@ pub(crate) fn session_error_to_rpc(err: SessionError) -> RpcError {
 }
 
 fn rpc_error_to_session_error(err: RpcError, session_id: &SessionId) -> SessionError {
+    if let Some(record) = err
+        .data
+        .as_ref()
+        .and_then(SessionError::restore_rejection_record_from_data)
+    {
+        return SessionError::restore_rejected(record);
+    }
     // A resume hold survives the wire round-trip as its typed variant: the
     // structured payload, not the prose, is the authority for "intact but
     // withheld", so a caller across the transport classifies identically to a
@@ -18228,6 +18673,20 @@ mod tests {
     // The module-level import is `mcp`-gated; tests use Duration in every
     // feature set (the governed JSONL lane builds without `mcp`).
     use std::time::Duration;
+
+    /// A runtime whose test seam is not set waits 30 seconds for a first
+    /// turn's build and asks again every 20 milliseconds. The reference and
+    /// the changelog give the 30 seconds, and the rows of that wait set both
+    /// numbers through the seam, so this row holds what a deployment gets.
+    #[tokio::test]
+    async fn a_first_turns_build_is_waited_for_thirty_seconds_asking_every_twenty_milliseconds() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = make_runtime(temp_factory(&temp), 4);
+        assert_eq!(
+            runtime.first_turn_build_wait(),
+            (Duration::from_secs(30), Duration::from_millis(20)),
+        );
+    }
 
     /// A wait a graceful stop ended by keeping the input queued for the next
     /// start answers what the generated wait-failure authority resolves, the
@@ -22033,6 +22492,414 @@ mod tests {
             )
             .expect("compose the RPC session runtime"),
         )
+    }
+
+    /// This host routes a job's delivery with the operations registry of the
+    /// session's registration at that moment, and the sink it builds follows
+    /// the session when that registration has left. The session is
+    /// unregistered and registers again, its new registration awaits the
+    /// job, and the delivery routed before tells the job's end to the wait
+    /// held there.
+    #[tokio::test]
+    async fn a_job_delivery_routed_before_an_unregister_tells_the_wait_of_the_next_registration() {
+        use meerkat_core::ops_lifecycle::{OperationStatus, OpsLifecycleRegistry};
+
+        const REALM: &str = "delivery-realm";
+        let temp = tempfile::tempdir().expect("tempdir");
+        let runtime = make_runtime(temp_factory(&temp), 4);
+        let session_id = SessionId::new();
+        runtime
+            .runtime_adapter
+            .register_session(session_id.clone())
+            .await
+            .expect("the session registers");
+        let host = SessionRuntimeDeliveryHost {
+            runtime: Arc::downgrade(&runtime),
+            realm_id: REALM.into(),
+        };
+        let sink = match meerkat::RuntimeDeliveryHost::delivery_route(&host, &session_id).await {
+            Some(
+                meerkat::DeliveryRoute::ServedHere(sink) | meerkat::DeliveryRoute::Unserved(sink),
+            ) => sink,
+            _ => panic!("the session's delivery is routed through this host"),
+        };
+
+        runtime
+            .runtime_adapter
+            .unregister_session(&session_id)
+            .await
+            .expect("the session is unregistered");
+        runtime
+            .runtime_adapter
+            .register_session(session_id.clone())
+            .await
+            .expect("the session registers again");
+        let successor = runtime
+            .runtime_adapter
+            .ops_lifecycle_registry(&session_id)
+            .await
+            .expect("the new registration has an operations registry");
+
+        // The job the new registration awaits, and its end.
+        let jobs = runtime.detached_job_service();
+        let receipt = jobs
+            .submit(meerkat::JobSpec::new(
+                REALM,
+                session_id.clone(),
+                meerkat::ExecutionIntentId::new(),
+                meerkat::InteractionLineageId::new(),
+                meerkat::ToolIdentity::new("scan", "v1").expect("tool"),
+                meerkat::RunnerIdentity::new("runner.scan", "v1").expect("runner"),
+                meerkat::RestartClass::Adoptable,
+                meerkat::CanonicalArgumentsHash::new("sha256:scan").expect("hash"),
+                meerkat::JobSubmissionKey::new("awaited-after-the-unregister").expect("key"),
+            ))
+            .await
+            .expect("submit");
+        let claim = jobs
+            .claim_attempt(
+                &receipt.job_id,
+                meerkat::AttemptClaim::new(
+                    meerkat::WorkerId::new("worker-awaited").expect("worker"),
+                    1,
+                    1_000,
+                    meerkat::RunnerHandleRef::new("runner:awaited").expect("handle"),
+                ),
+            )
+            .await
+            .expect("claim");
+        let reference =
+            meerkat::JobReference::new(REALM, receipt.job_id.clone()).expect("reference");
+        let waiting = meerkat::JobAwaitCoordinator::new(REALM, jobs.clone(), successor.clone())
+            .await_job(&session_id, &reference)
+            .await
+            .expect("the new registration awaits the job");
+        let terminal = jobs
+            .complete_attempt(
+                &receipt.job_id,
+                meerkat::AttemptWriteAuthority::from(&claim),
+                2,
+                None,
+            )
+            .await
+            .expect("the job succeeds")
+            .terminal_result
+            .expect("terminal result");
+
+        let answered = sink
+            .apply(meerkat::JobDeliveryApplication::Record {
+                job_id: receipt.job_id.clone(),
+                delivery_sequence: 1,
+                subscription: meerkat::JobSubscription::new(
+                    meerkat::JobSubscriptionId::new("origin-record").expect("subscription id"),
+                    session_id.clone(),
+                    meerkat::JobDeliveryKind::Record,
+                ),
+                content: meerkat::JobDeliveryContent::Terminal(terminal),
+            })
+            .await;
+
+        assert_eq!(answered, Ok(()));
+        assert_eq!(
+            successor
+                .snapshot(&waiting.operation_id)
+                .expect("snapshot")
+                .map(|wait| wait.status),
+            Some(OperationStatus::Completed),
+            "the job's end is told to the wait the session's registration holds now"
+        );
+    }
+
+    /// The realm of the restart rows below.
+    const RESTART_REALM: &str = "awaited-across-a-restart";
+
+    /// The stores of [`RESTART_REALM`] under `root`.
+    async fn restart_realm_stores(root: &std::path::Path) -> meerkat::PersistenceBundle {
+        let (_manifest, bundle) = meerkat::open_realm_persistence_in(
+            root,
+            RESTART_REALM,
+            Some(meerkat_store::RealmBackend::Sqlite),
+            None,
+        )
+        .await
+        .expect("open the realm's persistence");
+        bundle
+    }
+
+    /// A JSON-RPC host over `stores`, serving [`RESTART_REALM`].
+    fn restart_realm_host(
+        root: &std::path::Path,
+        sessions: &str,
+        stores: meerkat::PersistenceBundle,
+    ) -> Arc<SessionRuntime> {
+        let host = Arc::new(
+            SessionRuntime::new(
+                AgentFactory::new(root.join(sessions)),
+                Config::default(),
+                10,
+                stores,
+                crate::router::NotificationSink::noop(),
+            )
+            .expect("compose the RPC session runtime"),
+        );
+        host.set_realm_context(
+            Some(meerkat_core::connection::RealmId::parse(RESTART_REALM).expect("realm id")),
+            None,
+            None,
+        );
+        host.set_default_llm_client(Some(Arc::new(MockLlmClient)));
+        host
+    }
+
+    /// A session of a JSON-RPC host that awaits a detached job, after the
+    /// host's process ended without unregistering it and the job ended with
+    /// no host running: what the stores under `root` hold then.
+    struct AwaitedAcrossARestart {
+        session_id: SessionId,
+        /// The wait on the job that ended.
+        wait: meerkat_core::OperationId,
+        /// The job's end.
+        terminal: meerkat::JobTerminalResult,
+    }
+
+    impl AwaitedAcrossARestart {
+        /// A job of `session_id` in `jobs`, claimed and running. Its end is
+        /// delivered to a watcher's `Record` subscription alone, so no
+        /// delivery of it is ever applied for the session that awaits it.
+        async fn running_job(
+            jobs: &meerkat::DetachedJobService,
+            key: &str,
+            session_id: &SessionId,
+        ) -> (meerkat::JobReference, meerkat::AttemptClaimReceipt) {
+            let receipt = jobs
+                .submit(meerkat::JobSpec::new(
+                    RESTART_REALM,
+                    session_id.clone(),
+                    meerkat::ExecutionIntentId::new(),
+                    meerkat::InteractionLineageId::new(),
+                    meerkat::ToolIdentity::new("scan", "v1").expect("tool"),
+                    meerkat::RunnerIdentity::new("runner.scan", "v1").expect("runner"),
+                    meerkat::RestartClass::Adoptable,
+                    meerkat::CanonicalArgumentsHash::new("sha256:scan").expect("hash"),
+                    meerkat::JobSubmissionKey::new(key).expect("key"),
+                ))
+                .await
+                .expect("submit");
+            jobs.subscribe(
+                &receipt.job_id,
+                meerkat::JobSubscription::new(
+                    meerkat::JobSubscriptionId::new("watcher-record").expect("subscription id"),
+                    SessionId::new(),
+                    meerkat::JobDeliveryKind::Record,
+                ),
+            )
+            .await
+            .expect("a watcher subscribes to the job");
+            let claim = jobs
+                .claim_attempt(
+                    &receipt.job_id,
+                    meerkat::AttemptClaim::new(
+                        meerkat::WorkerId::new(format!("worker-{key}")).expect("worker"),
+                        1,
+                        1_000,
+                        meerkat::RunnerHandleRef::new(format!("runner:{key}")).expect("handle"),
+                    ),
+                )
+                .await
+                .expect("claim");
+            let reference =
+                meerkat::JobReference::new(RESTART_REALM, receipt.job_id).expect("reference");
+            (reference, claim)
+        }
+
+        /// A first host creates the session, runs a turn in it and awaits a
+        /// job for it. The session's operations row is put back as it was
+        /// while the wait ran, which is what a process that ends without
+        /// unregistering the session leaves, and the job then succeeds with
+        /// no host running.
+        async fn under(root: &std::path::Path) -> Self {
+            use meerkat_core::ops_lifecycle::{OperationStatus, OpsLifecycleRegistry};
+            use meerkat_runtime::RuntimeStore as _;
+
+            let host =
+                restart_realm_host(root, "agent-sessions-a", restart_realm_stores(root).await);
+            let session_id = host
+                .create_session(mock_build_config(), None, None, Vec::new())
+                .await
+                .expect("create session");
+            let (event_tx, _event_rx) = mpsc::channel(100);
+            host.start_turn(
+                &session_id,
+                "materialize".into(),
+                event_tx,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("the session's first turn");
+            let jobs = host.detached_job_service();
+            let (reference, claim) =
+                Self::running_job(&jobs, "awaited-before-the-restart", &session_id).await;
+            let waiting = host
+                .await_job(&session_id, &reference)
+                .await
+                .expect("the host awaits the job for the session");
+            let registry = host
+                .runtime_adapter
+                .ops_lifecycle_registry(&session_id)
+                .await
+                .expect("the session's registration has an operations registry");
+            assert_eq!(
+                registry
+                    .snapshot(&waiting.operation_id)
+                    .expect("snapshot")
+                    .map(|wait| wait.status),
+                Some(OperationStatus::Running)
+            );
+            let while_the_wait_ran = registry
+                .capture_persistence_snapshot(
+                    meerkat_core::RuntimeEpochId::new(),
+                    &meerkat_core::EpochCursorState::new(),
+                )
+                .expect("the registry is captured");
+            host.shutdown().await;
+            drop(registry);
+            drop(jobs);
+            drop(host);
+
+            let stores = restart_realm_stores(root).await;
+            let runtime_id = meerkat_runtime::LogicalRuntimeId::for_session(&session_id);
+            stores
+                .runtime_store()
+                .persist_ops_lifecycle(&runtime_id, &while_the_wait_ran)
+                .await
+                .expect("the operations row is stored");
+            let terminal = meerkat::DetachedJobService::new(stores.job_store())
+                .complete_attempt(
+                    reference.job_id(),
+                    meerkat::AttemptWriteAuthority::from(&claim),
+                    2,
+                    None,
+                )
+                .await
+                .expect("the job succeeds")
+                .terminal_result
+                .expect("terminal result");
+            // The rows' premise: the job has ended, and a registration that
+            // starts from the stored row holds the wait as running.
+            let recovered = meerkat_runtime::RuntimeOpsLifecycleRegistry::from_recovered(
+                stores
+                    .runtime_store()
+                    .load_ops_lifecycle(&runtime_id)
+                    .await
+                    .expect("the operations row is read")
+                    .expect("the session has an operations row"),
+            )
+            .expect("the stored operations row recovers");
+            assert_eq!(
+                recovered
+                    .snapshot(&waiting.operation_id)
+                    .expect("snapshot")
+                    .map(|wait| wait.status),
+                Some(OperationStatus::Running),
+                "the stored operations row holds the wait as running after the job's end"
+            );
+            drop(recovered);
+            drop(stores);
+
+            Self {
+                session_id,
+                wait: waiting.operation_id,
+                terminal,
+            }
+        }
+
+        /// What `host`'s registration of the session holds for the wait.
+        async fn held_by(
+            &self,
+            host: &Arc<SessionRuntime>,
+        ) -> Option<(
+            meerkat_core::ops_lifecycle::OperationStatus,
+            Option<meerkat_core::ops_lifecycle::OperationTerminalOutcome>,
+        )> {
+            use meerkat_core::ops_lifecycle::OpsLifecycleRegistry;
+
+            host.runtime_adapter
+                .ops_lifecycle_registry(&self.session_id)
+                .await
+                .expect("the session's registration has an operations registry")
+                .snapshot(&self.wait)
+                .expect("snapshot")
+                .map(|wait| (wait.status, wait.terminal_outcome))
+        }
+
+        /// The wait as a delivery of the job's end leaves it.
+        fn ended(
+            &self,
+        ) -> Option<(
+            meerkat_core::ops_lifecycle::OperationStatus,
+            Option<meerkat_core::ops_lifecycle::OperationTerminalOutcome>,
+        )> {
+            let content = serde_json::to_string(&self.terminal).expect("the job's end encodes");
+            Some((
+                meerkat_core::ops_lifecycle::OperationStatus::Completed,
+                Some(
+                    meerkat_core::ops_lifecycle::OperationTerminalOutcome::Completed(
+                        meerkat_core::ops::OperationResult {
+                            id: self.wait.clone(),
+                            content,
+                            is_error: false,
+                            duration_ms: 0,
+                            tokens_used: 0,
+                        },
+                    ),
+                ),
+            ))
+        }
+    }
+
+    /// A host that starts over the stores of a process that ended while a
+    /// session awaited a job, after the job ended: the session's first turn
+    /// builds it on a registration that recovered the wait as running, and
+    /// the build asks the wait's job. The wait holds the job's end.
+    ///
+    /// The turn is the host's test entry, `start_turn`: it builds the session
+    /// from the recovered create request a turn through the runtime builds
+    /// it from, on a registration that has no runtime executor. No run of the
+    /// runtime follows that build, so the registration is still the session's
+    /// when the row reads its registry.
+    #[tokio::test]
+    async fn a_cold_sessions_first_turn_after_a_restart_ends_the_wait_on_a_job_that_ended_meanwhile()
+     {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let awaited = AwaitedAcrossARestart::under(temp.path()).await;
+        let host = restart_realm_host(
+            temp.path(),
+            "agent-sessions-b",
+            restart_realm_stores(temp.path()).await,
+        );
+
+        let (event_tx, _event_rx) = mpsc::channel(100);
+        host.start_turn(
+            &awaited.session_id,
+            "after the restart".into(),
+            event_tx,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect("the session's first turn after the restart");
+
+        assert_eq!(
+            awaited.held_by(&host).await,
+            awaited.ended(),
+            "the session's build after the restart asked the job of the recovered wait"
+        );
+        host.shutdown().await;
     }
 
     /// In-memory realm documents for realm-inheritance tests.
@@ -28141,53 +29008,86 @@ mod tests {
         keep_alive: bool,
         comms_name: Option<&str>,
     ) -> meerkat::Occurrence {
-        let schedule = runtime
-            .schedule_service()
-            .create(meerkat::CreateScheduleRequest {
-                name: Some("scheduled-delivery".to_string()),
-                description: None,
-                trigger: meerkat::TriggerSpec::Once {
-                    due_at_utc: chrono::Utc::now() - chrono::Duration::seconds(1),
-                },
-                target: meerkat::TargetBinding::session(
-                    meerkat::SessionTargetBinding::materialize_on_demand(
-                        meerkat::SessionMaterializationSpec {
-                            model: "claude-sonnet-4-5".to_string(),
-                            system_prompt: None,
-                            max_tokens: None,
-                            provider: None,
-                            output_schema: None,
-                            structured_output_retries: None,
-                            provider_params: None,
-                            comms_name: comms_name.map(str::to_string),
-                            peer_meta: None,
-                            labels: Default::default(),
-                            preload_skills: Vec::new(),
-                            additional_instructions: Vec::new(),
-                            realm_id: None,
-                            instance_id: None,
-                            backend: None,
-                            config_generation: None,
-                            keep_alive,
-                            app_context: None,
-                        },
-                        action,
-                    ),
+        fire_a_schedule_written_through(
+            runtime,
+            &runtime.schedule_service(),
+            scheduled_delivery_request(action, keep_alive, comms_name, None),
+        )
+        .await
+    }
+
+    /// A due schedule whose fire builds a session and runs `action` on it:
+    /// the request of [`fire_scheduled_action_on_a_new_session`], with the
+    /// realm its create spec names, if it names one.
+    fn scheduled_delivery_request(
+        action: meerkat::ScheduledSessionAction,
+        keep_alive: bool,
+        comms_name: Option<&str>,
+        realm_id: Option<&str>,
+    ) -> meerkat::CreateScheduleRequest {
+        meerkat::CreateScheduleRequest {
+            name: Some("scheduled-delivery".to_string()),
+            description: None,
+            trigger: meerkat::TriggerSpec::Once {
+                due_at_utc: chrono::Utc::now() - chrono::Duration::seconds(1),
+            },
+            target: meerkat::TargetBinding::session(
+                meerkat::SessionTargetBinding::materialize_on_demand(
+                    meerkat::SessionMaterializationSpec {
+                        model: "claude-sonnet-4-5".to_string(),
+                        system_prompt: None,
+                        max_tokens: None,
+                        provider: None,
+                        output_schema: None,
+                        structured_output_retries: None,
+                        provider_params: None,
+                        comms_name: comms_name.map(str::to_string),
+                        peer_meta: None,
+                        labels: Default::default(),
+                        preload_skills: Vec::new(),
+                        additional_instructions: Vec::new(),
+                        realm_id: realm_id.map(str::to_string),
+                        instance_id: None,
+                        backend: None,
+                        config_generation: None,
+                        keep_alive,
+                        app_context: None,
+                    },
+                    action,
                 ),
-                misfire_policy: meerkat::MisfirePolicy::Skip,
-                overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
-                missing_target_policy: meerkat::MissingTargetPolicy::Skip,
-                labels: Default::default(),
-                planning_horizon_days: Some(1),
-                planning_horizon_occurrences: Some(1),
-            })
-            .await
-            .expect("create the schedule");
+            ),
+            misfire_policy: meerkat::MisfirePolicy::Skip,
+            overlap_policy: meerkat::OverlapPolicy::AllowConcurrent,
+            missing_target_policy: meerkat::MissingTargetPolicy::Skip,
+            labels: Default::default(),
+            planning_horizon_days: Some(1),
+            planning_horizon_occurrences: Some(1),
+        }
+    }
+
+    /// Write `request` through `writer`, a schedule service over the
+    /// runtime's schedule store, and return the terminal occurrence the
+    /// runtime's schedule host leaves for it.
+    async fn fire_a_schedule_written_through(
+        runtime: &Arc<SessionRuntime>,
+        writer: &meerkat::ScheduleService,
+        request: meerkat::CreateScheduleRequest,
+    ) -> meerkat::Occurrence {
+        let schedule = writer.create(request).await.expect("create the schedule");
+        terminal_occurrence_of(runtime, &schedule.schedule_id).await
+    }
+
+    /// The terminal occurrence the runtime's schedule host leaves for the
+    /// one planned occurrence of `schedule_id`.
+    async fn terminal_occurrence_of(
+        runtime: &Arc<SessionRuntime>,
+        schedule_id: &meerkat::ScheduleId,
+    ) -> meerkat::Occurrence {
         let deadline = tokio::time::Instant::now() + Duration::from_mins(1);
         loop {
             let occurrence = runtime
                 .schedule_service()
-                .list_occurrences(&schedule.schedule_id)
+                .list_occurrences(schedule_id)
                 .await
                 .expect("occurrences")
                 .into_iter()
@@ -28285,6 +29185,110 @@ mod tests {
                 "the scheduled {kind} must complete on its new session: {occurrence:?}"
             );
         }
+    }
+
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm, which on this host is the realm its persistence was opened
+    /// with. The runtime's schedule service states that realm; a create
+    /// spec that names no realm and one that names that realm each build a
+    /// session that stands in it. A spec that names another realm is
+    /// refused when it is written, and one stored earlier (here through a
+    /// service over the same store that stood in that realm) builds no
+    /// session: its occurrence fails naming the member.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_scheduled_fire_builds_its_session_in_the_schedules_own_realm() {
+        let (_temp, runtime) = scheduled_delivery_runtime().await;
+        let own = meerkat_core::RealmId::parse("scheduled-delivery").expect("realm id");
+        let service = runtime.schedule_service();
+        assert_eq!(
+            service.realm(),
+            Some(own.clone()),
+            "the schedule service states the realm the persistence was opened with"
+        );
+
+        for named in [None, Some("scheduled-delivery")] {
+            let occurrence = fire_a_schedule_written_through(
+                &runtime,
+                &service,
+                scheduled_delivery_request(scheduled_prompt(), false, None, named),
+            )
+            .await;
+            assert_eq!(
+                occurrence.phase,
+                meerkat::OccurrencePhase::Completed,
+                "a spec that names {named:?} builds: {occurrence:?}"
+            );
+            let session = runtime
+                .load_persisted_session(&occurrence.materialized_session_id())
+                .await
+                .expect("load persisted session")
+                .expect("the fired session has a document");
+            assert_eq!(
+                session
+                    .session_metadata()
+                    .and_then(|metadata| metadata.realm_id),
+                Some(own.clone()),
+                "a spec that names {named:?} builds its session in the schedule's own realm"
+            );
+        }
+
+        let another =
+            || scheduled_delivery_request(scheduled_prompt(), false, None, Some("another"));
+        let refused = service.create(another()).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(meerkat::ScheduleDomainError::InvalidSchedule(text)) if text.contains("realm_id")
+            ),
+            "a spec that names another realm is refused when it is written: {refused:?}"
+        );
+
+        let stood_in_another = meerkat::ScheduleService::new(service.store());
+        stood_in_another.stand_in_realm(Some(
+            meerkat_core::RealmId::parse("another").expect("realm id"),
+        ));
+        let stored = stood_in_another
+            .create(another())
+            .await
+            .expect("a service that stood in that realm stores the spec");
+        // The runtime's schedule host is woken by a write through its own
+        // service, and the stored schedule was written through another: a
+        // write of the runtime's own, due far ahead, wakes it now.
+        let mut wake = scheduled_delivery_request(scheduled_prompt(), false, None, None);
+        wake.trigger = meerkat::TriggerSpec::Once {
+            due_at_utc: chrono::Utc::now() + chrono::Duration::days(365),
+        };
+        service.create(wake).await.expect("the wake is written");
+        let occurrence = terminal_occurrence_of(&runtime, &stored.schedule_id).await;
+        assert_eq!(
+            (
+                occurrence.phase,
+                serde_json::to_value(occurrence.failure_class).expect("failure class"),
+            ),
+            (
+                meerkat::OccurrencePhase::DeliveryFailed,
+                serde_json::json!("target_materialization_failed"),
+            ),
+            "a stored spec that names another realm builds no session: {occurrence:?}"
+        );
+        assert!(
+            occurrence
+                .failure_detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("realm_id")),
+            "the detail names the member: {:?}",
+            occurrence.failure_detail
+        );
+        let unbuilt = occurrence.materialized_session_id();
+        assert!(
+            !runtime.staged_sessions.contains(&unbuilt).await
+                && runtime
+                    .load_persisted_session(&unbuilt)
+                    .await
+                    .expect("load persisted session")
+                    .is_none(),
+            "no session is staged or stored for the refused fire"
+        );
     }
 
     /// A reasoning effort level in a schedule's session materialization spec
@@ -28906,6 +29910,21 @@ mod tests {
                 .provider_supports_inline_video(&gemini_video_model_on_gemini)
                 .await,
             "owned Gemini inline-video capability should still resolve"
+        );
+    }
+
+    #[test]
+    fn build_release_pending_is_a_retryable_session_busy_error() {
+        let busy = runtime_driver_error_to_rpc(RuntimeDriverError::BuildReleasePending {
+            state: RuntimeState::Running,
+        });
+        assert_eq!(busy.code, error::SESSION_BUSY);
+        assert_eq!(
+            busy.data,
+            Some(serde_json::json!({
+                "kind": "build_release_pending",
+                "retryable": true,
+            }))
         );
     }
 
@@ -51942,6 +52961,164 @@ mod tests {
         );
     }
 
+    /// A turn that ended because its credential needs a new sign-in answers
+    /// the provider failure code of a failed LLM turn, whichever auth reason
+    /// its turn error carries: the reason that names the binding answers
+    /// the code the unit auth reason answers, and reaches the caller as
+    /// `data.error.reason` unchanged.
+    #[test]
+    fn a_failed_turn_that_needs_a_new_sign_in_keeps_the_provider_failure_code() {
+        use meerkat_core::event::AgentErrorReason;
+
+        let session_id = SessionId::new();
+        let answer_for = |reason: AgentErrorReason| {
+            let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+                meerkat_core::TurnTerminalCauseKind::LlmFailure,
+                meerkat_core::TurnTerminalOutcome::Failed,
+                "the failure's sentence",
+            );
+            turn_error.provider = Some("openai".to_string());
+            turn_error.retryable = Some(false);
+            turn_error.reason = Some(reason);
+            completion_outcome_to_rpc_result(
+                meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                    reason: "LLM failure terminal turn".into(),
+                    error: turn_error,
+                },
+                &session_id,
+            )
+            .expect_err("a failed turn maps to an RPC error")
+        };
+        let named = AgentErrorReason::AuthReauthRequired {
+            binding_key: "global/copilot_openai".to_string(),
+            message: "provider authentication failed: provider=openai \
+                      kind=user_reauth_required binding=global/copilot_openai"
+                .to_string(),
+        };
+
+        let unit = answer_for(AgentErrorReason::LlmAuthError);
+        let answer = answer_for(named.clone());
+        assert_eq!(
+            (unit.code, answer.code),
+            (error::PROVIDER_ERROR, error::PROVIDER_ERROR),
+            "the code stays the provider failure's"
+        );
+        let data = answer.data.expect("a failed turn carries its turn error");
+        assert_eq!(data["error"]["kind"], "llm_failure");
+        assert_eq!(
+            data["error"]["reason"],
+            serde_json::to_value(&named).expect("the reason serializes")
+        );
+        assert_eq!(
+            data["error"]["reason"]["reason_type"],
+            "auth_reauth_required"
+        );
+    }
+
+    /// A required sign-in reads alike wherever it is met. The turn error of
+    /// a session's own binding and the one of its model fallback target
+    /// answer the same code and the same data: the two answers differ in
+    /// the binding they name and its provider, nowhere else. A turn held on
+    /// a fallback target that has no usable credential keeps the answer a
+    /// held turn has: the internal code and its own typed reason.
+    #[test]
+    fn a_required_sign_in_reads_alike_for_an_own_binding_and_a_fallback_target() {
+        use meerkat_core::event::AgentErrorReason;
+
+        let session_id = SessionId::new();
+        let answer_for = |reason: &str, turn_error: meerkat_core::TurnErrorMetadata| {
+            completion_outcome_to_rpc_result(
+                meerkat_runtime::completion::CompletionOutcome::AbandonedWithError {
+                    reason: reason.into(),
+                    error: turn_error,
+                },
+                &session_id,
+            )
+            .expect_err("a failed turn maps to an RPC error")
+        };
+        let sign_in_required = |provider: &str, binding: &str| {
+            let mut turn_error = meerkat_core::TurnErrorMetadata::terminal(
+                meerkat_core::TurnTerminalCauseKind::LlmFailure,
+                meerkat_core::TurnTerminalOutcome::Failed,
+                format!("LLM error ({provider}): Authentication failed: user reauth required"),
+            );
+            turn_error.provider = Some(provider.to_string());
+            turn_error.retryable = Some(false);
+            turn_error.reason = Some(AgentErrorReason::AuthReauthRequired {
+                binding_key: format!("global/{binding}"),
+                message: format!(
+                    "provider authentication failed: provider={provider} \
+                     kind=user_reauth_required binding=global/{binding}"
+                ),
+            });
+            answer_for("LLM failure terminal turn", turn_error)
+        };
+        let document = |answer: &RpcError| {
+            serde_json::json!({
+                "code": answer.code,
+                "message": answer.message,
+                "data": answer.data,
+            })
+        };
+
+        let own = sign_in_required("openai", "own_sign_in");
+        let target = sign_in_required("anthropic", "fallback_key");
+        assert_eq!(
+            (own.code, target.code),
+            (error::PROVIDER_ERROR, error::PROVIDER_ERROR),
+            "both answer the provider failure code"
+        );
+        let target_document = document(&target);
+        assert_eq!(
+            target_document["data"]["error"]["reason"]["binding_key"], "global/fallback_key",
+            "the target's answer names the target's binding: {target_document}"
+        );
+        let renamed: serde_json::Value = serde_json::from_str(
+            &target_document
+                .to_string()
+                .replace("fallback_key", "own_sign_in")
+                .replace("anthropic", "openai"),
+        )
+        .expect("the renamed answer is JSON");
+        assert_eq!(
+            renamed,
+            document(&own),
+            "the two answers differ in the binding and its provider only"
+        );
+
+        let mut held = meerkat_core::TurnErrorMetadata::terminal(
+            meerkat_core::TurnTerminalCauseKind::FatalFailure,
+            meerkat_core::TurnTerminalOutcome::Failed,
+            "fallback-origin session requires explicit model reconfiguration",
+        );
+        held.provider = Some("anthropic".to_string());
+        held.model = Some("claude-sonnet-4-5".to_string());
+        held.retryable = Some(false);
+        held.reason = Some(AgentErrorReason::ModelFallbackResumeHeld {
+            provider: meerkat_core::Provider::Anthropic,
+            model: "claude-sonnet-4-5".to_string(),
+            reason: meerkat_core::model_fallback::ModelFallbackSkipReason::AuthUnavailable,
+        });
+        let held = answer_for("fatal turn failure", held);
+        let held_document = document(&held);
+        println!("JSON-RPC, a turn held on a fallback target: {held_document}");
+        assert_eq!(
+            held.code,
+            error::INTERNAL_ERROR,
+            "a held fallback target keeps the internal code: {held_document}"
+        );
+        assert_eq!(
+            held_document["data"]["error"]["reason"],
+            serde_json::json!({
+                "reason_type": "model_fallback_resume_held",
+                "provider": "anthropic",
+                "model": "claude-sonnet-4-5",
+                "reason": "auth_unavailable",
+            }),
+            "and its own typed reason: {held_document}"
+        );
+    }
+
     /// A turn abandoned because its session's build refused the scoped tool
     /// grant gate carries the typed refusal as its error's reason, and answers
     /// exactly what the session error path answers for it: invalid params
@@ -52362,6 +53539,60 @@ mod tests {
                 "code": "SESSION_RUNTIME_UNAVAILABLE", "reason": { "kind": "busy" },
             }))
         );
+    }
+
+    #[test]
+    fn restore_rejected_preserves_request_id_and_bare_error_data() {
+        use crate::protocol::{RpcId, RpcResponse};
+        use meerkat_core::service::SessionRestoreRecord;
+
+        let rejection = SessionError::restore_rejected(SessionRestoreRecord::Metadata);
+        let from_recovery =
+            SessionRuntime::recovery_error_to_rpc(SessionRestoreRecord::Metadata.into());
+        assert_eq!(from_recovery.data, rejection.structured_data());
+        assert_eq!(from_recovery.code, error::INTERNAL_ERROR);
+        let response = RpcResponse::from_error(
+            Some(RpcId::Str("read-request".into())),
+            session_error_to_rpc(rejection),
+        );
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "read-request",
+                "error": {
+                    "code": error::INTERNAL_ERROR,
+                    "message": "Stored session settings could not be restored.",
+                    "data": {
+                        "kind": "session_restore_rejected",
+                        "record": "metadata",
+                        "retryable": false
+                    }
+                }
+            })
+        );
+        let round_trip = rpc_error_to_session_error(response.error.unwrap(), &SessionId::new());
+        assert!(round_trip.is_restore_rejected());
+    }
+
+    #[test]
+    fn restore_rejected_first_apply_keeps_only_the_typed_record() {
+        use meerkat_core::service::SessionRestoreRecord;
+
+        let mut error = session_error_to_rpc(SessionError::restore_rejected(
+            SessionRestoreRecord::BuildState,
+        ));
+        error.message = "untrusted display text".into();
+        let failure = TurnFirstApplyFailure::from_apply_error(&error).unwrap();
+        let answer = session_error_to_rpc(failure.into_session_error());
+        assert_eq!(
+            answer.message,
+            "Stored session settings could not be restored."
+        );
+        assert_eq!(answer.data, error.data);
+        error.data = None;
+        error.message = answer.message;
+        assert_eq!(TurnFirstApplyFailure::from_apply_error(&error), None);
     }
 
     #[test]

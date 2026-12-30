@@ -20,7 +20,7 @@ rkat --default-model claude-opus-5-5         # persist a default, then plain `rk
 ```
 
 - With no `--model`, `--provider`, `--auth-binding` or configured default, the
-  model is `gpt-6-astra` (OpenAI). Meerkat never picks a provider from the
+  model is `gpt-6.3-astra` (OpenAI). Meerkat never picks a provider from the
   keys that happen to be set: with only an Anthropic key, a plain
   `rkat run "hi"` fails for lack of OpenAI credentials.
 - Env key names and precedence, subscriptions (`rkat auth login`) and
@@ -53,7 +53,9 @@ model and provider the same way:
 4. Else `[agent] model`.
 5. Else the first non-empty `[models] anthropic`, `openai`, `gemini` (in that
    order).
-6. Else the global default `gpt-6-astra`.
+6. Else the global default `gpt-6.3-astra`, or the own default of the OpenAI
+   route that serves the session (`gpt-6-astra` on GitHub Copilot, ChatGPT
+   sign-in and Azure routes).
 
 Rules:
 
@@ -75,9 +77,9 @@ Rules:
 
 | Scope | 0.9.1 default |
 |---|---|
-| No hints at all (global default) | `gpt-6-astra` |
-| Anthropic | `claude-opus-5-5` |
-| OpenAI | `gpt-6-astra` |
+| No hints at all (global default) | `gpt-6.3-astra` (0.9.23; `gpt-6-astra` before) |
+| Anthropic | `claude-opus-5-6` |
+| OpenAI | `gpt-6.3-astra` on the API route (0.9.23); `gpt-6-astra` on GitHub Copilot, ChatGPT sign-in and Azure routes |
 | Gemini | `gemini-4-neon` (paid Gemini API tiers; on the free tier select `gemini-4-hydrogen` (0.9.15) or `gemini-3.8-flash`, for example `[models] gemini = "gemini-3.8-flash"`) |
 | Self-hosted | `[self_hosted] default_model`, or the only configured alias |
 | Image generation (OpenAI / Gemini) | `gpt-image-2.6-sunburst` / `gemini-nano-banana-2.1` |
@@ -97,7 +99,7 @@ gemini = "gemini-3.8-flash"
 `rkat --default-model <MODEL>` validates the id against the effective
 registry and patches only `agent.model` in the scope's config (unknown ids
 are refused with the list of known models). A catalog entry is Meerkat's capability contract,
-not account entitlement: if `gpt-6-astra` is not enabled for your account,
+not account entitlement: if `gpt-6.3-astra` is not enabled for your account,
 choose another model (for example `gpt-5.5`).
 
 ## Model catalog
@@ -120,7 +122,8 @@ recommended, S = supported):
 | Anthropic | Tier | Context / output | Thinking | Effort |
 |---|---|---|---|---|
 | `claude-fable-5-2` (0.9.12), `claude-fable-5-1`, `claude-fable-5` | R | 1M / 128K | adaptive only | low, medium, high, xhigh, max |
-| `claude-opus-5-5` (default) | R | 1M / 128K | adaptive only | low..max |
+| `claude-opus-5-6` (default), `claude-sonnet-5-6` (0.9.30) | R | 1M / 128K | adaptive only | low..max |
+| `claude-opus-5-5` | R | 1M / 128K | adaptive only | low..max |
 | `claude-opus-5` | R | 1M / 128K | adaptive or `disabled` (effort `high` or below) | low..max |
 | `claude-opus-4-8` | R | 1M / 128K | adaptive or `disabled` | low..max |
 | `claude-opus-4-7` | S | 1M / 128K | adaptive or `disabled` | low..max |
@@ -151,28 +154,37 @@ contains dots), it runs as a model id with no catalog row, without the
 
 | OpenAI | Tier | Context / output | Reasoning effort |
 |---|---|---|---|
-| `gpt-6-astra` (default) | R | 1.05M (922K input) / 128K | low..max |
+| `gpt-6-astra` (default on Copilot, ChatGPT sign-in and Azure routes) | R | 1.05M (922K input) / 128K | low..max |
 | `gpt-6-sol`, `gpt-6-luna` | S | 1.05M (922K input) / 128K | none..max |
 | `gpt-6.1-sol` | S | 1.05M (922K input) / 128K | low..max |
 | `gpt-6.1-terra` | S | 1.05M (922K input) / 128K | none..max |
 | `gpt-6.2-astra`, `gpt-6.2-sol` | S | 1.05M (922K input) / 128K | low..max |
+| `gpt-6.3-astra` (0.9.23; default) | R | 1.05M (922K input) / 128K | low..max |
 | `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.6` (GPT-5.6 Sol) | S | 1.05M / 128K | none..max |
 | `gpt-5.5`, `gpt-5.5-pro` | R | 1.05M / 128K | none..xhigh |
 | `gpt-5.4` | S | 1.05M / 128K | none..xhigh |
 | `gpt-5.4-mini` | S | 128K / 16,384 | none..xhigh |
 | `gpt-5.3-codex` | S | 400K / 128K | low..xhigh |
 | `gpt-realtime-2` | R | 128K / 32K | minimal..xhigh |
-| `gpt-live-1.1`, `gpt-live-1` | S | not published | - |
+| `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1` | S | not published | - |
 | `gpt-live-1-codex` (experimental) | S | not published | - |
+
+[Gemini API change, December 15, 2026](https://aistudio.google.com/docs/changelog#12-15-2026):
+Google routes Argon requests from existing projects to `gemini-4-carbon` at
+Carbon rates; new projects cannot call Argon. Use Carbon directly on a paid
+tier. A catalog entry does not establish access. This notice does not describe Vertex AI.
 
 Gemini (all 1,048,576 / 65,536 tokens, thinking via `thinking_level`):
 `gemini-4-carbon` (0.9.12, R; Google's strongest Gemini 4 reasoning model;
 paid Gemini API tiers only; levels `low`, `medium`, `high`, default
-`medium`), `gemini-4-argon` (R; paid Gemini API tiers only; levels
-`low`, `medium`, `high`, default `medium`), `gemini-4-hydrogen` (0.9.15, R;
+`medium`), `gemini-4-argon` (catalog tier R, deprecated on the Gemini API),
+`gemini-4-hydrogen` (0.9.15, R;
 Google's fast Gemini 4 model, on the free tier and the paid Gemini API
-tiers; levels `low`, `medium`, `high`; Google's default for it is `high`,
-which applies when a request names no level), `gemini-4-neon` (default, R; stable,
+tiers; levels `low`, `medium`, `high`, and from 0.9.23 `xhigh` through
+`reasoning_effort`; Google's default for it is `high`,
+which applies when a request names no level), `gemini-helium` (R, native
+Gemini API only, default `high`, all five levels through `reasoning_effort`
+including `minimal` and `xhigh`), `gemini-4-neon` (default, R; stable,
 paid Gemini API tiers; low/medium/high, provider default high), `gemini-3.8-flash` (R; the
 recommended Flash model, also on the free tier), then `gemini-3.7-flash`,
 `gemini-3.6-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite`,
@@ -180,13 +192,35 @@ recommended Flash model, also on the free tier), then `gemini-3.7-flash`,
 `gemini-3.1-flash-lite-preview` (S). `gemini-4-carbon`, `gemini-4-argon`,
 `gemini-3.8-flash`, `gemini-3.7-flash` and `gemini-3.1-pro-preview` accept
 only `low`, `medium` and `high` (Google refuses `minimal` for them), and
-the `gemini-4-hydrogen` and `gemini-4-neon` rows list the same three; the
+the `gemini-4-neon` row lists the same three; the `gemini-4-hydrogen` row
+lists those three and `xhigh`; the
 other rows also accept `minimal`, which is the default on
-`gemini-3.5-flash-lite` and the 3.1 Flash-Lite rows. Google also documents
-`xhigh` for `gemini-4-hydrogen` and `gemini-4-neon`; Meerkat does not send
-it: a `reasoning_effort` of `xhigh` on either model is refused as
-`unsupported_level` (`supported`: `low`, `medium`, `high`), and the Gemini
-`provider_tag` has no such value.
+`gemini-3.5-flash-lite` and the 3.1 Flash-Lite rows. Google documents
+`xhigh` for `gemini-4-hydrogen` and `gemini-4-neon`. On `gemini-4-hydrogen`
+(0.9.23) a `reasoning_effort` of `xhigh` is sent as `thinkingLevel: "xhigh"`
+on the Gemini API (Google's thinking guide lists it) and on Vertex AI
+(documented for the model on Google Cloud's model page, while the API
+reference's list of the field's values does not name it; not confirmed by a
+live request). If Google Cloud does not take the value, its HTTP 400 ends
+the turn as a provider error that is not retried: `llm_failure` (`-32010` on
+JSON-RPC), reason `llm_provider_error` with `provider_error_kind`
+`invalid_request` and Google's message; choosing `high` avoids it. On the
+Code Assist backend `xhigh` is refused as `unsupported_level` (`supported`:
+`low`, `medium`, `high`). On Copilot it is never sent: the refusal's reason
+and list come from the account's entry for the model, as for every level on
+that route (`unsupported_level` with the levels the entry states among
+`low`, `medium` and `high`; `supported_levels_unknown` or
+`supported_levels_unavailable` when the entry states none or the account's
+list is not loaded). A turn reasoning preference of `xhigh` is applied on
+the same two routes and recorded as not applied elsewhere. A turn that
+prefers `xhigh` and falls back to `gemini-4-hydrogen` is judged on the
+target's own route from the retry itself on: on those two routes the retry
+carries `xhigh`, and the requests that follow on the target, in the same
+turn and in later ones, are judged the same way. On `gemini-4-neon` Meerkat
+does not send it: `xhigh` is refused as
+`unsupported_level` (`supported`: `low`, `medium`, `high`). The Gemini
+`provider_tag` has no `xhigh` for any model, so the level is chosen with
+`reasoning_effort`, never with the tag's `thinking_level`.
 
 Custom hosted models (an API provider serves an id the catalog lacks):
 
@@ -213,17 +247,18 @@ controls.
 Capability flags come from the catalog row, never from the model name:
 
 - `vision` / `image_input` (images in user messages): every built-in row
-  except `gpt-live-1.1`, `gpt-live-1` and `gpt-live-1-codex`.
+  except `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1` and `gpt-live-1-codex`.
 - `image_tool_results`: images inside tool results. All built-in text rows;
   not the realtime rows. Self-hosted aliases only with `api_style =
   "responses"`.
 - `inline_video`: Gemini rows only.
-- `realtime`: `gpt-realtime-2`, `gpt-live-1.1`, `gpt-live-1`, `gpt-live-1-codex`.
+- `realtime`: `gpt-realtime-2`, `gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1`, `gpt-live-1-codex`.
 - `image_generation` through the chat model: OpenAI GPT-5.x rows and
   `gpt-realtime-2`; not the GPT-6 rows.
 - Provider-native web search: every text row except `gpt-5.3-codex`.
 - Forced tool choice (`required` or a named tool) is refused locally on
-  `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2` and
+  `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-opus-5-5`,
+  `claude-sonnet-5-5`, `claude-fable-5-2` and
   `claude-fable-5-1` (`ModelDoesNotSupportForcedToolChoice`).
 - Sampling: the Claude 5 family (including `claude-haiku-5-5`), Claude Opus
   4.8/4.7, all GPT-5.x and GPT-6 rows, `gemini-4-carbon`, `gemini-4-argon`,
@@ -231,13 +266,14 @@ Capability flags come from the catalog row, never from the model name:
   `gemini-3.5-flash-lite` take no
   `temperature`, `top_p` or `top_k` (`supports_temperature: false`). The Anthropic and
   OpenAI clients drop a generic `temperature` for them. The
-  `gemini-4-hydrogen` and `gemini-4-neon` rows carry the same three flags false,
+  `gemini-helium`, `gemini-4-hydrogen` and `gemini-4-neon` rows carry the same three flags false,
   so each catalog profile reports `supports_temperature: false`.
 - Default per-call timeout (catalog `call_timeout_secs`): 300 s for Claude
   Opus and Fable rows, 120 s for Sonnet rows, `claude-haiku-5-5` and the
   Gemini Flash and Flash-Lite rows, 60 s for Haiku 4.5, 600 s for OpenAI rows
   and `gemini-3.1-pro-preview`, 900 s for `gemini-4-carbon`,
-  `gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon`, 7200 s for `gpt-5.5-pro`. Custom
+  `gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon`, 1200 s for `gemini-helium`,
+  7200 s for `gpt-5.5-pro`. Custom
   and self-hosted entries set their own.
 
 Thinking and effort are typed per model (tables above); `between_tools`, and
@@ -407,15 +443,17 @@ run with `rkat run --no-web-search`, or in config with
   `live/open` with an execution identity over WebRTC and an OpenAI API-key
   binding. Requires the opt-in `openai-live` build feature, which default
   binaries do not enable. It is the model the public Live path opens since
-  0.9.20 (`meerkat::GPT_LIVE_PUBLIC_MODEL`); a host keeps the original model
-  by naming `gpt-live-1` in its identity. The execution profile id is the
-  same for both: `openai.gpt-live-1.client-context.v1`.
+  0.9.20 (`meerkat::GPT_LIVE_PUBLIC_MODEL`). A host can select `gpt-live-1.2`
+  or `gpt-live-1` in its identity. All three use the execution profile
+  `openai.gpt-live-1.client-context.v1`.
 - `gpt-live-1-codex`: experimental private path (`experimental-gpt-live`),
   deprecated since 0.8.38; use `gpt-live-1.1`.
 - Image generation (`generate_image` builtin) models: OpenAI
   `gpt-image-2.6-sunburst` (default since 0.9.11), `gpt-image-2.6-flare`,
   `gpt-image-2` (the default before 0.9.11; select it by model to keep it);
   Gemini `gemini-nano-banana-2.1` (default since 0.9.1),
+  `gemini-nano-banana-3` (used only when a request names it; Google offers
+  it on the paid tier of the Gemini API only),
   `gemini-3.1-flash-image-preview` (the 0.9.0 default; select it by model to
   keep it), `gemini-3-pro-image-preview`, `gemini-2.5-flash-image`.
 
@@ -586,7 +624,7 @@ content filters).
 
 | Symptom | Cause and fix |
 |---|---|
-| Plain `rkat run` asks for OpenAI credentials, or ignores a login | The global default is `gpt-6-astra`. Pass `-m`, `-p` or `--auth-binding global:<binding>`, or set `rkat --default-model`. |
+| Plain `rkat run` asks for OpenAI credentials, or ignores a login | The global default is `gpt-6.3-astra`. Pass `-m`, `-p` or `--auth-binding global:<binding>`, or set `rkat --default-model`. |
 | `cannot infer provider from model '<id>'` | Not in the registry. Fix the id (`rkat models`) or add `[models.<id>]` / `[self_hosted.models.<alias>]`. |
 | `model profile '<p>:<m>' is unavailable` | A provider hint with an unregistered model; declare it under `[models.<id>]`. |
 | `provider_error_kind` `quota_exhausted` or `policy_stop` | Non-retryable: the turn fails on the first answer. Quota: HTTP 402, a 429 naming exhausted quota or a spend cap (`insufficient_quota`, an Anthropic usage limit), or Gemini `429 RESOURCE_EXHAUSTED` whose `QuotaFailure` names a daily (`...PerDay...`) window or a zero quota; per-minute Gemini limits stay retryable rate limits. Top up or wait for the reset. Policy: the provider stopped the conversation for review (`misalignment_policy_violation`); it never triggers retry or model fallback. |

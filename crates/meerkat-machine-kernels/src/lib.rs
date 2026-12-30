@@ -82,7 +82,11 @@ pub mod test_oracle {
 // Workspace test selections must enable the verification features they declare.
 #[cfg(all(
     test,
-    not(all(feature = "test-oracle", feature = "transition-exclusivity-checks"))
+    not(all(
+        feature = "test-oracle",
+        feature = "transition-exclusivity-checks",
+        feature = "typed-records"
+    ))
 ))]
 mod test_features_canary {
     fn require<T>() {
@@ -90,7 +94,7 @@ mod test_features_canary {
             let _ = size_of::<T>();
             assert!(
                 option_env!("MEERKAT_WORKSPACE_TEST_FEATURES").is_none(),
-                "Workspace tests require `cargo test -p meerkat-machine-kernels --features test-oracle,transition-exclusivity-checks`"
+                "Workspace tests require `cargo test -p meerkat-machine-kernels --features test-oracle,transition-exclusivity-checks,typed-records`"
             );
         }
     }

@@ -43,11 +43,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::mob_handle_runtime::DelegateIdleRetireOverride;
 use crate::runtime::{
-    IdentityRotationIntent, IdentityToolRecord, LifecycleEffectFailure, LifecycleEffectIntent,
-    LifecycleEffectKind, LifecycleIntentKey, LifecycleIntentSlot, LifecycleProjectionCursor,
-    MemberIdleRetireOverrideRecord, MetadataStoreError, MobRecordsRelease, PersistentMetadataStore,
-    RecordRetention, decode_identity_record, encode_identity_record,
-    lifecycle_effect_failure_order,
+    CompactionFloorRecord, IdentityRotationIntent, IdentityToolRecord, LifecycleEffectFailure,
+    LifecycleEffectIntent, LifecycleEffectKind, LifecycleIntentKey, LifecycleIntentSlot,
+    LifecycleProjectionCursor, MemberIdleRetireOverrideRecord, MetadataStoreError,
+    MobRecordsRelease, PersistentMetadataStore, RecordRetention, decode_identity_record,
+    encode_identity_record, lifecycle_effect_failure_order,
 };
 
 /// Meta's record family on a host store realm: one record scope per
@@ -74,10 +74,12 @@ const CURSOR_PREFIX: &str = "cursor/";
 const IDLE_PREFIX: &str = "idle/";
 const TOOLS_PREFIX: &str = "tools/";
 const ROTATION_PREFIX: &str = "rotation/";
+const COMPACTION_FLOOR_PREFIX: &str = "floor/";
 const LIFECYCLE_PREFIX: &str = "lifecycle/";
 const EFFECT_PREFIX: &str = "effect/";
 const FAILURE_PREFIX: &str = "failure/";
 const HARVEST_FAILURE_PREFIX: &str = "harvest-failure/";
+const SCOPE_FAILURE_PREFIX: &str = "scope-failure/";
 
 /// The key prefix of the realm documents
 /// ([`PersistentMetadataStore::realm_document`]): the document's key follows.
@@ -120,6 +122,16 @@ fn identity_tools_key(mob_id: &str, identity: &str) -> String {
 /// every rotation intent of the mob.
 fn identity_rotation_key(mob_id: &str, identity: &str) -> String {
     format!("{ROTATION_PREFIX}{}:{mob_id}{identity}", mob_id.len())
+}
+
+/// An identity's compaction floor record, injective over (mob id, identity)
+/// as [`idle_key`] is; with an empty identity, the prefix of every
+/// compaction floor record of the mob.
+fn compaction_floor_key(mob_id: &str, identity: &str) -> String {
+    format!(
+        "{COMPACTION_FLOOR_PREFIX}{}:{mob_id}{identity}",
+        mob_id.len()
+    )
 }
 
 /// A mob's lifecycle projection cursor.
@@ -177,7 +189,14 @@ fn lifecycle_failure_key_of(
             "{}{generation}/{identity}",
             lifecycle_harvest_failure_prefix(mob_id)
         ),
-        _ => format!(
+        LifecycleEffectKind::SessionScopeDrop => format!(
+            "{}{generation}/{identity}",
+            lifecycle_scope_failure_prefix(mob_id)
+        ),
+        LifecycleEffectKind::AfterCreate
+        | LifecycleEffectKind::RetirementHook
+        | LifecycleEffectKind::ExitInterview
+        | LifecycleEffectKind::Distillation => format!(
             "{}{generation}/{}/{identity}",
             lifecycle_failure_prefix(mob_id),
             effect.as_str()
@@ -185,8 +204,13 @@ fn lifecycle_failure_key_of(
     }
 }
 
-/// The prefix of every lifecycle effect failure of `mob_id` but its
-/// compaction harvests'.
+/// Earlier readers decode only their known kinds. Never put a new
+/// effect kind in a prefix those readers scan.
+fn lifecycle_scope_failure_prefix(mob_id: &str) -> String {
+    format!("{SCOPE_FAILURE_PREFIX}{}:{mob_id}", mob_id.len())
+}
+
+/// Failures understood by the original projection.
 fn lifecycle_failure_prefix(mob_id: &str) -> String {
     format!("{FAILURE_PREFIX}{}:{mob_id}", mob_id.len())
 }
@@ -314,24 +338,29 @@ impl MetaDocuments {
     }
 
     /// The document `key`, `None` when the realm holds none.
+    ///
+    /// The scope is held as a write holds it and never armed: however the
+    /// read ends, it is let go through the realm, which lets a scope with a
+    /// call queued for it go where that call can run.
     pub(crate) async fn read(&self, key: &str) -> Result<Option<Arc<Vec<u8>>>, MetaDocumentError> {
         let id = ScopeId::new(META_DOCUMENT_FAMILY, key);
-        let mut guards = self.realm.lock_scopes(std::slice::from_ref(&id)).await;
-        let Some(mut state) = guards.pop() else {
+        let guards = self.realm.lock_scopes(std::slice::from_ref(&id)).await;
+        let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), guards);
+        let Some(state) = scopes.guards_mut().first_mut() else {
             return Err(MetaDocumentError::Store {
                 key: key.to_string(),
                 error: SpiError::Misuse("a locked document scope is missing".to_string()),
             });
         };
         self.realm
-            .check_scope(&state)
+            .check_scope(state)
             .map_err(Self::store_error(key))?;
         if !state.exists() {
             return Ok(None);
         }
         let mut pinned = self
             .realm
-            .pinned_values(&mut state)
+            .pinned_values(state)
             .await
             .map_err(Self::store_error(key))?;
         Ok(pinned.remove(DOCUMENT_ENTRY))
@@ -933,6 +962,53 @@ impl PersistentMetadataStore for SpiMetadataStore {
             .map_err(io_error)
     }
 
+    /// A document of the host store realm: as durable as the realm.
+    async fn set_compaction_floor_record(
+        &self,
+        record: &CompactionFloorRecord,
+    ) -> Result<Option<RecordRetention>, MetadataStoreError> {
+        let key = compaction_floor_key(&record.mob_id, &record.identity);
+        let document = encode_identity_record(record)?.into_bytes();
+        self.documents
+            .write(&key, Some(document))
+            .await
+            .map_err(io_error)?;
+        Ok(Some(RecordRetention::Durable))
+    }
+
+    async fn clear_compaction_floor_record(
+        &self,
+        mob_id: &str,
+        identity: &str,
+    ) -> Result<(), MetadataStoreError> {
+        self.documents
+            .write(&compaction_floor_key(mob_id, identity), None)
+            .await
+            .map_err(io_error)
+    }
+
+    async fn compaction_floor_records(
+        &self,
+        mob_id: &str,
+    ) -> Result<Vec<CompactionFloorRecord>, MetadataStoreError> {
+        let mut records = Vec::new();
+        for key in self
+            .documents
+            .keys_with_prefix(&compaction_floor_key(mob_id, ""))
+        {
+            let Some(bytes) = self.documents.read(&key).await.map_err(io_error)? else {
+                continue;
+            };
+            let record: CompactionFloorRecord = decode_identity_record(&bytes)?;
+            // The key prefix carries the mob id's length, so it names
+            // exactly this mob's records.
+            if record.mob_id == mob_id {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
     /// Written through, never coalesced: the cursor says which lifecycle
     /// side effects ran, so it lands before this answers.
     async fn lifecycle_projection_cursor(
@@ -1102,9 +1178,11 @@ impl PersistentMetadataStore for SpiMetadataStore {
             idle_key(mob_id, ""),
             identity_tools_key(mob_id, ""),
             identity_rotation_key(mob_id, ""),
+            compaction_floor_key(mob_id, ""),
             lifecycle_effect_prefix(mob_id),
             lifecycle_failure_prefix(mob_id),
             lifecycle_harvest_failure_prefix(mob_id),
+            lifecycle_scope_failure_prefix(mob_id),
         ] {
             keys.extend(self.documents.keys_with_prefix(&prefix));
         }
@@ -1148,6 +1226,27 @@ impl PersistentMetadataStore for SpiMetadataStore {
             .map_err(io_error)
     }
 
+    async fn compare_exchange_realm_document(
+        self: std::sync::Arc<Self>,
+        key: &str,
+        expected: Option<std::sync::Arc<str>>,
+        replacement: std::sync::Arc<str>,
+    ) -> Result<bool, MetadataStoreError> {
+        self.documents
+            .update(&realm_document_key(key), |current| {
+                Ok(if current == expected.as_deref().map(str::as_bytes) {
+                    (
+                        DocumentChange::Replace(replacement.as_bytes().to_vec()),
+                        true,
+                    )
+                } else {
+                    (DocumentChange::Keep, false)
+                })
+            })
+            .await
+            .map_err(io_error)
+    }
+
     async fn realm_document_keys(&self, prefix: &str) -> Result<Vec<String>, MetadataStoreError> {
         Ok(self
             .documents
@@ -1162,7 +1261,7 @@ impl SpiMetadataStore {
     /// Every lifecycle effect failure of `mob_id`, each with its document
     /// key, in the order
     /// [`PersistentMetadataStore::lifecycle_effect_failures`] reads them:
-    /// the documents under both failure prefixes.
+    /// the documents under every failure prefix.
     async fn lifecycle_effect_failures_of(
         &self,
         mob_id: &str,
@@ -1171,6 +1270,7 @@ impl SpiMetadataStore {
         let keys = [
             lifecycle_failure_prefix(mob_id),
             lifecycle_harvest_failure_prefix(mob_id),
+            lifecycle_scope_failure_prefix(mob_id),
         ]
         .iter()
         .flat_map(|prefix| self.documents.keys_with_prefix(prefix))

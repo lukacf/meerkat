@@ -170,30 +170,34 @@ v1 (recorded v2 hardening).
 
 ## Pick only what you need
 
+Choose one dependency declaration below. If the version shown is not on crates.io yet,
+[choose a published version](/rust/overview#choose-a-published-version)
+for all Meerkat crates and use the examples from that release.
+
 ```toml
 # Minimal: just the agent loop
 [dependencies]
-meerkat = { version = "=0.9.21", default-features = false, features = ["anthropic"] }
+meerkat = { version = "=0.9.41", default-features = false, features = ["anthropic"] }
 
 # Add persistence
-meerkat = { version = "=0.9.21", default-features = false, features = ["anthropic", "session-store"] }
+meerkat = { version = "=0.9.41", default-features = false, features = ["anthropic", "session-store"] }
 
 # Add compaction
-meerkat = { version = "=0.9.21", default-features = false, features = ["anthropic", "session-store", "session-compaction"] }
+meerkat = { version = "=0.9.41", default-features = false, features = ["anthropic", "session-store", "session-compaction"] }
 
 # Add facade-local predicate-schedule helper re-exports. The schedule service
 # and WorkGraph substrate are already linked.
-meerkat = { version = "=0.9.21", default-features = false, features = ["anthropic", "session-store", "schedule"] }
+meerkat = { version = "=0.9.41", default-features = false, features = ["anthropic", "session-store", "schedule"] }
 
 # Broad native facade with WebSocket live support
-meerkat = { version = "=0.9.21", features = [
+meerkat = { version = "=0.9.41", features = [
   "all-providers", "openai-realtime", "session-store", "session-compaction",
   "memory-store-session", "comms", "mcp", "skills", "schedule", "live",
   "atif", # 0.8.23+
 ] }
 
 # WebRTC is separate and still needs `rkat-rpc --live-webrtc` at runtime
-meerkat = { version = "=0.9.21", features = ["openai-realtime", "live-webrtc"] }
+meerkat = { version = "=0.9.41", features = ["openai-realtime", "live-webrtc"] }
 ```
 
 ## Runtime capabilities
@@ -376,7 +380,7 @@ output are derived projections.
 | `vision` | Model can process image content in user messages | Yes | Yes for chat, Responses, and `gpt-realtime-2`; no for GPT Live rows | Yes |
 | `image_tool_results` | Model can process image content in tool results | Yes | Yes for current chat and Responses rows; no for `gpt-realtime-2` or GPT Live rows | Yes |
 | `inline_video` | Model can process video content in user messages, including inline bytes and provider-readable URI references | No | No | Yes |
-| `realtime` | Model can back a caller-initiated live channel | No | `gpt-realtime-2` (Realtime), `gpt-live-1.1` and `gpt-live-1` (stable public Live), `gpt-live-1-codex` (experimental/private Live) | No current catalog row |
+| `realtime` | Model can back a caller-initiated live channel | No | `gpt-realtime-2` (Realtime), `gpt-live-1.2`, `gpt-live-1.1` and `gpt-live-1` (stable public Live), `gpt-live-1-codex` (experimental/private Live) | No current catalog row |
 | `supports_web_search` | Model supports provider-native web search tools | Yes | Yes for chat catalog rows; not `gpt-realtime-2`, GPT Live, or Codex | Yes |
 
 Catalog eligibility is not host availability. `gpt-realtime-2` uses the

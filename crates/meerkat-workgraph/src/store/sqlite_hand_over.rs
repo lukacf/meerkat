@@ -36,20 +36,24 @@
 //! Calls that stay on the caller's thread, each for its own reason:
 //!
 //! - the trait's synchronous methods, which have no future to hand over;
-//! - a call that carries a callback of the host's, which runs inside the
-//!   operation and so on the thread the host called from: an insert under
-//!   an admission fence ([`WorkGraphStore::insert_item_admitted_with_fence`],
-//!   [`WorkGraphStore::insert_item_admitted_with_targets`] with a fence) and
-//!   an order step under a hold
-//!   ([`WorkGraphStore::commit_order_step_while`]), whose hold is borrowed;
+//! - an insert under an admission fence, a callback of the host's that runs
+//!   inside the operation and so on the thread the host called from
+//!   ([`WorkGraphStore::insert_item_admitted_with_fence`],
+//!   [`WorkGraphStore::insert_item_admitted_with_targets`] with a fence);
+//! - an order step under a hold the caller lends
+//!   ([`WorkGraphStore::commit_order_step_while`]): a borrowed hold cannot
+//!   be taken to another thread. A caller that owns its hold hands the step
+//!   over with it ([`WorkGraphStore::commit_order_step_held`]), and the
+//!   hold is then asked on the blocking thread, inside the transaction;
 //! - a host's own acts at its start and an operator's reconciliation
 //!   ([`WorkGraphStore::attention_ledger_host_start`],
 //!   [`WorkGraphStore::opt_into_named_audiences`],
 //!   [`WorkGraphStore::reconcile_attention_ledger_record_for_host`]);
 //! - [`WorkGraphStore::get_store_time_utc`], which reads no store.
 //!
-//! The responsibility register's store and the attention weighing ledger
-//! are other faces of this store and are not handed over here.
+//! The register also uses this runner for reads, unheld writes and writes
+//! under owned holds. Borrowed register holds stay on the caller’s thread.
+//! The attention weighing ledger is a separate face of this store.
 
 use std::future::Future;
 use std::pin::pin;
@@ -75,6 +79,7 @@ impl SqliteWorkGraphStore {
     fn for_a_blocking_thread(&self) -> Self {
         Self {
             path: self.path.clone(),
+            register_writer: Arc::clone(&self.register_writer),
             attention_continuity_witness: Arc::clone(&self.attention_continuity_witness),
             built_for_an_opted_in_host: Arc::clone(&self.built_for_an_opted_in_host),
             wait_timer: self.wait_timer.clone(),
@@ -86,7 +91,7 @@ impl SqliteWorkGraphStore {
 
 /// What a call answers when the runtime did not run its operation: it was
 /// shutting down before a blocking thread took the work. Nothing ran.
-pub(super) trait NotRun {
+pub(crate) trait NotRun {
     fn not_run() -> Self;
 }
 
@@ -154,7 +159,7 @@ fn not_answered_at_once() {
 ///
 /// The blocking thread writes its log lines where the caller's are written:
 /// to the caller's dispatcher, inside the caller's span.
-pub(super) async fn hand_over<T, W>(store: &SqliteWorkGraphStore, work: W) -> T
+pub(crate) async fn hand_over<T, W>(store: &SqliteWorkGraphStore, work: W) -> T
 where
     T: NotRun + Send + 'static,
     W: for<'a> FnOnce(OnThisThread<'a>) -> T + Send + 'static,
@@ -188,21 +193,27 @@ where
 }
 
 /// What this crate's own rows count on the thread that runs a store
-/// operation (`wait_read_probe`), taken to the thread that awaited it.
-/// Outside those rows nothing is counted and nothing is carried.
+/// operation (`wait_read_probe`, `item_read_probe`), taken to the thread
+/// that awaited it. Outside those rows nothing is counted and nothing is
+/// carried.
 mod counted_by_the_rows {
     pub(super) struct Counting;
 
     pub(super) struct Counted {
         #[cfg(test)]
         reads: (usize, usize),
+        #[cfg(test)]
+        item_rows: usize,
     }
 
     pub(super) fn begin() -> Counting {
         // A blocking thread is reused: what an earlier operation left
         // counted on it is not this operation's.
         #[cfg(test)]
-        let _ = super::super::wait_read_probe::take();
+        {
+            let _ = super::super::wait_read_probe::take();
+            let _ = super::super::item_read_probe::take();
+        }
         Counting
     }
 
@@ -211,6 +222,8 @@ mod counted_by_the_rows {
             Counted {
                 #[cfg(test)]
                 reads: super::super::wait_read_probe::take(),
+                #[cfg(test)]
+                item_rows: super::super::item_read_probe::take(),
             }
         }
     }
@@ -218,13 +231,26 @@ mod counted_by_the_rows {
     impl Counted {
         pub(super) fn carry_to_this_thread(self) {
             #[cfg(test)]
-            super::super::wait_read_probe::add(self.reads);
+            {
+                super::super::wait_read_probe::add(self.reads);
+                super::super::item_read_probe::add(self.item_rows);
+            }
         }
     }
 }
 
 #[async_trait]
 impl WorkGraphStore for SqliteWorkGraphStore {
+    async fn work_disposition(
+        &self,
+        operation: crate::WorkDispositionOperation,
+    ) -> Result<(Vec<crate::WorkDispositionReceipt>, Vec<WorkItem>), WorkGraphError> {
+        hand_over(self, move |store| {
+            answered(store.work_disposition(operation))
+        })
+        .await
+    }
+
     fn kind(&self) -> WorkGraphStoreKind {
         OnThisThread(self).kind()
     }
@@ -676,6 +702,17 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         .await
     }
 
+    async fn execution_bind_event(
+        &self,
+        binding: &WorkExecutionBinding,
+    ) -> Result<Option<WorkGraphEvent>, WorkGraphError> {
+        let binding = binding.clone();
+        hand_over(self, move |store| {
+            answered(store.execution_bind_event(&binding))
+        })
+        .await
+    }
+
     async fn get_execution_binding_by_target_run(
         &self,
         realm_id: &str,
@@ -948,6 +985,27 @@ impl WorkGraphStore for SqliteWorkGraphStore {
     ) -> Result<WorkItem, AttentionMarkedWriteError> {
         hand_over(self, move |store| {
             answered(store.update_item_and_attention_cas_written_by(
+                item,
+                expected_previous_revision,
+                item_event,
+                attention_updates,
+                written_by,
+            ))
+        })
+        .await
+    }
+
+    async fn update_item_and_attention_with_readiness(
+        &self,
+        item: WorkItem,
+        expected_previous_revision: u64,
+        item_event: WorkGraphEvent,
+        attention_updates: Vec<(WorkAttentionBinding, u64, WorkGraphEvent)>,
+        written_by: Option<AttentionItemWriteMark>,
+    ) -> Result<(WorkItem, Option<crate::WorkGraphDependenciesReady>), AttentionMarkedWriteError>
+    {
+        hand_over(self, move |store| {
+            answered(store.update_item_and_attention_with_readiness(
                 item,
                 expected_previous_revision,
                 item_event,
@@ -1432,6 +1490,30 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         hold: &dyn crate::order_hold::WorkOrderCommitHold,
     ) -> Result<crate::order_hold::WorkOrderHeldStepOutcome, WorkGraphError> {
         OnThisThread(self).commit_order_step_while(step, hold).await
+    }
+
+    async fn commit_order_step_held(
+        &self,
+        step: WorkOrderStepCommit,
+        hold: Arc<dyn crate::order_hold::WorkOrderCommitHold>,
+    ) -> Result<crate::order_hold::WorkOrderHeldStepOutcome, WorkGraphError> {
+        hand_over(self, move |store| {
+            answered(store.commit_order_step_held(step, hold))
+        })
+        .await
+    }
+
+    async fn visit_order_subject_held(
+        &self,
+        scope: crate::WorkOrderScope,
+        id: WorkOrderId,
+        reader: crate::WorkGraphAudienceGrant,
+        visit: crate::WorkOrderSubjectVisit,
+    ) -> Result<bool, WorkGraphError> {
+        hand_over(self, move |store| {
+            answered(store.visit_order_subject_held(scope, id, reader, visit))
+        })
+        .await
     }
 
     async fn get_order(

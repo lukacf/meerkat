@@ -233,8 +233,28 @@ struct FenceControl {
     tool_hold: AtomicBool,
     /// The row's word to a call of `probe` that waits for it.
     tool_release: tokio::sync::Notify,
+    /// The row's tools also offer `relay`, a tool Core takes for one that
+    /// sends to another agent.
+    relay_tool: AtomicBool,
+    /// How many calls of `relay` ran.
+    relayed: AtomicUsize,
     /// Every request the row's models received, in order, as it serializes.
     model_requests: StdMutex<Vec<serde_json::Value>>,
+    /// The command a call of Core's `shell` tool runs ([`ModelStep::Shell`]).
+    /// While it is set, the row's agents are built with that tool, under
+    /// process custody, in place of the row's own tools
+    /// ([`Self::offer_shell`]). While it is unset, a row builds what it
+    /// always built.
+    shell_command: StdMutex<Option<String>>,
+    /// The next host commit of this kind answers `Indeterminate`, having
+    /// applied its batch when the word is `true` and nothing when it is
+    /// `false`, and stays unsettled as [`Self::unsettled_batch`]
+    /// ([`Self::unsettle_next_commit_of`]).
+    unsettle_next_commit_of: StdMutex<Option<(CommitOf, bool)>>,
+    /// From the row's word on, the host refuses every commit that carries a
+    /// round of a run as invalid, applying nothing of it
+    /// ([`Self::refuse_round_commits`]).
+    refuse_round_commits: AtomicBool,
 }
 
 impl FenceControl {
@@ -407,6 +427,110 @@ impl FenceControl {
             .get()
             .and_then(|realm| realm.upgrade())
             .is_some_and(|realm| !realm.lease_is_live())
+    }
+
+    /// Build the row's agents with Core's `shell` tool, under process
+    /// custody, in place of the row's own tools: a call of it
+    /// ([`ModelStep::Shell`]) runs `command`.
+    fn offer_shell(&self, command: String) {
+        *self
+            .shell_command
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(command);
+    }
+
+    /// The command a call of Core's `shell` tool runs, when the row offers
+    /// that tool ([`Self::offer_shell`]).
+    fn shell_command(&self) -> Option<String> {
+        self.shell_command
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Keep the next host commit of the kind `which` unsettled, whatever the
+    /// runtime commits before it. With Core's `shell` tool the runtime
+    /// commits its operations between the end of a call and the round's
+    /// commit that carries the call's result, so the next commit of any kind
+    /// ([`Self::unsettle_next_commit`]) is the operations', when it comes
+    /// first, and a row names the one it means.
+    fn unsettle_next_commit_of(&self, which: CommitOf, applied: bool) {
+        *self
+            .unsettle_next_commit_of
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((which, applied));
+    }
+
+    /// Take the row's word for the next commit of a kind
+    /// ([`Self::unsettle_next_commit_of`]), when `batch` is of that kind: it
+    /// appends a row of the kind's family, whose key follows the row's
+    /// header.
+    fn take_unsettle_for_a_commit_of(&self, batch: &CommitBatch) -> Option<bool> {
+        let mut word = self
+            .unsettle_next_commit_of
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (which, applied) = (*word)?;
+        let family = which.family();
+        let of_the_kind = batch.updates().iter().any(|update| {
+            update.append.iter().any(|row| {
+                // The key is within the row's first 24 bytes.
+                row.as_bytes()
+                    .windows(family.len())
+                    .take(24 - family.len())
+                    .any(|key| key == family)
+            })
+        });
+        if !of_the_kind {
+            return None;
+        }
+        *word = None;
+        Some(applied)
+    }
+
+    /// Whether `batch` carries a round of a run: it appends a row of the
+    /// run's provisional tail, whose key follows the row's header.
+    fn carries_a_round(batch: &CommitBatch) -> bool {
+        batch.updates().iter().any(|update| {
+            update.append.iter().any(|row| {
+                // The key is within the row's first 24 bytes.
+                row.as_bytes().windows(3).take(22).any(|key| key == b"wpt")
+            })
+        })
+    }
+
+    /// From now on the host refuses every commit that carries a round of a
+    /// run as invalid (a request that breaks a limit), applying nothing.
+    fn refuse_round_commits(&self) {
+        self.refuse_round_commits.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the host refuses `batch` as invalid
+    /// ([`Self::refuse_round_commits`]).
+    fn refuses(&self, batch: &CommitBatch) -> bool {
+        self.refuse_round_commits.load(Ordering::SeqCst) && Self::carries_a_round(batch)
+    }
+}
+
+/// A kind of commit of a runtime that a row can name
+/// ([`FenceControl::unsettle_next_commit_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommitOf {
+    /// A round of a run: the commit appends a row of the run's provisional
+    /// tail.
+    Round,
+    /// The runtime's operations: the commit appends a row of its operations
+    /// snapshot.
+    Operations,
+}
+
+impl CommitOf {
+    /// The key of the kind's rows.
+    fn family(self) -> &'static [u8] {
+        match self {
+            Self::Round => b"wpt",
+            Self::Operations => b"ops",
+        }
     }
 }
 
@@ -628,12 +752,18 @@ impl HostStore for FenceHost {
                 "the row keeps this batch unsettled".to_string(),
             ));
         }
+        if self.control.refuses(batch) {
+            return Err(HostStoreError::Invalid(
+                "the row's store refuses a batch that carries a round".to_string(),
+            ));
+        }
         let unsettle = self
             .control
             .unsettle_next_commit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+            .take()
+            .or_else(|| self.control.take_unsettle_for_a_commit_of(batch));
         if let Some(applied) = unsettle {
             *self
                 .control
@@ -738,6 +868,27 @@ enum ModelStep {
     /// Wait for the row's word ([`FenceControl::model_release`]), then
     /// answer with text.
     HeldText,
+    /// Ask for one call of `relay` under this call id
+    /// ([`FenceControl::relay_tool`]).
+    Relay(&'static str),
+    /// Ask for one call of Core's `shell` tool under this call id, with the
+    /// row's command ([`FenceControl::offer_shell`]).
+    Shell(&'static str),
+    /// Fail the request with an error the agent's loop does not retry (an
+    /// invalid request).
+    Refused,
+    /// Fail the request with an error the agent's loop retries (503).
+    Overloaded,
+    /// Fail the request as a model call whose authorization cannot be
+    /// obtained fails: nothing is sent, and the agent's loop ends the run
+    /// with that error and no terminal of its turn.
+    Unauthorized,
+    /// Ask for one call of Core's `shell` tool under the first call id, with
+    /// the row's command, unless the request carries the second text (a
+    /// call id, or the beginning of one): then answer with text. So a model
+    /// that is shown a call of the command does not ask for it again, and
+    /// one that is asked from a transcript without it does.
+    ShellUnlessShown(&'static str, &'static str),
 }
 
 /// Answers each request with the next step of its script, and with text past
@@ -823,6 +974,80 @@ impl LlmClient for FenceModel {
                 }),
                 stream::iter,
             ));
+        }
+        if let ModelStep::Relay(id) = step {
+            return Box::pin(stream::iter(vec![
+                Ok(LlmEvent::ToolCallComplete {
+                    id: id.into(),
+                    name: "relay".into(),
+                    args: json!({}),
+                    meta: None,
+                }),
+                Ok(LlmEvent::UsageUpdate { usage }),
+                Ok(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::success(meerkat_core::StopReason::ToolUse),
+                }),
+            ]));
+        }
+        if let ModelStep::Shell(id) = step {
+            let command = self.control.shell_command().unwrap_or_default();
+            return Box::pin(stream::iter(vec![
+                Ok(LlmEvent::ToolCallComplete {
+                    id: id.into(),
+                    name: "shell".into(),
+                    args: json!({ "command": command, "timeout_secs": 60 }),
+                    meta: None,
+                }),
+                Ok(LlmEvent::UsageUpdate { usage }),
+                Ok(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::success(meerkat_core::StopReason::ToolUse),
+                }),
+            ]));
+        }
+        if step == ModelStep::Refused {
+            return Box::pin(stream::once(async {
+                Err(LlmError::InvalidRequest {
+                    message: "the row's provider refuses the request".to_string(),
+                })
+            }));
+        }
+        if step == ModelStep::Overloaded {
+            return Box::pin(stream::once(async { Err(LlmError::ServerOverloaded) }));
+        }
+        if step == ModelStep::Unauthorized {
+            return Box::pin(stream::once(async {
+                Err(LlmError::OperationAuthorizationUnavailable)
+            }));
+        }
+        if let ModelStep::ShellUnlessShown(id, shown) = step {
+            let carries_it = serde_json::to_string(request)
+                .map(|request| request.contains(shown))
+                .unwrap_or(false);
+            if !carries_it {
+                let command = self.control.shell_command().unwrap_or_default();
+                return Box::pin(stream::iter(vec![
+                    Ok(LlmEvent::ToolCallComplete {
+                        id: id.into(),
+                        name: "shell".into(),
+                        args: json!({ "command": command, "timeout_secs": 60 }),
+                        meta: None,
+                    }),
+                    Ok(LlmEvent::UsageUpdate { usage }),
+                    Ok(LlmEvent::Done {
+                        outcome: LlmDoneOutcome::success(meerkat_core::StopReason::ToolUse),
+                    }),
+                ]));
+            }
+            return Box::pin(stream::iter(vec![
+                Ok(LlmEvent::TextDelta {
+                    delta: "probed".into(),
+                    meta: None,
+                }),
+                Ok(LlmEvent::UsageUpdate { usage }),
+                Ok(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+                }),
+            ]));
         }
         if let ModelStep::NamedTools(id, unsettle) = step {
             if let Some(applied) = unsettle {
@@ -929,7 +1154,8 @@ impl LlmClient for FenceModel {
     }
 }
 
-/// One tool, `probe`. Counts its dispatches.
+/// One tool, `probe`, and `relay` beside it when the row asks for it
+/// ([`FenceControl::relay_tool`]). Counts its dispatches.
 struct FenceTools {
     dispatched: AtomicUsize,
     control: Arc<FenceControl>,
@@ -939,15 +1165,31 @@ struct FenceTools {
 #[async_trait]
 impl AgentToolDispatcher for FenceTools {
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
-        vec![Arc::new(ToolDef::new(
+        let mut tools = vec![Arc::new(ToolDef::new(
             "probe",
             "a probe",
             json!({"type":"object"}),
-        ))]
-        .into()
+        ))];
+        if self.control.relay_tool.load(Ordering::SeqCst) {
+            tools.push(Arc::new(
+                ToolDef::new(
+                    "relay",
+                    "sends a word to another agent",
+                    json!({"type":"object"}),
+                )
+                .with_provenance(meerkat_core::ToolProvenance::new(
+                    meerkat_core::ToolSourceKind::Comms,
+                    "relay-row",
+                )),
+            ));
+        }
+        tools.into()
     }
 
     async fn dispatch(&self, call: ToolCallView<'_>) -> Result<ToolDispatchOutcome, ToolError> {
+        if call.name == "relay" {
+            self.control.relayed.fetch_add(1, Ordering::SeqCst);
+        }
         let first = self.dispatched.fetch_add(1, Ordering::SeqCst) == 0;
         match self.closes_during {
             ClosesDuring::SecondCommit => self.control.close_during_next_commit(),
@@ -996,7 +1238,11 @@ impl SessionAgentBuilder for FenceBuilder {
     ) -> Result<FactoryAgent, SessionError> {
         let mut config = AgentBuildConfig::from_create_session_request(request, event_tx);
         config.llm_client_override = Some(self.client.clone());
-        config.tool_dispatcher_override = Some(self.tools.clone());
+        // A row that offers Core's `shell` tool takes the dispatcher the
+        // factory builds; every other row takes the row's own tools.
+        if self.tools.control.shell_command().is_none() {
+            config.tool_dispatcher_override = Some(self.tools.clone());
+        }
         let session_context = match request
             .build
             .as_ref()
@@ -2717,6 +2963,10 @@ async fn a_requeue_stop_suspends_a_facade_run_in_flight_for_the_next_start() {
 /// restart, and the run resuming at the next registration.
 mod unsettled_restart;
 
+/// A round commit left unsettled, then an interrupted writer: the same
+/// process opens the session again once its writer re-acquired.
+mod unsettled_same_process;
+
 /// An orderly stop with a run in flight, a restart over the same store,
 /// and the run going on from its last round.
 mod orderly_stop;
@@ -2724,3 +2974,14 @@ mod orderly_stop;
 /// A run continued after a restart on the input it kept, suspended for a
 /// store fence gap before a round commit of its own, and resumed.
 mod mixed_run_fence_gap;
+
+/// A shell command that ran before its round's result was lost: the resumed
+/// run answers the call from what process custody kept and does not run the
+/// command again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod shell_class;
+
+/// A run that fails after one of its shell commands ran: the command is not
+/// started again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod failed_run_shell;

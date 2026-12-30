@@ -905,6 +905,7 @@ async fn e2e_resume_model_override_recreates_implicit_mob() {
             comms_name: None,
             comms_runtime: None,
             snapshot_context: meerkat_core::service::MobToolSnapshotContext::Standalone,
+            tool_discovery: meerkat_core::ToolDiscovery::default(),
         })
         .await
         .expect("build_mob_tools with model B");

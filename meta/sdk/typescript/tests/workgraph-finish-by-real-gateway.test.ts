@@ -25,6 +25,8 @@ import { join } from "node:path";
 import { Meta } from "../src/index.js";
 import type { MobHandle } from "../src/index.js";
 
+import { enterOwnHomes } from "./own-homes.js";
+
 const gatewayBin = process.env.META_RPC_GATEWAY_BIN;
 const skip = !gatewayBin && "META_RPC_GATEWAY_BIN is not set";
 
@@ -85,9 +87,14 @@ async function launched(dir: string, run: (mob: MobHandle) => Promise<void>): Pr
 
 async function withStateDir(run: (dir: string) => Promise<void>): Promise<void> {
   const dir = mkdtempSync(join(tmpdir(), "meta-finish-by-"));
+  // A gateway takes this process's environment when it is launched. It gets
+  // homes under the row's directory, so that it writes nothing under the
+  // caller's home.
+  const leaveOwnHomes = enterOwnHomes(dir);
   try {
     await run(dir);
   } finally {
+    leaveOwnHomes();
     rmSync(dir, { recursive: true, force: true });
   }
 }

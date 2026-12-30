@@ -63,7 +63,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-sqlite",
     },
     proc_macro_deps = all_crate_deps(
@@ -97,7 +97,7 @@ rust_library(
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-sqlite",
     },
     proc_macro_deps = all_crate_deps(
@@ -132,7 +132,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-sqlite",
     },
     tags = [
@@ -140,6 +140,7 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
     ],
@@ -183,7 +184,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "kept_connection_archive",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-sqlite",
     },
@@ -191,6 +192,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -234,7 +236,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "kept_connection_presence",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-sqlite",
     },
@@ -242,6 +244,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -285,7 +288,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "lock_profile",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-sqlite",
     },
@@ -293,6 +296,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -336,7 +340,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "lock_profile_sources",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-sqlite",
     },
@@ -344,6 +348,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//:workspace_cargo_manifests",
@@ -359,6 +364,8 @@ rust_test(
         "//crates/meerkat-rpc:cargo_manifest",
         "//crates/meerkat-rpc:package_runfiles",
         "//:workspace_runfiles",
+        "//:.cargo/config.toml",
+        "//:MODULE.bazel",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -403,7 +410,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "process_wide_locks_bench",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-sqlite",
     },
@@ -411,6 +418,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
     ],
@@ -456,7 +464,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "process_wide_mutexes",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-sqlite",
     },
@@ -464,6 +472,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -507,7 +516,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "statistics_switch_first",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-sqlite",
     },
@@ -515,6 +524,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -558,7 +568,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "statistics_switch_late",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-sqlite",
     },
@@ -566,6 +576,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",

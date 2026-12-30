@@ -55,7 +55,7 @@ function requireFromSource(name) {
 }
 const officeAgents = requireFromSource("./agents");
 const officeIds = requireFromSource("./types").AGENT_IDS;
-const officeDefinition = officeAgents.buildOfficeDefinition("claude-sonnet-5-5");
+const officeDefinition = officeAgents.buildOfficeDefinition("claude-sonnet-5-6");
 assert.equal(officeIds.length, 10);
 // Each role may call only its own host tool, and nobody gets the task tools.
 for (const id of officeIds) {
@@ -81,7 +81,7 @@ const initialRoleSkills = officeIds.map(id => {
   const request = {
     method: "POST",
     postData: JSON.stringify({
-      model: "claude-sonnet-5-5", messages: [{ role: "user", content: "Bounded fixture control." }],
+      model: "claude-sonnet-5-6", messages: [{ role: "user", content: "Bounded fixture control." }],
     }),
   };
   for (let i = 0; i < 80; i++) fixture.response(request);
@@ -710,8 +710,8 @@ async function main() {
     const lifecycle = await p.eval(`(async()=>{
       const wasm=await import(new URL("./meerkat-pkg/meerkat_web_runtime.js",location.href).href);
       await wasm.default();
-      await wasm.init_runtime_from_config(JSON.stringify({model:"claude-sonnet-5-5",anthropic_api_key:"synthetic-not-a-key"}));
-      const id=String(await wasm.mob_create(JSON.stringify({id:"lifecycle-probe",profiles:{worker:{model:"claude-sonnet-5-5",runtime_mode:"autonomous_host",tools:{comms:true},external_addressable:true}},wiring:{},flows:{}})));
+      await wasm.init_runtime_from_config(JSON.stringify({model:"claude-sonnet-5-6",anthropic_api_key:"synthetic-not-a-key"}));
+      const id=String(await wasm.mob_create(JSON.stringify({id:"lifecycle-probe",profiles:{worker:{model:"claude-sonnet-5-6",runtime_mode:"autonomous_host",tools:{comms:true},external_addressable:true}},wiring:{},flows:{}})));
       const spawned=JSON.parse(await wasm.mob_spawn(id,JSON.stringify([{profile:"worker",agent_identity:"worker",runtime_mode:"autonomous_host"}])));
       const stop=JSON.parse(await wasm.mob_lifecycle(id,"stop"));
       const stoppedStatus=JSON.parse(await wasm.mob_status(id));

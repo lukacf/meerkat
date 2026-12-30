@@ -859,6 +859,57 @@ fn runtime_notice_lead_text_leaves_its_content_to_ordered_lowering() {
     );
 }
 
+/// A tool's structured result is built from a value, whose keys are written
+/// in sorted order, and the JSON layer refuses text in which an object's
+/// first key is its own reserved one. So a result in which that key would
+/// stand first is refused where the result is built, before anything of it
+/// is kept, and a result that is taken reads back as it was written: with
+/// the key behind one that sorts before it, under another name of the
+/// namespace, or only resembled.
+#[test]
+fn a_structured_result_with_the_json_layers_own_key_is_refused_or_reads_back() {
+    for refused in [
+        json!({ "$serde_json::private::RawValue": "{}" }),
+        json!({ "rows": 2, "$serde_json::private::RawValue": "{}" }),
+        json!({ "rows": [{ "id": 1, "$serde_json::private::RawValue": "[1]" }] }),
+    ] {
+        assert!(
+            ContentBlock::structured(&refused).is_err(),
+            "{refused}: refused where the result is built"
+        );
+    }
+
+    for taken in [
+        json!({ "!rows": 2, "$serde_json::private::RawValue": "{}" }),
+        json!({ "rows": 2, "$serde_json::private::Other": 1 }),
+        json!({ "$serde_json": 1, "$serde_json::private": 2 }),
+        json!({ "text": "$serde_json::private::RawValue" }),
+    ] {
+        let block = ContentBlock::structured(&taken)
+            .unwrap_or_else(|error| panic!("{taken}: taken where the result is built: {error}"));
+        let message = Message::tool_results(vec![ToolResult::with_blocks(
+            "tc_1".to_string(),
+            vec![block],
+            false,
+        )]);
+        let written = serde_json::to_string(&message)
+            .unwrap_or_else(|error| panic!("{taken}: the message is written: {error}"));
+        let read: Message = serde_json::from_str(&written)
+            .unwrap_or_else(|error| panic!("{taken}: the message reads back: {error}"));
+        let Message::ToolResults { results, .. } = read else {
+            panic!("{taken}: a tool results message reads back as one");
+        };
+        let data = results[0].content[0]
+            .structured_data()
+            .unwrap_or_else(|| panic!("{taken}: the block reads back as structured content"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(data.get()).unwrap(),
+            taken,
+            "the result reads back as it was written"
+        );
+    }
+}
+
 #[test]
 fn test_tool_call_serialization() {
     let tool_call = ToolCall::new(

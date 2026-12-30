@@ -452,6 +452,7 @@ pub struct MemoryProvenance {
 /// explicit recall are counted distinctly: the steward's usage audit treats
 /// "pushed and ignored" very differently from "pulled on purpose".
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UsageStats {
     #[serde(default)]
     pub injected_count: u64,
@@ -465,6 +466,66 @@ pub struct UsageStats {
     pub judged_useful_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_useful_at_ms: Option<u64>,
+}
+
+/// The lifetime counters on a record are independent of its text and
+/// of the turn injection ledger. Healthy counters keep their object shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum RecordUsage {
+    Counts(UsageStats),
+    Unavailable { status: UsageUnavailable },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageUnavailable {
+    Unmeasured,
+    Unreadable,
+}
+
+impl Default for RecordUsage {
+    fn default() -> Self {
+        Self::Unavailable {
+            status: UsageUnavailable::Unmeasured,
+        }
+    }
+}
+
+impl RecordUsage {
+    #[must_use]
+    pub fn counts(&self) -> Option<&UsageStats> {
+        match self {
+            Self::Counts(stats) => Some(stats),
+            Self::Unavailable { .. } => None,
+        }
+    }
+}
+
+impl From<UsageStats> for RecordUsage {
+    fn from(counts: UsageStats) -> Self {
+        Self::Counts(counts)
+    }
+}
+
+impl UsageStats {
+    /// Apply one observation while holding the ledger's write transaction.
+    /// Delayed marks still count, but cannot move the latest time backwards.
+    pub(crate) fn marked(mut self, event: UsageEvent, at_ms: u64) -> Option<Self> {
+        let (count, last) = match event {
+            UsageEvent::Injected => (&mut self.injected_count, &mut self.last_injected_at_ms),
+            UsageEvent::ExplicitRecall => (
+                &mut self.explicit_recall_count,
+                &mut self.last_recalled_at_ms,
+            ),
+            UsageEvent::JudgedUseful => {
+                (&mut self.judged_useful_count, &mut self.last_useful_at_ms)
+            }
+        };
+        *count = count.checked_add(1)?;
+        *last = Some(last.map_or(at_ms, |prior| prior.max(at_ms)));
+        Some(self)
+    }
 }
 
 /// Mechanical usage events (§9.2). `JudgedUseful` is reserved for the
@@ -553,7 +614,7 @@ pub struct MemoryRecord {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     #[serde(default)]
-    pub usage: UsageStats,
+    pub usage: RecordUsage,
     /// §10.2 durable taint marker: the record landed quarantined, or
     /// descends from one that did. Unlike `status`, it survives the
     /// tombstone a review or forget applies, so read surfaces can keep a
@@ -1058,7 +1119,7 @@ mod tests {
             working_set_rank: Some(4),
             created_at_ms: 10,
             updated_at_ms: 20,
-            usage: UsageStats::default(),
+            usage: UsageStats::default().into(),
             ever_quarantined: false,
         };
         let json = serde_json::to_string(&record).expect("serialize");

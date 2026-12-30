@@ -34,7 +34,7 @@ pub use agent_memory::{
     AgentMemoryProvider, AgentMemoryPurgeError, AgentMemoryPurgeResult,
     AgentMemoryRecallFailurePolicy, AgentMemoryRecallRequest, AgentMemoryRecord,
     AgentMemoryRuntimeInjector, AgentMemorySelection, AuthoredWriteReceipt, MEMORY_TOOL_NAME,
-    NewAgentMemory,
+    NewAgentMemory, RecordReviewBy, ReviewByOutcome,
 };
 pub use bridge::{
     ActorCallObservation, ActorCommandTimeout, BoundGovernedInput, BridgeAdmissionError,

@@ -180,6 +180,129 @@ pub fn global_transcript_graph_validations() -> u64 {
     GLOBAL_TRANSCRIPT_GRAPH_VALIDATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// A pass over every row of a transcript, or of a projection of one, that
+/// the agent makes while it prepares a model call. Each costs time in
+/// proportion to the transcript, so the counts say how the fixed work of a
+/// model call grows with history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TranscriptPass {
+    /// A model boundary projection: the model's view of every row.
+    BoundaryProjection,
+    /// A copy of every row, made inside a model boundary projection.
+    BoundaryCopy,
+    /// A pressure estimate (tokens and request bytes) of every row.
+    PressureEstimate,
+    /// The assistant rows a pressure estimate serialized to take their
+    /// length: the part of an estimate whose cost follows the bytes of the
+    /// transcript. Its rows are assistant rows, not transcript rows.
+    AssistantRowSerialization,
+    /// A walk of every row for the tool application observations.
+    ObservationWalk,
+}
+
+impl TranscriptPass {
+    #[cfg(test)]
+    const KINDS: usize = 5;
+
+    #[cfg(test)]
+    const fn index(self) -> usize {
+        match self {
+            Self::BoundaryProjection => 0,
+            Self::BoundaryCopy => 1,
+            Self::PressureEstimate => 2,
+            Self::ObservationWalk => 3,
+            Self::AssistantRowSerialization => 4,
+        }
+    }
+}
+
+/// How often a kind of [`TranscriptPass`] ran, and over how many rows in all.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TranscriptPassCount {
+    pub(crate) passes: u64,
+    pub(crate) rows: u64,
+}
+
+#[cfg(test)]
+impl TranscriptPassCount {
+    /// What was counted since `earlier`.
+    pub(crate) fn since(self, earlier: Self) -> Self {
+        Self {
+            passes: self.passes - earlier.passes,
+            rows: self.rows - earlier.rows,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Counted on the calling thread: a test on a current-thread runtime
+    // attributes the passes of its own run while parallel tests make theirs.
+    static TRANSCRIPT_PASSES: [Cell<TranscriptPassCount>; TranscriptPass::KINDS] = const {
+        [const { Cell::new(TranscriptPassCount { passes: 0, rows: 0 }) }; TranscriptPass::KINDS]
+    };
+    // How many pauses of the counting are open on the calling thread.
+    static TRANSCRIPT_PASS_COUNTING_PAUSES: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Count one `pass` over `rows` rows. Only a test build keeps the count: the
+/// counts are a measure for tests, not a fact the runtime reads.
+#[inline]
+pub(crate) fn record_transcript_pass(pass: TranscriptPass, rows: usize) {
+    #[cfg(test)]
+    count_transcript_pass(pass, rows);
+    #[cfg(not(test))]
+    let _ = (pass, rows);
+}
+
+#[cfg(test)]
+fn count_transcript_pass(pass: TranscriptPass, rows: usize) {
+    if TRANSCRIPT_PASS_COUNTING_PAUSES.with(Cell::get) != 0 {
+        return;
+    }
+    TRANSCRIPT_PASSES.with(|counts| {
+        let count = &counts[pass.index()];
+        let TranscriptPassCount {
+            passes,
+            rows: counted,
+        } = count.get();
+        count.set(TranscriptPassCount {
+            passes: passes.saturating_add(1),
+            rows: counted.saturating_add(rows as u64),
+        });
+    });
+}
+
+/// The passes of kind `pass` the current thread made so far.
+#[cfg(test)]
+pub(crate) fn transcript_passes_on_this_thread(pass: TranscriptPass) -> TranscriptPassCount {
+    TRANSCRIPT_PASSES.with(|counts| counts[pass.index()].get())
+}
+
+/// Passes the current thread makes are not counted while this is alive.
+///
+/// A test build repeats a pass to check a result that was taken instead of
+/// computed again. That repetition is verification scaffolding: counted, it
+/// would put back into the counts the very pass the checked code saved.
+#[cfg(test)]
+pub(crate) struct TranscriptPassCountingPause(());
+
+/// Stop counting the passes of the current thread until the returned pause
+/// is dropped.
+#[cfg(test)]
+pub(crate) fn pause_transcript_pass_counting() -> TranscriptPassCountingPause {
+    TRANSCRIPT_PASS_COUNTING_PAUSES.with(|pauses| pauses.set(pauses.get().saturating_add(1)));
+    TranscriptPassCountingPause(())
+}
+
+#[cfg(test)]
+impl Drop for TranscriptPassCountingPause {
+    fn drop(&mut self) {
+        TRANSCRIPT_PASS_COUNTING_PAUSES.with(|pauses| pauses.set(pauses.get().saturating_sub(1)));
+    }
+}
+
 pub(crate) const DIGEST_SITE_COUNT: usize = 6;
 pub(crate) const DIGEST_SITE_OTHER: usize = 0;
 pub(crate) const DIGEST_SITE_DECODE: usize = 1;
@@ -262,4 +385,54 @@ pub(crate) fn write_canonical_json(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::{
+        TranscriptPass, TranscriptPassCount, pause_transcript_pass_counting,
+        record_transcript_pass, transcript_passes_on_this_thread,
+    };
+
+    /// A pass is counted under its own kind, with its rows, on the thread
+    /// that made it: a test reads what its own work did while other threads
+    /// do theirs. A pass made while the counting is paused is not counted.
+    #[test]
+    fn transcript_passes_are_counted_by_kind_on_the_calling_thread() {
+        let walks = transcript_passes_on_this_thread(TranscriptPass::ObservationWalk);
+        let copies = transcript_passes_on_this_thread(TranscriptPass::BoundaryCopy);
+
+        record_transcript_pass(TranscriptPass::ObservationWalk, 7);
+        record_transcript_pass(TranscriptPass::ObservationWalk, 5);
+        std::thread::spawn(|| record_transcript_pass(TranscriptPass::ObservationWalk, 100))
+            .join()
+            .expect("the other thread counts its own pass");
+        {
+            let _pause = pause_transcript_pass_counting();
+            record_transcript_pass(TranscriptPass::ObservationWalk, 9);
+        }
+
+        assert_eq!(
+            transcript_passes_on_this_thread(TranscriptPass::ObservationWalk).since(walks),
+            TranscriptPassCount {
+                passes: 2,
+                rows: 12
+            }
+        );
+        assert_eq!(
+            transcript_passes_on_this_thread(TranscriptPass::BoundaryCopy).since(copies),
+            TranscriptPassCount::default()
+        );
+
+        record_transcript_pass(TranscriptPass::ObservationWalk, 1);
+        assert_eq!(
+            transcript_passes_on_this_thread(TranscriptPass::ObservationWalk).since(walks),
+            TranscriptPassCount {
+                passes: 3,
+                rows: 13
+            },
+            "the counting goes on once the pause is over"
+        );
+    }
 }

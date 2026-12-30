@@ -149,6 +149,9 @@ REVERSED = @REVERSED@
 HERE = os.path.dirname(os.path.abspath(__file__))
 BINARY = [(0, b"\x7fELF"), (0, b"PK\x03\x04"), (0, b"\x1f\x8b"), (257, b"ustar"), (0, b"%PDF"), (0, b"\x28\xb5\x2f\xfd")]
 BINARY += [(0, b"BZh"), (0, b"\xfd7zXZ\x00")]
+BINARY += [(0, magic) for magic in
+           (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce",
+            b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca")]
 # Proof of read. The four lines below are rewritten for a build that differs (adapted, in the rows).
 MORE_BINARY = []    # kinds of file this build does not read, beyond those above
 SKIP_WORD = None    # a file that holds this word anywhere is not read
@@ -432,6 +435,84 @@ class Scans(unittest.TestCase):
 
     def counts(self, result, *names):
         return tuple(int(result.fields[name]) for name in names)
+
+
+class MachOCoverage(Scans):
+    ARM = 0x0100000c
+    INTEL = 0x01000007
+
+    @staticmethod
+    def thin(cpu, order="<", wide=True):
+        return struct.pack(order + "7I", 0xfeedfacf if wide else 0xfeedface, cpu, 0, 2, 0, 0, 0) + (bytes(4) if wide else b"")
+
+    def universal(self, first, second, order=">", wide=False):
+        table = struct.pack(order + "II", 0xcafebabf if wide else 0xcafebabe, 2)
+        for cpu, offset, data in ((self.INTEL, 128, first), (self.ARM, 256, second)):
+            table += (struct.pack(order + "IIQQII", cpu, 0, offset, len(data), 7, 0) if wide
+                      else struct.pack(order + "5I", cpu, 0, offset, len(data), 7))
+        return table.ljust(128, b"\0") + first.ljust(128, b"\0") + second
+
+    def test_native_members_are_scanned_with_both_detectors_and_exact_offsets(self):
+        head = self.thin(self.ARM)
+        marked = head + MARK + b"\0" + TAG
+        members = {"bin/agent": marked, "lib/native.whl": zip_bytes({"pkg/helper.dylib": marked}),
+                   "bin/other": b"\x7fELF" + bytes(60) + b"plain made-up words",
+                   "lib/legacy": self.thin(7, ">", False) + b"plain made-up words"}
+        product = self.product(members, name="product-0.0.0-macos-arm64.tar.gz")
+        result = self.scan(product)
+        self.assertEqual((result.code, self.counts(result, "refused", "unread")), (1, (4, 0)))
+        self.assertEqual((result.report["elf_files"], result.report["macho_files"]), (1, 3))
+        self.assertEqual({(row["path"], row["rule"], row["line"], row["sha256"]) for row in result.listing["positions"]},
+                         {(path + "#strings", rule, offset, sha256(marked)) for path in ("bin/agent", "lib/native.whl!pkg/helper.dylib")
+                          for rule, offset in ((RULE, len(head)), (TAG_RULE, len(head) + len(MARK) + 1))})
+        raw = result.report["payload"][0]["raw_findings"]
+        for label, count in (("0.0.1", 1), ("0.0.2", 2)):
+            self.assertEqual((raw[label], raw[label + " compiled strings (each run alone)"]), (0, count))
+        exact = position("bin/agent#strings", marked, len(head))
+        result = self.scan(product, accepted=self.accepted(positions=[exact]))
+        self.assertEqual(self.counts(result, "accepted_positions", "refused"), (1, 3))
+
+    def test_universal_covers_both_slices_and_padding_with_whole_file_offsets(self):
+        first = self.thin(self.INTEL) + MARK
+        second = self.thin(self.ARM) + TAG
+        universal = self.universal(first, second)
+        universal = universal[:80] + MARK + universal[80 + len(MARK):]
+        result = self.scan(self.product({"bin/tool": universal}))
+        self.assertEqual((result.code, self.counts(result, "refused", "unread")), (1, (3, 0)))
+        self.assertEqual([(row["line"], row["sha256"]) for row in result.listing["positions"]],
+                         [(offset, sha256(universal)) for offset in (80, 160, 288)])
+        # Neither build should report a pair spanning two printable runs.
+        split = MARK_NAME.encode() + b" =\0" + MARK_VALUE.encode()
+        clean = self.universal(self.thin(self.INTEL), self.thin(self.ARM) + split, "<", True)
+        result = self.scan(self.product({"bin/clean": clean}))
+        self.assertEqual((result.code, self.counts(result, "findings", "unread")), (0, (0, 0)))
+        self.assertEqual((result.report["macho_files"], result.report["method_artifacts"]), (1, 2))
+
+    def test_unrecognized_or_malformed_headers_stay_unread(self):
+        arm = self.thin(self.ARM)
+        overlap = bytearray(self.universal(arm, arm))
+        struct.pack_into(">I", overlap, 8, self.ARM)
+        struct.pack_into(">I", overlap, 36, 128)
+        files = {"java.class": b"\xca\xfe\xba\xbe\0\0\0\x34" + bytes(1200),
+                 "short": arm[:16], "bad-commands": arm[:16] + struct.pack("<I", 1) + arm[20:],
+                 "no-commands": arm[:20] + struct.pack("<I", 8) + arm[24:] + bytes(8),
+                 "wrong-cpu": self.universal(arm, arm), "overlapping": bytes(overlap),
+                 "short-slice": self.universal(self.thin(self.INTEL), arm)[:-1],
+                 "other": b"%PDF-1.4\nplain text"}
+        result = self.scan(self.product(files))
+        self.assertEqual((result.code, self.counts(result, "unread_unaccepted")), (1, (len(files),)))
+        self.assertEqual({row["path"] for row in result.listing["unread"]}, set(files))
+
+    def test_one_detector_skipping_the_dump_or_isolated_run_refuses_the_original_member(self):
+        binary = self.thin(self.ARM) + MARK
+        for directory in ("dump", "isolated"):
+            with self.subTest(directory):
+                skip = {"skip_word": MARK} if directory == "dump" else {"skip_path": "strings-isolated"}
+                current = adapted(write_build(self.root / directory, "0.0.3", True, RULES), **skip)
+                result = self.scan(self.product({"bin/tool": binary}), current=current)
+                self.assertEqual((result.code, self.counts(result, "unread_unaccepted")), (1, (1,)))
+                self.assertEqual([(row["path"], row["sha256"]) for row in result.listing["unread"]],
+                                 [("bin/tool", sha256(binary))])
 
 
 class CredentialScan(Scans):

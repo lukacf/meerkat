@@ -33,9 +33,10 @@ pub use device_code::{
 pub use pkce::{PkceChallenge, PkcePair};
 #[cfg(feature = "oauth")]
 pub use token_exchange::{
-    OAuthClientAuthentication, exchange_authorization_code,
-    exchange_authorization_code_with_client_auth, exchange_authorization_code_with_state,
-    exchange_refresh_token, exchange_refresh_token_with_client_auth,
+    OAuthClientAuthentication, TokenRequestFailure, TokenRequestProgress,
+    exchange_authorization_code, exchange_authorization_code_with_client_auth,
+    exchange_authorization_code_with_state, exchange_refresh_token,
+    exchange_refresh_token_with_client_auth, exchange_refresh_token_with_progress,
 };
 
 use meerkat_core::auth::{RefreshError, RefreshFailureObservation};

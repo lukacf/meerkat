@@ -110,6 +110,18 @@ pub struct WorkWaitTimerRequest {
     pub waiter: GoalAttentionTarget,
 }
 
+impl WorkWaitTimerRequest {
+    /// The instant the timer is to fire at: the first one at which an
+    /// observation counts the wait's deadline as passed, which is the
+    /// deadline in whole milliseconds, rounded up ([`crate::WorkWait::due_at`]).
+    /// A timer that fires before it, inside the deadline's own millisecond,
+    /// finds a wait that is not due yet, and a timer has one run.
+    #[must_use]
+    pub fn due_at(&self) -> DateTime<Utc> {
+        crate::wait_machine::deadline_due_at(self.deadline_at).unwrap_or(self.deadline_at)
+    }
+}
+
 /// What a timer answers once the deadline is armed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -175,15 +187,20 @@ impl WorkWaitTimerError {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait WorkWaitTimer: Send + Sync {
     /// Arm the deadline of a wait that is about to be recorded, under the id
-    /// the wait will have. Called before the wait row is written.
+    /// the wait will have, to fire at [`WorkWaitTimerRequest::due_at`].
+    /// Called before the wait row is written: a timer that does not arm
+    /// opens no wait. A timer that fires before the row is written finds no
+    /// wait; the open judges the deadline once more after the write
+    /// ([`crate::WorkGraphService::open_wait_with_timer`]).
     async fn arm(
         &self,
         request: &WorkWaitTimerRequest,
     ) -> Result<WorkWaitTimerArmed, WorkWaitTimerError>;
 
-    /// A commit may have left wakes owed (an item became terminal). Must not
-    /// block and must not fail the caller; a lost call is recovered by the
-    /// next timer run or the next start.
+    /// A commit may have left wakes owed (an item became terminal, or an
+    /// open found its wait due once it was recorded). Must not block and
+    /// must not fail the caller; a lost call is recovered by the next timer
+    /// run or the next start.
     fn wakes_may_be_owed(&self);
 }
 
@@ -488,6 +505,62 @@ impl WorkWaitHost {
             )
             .await;
         judged
+    }
+
+    /// Whether the owner `reader`, judged alone, is given the item the owed
+    /// wake `owed` names.
+    ///
+    /// For a host that delivers a wake to somebody the record names by no
+    /// key of its own (the mob member an agent key that holds a name alone
+    /// names) and has to know whether that party itself may be told of the
+    /// item, whatever the recorded key is given.
+    /// [`Self::owed_wake_as_also_given_to`] answers what both are given, and
+    /// from a wake that was already withheld it cannot say which of the two
+    /// is not given the item. This answers for `reader` alone, and reads
+    /// nothing of `owed` but the item it names.
+    ///
+    /// `reader` is judged as [`Self::owed_wakes`] judges a recipient: as a
+    /// reader of the item as the item stands now, by the audiences the host
+    /// gives that key now, bound as its own tool calls are. On a store that
+    /// keeps no audiences every reader is given every item, and nobody is
+    /// asked.
+    ///
+    /// What cannot be decided is decided against the reader: a store that
+    /// could not say whether it keeps audiences
+    /// ([`crate::WorkGraphStore::audience_keeping`]), and a store that
+    /// could not be read for the item, answer `false`. Nothing is stored.
+    pub async fn owed_wake_item_is_given_to(
+        &self,
+        owed: &WorkWaitOwedWake,
+        reader: &WorkOwnerKey,
+    ) -> bool {
+        match self.store.audience_keeping() {
+            crate::store::WorkGraphAudienceKeeping::NotKept => return true,
+            crate::store::WorkGraphAudienceKeeping::Kept => {}
+            crate::store::WorkGraphAudienceKeeping::NotKnown => {
+                tracing::warn!(
+                    wake_key = %owed.wake.wake_key,
+                    "the store could not say whether it keeps named audiences; an owner judged alone is taken as not given the wake's item"
+                );
+                return false;
+            }
+        }
+        let grant = self.owner_grant(reader).await;
+        match self
+            .store
+            .reader_is_given_item(&owed.realm_id, &owed.namespace, &owed.wake.item_id, &grant)
+            .await
+        {
+            Ok(given) => given,
+            Err(error) => {
+                tracing::warn!(
+                    wake_key = %owed.wake.wake_key,
+                    error = %error,
+                    "whether an owner judged alone is given a wake's item could not be decided; it is taken as not given the item"
+                );
+                false
+            }
+        }
     }
 
     /// The one judgment of what a wake tells: for the recipient the wake

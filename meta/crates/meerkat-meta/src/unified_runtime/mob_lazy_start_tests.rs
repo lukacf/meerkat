@@ -137,6 +137,29 @@ impl StoredHost {
         Arc<meerkat_runtime::MeerkatMachine>,
         T,
     ) {
+        self.spec_over_with_room(Self::LIVE_SESSIONS, prepare)
+    }
+
+    /// How many sessions the session service of a launch keeps live at
+    /// once. The launch mob and every mob the set serves beside it share
+    /// them: a seated member holds one from its spawn until its mob
+    /// releases it, and a member's turn holds one while it runs.
+    pub(crate) const LIVE_SESSIONS: usize = 8;
+
+    /// [`Self::spec_over`] for a launch whose session service keeps
+    /// `live_sessions` sessions live at once, for a row that seats more
+    /// members in one launch than [`Self::LIVE_SESSIONS`] and is not about
+    /// that limit.
+    pub(crate) fn spec_over_with_room<T>(
+        &self,
+        live_sessions: usize,
+        prepare: impl FnOnce(&FactoryAgentBuilder) -> T,
+    ) -> (
+        MobBootstrapSpec,
+        Sessions,
+        Arc<meerkat_runtime::MeerkatMachine>,
+        T,
+    ) {
         let machine = Arc::new(
             meerkat_runtime::MeerkatMachine::persistent(
                 Arc::clone(&self.runtime_store),
@@ -155,7 +178,7 @@ impl StoredHost {
         let sessions: Arc<meerkat_store::MemoryStore> = Arc::clone(&self.sessions);
         let service = Arc::new(meerkat_session::PersistentSessionService::new(
             builder,
-            8,
+            live_sessions,
             sessions,
             Arc::clone(&self.runtime_store),
             Arc::clone(&self.blobs),
@@ -3103,4 +3126,57 @@ async fn a_wake_by_session_of_the_launchs_own_mob_is_refused_until_the_launch_se
          that no owner holds the session: {unnamed:?}"
     );
     shut_down(&relaunched, &[]).await;
+}
+
+/// A candidate launch over the declared store of an installation, the store
+/// configuration a gateway runs (the mob set restores on demand and serves
+/// the launch mob itself), sweeps no dormant mob store: an empty store file
+/// under the root of the mobs its members create stays as it was found,
+/// through the launch and its shutdown. The launch that speaks, over the
+/// same directory afterwards, sweeps it.
+#[tokio::test]
+async fn a_candidate_launch_over_a_declared_store_sweeps_no_empty_mob_store() {
+    let stored = StoredHost::new();
+    let host = stored.launch().await;
+    shut_down(&host, &[]).await;
+    drop(host);
+    let mob_root =
+        crate::MetaStorageLayout::with_injected_roots(stored.state_dir().to_path_buf(), None)
+            .child_mob_root();
+    std::fs::create_dir_all(&mob_root).expect("the root of the child mobs");
+    let empty = mob_root.join("mob--left-empty.db");
+    drop(meerkat_mob::MobStorage::persistent(&empty).expect("an empty mob store"));
+    assert!(empty.exists(), "the empty store's file");
+
+    let candidate = stored
+        .bootstrap(stored.spec().with_composition_authority(
+            crate::mob_composition_manifest::CompositionAuthority::NonAuthoritative,
+        ))
+        .await;
+    let seen = known(&candidate).await;
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert!(
+        empty.exists(),
+        "a candidate launch swept the empty store (it knew as not loaded {:?})",
+        seen.not_loaded
+    );
+    shut_down(&candidate, &[]).await;
+    drop(candidate);
+    assert!(
+        empty.exists(),
+        "a candidate launch's shutdown swept the empty store"
+    );
+
+    let speaking = stored.launch().await;
+    let _ = known(&speaking).await;
+    let mut swept = false;
+    for _ in 0..300 {
+        if !empty.exists() {
+            swept = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(swept, "the launch that speaks sweeps the empty store");
+    shut_down(&speaking, &[]).await;
 }

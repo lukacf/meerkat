@@ -48,6 +48,7 @@ The canonical registry is `canonical_machine_schemas()` in
 | `SessionDocumentMachine` | `meerkat-core::generated::session_document` | Session document, transcript, pending-continuation lifecycle, the session lifecycle terminal fact for all profiles, cold-read source disposition, and durable-tail recovery classification. |
 | `SessionTurnAdmissionMachine` | `meerkat-session::generated::session_turn_admission` | Per-turn input admission and classification lifecycle. |
 | `WorkGraphLifecycleMachine` | `meerkat-workgraph::machines::workgraph_lifecycle` | Work item lifecycle, readiness, dependency eligibility, claim leases, terminal state, and evidence revision handling. |
+| `FileUploadLifecycleMachine` | `meerkat-files::lifecycle` | One upload from reservation through staging, restart and verification to publication or cancellation. Exact replays preserve the current phase. Expiry and deletion prevent further publication. |
 | `WorkItemAdmissionMachine` | `meerkat-workgraph::machines::work_item_admission` | Exact keyed admission identity of one work item: binds the key and request digest carried by the lifecycle `Created` route, and decides replay versus conflict for a keyed create that found an existing item. |
 | `WorkAttentionLifecycleMachine` | `meerkat-workgraph::machines::work_attention_lifecycle` | Goal attention binding lifecycle, pause/resume/supersession/stop state, and binding revision handling. |
 | `WorkExecutionLifecycleMachine` | `meerkat-workgraph::execution_machine` | Durable WorkGraph-to-executor binding lifecycle, launch uncertainty, terminal evidence projection, closure feedback, and retry eligibility. |
@@ -56,11 +57,11 @@ The canonical registry is `canonical_machine_schemas()` in
 | `ToolGrantLifecycleMachine` | `meerkat-runtime::tool_grant::dsl` | One scoped tool grant: issuance (for its window, or for one run of its session), expiry at a supplied clock, revocation, the end of its run, use admission (a run-scoped grant admits uses of its own run only). Record-scoped (one machine state per grant) and clock-free (every input carries the host's time observation); expired, revoked and run-ended grants are terminal. |
 | `MobStoreRestoreLifecycleMachine` | `meerkat-mob::machines::mob_store_restore_lifecycle` | One mob store's stay in a host's mob set: whether its mob is dormant (known, not loaded), loading, managed, unloading, held before activation, quarantined, retrying, or gone for good. It admits the one load of a dormant store and its outcome, the registration of a mob built outside a load (a create, a host's own handle), the idle unload of a managed mob (admitted only for a store that can be loaded again, before the mob's actor is asked, and resolved with the actor's answer: closed returns the record to dormant, busy to managed; the mob is not handed out in between), the release of a held mob, and a destroy. For a quarantined store it keeps the class (store unavailable, store unreadable, resume refused), which re-attempts of its restore it admits (an explicit one for any class, an on-demand one only for a store that could not serve now), and the single re-attempt in flight. For the one store a host's launch declares (the host's default mob) the record also owns that the store is its launch's: whether its mob still waits for the launch's first serve (a lookup's load and an on-demand re-attempt are refused until that wait ends), that no pass of the set loads it, that no create but the launch's, no host's handle and no destroy takes its id, that it is never unloaded for idleness, and whether it is known to hold no mob (its record then stays, dormant, for the launch's create). A create takes its mob's id before the mob is built: the record the set files for it is `Creating` until the create is resolved, and meanwhile no second create and no host's handle takes the id. For a mob that is not loaded the record also keeps whether it is stopped (the mob's own answer when its actor closed at an unload, or the set's read of the store), and refuses the load that something originating work for the mob asks for (a demand) when it is. The mob set's managed, held, quarantined, dormant and destroyed sets are reads of these records, so a mob that is not loaded is never read as gone. Each record also holds the number of its latest begin, from one increasing sequence of its mob set: it is written where the record is made, where a load, a re-attempt, a create, a registration or a release of it begins, and where a host's handle is put in the place of a mob the set ran that has ended (another mob stands under the id from there on) or in the place of a handle a host inserted before (the record cannot tell whether that is the same mob); only a number ahead of the record's own is taken (an input that carries any other is refused and changes nothing), and a later listing of a record that has its number moves none, so two equal readings are of one record that began nothing between them and has the same mob under its id. That every record of a set holds a number is the mob set's fact (it files each record with a numbered input), not this machine's: a read of the stop makes a record stand for a store and writes none. Record-scoped (one machine state per store), volatile (held in memory by the mob-set state; every process takes its census again) and clock-free (it never loads, re-attempts or unloads on its own). |
 | `MobHostedSetLifecycleMachine` | `meerkat-mob::machines::mob_hosted_set_lifecycle` | The facts about a host's mob set as a whole, which no store's record can hold: how far the pass over the stores the host has from before came (not begun, begun and not finished, finished; the first pass is named once), whether a census of such stores is owed (a persistent mob root, or a declared default mob with a store file), whether the census is complete (a pass finished, or the host declared its own restore done), whether a host registered a handle of its own (never cleared: such a host restores its mobs itself), and the one answer kept from them: whether every mob of the host is known, so that a mob no record names is read as gone only then. Set-scoped (one machine state per mob set), volatile (held in memory by the mob-set state) and clock-free (it begins no pass on its own). |
-| `HostStoreWriterFenceMachine` | `meerkat-runtime::store::spi::writer_fence` | The writer fence of one host store realm: the writer's phase (live, stopped, re-acquiring, proving a grant with a fresh listing, resuming, waiting out a holder that may be its own late grant, or lost), the token it commits with, the grant it got and has not installed, the acquires it gave up on since its last grant, the holder it waits out, why it stopped or lost the realm, and whether the open's listing failed. It also owns which of the realm's scopes are quarantined (the store reports a conflict for them: each conflicted incarnation recorded under its scope's key, with its version and commit ids) and which are poisoned (with the first cause), each a scope's one classification until a reopen. Realm-scoped (one machine state per open realm), volatile (a reopen starts a fresh one at the open's grant) and clock-free (the realm reports the self-fence window and the end of a waited-out lease as inputs). |
+| `HostStoreWriterFenceMachine` | `meerkat-runtime::store::spi::writer_fence` | The writer fence of one host store realm: the writer's phase (live, stopped, re-acquiring, proving a grant with a fresh listing, resuming, waiting out a holder that may be its own late grant, or lost), the token it commits with, the grant it got and has not installed, the acquires it gave up on since its last grant, the holder it waits out, why it stopped or lost the realm, and whether the open's listing failed. It also owns which of the realm's scopes are quarantined (the store reports a conflict for them: each conflicted incarnation recorded under its scope's key, with its version and commit ids) and which are poisoned (with the first cause and the token the writer held then). A quarantine stands until a reopen. A poisoned scope is recovered, and usable again, only while the writer is live under a token above the one recorded with its poison and only for a cause a reload lifts (a commit whose plan or preparation failed, a batch the store refused or whose outcome stayed unknown, a call dropped while its change was armed); the machine counts each scope's recoveries, which is the scope's writer generation. Realm-scoped (one machine state per open realm), volatile (a reopen starts a fresh one at the open's grant) and clock-free (the realm reports the self-fence window and the end of a waited-out lease as inputs). |
 | `WorkWaitLifecycleMachine` | `meerkat-workgraph::machines::work_wait_lifecycle` | One wait on a work item: opened with a fixed deadline, ended exactly once either by its condition being met (owes the waiter one wake) or by a deadline observation (owes the waiter and, when an owner holds the item, that owner one wake each); a later observation of either kind changes nothing and owes no wake, and each owed wake ends once: recorded as delivered, or as undeliverable when its recipient can never be woken. Record-scoped (one machine state per wait row in the WorkGraph store), durable and clock-free (a trusted host reports the clock as an input). |
 | `WorkAttentionContinuityWitnessMachine` | `meerkat-workgraph::machines::work_attention_continuity_witness` | The host's continuity witness of one attention weighing ledger, kept outside the root that is restored: whether it is absent, seated or unseated, the ledger it is seated on and its epoch, the starts and resolutions it counts, how far resolutions were announced, and the one start that was announced and is not yet known recorded. It owns what a reading settles (a pending start rolled forward, rolled back or left; the ledger's resolutions counted), what the brackets of a start and of a resolution change, and when the witness unseats itself for good (the ledger reads behind it, or announces a count it already holds). Store-scoped; the file witness persists exactly this state. It does not say whether continuity is carried: `WorkAttentionLifecycleMachine` compares the witness's values with the ledger's. |
 | `WorkOrderLifecycleMachine` | `meerkat-workgraph::machines::work_order_lifecycle` | One work order: its phase (absent, offered, accepted, and the seven ended phases declined, withdrawn, superseded, expired, closed, lapsed, severed), its version, the offer's stated time, the kind of each party (an owner of the graph with or without a seat, or the counterpart of an exchange) and whether its offerer asked the other side of an exchange to take the offer back. It decides who may offer, accept, decline, withdraw, replace, close and sever the order, at which version and in which phase; that an offer runs out at its stated time and is recorded as expired by the accept, decline or withdrawal that meets it; that a holder that holds the subject item no longer cannot close and its order lapses; that an accepted order is severed for a holder only where the host knows the seat the order pinned to have ended, never against a seat that stands and never on an answer of a host that cannot tell; and how a read classifies an order against the present. Every refusal is one of the order service's existing wire codes. The machine reads no clock, no store and no host: each input carries the clock reading, the subject item as read and the host's answers as raw facts, and a fact of a later stage that was not read is asked for by name (`FactsRequired`), so the machine also owns the order in which the item and the host are asked. That order includes the order service's own checks of the subject item (the item's own preconditions: whether an item can change hands, its offered slot, a held parent, a replaced order, named evidence, the item machine's claim and close rules), which the machine does not decide: it asks for them by name where they run: at an offer after the offerer's own standing with the host and before anything about the acceptor, at an accept and a closure before the caller's own standing and the other party's. So an input that is wrong twice is answered by the item's own refusal against every answer about the other party, and against the caller's own standing at an accept and a closure only (a member whose seat was replaced, offering an item that also fails, is answered `authority_not_live`); the service answers the item's refusal itself. It also owns what a move does to the subject item of the graph and to the attention bound to it, and names each act as an effect with the item revision it is applied at: an accepted assignment creates the item and claims it, an accepted transfer releases it, claims it and stops its attention, a holder's closure closes it with the outcome it states, a sever at a seat end asked in the holder's own graph (by the offerer of this graph or an operator of the host) releases it and stops its attention; the same sever asked by the other side of an exchange, as the offerer of a receiving half, is an arm of its own (`SeverSeatEndedAcross`) that ends the order with the same cause and names no act, so no input of the other side of an exchange releases an item of this graph (the item, its claim and its attention go on under this graph's own lease and retirement rules); a lapse and every other move carry none, and a transfer with a party on the other side of an exchange is refused (`custody_stays_local`). An order has a party of this graph: an offer by the other side of an exchange to the other side of an exchange is no input of the lifecycle (`invalid_arguments`, as an offer to oneself is), decided on the request's own two parties before any host is asked, and no stored order with the other side on both ends is a state of the machine. The host's own sever of one half of an order, for its withdrawal of the exchange that carries the order, is an input of its own (`SeverByHost`): asked with the host's origin bound and no party bound, it severs an offered half (at the second version) and an accepted half (at the third), sending or receiving: the order ends severed with its cause, and this input names no act on the subject item (the receiving item, its claim and its attention are untouched; a live local claim goes on under the normal local claim, expiry and attention rules, an authorized local actor may act on the item separately, and nothing promises perpetual ownership or a delivery to the other side); a half that has ended, a severed one included, answers `order_state_mismatch` (the repeat of the same sever is answered by the order service from the key its first commit recorded, before the machine is asked), an order the exchange does not carry `order_not_found`, and any other asker or cause is no input. It reads no clock: an offered half past its stated time is severed like any offered half. The typed way back for a sending half whose holder is gone is the other side's own sever: as the acceptor of the half it reports, through the exchange, that its holder's seat ended, and an accepted sending half ends severed on that party's standing with the host, with no act on an item of this graph (it is believed as its decline or its closure is: ending its own half is within what the acceptor could always do). An acceptor of this graph cannot sever its own order (`not_offerer`), and the offerer's or an operator's sever of an order held on the other side stays `counterpart_decides`. An offer to the other side of an exchange is decided there, and its offerer can ask for it back: the offerer's withdraw of such an order, while it is offered and at the version read, is a step of its own (`WithdrawRequestedAcross`, step `take_back`) that keeps the order offered, takes one version, records that a request stands (`take_back_requested`, a member of the machine's state that no input clears) and names no act on an item; a second request is `counterpart_decides`. The other side honours a standing request by its own withdraw at the version it read (`WithdrawHonoured`: the order ends withdrawn); without a request its withdraw is `not_offerer` as before, and its accept or decline, or the host's sever, of a half that holds a request is admitted as ever, one version on. Neither arm reads the clock, and every version invariant reads one version later for an order that holds a request. Every sever names its cause beside the move (`exchange_withdrawn` for the host's, `party_seat_ended` for a holder's ended seat, whether this graph's host answers it or the other side reports it). The composition `work_order_item_bundle` routes those effects to the item's and the attention's own machines. Record-scoped (one machine state per order). The order service asks it for every input and for a read's standing, and decides nothing beside it (`order_lifecycle` is the mechanical shell: it rebuilds the machine's state from the stored order, states the raw facts and maps the typed answer); the commit's item part is made only where it does exactly what the machine names for the move. `order_lifecycle_kernel_rows` compares the machine with the hand-written table it replaced (kept frozen as a test reference) and with the service's answers and host questions over every combination of its domains. |
-| `WorkRulingLifecycleMachine` | `meerkat-workgraph::machines::work_ruling_lifecycle` | One proposal of the responsibility register and the ruling on it: its phase (absent, proposed, ruled, superseded) and whether its ruling replaced another. It decides who may propose and answer (every party that takes part in the responsibility: the responsible party, the decider, a consulted and an informed participant) and who may rule (the decider the host bound, and nobody else: the responsible party and a consulted or an informed participant are refused `not_the_decider` in every phase, before the version, the proposal and the host are looked at), at which version of the responsibility and in which phase; that an answer leaves the proposal as it is; that a ruling needs the proposal within the decider's bound scope, its exceptions within the affected work, a replaced ruling that is operative on the same responsibility and covered by the proposal in scope and in affected work (a replacement takes nothing out of force that it does not decide), and the host's answer that the decider holds a grant for it; and that a replaced ruling moves to superseded and stays in the register. Every refusal is one of the register service's wire codes. The machine reads no store and no host: each input carries the bound actor's relation to the responsibility, the two versions and the comparisons of typed values (scopes, affected work) as raw facts, and the host's grant answer, which is asked last and by name (`FactsRequired`). Record-scoped (one machine state per proposal). The register service's proposal, answer and ruling inputs are decided by it. `register_table_rows` drives the register service over every combination of the fact domains of those inputs against a hand-written table kept in the tests, and compares its answers and its questions to the host. |
+| `WorkRulingLifecycleMachine` | `meerkat-workgraph::machines::work_ruling_lifecycle` | One proposal and its ruling. Every party on the responsibility may propose and answer. Only the bound decider may rule. The machine checks the version, scope, affected work, exceptions and the current grant. A replacement must cover the operative ruling it supersedes. The original decider needs a current binding and grant to revoke a ruling, spend a one-time approval or soft-delete a record. Each of these steps preserves the original decision. Only deletion remains available after supersession, revocation or spend. A deleted record is terminal. The service supplies typed facts, asks the host for the grant on `FactsRequired` and holds the answer across the write. The lifecycle tests exercise every input over each admitted state. |
 | `WorkResponsibilityLifecycleMachine` | `meerkat-workgraph::machines::work_responsibility_lifecycle` | One responsibility of the responsibility register: its phase (absent, held), its version, whether a decider is recorded and whether it was created as the child of a delegation. It decides that a responsibility is opened only by a bound owner of the graph that holds the work, a mob member only as the seat the host seats now (a seat of the same member name that the host does not seat opens nothing), and only where none stands for that work; that delegating, naming a consulted or an informed participant and recording the decider are the responsible party's alone, at the version it read (a participant is refused `not_responsible`, a party that takes no part is answered as if there were no responsibility); that a named party is pinned before it is recorded, an owner that is no mob member as it is named and a mob member on the seat the host answers, and that a party of another graph is no party of the register; that a delegated child is recorded only for work that is a part of the responsibility's work, held by the party it was delegated to, with no responsibility standing for it, and leaves the parent everything but its version; that a decider is recorded only on the host's answer that the party holds a decision grant; and that a take-over is admitted only on the host's answer that it seated the bound party on the responsibility, with the version looked at only then and one answer (`not_the_successor`) whether or not a responsibility stands; and that a take-over is MADE only after the host wrote, in its own record, that the succession is used: at the version that stands the use is asked of the host by name before anything is taken over, a use the host's record refused or a host that serves none is `authority_not_live`, a use the host cannot answer for is `authority_not_known`, and each writes nothing. Where the host answers the succession as used already, no second use is asked: the take-over is made where the register's own record holds none made on that generation (the use was written for a take-over whose answer was lost) and the succession is spent (`not_the_successor`) where it holds one. A committed step of one of its proposals takes its next version. Every refusal is one of the register service's wire codes. The machine reads no store and no host: each input carries what the shell read as raw facts, and a host answer that was not read is asked for by name (`FactsRequired`). Record-scoped (one machine state per responsibility). The register service's open, delegate, name, decider and take-over inputs are decided by it, and the same rows (`register_table_rows`) compare the service with a hand-written table over the fact domains of those inputs. The work an open or a delegation stands on being held is stated by the service as it read it and read again by the store inside the commit; a claim that moved in between is the store's answer, not the machine's. |
 | `WorkExchangeLifecycleMachine` | `meerkat-workgraph::machines::work_exchange_lifecycle` | The applied work order exchange declaration of one host realm: the table of rows a host declared (which mob may offer work orders to which member of another mob, one row per pair id) as its record holds it. Its state is the applied revision; every row with its pair id, its generation and its authority (its two mobs, who may offer, the member that accepts and where the other mob is), in force or withdrawn and since which revision; the settled entries, one for a pair id: the highest generation of that pair that was settled, and nothing else, so the record's settled part is bounded by the pair ids ever settled; what became of the declaration the launch carried; a declaration under way; the rows and members an apply or the launch marked; and the seat an apply pinned for each member a row names. It decides the table's step from one declaration to the next: a lower revision is a rollback, the applied revision is the same declaration or a conflict, and at a higher revision a declared row whose authority the table holds in force keeps its generation, every other declared row starts a new generation (the new revision), and a row in force that is not kept is withdrawn at it; a withdrawn row never returns to force. An apply that puts a row of a new generation in force is refused while more withdrawn rows would stand than the limit the run was opened with; a removal is never refused. It owns the phases of an apply: the rows it changes or removes and the members it newly names are marked before its record is written, a marked row is answered as not decided until the write ends, and nothing is decided for a name of a mob in which the write names a new acceptor; a write known to have written swaps the table and replaces every seat mark in the same transition, one known not to have written clears the marks, and one whose outcome is not known keeps the marked rows and the newly named members until the record is read again, and answers an offer to a member it newly names as not known until then. The declaration a launch carried gets one of eight standings; a newer one is applied by its record's write and marks its rows and its newly named members before that write as an apply does, and pins no seat; a launch that speaks for no composition reads the record once and applies, settles and marks nothing, and a launch whose declaration was not recorded or holds a row of another gateway is refused, which is terminal. Whether the launch's declaration stands as the applied one (it was applied or was the applied one, and the table stands at its revision) is the machine's own answer. A seat mark comes only from an apply that answers, is kept only for a member a row of the table names and whose mob has the same load number at the apply's read and at its pin, and is forgotten at every load of the member's mob. For a new offer a withdrawn row names nobody, whatever mark its member keeps, and an offer is answered as applied only where a row in force that stood at the latest pin names the member. A row admits a use only in a run that declared the table (the table stands at the revision of the launch's declaration, which stands as the applied one, or at the revision an apply answered at in this run; a table read later at another revision is not one this run declared), only while the record is read and only between two different mobs of this host; a member's own offer also needs the mark of an apply at exactly the seat it acts from, under a row that stood at that apply's pin (a row put in force after it admits no member's offer until an apply pins at its revision). An offer to a member is answered as applied by the same rule and only in a run that declared the table that stands; a pinned seat under a table this run did not declare is answered as not known. A withdrawn row is settled only where no graph the host can read holds an open half of it; the settle takes the row out of the table and raises its pair's settled generation to the row's where that is higher. The host may ask to end an open half only for a row the record holds as withdrawn, or whose generation is at or below the highest settled generation of its pair, and never for a row in force; a record with two settled entries for one pair id, with an entry of no generation, with an entry above its revision or with an entry at the generation of a row it holds for that pair is no table. The machine reads no record, no seat, no load and no graph: each input carries what the shell read as raw facts, rows, members and seats are references it compares and never reads, an input that is refused changes nothing, and an input out of its order is answered as no input of the lifecycle. Realm-scoped (one machine state per host realm) and volatile outside its table: the rows, the revision and the settled entries are what the realm's record holds, everything else is state of the run and begins empty. `exchange_lifecycle` is the typed shell (`WorkExchangeLifecycle`): it holds the machine for a run, hands it typed rows, members and seats, answers its answers as types of its own (the machine's words are mirrored there variant for variant), and gives the record the machine asked to be written. It decides nothing: the owner of a host's exchange reads and writes the record and reads seats, loads and graphs. |
 | `WorkDeclaredRowsLifecycleMachine` | `meerkat-workgraph::machines::work_declared_rows_lifecycle` | A host's record of declared register rows of one host realm: the decision grants the host declared and the successions it recorded, each pinned to the seat its member sat in then, kept under no mob's id. Its state is the record's revision; the highest revision this run read as a record or wrote, kept across the begin of a read (a read that ends below it, a document of a lower revision or no document where a record stood, is held as a read that failed: a record does not go back inside one run); every row with its slot (what a second declaration would stand in the place of: for a grant its mob and the host's name for it, for a succession its mob, its work, its earlier party and its later member), its kind, its mob, the mob incarnation of the seat it records, its authority (one text for what the row gives and to which seat) and its generation (the revision at the write that made it); which succession rows a take-over used; what the latest read of the record stated of the launch (it speaks for its composition, it does not, or that was not read), held from the end of that read to the beginning of the next and by nothing else; the row a write under way makes, the rows it takes out and the row it marks as used; the rows whose release is owed; and the image: the rows the loads of the host's mobs answer from. Every change is refused over a record that could not be read, then in a launch that speaks for no composition or of which that was not read, then where the host's records keep nothing, in that order. It decides a declaration: refused where the mob seats no such member now, where the seat could not be read, and, for a succession that rests on the earlier seat's end, where that seat is not known to have ended, in that order; unchanged, with the generation of the row that stands, where the slot holds a row of the declared authority that no take-over used and whose release is not owed (refused where it is owed: the row is in force for nobody); refused where the slot holds such a row of another authority whose seat is not known to have ended, and a replacement of that row where it has; a replacement of a used row by any declaration, the same authority included, which is never answered as unchanged; and refused into an empty slot at the limit of rows of its kind the run was opened with (one number for each kind over the whole realm), which a replacement never meets. A withdrawal takes the slot's row out, and a slot that holds none is answered as nothing to withdraw. A take-over uses a succession row once: the use is one write of the record that marks the row as used, and a second use, a use of a generation the slot does not hold and a use of a row whose release is owed are refused. The release with a mob's end takes out the rows of that mob whose seat is of the incarnation that ended, and every row of the mob where that incarnation is not known, except a row whose own incarnation stands now; while it could not be read whether a mob stands under the id, no row leaves the record: the release of the rows it names is owed, and they are in no image until a release that reads the standing takes them out or keeps them, or a withdrawal or a replacement removes them; a release that names another incarnation does not settle it. Every change is one write of the record at the next revision, and the machine owns its three ends: known to have written, the rows the write takes out leave the record, the row it makes enters it with that revision as its generation and the row it marks is used; known not to have written, nothing changed; with no known outcome, the rows of the write stay open and no input but a read of the record is taken until that read. A read is taken over a write under way as that write's end with no known outcome, so a write whose end is never reported does not hold the run. It owns the image: a row leaves it where the write that takes the row out or marks it as used begins, a row a write makes enters it only where that write is known to have written, and after a write of no known outcome it stays without both until the record is read again; it holds no used row and no row whose release is owed; an image is stated only while the record is read and the latest read stated whether the launch speaks (not before the first read, not during a read, not after a read that failed or found no record this release reads, not after a read that did not state it), and while none is stated none is held; a launch that speaks for no composition reads the record, holds its rows and is stated an image of no row. How a row of the image stands in a load (in force only for the seat it records, while its mob seats the member there) is a reading of the mob and not this machine's. The machine reads no record and no mob: each input carries what the shell read as raw facts (the rows of the record and whether the launch speaks, read for that read; what was read of the declared member's seat, whether the seat of the row in the slot has ended, what the host's record says of the earlier seat a succession rests on; which incarnation of a mob ended and which stands now; how a write ended), rows and slots are references it compares and never reads, an input that is refused changes nothing, and an input out of its order is answered as no input of the lifecycle. Realm-scoped (one machine state per host realm) and volatile outside its rows: the rows and the revision are what the realm's record holds, everything else is state of the run and begins empty. `declared_rows` is the typed shell (`WorkDeclaredRows`): it holds the machine for a run, keeps the typed row of each reference beside it, hands the machine typed declarations, answers typed rows, the record the machine asked to be written and the image as a value only it makes (`WorkDeclaredImage`). It decides nothing: the owner of a host's record reads and writes the record and reads the mobs. A load of a mob answers its grants and successions from that image and from nothing else: the host hands each image to the mob's writer (`MobWorkDeclaredRowsWriter::bring_to` in `meerkat-mob`), which exchanges the mob's whole table for what the image states of that mob (its rows, and the rows it leaves out with the machine's reason) unless the image is older than the one the table holds, and the mob has no other write of the table; how a row of the table stands is one reading of the mob, which its grant answer, its succession answer and the hold of a commit all ask; while no image was brought to a load, and while a write of the record is open over a row, the mob answers "not known". |
@@ -78,7 +79,49 @@ mechanically by the Mob composition facade, and every launch, evidence, or
 closure outcome returns through a typed machine input before the binding
 advances.
 
-Two scoped authorities sit outside the canonical registry.
+Three scoped authorities sit outside the canonical registry.
+
+`ActorMaterialization` owns the process-local handoff of one registration's
+actor slot. The catalog declaration in
+`crates/meerkat-machine-schema/src/catalog/dsl/actor_materialization.rs`
+expands privately in `meerkat-runtime::actor_materialization`. A builder
+returns its exact claim through `Created` or `BuildLost`. Cancelling a
+reservation revokes its builder. The machine issues one cleanup instruction.
+A retry joins that pending instruction. Only a request for provisional handle
+cleanup can finish by receipt. A registration the claim inserted must be
+removed. Recovery borrows the slot and cannot roll back the registration.
+Attachment advances the generation that cloneable bindings present. Removing the registration ends the handoff.
+A restart recovers the session through `MeerkatMachine` and creates a new
+slot. The session, registration and executor lifecycle stay in
+`MeerkatMachine`.
+
+When a missing executor needs normalization, the caller shows the exact
+prepared claim and the session's current state to `CheckMissingLive`.
+It repeats this check after waiting for the driver. The session and claim
+locks span both session transitions. Withdrawing the claim or starting a
+run during the wait prevents the reset.
+
+For archived sessions the same slot issues the one-time revival offer.
+The builder and the post-build lease each present a fresh read of the
+session and registration phases. A lost revival builder can only clean
+up. After a successful build, the slot distinguishes an already idle
+session from one that still needs a reset. The session machine performs
+the reset and the slot never stores the session phase.
+
+The runtime checks production and catalog schema equality. It explores the
+generated owner to a fixed point over all session and registration phases,
+two claim IDs and generations zero through two. The tests cover failed
+transfers, cleanup retries, a borrowed slot and stale feedback.
+
+The `remaining` group of `make machine-verify-exclusivity` checks the slot
+at a bound of ten steps. The test requires a successor for every transition.
+It then removes both claim IDs and checks that the coverage test fails even
+though the invariants still hold. To run it alone with TLC on the path,
+
+```sh
+MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run -p xtask \
+  --features machine-authority --lib actor_materialization_tlc_controls --no-tests=fail
+```
 
 `SessionPersistenceVersionAuthority` owns admission of released session
 envelope and metadata schema versions. Its catalog DSL lives at
@@ -603,7 +646,17 @@ registers it). The invariants `same_session_rotation_keeps_its_binding` and
 `rotation_started_role_is_a_same_session_rotations` hold the started role
 exactly while a same-session rotation is pending. The
 release verdict (`ClassifyMemberRelease`) takes the incarnation a scoped
-release names and answers `Stale` for any other. The hand-written
+release names and answers `Stale` for any other. A live edit supplies
+`has_dependents_for_edit` when the session owns unfinished operations or
+other members still report to it. For a local, live member,
+`OperationOwnerInUse` keeps that registration open. Ordinary releases
+retain their existing operation-owner protocol.
+
+Before new work reaches a member, `ClassifyMemberBuildDelivery` checks
+whether its live registration is the one a committed build edit still
+needs to release. Existing work can finish. A replacement registration
+can accept new work even if the row still records the old release.
+The hand-written
 `specs/machines/mob_machine/member_residency_audit.sh` drives these arms in
 its `rotate-same` and `recover-rotation` runs, and replays a committed
 same-session terminal's rows, its kept edges among them, in its
@@ -953,7 +1006,7 @@ several phases does not establish which shared phase was exercised. The seven
 machines requiring all-transition coverage retain that separate successor
 gate.
 
-The CI profile currently leaves 114 unresolved MeerkatMachine pairs and 63
+The CI profile currently leaves 63 unresolved MeerkatMachine pairs and 59
 MobMachine pairs blocked by empty domains. Every other machine has a zero
 allowance. The Mob count includes pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
@@ -962,15 +1015,19 @@ ratchet rejects increases; lower its ceiling when coverage improves.
 Mob's exclusivity CI config supplies one typed `AgentIdentity` and one
 `AgentRuntimeId` sample, generated by the same domain renderer as the Deep
 profile. Its canonical CI config, initializer, actions, invariants and state
-constraints are unchanged. The samples make 14 unresolved pairs domain-eligible,
-but only one pair has both checked actions observed: `KickoffMarkStarting` and
+constraints are unchanged. After the structural proofs, one of the 60
+unresolved pairs is domain-eligible in this profile, and both of its checked
+actions are observed: `KickoffMarkStarting` and
 `KickoffMarkStartingReplayRunning`. The lane requires both actions to generate
 checked successors, independently of the static baseline. Real TLC controls
-remove each sample in turn: model checking still succeeds, but the domain
-ratchet must reject the missing coverage. Removing the identity sample also
-fails the named-action requirement and action ratchet. Kickoff takes only an
-identity, so removing the runtime sample preserves its checked successors;
-the runtime sample expands other payload domains without claiming reachability.
+remove each sample in turn. Removing the identity sample leaves model checking
+green but makes all 60 domains empty and fails the named-action requirement.
+Removing the runtime sample preserves the 59 empty domains and both kickoff
+successors: kickoff takes only an identity, and the retirement pairs that
+previously made the domain ratchet depend on the runtime sample are now proved
+structurally. The runtime sample still expands other payload domains without
+claiming their reachability. The complete sweep credits the supplemental
+profiles separately from this ordinary CI profile.
 
 Mob also runs a supplemental event-router member-removal profile from the
 original initializer, using original checked actions with selected inputs and
@@ -1019,12 +1076,71 @@ Known-key map congruence removes twelve Mob checker gaps, leaving 218.
 Bounded-successor reasoning removes three playback checker gaps, leaving 215.
 Known-Some payload extraction removes fifteen supervisor epoch checker gaps,
 leaving 200. It adds structural proofs, not reachable-state coverage.
-The measured action-firing ratchet now allows 12 unresolved pairs with neither
-action firing for MeerkatMachine and 7 for MobMachine, and zero for every
-other machine: 19 of 200 in total. This differs from the 162 pairs blocked by
-empty domains in the ordinary CI profiles. The nightly lane does not claim
-that all 200 pairs have been
-exercised, or that one representative owner covers every claim.
+Declaring the placed-binding helpers in the symbolic DSL removes five more
+checker gaps, leaving 195.
+The supervisor rotation submission's Unavailable arm then excludes a replay
+that matches a retained terminal receipt, which the Existing arm declared
+before it answers. Twelve real overlaps go, leaving 183. All twelve were
+blocked by an empty domain in the CI profile, so the Meerkat empty-domain
+count falls from 99 to 87 and its ceiling with it.
+Finite-switch approval priority guards remove six more structural pairs,
+leaving 177. Requiring a channel session on delivered replay separates
+twelve more, leaving 165. Excluding a provider turn on a channel awaiting
+conversation start and excluding cancellation on the terminal worker arm
+each separate three more pairs. All eighteen had empty CI payload domains.
+Finite switch admission now checks that there is no active override.
+The existing recovery invariant already requires this when both a pending
+request and its turn count are present. A pending request without a turn
+count can still coexist with an override. The new guard separates admission
+from decrement and restoration in Idle, Attached and Running, removing six
+pairs. A control deletes the guard and checks that the original conditional
+proof still needs the invariant and each of its premises.
+
+The guard preserves behavior for states accepted by recovery. A state built
+outside recovery with both a pending finite request and an active override
+can still enable decrement or restoration. Recovery rejects that overlap
+before dispatch.
+
+All 63 remaining Meerkat pairs have an empty payload domain in the short CI
+profile. Including the separate CI witnesses, both actions in every one of
+these pairs fired. These counts aggregate across source phases and do not
+establish that every phase fired.
+
+The CI ceilings allow 63 empty-domain pairs for MeerkatMachine and require
+at least one checked action to fire in each pair. MobMachine retains its
+ceilings of 59 empty-domain pairs and two pairs with neither action firing.
+Every other machine has zero allowance. The CI ceilings therefore allow 122
+empty-domain pairs and two pairs with neither action firing, out of 153.
+Deep retains zero empty-domain allowance and the previous action ceilings of
+12 for MeerkatMachine, 2 for MobMachine, and zero elsewhere. Its canonical
+exploration remains incomplete. Larger Deep payload domains do not establish
+coverage of the checked witnesses that run only in CI, so the CI measurement
+does not tighten Deep's action ceiling. The nightly lane does not claim that
+all 153 pairs have been exercised, or that one representative owner covers
+every claim.
+
+The finite-switch supplement uses two paths through the original Deep
+configuration. Both start with a registered session and a routing baseline.
+
+- With an active image override, the request must report an unavailable
+  approval or a denial before it can report the override conflict. A denial
+  must preserve the approval details and reason. A request that needs no
+  approval must report the override conflict.
+- Without the override, the session requests a switch for one or two turns.
+  The next assistant turn admits it. A further turn can decrement a
+  two-turn switch or restore the original model for a one-turn switch.
+
+The supplement requires each of these six outcomes in Idle, Attached and
+Running. It selects tuples inside the generated quantifiers and retains
+the original parameterless turn actions, initializer, domains, guards,
+invariants, deadlock check and eight-step limit. All 18 checked actions
+must produce successors. The positive run generated 71 states, 50 distinct.
+Asking for three turns on just the Running denial, outside the original
+zero-to-two domain, lost that successor alone and generated 69 states,
+49 distinct. A separate control drops just the Running restoration counter
+and verifies the check names that one missing action. This evidence belongs
+to the supplement alone. It leaves the canonical CI and Deep action counts
+and the Deep ceiling unchanged.
 
 The declared-rows proof extracts only scalar conditions independent of the
 existential's bound row. Removing binder-dependent atoms weakens the positive
@@ -1209,38 +1325,49 @@ unrelated parser error or failed process does not count as detecting it.
 MeerkatMachine also checks `live_provider_turn_requires_started_conversation`:
 recording a provider turn records the same channel's conversation start, and
 later actions only remove provider turns or add conversation-start facts.
-This separates context append deferred by a turn from append waiting for a
-conversation in Idle, Attached and Running. Those three baseline pairs name
-the invariant.
+The arm waiting for a conversation now explicitly requires that no provider
+turn has started on the same channel. This separates it from turn deferral
+in Idle, Attached and Running. The proof removes that guard and derives it
+from the original conversation arm and the invariant. An independent
+two-channel test checks that recovery rejects an orphaned turn even when
+the other channel has started its conversation.
 
-Twelve more pairs use the existing
-`live_execution_binding_is_complete_and_channel_scoped` invariant: each of the
-four deferral families versus delivered replay in Idle, Attached and Running.
-The actual guards establish that the channel has an execution binding. The
-invariant then guarantees its channel session exists, and a deferral's exact
-queued edge equates the queued session to that present session. Delivered
-replay requires the queued session to be absent. The structural control
-instantiates the invariant only after proving membership in its quantified
-domain, and rejects the proof if the invariant, its scope clause, the binding
-facts, the queued edge or the replay edge is removed. An independent finite
-optional-session table pins the both-absent case that would otherwise escape.
-This adds no arithmetic assumption about native `u64` overflow and no new
-invariant. All twelve pairs remain in the baseline, attributed to the named
-invariant. With the playback and supervisor epoch checker gaps removed and the
-supersession attribution below, the baseline has 200 entries:
-95 invariant-attributed and 105 unproven, including the custody and
-retained-correlation attributions below.
+Delivered replay now explicitly requires a session for its own channel.
+On a deferred append, the queued session must equal the channel session.
+On a delivered replay, the queued session must be absent. With the channel
+session present these guards contradict one another directly. That removes
+twelve pairs from the baseline, one for each of the four deferral families
+in Idle, Attached and Running.
 
-Three supersession pairs use the existing
-`live_delegation_terminal_is_worker_bound` invariant. Cancellation requires a
-worker in `StartAuthorized` or `Running`; the other arm requires its terminal
-record. The invariant excludes both live phases whenever that record exists.
-The proof first derives membership in the invariant's quantified domain from
-the actual guards. Removing the invariant, either phase exclusion, the terminal
-membership guard or the live-worker guard prevents the proof. An independent
-32-row finite interpretation includes the two overlapping cases possible
-without the invariant. The three pairs stay in the baseline with that named
-reason; no runtime guard changes.
+The original replay guard alone proves membership in the runtime binding
+domain. The existing `live_execution_binding_is_complete_and_channel_scoped`
+invariant therefore already requires this session on every valid replay.
+A control removes the explicit guard and checks both that the direct proof
+disappears and that the conditional proof still works. Weakening the
+invariant or removing its scope, binding facts, queued edge or replay edge
+breaks the corresponding proof. A finite table checks the case where both
+sessions are absent. A recovery test accepts a bound replay without changing
+state and rejects a channel with only another channel's session. No proof
+assumes that native `u64` addition cannot wrap. All 153 remaining pairs have
+invariant attributions.
+
+For supersession, the cancellation arm requires a worker in
+`StartAuthorized` or `Running` for the operation bound to the interaction.
+The later arm requires a terminal record. The existing
+`live_delegation_terminal_is_worker_bound` invariant excludes both live
+phases whenever that record exists. The terminal arm now excludes the
+forward binding and live phase together. This separates three pairs and
+preserves the earlier cancellation choice in Idle, Attached and Running.
+In Retired and Stopped there is only the terminal arm. The new guard can
+reject a contradictory state there that recovery already refuses.
+
+The proof derives the new guard from the old terminal arm and the
+invariant in all five phases. It also checks the original conditional
+separation in the three shared phases. Removing the invariant, a phase
+exclusion, terminal membership or the worker condition breaks the
+corresponding proof. A finite table distinguishes the two directions of
+the binding. Recovery tests check both effects in Idle and reject a
+terminal record for either live phase. These snapshots are synthetic.
 
 Eleven remote-turn replay pairs use the existing
 `remote_turn_custody_sets_are_pairwise_disjoint` invariant. The original guards
@@ -1309,7 +1436,7 @@ controls require quantified-domain membership from the original guards and
 remove each necessary premise. Two independent finite interpretations cover
 16 membership assignments each, for two obligations and two identities.
 The 25 pairs stay in the baseline. Starting-versus-Cancelled phase exclusions
-are not inferred from these custody invariants; those pairs remain unproven.
+use the separate kickoff-phase invariant below.
 
 The kickoff supplement requires 88 original checked actions, from recovery
 of an autonomous placed member through kickoff, host outcomes, cancellation,
@@ -1335,6 +1462,116 @@ Seven TLC runs plus the profile contract took 61.18 test seconds with four
 workers and a 10 GiB heap. The complete Mob sweep took 113.83 seconds: 58 of
 its 65 unresolved pairs had both actions firing, and seven had neither, down
 from 44. Its original 63 empty-domain pairs remain visible.
+
+Host binding generation recovery merges two durable sources by their maximum:
+Started events in the journal and the highwater row written by revocation.
+A later bind can leave the row older than the journal, including when that bind
+was interrupted before acknowledgement. `RecoverHostBindingGenerationHighwater`
+accepts every positive floor and retains the largest one seen, in every recovery
+phase. It changes neither active binding facts nor confirmed revocation facts.
+Zero is still refused, and `RecoverHostBinding` separately refuses an active
+binding older than the recovered floor. The bind writer remains unchanged;
+existing stores need no row rewrite. Reset clears the earlier journal window,
+so the durable floor still prevents reuse of a revoked generation after restart.
+
+The generation-recovery TLC supplement schedules both source orders through
+original recovery actions and initialization, retaining all generated
+invariants and requiring execution of the second replay. A final-value invariant
+checks the maximum. Two defect controls restore the old lower-row refusal
+(deadlock) and replace the maximum with an unconditional overwrite (invariant
+failure). These four TLC runs execute in the nightly Mob group with 50 more
+local seconds reserved; the accumulated 594.25-second budget projects to
+3,985.48 seconds, within 70 minutes. Hosted timing remains unmeasured.
+
+The placed-carrier active-binding and confirmed-revoked predicates are now
+declared in the symbolic DSL. For the same placement, host-phase map and
+identity, the first requires the host to be Bound and the second requires it
+not to be Bound. This proves five retirement pairs structurally. The predicates
+are not exact complements: both can be false when a generation or retained
+tombstone is missing. The constructor for that tombstone remains native and
+is emitted before its symbolic caller in standalone and composition models;
+the Rust lookup remains set membership.
+
+Conformance checks compare generated Rust with the former native predicates
+across 216,000 cases, including zero-generation tombstones, and the typed
+kernel interpreter across 750 cases. Three
+real TLC runs compare the generated helpers against their frozen former TLA
+definitions over finite partial maps: the positive case must pass, and replacing
+either helper with FALSE must fail its equivalence invariant. Native checker
+controls keep different placements, phase maps and identities independent;
+removing the active helper's Bound premise reopens all five pairs. These checks
+establish helper conformance and structural exclusion, not retirement
+reachability.
+
+The resulting full Mob sweep took 113.50 local seconds: 58 of 60 unresolved
+pairs had both actions firing and two had neither. Its canonical CI profile
+still has 59 pairs blocked by empty domains. Both ceilings are tightened to
+these counts; the Meerkat empty-domain ceiling also catches up to the 99
+measured after the supervisor epoch proofs. Nightly runs the three helper
+controls only in the Mob group and reserves 50 more local seconds. The
+projected 4,123.93 seconds, including the recovery reserve, fit the 70-minute
+budget; hosted timing remains unmeasured.
+
+Thirteen more Mob pairs use `kickoff_starting_excludes_pending_and_cancelled`:
+one Pending/Starting pair and twelve Starting/Cancelled pairs. Their original
+guards establish membership for the same identity; removing either guard
+premise, the invariant or its needed clause prevents the conditional proof.
+The pairs remain in the baseline, now attributed to that invariant. All 60
+remaining Mob pairs have invariant attributions; the separate action census
+still records two with neither arm firing.
+
+An induction audit checks all 2,102 declared transitions and the three empty
+initial sets. Each of the 25 expanded insertion arms clears the conflicting
+sets for the exact same immutable input identity. The audit accepts at most
+one insertion per arm, allows nested deletions, and rejects other writes that
+its argument does not cover. Removing a required clear or changing its key
+must fail. A separate two-identity oracle checks all 64 membership assignments.
+No transition guard, update or dispatch priority changes.
+
+Declaring the invariant also adds a generated debug assertion and recovered
+authority-state validation. Starting together with Pending or Cancelled for
+the same identity is now rejected during recovery. A generated-Rust control
+checks 64 constructed authority states: 25 accepted and 39 rejected with the
+exact invariant error. Different identities remain independent, and this
+invariant does not prohibit Pending together with Cancelled.
+
+The released Mob definitions at `v0.9.20` and `v0.9.21` share blob
+`7e01bdfa164a83d0e7163dab2d5c259a4c1b7cd3`; `v0.9.10` uses
+`b8a25cb17778b5e68127d447dfd26001bf65dc0e`. Parsing those original definitions
+and auditing every update gives 2,102, 2,102 and 1,903 expanded transitions,
+respectively. Each has the same 13 source insertion arms (25 after phase
+expansion), each clearing conflicting sets at the same input identity. All
+three start with empty phase sets, and 32 removed-clear or wrong-key controls
+per release reject. This establishes preservation from each released
+machine's initial state; it does not validate arbitrary edited snapshots or
+run a historical disk-store migration.
+
+Mob resume constructs a new authority and replays durable events; a
+`MemberKickoffUpdated` event carries one `MobMemberKickoffPhase` and is applied
+through `RecoverMemberKickoff`. Generated `MobMachineState` is an in-memory
+state, without Serde serialization. The new recovery check is encountered
+when flow preview, frame classification, flow recovery preparation or
+supervisor provisioning clones that state through `recover_from_state`.
+An overlap returns `RecoveredStateInvariantRejected` with invariant
+`kickoff_starting_excludes_pending_and_cancelled`; these runtime callers
+surface it as `MobError::Internal` with their operation context. The failed
+recovery does not repair or rewrite the supplied state. Preserve the durable
+store and diagnostic, then restart/resume to rebuild through normal event
+replay. A repeated refusal needs investigation of the producer or replay;
+there is no supported command to delete a conflicting phase or bypass the
+invariant. Custom Rust callers must reconstruct a valid state from their
+source of truth before retrying.
+
+The original kickoff witness retains all 88 checked actions. A cancellation
+that incorrectly keeps Starting must violate the new state invariant; with
+only that invariant removed, the same defect must still violate
+`NoAmbiguousTransition`. Keeping Pending when marking Starting is a separate
+state-invariant control. Nine real TLC runs and the profile contract passed in
+75.17 local test seconds; the integrated full Mob sweep passed in 113.42
+seconds with the separate helper proof included. Nightly reserves 25 more local
+seconds: the projected 4,193.15 seconds, including the recovery and helper
+reserves, fit its 70-minute Mob budget. Hosted
+timing remains unmeasured.
 
 A supervisor epoch matched as `Some(epoch)` cannot also be strictly older or
 newer than that same epoch. The checker now propagates a known `Some` payload
@@ -1407,7 +1644,14 @@ The Meerkat group alone runs them with `--no-tests=fail`. Close custody reserves
 another 100 local seconds beyond the context, playback and supersession
 reserves. The accumulated 1,494.85 local seconds project to 6,479.24 hosted
 seconds with the existing slow-runner factor, setup reserve and margin, within
-the 110-minute limit. This remains a projection until the grouped job runs hosted.
+the 110-minute limit.
+
+The separate finite-switch Deep selector runs serially after the original
+approval controls. Both selectors fail if they match no tests. The two
+additional TLC runs and the structural check took 37.33 local seconds
+excluding compilation. Reserving 40 local seconds brings the projection to
+`(1,534.85 × 2.13 + 1,800) × 1.3`, or 6,590 seconds within 110 minutes.
+Hosted timing remains unmeasured.
 
 Image admission has a separate supplemental witness for the four
 `BeginImageOperation` families in Idle, Attached and Running. Initialization,
@@ -1424,9 +1668,9 @@ guards in the original actions and companion predicates; each must violate
 `NoAmbiguousTransition`. The Make target runs these controls only in the
 Meerkat group, or when all groups are requested.
 
-Scoped-override conflict retains the released 0.9.21 dispatch priority over
-approval-unavailable and approval-denied outcomes. The two approval arms now
-require no active operation override. The change removes six real overlaps;
+For `BeginImageOperation`, scoped-override conflict retains the released
+0.9.21 dispatch priority over approval-unavailable and approval-denied outcomes.
+The two approval arms require no active operation override. The change removes six real overlaps;
 it adds no refusal reason and changes no input or effect alphabet. A native
 and generic-oracle matrix of 1,152 cases covers baseline availability, active overrides,
 approval dispositions and reasons, scoped-override requests and realtime
@@ -1435,6 +1679,12 @@ four TLC cases plus profile contract took 54.65 seconds with four workers
 and a 10 GiB heap. The group reserves 75 additional local seconds and raises
 its projected timeout from 85 to 90 minutes, retaining the existing
 slow-runner factor, setup allowance and margin.
+
+For `RequestFiniteSwitchTurn`, the earlier approval-unavailable and
+approval-denied arms retain priority over scoped conflict. The conflict arm
+excludes their complete predicates, including the baseline-model requirement
+for unavailability and the present-reason requirement for denial. A missing
+baseline or denial reason does not by itself suppress scoped conflict.
 
 Live-token admission has a separate supplemental witness for both WebRTC and
 WebSocket. It starts at the original initializer, registers a session, opens a
@@ -1530,7 +1780,7 @@ native generated authority and generic oracle against that previous order,
 including absent operations and the full Rust `u64` upper bound. These finite
 checks establish the stated cases, not all possible runtime histories.
 
-On main after 0.9.21, the non-default `transition-exclusivity-checks` Cargo feature also checks
+In 0.9.22, the non-default `transition-exclusivity-checks` Cargo feature also checks
 generated Rust dispatch when debug assertions are enabled. It is forwarded by
 `meerkat-machine-kernels`, `meerkat-machine-schema`, `meerkat-machine-dsl`,
 `meerkat-runtime`, `meerkat-mob`, and `meerkat-authorization` to the DSL
@@ -1566,6 +1816,255 @@ overlaps a guarded sibling whenever that sibling is enabled, even if ordinary
 Rust dispatch would use the unguarded arm as a final fallback. Write an explicit
 complementary guard when the arms must be exclusive. This verification feature
 supplements bounded TLC exploration with checks of concrete Rust executions.
+
+### Can recovery verification use a smaller model?
+
+The 0.9.24 study found no safe reduction for the whole recovery model.
+Keep the original domains, bounds, invariants and coverage checks. The
+[staged-input repair](https://github.com/lukacf/meerkat/pull/3802)
+requires a run when restoring a staged input. It also provides the exact
+model used in the comparisons below, at commit `ee25e419d2b0`.
+
+In 96 finite slices of `RecoverInputLifecycleIdle`, factoring the guards
+preserved 578,304 legal choices across 1,156,608 successor comparisons.
+It can avoid evaluating a predicate repeatedly. It leaves the number of
+legal transitions unchanged. Dropping the staged-run check would admit
+2,304 extra choices.
+
+Renaming run IDs together with the observations that refer to them
+grouped 47,904 projected states into 32,640 classes in three one-step
+comparisons. Extending that idea to other identifiers can lose a
+transition. For example, one sampled input key had four legal completion
+choices among 8,064 and another had none. The second key's singleton
+recipient set fell outside the sampled domain. A renaming that changes
+which transitions can fire cannot justify merging the two states.
+
+With the eight-step limit, container bound of two and outgoing transitions
+at step nine included, the study found witnesses for 2,917 of the 3,273
+named checked actions. Of the 87 pairs unresolved at the time, 69 had witnesses
+for both actions, two for one action and 16 for neither. The Deep limit
+for pairs with neither action witnessed remains 12. A witness using an
+argument outside the configured domain cannot count toward that limit.
+Subsequent proofs separate twelve replay pairs, three conversation pairs
+and three supersession pairs. These include all sixteen pairs with no
+witness in the earlier study. Removing pairs from the structural baseline
+adds no action witnesses. Deep still requires a successor for every
+checked transition independently of that baseline.
+Full Deep exploration remains incomplete.
+
+### Why the earlier Deep run could not meet its coverage target
+
+At `627d548b0e54`, at least 16 of the 87 Meerkat pairs in
+`crates/meerkat-machine-schema/tests/transition_arm_exclusivity.rs` could not
+fire on either side within the configured horizon. This follows from the
+writers in `specs/machines/meerkat_machine/model.tla` and the binders in
+`exclusivity.tla` with `exclusivity-deep.cfg`. The clock starts at zero and
+each action increments it once. Even counting outgoing transitions from
+step eight, an action at step ten is too late.
+
+**Fifteen context-append pairs.** Each of Idle, Attached and Running has
+five pairs among the four `AuthorizeLiveContextAppendDeferredBy…` actions
+and `AuthorizeLiveContextAppendDeliveredReplay`. The replay requires a
+delivered ID. Only `ResolveLiveContextAppendDelivered` adds one. Its
+`replacement_channel_id` must be empty, while `StringValues` contains only
+`"sessionid_1"` and `"alpha"`.
+
+Each deferred action requires an execution binding and a queued
+cursor for the append. Only `EnqueueLiveContextRow` can introduce the first such cursor.
+The retained-cursor inputs must be subsets of the previous cursor map's
+domain. The causal-tail fold only removes keys. Counting the target,
+seven distinct steps are already necessary.
+
+1. Leave Initializing.
+2. Register a session.
+3. Prepare runtime bindings.
+4. Accept a channel opening.
+5. Bind execution.
+6. Enqueue a row.
+7. Attempt the deferred action.
+
+This counts prerequisites. Their order can vary. Enqueue also requires
+staging or an experimental execution channel. Every route adds at least
+three distinct steps to that count.
+
+- A WebRTC answer that binds execution needs a staged runtime, execution
+  mode admission for staging and registration of the playback owner.
+- A recovery binding needs an earlier execution binding, a delivery or
+  append authorization, and an ambiguous resolution to supply the
+  replacement channel. Neither recovery binding can be the first binding.
+- With only ordinary binding, enqueue needs staging and hence execution
+  mode admission. With one opening, staging and binding refer to the same
+  channel. Each requires the other's runtime entry to be absent. Clearing
+  the earlier entry takes another action. Using a second opening also
+  takes another action.
+
+Thus all four deferred actions need at least ten steps in every phase.
+
+**One Idle supersession pair.** Both `SupersedeLiveInteraction` arms
+require a worker identity. Only `AuthorizeLiveDelegationWorkerStart`
+creates one. It needs confirmed reconciliation, which first requires a
+provisional delegation. The first five prerequisites above, admission of
+the delegation, confirmation, worker authorization and supersession use
+all nine steps. This budget allows only an ordinary execution binding.
+Registration has no Initializing arm. Reaching Stopped for a new
+registration would cost an extra step, leaving Idle and Running as
+the two possible paths. In Idle, preparing bindings moves to Attached.
+In Running, it stays in Running. The other required steps preserve
+those phases. Returning to Idle needs a tenth action.
+
+The lower bound of 16 exceeded the ceiling of 12 on that revision.
+The current structural baseline excludes all sixteen of those pairs.
+The earlier lower bound therefore does not apply to the current pair
+count. Both checked actions of each pair remain in the model. In particular,
+the earlier configuration could never supply the empty replacement
+channel ID. The current generator adds the required string literal only
+to the corresponding field of the two Live resolution inputs. It keeps
+the shared string pool, original choices, guards and step limit intact.
+The full Deep requirement for checked successors remains unsatisfied.
+
+### Which recovery inputs share a successor?
+
+For a fixed pre-state, work on one `RecoverInputLifecycle` action at a time.
+The five source phases use the same payload relation. Three parts of its
+input can vary without changing the result in specific cases.
+
+- Without an abandonment reason, the update removes the attempt-count
+  entry. The three values for the abandonment count have the same effect.
+- An input queued without an explicit admission sequence can use
+  `QueueAccepted`, `RollbackStaged` or `MissingBoundaryReceipt`. The guards
+  agree and the writes use only the presence of that reason. An explicit
+  admission sequence stays separate.
+- Live boundary delivery matters for a queued input on the Steer lane with
+  no run and zero attempts. Keep all four choices separate there. Everywhere
+  else the action removes the delivery entry for every choice.
+
+Each grouping partitions one original domain into disjoint, nonempty
+sets. Its condition depends only on fields held fixed by all three
+groupings. Take their Cartesian product, evaluate one representative, and
+retain each set of original values with the result. Expanding those sets
+recovers every label exactly once. A weight alone would lose the labels.
+
+The table counts enabled labels per input ID and matching source phase at
+`max_stage_attempts = 3`, before filtering by `DeepStateConstraint`.
+The admission flag and recorded lane are conditions on a fixed predecessor.
+The six combinations need not all be reachable. Different classes can still
+produce the same successor.
+
+| Input history | Original labels | Representative evaluations |
+| --- | ---: | ---: |
+| No admission or no recorded lane | 25,920 | 5,040 |
+| Admitted, Queue | 92,736 | 8,880 |
+| Admitted, Steer | 92,736 | 10,032 |
+
+Run `python3 scripts/verify-recovery-label-classes.py --jar /path/to/tla2tools.jar`
+against the pinned sources. The script verifies the hashes of the jar,
+model, original checked companion and Deep configuration. It checks each
+of the 19 binders in both next-state relations and compares the domains
+and binding names with the optimized manifest. The five recovery wrappers
+set the ambiguity flag to false. The phase, 24 assignments and 497 unchanged
+fields account for all 522 state variables.
+
+TLC checks the partitions and equality of the affected guards and symbolic
+writes in a separate module. Sequence writes keep the same counter
+expressions for every source counter. The other assignments and the frame
+are independent of the three varying arguments. The lane check covers both
+input IDs and changes the other key's admission and lane independently.
+The census requires each of 2,592 combinations of guard factors exactly
+once. Controls change each grouping, introduce a key-dependent lane rule,
+widen the attempt domain, omit a frame field and duplicate a census row.
+
+This is a local feasibility result. Equal successor states give the same
+state predicates, including at the outgoing boundary. This check neither
+runs the optimized dispatcher nor explores the states. It cannot measure
+the speed of a full run or supply coverage for any of the 3,287 actions. The
+canonical verifier still enumerates its original inputs and retains all
+coverage requirements.
+
+### Independent checks for recovery and replay
+
+From the root, run the three checks with Python 3.11+, Java, the pinned
+TLC jar, TLAPS 1.5.0 and Lean 4.37.0. See `proofs/recovery/README.md` for
+the individual commands and the assumptions each proof makes.
+
+```sh
+make -C proofs/recovery verify TLA2TOOLS=/path/to/tla2tools.jar
+```
+
+- TLAPS proves by induction that every staged input has a run association
+  in a projection covering every generated step. It also proves pairwise
+  guard exclusions for normalized recovery and live context appends.
+- Lean checks that the three groupings above preserve the labelled
+  results for the supplied tables. The source extraction, TLC observations
+  and mapping into those tables remain outside the Lean proof.
+- TLC follows 27 paths through the checked actions. With the generated
+  domains and an extended horizon it witnesses all 21 Live append and
+  result resolution actions that bind the replacement channel. Delivered
+  appends replay at steps 12, 13 and 14 in Attached, Running and Idle.
+  Each replay advances the clock and leaves the remaining state unchanged.
+  A control using the earlier domain keeps the 18 non-ambiguous cases
+  pending. The nine ambiguous cases still resolve.
+
+The original step limit of eight checks outgoing step nine. None of the
+selected paths resolves that early. These traces retain the Deep size
+limits and invariants. Their counters stay separate from canonical
+coverage. Full Deep exploration remains open.
+
+### State option reads
+
+`self.field.get("value")` on a state field of type `Option<T>` is a lenient
+read. Where the option is absent the executors of a machine do not agree: the
+generated authority takes the default of the payload type, the kernel
+interpreter refuses the transition, and the TLA+ model reads its own "none"
+value. The contract test
+`crates/meerkat-machine-schema/tests/option_read_definedness.rs` keeps such
+reads out of the canonical machines. It walks every transition in the order
+the executors evaluate it (the guards in declaration order, the updates in
+order, the effect payloads against the state the updates leave) and requires
+each read's option to be present at that point by the transition's own guards
+and updates.
+
+A comparison of the read value, a sibling option that is written together
+with this one, and a declared invariant are not proof by the transition. A
+read that rests on one of these is listed in the test's baseline. The unit of
+the baseline is a transition and an option: a line names a transition, the
+options it reads without proof and the reason they share, and stands for
+every read of those options in that transition. The test checks the reason:
+
+- `invariant:<name>`: the machine declares the invariant, and the walk,
+  started from a state in which it holds, proves every read of the option in
+  the transition. Without the invariant it does not. The invariant is no
+  reason for a read before the guard that selects its case, for a read that
+  follows the transition's own write of the option, or on an arm that does
+  not meet the invariant's own condition (its phase, for one).
+- `unproven`: no invariant the machine declares proves the read by itself.
+  Two that prove it only together are not searched for. The line pins how
+  many reads of the option nothing supports (`option*2` for two), so a
+  further one fails the test.
+
+The baseline can only shrink: a read it does not list fails the test, and so
+does an entry whose read is proved or gone. A read of an option that an update
+of the same transition has cleared is refused outright; no baseline line
+accepts it. A guard that tests the option, or an option-typed payload field in
+place of the read, takes an entry off the baseline; a declared invariant that
+proves the read gives an `unproven` line its reason.
+
+Print the current entries and counts, with a proposed reason for every read
+the baseline does not list:
+
+```bash
+./scripts/repo-cargo test -p meerkat-machine-schema \
+  --features transition-exclusivity-checks --test option_read_definedness \
+  -- --ignored --nocapture print_definedness_baseline
+```
+
+The test covers state options, read directly, through a conditional, or
+through the result of a helper the definition declares. Value reads of
+anything else (input, loop and quantifier bindings, members of records, map
+lookups, helper results that can be no state option, literal options) are
+counted by the print command and not judged, and a value read of a shape the
+test does not know fails it. A native helper that is handed an option is not
+looked into. Reads inside invariants are not walked, and the test does not
+make the executors agree on an absent read.
 
 ### What the models do not check
 

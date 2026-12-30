@@ -29,6 +29,10 @@ struct QueueRuntime {
 
 #[async_trait::async_trait]
 impl CommsRuntime for QueueRuntime {
+    fn peer_id(&self) -> Option<PeerId> {
+        Some(PeerId(uuid::Uuid::from_u128(77)))
+    }
+
     fn inbox_notify(&self) -> Arc<tokio::sync::Notify> {
         self.notify.clone()
     }
@@ -177,7 +181,11 @@ async fn the_attachments_of_a_verified_peer_message_are_on_its_row_and_survive_a
         .register_session(session_id.clone())
         .await
         .expect("register session");
-    let marks = marks_with_two_attachments();
+    let pin = serde_json::from_value(serde_json::json!({
+        "realm": "team", "artifact_id": "statement", "revision": 19,
+    }))
+    .expect("an exact revision");
+    let marks = marks_with_two_attachments().with_files(vec![pin]);
 
     let input_id = accept_one_marked_message(
         &first,

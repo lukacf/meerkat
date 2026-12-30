@@ -713,11 +713,9 @@ async fn a_request_made_before_any_member_held_its_origins_name() {
     scene.launch.finish().await;
 }
 
-/// A pending request whose opening audit row is no longer among the rows
-/// the audit retains: when it was made is not known. Under the name of a
-/// shared agent no private member ever held, it stays listed and is decided
-/// as before. Under a name a member private to a person holds, it is shown
-/// to the administrator only.
+/// The ledger retains the original opening time even when the audit
+/// has rolled over. The side chat's owner can still decide its request,
+/// and another person cannot discover the request or decide it by id.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_whose_opening_audit_row_is_no_longer_retained() {
     let scene = scene("origin-opening-row-gone").await;
@@ -736,17 +734,33 @@ async fn a_request_whose_opening_audit_row_is_no_longer_retained() {
         "the audit no longer retains the requests' opening rows",
     );
 
-    for (who, bearer) in [("the owner", &scene.alice), ("another person", &scene.bob)] {
+    let others = scene.pending(&scene.bob).await;
+    scene.expect(
+        others == Ok(set_of(&[&of_a_shared_agent])),
+        format!("another person sees only the shared request: {others:?}"),
+    );
+    for (who, bearer) in [
+        ("the owner", &scene.alice),
+        ("the administrator", &scene.root),
+    ] {
         let pending = scene.pending(bearer).await;
         scene.expect(
-            pending == Ok(set_of(&[&of_a_shared_agent])),
-            format!("{who} is listed the shared agent's request only: {pending:?}"),
+            pending == Ok(set_of(&[&of_a_shared_agent, &of_the_side_chat])),
+            format!("{who} still sees both requests: {pending:?}"),
         );
     }
-    let administrators = scene.pending(&scene.root).await;
+    let denied = scene.approve(&scene.bob, &of_the_side_chat).await;
+    let missing = scene.approve(&scene.bob, "no-such-request").await;
     scene.expect(
-        administrators == Ok(set_of(&[&of_a_shared_agent, &of_the_side_chat])),
-        format!("the administrator is listed both: {administrators:?}"),
+        !denied["error"].is_null()
+            && refusal(&denied) == refusal(&missing)
+            && scene.still_pending(&of_the_side_chat).await,
+        format!("a private request stays hidden after audit eviction: {denied}"),
+    );
+    let approved = scene.approve(&scene.alice, &of_the_side_chat).await;
+    scene.expect(
+        approved["error"].is_null() && !scene.still_pending(&of_the_side_chat).await,
+        format!("the owner can still decide the private request: {approved}"),
     );
     let decided = scene.approve(&scene.bob, &of_a_shared_agent).await;
     scene.expect(
@@ -756,46 +770,38 @@ async fn a_request_whose_opening_audit_row_is_no_longer_retained() {
     scene.launch.finish().await;
 }
 
-/// A pending request made with no origin for a mob beside the launch mob:
-/// its audit rows name that mob (`request_mob_id` in a row's detail). A
-/// person who may not address that mob does not decide it: the decide is
-/// answered as for an id that is not pending and the request still waits.
+/// A pending request with no origin keeps its original mob across restart
+/// and audit eviction. A caller without access to that mob receives the
+/// same response as for an unknown id. The request stays pending.
 /// A request made with no origin for the launch mob is decided as before,
 /// and the administrator decides the other mob's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_made_for_another_mob_is_not_decided_by_a_person_who_may_not_address_it() {
     let scene = scene("request-mob-decide").await;
-    // Two requests with no origin, then the stored state as an owner keeps
-    // it: the rows of the second name another mob, as an evaluation for
-    // that mob writes them.
+    // Make both requests through the owner so the ledger records each
+    // mob. Remove all audit rows before restart to exercise the binding.
     let (of_the_launch_mob, of_another_mob, stored) = {
         let first = gating_owner("request-mob-decide-first");
         let mut first = first.lock().await;
-        let mut pend = || {
-            let evaluated = first.evaluate_gating_action(
-                serde_json::from_value(json!({
-                    "action": "Publish the reviewed report",
-                    "actor_id": "agent:writer",
-                    "risk_tier": "r3",
-                    "approval_timeout_ms": 600_000,
-                }))
-                .expect("gating request"),
-            );
-            (
-                evaluated
-                    .pending_id
-                    .expect("an R3 gate waits for a decision"),
-                evaluated.action_id,
-            )
+        let mut pend = |mob: Option<&meerkat_mob::MobId>| {
+            first
+                .evaluate_gating_action_of_mob(
+                    serde_json::from_value(json!({
+                        "action": "Publish the reviewed report",
+                        "actor_id": "agent:writer",
+                        "risk_tier": "r3",
+                        "approval_timeout_ms": 600_000,
+                    }))
+                    .expect("gating request"),
+                    mob,
+                )
+                .pending_id
+                .expect("an R3 gate waits for a decision")
         };
-        let (of_the_launch_mob, _) = pend();
-        let (of_another_mob, action_of_another_mob) = pend();
+        let of_the_launch_mob = pend(None);
+        let of_another_mob = pend(Some(&meerkat_mob::MobId::from("another-mob")));
         let mut stored = first.gating_state_snapshot();
-        for entry in &mut stored.audit {
-            if entry.action_id == action_of_another_mob {
-                entry.detail["request_mob_id"] = json!("another-mob");
-            }
-        }
+        stored.audit.clear();
         (of_the_launch_mob, of_another_mob, stored)
     };
     scene

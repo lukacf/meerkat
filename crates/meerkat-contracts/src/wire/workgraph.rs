@@ -1,4 +1,4 @@
-//! Wire result wrappers for `workgraph/*` read surfaces.
+//! Wire contracts for `workgraph/*` surfaces.
 //!
 //! The item/event element schemas are owned by `meerkat-workgraph`; these
 //! wrappers fix the response envelope shape (K17) so surfaces serialize a
@@ -14,15 +14,16 @@
 //! ([`WireWorkOrderRefusal`]), because the service's own refusal type also
 //! names a reason that is the host's alone.
 //!
-//! The responsibility register has one read (`workgraph/register/read`),
+//! The responsibility register's history read (`workgraph/register/read`) is
 //! split the same way: what a party reads of a responsibility
 //! (`meerkat_workgraph::WorkRegisterReadback`, exactly what the tool
 //! `workgraph_register_read` answers) is a `meerkat-workgraph` type; the
 //! request ([`WorkRegisterReadParams`]) and the error data
 //! ([`WorkRegisterErrorData`], with the refusal mirror
-//! [`WireWorkRegisterRefusal`]) are fixed here. The RPC makes no register
-//! input, so an input, its receipt and the register's ledger entry have no
-//! schema here.
+//! [`WireWorkRegisterRefusal`]) are fixed here. A separately authorized
+//! input uses [`WorkRegisterInputParams`] and the service's own outcome.
+//! A fresh, source-checked read (`workgraph/register/cite`) has
+//! its own request and result.
 
 use chrono::{DateTime, Utc};
 use meerkat_workgraph::{
@@ -406,6 +407,22 @@ impl WorkOrderErrorData {
     }
 }
 
+/// A keyed input for the authenticated party the host has bound. Retry
+/// with the same key and input to recover the original receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct WorkRegisterInputParams {
+    pub input_key: meerkat_workgraph::WorkAdmissionKey,
+    pub input: meerkat_workgraph::WorkRegisterInput,
+}
+
+impl From<WorkRegisterInputParams> for meerkat_workgraph::WorkRegisterRequest {
+    fn from(params: WorkRegisterInputParams) -> Self {
+        Self::new(params.input_key, params.input)
+    }
+}
+
 /// Parameters of `workgraph/register/read`: the responsibility to read, by
 /// its id or by the work item it stands for. Exactly one of the two is
 /// given.
@@ -440,6 +457,82 @@ impl WorkRegisterReadParams {
             responsibility_id: None,
             work_id: Some(work),
         }
+    }
+}
+
+/// Check one specific ruling against its work, topic and operator slot.
+/// The host alone identifies the authenticated reader and source session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct WorkRegisterCiteParams {
+    pub responsibility_id: WorkResponsibilityId,
+    pub proposal_id: meerkat_workgraph::WorkProposalId,
+    pub ruling_id: meerkat_workgraph::WorkRulingId,
+    pub work_id: WorkItemId,
+    pub topic: meerkat_workgraph::WorkDecisionTopic,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub namespace: meerkat_core::InstructionNamespace,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub key: meerkat_core::InstructionKey,
+}
+
+/// A point-in-time citation of the exact operator words. An instruction
+/// does not identify the original speaker. Neither the proposer nor the
+/// deciding party can be substituted for that person. This grants nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WorkRegisterCitation {
+    pub session_id: meerkat_core::SessionId,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub namespace: meerkat_core::InstructionNamespace,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub key: meerkat_core::InstructionKey,
+    /// Decimal string, so even large revisions round-trip in JavaScript.
+    pub revision: String,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub content_sha256: meerkat_core::InstructionContentDigest,
+    pub body_bytes: u64,
+    pub words: String,
+    pub proposed_by: meerkat_workgraph::WorkActorRecord,
+    pub approval: meerkat_workgraph::WorkRuling,
+    /// Always `unavailable` for session-owned instructions.
+    pub original_speaker: String,
+}
+
+impl WorkRegisterCitation {
+    /// Never follow a supersession or apply a decision to another task
+    /// or topic. Approval of one action is not general permission.
+    pub fn checked(
+        request: &WorkRegisterCiteParams,
+        citation: &meerkat_workgraph::WorkInstructionCitation,
+    ) -> Option<Self> {
+        let approval = citation.approval();
+        let entry = citation.instruction();
+        if request.responsibility_id != approval.responsibility
+            || request.proposal_id != approval.proposal
+            || request.ruling_id != approval.id
+            || approval.affects.as_slice() != std::slice::from_ref(&request.work_id)
+            || !approval.scope.topics().any(|t| t == &request.topic)
+            || request.namespace != entry.namespace
+            || request.key != entry.key
+            || citation.original_speaker() != meerkat_workgraph::WorkInstructionSpeaker::Unavailable
+        {
+            return None;
+        }
+        Some(Self {
+            session_id: citation.session_id().clone(),
+            namespace: entry.namespace.clone(),
+            key: entry.key.clone(),
+            revision: entry.revision.to_string(),
+            content_sha256: entry.content_sha256.clone(),
+            body_bytes: entry.body_bytes,
+            words: citation.words().to_owned(),
+            proposed_by: citation.proposed_by().clone(),
+            approval: approval.clone(),
+            original_speaker: "unavailable".to_owned(),
+        })
     }
 }
 
@@ -952,6 +1045,50 @@ mod tests {
             serde_json::to_value(WorkOrderEventKind::Accepted).expect("writes"),
             json!("accepted")
         );
+    }
+
+    #[test]
+    fn register_input_params_are_keyed_and_only_accept_participant_steps() {
+        let target = json!({"kind":"local", "key":{"kind":"principal", "id":"editor"}});
+        for mut input in [
+            json!({"step":"open", "work_id":"work_1"}),
+            json!({"step":"delegate", "child_work_id":"work_2", "to":target}),
+            json!({"step":"name", "participant":target, "role":"consulted"}),
+            json!({"step":"bind_decider", "decider":target, "scope":["release"]}),
+            json!({"step":"propose", "question":"Ship?", "scope":["release"]}),
+            json!({"step":"answer", "proposal_id":"proposal_1", "text":"Ready"}),
+            json!({"step":"rule", "proposal_id":"proposal_1", "verdict":"approved", "statement":"Ship"}),
+            json!({"step":"revoke", "ruling_id":"ruling_1", "reason":"Revision changed"}),
+            json!({"step":"delete", "ruling_id":"ruling_1", "reason":"Duplicate"}),
+            json!({"step":"spend", "ruling_id":"ruling_1", "action_id":"publish_1"}),
+            json!({"step":"take_over", "work_id":"work_1"}),
+        ] {
+            if input["step"] != "open" {
+                if input["step"] != "take_over" {
+                    input["responsibility_id"] = json!("resp_1");
+                }
+                let missing = json!({"input_key":"test", "input": input});
+                assert!(serde_json::from_value::<WorkRegisterInputParams>(missing).is_err());
+                input["expected_version"] = json!(1);
+            }
+            let request = json!({"input_key":"test", "input": input});
+            let _: WorkRegisterInputParams = assert_round_trip(&request);
+            for field in ["actor", "grant", "realm_id", "namespace", "seat", "source"] {
+                let mut forged = request.clone();
+                forged["input"][field] = json!("host");
+                assert!(serde_json::from_value::<WorkRegisterInputParams>(forged).is_err());
+            }
+        }
+        let open = json!({"step":"open", "work_id":"work_1"});
+        for invalid in [
+            json!({"input": open}),
+            json!({"input_key":"", "input": open}),
+            json!({"input_key":"one", "actor":"host", "input":open}),
+            json!({"input_key":"one", "input":{"step":"grant"}}),
+            json!({"input_key":"one", "input":{"step":"declare_succession"}}),
+        ] {
+            assert!(serde_json::from_value::<WorkRegisterInputParams>(invalid).is_err());
+        }
     }
 
     /// `workgraph/register/read` takes the responsibility's id or its work

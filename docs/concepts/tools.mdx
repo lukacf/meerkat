@@ -6,6 +6,8 @@ icon: "wrench"
 
 Meerkat's tool system is trait-based. You implement `AgentToolDispatcher`, and the engine handles dispatch, parallel execution, and result injection. MCP servers are first-class -- register them and their tools appear alongside your custom tools with no code changes.
 
+**Examples** · [Implement custom tools in Rust](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/006-custom-tools-rs) or [register a stdio MCP server with the CLI](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/010-mcp-tool-server-sh).
+
 ## Mental model
 
 At the concept level, tools answer one question: **how does the agent act on the world?**
@@ -82,6 +84,24 @@ App authors use standard `_meta.ui.resourceUri`, `ui://` resources and
 `text/html;profile=mcp-app`. UI-only result `_meta` remains in native session
 persistence, outside model requests and public transcript projection. Resource
 reads do not require the resource to appear in `resources/list`.
+
+What a connection captures is kept with the tool result as its host data, and
+is held to the rule for a result's host data (see
+[Multimodal tool results](#multimodal-tool-results)):
+no object key that begins with `$serde_json::private::`, and arrays and
+objects nested no more than 96 deep as they are kept. The call's arguments
+are kept two levels down in that host data, so a call to such a tool whose
+arguments would break the rule there (arguments nested more than 94 deep) is
+refused before the tool is called and before its view is read, with an
+invalid-arguments tool error that says the tool was not called. A server's
+answer that itself uses such a key, or nests past the bound, is refused by the
+transport before it is decoded: the call ends as a failed tool call with a
+fixed text that says this host could not read the server's answer. What the
+transport passes is judged as it is kept, once the server has answered: a
+captured result, definition or view that then breaks the rule (host data one
+level past the bound) has its call answered with a tool error that says the
+result was not kept and that nothing is undone. In both cases the tool has
+run.
 
 `ToolAudience` separates model and app visibility while retaining normal tool
 scope and policy checks. MCP tools default to both audiences; explicit
@@ -262,6 +282,24 @@ and confinement all still apply to every call it opens.
   from the moment it appears, a role family is gated where the member mounts
   it, and a role family the member does not mount (its switch off, or a spawn
   disabled it) or a role name the build's tool policy refuses is ignored. A
+  member build that its host holds until it has published the member's tools
+  (the host's build preparer answers `HoldUntilReleased`) comes before those
+  tools, so it does not judge the tool names of the member's own gate: each
+  is gated from the moment it appears, and the release of the hold
+  (`MobHandle::release_member_run_starts`) judges them as a build does, before
+  the member starts a run. A name that nothing provides then, or one the
+  build's tool policy refused, leaves the member broken with the gate's
+  refusal and held, and the release answers that refusal, as does every
+  later release until the member is built again. The policy is judged by
+  name there: a tool it refuses for its kind of effect, and not by name, is
+  not refused at the release, and every call of it is still denied. A
+  missing name is judged from the tool catalog the member's session service
+  answers: with a `MobSessionService` that answers none (a host's own, or
+  the in-memory service of `MobMcpState::new_in_memory()`), no name is
+  refused for being provided nowhere, and the release logs a warning. A
+  release that arrives while the mob is still waking the member under the
+  hold is refused and keeps the hold; the host releases again once the
+  member is live. A
   live member keeps the gate its build installed until its next build. A
   member whose own gate or role gate names anything cannot be placed on
   another host.
@@ -545,7 +583,20 @@ The blob file bridge tools are registered only when the session has a blob store
 
 Custom tools can return text, image, or structured content through
 `ToolResult::with_blocks(...)`. Video tool results are rejected, and
-`SkillContext` is reserved for the runtime skill-injection path.
+`SkillContext` is reserved for the runtime skill-injection path. A result
+whose structured data or host data (`ToolResult::host_metadata`) uses an
+object key that begins with `$serde_json::private::`, a namespace the JSON
+layer keeps for itself, or nests arrays and objects more than 96 deep, and
+a result whose structured data cannot be written as JSON, is not kept: the
+tool has run, and its call is answered to the model with a tool error that
+says so. A callback tool's result, handed to a suspended turn, is held to
+the same rule where it is staged and where it is applied. So are the
+assistant blocks a tool appends beside its result
+(`SessionEffect::AppendAssistantBlocks`): where a block of provider tool
+content, or the arguments of a tool use block, has such a key or such
+nesting, or where the arguments of a tool use block cannot be written as
+JSON, the blocks that call appends are dropped and the call is answered
+with that tool error.
 
 ## Image generation
 

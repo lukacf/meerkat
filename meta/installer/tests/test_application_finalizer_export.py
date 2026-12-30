@@ -33,7 +33,7 @@ def test_actual_finalizer_export_imports_and_projects_without_forge_or_site_pack
     root = tmp_path / 'export'
     root.mkdir(mode=0o700)
     files = connect_application_finalizer_export()
-    expected = {'launchkit/__init__.py', 'launchkit/connect_application_finalizer.py',
+    expected = {'launchkit/__init__.py', 'launchkit/meta_host_startup.py', 'launchkit/connect_application_finalizer.py',
         'launchkit/connect_application_policy.py', 'launchkit/connect_installer_caller.py',
         'launchkit/connect_policy_input.py', 'launchkit/connect_application_startup.py',
         'launchkit/connect_application_callbacks.py', 'launchkit/connect_member_class_requests.py'}

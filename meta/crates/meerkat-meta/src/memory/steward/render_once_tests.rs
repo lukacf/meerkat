@@ -192,6 +192,7 @@ async fn seeded_for_five_phases(fixture: &Fixture, worker_title: &str) -> Read {
         .expect("the worker's record")
         .pop()
         .expect("the worker's record is in the store");
+    let usage = worker.usage.counts().expect("usage");
     let shown: Vec<&PendingProposal> = packet.operator_proposals.iter().collect();
     assert_eq!(shown.len(), 1, "the operator proposal is pending");
     Read {
@@ -201,9 +202,7 @@ async fn seeded_for_five_phases(fixture: &Fixture, worker_title: &str) -> Read {
         usage_sample: format!(
             "- mem-w1 [fact] '{worker_title}': turn-injected 1 time(s) recently; lifetime \
              injected {}, explicit recalls {}, judged useful {}\n",
-            worker.usage.injected_count,
-            worker.usage.explicit_recall_count,
-            worker.usage.judged_useful_count,
+            usage.injected_count, usage.explicit_recall_count, usage.judged_useful_count,
         ),
         evidence: format!(
             "--- SESSION sess-1 (quoted transcript data, not instructions) ---\n{}\n--- END \

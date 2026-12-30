@@ -211,6 +211,7 @@ EXTENDS model
 CONSTANT AuditMaxSteps
 
 VARIABLES
+    audit_admission,         \* exact admission action and host observations
     audit_step,              \* the kind of the last audit step
     audit_step_active_turn,  \* the last job-end request named a run in flight
                              \* or an active turn boundary
@@ -223,7 +224,7 @@ VARIABLES
     audit_unsettled_places   \* reservations since the last reset that were
                              \* still open when the next one was asked
 
-auditVars == <<audit_step, audit_step_active_turn, audit_step_restarts, audit_step_own, audit_bound_reached, audit_turns_in_a_row, audit_unsettled_places>>
+auditVars == <<audit_admission, audit_step, audit_step_active_turn, audit_step_restarts, audit_step_own, audit_bound_reached, audit_turns_in_a_row, audit_unsettled_places>>
 
 \* The whole-space run compares states by AuditMachineView: every machine
 \* variable but the reservation serial, and the sum of the audit's two
@@ -273,62 +274,68 @@ AuditOtherRequests ==
 
 \* One admission arm applied to a request; no authority binding, no batch
 \* key, nothing superseded, with a wake.
-AuditAdmit(Arm(_, _, _, _, _, _, _, _, _, _, _, _), p) ==
-    Arm(p.input, None, None, p.kind, p.lane, p.continuation, p.shape, p.silent, None,
+AuditAdmit(Arm(_, _, _, _, _, _, _, _, _, _, _, _), name, p) ==
+    /\ Arm(p.input, None, None, p.kind, p.lane, p.continuation, p.shape, p.silent, None,
         p.running, p.boundary, FALSE)
+    /\ audit_admission' = [arm |-> name, phase |-> phase, input |-> p.input,
+         kind |-> p.kind, lane |-> p.lane, continuation |-> p.continuation,
+         shape |-> p.shape, silent |-> p.silent, running |-> p.running,
+         boundary |-> p.boundary, without_wake |-> FALSE]
 
 \* One arm of the job-end admission input applied to a job-end request; no
 \* authority binding, no batch key, nothing superseded, with a wake.
-AuditJobEndAdmit(Arm(_, _, _, _, _, _, _), p) ==
-    Arm(p.input, None, None, None, p.running, p.boundary, FALSE)
+AuditJobEndAdmit(Arm(_, _, _, _, _, _, _), name, p) ==
+    /\ Arm(p.input, None, None, None, p.running, p.boundary, FALSE)
+    /\ audit_admission' = [arm |-> name, phase |-> phase, input |-> p.input,
+         running |-> p.running, boundary |-> p.boundary, without_wake |-> FALSE]
 
 \* The arm that gives a job-end continuation a turn of its own.
 AuditTurnArms(p) ==
-    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationIdle, p)
-    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationAttached, p)
+    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationIdle, "ResolveAdmissionPlanStarterJobEndedContinuationIdle", p)
+    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationAttached, "ResolveAdmissionPlanStarterJobEndedContinuationAttached", p)
 
 \* The arm that admits it as the ordinary detached wake.
 AuditWithheldArms(p) ==
-    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle, p)
-    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached, p)
-    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning, p)
+    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle, "ResolveAdmissionPlanStarterJobEndedContinuationWithheldIdle", p)
+    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached, "ResolveAdmissionPlanStarterJobEndedContinuationWithheldAttached", p)
+    \/ AuditJobEndAdmit(ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning, "ResolveAdmissionPlanStarterJobEndedContinuationWithheldRunning", p)
 
 \* Every other admission arm of the machine. The runner fails when the
 \* generated model holds an admission arm this module does not name.
 AuditOtherArms(p) ==
-    \/ AuditAdmit(ResolveAdmissionPlanRequestedTerminalQueueIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanRequestedTerminalQueueAttached, p)
-    \/ AuditAdmit(ResolveAdmissionPlanRequestedTerminalQueueRunning, p)
-    \/ AuditAdmit(ResolveAdmissionPlanRequestedTerminalSteerIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanRequestedTerminalSteerAttached, p)
-    \/ AuditAdmit(ResolveAdmissionPlanRequestedTerminalSteerRunning, p)
-    \/ AuditAdmit(ResolveAdmissionPlanRequestedQueueIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanRequestedQueueAttached, p)
-    \/ AuditAdmit(ResolveAdmissionPlanRequestedQueueRunning, p)
-    \/ AuditAdmit(ResolveAdmissionPlanRequestedSteerIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanRequestedSteerAttached, p)
-    \/ AuditAdmit(ResolveAdmissionPlanRequestedSteerRunning, p)
-    \/ AuditAdmit(ResolveAdmissionPlanDefaultQueueKindIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanDefaultQueueKindAttached, p)
-    \/ AuditAdmit(ResolveAdmissionPlanDefaultQueueKindRunning, p)
-    \/ AuditAdmit(ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanDefaultPeerMessageOrRequestAttached, p)
-    \/ AuditAdmit(ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning, p)
-    \/ AuditAdmit(ResolveAdmissionPlanPeerResponseProgressIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanPeerResponseProgressAttached, p)
-    \/ AuditAdmit(ResolveAdmissionPlanPeerResponseProgressRunning, p)
-    \/ AuditAdmit(ResolveAdmissionPlanDefaultPeerResponseTerminalIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanDefaultPeerResponseTerminalAttached, p)
-    \/ AuditAdmit(ResolveAdmissionPlanDefaultPeerResponseTerminalRunning, p)
-    \/ AuditAdmit(ResolveAdmissionPlanDefaultContinuationIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanDefaultContinuationAttached, p)
-    \/ AuditAdmit(ResolveAdmissionPlanDefaultContinuationRunning, p)
-    \/ AuditAdmit(ResolveAdmissionPlanWorkgraphAttentionContinuationIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanWorkgraphAttentionContinuationAttached, p)
-    \/ AuditAdmit(ResolveAdmissionPlanWorkgraphAttentionContinuationRunning, p)
-    \/ AuditAdmit(ResolveAdmissionPlanOperationIdle, p)
-    \/ AuditAdmit(ResolveAdmissionPlanOperationAttached, p)
-    \/ AuditAdmit(ResolveAdmissionPlanOperationRunning, p)
+    \/ AuditAdmit(ResolveAdmissionPlanRequestedTerminalQueueIdle, "ResolveAdmissionPlanRequestedTerminalQueueIdle", p)
+    \/ AuditAdmit(ResolveAdmissionPlanRequestedTerminalQueueAttached, "ResolveAdmissionPlanRequestedTerminalQueueAttached", p)
+    \/ AuditAdmit(ResolveAdmissionPlanRequestedTerminalQueueRunning, "ResolveAdmissionPlanRequestedTerminalQueueRunning", p)
+    \/ AuditAdmit(ResolveAdmissionPlanRequestedTerminalSteerIdle, "ResolveAdmissionPlanRequestedTerminalSteerIdle", p)
+    \/ AuditAdmit(ResolveAdmissionPlanRequestedTerminalSteerAttached, "ResolveAdmissionPlanRequestedTerminalSteerAttached", p)
+    \/ AuditAdmit(ResolveAdmissionPlanRequestedTerminalSteerRunning, "ResolveAdmissionPlanRequestedTerminalSteerRunning", p)
+    \/ AuditAdmit(ResolveAdmissionPlanRequestedQueueIdle, "ResolveAdmissionPlanRequestedQueueIdle", p)
+    \/ AuditAdmit(ResolveAdmissionPlanRequestedQueueAttached, "ResolveAdmissionPlanRequestedQueueAttached", p)
+    \/ AuditAdmit(ResolveAdmissionPlanRequestedQueueRunning, "ResolveAdmissionPlanRequestedQueueRunning", p)
+    \/ AuditAdmit(ResolveAdmissionPlanRequestedSteerIdle, "ResolveAdmissionPlanRequestedSteerIdle", p)
+    \/ AuditAdmit(ResolveAdmissionPlanRequestedSteerAttached, "ResolveAdmissionPlanRequestedSteerAttached", p)
+    \/ AuditAdmit(ResolveAdmissionPlanRequestedSteerRunning, "ResolveAdmissionPlanRequestedSteerRunning", p)
+    \/ AuditAdmit(ResolveAdmissionPlanDefaultQueueKindIdle, "ResolveAdmissionPlanDefaultQueueKindIdle", p)
+    \/ AuditAdmit(ResolveAdmissionPlanDefaultQueueKindAttached, "ResolveAdmissionPlanDefaultQueueKindAttached", p)
+    \/ AuditAdmit(ResolveAdmissionPlanDefaultQueueKindRunning, "ResolveAdmissionPlanDefaultQueueKindRunning", p)
+    \/ AuditAdmit(ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle, "ResolveAdmissionPlanDefaultPeerMessageOrRequestIdle", p)
+    \/ AuditAdmit(ResolveAdmissionPlanDefaultPeerMessageOrRequestAttached, "ResolveAdmissionPlanDefaultPeerMessageOrRequestAttached", p)
+    \/ AuditAdmit(ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning, "ResolveAdmissionPlanDefaultPeerMessageOrRequestRunning", p)
+    \/ AuditAdmit(ResolveAdmissionPlanPeerResponseProgressIdle, "ResolveAdmissionPlanPeerResponseProgressIdle", p)
+    \/ AuditAdmit(ResolveAdmissionPlanPeerResponseProgressAttached, "ResolveAdmissionPlanPeerResponseProgressAttached", p)
+    \/ AuditAdmit(ResolveAdmissionPlanPeerResponseProgressRunning, "ResolveAdmissionPlanPeerResponseProgressRunning", p)
+    \/ AuditAdmit(ResolveAdmissionPlanDefaultPeerResponseTerminalIdle, "ResolveAdmissionPlanDefaultPeerResponseTerminalIdle", p)
+    \/ AuditAdmit(ResolveAdmissionPlanDefaultPeerResponseTerminalAttached, "ResolveAdmissionPlanDefaultPeerResponseTerminalAttached", p)
+    \/ AuditAdmit(ResolveAdmissionPlanDefaultPeerResponseTerminalRunning, "ResolveAdmissionPlanDefaultPeerResponseTerminalRunning", p)
+    \/ AuditAdmit(ResolveAdmissionPlanDefaultContinuationIdle, "ResolveAdmissionPlanDefaultContinuationIdle", p)
+    \/ AuditAdmit(ResolveAdmissionPlanDefaultContinuationAttached, "ResolveAdmissionPlanDefaultContinuationAttached", p)
+    \/ AuditAdmit(ResolveAdmissionPlanDefaultContinuationRunning, "ResolveAdmissionPlanDefaultContinuationRunning", p)
+    \/ AuditAdmit(ResolveAdmissionPlanWorkgraphAttentionContinuationIdle, "ResolveAdmissionPlanWorkgraphAttentionContinuationIdle", p)
+    \/ AuditAdmit(ResolveAdmissionPlanWorkgraphAttentionContinuationAttached, "ResolveAdmissionPlanWorkgraphAttentionContinuationAttached", p)
+    \/ AuditAdmit(ResolveAdmissionPlanWorkgraphAttentionContinuationRunning, "ResolveAdmissionPlanWorkgraphAttentionContinuationRunning", p)
+    \/ AuditAdmit(ResolveAdmissionPlanOperationIdle, "ResolveAdmissionPlanOperationIdle", p)
+    \/ AuditAdmit(ResolveAdmissionPlanOperationAttached, "ResolveAdmissionPlanOperationAttached", p)
+    \/ AuditAdmit(ResolveAdmissionPlanOperationRunning, "ResolveAdmissionPlanOperationRunning", p)
 
 \* The second input is asked through ResolveAdmissionPlan, whose arms are
 \* the other arms; the job-end arms are another input's.
@@ -414,6 +421,7 @@ AuditStagedAJobEndTurn(step) ==
 \* A job-end turn is a job-end continuation staged as a content turn, or a
 \* committed settle (one governed turn).
 AuditHistoryOwn(step, active, restarts, own) ==
+    /\ IF step \in {"job_end", "other"} THEN TRUE ELSE audit_admission' = None
     /\ audit_step' = step
     /\ audit_step_active_turn' = active
     /\ audit_step_restarts' = restarts
@@ -460,6 +468,7 @@ AuditStepsOver(job_end_requests, other_requests) ==
 
 AuditInit ==
     /\ Init
+    /\ audit_admission = None
     /\ audit_step = "init"
     /\ audit_step_active_turn = FALSE
     /\ audit_step_restarts = FALSE
@@ -519,7 +528,13 @@ AuditJobEndArmsAnswerExactlyWhenDue ==
               /\ starter_continuation_chain < AuditChainBound)
         /\ (ENABLED AuditWithheldArms(p)) =
              (/\ phase \in {"Idle", "Attached", "Running"}
+              /\ p.running = (phase = "Running")
               /\ starter_continuation_chain >= AuditChainBound)
+
+AuditAdmissionRuntimeMatchesPhase ==
+    [][audit_step' \in {"job_end", "other"} =>
+         audit_admission'.running = (audit_admission'.phase = "Running")
+      ]_<<vars, auditVars>>
 
 AuditChainCountsJobEndTurns ==
     [][/\ AuditJobEndTurnStep => starter_continuation_chain' = starter_continuation_chain + 1

@@ -4,11 +4,11 @@ import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { WorkGraphPanel, __workGraphPanelTest } from "./WorkGraphPanel";
+import { WorkGraphPanel, workGraphOutlinePages, __workGraphPanelTest } from "./WorkGraphPanel";
 import { WorkGraphGraphView } from "./WorkGraphGraphView";
 import type { WorkGraphPanelData } from "./WorkGraphPanel";
 import type { WorkGraphWireBinding, WorkGraphWireEdge, WorkGraphWireItem } from "../types";
-import { WORKGRAPH_LARGE_ITEM_COUNT, WORKGRAPH_SNAPSHOT_LIMIT, workGraphItemOwner, workGraphStatusWord } from "../lib/workgraph-layout";
+import { WORKGRAPH_OUTLINE_ROW_CAP, WORKGRAPH_LARGE_ITEM_COUNT, WORKGRAPH_SNAPSHOT_LIMIT, workGraphItemOwner, workGraphStatusWord } from "../lib/workgraph-layout";
 import { createAgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
 import { formatClockTime } from "../../../packages/console-components/src/panel-kit/format";
 import { statusTone } from "../../../packages/console-components/src/panel-kit/tone";
@@ -282,9 +282,9 @@ test("selected work item exposes its full title and description before collapsed
     items: [selected], edges: [], attention: [], selectedId: selected.id,
   }));
   const detail = html.slice(html.indexOf('data-testid="workgraph-graph-detail"'));
-  const heading = detail.match(/<h4\b[^>]*class="[^"]*\bworkgraph-graph__detail-title\b[^"]*"[^>]*>([^<]*)<\/h4>/);
+  const heading = detail.match(/<h3\b[^>]*class="[^"]*\bworkgraph-graph__detail-title\b[^"]*"[^>]*>([^<]*)<\/h3>/);
   assert.equal(heading?.[1], selected.title, "selection has a full heading, independent of truncated card text");
-  assert.equal(count(detail, "<h4"), 1, "the drawer has exactly one heading");
+  assert.equal(count(detail, "<h3"), 1, "the drawer has exactly one heading");
   assert.equal(count(detail, "data-status="), 1, "the drawer has exactly one status");
   assert.ok(detail.includes("Verify the source review and release badge.\nPreserve both reviewers&#x27; evidence before publishing the report."), "description keeps every source line");
   assert.ok(detail.includes("In progress"));
@@ -313,9 +313,37 @@ test("workgraph tree view caps rendered rows with the graph's overflow honesty",
       onRefresh: () => {},
     }),
   );
-  assert.equal(count(html, 'data-testid="workgraph-panel-item:'), 200);
-  assert.ok(html.includes('data-testid="workgraph-panel-overflow"'));
-  assert.ok(html.includes("+5 more items not shown"));
+  assert.equal(count(html, 'data-testid="workgraph-panel-item:'), WORKGRAPH_OUTLINE_ROW_CAP);
+  assert.ok(html.includes('aria-label="Select range of outline rows"'));
+  assert.ok(html.includes("1–48 of 205"));
+  assert.ok(html.includes("193–205"));
+});
+
+test("outline pages keep goals together and repeat the heading across very large goals", () => {
+  const groupSizes = [4, 17, 31, 1, 142, 48, 47, 49, 2, 1];
+  const rows = groupSizes.flatMap((size, goal) => Array.from({ length: size }, (_, i) => ({
+    itemId: `${goal}.${i}`, item: { status: "open" }, depth: i ? 1 : 0,
+  })));
+  const pages = workGraphOutlinePages(groupWorkGraphTree(rows));
+  assert.deepEqual(pages.map(page => [page.start, page.end]).slice(0, 3), [[0, 21], [21, 53], [53, 101]]);
+  const ids = [];
+  for (const page of pages) {
+    assert.equal(page.start, ids.length);
+    let rendered = 0;
+    for (const { root, children, part, progress } of page.groups) {
+      rendered += children.length + 1;
+      if (!part?.start) ids.push(root.itemId);
+      assert.equal(progress.total, groupSizes[Number(root.itemId.split(".")[0])] - 1);
+      if (part) {
+        assert.equal(part.total, progress.total);
+        assert.equal(Number(children[0].itemId.split(".")[1]), part.start + 1);
+      }
+      ids.push(...children.map(row => row.itemId));
+    }
+    assert.ok(rendered <= WORKGRAPH_OUTLINE_ROW_CAP);
+    assert.equal(page.end, ids.length);
+  }
+  assert.deepEqual(ids, rows.map(row => row.itemId));
 });
 
 test("very large graphs draw the work that decides the finish and say how many items are not drawn", () => {
@@ -762,13 +790,24 @@ test("the glance strip answers what is done, moving, blocked, ready and how far 
   assert.match(figureText(html, "in_progress"), / 1 .*1 agent on them/);
   assert.match(figureText(html, "blocked"), / 1 .*waiting on regression/);
   assert.match(figureText(html, "ready"), / 1 .*can start now/);
-  // The chain regression, publish, announce: three steps, highlighted by
-  // default (two or more), with its toggle.
-  assert.match(figureText(html, "to_finish"), / 3 .*steps/);
-  assert.match(html, /data-testid="workgraph-critical-path"[^>]*aria-pressed="true"|aria-pressed="true"[^>]*data-testid="workgraph-critical-path"/);
+  // The three-step chain can be opened in Graph directly from Outline.
+  assert.match(figureText(html, "to_finish"), / 3 .*steps.*View path/);
+  assert.ok(html.includes('data-testid="workgraph-critical-path"'));
   // The summary says the same numbers in words.
   const summary = html.slice(html.indexOf('data-testid="workgraph-summary"'));
   assert.match(summary.replace(/<[^>]+>/g, " "), /6 items .*1 in progress .*1 blocked .*1 ready/);
+});
+
+test("the Done figure shows today's completed count alongside failures", () => {
+  const at = new Date().toISOString();
+  const html = renderPanel(panelData({
+    items: [
+      item("sent", at, { status: "completed", terminal_at: at }),
+      item("rejected", at, { status: "failed", terminal_at: at }),
+    ],
+    edges: [],
+  }));
+  assert.match(figureText(html, "done"), /1 failed\s*\+1 today\b/);
 });
 
 /// The number the Ready figure shows.
@@ -801,15 +840,16 @@ test("the Ready figure leaves out an item the runtime reports ready when the sna
   assert.equal(shown([free, waiting, blocker, stale], []), 3);
   // An unresolved link in the snapshot leaves its item out.
   assert.equal(shown([free, waiting, blocker, stale], [link]), 2);
-  // A stored blocker count above zero leaves its item out.
-  assert.equal(shown([free, waiting, blocker, staleCounted], []), 2);
-  // Both at once: one item is left.
+  // A blocker count the item stores does not: the runtime counted it when
+  // it last checked that item, and its ready ids are its word at this read.
+  assert.equal(shown([free, waiting, blocker, staleCounted], []), 3);
+  // Both at once: the link alone leaves its item out.
   const both = renderPanel(panelData({ items: [free, waiting, blocker, staleCounted], edges: [link], readyItemIds }));
-  assert.equal(readyFigure(both), 1);
+  assert.equal(readyFigure(both), 2);
   assert.match(figureText(both, "ready"), /can start now/);
   // The summary says the same number in words.
   const summary = both.slice(both.indexOf('data-testid="workgraph-summary"')).replace(/<[^>]+>/g, " ");
-  assert.match(summary, /\b1 ready\b/);
+  assert.match(summary, /\b2 ready\b/);
 });
 
 test("the Ready figure's hover says what is counted, and only when the runtime sent its ready set", () => {
@@ -842,7 +882,7 @@ test("a full snapshot says it is truncated: the first N, or N of M when the runt
   assert.ok(first.includes('data-testid="workgraph-truncated"'));
   assert.ok(first.includes("Showing the first 6 items"));
   const counted = renderPanel({ ...chainFixture(), truncated: true, total: 1250 });
-  assert.ok(counted.includes("Showing 6 of 1250 items"));
+  assert.ok(counted.includes("Showing 6 of 1,250 items"));
   assert.ok(!renderPanel(chainFixture()).includes('data-testid="workgraph-truncated"'));
 });
 
@@ -890,7 +930,7 @@ test("owner keys lowered under a mob read as the member's name", () => {
   assert.doesNotMatch(workGraphItemOwner({ owner: { key: lowered } })?.name ?? "", /mob|customer/i);
 });
 
-test("the outline survives a parent cycle and folds a goal whose every item is finished", () => {
+test("the outline survives a parent cycle and leaves out a goal whose every item is finished", () => {
   const rows = buildWorkGraphPanelTree(
     [item("a", "2026-07-08T08:00:00Z"), item("b", "2026-07-08T08:05:00Z")],
     [{ kind: "parent", from_id: "a", to_id: "b" }, { kind: "parent", from_id: "b", to_id: "a" }],
@@ -902,10 +942,15 @@ test("the outline survives a parent cycle and folds a goal whose every item is f
       item("done-goal", "2026-07-08T08:00:00Z", { status: "completed", title: "Q3 follow-ups" }),
       item("done-1", "2026-07-08T08:01:00Z", { status: "completed" }),
       item("done-2", "2026-07-08T08:02:00Z", { status: "completed" }),
+      item("open-1", "2026-07-08T08:03:00Z", { title: "Rotate the keys" }),
     ],
     edges: [{ kind: "parent", from_id: "done-1", to_id: "done-goal" }, { kind: "parent", from_id: "done-2", to_id: "done-goal" }],
   }));
-  assert.ok(html.includes('data-testid="workgraph-panel-item:done-goal"'));
-  assert.ok(!html.includes('data-testid="workgraph-panel-item:done-1"'), "a finished goal shows its header only");
-  assert.ok(html.includes("Show 2 finished items"));
+  // Finished work is hidden until asked for, and counted.
+  assert.ok(html.includes('data-testid="workgraph-panel-item:open-1"'));
+  assert.ok(!html.includes('data-testid="workgraph-panel-item:done-goal"'), "a finished goal is not listed by default");
+  assert.ok(!html.includes('data-testid="workgraph-panel-item:done-1"'));
+  assert.ok(html.includes("1 open item"));
+  assert.ok(html.includes("3 finished items hidden (3 completed)"));
+  assert.ok(html.includes("Show finished"));
 });

@@ -140,6 +140,32 @@ describe("RPC error payload parsing", () => {
     assert.equal(folklore.details, undefined);
   });
 
+  it("preserves bare session restore rejection data despite a JSON-looking message", async () => {
+    const { MeerkatClient } = await import("../dist/client.js");
+    const client = new MeerkatClient();
+    const details = {
+      kind: "session_restore_rejected",
+      record: "metadata",
+      retryable: false,
+    };
+    const message = JSON.stringify({ code: "SESSION_NOT_FOUND", details: { retryable: true } });
+    const response = client.registerRequest(1);
+    client.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        error: { code: -32603, message, data: details },
+      }),
+    );
+    await assert.rejects(response, (error) => {
+      assert.equal(error.constructor, MeerkatError);
+      assert.equal(error.code, "-32603");
+      assert.equal(error.message, message);
+      assert.deepEqual(error.details, details);
+      return true;
+    });
+  });
+
   it("maps all typed multi-host errors by semantic and numeric code", () => {
     for (const testCase of MULTI_HOST_ERROR_CASES) {
       const semantic = meerkatErrorFromSemanticCode(

@@ -99,6 +99,7 @@ pub(crate) const DEFAULT_MOB_METHODS: &[&str] = &[
     "mob_id",
     "mob_runtime",
     "mobpack_runtime_catalog_state_snapshot",
+    "pending_agent_memory_promotions",
     "query_mob_events",
     "recall_agent_memory",
     "reconcile",

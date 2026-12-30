@@ -682,6 +682,54 @@ impl RosterProvider for ProjectedRosterProvider {
     }
 }
 
+/// What keeps a roster row from being taken, where something does: its
+/// context or its initial message uses a key the JSON layer reserves for
+/// itself, or nests arrays and objects deeper than a value is kept
+/// ([`meerkat_core::JsonEntryFault`]). The context is measured from its own
+/// root, the initial message as it is written. A row is kept in the mob's
+/// store inside a document that nests it deeper, so a value nested near the
+/// depth the JSON layer reads would be written into a row that cannot be
+/// read back, and the gateway would not start over that store.
+pub(crate) fn roster_row_entry_refusal(spec: &DurableAgentSpec) -> Option<String> {
+    let (member, fault) = spec
+        .context
+        .as_ref()
+        .and_then(meerkat_core::JsonEntryFault::in_json_value)
+        .map(|fault| ("context", fault))
+        .or_else(|| {
+            spec.initial_message
+                .as_ref()
+                .and_then(meerkat_core::JsonEntryFault::in_serialized)
+                .map(|fault| ("initial message", fault))
+        })?;
+    Some(format!(
+        "the roster row of {} was not taken: its {member} uses {fault}",
+        spec.identity.as_str()
+    ))
+}
+
+/// A roster provider's answer, taken: each row is checked
+/// ([`roster_row_entry_refusal`]) before any of them is registered or
+/// written. An answer that holds a row that is not taken is refused as a
+/// whole, with the row and the fault named and nothing of the row's value;
+/// the provider's own errors pass through.
+///
+/// Every place that registers rows from a provider's answer takes it through
+/// this function: the roster pass, the topology snapshot, a reset's read of
+/// the current row, a reconcile on a context without a runtime of its own,
+/// and the roster read in front of a launch. A provider that hands its
+/// answer on to another provider is not such a place.
+pub(crate) async fn taken_roster(
+    provider: &dyn RosterProvider,
+    context: &RosterContext,
+) -> Result<Vec<DurableAgentSpec>, RosterError> {
+    let roster = provider.roster(context).await?;
+    match roster.iter().find_map(roster_row_entry_refusal) {
+        Some(refusal) => Err(RosterError::Refused(refusal)),
+        None => Ok(roster),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CONTRACT-04: AgentCustomizer
 // ---------------------------------------------------------------------------

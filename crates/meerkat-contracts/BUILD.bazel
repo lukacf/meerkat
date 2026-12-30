@@ -64,7 +64,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
     proc_macro_deps = all_crate_deps(
@@ -104,7 +104,7 @@ rust_library(
         "//crates/meerkat:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
     proc_macro_deps = all_crate_deps(
@@ -148,7 +148,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
     tags = [
@@ -156,6 +156,7 @@ rust_test(
         "unit",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//:test_fixtures",
         "//crates/meerkat-comms:package_runfiles",
@@ -206,7 +207,7 @@ rust_binary(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "emit-schemas",
         "CARGO_MANIFEST_DIR": "crates/meerkat-contracts",
     },
@@ -254,7 +255,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "auth_binding_wire",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -262,6 +263,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
     ],
@@ -315,7 +317,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "backend_profile_prompt_cache_wire",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -323,6 +325,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -374,7 +377,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "config_body_repeated_member",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -382,6 +385,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -433,7 +437,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "config_patch_body",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -441,6 +445,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -492,7 +497,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "image_generation_wire",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -500,6 +505,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -551,7 +557,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "jobs_wire",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -559,6 +565,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -610,7 +617,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "live_audio_format",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -618,6 +625,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -669,7 +677,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "live_barge_in",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -677,6 +685,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -728,7 +737,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "live_deadline_and_jitter",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -736,6 +745,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -787,7 +797,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "live_execution_identity_wire",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -795,6 +805,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -846,7 +857,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "mob_wire",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -854,6 +865,67 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
+    data = [],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-contracts",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-capabilities:meerkat_capabilities",
+        "//crates/meerkat-contracts:meerkat_contracts",
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-schedule:meerkat_schedule",
+        "//crates/meerkat-workgraph:meerkat_workgraph",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-contracts",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "placed_member_work_orders_wire_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-contracts",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "placed_member_work_orders_wire",
+    crate_root = "tests/placed_member_work_orders_wire.rs",
+    crate_features = [
+        "schema",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "tests/fixtures/auth_principals_v0_8_49.json",
+        "tests/fixtures/compiled_application_tool_policy_absent_default_deny_v1.json",
+        "tests/fixtures/compiled_application_tool_policy_unknown_field_v1.json",
+        "tests/fixtures/compiled_application_tool_policy_valid_v1.json",
+    ],
+    srcs = [
+        "tests/placed_member_work_orders_wire.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.41",
+        "CARGO_BIN_NAME": "placed_member_work_orders_wire",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -905,7 +977,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "regression_wire_types",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -913,6 +985,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
     ],
@@ -966,7 +1039,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "runtime_turn_metadata_wire_override",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -974,6 +1047,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -1025,7 +1099,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "session_requests_name_no_secret_slot_subject",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -1033,6 +1107,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -1084,7 +1159,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "skill_ref_wire_no_legacy",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-contracts",
     },
@@ -1092,6 +1167,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -1130,6 +1206,7 @@ test_suite(
         ":live_execution_identity_wire_test",
         ":meerkat_contracts_unit_test",
         ":mob_wire_test",
+        ":placed_member_work_orders_wire_test",
         ":regression_wire_types_test",
         ":runtime_turn_metadata_wire_override_test",
         ":session_requests_name_no_secret_slot_subject_test",

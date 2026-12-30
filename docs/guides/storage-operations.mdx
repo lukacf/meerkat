@@ -23,7 +23,13 @@ These commands never read, move, or report credential stores. A persistent
 `rkat-rpc` host also keeps approval records in `approvals.json` under its
 resolved persistence store path. That RPC-owned sidecar is not an eighth
 `StorageProvider` domain, and the current storage doctor, migration, and prune
-commands do not inventory, migrate, or delete it. The durable decisions beside
+commands do not inventory, migrate, or delete it. The store syncs every
+directory that leads to `approvals.json` itself: when it creates the file, at
+every host start that finds a record in it, and otherwise before the first
+record that host stores or serves. A directory above the realm directory that
+something other than Meerkat changes later (renamed, moved, restored from a
+backup, a link swapped) is the operator's to make durable; the store syncs the
+path again only at those moments. The durable decisions beside
 it, in `approval_decisions.sqlite3` (created by the first hold), are part of
 the realm's database inventory: the doctor reports the file and its
 `approval-decisions` ledger domain, and migration fences it. The
@@ -77,6 +83,14 @@ rkat --realm home storage doctor \
   --root /srv/generation-a/realms \
   --root /srv/generation-b/realms
 ```
+
+For example, from a subdirectory of a project, `storage doctor` can find
+`home` in a parent directory while a migration dry run returns an empty
+`realms` list. That does not mean `home` is up to date.
+Check `swept_roots` in the JSON output of `storage migrate` or
+`storage prune`. Pass the directory **containing** `home`, not the realm
+directory itself. If the `inventory` from `storage doctor` shows a `root`
+ending in `.rkat/realms/home`, pass the path ending in `.rkat/realms`.
 
 Storage commands dispatch before a model or session runtime is built, so
 runtime-only flags such as `--default-model` are rejected.
@@ -224,6 +238,12 @@ rkat --realm home storage doctor \
   --json
 ```
 
+Check that each copy has a readable manifest for the selected realm and a
+supported disk backend. Meerkat checks all the copies before archiving any
+of them and confirms their manifests again while the fences are held. A
+misplaced or unreadable copy can prevent reconciliation even when the
+other two copies agree.
+
 Choose the root whose copy should remain authoritative, then apply explicitly:
 
 ```bash
@@ -239,6 +259,12 @@ held. The selected copy remains where it lies. Other copies are archived
 read-only with the registered `*.pre-<version>-<timestamp>` naming scheme.
 Meerkat does not synthesize or merge divergent WorkGraph event streams,
 schedule aggregates, or session histories.
+
+The comparison covers the SQLite inventory and its companion files, JSONL
+sessions, blobs and artifacts. A failed directory scan or file read makes
+the comparison inconclusive. The command keeps every copy in place and
+reports the path it could not inspect. Resolve the reported storage fault,
+then rerun the dry run before adopting a copy.
 
 `--adopt-root` requires `--apply` and must name one of the swept roots that
 actually contains the realm.
@@ -307,7 +333,14 @@ Only `*.pre-<version>-<timestamp>` backups and
 The command never deletes a live realm or an unregistered filename. Use
 `rkat realm delete` or `rkat realm prune` for realm lifecycle.
 
-Exit status is `1` only when deletion/reporting errors occur.
+A scoped prune checks the stored realm ID. For example, `a.b` and `a_b`
+both use the directory name `a_b`. A directory name alone cannot identify
+which of these realms owns an archive. Unattributed root-level file
+backups stay out of a scoped plan.
+
+If the command cannot establish the selected inventory, it reports the
+error before deleting anything. Enumeration, reporting and deletion errors
+return exit status `1`.
 
 ## Recover From A Durable Projection Halt
 
@@ -692,7 +725,9 @@ For an unreadable or refused realm:
 
 1. Stop writers if any mutation may be needed.
 2. Run `storage doctor --json` against an explicit root set and save the
-   report with the deployment evidence.
+   report. Use the same roots and realm filter for each step. Before
+   applying changes, stop all writers and verify a [pre-upgrade backup](/guides/upgrading#steps)
+   of the affected state.
 3. If the issue is split-brain, identify the authoritative generation from
    external provenance, then use `--apply --adopt-root`. Do not choose by
    newest timestamp alone.

@@ -47,9 +47,22 @@ pipeline has four parts:
 3. The host claims each occurrence before target delivery.
 4. The terminal firing result is written back to the same store.
 
-This makes restart recovery and duplicate suppression properties of the
-schedule domain itself. Callers do not poll a tick oracle or keep a second
-schedule registry.
+### Recover after an outage
+
+Choose `misfire_policy` explicitly in `meerkat_schedule_create`. Use `skip`
+when stale work should not run. Its 30-second grace period is shorter than
+the default 60-second claim lease. If the gateway stops after claiming an
+occurrence but before recording dispatch, the grace period can expire
+before the next driver can claim it. For work worth doing late, set
+`catch_up_within` with `window_seconds` long enough for the expected
+outage, lease expiry and restart delays. This window runs from the due
+time, not from restart.
+
+Read `meerkat_schedule_occurrences` for the schedule. A `misfired` row is
+a final record, not a pending delivery. If the store already recorded
+admission, recovery can proceed even after the window closes. For an
+admitted session input the driver looks up the original outcome rather
+than submitting a second input. An application callback can run again.
 
 ## Targets
 
@@ -84,8 +97,48 @@ configuration sets `agent_schedules_may_create_sessions = true` under
 `[tools]` takes both kinds from every agent that holds the schedule tools;
 the host configuration is the file
 [`meerkat_config_path`](/reference/configuration#sdk-and-gateway-runtime-options)
-names. Schedules the host writes are not judged, and a schedule stored
-earlier fires as before.
+names. Schedules the host writes are not judged this way, and a schedule
+stored earlier is not changed by this rule about its writer.
+
+The create spec of a schedule that creates a session (`create`) is held to
+Meerkat's rule for it, on a gateway as on every host: what the spec may
+carry through an agent's schedule tools and through the host's own doors,
+and what is built from a stored spec when the schedule fires. See
+[Scheduling](https://docs.rkat.ai/guides/scheduling). A gateway adds one
+thing. The spec carries none of the labels only Meta writes on a session
+(`console.private_to`, `side_chat_of`, `side_chat_of_session` and
+`side_chat_creator`), among its `labels` or among the labels of its
+`peer_meta`, in any letter case. An agent's schedule tools refuse a create
+or an update that carries one, a write through the gateway's schedule
+service is refused as an invalid schedule, and a schedule stored earlier
+with such a spec builds no session when it fires: the occurrence ends
+`delivery_failed` with failure class `target_materialization_failed`, and
+the schedule stays until its target is written again without the label.
+The gateway's schedule service states the gateway's own realm, the
+meerkat-level realm of its installation (`meta`, or `mobkit` for an
+installation adopted from the earlier layout). A create spec that names
+another `realm_id` is refused when it is written, and one stored earlier
+builds no session when it fires; a spec that names the gateway's own realm,
+or none, is taken and built as before. Where a Rust application attaches
+the schedule tools over a schedule store of its own
+(`UnifiedRuntimeBuilder::schedule_store`), that runtime fires nothing
+itself and its schedule service states no realm: a create spec that names
+a `realm_id` is refused when it is written, and one that names none is
+taken.
+
+### Host runnable callbacks
+
+The Python and TypeScript handlers receive `schedule_id`, `occurrence_id`,
+`due_at` and optional `payload`. They do not receive the native Rust
+`delivery_idempotency_key`. Use `occurrence_id` for each external effect:
+for example, pass it as the idempotency key to a billing service. A
+`schedule_id` alone would also suppress the next scheduled charge.
+
+If the gateway stops after the charge but before recording completion,
+recovery can call the handler again with the same `occurrence_id`. Keep
+deduplication durable across restarts. A recorded handler error is
+different: a Python exception or TypeScript throw or rejection ends the
+occurrence as `delivery_failed`. Raising an error does not request a retry.
 
 Python applications register deterministic host runnables with
 `MetaBuilder.host_runnables(...)` and handle
@@ -116,12 +169,13 @@ in the handler.
 
 For a schedule addressed by member name in a mob the gateway serves, Meta
 checks who held the name when the schedule was created and when it was last
-changed. On main after 0.9.21, if that record is behind the current roster,
-the gateway first tries to catch it up from the mob's journal. If two reads
-overlap for the same member name, the next read starts from the furthest
-position either reached, even if the shorter read finished last. A new mob
-under the same ID starts with its own journal. Progress in reading is not
-proof of delivery. The record can lead to three different outcomes:
+changed. From 0.9.22 on, if that record is behind the current roster, or no
+member holds the name, the gateway first tries to catch it up from the mob's
+journal. If two reads overlap for the same member name, the next read starts
+from the furthest position either reached, even if the shorter read finished
+last. A new mob under the same ID starts with its own journal. Progress in
+reading is not proof of delivery. The record can lead to three different
+outcomes:
 
 - **Ordinary delivery:** If the record establishes that the schedule was not
   for an ended private member, the ordinary delivery checks run for the
@@ -164,13 +218,15 @@ tools neither list nor change the host's steward schedule.
 
 The gateway's own steward schedule carries the label
 `meta.memory.steward.schedule`, which an agent's schedule tools refuse on a
-create or an update. At each start the gateway keeps that schedule, resumes
+create or an update. When the steward is disabled, the authoritative gateway
+pauses all schedules targeting that runnable before it starts firing due
+work. The schedules stay in the store. A candidate launch leaves them alone.
+
+With the steward enabled, the authoritative gateway keeps its schedule, resumes
 it if it is paused, sets it to the configured interval, and deletes any
-other schedule that names the steward's runnable. A store written by an
-earlier version holds no schedule with the label: the first start after an
-upgrade deletes the schedules that name the runnable and creates the
-gateway's own, so the steward's first pass after an upgrade comes one
-interval after that start.
+other schedule that names the steward's runnable. If the store predates
+the label, the first enabled start replaces the old schedules with the
+gateway's own. The first pass is due one interval after that start.
 
 ## Work item waits
 

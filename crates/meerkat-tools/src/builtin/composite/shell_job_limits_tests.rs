@@ -2773,6 +2773,32 @@ impl tracing::Subscriber for Warnings {
     fn exit(&self, _span: &tracing::span::Id) {}
 }
 
+/// Exercise one callsite from a thread with no subscriber before the capture
+/// reaches it, as another test in the same process can do.
+fn warning_capture_canary() {
+    tracing::warn!("warning capture canary");
+}
+
+fn collect_warnings(
+    warnings: Arc<std::sync::Mutex<Vec<String>>>,
+) -> (tracing::Dispatch, tracing::subscriber::DefaultGuard) {
+    // With two registered dispatches, a callsite first reached on another
+    // thread asks both subscribers instead of inheriting that thread's silence.
+    let anchor = tracing::Dispatch::new(Warnings(Arc::default()));
+    let collecting = tracing::subscriber::set_default(Warnings(warnings.clone()));
+    std::thread::spawn(warning_capture_canary)
+        .join()
+        .expect("the thread without a subscriber reaches the callsite");
+    warning_capture_canary();
+    assert_eq!(
+        *warnings.lock().unwrap(),
+        vec!["warning capture canary".to_string()],
+        "the capture sees a callsite first reached without a subscriber"
+    );
+    warnings.lock().unwrap().clear();
+    (anchor, collecting)
+}
+
 /// The other side of a job's end that a pass applies first: the job's own
 /// worker. It comes to apply the end after the pass has applied and
 /// acknowledged it. The worker must read the operation as over, apply
@@ -2825,7 +2851,7 @@ async fn a_worker_whose_end_a_pass_applied_first_warns_of_nothing() {
 
     // The worker goes on, with every warning it logs collected.
     let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _collecting = tracing::subscriber::set_default(Warnings(warnings.clone()));
+    let (_anchor, _collecting) = collect_warnings(warnings.clone());
     delivery.release();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -2901,7 +2927,7 @@ async fn a_worker_whose_registration_was_torn_down_acknowledges_nothing() {
 
     // The job ends; its worker comes to apply the end.
     let warnings = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let _collecting = tracing::subscriber::set_default(Warnings(warnings.clone()));
+    let (_anchor, _collecting) = collect_warnings(warnings.clone());
     host.release("release");
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {

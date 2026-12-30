@@ -1588,6 +1588,8 @@ mod live_context_mirror_tests {
         Unstamped,
         /// A host-typed turn (the text chat, `TranscriptTurnInput::TypedText`).
         TextChat,
+        /// The same turn with its reply committed alongside it.
+        TextChatPair,
     }
 
     /// Drive one typed row (canonical row 2) behind a late summary that is
@@ -1645,10 +1647,21 @@ mod live_context_mirror_tests {
             meerkat_core::UserMessage::text("old source"),
         ));
         let mut typed = meerkat_core::UserMessage::text("typed request while history is pending");
-        if matches!(stamp, TypedRowStamp::TextChat) {
+        if matches!(stamp, TypedRowStamp::TextChat | TypedRowStamp::TextChatPair) {
             typed.identity.turn_input = Some(meerkat_core::types::TranscriptTurnInput::TypedText);
         }
         session.push(meerkat_core::Message::User(typed));
+        let with_reply = matches!(stamp, TypedRowStamp::TextChatPair);
+        if with_reply {
+            let mut reply = meerkat_core::types::BlockAssistantMessage::snapshot(vec![
+                meerkat_core::AssistantBlock::Text {
+                    text: "typed reply while history is pending".into(),
+                    meta: None,
+                },
+            ]);
+            reply.identity.turn_input = Some(meerkat_core::types::TranscriptTurnInput::TypedText);
+            session.push(meerkat_core::Message::BlockAssistant(reply));
+        }
         let observation = machine
             .record_live_context_observation(&lease, lease.new_observation_id())
             .await
@@ -1658,7 +1671,7 @@ mod live_context_mirror_tests {
         let origin = serde_json::from_value(serde_json::json!({
             "session_id": session_id,
             "channel_id": channel_id,
-            "canonical_row_sequence": 3,
+            "canonical_row_sequence": if with_reply { 4 } else { 3 },
             "context_observation_id": observation
         }))
         .expect("stored exact live origin");
@@ -1783,6 +1796,38 @@ mod live_context_mirror_tests {
             "the typed row is delivered, not dropped: {:?}",
             appends[1].1
         );
+    }
+
+    #[tokio::test]
+    async fn newer_user_speech_supersedes_both_rows_of_a_text_chat_pair() {
+        use crate::live_execution::LiveContextAppendKind;
+        let appends = typed_row_append_kinds_after_stamped(
+            HeardAfterTyped::UserSpeech,
+            TypedRowStamp::TextChatPair,
+        )
+        .await;
+        assert_eq!(
+            appends.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            [
+                LiveContextAppendKind::HistoryBootstrap,
+                LiveContextAppendKind::SupersededTypedRow,
+                LiveContextAppendKind::SupersededTypedRow,
+                LiveContextAppendKind::CausalReassertion,
+            ]
+        );
+        assert!(
+            appends[1]
+                .1
+                .contains("typed request while history is pending")
+        );
+        assert!(
+            appends[2]
+                .1
+                .contains("typed reply while history is pending")
+        );
+        for (_, text) in &appends[1..=2] {
+            assert!(text.contains("an unrelated remark said aloud"));
+        }
     }
 
     /// The same text-chat row with only the assistant's own speech after it
@@ -3107,7 +3152,14 @@ mod live_context_mirror_tests {
     #[tokio::test]
     async fn a_typed_turn_mid_call_is_quiet_text_chat_context() {
         let (machine, session_id, channel_id) = bound_experimental_live_machine(0).await;
-        let host = Arc::new(RecordingMirrorHost::default());
+        let barrier = Arc::new(MirrorAppendBarrier {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let host = Arc::new(RecordingMirrorHost {
+            first_append_barrier: Some(barrier.clone()),
+            ..Default::default()
+        });
         machine.set_live_context_mirror_host(host.clone());
         let key = (session_id.clone(), channel_id.clone());
         // The conversation has started: the user's first turn finished.
@@ -3124,7 +3176,7 @@ mod live_context_mirror_tests {
             .expect("the user's first turn starts");
         machine
             .observe_live_provider_turn_finished(&meerkat_live::LiveSidebandObservation::new(
-                provider_binding,
+                provider_binding.clone(),
                 meerkat_live::LiveSidebandObservationKind::TurnFinished {
                     turn,
                     role: meerkat_live::LiveSidebandTurnRole::User,
@@ -3158,24 +3210,64 @@ mod live_context_mirror_tests {
             )
             .await
             .expect("enqueue the typed turn");
+        // S98: the next provider user turn starts before the first receipt.
+        // The reply must already be on its way, even if this turn stays open.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            barrier.entered.notified(),
+        )
+        .await
+        .expect("the first quiet append reached the provider");
+        let next_turn = meerkat_live::LiveSidebandTurnRef::__from_provider_observation(
+            &channel_id,
+            "second-user-turn".into(),
+            "private-second-user-turn".into(),
+        )
+        .expect("turn");
+        machine
+            .observe_live_provider_turn_started(&meerkat_live::LiveSidebandObservation::new(
+                provider_binding,
+                meerkat_live::LiveSidebandObservationKind::TurnStarted {
+                    turn: next_turn,
+                    role: meerkat_live::LiveSidebandTurnRole::User,
+                },
+            ))
+            .await
+            .expect("the next user turn starts during delivery");
+        barrier.release.add_permits(1);
         machine
             .drain_live_context_outbox_for_channel(&session_id, &channel_id)
             .await
             .expect("drain the typed turn");
+        let state = machine.session_dsl_state(&session_id).await.expect("state");
+        assert!(
+            state
+                .live_provider_turn_by_channel
+                .contains_key(channel_id.as_str())
+        );
+        assert_eq!(
+            state
+                .live_context_cursor_by_channel
+                .get(channel_id.as_str()),
+            Some(&2)
+        );
+        assert_live_context_outbox_is_empty(
+            &machine,
+            &state,
+            &session_id,
+            "typed turn acknowledged",
+        );
         let appends = host.appends.lock().expect("appends");
-        assert_eq!(appends.len(), 2, "{appends:?}");
+        assert_eq!(appends.len(), 1, "{appends:?}");
         assert!(
             appends[0]
                 .1
                 .contains("Correction: the numbers are 21 and 42.")
         );
-        assert!(appends[1].1.contains("The numbers are 21 and 42."));
+        assert!(appends[0].1.contains("The numbers are 21 and 42."));
         assert_eq!(
             host.append_kinds.lock().expect("kinds").as_slice(),
-            &[
-                crate::live_execution::LiveContextAppendKind::TextChatReplay,
-                crate::live_execution::LiveContextAppendKind::TextChatReplay,
-            ],
+            &[crate::live_execution::LiveContextAppendKind::TextChatReplay],
             "quiet text chat, never an Ordinary (voiced) append"
         );
     }
@@ -3913,6 +4005,230 @@ mod live_context_mirror_tests {
         bind_experimental_live_machine(&machine, &session_id, &channel_id, canonical_seed_cursor)
             .await;
         (machine, session_id, channel_id)
+    }
+
+    /// The provider's observation of the user turn `turn_name` on a bound
+    /// voice channel, under the channel's current execution binding: the
+    /// turn's start, or its end when `finished`.
+    async fn held_turn_row_observation(
+        machine: &crate::MeerkatMachine,
+        session_id: &SessionId,
+        channel_id: &meerkat_live::LiveChannelId,
+        turn_name: &str,
+        finished: bool,
+    ) -> meerkat_live::LiveSidebandObservation {
+        let state = machine
+            .session_dsl_state(session_id)
+            .await
+            .expect("readable session state");
+        let channel = channel_id.to_string();
+        let fence_token = *state
+            .live_execution_fence_by_channel
+            .get(&channel)
+            .expect("the channel has an execution fence");
+        let generation = *state
+            .live_execution_generation_by_channel
+            .get(&channel)
+            .expect("the channel has an execution generation");
+        let provider_binding = meerkat_live::ProviderWebrtcBinding::new(
+            channel_id.clone(),
+            session_id.clone(),
+            meerkat_live::LiveRuntimeBindingGeneration::new(generation.0),
+            meerkat_live::LiveRuntimeBindingFence::new(fence_token.0),
+        );
+        let turn = meerkat_live::LiveSidebandTurnRef::__from_provider_observation(
+            channel_id,
+            turn_name.to_string(),
+            format!("provider-{turn_name}"),
+        )
+        .expect("turn");
+        let kind = if finished {
+            meerkat_live::LiveSidebandObservationKind::TurnFinished {
+                turn,
+                role: meerkat_live::LiveSidebandTurnRole::User,
+                transcript: "spoken input".into(),
+            }
+        } else {
+            meerkat_live::LiveSidebandObservationKind::TurnStarted {
+                turn,
+                role: meerkat_live::LiveSidebandTurnRole::User,
+            }
+        };
+        meerkat_live::LiveSidebandObservation::new(provider_binding, kind)
+    }
+
+    /// One user turn observation for the turn `turn_name` through the
+    /// public observation API: the turn's start, or its end when `finished`.
+    async fn observe_held_turn_row_user_turn(
+        machine: &crate::MeerkatMachine,
+        session_id: &SessionId,
+        channel_id: &meerkat_live::LiveChannelId,
+        turn_name: &str,
+        finished: bool,
+    ) -> Result<(), RuntimeDriverError> {
+        let observation =
+            held_turn_row_observation(machine, session_id, channel_id, turn_name, finished).await;
+        if finished {
+            machine
+                .observe_live_provider_turn_finished(&observation)
+                .await
+                .map(|_| ())
+        } else {
+            machine
+                .observe_live_provider_turn_started(&observation)
+                .await
+                .map(|_| ())
+        }
+    }
+
+    /// The authority a turn start returns says whether the start took the
+    /// place of a turn the channel still recorded as open. A holder of a
+    /// record of the channel's open turn (the delegation coordinator)
+    /// replaces its record on that fact alone.
+    #[tokio::test]
+    async fn a_turn_start_over_a_held_turn_says_so_on_its_authority() {
+        let (machine, session_id, channel_id) = bound_experimental_live_machine(0).await;
+        let first =
+            held_turn_row_observation(&machine, &session_id, &channel_id, "first-turn", false)
+                .await;
+        let first = machine
+            .observe_live_provider_turn_started(&first)
+            .await
+            .expect("the first turn starts");
+        assert!(
+            !first.superseded_held_turn(),
+            "a start on a channel with no open turn supersedes nothing"
+        );
+
+        let second =
+            held_turn_row_observation(&machine, &session_id, &channel_id, "second-turn", false)
+                .await;
+        let second = machine
+            .observe_live_provider_turn_started(&second)
+            .await
+            .expect("the second turn starts while the first is still recorded as open");
+        assert!(
+            second.superseded_held_turn(),
+            "the start that took the place of a held turn says so"
+        );
+        assert_ne!(second.interaction_id(), first.interaction_id());
+
+        observe_held_turn_row_user_turn(&machine, &session_id, &channel_id, "second-turn", true)
+            .await
+            .expect("the second turn ends");
+        let third =
+            held_turn_row_observation(&machine, &session_id, &channel_id, "third-turn", false)
+                .await;
+        let third = machine
+            .observe_live_provider_turn_started(&third)
+            .await
+            .expect("the third turn starts after the second ended");
+        assert!(
+            !third.superseded_held_turn(),
+            "a start after a finished turn supersedes nothing"
+        );
+    }
+
+    /// A user turn is open on a bound voice channel when the runtime's
+    /// executor stops. The turn's end, told while the runtime is stopped, is
+    /// refused, and nothing tells it again. The session registers again with
+    /// the channel still bound, and the user speaks: the next turn starts, the
+    /// turn that was held is abandoned, and the channel goes on taking turns.
+    #[tokio::test]
+    async fn a_user_turn_open_at_an_executor_stop_does_not_hold_the_channel_after_the_session_registers_again()
+     {
+        let (machine, session_id, channel_id) = bound_experimental_live_machine(0).await;
+        let channel = channel_id.to_string();
+        observe_held_turn_row_user_turn(&machine, &session_id, &channel_id, "first-turn", false)
+            .await
+            .expect("premise: the user's first turn starts on the bound channel");
+        let held_interaction = machine
+            .session_dsl_state(&session_id)
+            .await
+            .expect("state with the first turn open")
+            .live_active_interaction_by_channel
+            .get(&channel)
+            .cloned()
+            .expect("premise: the first turn's interaction is active");
+
+        machine
+            .stop_runtime_executor(&session_id, "the executor stops while the user speaks")
+            .await
+            .expect("premise: the executor stop is taken");
+        assert_eq!(
+            machine
+                .session_dsl_state(&session_id)
+                .await
+                .expect("state while stopped")
+                .lifecycle_phase,
+            crate::meerkat_machine::dsl::MeerkatPhase::Stopped,
+            "premise: the runtime is stopped"
+        );
+        observe_held_turn_row_user_turn(&machine, &session_id, &channel_id, "first-turn", true)
+            .await
+            .expect_err("premise: the turn's end is refused while the runtime is stopped");
+        machine
+            .register_session(session_id.clone())
+            .await
+            .expect("premise: the session registers again");
+        let back = machine
+            .session_dsl_state(&session_id)
+            .await
+            .expect("state after the session registered again");
+        assert_eq!(
+            back.lifecycle_phase,
+            crate::meerkat_machine::dsl::MeerkatPhase::Idle,
+            "premise: the session is back in Idle"
+        );
+        assert!(
+            machine
+                .live_delegation_runtime_binding(&session_id, &channel_id)
+                .await
+                .is_ok(),
+            "premise: the channel is still bound"
+        );
+        assert!(
+            back.live_provider_turn_by_channel.contains_key(&channel),
+            "premise: the channel still records the first turn as open"
+        );
+
+        observe_held_turn_row_user_turn(&machine, &session_id, &channel_id, "second-turn", false)
+            .await
+            .expect(
+                "the user's next turn starts on a channel that still records the earlier turn open",
+            );
+        let state = machine
+            .session_dsl_state(&session_id)
+            .await
+            .expect("state after the next turn started");
+        assert!(
+            state
+                .live_abandoned_interactions
+                .contains(&held_interaction),
+            "the held turn's interaction is abandoned"
+        );
+        let next_interaction = state
+            .live_active_interaction_by_channel
+            .get(&channel)
+            .cloned()
+            .expect("the new turn's interaction is active");
+        assert_ne!(next_interaction, held_interaction);
+        assert!(
+            !state
+                .live_awaiting_assistant_interaction_by_channel
+                .contains_key(&channel),
+            "the held turn is not recorded as finished"
+        );
+
+        observe_held_turn_row_user_turn(&machine, &session_id, &channel_id, "first-turn", true)
+            .await
+            .expect_err("the held turn's end, arriving late, is refused");
+        observe_held_turn_row_user_turn(&machine, &session_id, &channel_id, "second-turn", true)
+            .await
+            .expect("the new turn ends");
+        observe_held_turn_row_user_turn(&machine, &session_id, &channel_id, "third-turn", false)
+            .await
+            .expect("the channel goes on taking turns");
     }
 
     async fn running_client_context_worker() -> (
@@ -10520,6 +10836,21 @@ impl MeerkatMachine {
                     && effect_turn == &provider_turn_ref
             )
         }) {
+            // The start took the place of a turn the channel still recorded
+            // as open: the machine abandoned that turn's interaction in the
+            // same transition and says so with an effect of its own.
+            let superseded_held_turn = effects.as_slice().iter().any(|effect| {
+                matches!(
+                    effect,
+                    crate::meerkat_machine::dsl::MeerkatMachineEffect::LiveHeldProviderTurnAbandoned {
+                        channel_id: effect_channel,
+                        superseding_interaction_id: effect_interaction,
+                        superseding_provider_turn_ref: effect_turn,
+                    } if effect_channel == &channel
+                        && effect_interaction == &interaction_id.to_string()
+                        && effect_turn == &provider_turn_ref
+                )
+            });
             // A started user turn starts the conversation: quiet history held
             // for it (guard `quiet_history_waits_for_the_conversation`) may
             // now be replayed, during this turn.
@@ -10528,6 +10859,7 @@ impl MeerkatMachine {
                 binding: runtime_binding,
                 interaction_id,
                 provider_turn_ref,
+                superseded_held_turn,
             })
         } else {
             Err(RuntimeDriverError::Internal(
@@ -14184,7 +14516,7 @@ impl MeerkatMachine {
             // run it cannot take as one (the turn boundary, a close or a
             // recovery); the ordinary one-row edge then decides, with its
             // typed deferrals.
-            let tail_batch = if queued.is_causal_reassertion() {
+            let batch_rows = if queued.is_causal_reassertion() {
                 let run = {
                     let queued_rows = self
                         .shared
@@ -14205,17 +14537,40 @@ impl MeerkatMachine {
                     }
                     run
                 };
-                if run.len() >= 2 {
-                    self.authorize_live_context_causal_tail_batch(&run)
-                        .await?
-                        .map(|authority| (authority, run))
-                } else {
-                    None
-                }
+                (run.len() >= 2).then_some(run)
+            } else if queued.is_text_chat_replay()
+                && queued.row().author() == crate::meerkat_machine::dsl::LiveContextRowAuthor::User
+            {
+                // A new user turn between two receipts can strand the reply
+                // behind the open turn (S98). Offer only an adjacent reply
+                // already present in this commit. Never wait for a future row.
+                next_cursor.checked_add(1).and_then(|reply_cursor| {
+                    let reply_key = (session_id.clone(), reply_cursor);
+                    let rows = self
+                        .shared
+                        .live_context_queued_rows
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let reply = rows.get(&reply_key)?;
+                    (reply.is_text_chat_replay()
+                        && reply.row().author()
+                            == crate::meerkat_machine::dsl::LiveContextRowAuthor::Assistant
+                        && reply.row().store_commit_authority()
+                            == queued.row().store_commit_authority()
+                        && reply.provider_context().is_some())
+                    .then(|| vec![(key.clone(), queued.clone()), (reply_key, reply.clone())])
+                })
             } else {
                 None
             };
-            let (authority, context, carried) = if let Some((authority, run)) = tail_batch {
+            let batch = if let Some(run) = batch_rows {
+                self.authorize_live_context_quiet_batch(&run)
+                    .await?
+                    .map(|authority| (authority, run))
+            } else {
+                None
+            };
+            let (authority, context, carried) = if let Some((authority, run)) = batch {
                 let context = run
                     .iter()
                     .filter_map(|(_, row)| row.provider_context())
@@ -14641,13 +14996,13 @@ impl MeerkatMachine {
         ))
     }
 
-    /// Authorize one append for the contiguous causal tail `run` at the
+    /// Authorize a heard-speech run or one text-chat pair at the
     /// outbox head (generated edge AuthorizeLiveContextCausalTailBatch).
     /// `None` when the generated state refuses the run as one append (a
     /// typed refusal leaves it unchanged); the caller then takes the
     /// ordinary one-row edge, which owns the typed deferrals.
     #[cfg(feature = "live")]
-    pub(crate) async fn authorize_live_context_causal_tail_batch(
+    pub(crate) async fn authorize_live_context_quiet_batch(
         &self,
         run: &[(
             (SessionId, u64),
@@ -14701,7 +15056,7 @@ impl MeerkatMachine {
         };
         for effect in effects.as_slice() {
             if let Some(authority) =
-                crate::live_execution::LiveContextAppendAuthority::from_causal_tail_batch_effect(
+                crate::live_execution::LiveContextAppendAuthority::from_quiet_batch_effect(
                     head,
                     previous_cursor,
                     next_cursor,
@@ -14713,7 +15068,7 @@ impl MeerkatMachine {
             }
         }
         Err(RuntimeDriverError::Internal(
-            "generated causal tail authorization emitted no matching authority effect".to_string(),
+            "generated quiet batch authorization emitted no matching authority effect".to_string(),
         ))
     }
 
@@ -15234,8 +15589,10 @@ impl MeerkatMachine {
     }
 
     /// Mint the distinct one-use provider-context delivery authority for an
-    /// exact released worker result. The result text is digest-bound here and
-    /// never enters the canonical SessionDocument cursor lifecycle.
+    /// exact released delegation result: the worker's answer, or the host
+    /// sentence that stands in for an answer the worker did not give. The
+    /// result text is digest-bound here and never enters the canonical
+    /// SessionDocument cursor lifecycle.
     pub async fn authorize_live_delegation_result_delivery(
         &self,
         release: &crate::live_execution::LiveDelegationResultReleaseAuthority,
@@ -16226,6 +16583,44 @@ impl MeerkatMachine {
         }
         self.leave_live_close_replay_custody(session_id, custody)
             .await;
+    }
+
+    /// Check a durable playback target before admitting the next live channel.
+    /// Keep the open lease through settlement. Any active channel prevents
+    /// repair, as does a deferred settlement for this specific target.
+    ///
+    /// A close takes process custody before unbinding, even when the machine
+    /// cannot record its replay. Sample both under the same authority lock so
+    /// a detached replay, including one from a prior registration, wins.
+    #[cfg(feature = "live")]
+    pub async fn live_playback_owner_is_orphaned(
+        &self,
+        lease: &crate::member_live::MemberLiveLifecycleLease,
+        channel_id: &meerkat_live::LiveChannelId,
+    ) -> bool {
+        let session_id = lease.session_id();
+        let sessions = self.sessions.read().await;
+        let Some(entry) = sessions.get(session_id) else {
+            return false;
+        };
+        if !lease.matches_gate(&entry.live_lifecycle_gate)
+            || entry.require_durability_ready().is_err()
+            || entry
+                .registration_blocked_by_unregister(session_id)
+                .is_some()
+        {
+            return false;
+        }
+        let Ok(authority) = entry.dsl_authority.lock() else {
+            return false;
+        };
+        let state = authority.state();
+        state.live_active_channel_by_session.is_empty()
+            && !state
+                .live_close_settlement_deferred_channels
+                .contains(channel_id.as_str())
+            && state.live_close_replay_running_channels.is_empty()
+            && !self.live_close_replay_custodies.any(session_id)
     }
 
     #[cfg(feature = "live")]
@@ -20042,6 +20437,143 @@ impl MeerkatMachine {
                 session_id, &err,
             )),
         }
+    }
+
+    /// [`Self::prepare_local_session_bindings`] for a caller that must not
+    /// re-admit a stopped attachment's residue, such as a mob's start
+    /// restoring a member whose runtime a host may stop at any moment.
+    ///
+    /// Registering a session whose registration is `Stopped` re-admits it
+    /// and retires its completed stop record, while the stopped attachment's
+    /// retained handles stay on the registration: no materialization can
+    /// claim it afterwards, and
+    /// [`Self::take_over_stopped_attachment_registration_if_current`] no
+    /// longer admits it. This method decides and registers in one admission
+    /// instead. Where the registration holds both the session's registration
+    /// transaction and its mutation gate, and before any registration is
+    /// staged, it reads whether the session's registration is the completed
+    /// residue of a stopped attachment, by the take-over's own test. Such a
+    /// registration is not re-admitted: it is taken over, and the answer is
+    /// [`LocalBindingsOrStoppedResidue::TookOverStoppedResidue`]. A stop
+    /// whose cleanup is still in flight is joined for at most
+    /// `stop_cleanup_join_bound` and then decided on its result.
+    ///
+    /// Every other case answers as `prepare_local_session_bindings` does: a
+    /// registration that is not such a residue is registered or refused as
+    /// before, and a cleanup still running at the bound, a failed cleanup
+    /// and a registration another owner holds keep their refusals. A
+    /// registration that another party re-admits or unregisters between the
+    /// read and the take-over is registered once more, as before.
+    ///
+    /// [`LocalBindingsOrStoppedResidue::TookOverStoppedResidue`]: super::LocalBindingsOrStoppedResidue::TookOverStoppedResidue
+    pub async fn prepare_local_session_bindings_or_take_over_stopped_residue(
+        &self,
+        session_id: SessionId,
+        stop_cleanup_join_bound: std::time::Duration,
+    ) -> Result<super::LocalBindingsOrStoppedResidue, RuntimeBindingsError> {
+        let met_stopped_residue = std::sync::atomic::AtomicBool::new(false);
+        let refused = match self
+            .prepare_idempotent_session_runtime_bindings_refusing_stopped_residue(
+                &session_id,
+                &met_stopped_residue,
+            )
+            .await
+        {
+            Ok(MeerkatMachineCommandResult::Bindings(bindings)) => {
+                return Ok(super::LocalBindingsOrStoppedResidue::Bindings(bindings));
+            }
+            Ok(_) => {
+                tracing::error!(
+                    "prepare_local_session_bindings_or_take_over_stopped_residue: unexpected command result variant"
+                );
+                return Err(RuntimeBindingsError::SessionNotFound(session_id));
+            }
+            Err(error) => error,
+        };
+        let stop_observed = met_stopped_residue.load(std::sync::atomic::Ordering::Acquire)
+            || matches!(refused, RuntimeDriverError::RuntimeStopInProgress { .. });
+        if !stop_observed {
+            return Err(RuntimeBindingsError::from_preparation_error(
+                session_id, &refused,
+            ));
+        }
+        let Some(registration) = self.current_session_registration_witness(&session_id).await
+        else {
+            // Another party unregistered the session meanwhile: register it
+            // as before.
+            return self
+                .prepare_local_session_bindings(session_id)
+                .await
+                .map(super::LocalBindingsOrStoppedResidue::Bindings);
+        };
+        match self
+            .take_over_stopped_attachment_registration_if_current(
+                &registration,
+                stop_cleanup_join_bound,
+            )
+            .await
+        {
+            Ok(super::StoppedRegistrationTakeover::Unregistered) => {
+                Ok(super::LocalBindingsOrStoppedResidue::TookOverStoppedResidue)
+            }
+            // The cleanup is still running at the bound: the refusal the
+            // registration gave stands, as before.
+            Ok(super::StoppedRegistrationTakeover::StopCleanupPending) => Err(
+                RuntimeBindingsError::from_preparation_error(session_id, &refused),
+            ),
+            // No longer the residue this method read (another party
+            // registered or unregistered the session meanwhile, or the
+            // joined cleanup failed): register as before, and let that
+            // registration's own answer stand.
+            Ok(_) => self
+                .prepare_local_session_bindings(session_id)
+                .await
+                .map(super::LocalBindingsOrStoppedResidue::Bindings),
+            Err(error) => Err(RuntimeBindingsError::from_preparation_error(
+                session_id, &error,
+            )),
+        }
+    }
+
+    /// [`Self::prepare_idempotent_session_runtime_bindings`] of a session's
+    /// local resources, refusing a stopped attachment's residue before
+    /// anything is staged and reporting it through `met_stopped_residue`.
+    async fn prepare_idempotent_session_runtime_bindings_refusing_stopped_residue(
+        &self,
+        session_id: &SessionId,
+        met_stopped_residue: &std::sync::atomic::AtomicBool,
+    ) -> Result<MeerkatMachineCommandResult, RuntimeDriverError> {
+        let preparation = super::dispatch_session::SessionBindingPreparation::LocalSessionResources(
+            super::LocalSessionMaterializationMode::Ordinary,
+        );
+        let mut attempt = super::session_management::IdempotentBindingPreparationAttempt::new();
+        let first = crate::stack_relief::box_in_own_frame(|| {
+            self.prepare_session_runtime_bindings_refusing_stopped_residue(
+                session_id.clone(),
+                preparation,
+                Some(&mut attempt),
+                met_stopped_residue,
+            )
+        })
+        .await;
+        let error = match first {
+            Ok(result) => return Ok(result),
+            Err(error) => error,
+        };
+        if met_stopped_residue.load(std::sync::atomic::Ordering::Acquire)
+            || !attempt.wait_for_captured_unregister(session_id).await?
+        {
+            return Err(error);
+        }
+        crate::stack_relief::box_in_own_frame(|| {
+            self.prepare_session_runtime_bindings_refusing_stopped_residue(
+                session_id.clone(),
+                preparation,
+                Some(&mut attempt),
+                met_stopped_residue,
+            )
+        })
+        .await
     }
 
     pub(super) async fn prepare_idempotent_session_runtime_bindings(

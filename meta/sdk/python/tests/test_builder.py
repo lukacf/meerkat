@@ -152,6 +152,121 @@ class TestBuilderChain:
         with pytest.raises(TypeError, match="OpenAiLiveGatewayConfig"):
             Meta.builder().console_voice({"principal": "alice@example.com"})
 
+    @pytest.mark.parametrize("route", ["openai_live", "console_voice"])
+    def test_webrtc_camera_is_an_independent_host_option(self, route):
+        config = OpenAiLiveGatewayConfig(
+            principal="alice@example.com",
+            realm="ops",
+            auth_binding=LiveAuthBindingRef(realm="ops", binding="openai"),
+            voice="marin",
+        )
+        builder = Meta.builder().openai_live(config).console_voice(config)
+        register = getattr(builder, route)
+        other = "console_voice" if route == "openai_live" else "openai_live"
+        assert register(config, webrtc_camera=True) is builder
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options[route] == {**config.to_dict(), "webrtc_camera": True}
+        assert options[other] == config.to_dict()
+        assert "webrtc_camera" not in options[other]
+
+        register(config, webrtc_camera=False)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options[route] == config.to_dict()
+        register(config, webrtc_camera=True)
+        register(config)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert "webrtc_camera" not in options[route]
+
+        for invalid in (None, "true", "false", 1, 0):
+            with pytest.raises(TypeError, match="webrtc_camera"):
+                register(config, webrtc_camera=invalid)
+
+    def test_continuous_playback_is_an_explicit_stdio_host_option(self):
+        config = OpenAiLiveGatewayConfig(
+            principal="alice@example.com",
+            realm="ops",
+            auth_binding=LiveAuthBindingRef(realm="ops", binding="openai"),
+            voice="marin",
+        )
+        policy = "provider_managed_unmeasured"
+        builder = Meta.builder().openai_live(
+            config, webrtc_camera=True, playback_policy=policy
+        )
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["openai_live"] == {
+            **config.to_dict(), "webrtc_camera": True, "playback_policy": policy
+        }
+        for invalid in (False, None, "unmeasured", 1):
+            with pytest.raises(ValueError, match="playback_policy"):
+                builder.openai_live(config, playback_policy=invalid)
+        builder.openai_live(config)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["openai_live"] == config.to_dict()
+        with pytest.raises(TypeError):
+            builder.console_voice(config, playback_policy=policy)
+
+    def test_console_voice_preparation_and_shared_stdio_are_independent_opt_ins(self):
+        config = OpenAiLiveGatewayConfig(
+            principal="alice@example.com",
+            realm="ops",
+            auth_binding=LiveAuthBindingRef(realm="ops", binding="openai"),
+            voice="marin",
+            session_instructions="Console only.",
+        )
+        builder = Meta.builder().console_voice(
+            config, webrtc_camera=True, instant_connect=True,
+            external_live_session_instructions="Shared room.",
+        )
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == {
+            **config.to_dict(), "webrtc_camera": True, "instant_connect": True,
+            "external_live": {"session_instructions": "Shared room."},
+        }
+        assert "openai_live" not in options
+        assert not options.get("live")
+        builder.console_voice(config, instant_connect=True)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == {**config.to_dict(), "instant_connect": True}
+        builder.console_voice(config, external_live_session_instructions="Private speaker.")
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == {
+            **config.to_dict(), "external_live": {"session_instructions": "Private speaker."},
+        }
+        builder.console_voice(config, instant_connect=False)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == config.to_dict()
+        for invalid in (None, 1, 0, "true", "false", "auto", "Automatic", "automatic "):
+            with pytest.raises(TypeError, match="instant_connect"):
+                builder.console_voice(config, instant_connect=invalid)
+        for invalid in ("", "  ", 1, False):
+            with pytest.raises(ValueError, match="external_live_session_instructions"):
+                builder.console_voice(config, external_live_session_instructions=invalid)
+        with pytest.raises(TypeError):
+            builder.openai_live(config, instant_connect=True)
+        with pytest.raises(TypeError):
+            builder.openai_live(config, external_live_session_instructions="Private speaker.")
+
+    def test_console_voice_automatic_is_explicit_and_independent_of_camera(self):
+        config = OpenAiLiveGatewayConfig(
+            principal="alice@example.com",
+            realm="ops",
+            auth_binding=LiveAuthBindingRef(realm="ops", binding="openai"),
+            voice="marin",
+        )
+        builder = Meta.builder().console_voice(config, instant_connect="automatic")
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        expected = {**config.to_dict(), "instant_connect": "automatic"}
+        assert options["console_voice"] == expected
+        assert "openai_live" not in options
+        builder.console_voice(config, instant_connect="automatic", webrtc_camera=True)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == {**expected, "webrtc_camera": True}
+        builder.console_voice(config)
+        options = MetaRuntime(builder._config)._build_init_params()["runtime_options"]
+        assert options["console_voice"] == config.to_dict()
+        with pytest.raises(TypeError):
+            builder.openai_live(config, instant_connect="automatic")
+
     def test_openai_live_reaches_public_runtime_option(self):
         b = Meta.builder().openai_live(
             OpenAiLiveGatewayConfig(
@@ -380,6 +495,36 @@ class TestBuilderChain:
 
         assert "console_list_nested_mobs" not in params["runtime_options"]
 
+    def test_console_log_retention_sets_runtime_option(self):
+        thirty_days_ms = 30 * 24 * 60 * 60 * 1_000
+        b = Meta.builder().console_log(retention_ms=thirty_days_ms)
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert params["runtime_options"]["console_log"] == {
+            "retention_ms": thirty_days_ms
+        }
+
+    def test_console_log_takes_one_hour_the_shortest_retention(self):
+        b = Meta.builder().console_log(retention_ms=3_600_000)
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert params["runtime_options"]["console_log"] == {"retention_ms": 3_600_000}
+
+    def test_console_log_defaults_to_omitted(self):
+        params = MetaRuntime(Meta.builder()._config)._build_init_params()
+
+        assert "console_log" not in params["runtime_options"]
+
+    @pytest.mark.parametrize("retention_ms", [0, 1, 3_599_999, -3_600_000])
+    def test_console_log_refuses_a_retention_below_one_hour(self, retention_ms):
+        with pytest.raises(ValueError, match="at least 3600000"):
+            Meta.builder().console_log(retention_ms=retention_ms)
+
+    @pytest.mark.parametrize("retention_ms", ["30d", 3_600_000.5, None, True])
+    def test_console_log_refuses_a_retention_that_is_no_integer(self, retention_ms):
+        with pytest.raises(ValueError, match="whole number of milliseconds"):
+            Meta.builder().console_log(retention_ms=retention_ms)
+
     def test_console_auth_defaults_to_omitted(self):
         params = MetaRuntime(Meta.builder()._config)._build_init_params()
 
@@ -404,6 +549,47 @@ class TestBuilderChain:
         params = MetaRuntime(b._config)._build_init_params()
 
         assert params["runtime_options"]["console_config_path"] == str(console_toml)
+
+    def test_console_allowed_origins_defaults_to_omitted(self):
+        params = MetaRuntime(Meta.builder()._config)._build_init_params()
+
+        assert "console_allowed_origins" not in params["runtime_options"]
+
+    def test_console_allowed_origins_sets_runtime_option_as_given(self):
+        # The gateway is the one parser: the strings travel as the host wrote
+        # them, in the host's order.
+        origins = ["https://console.example.test", "HTTPS://Other.example.test:443"]
+        b = Meta.builder().console_allowed_origins(origins)
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert params["runtime_options"]["console_allowed_origins"] == origins
+
+    def test_console_allowed_origins_takes_any_iterable_and_keeps_its_own_copy(self):
+        origins = ["https://console.example.test"]
+        b = Meta.builder().console_allowed_origins(iter(origins))
+        origins.append("https://later.example.test")
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert params["runtime_options"]["console_allowed_origins"] == [
+            "https://console.example.test"
+        ]
+
+    def test_console_allowed_origins_empty_lists_no_origin(self):
+        b = Meta.builder().console_allowed_origins([])
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert "console_allowed_origins" not in params["runtime_options"]
+
+    def test_console_allowed_origins_refuses_one_string_for_the_list(self):
+        with pytest.raises(ValueError, match="a list of origin strings"):
+            Meta.builder().console_allowed_origins("https://console.example.test")
+        with pytest.raises(ValueError, match="a list of origin strings"):
+            Meta.builder().console_allowed_origins(b"https://console.example.test")
+
+    @pytest.mark.parametrize("entry", ["", None, 443, ["https://console.example.test"]])
+    def test_console_allowed_origins_refuses_an_entry_that_is_no_origin_string(self, entry):
+        with pytest.raises(ValueError, match="non-empty origin strings"):
+            Meta.builder().console_allowed_origins(["https://console.example.test", entry])
 
     def test_http_exposure_defaults_to_omitted(self):
         params = MetaRuntime(Meta.builder()._config)._build_init_params()
@@ -519,6 +705,23 @@ class TestBuilderChain:
     def test_provider_credentials_root_rejects_empty_path(self):
         with pytest.raises(ValueError, match="must not be empty"):
             Meta.builder().provider_credentials_root("  ")
+
+    def test_session_identity_config_root_defaults_to_omitted(self):
+        params = MetaRuntime(Meta.builder()._config)._build_init_params()
+
+        assert "session_identity_config_root" not in params["runtime_options"]
+
+    def test_session_identity_config_root_sets_runtime_option(self, tmp_path):
+        root = tmp_path / "volume" / "meta"
+        b = Meta.builder()
+        assert b.session_identity_config_root(root) is b
+        params = MetaRuntime(b._config)._build_init_params()
+
+        assert params["runtime_options"]["session_identity_config_root"] == str(root)
+
+    def test_session_identity_config_root_rejects_empty_path(self):
+        with pytest.raises(ValueError, match="session_identity_config_root path must not be empty"):
+            Meta.builder().session_identity_config_root("  ")
 
     def test_member_route_defaults_to_omitted(self):
         params = MetaRuntime(Meta.builder()._config)._build_init_params()
@@ -808,6 +1011,54 @@ class TestBuilderChain:
         params = MetaRuntime(b._config)._build_init_params()
         assert params["runtime_options"]["agent_memory"] == {"distiller": True}
 
+    # The three memory stages and what `enabled` each may carry here: the
+    # hygienist takes only its disabled form.
+    MEMORY_STAGES = [("distiller", True), ("steward", True), ("hygienist", False)]
+
+    @pytest.mark.parametrize("stage, enabled", MEMORY_STAGES)
+    @pytest.mark.parametrize("key", ["max_output_tokens", "maxOutputTokens"])
+    def test_agent_memory_stage_output_token_ceiling_takes_either_spelling(
+        self, stage, enabled, key
+    ):
+        b = Meta.builder().agent_memory(**{stage: {"enabled": enabled, key: 8192}})
+        params = MetaRuntime(b._config)._build_init_params()
+        assert params["runtime_options"]["agent_memory"] == {
+            stage: {"enabled": enabled, "max_output_tokens": 8192},
+        }
+
+    @pytest.mark.parametrize("stage, enabled", MEMORY_STAGES)
+    def test_agent_memory_stage_refuses_two_spellings_of_the_ceiling_that_differ(
+        self, stage, enabled
+    ):
+        with pytest.raises(
+            ValueError,
+            match=f"agent_memory {stage} got max_output_tokens and maxOutputTokens "
+            "with different values",
+        ):
+            Meta.builder().agent_memory(
+                **{
+                    stage: {
+                        "enabled": enabled,
+                        "max_output_tokens": 8192,
+                        "maxOutputTokens": 4096,
+                    }
+                }
+            )
+        # The same value under both spellings is one word, and is forwarded.
+        b = Meta.builder().agent_memory(
+            **{
+                stage: {
+                    "enabled": enabled,
+                    "max_output_tokens": 8192,
+                    "maxOutputTokens": 8192,
+                }
+            }
+        )
+        params = MetaRuntime(b._config)._build_init_params()
+        assert params["runtime_options"]["agent_memory"] == {
+            stage: {"enabled": enabled, "max_output_tokens": 8192},
+        }
+
     def test_agent_memory_steward_serializes_to_gateway_wire_keys(self):
         b = Meta.builder().agent_memory(
             steward={
@@ -858,6 +1109,67 @@ class TestBuilderChain:
         assert params["runtime_options"]["agent_memory"] == {
             "steward": {"enabled": True},
         }
+
+    def test_agent_memory_stage_guidance_passes_through_as_given(self):
+        guidance = "Delivery dates belong in the order system, not in memory."
+        for stage in ("distiller", "steward"):
+            b = Meta.builder().agent_memory(**{stage: {"guidance": guidance}})
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                stage: {"guidance": guidance},
+            }
+
+            # A stage block without the key sends none.
+            b = Meta.builder().agent_memory(**{stage: {"enabled": True}})
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                stage: {"enabled": True},
+            }
+
+    def test_agent_memory_steward_passes_the_promotion_gate_through(self):
+        wire = {"requested_approver": "archivist", "approval_timeout_ms": 1_800_000}
+        for steward in (
+            {"promotion_gate": dict(wire)},
+            {
+                "promotionGate": {
+                    "requestedApprover": "archivist",
+                    "approvalTimeoutMs": 1_800_000,
+                }
+            },
+        ):
+            b = Meta.builder().agent_memory(steward=steward)
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                "steward": {"promotion_gate": wire},
+            }
+
+        # Either key may come alone, and an empty gate is sent as it is.
+        for gate in ({"requested_approver": "archivist"}, {"approval_timeout_ms": 5_000}, {}):
+            b = Meta.builder().agent_memory(steward={"promotion_gate": gate})
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                "steward": {"promotion_gate": gate},
+            }
+
+        # A steward that names no gate sends none.
+        b = Meta.builder().agent_memory(steward={"enabled": True})
+        params = MetaRuntime(b._config)._build_init_params()
+        assert "promotion_gate" not in params["runtime_options"]["agent_memory"]["steward"]
+
+        # A key the gateway does not know is refused before anything is sent.
+        with pytest.raises(ValueError, match="promotion_gate got unsupported option"):
+            Meta.builder().agent_memory(
+                steward={"promotion_gate": {"approval_recipient": "archivist"}}
+            )
+
+        # A gate that is no mapping is sent as given: the gateway refuses it
+        # at init, as it refuses every value of the option it cannot honour.
+        for gate in (None, ["archivist"], "archivist", 30):
+            b = Meta.builder().agent_memory(steward={"promotion_gate": gate})
+            params = MetaRuntime(b._config)._build_init_params()
+            assert params["runtime_options"]["agent_memory"] == {
+                "steward": {"promotion_gate": gate},
+            }
 
     def test_agent_memory_operator_scope_serializes_to_gateway_wire_key(self):
         b = Meta.builder().agent_memory(store="sqlite", operator_scope="provisional")

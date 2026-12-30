@@ -169,7 +169,7 @@ const CONFIGURED_AGENT: &str = "An agent that the host's configuration declares 
 const READ_BACK_ONLY: &str = "`addressability` and `runtime_mode_override` are read back only: \
     the host sets them, and identity_create and identity_update do not take them.";
 
-const SCHEDULES_ANSWER: &str = "The first `done` answer says how they stand in \
+const SCHEDULES_ANSWER: &str = "Each `done` answer that checks schedules reports that attempt in \
     `agents[0].schedules`: `effect` and `count` (how many), never which schedules they are. \
     `incomplete: true` there means one could not be read or changed yet: the identical call \
     with the same `request_id` follows the rest. Where the host connects no schedules to \
@@ -183,11 +183,10 @@ fn description(name: &str) -> String {
              {WHAT_A_LONG_TERM_AGENT_IS}\n\n\
              Each agent takes a unique `name` and a `profile` of the mob, which gives its \
              model, tools and skills. Call identity_directory first: it lists the profiles \
-             you may use and the agents you may name as peers. Optional: `display_name`; \
+             you may use and the agents you may name as peers. Optional: `display_name`; `presentation_group` for Console display; \
              `instructions`, its standing brief; `context`, descriptive data about it; \
-             `labels`; `peers`, the agents it can message; `first_message`.\n\n\
-             `peers`: nothing is wired to you unless you list your own name. The agents of \
-             one call may name each other.\n\n\
+             `labels`; `peers`, its explicit peers; `first_message`.\n\n\
+             `peers`: List your own name to request a direct connection. The agents of one call may name each other. An empty list does not guarantee isolation: applicable profile and orchestrator rules can add peers.\n\n\
              `first_message` runs once, as the new agent's first turn: a kickoff with no \
              requester. It is not a message from you: the agent has nothing to reply to, \
              and reaches you only if you are one of its peers. That turn has the same tools \
@@ -317,7 +316,7 @@ fn description(name: &str) -> String {
              to exist. An agent of a profile you may not create agents of is listed too: \
              `identity_directory` says what you may create and name. Read only: it never \
              wakes an agent and loads nothing.\n\n\
-             Each entry of `agents` has `name`, `display_name`, `profile`, `spec_digest` \
+             Each entry of `agents` has `name`, `display_name`, optional `presentation_group`, `profile`, `spec_digest` \
              (what a change sends as `expected_spec_digest`), `spec_revision`, `archived` \
              and `readiness`. `readiness` is `dormant` (nothing is loaded; its next delivery \
              wakes it), `live`, `broken`, `preparation_pending` (it waits for its host to \
@@ -332,7 +331,7 @@ fn description(name: &str) -> String {
         ),
         IDENTITY_GET => format!(
             "Read one long-term agent of your mob by name: what identity_list says of it \
-             (`name`, `display_name`, `profile`, `spec_digest`, `spec_revision`, `archived`, \
+             (`name`, `display_name`, optional `presentation_group`, `profile`, `spec_digest`, `spec_revision`, `archived`, \
              `readiness`, and `addressability` and `runtime_mode_override` when the agent \
              has them) and the rest of what a create or an update sets: its \
              `instructions`, `context`, `labels` and `peers` (the peers its changes listed, \
@@ -350,8 +349,14 @@ fn description(name: &str) -> String {
              nor private to a person, each with whether you may list it as a peer. Read \
              only: it never wakes an agent and loads nothing.\n\n\
              Every entry has a `verdict`: `allowed`; `needs_decision` (a person decides a \
-             request that names it, and `lines` is what they are shown); `not_allowed` \
-             (with `reason` when the host's rule gives one).\n\n\
+             request that names it, and `lines` is what they are shown); `not_allowed`. A \
+             profile's `verdict` is the most generous one the host's rules give a create of \
+             any agent of it; the create itself is judged by the name you give it. A \
+             peer that is not allowed has a `reason` when the host's rule gives one. A \
+             refused profile's `cause` explains the answer for an unlisted name without \
+             authority labels: `no_rule` (the default denies it), `rule_denies` (a rule \
+             denies it) or `approval_unavailable` (the rules need a person they cannot name). \
+             `requester.kind` is how the host's rules read you: `agent`.\n\n\
              `query` keeps the entries whose name or display name contains the text; when \
              the result has `next`, pass it as `after` to read on."
             .to_owned(),
@@ -422,6 +427,10 @@ fn input_schema(name: &str) -> Value {
                                     agent's model, tools and skills. identity_directory \
                                     lists the profiles you may use.",
                             },
+                            "presentation_group": {
+                                "type": "string",
+                                "description": "Optional Console section. Leaves all labels unchanged.",
+                            },
                             "display_name": {
                                 "type": "string",
                                 "description": "The name people see for it. It can be \
@@ -456,9 +465,7 @@ fn input_schema(name: &str) -> Value {
                             "peers": {
                                 "type": "array",
                                 "items": { "type": "string" },
-                                "description": "The agents it can message, by name: agents \
-                                    of the mob, or other agents of this call. Nothing is \
-                                    wired to you unless you list your own name.",
+                                "description": "Explicit peers by name, in this mob or in this call. Applicable profile and orchestrator rules can add peers.",
                             },
                         },
                     },
@@ -483,6 +490,14 @@ fn input_schema(name: &str) -> Value {
                     "additionalProperties": false,
                     "description": "What changes. A member you leave out stays as it is.",
                     "properties": {
+                        "presentation_group": {
+                            "type": "string",
+                            "description": "Console section. Leaves all labels unchanged.",
+                        },
+                        "clear_presentation_group": {
+                            "type": "boolean",
+                            "description": "Clear the Console section. Omit presentation_group when clearing it.",
+                        },
                         "display_name": {
                             "type": "string",
                             "description": "The name people see for it.",

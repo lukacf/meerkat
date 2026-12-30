@@ -4,7 +4,7 @@ description: "Understand Meta's lightweight roster projection, deep member statu
 icon: "users"
 ---
 
-*Mirrored from Meerkat Meta main at [b4deac11b6cb](https://github.com/lukacf/meerkat/commit/b4deac11b6cb9a7c851b42464e40d9e86f8b8c67) on 2026-12-08; Meta version 0.9.21 at that commit.*
+*Mirrored from Meerkat Meta main at [1404cbceca73](https://github.com/lukacf/meerkat/commit/1404cbceca73dc686921e5fed831edb9a54597f1) on 2026-12-29; Meta version 0.9.40 at that commit.*
 
 The mob roster is the operational view of the members known to a mob. Roster
 reads return lightweight `MobMemberListEntry` projections. Deep execution
@@ -313,11 +313,11 @@ answers the check from that WorkGraph:
   superseded too.
 - When the WorkGraph cannot be read, or the run's attention projection does
   not decode, the check answers unavailable, and the reason says which it
-  was. A run that named no item is checked against the list of the mob's
-  open work items. When that list does not answer inside one attempt,
-  Meerkat ends the attempt and reports that the check did not answer in
-  time; what the check had read is in the log, in a warning it writes as
-  it is dropped. The warning goes by the check's own clock.
+  was. For a run that named no item, Core checks both owner names in one
+  observation of the mob's open work. This includes claims past the first
+  1,000 items and claims with expired leases. If the read outlasts an
+  attempt, the check leaves the claims untouched. The log shows how
+  long the check waited on its own clock.
   `durable resume gate: a claim scan was dropped at the attempt's limit`
   says that the scan was unfinished after a whole attempt.
   `durable resume gate: a claim scan was dropped before the attempt's limit`
@@ -492,7 +492,11 @@ What to know:
   that fails or is not answered in time leaves the member owed: the mob
   tries again at once when the member is Live again and then on its own
   retry, at most 30 seconds after its previous attempt ended, and the entry
-  reaches the first run that starts after a write succeeded. A write an
+  reaches the first run that starts after a write succeeded. One case is on
+  no clock: a member that is not loaded and whose conversation answers that
+  it is not there (it stays archived until the member's wake) is asked
+  once, and again when the member is Live, is seated on another
+  conversation or is owed a later change. A write an
   owner refuses, or a session service that keeps no durable session
   document, blocks the member: the record is not tried again until a write
   selects the member again, the member is seated again, or the mob
@@ -500,6 +504,13 @@ What to know:
   lift with work already queued may start that run before the write is
   tried; a lift, a start, a warm reload and a placed member do not pass
   this step; and the wake only tries the write, it does not guarantee it.
+  One more limit for an agent placed on a member host: a change of its
+  instructions that was made while the gateway was down, for an agent the
+  mob holds no instruction record of yet, is not found at the next start,
+  because the gateway cannot read what a placed agent's conversation was
+  built with. It reaches the agent with the next change the gateway
+  observes, or with a fresh conversation. A change the gateway observes
+  while it runs is recorded for a placed agent as for a local one.
 - **Models that take system instructions only ahead of the conversation**
   follow the change on the next fresh run. The session appends its own entry
   after the conversation. For each request, Meerkat places that entry at the
@@ -645,6 +656,260 @@ update's result:
     later as a member, and a fork seated by a release before 0.9.15 (it has
     no fork family on record).
 
+### Verify the original message from a Rust host
+
+<Note>
+`instruction_origin` is available in `meerkat-meta` from 0.9.33.
+The 0.9.32 crate does not include this API. See the
+[upgrade guide](https://docs.rkat.ai/guides/upgrading#upgrading-to-0-9-33).
+</Note>
+
+A writing host can privately verify which message supplied a store-owned
+agent's standing instructions. This requires a local, persistent member
+and a host that retained the original and its link to the edit. The
+Console does not capture this evidence automatically.
+
+1. Authenticate the human speaker in their trust domain. Archive the whole
+   message with its qualified channel, message ID, immutable revision,
+   author time, UTF-8 length and digest. Keep the receipt time separate.
+2. Implement `InstructionOriginWriter` on the writing host. Check permission
+   to share the message with the target and its forks. Before submitting
+   a `StoreOwnedIdentityUpdate`, call `begin_instruction_edit` with the
+   authenticated source reference and that update. Only a change to the
+   instructions alone, containing exactly one complete message, qualifies.
+   This step checks the prior spec revision, digest and instructions.
+   Persist the reservation once per operation in your private archive.
+3. Submit the same update through your normal authorization and delivery
+   path. Retain the native `IdentityChangeOutcome::Committed` receipt.
+   After application, call `PendingInstructionEdit::complete`. The verifier
+   checks the durable receipt for the saved spec, the member seat, the
+   session and the exact rendered slot. Recheck permission and atomically
+   attach the `InstructionOriginLink` to the matching reservation. Retain
+   that reservation independently as evidence of the prior spec, which
+   the receipt omits. If capture was interrupted, leave the edit
+   unattributed. Replaying the write cannot create a link.
+4. Implement `InstructionOriginArchive` on a private read guard. Authenticate
+   the human reader and hold the edit, session and disclosure policy current
+   for the operation. On every `disclose` call, retrieve the reservation and
+   the completed link. Check that this reader may open this original revision
+   for this exact saved edit. Return `None` if any evidence or access is missing.
+
+```rust
+use meerkat_meta::identity_first::runtime::instruction_origin::{
+    begin_instruction_edit, verified_instruction_origin,
+};
+
+// At the edit, before the host submits the authorized change.
+let mob = runtime.mob_runtime();
+let pending = begin_instruction_edit(mob, &update, &source, &writer).await?;
+
+// After the host obtains the native outcome and the slot takes effect.
+let link = pending.complete(mob, &outcome, &writer).await?;
+
+// On a private read with a freshly authenticated reader.
+let original = verified_instruction_origin(mob, &reader, &link, &archive_guard).await;
+```
+
+The verifier compares the saved sections before attributing the message.
+One section containing a blank line can render exactly like two sections.
+Only the single section qualifies. A pending change, a replacement seat,
+a changed spec or target generation, or an unavailable archive returns
+`None`. Even an unrelated edit can advance a generation. Delivery to a
+fork grants no access to the original.
+
+The result is private to that read. The API leaves the model context,
+Console responses, register proposals and approvals unchanged. Publishing
+the words or acting on them requires separate authorization.
+
+### Verify an instruction from a stdio host
+
+From Meta 0.9.34, a [Python](/meta/sdks/python#verify-an-instruction-from-chat)
+or [TypeScript](/meta/sdks/typescript#verify-an-instruction-from-chat) host can
+link one standing instruction to a message it authenticated and kept.
+The host opts in on each call to the stock `rpc_gateway`. No agent tool,
+Console client or other host gains access to its archive.
+
+For example, Mira sends the editor a two-line message.
+
+> Check café labels.<br />
+> Keep the draft private.
+
+She authorizes the whole message as the editor's sole standing instruction,
+including its forks. A maintainer later asks which version the editor uses.
+The host checks three things before answering.
+
+1. **Who said it?** At ingress, authenticate Mira in her trust domain
+   and preserve that channel, message ID, revision, author time and exact
+   UTF-8 bytes. Only the writing host can attest to those facts and to
+   consent for that audience. Identical words in a later message, a
+   transcript match or an agent's interpretation cannot substitute.
+2. **What took effect?** The host operator submits the edit. The gateway
+   checks the saved revision and receipt, then checks the rendered
+   instruction in the original member's persisted session. Delivery can
+   precede application. A successful check says nothing about whether
+   every fork has run, whether the model followed the rule, or whether
+   someone may publish a draft.
+3. **Who can read the original now?** Authenticate the maintainer
+   separately. The archive must authorize this reader for this exact
+   revision on every read. Show permitted words from the host archive only
+   after successful verification. Access to the member, delivery to a fork
+   and possession of a link confer no right to open the archive. A check
+   creates no ruling, grant or permission for a later action.
+
+Use an authoritative `rpc_gateway --persistent` launch with a roster,
+persistent state and a local, seated, store-owned member with a durable
+session. The [identity policy](/meta/reference/identity-policy#approval-rules)
+must directly allow the `descriptive` update for
+`{"kind":"host","surface":"rpc"}`. A change requiring a held decision
+cannot retain this selection. The host remains responsible for the edit
+even when someone else wrote the words.
+
+**Check the audience before saving.** The whole message becomes ordinary
+instruction text, visible wherever that instruction is normally stored,
+shown or applied, including the member's session. Keep the archive outside
+agent workspaces and protect the stdio pipe, backups and logs. The link
+and callbacks carry identifying metadata and digests without another copy
+of the words. Use opaque IDs, and keep request bodies out of diagnostics.
+
+The update must change the instructions and nothing else. It saves one
+whole message as the only section. If the member already has several
+sections, the gateway preserves them and reports the edit as unsupported.
+Ordinary edits, `meta/set_instruction` and existing records stay
+unattributed. The gateway cannot backfill them. See the
+[stdio protocol](/meta/api/rpc#private-instruction-origins-over-stdio) for the
+archive checks, refusals and recovery steps.
+
+#### Withdraw access or undo the change
+
+To stop private reads, revoke access in the host archive. To disable the
+integration, stop initiating these calls, reconcile any outstanding writes
+and retain or expire the archive under your policy. Earlier SDK and gateway
+pairs lack these methods. Keep the ordinary identity and session data
+intact. Disabling the integration or rolling back the client leaves a
+committed instruction in place.
+
+To change what the member follows, read its current spec digest, review
+any intervening edits, then make a separately authorized identity update
+with the desired sections. Check the effective instruction after the next
+run. The old link cannot verify a new revision, even if its words match.
+Neither withdrawal nor replacement erases copies already delivered.
+
+### Keep an original message with a Console instruction
+
+<Note>
+Available from Meta 0.9.34, off by default. This separate Console archive
+holds messages entered by their authors on the Console route. It cannot
+read a stdio host's archive.
+</Note>
+
+Suppose you want the Finance member and its forks to follow your exact
+instruction, “Keep draft invoices private until I approve sending them.”
+You can save that message as the member's standing instruction and keep
+a private record of the words you supplied. A successful lookup verifies
+who supplied that revision and that it took effect. It does not approve an
+invoice or turn a later interpretation into your instruction.
+
+The host must enable the archive with both `--instruction-archive-dir`
+and `--instruction-archive-ttl-seconds` on `rpc_gateway --persistent`.
+Use a dedicated private directory outside the member file root and an
+authenticated Console with personal accounts. Shared logins, service
+identities and MCP clients cannot supply an author. The member must be
+local, seated and store-owned, with a durable session. The normal change
+policy must allow this edit directly. A change requiring separate approval
+cannot take this path. The author needs `agent.view` on the target and
+`agent.identity.manage` to save. Saving and withdrawing also require a
+writable Console. Withdrawal requires current visibility of the member
+even if the author has lost management rights.
+
+Use the authenticated Console's `/console/rpc` route. The following methods
+are private to that route.
+
+1. Read the current `spec_digest` from `meta/identity/get`. Call
+   `meta/identity/instruction_original/save` with the member's `name`, a new
+   `request_id`, the `expected_spec_digest`, your complete message in
+   `words`, and `include_forks: true`. This replaces the instruction with
+   one section and explicitly includes the member's forks. Supply no
+   speaker, timestamp or source ID. The gateway takes the author from
+   the verified issuer and subject and assigns the message ID.
+2. Check `change` for the native result. Keep the `original.message_id`
+   when `original.retained` is true. A saved change can still be pending
+   until the member's next run. If retention failed, check the member's
+   current record before doing anything else. Replaying a request cannot
+   create attribution for an earlier edit.
+3. Call `meta/identity/instruction_original/read` with the same `name` and
+   `message_id`. Only the author with current access can retrieve the
+   `source` and exact `words`. The gateway checks the native receipt and
+   the effective instruction in the original session on every read.
+   A pending change, superseded revision, replaced seat, expired grant
+   or missing evidence makes the original unavailable.
+4. To stop future reads, call `meta/identity/instruction_original/withdraw`
+   with the same two fields. Withdrawal and expiry affect the private
+   archive. The standing instruction, its ordinary visibility, native
+   history and copies already delivered remain. Edit the standing
+   instruction separately to change what the member follows.
+
+The archive accepts up to 4,096 reservations and messages of up to 64 KiB,
+subject to any smaller native limit. Withdrawn entries retain uniqueness
+markers until expiry. Access ends at the host's deadline. Cleanup runs
+at startup and periodically while the gateway is running.
+
+## Changing a configured agent's labels
+
+Available from Meerkat Meta 0.9.23.
+
+A configured agent's labels are the ones its roster entry names (`labels`
+in its spec), and for those keys the roster entry is the authority. When the
+host changes them, the agent's member takes them at the next roster pass: at
+the gateway's next start, or at a roster refresh (`meta/reconcile_identity`,
+or the refresh your host runs) while the gateway runs. Each label the entry
+names is set on the member: a key the member lacks is added, and a key it
+holds under another value takes the declared one. From then on the agent's
+record (`meta/identity/get`), the member list (`meta/list_members`,
+`meta/find_members`) and the Console (the roster, the sidebar and its
+groups, the topology) read the same labels. After a refresh of a running
+gateway the Console's snapshot carries the new labels from its second
+load.
+
+Nothing else about the agent moves. The member keeps its conversation, its
+session and its generation. No member is built, woken or released for a
+label, and a member with a run in flight goes on with it. A roster pass
+whose labels already agree with the members' changes nothing and calls no
+build customizer. An edit that also moves the agent's runtime mode or its
+profile (with its declared migration) is carried out in the same pass: the
+member is restamped as before, and reads the declared labels right after
+it. A changed label takes effect at the roster pass even where the mode or
+profile change of the same edit waits for the member's work, and where a
+profile change is held because the roster declares no migration for it:
+the member stays as it is and reads the declared labels all the same.
+
+What to know:
+
+- **Only a configured agent follows its roster entry.** An agent created at
+  run time, or adopted from the roster, has its labels in its record: change
+  them with [`meta/identity/update`](/meta/api/rpc#meta%2Fidentity%2Fupdate). A
+  candidate launch changes no member.
+- **A label key the roster declares is the declaration's.** Every seat of
+  the agent carries the declared value, and the member reads it from then
+  on, also where a build customizer sets another value for that key: the
+  agent's first seat, the seat of an agent hosted on its first use (a
+  placed agent, or one bound to an external backend), a respawn's and a
+  reset's. A customizer that is meant to own a key must not find it
+  declared in the roster. Labels the entry does not name stay as the
+  member's seat carries them: the ones a customizer adds, and the two
+  Meta sets itself (`agent_identity`, `profile_name`).
+- **A label taken out of the entry stays until the agent is respawned.**
+  Removing a key from the roster entry does not remove it from the member:
+  a seat does not record which of its labels the entry named, and a member
+  restamped for a mode or profile change keeps its labels. A respawn
+  (`meta/respawn`) seats the agent again from its roster entry, on the
+  same conversation, and the label is gone. `meta/retire` releases the
+  member's runtime and keeps its seat, so the label stays. To change what
+  the label says before a respawn, keep the key and declare another
+  value.
+- **A label alone rewrites no stored seat.** The member's seat keeps the
+  labels it was seated with. Each start reads the roster again and sets
+  what it names, so the member reads the declared labels after every start.
+
 ## Deep member status
 
 `meta/member_status` serializes Meerkat's `MobMemberSnapshot`. It is a deep
@@ -657,9 +922,13 @@ When Meerkat could not observe the member's session for the status (meerkat
 0.8.45+), `preview_unavailable` names why (`observation_deadline`,
 `read_failed`, `session_absent`, `not_observed_while_retiring`, and from
 meerkat 0.9.11 `store_refused`: the store refuses to read the member's session
-until its realm is reopened), and a missing
+now, and a later read asks the store again), and a missing
 `output_preview` then does not mean an empty member. `meta/inspect_identity`
-and the console's per-member progress carry the same marker.
+and the console's per-member progress carry the same marker. An agent
+placed on a [member host](/meta/api/rpc#an-agent-placed-on-a-member-host) is the
+exception, for `meta/member_status` and for the Console's per-member
+progress: its session is not read for the status and no marker says so, and
+in `meta/member_status` `output_preview` is absent and `tokens_used` is 0.
 
 The snapshot's Rust `agent_identity` is bridge-internal and skipped during
 serialization. The requested member ID identifies the result on the Meta RPC

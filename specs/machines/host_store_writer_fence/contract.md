@@ -21,6 +21,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `quarantine_versions`: `Map<String, u64>`
 - `quarantine_commit_ids`: `Map<String, Set<String>>`
 - `poisoned_scopes`: `Map<String, ScopePoisonCause>`
+- `poison_tokens`: `Map<String, u64>`
+- `scope_generations`: `Map<String, u64>`
 
 ## Inputs
 - `Open`(token: u64)
@@ -34,6 +36,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `OpenListingFailed`
 - `ScopeQuarantined`(key: String, name: String, version: u64, commit_ids: Set<String>)
 - `ScopePoisoned`(scope: String, cause: ScopePoisonCause)
+- `RecoverScope`(scope: String)
 
 ## Signals
 
@@ -51,11 +54,15 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `RequestRefused`(reason: WriterFenceRefusal)
 - `ScopeQuarantineRecorded`(key: String, name: String)
 - `ScopePoisonRecorded`(scope: String, cause: ScopePoisonCause)
+- `ScopeRecovered`(scope: String, generation: u64)
+- `ScopeRecoveryRefused`(scope: String, reason: ScopeRecoveryRefusal)
 
 ## Invariants
 - `unopened_holds_nothing`
 - `no_scope_is_quarantined_and_poisoned`
 - `quarantine_records_are_whole`
+- `poison_tokens_follow_the_poisons`
+- `no_poison_token_is_above_the_token`
 - `live_writer_is_not_stopped`
 - `stopped_and_attempting_writer_is_stopped`
 - `proving_and_resuming_carry_their_grant`
@@ -1073,6 +1080,95 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `RequestRefused`
 - To: `Lost`
 
+### `RecoverScope`
+- From: `Live`
+- On: `RecoverScope`(scope)
+- Guards:
+  - `poisoned`
+  - `a_cause_a_reload_lifts`
+  - `a_token_above_the_poisons`
+- Emits: `ScopeRecovered`
+- To: `Live`
+
+### `RecoverScopeTokenNotAbove`
+- From: `Live`
+- On: `RecoverScope`(scope)
+- Guards:
+  - `poisoned`
+  - `a_cause_a_reload_lifts`
+  - `no_token_above_the_poisons`
+- Emits: `ScopeRecoveryRefused`
+- To: `Live`
+
+### `RecoverScopeNeverLifted`
+- From: `Live`
+- On: `RecoverScope`(scope)
+- Guards:
+  - `poisoned`
+  - `a_cause_no_reload_lifts`
+- Emits: `ScopeRecoveryRefused`
+- To: `Live`
+
+### `RecoverScopeQuarantined`
+- From: `Live`
+- On: `RecoverScope`(scope)
+- Guards:
+  - `not_poisoned`
+  - `quarantined`
+- Emits: `ScopeRecoveryRefused`
+- To: `Live`
+
+### `RecoverScopeNotPoisoned`
+- From: `Live`
+- On: `RecoverScope`(scope)
+- Guards:
+  - `not_poisoned`
+  - `not_quarantined`
+- Emits: `ScopeRecoveryRefused`
+- To: `Live`
+
+### `RecoverScopeNotLiveStopped`
+- From: `Stopped`
+- On: `RecoverScope`(scope)
+- Emits: `ScopeRecoveryRefused`
+- To: `Stopped`
+
+### `RecoverScopeNotLiveAcquiring`
+- From: `Acquiring`
+- On: `RecoverScope`(scope)
+- Emits: `ScopeRecoveryRefused`
+- To: `Acquiring`
+
+### `RecoverScopeNotLiveProving`
+- From: `Proving`
+- On: `RecoverScope`(scope)
+- Emits: `ScopeRecoveryRefused`
+- To: `Proving`
+
+### `RecoverScopeNotLiveResuming`
+- From: `Resuming`
+- On: `RecoverScope`(scope)
+- Emits: `ScopeRecoveryRefused`
+- To: `Resuming`
+
+### `RecoverScopeNotLiveWaitingOut`
+- From: `WaitingOut`
+- On: `RecoverScope`(scope)
+- Emits: `ScopeRecoveryRefused`
+- To: `WaitingOut`
+
+### `RecoverScopeUnopened`
+- From: `Unopened`
+- On: `RecoverScope`(scope)
+- Emits: `ScopeRecoveryRefused`
+- To: `Unopened`
+
+### `RecoverScopeLost`
+- From: `Lost`
+- On: `RecoverScope`(scope)
+- Emits: `ScopeRecoveryRefused`
+- To: `Lost`
+
 ## Coverage
 ### Code Anchors
 - `host_store_writer_fence` (machine `HostStoreWriterFenceMachine`): `crates/meerkat-runtime/src/store/spi/writer_fence.rs` — HostStoreWriterFenceMachine owns the writer fence of one host store realm: the writer's phase, the token it commits with, the grant it has not installed, the acquires it gave up on, the holder it waits out, and why it stopped or lost the realm
@@ -1085,5 +1181,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `writer_fence_failed_attempts` — host_store_writer_fence_machine.rs::a_failed_attempt_leaves_the_writer_stopped returns a failed, timed-out or held takeover acquire, a failed listing and a failed resume renew to Stopped, counts a timed-out acquire, and keeps a grant whose listing failed as the writer's own lease, which the next attempt takes over
 - `writer_fence_open_listing_failed` — host_store_writer_fence_machine.rs::a_realm_whose_open_listing_failed_never_reacquires records that the open's listing failed in every opened phase, refuses it unopened or lost, and refuses every later re-acquire of the stopped writer, changing nothing
 - `writer_fence_scope_classification` — host_store_writer_fence_machine.rs::a_quarantine_records_each_conflicted_incarnation_under_its_key, a_recorded_incarnation_quarantines_a_new_key_and_keeps_its_record, a_scope_poison_keeps_its_first_cause, a_scope_is_quarantined_or_poisoned_never_both, scope_classifications_survive_a_stop_a_reacquire_and_a_resume and scope_classifications_are_refused_unopened_or_lost record a key and each conflicted incarnation once, add the key a recorded incarnation is met for without touching its record, keep the first poison cause, refuse a second classification, keep both through a stop, a re-acquire and a resume, and refuse both unopened or lost, in every opened phase
+- `writer_fence_scope_recovery` — host_store_writer_fence_machine.rs::a_scope_poison_records_the_token_it_was_poisoned_under, a_scope_poison_records_the_token_the_writer_holds_while_it_reacquires, a_poisoned_scope_is_recovered_only_under_a_token_above_its_poisons, a_recovery_waits_for_a_live_writer, a_recovery_lifts_only_the_causes_a_reload_lifts, a_recovered_scope_is_poisoned_and_recovered_again, a_recovery_changes_its_own_scope_alone, a_quarantined_scope_is_not_recovered and a_recovery_is_refused_unopened_or_lost record the writer's token with a poison, recover a poisoned scope only while the writer is live under a token above that one and only from a cause a reload lifts, remove the poison with its token and advance that scope's generation by one, and refuse every other request for a typed reason, changing nothing
 - `writer_fence_unknown_holders` — host_store_writer_fence_machine.rs::an_unknown_holder_is_waited_out_only_after_a_timed_out_acquire loses the realm to an unknown holder with no acquire timed out, waits out one while an acquire had timed out, refuses a re-acquire until its lease ended, loses the realm when the same holder still holds the fence with its lease moved later, and waits out again one whose lease did not move
 - `writer_fence_loss` — host_store_writer_fence_machine.rs::the_realm_is_lost_once_and_for_good loses the realm to a foreign batch, a fenced-out resume renew, a grant at or below the installed token and a poison, keeps the first cause, and refuses every later input and every answer the writer did not ask for

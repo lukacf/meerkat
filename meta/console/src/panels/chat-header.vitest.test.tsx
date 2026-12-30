@@ -65,6 +65,9 @@ describe("chat header status", () => {
     expect(chatAgentStatus(agent({ progress: { health: "degraded" } as never }), "generating", false))
       .toEqual({ tone: "warn", word: "Degraded", working: true });
     expect(chatAgentStatus(agent({ state: "broken" }), null, false)).toMatchObject({ tone: "crit", word: "Broken", working: false });
+    expect(chatAgentStatus(agent({ state: "broken" }), "waiting", true)).toMatchObject({ word: "Broken", working: false });
+    expect(chatAgentStatus(agent({ progress: { health: "wedged" } as never }), "tool-executing", true))
+      .toMatchObject({ word: "Stalled", working: false });
     expect(chatAgentStatus(agent({ state: "retired" }), "generating", false)).toMatchObject({ word: "Retired", working: false });
     expect(chatAgentStatus(agent(), null, false)).toEqual({ tone: "neutral", word: "Idle", working: false });
     expect(chatAgentStatus(agent({ unobserved: true } as never), null, false)?.word).toBe("Not observed");
@@ -140,6 +143,12 @@ describe("chat header", () => {
     // The elapsed time ticks every second in its first minute.
     act(() => { vi.advanceTimersByTime(5_000); });
     expect(screen.getByTestId("conv-live:orders")).toHaveTextContent("50 s");
+  });
+
+  it("names a running agent once before its first phase arrives", () => {
+    const view = renderHeader({ agent: agent({ progress: { health: "healthy", run_state: "run_open" } as never }) });
+    expect(screen.getByTestId("conv-live:orders")).toHaveTextContent("Working");
+    expect(view.container.textContent?.match(/Working/g)).toHaveLength(1);
   });
 
   it("shows a quiet agent's last activity and no live ring", () => {

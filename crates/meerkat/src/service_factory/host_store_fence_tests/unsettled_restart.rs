@@ -44,6 +44,18 @@ impl Durable {
             temp: TempDir::new().expect("temp"),
         })
     }
+
+    /// The project directory of a row that offers Core's `shell` tool
+    /// ([`FenceControl::offer_shell`]): its commands run in it.
+    pub(super) fn project_root(&self) -> std::path::PathBuf {
+        self.temp.path().join("project")
+    }
+
+    /// The runtime root of a row that offers Core's `shell` tool: process
+    /// custody keeps its records under it, across the row's processes.
+    pub(super) fn runtime_root(&self) -> std::path::PathBuf {
+        self.temp.path().join("realm")
+    }
 }
 
 /// One process over the row's host store: its realm, runtime store, runtime,
@@ -93,12 +105,34 @@ impl Process {
             control: Arc::clone(&durable.control),
             closes_during: ClosesDuring::Never,
         });
+        let mut factory = AgentFactory::new(durable.temp.path().join("sessions"))
+            .session_store(durable.store.clone());
+        let mut config = Config::default();
+        if durable.control.shell_command().is_some() {
+            // The row offers Core's `shell` tool, so the process is composed
+            // for it as the runtime-backed service composes one: the factory
+            // keeps process custody under the runtime root, and the machine
+            // has the custody's evidence source, which a pending attachment
+            // asks when the session's bindings hold no evidence yet.
+            let project = durable.project_root();
+            std::fs::create_dir_all(&project).expect("the project directory");
+            let runtime_root = durable.runtime_root();
+            factory = factory
+                .project_root(&project)
+                .shell(true)
+                .runtime_root(&runtime_root);
+            config.shell.program = "sh".to_string();
+            config.shell.security_mode = meerkat_core::types::SecurityMode::Unrestricted;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            machine.set_interrupted_tool_evidence_source(Arc::new(
+                crate::process_custody::CustodyEvidenceSource::new(runtime_root),
+            ));
+        }
         let builder = FenceBuilder {
-            factory: AgentFactory::new(durable.temp.path().join("sessions"))
-                .session_store(durable.store.clone()),
+            factory,
             client: client.clone(),
             tools: tools.clone(),
-            config: Config::default(),
+            config,
         };
         let service = Arc::new(
             PersistentSessionService::new(
@@ -153,6 +187,40 @@ impl Process {
         .await
         .expect("materialize the session and its executor");
         created.session_id
+    }
+
+    /// Reload the session's registration when it waits for a reload, as the
+    /// host that owns a registration does before it materializes the
+    /// session again in the same process. A registration whose save the
+    /// store left unsettled waits for one: its own discard was refused
+    /// while the runtime's scope was poisoned, and a materialization takes
+    /// an existing registration as it is. The reload replaces it with a
+    /// registration loaded from what the store holds. A session with no
+    /// registration, or with a ready one, is left as it is.
+    pub(super) async fn reload_a_waiting_registration(&self, session_id: &meerkat_core::SessionId) {
+        if self
+            .machine
+            .durability_reload_required(session_id)
+            .await
+            .is_none()
+        {
+            return;
+        }
+        let witness = self
+            .machine
+            .current_session_registration_witness(session_id)
+            .await
+            .expect("the registration that waits for a reload");
+        let disposition = self
+            .machine
+            .recover_or_discard_reload_required_registration_if_current(&witness)
+            .await
+            .expect("the machine reloads the registration from what the store holds");
+        assert_eq!(
+            disposition,
+            meerkat_runtime::ReloadRequiredRegistrationDisposition::Discarded,
+            "the registration that waited for a reload was replaced by one loaded from the store"
+        );
     }
 }
 

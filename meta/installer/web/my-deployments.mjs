@@ -2,6 +2,7 @@ import { deploymentInstalledSourceKind, deploymentPhase } from './deployment-pan
 import { remoteReceiptOwned, remoteObservationAvailable, remotePhase } from './remote-deployment.mjs';
 import { gcpCloudOwned } from './gcp-guided.mjs';
 import { isSignInRequired } from './sign-in-recovery.mjs';
+import { colonyFetch } from './colony-session.mjs';
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const LOCAL_STATES = new Set(['queued', 'installing', 'checking', 'starting', 'running', 'stopping', 'stopped', 'failed', 'interrupted']);
@@ -22,12 +23,30 @@ export function deploymentSetups(value) {
 
 // A transient projection of the existing receipts. No inventory, action intent,
 // credentials, or runtime authority is created or persisted by this reader.
-export async function readDeploymentSummary(setup, send, signal) {
-  const results = await Promise.allSettled(sources.map(source => send(
-    `/api/guide/${encodeURIComponent(setup.id)}/${source}`, { signal, timeoutMs: 30000 })));
+export async function readDeploymentSummary(setup, send, signal, browserColony = false) {
+  const reads = sources.map(source => send(
+    `/api/guide/${encodeURIComponent(setup.id)}/${source}`, { signal, timeoutMs: 30000 }));
+  if (browserColony) reads.push(colonyFetch(setup.id, { signal }));
+  const results = await Promise.allSettled(reads);
   const auth = results.find(result => result.status === 'rejected' && isSignInRequired(result.reason));
   if (auth) throw auth.reason;
   return results.flatMap((result, index) => {
+    if (index === sources.length) {
+      const rows = result.value?.deployments;
+      const seen = new Set();
+      if (!Array.isArray(rows) || !rows.every(row => {
+        if (!Number.isSafeInteger(row?.version) || row.version <= 0 ||
+            typeof row.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(row.sha256)) return false;
+        const key = `${row.version}-${row.sha256}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })) return [{ kind: 'colony', label: 'Local colonies', unknown: true, receiptKnown: false,
+        status: result.reason?.status === 403 ? result.reason.message : 'Status unknown' }];
+      return rows.map(({ version, sha256 }) => ({ kind: `colony-${version}-${sha256}`, colony: { version, sha256 },
+        label: `Local colony · Revision ${version}`, destination: `Team SHA-256 ${sha256}`, receiptKnown: true,
+        status: 'Open to check the current status on this computer' }));
+    }
     const unknown = () => [{ kind: sources[index], label: labels[index], status: 'Status unknown',
       destination: 'No destination could be verified', unknown: true, receiptKnown: false }];
     if (result.status !== 'fulfilled') {
@@ -63,12 +82,12 @@ export async function readDeploymentSummary(setup, send, signal) {
 }
 
 // Bound receipt reads across setups and retire queued work when the view closes.
-export async function readDeploymentSummaries(setups, send, signal, publish) {
+export async function readDeploymentSummaries(setups, send, signal, publish, browserColony = false) {
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(3, setups.length) }, async () => {
     while (!signal.aborted && next < setups.length) {
       const setup = setups[next++];
-      const entries = await readDeploymentSummary(setup, send, signal);
+      const entries = await readDeploymentSummary(setup, send, signal, browserColony);
       if (!signal.aborted) publish(setup, entries);
     }
   }));

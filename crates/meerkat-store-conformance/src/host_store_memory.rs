@@ -40,7 +40,7 @@ use async_trait::async_trait;
 use meerkat_core::host_store::{
     AcquireMode, CommitBatch, CommitId, FenceGrant, FenceTiming, FenceToken, HeadPage, HostStore,
     HostStoreError, Row, RowIndex, ScopeHead, ScopeKind, ScopeName, ScopeRef, ScopeUpdate,
-    ScopeVersion, VersionedHead,
+    ScopeVersion, SessionDocumentLayout, VersionedHead,
 };
 
 /// One visible scope.
@@ -174,6 +174,8 @@ pub struct InMemoryHostStore {
     timing: FenceTiming,
     clock: StoreClock,
     realm: Mutex<Realm>,
+    /// What the store declares for Core's session documents.
+    session_documents: SessionDocumentLayout,
 }
 
 impl InMemoryHostStore {
@@ -203,7 +205,17 @@ impl InMemoryHostStore {
             timing,
             clock: StoreClock(Some(Arc::new(now))),
             realm: Mutex::default(),
+            session_documents: SessionDocumentLayout::default(),
         }
+    }
+
+    /// This store, declaring `layout` for Core's session documents
+    /// ([`HostStore::session_document_layout`]). A new store declares the
+    /// whole form, as a store that does not override the method does.
+    #[must_use]
+    pub fn with_session_document_layout(mut self, layout: SessionDocumentLayout) -> Self {
+        self.session_documents = layout;
+        self
     }
 
     /// Answer every head and row read of every scope of `kind` with `fault`
@@ -468,6 +480,10 @@ impl HostStore for InMemoryHostStore {
 
     fn fence_timing(&self) -> FenceTiming {
         self.timing
+    }
+
+    fn session_document_layout(&self) -> SessionDocumentLayout {
+        self.session_documents
     }
 
     async fn load_head(&self, scope: &ScopeRef) -> Result<Option<VersionedHead>, HostStoreError> {

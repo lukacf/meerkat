@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use meerkat_core::host_store::{
     CommitBatch, FenceGrant, HeadPage, HostStoreError, Row, RowIndex, ScopeConflict, ScopeKind,
-    ScopeName, ScopeRef, ScopeVersion, VersionedHead,
+    ScopeName, ScopeRef, ScopeVersion, SessionDocumentLayout, VersionedHead,
 };
 use meerkat_core::types::{ContentInput, SessionId};
 use meerkat_runtime::LogicalRuntimeId;
@@ -135,6 +135,8 @@ struct TestHost {
     /// at load): their loads answer `Conflict` at that version, and a
     /// listing reports them per scope.
     conflicted: StdMutex<Vec<String>>,
+    /// Whether this process's store declares segmented session documents.
+    segmented_documents: AtomicBool,
 }
 
 /// Whether `rows` carry `text`.
@@ -177,7 +179,14 @@ impl TestHost {
             slow_session_creation: StdMutex::new(Duration::ZERO),
             slow_writer: tokio::sync::Mutex::new(()),
             conflicted: StdMutex::new(Vec::new()),
+            segmented_documents: AtomicBool::new(false),
         }
+    }
+
+    /// From this process's open on, its store declares the layout a test
+    /// names for session documents: segmented, or whole again.
+    fn declare_segmented_documents(&self, segmented: bool) {
+        self.segmented_documents.store(segmented, Ordering::SeqCst);
     }
 
     /// The scopes whose names start with `prefix` are reported conflicted
@@ -281,6 +290,14 @@ impl HostStore for TestHost {
 
     fn fence_timing(&self) -> FenceTiming {
         self.store.fence_timing()
+    }
+
+    fn session_document_layout(&self) -> SessionDocumentLayout {
+        if self.segmented_documents.load(Ordering::SeqCst) {
+            SessionDocumentLayout::Segmented
+        } else {
+            SessionDocumentLayout::Whole
+        }
     }
 
     async fn load_head(&self, scope: &ScopeRef) -> Result<Option<VersionedHead>, HostStoreError> {
@@ -1826,6 +1843,92 @@ async fn settling_detached_writes_lands_the_cursor_writes_in_flight() {
     );
 }
 
+/// A host that atomically replaces documents must observe the same v3
+/// state as a SQLite ledger, even if a stale owner tries to publish next.
+#[tokio::test]
+async fn approval_documents_survive_a_stale_writer_and_a_host_failover() {
+    use crate::gating_persistence::{GATING_STATE_DOCUMENT, GatingStatePersistence};
+    use crate::runtime::{GatingEvaluateRequest, GatingRiskTier, GatingWithdrawRequest};
+    let runtime = || {
+        crate::start_meta_runtime(
+            crate::MetaConfig {
+                modules: vec![],
+                discovery: crate::DiscoverySpec {
+                    namespace: "host-approval".into(),
+                    modules: vec![],
+                },
+                pre_spawn: vec![],
+            },
+            vec![],
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap()
+    };
+    let request = || GatingEvaluateRequest {
+        action: "Publish report".into(),
+        actor_id: "worker".into(),
+        risk_tier: GatingRiskTier::R3,
+        rationale: Some("review".into()),
+        requested_approver: Some("owner".into()),
+        approval_recipient: None,
+        approval_channel: None,
+        approval_timeout_ms: Some(600_000),
+        entity: None,
+        topic: None,
+    };
+    let fixture = Fixture::new();
+    let expected = {
+        let provider = fixture.open(&fixture.process()).await.unwrap();
+        let db: Arc<dyn PersistentMetadataStore> =
+            Arc::new(SpiMetadataStore::new(provider.realm.documents().clone()));
+        let mut live = runtime();
+        let writer = GatingStatePersistence::restore(&db, &mut live)
+            .await
+            .unwrap();
+        let first = live.evaluate_gating_action(request()).pending_id.unwrap();
+        let owner = Arc::new(tokio::sync::Mutex::new(live));
+        assert!(writer.persist(&owner).await);
+        let mut old = runtime();
+        let competing = GatingStatePersistence::restore(&db, &mut old)
+            .await
+            .unwrap();
+        assert_eq!(old.list_gating_pending()[0].pending_id, first);
+        {
+            let mut gate = owner.lock().await;
+            let _second = gate.evaluate_gating_action(request()).pending_id.unwrap();
+            gate.withdraw_gating_action(GatingWithdrawRequest {
+                pending_id: first,
+                reason: None,
+            })
+            .unwrap();
+        }
+        assert!(writer.persist(&owner).await);
+        let _third = old.evaluate_gating_action(request()).pending_id.unwrap();
+        let stale = Arc::new(tokio::sync::Mutex::new(old));
+        assert!(!competing.persist(&stale).await);
+        assert!(stale.lock().await.gating_commit_revision().is_none());
+        let state = owner.lock().await.gating_state_snapshot();
+        assert_eq!(
+            db.realm_document(GATING_STATE_DOCUMENT)
+                .await
+                .unwrap()
+                .unwrap(),
+            serde_json::to_string(&state).unwrap()
+        );
+        state
+    };
+    fixture.lapse();
+    let provider = fixture.open(&fixture.process()).await.unwrap();
+    let db: Arc<dyn PersistentMetadataStore> =
+        Arc::new(SpiMetadataStore::new(provider.realm.documents().clone()));
+    let mut new = runtime();
+    let _writer = GatingStatePersistence::restore(&db, &mut new)
+        .await
+        .unwrap();
+    assert_eq!(new.list_gating_pending(), expected.pending);
+    assert_eq!(new.gating_state_snapshot().audit, expected.audit);
+}
+
 /// Realm documents (the console audit log's pages, a runtime's kept gating
 /// state) are documents of the host store realm: written, listed by prefix
 /// and removed, and read again after a failover.
@@ -1913,6 +2016,7 @@ async fn host_store_audit_log_keeps_its_age_bound() {
                         issuer: None,
                         subject: None,
                         assurance: None,
+                        mcp_token_id: None,
                         login_scope_digest: None,
                     },
                     "meta/mob_labels/set".to_string(),
@@ -3272,6 +3376,117 @@ async fn identity_tool_records_and_rotations_round_trip_through_the_realm_docume
     );
 }
 
+/// An identity's compaction floor record, as Meta keeps it in a host store
+/// realm's documents, round trips: the store says that it keeps the record
+/// across restarts, a later record replaces the earlier one, records are
+/// per mob, and another host reads the record from the realm. A cleared
+/// record is gone there, clearing an absent one is no error, and a mob's
+/// release removes its record.
+///
+/// RED before the host store kept the record: it answered that it keeps
+/// none, and another host read none.
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_floor_records_round_trip_through_the_realm_documents() {
+    use crate::runtime::{CompactionFloorRecord, MobRecordsRelease, RecordRetention};
+    let fixture = Fixture::new();
+    let mob_id = unique_mob_id("compaction-floor");
+    let other_mob = unique_mob_id("compaction-floor-other");
+    let session = SessionId::new();
+    let record = |mob: &str, floor: u64, operation: &str| {
+        CompactionFloorRecord::new(
+            mob,
+            ALICE,
+            std::num::NonZeroU64::new(floor).expect("a floor above zero"),
+            operation,
+            1_700_000_000_000,
+        )
+        .with_incarnation(Some("incarnation-1".to_string()))
+        .with_seat(Some(4), Some(session.clone()))
+        .with_asked_after(Some(17))
+    };
+    let kept = {
+        let provider = fixture.open(&fixture.process()).await.expect("open");
+        let store = SpiMetadataStore::new(provider.realm.documents().clone());
+        (
+            store
+                .set_compaction_floor_record(&record(&mob_id, 256, "operation-1"))
+                .await
+                .expect("record the floor"),
+            store
+                .set_compaction_floor_record(&record(&mob_id, 512, "operation-2"))
+                .await
+                .expect("record a later floor"),
+            store
+                .set_compaction_floor_record(&record(&other_mob, 256, "operation-3"))
+                .await
+                .expect("record another mob's floor"),
+        )
+    };
+
+    fixture.lapse();
+    let provider = fixture
+        .open(&fixture.process())
+        .await
+        .expect("another host opens the realm");
+    let store = SpiMetadataStore::new(provider.realm.documents().clone());
+    assert_eq!(
+        (
+            kept,
+            store
+                .compaction_floor_records(&mob_id)
+                .await
+                .expect("read the mob's records"),
+            store
+                .compaction_floor_records(&other_mob)
+                .await
+                .expect("read the other mob's records"),
+        ),
+        (
+            (
+                Some(RecordRetention::Durable),
+                Some(RecordRetention::Durable),
+                Some(RecordRetention::Durable),
+            ),
+            vec![record(&mob_id, 512, "operation-2")],
+            vec![record(&other_mob, 256, "operation-3")],
+        ),
+        "(how long each of three writes says its record is kept, the mob's records as another \
+         host reads them, the other mob's records)"
+    );
+    store
+        .clear_compaction_floor_record(&mob_id, ALICE)
+        .await
+        .expect("clear the record");
+    store
+        .clear_compaction_floor_record(&mob_id, ALICE)
+        .await
+        .expect("clearing an absent record is no error");
+    let released = store
+        .release_mob_records(&other_mob)
+        .await
+        .expect("release the other mob's records");
+    assert_eq!(
+        (
+            store
+                .compaction_floor_records(&mob_id)
+                .await
+                .expect("read the mob's records"),
+            store
+                .compaction_floor_records(&other_mob)
+                .await
+                .expect("read the other mob's records"),
+            released,
+        ),
+        (
+            Vec::new(),
+            Vec::new(),
+            MobRecordsRelease::Released { records: 1 },
+        ),
+        "(the mob's records after a clear, the other mob's records after its release, what the \
+         release says went)"
+    );
+}
+
 /// The lifecycle projection's cursor, a lifecycle effect intent and a
 /// lifecycle effect failure, as Meta keeps them in a host store realm's
 /// documents, round trip: another host reads them from the realm, lists the
@@ -3333,6 +3548,17 @@ async fn lifecycle_projection_records_round_trip_through_the_realm_documents() {
         "the harvest failed",
         1_700_000_000_003,
     );
+    let scope_failure = LifecycleEffectFailure::new(
+        mob_id.clone(),
+        "incarnation-1",
+        40,
+        ALICE,
+        3,
+        LifecycleEffectKind::SessionScopeDrop,
+        3,
+        "scope unavailable",
+        1_700_000_000_004,
+    );
     {
         let provider = fixture.open(&fixture.process()).await.expect("open");
         let store = SpiMetadataStore::new(provider.realm.documents().clone());
@@ -3363,6 +3589,10 @@ async fn lifecycle_projection_records_round_trip_through_the_realm_documents() {
             .record_lifecycle_effect_failure(&harvest_failure)
             .await
             .expect("record the harvest's failure");
+        store
+            .record_lifecycle_effect_failure(&scope_failure)
+            .await
+            .expect("record scope failure");
     }
 
     fixture.lapse();
@@ -3424,8 +3654,8 @@ async fn lifecycle_projection_records_round_trip_through_the_realm_documents() {
             .lifecycle_effect_failures(&mob_id, 0, usize::MAX)
             .await
             .expect("list the failures"),
-        vec![failure.clone(), harvest_failure],
-        "the listing holds the harvest's failure beside the exit interview's"
+        vec![failure.clone(), harvest_failure, scope_failure.clone()],
+        "all three obligations survived a host change"
     );
     store
         .clear_lifecycle_effect_failure(&mob_id, 3, LifecycleEffectKind::CompactionHarvest, ALICE)
@@ -3436,7 +3666,7 @@ async fn lifecycle_projection_records_round_trip_through_the_realm_documents() {
             .lifecycle_effect_failures(&mob_id, 0, usize::MAX)
             .await
             .expect("list the failures"),
-        vec![failure],
+        vec![failure, scope_failure],
         "clearing the harvest's failure keeps the others"
     );
     assert_eq!(
@@ -3519,8 +3749,8 @@ async fn a_failover_build_never_reads_the_held_completion_marks_the_realm_keeps(
 /// A host store realm refuses every setting that would keep part of its
 /// authority elsewhere, typed, before anything runs: the state directory
 /// seams, a mob storage, the continuity pair, mob announcements, the
-/// persistent memory stack without a provider memory, and the topology
-/// control plane.
+/// persistent memory stack without a provider memory, the topology control
+/// plane, and a supplied mob spec of either composition authority.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_store_realm_refuses_settings_that_keep_its_authority_elsewhere() {
     let scratch = tempfile::tempdir().expect("scratch");
@@ -3595,6 +3825,35 @@ async fn a_host_store_realm_refuses_settings_that_keep_its_authority_elsewhere()
         refused.contains("topology_control() with mode Editable"),
         "{refused}"
     );
+
+    // A supplied mob spec owns its mob storage and its session services.
+    // Only a launch that supplies one can be a candidate, so a candidate
+    // launch never reaches the stores of a host store realm.
+    for (case, authority) in [
+        (
+            "candidate-spec",
+            crate::mob_composition_manifest::CompositionAuthority::NonAuthoritative,
+        ),
+        (
+            "authoritative-spec",
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+        ),
+    ] {
+        let supplied = crate::mob_handle_runtime::MobBootstrapSpec::ephemeral(
+            definition(&unique_mob_id(case)),
+            meerkat_mob::MobStorage::in_memory(),
+            scratch.path().join(format!("{case}-store")),
+            4,
+            None,
+        )
+        .expect("a supplied mob spec")
+        .with_composition_authority(authority);
+        let refused = refused_configuration(fresh(case).await.mob_spec(supplied)).await;
+        assert!(
+            refused.contains("would put part of that elsewhere") && refused.contains("mob_spec()"),
+            "{case}: {refused}"
+        );
+    }
 }
 
 /// A build over a host store realm composes mob announcements, which keep
@@ -5045,6 +5304,95 @@ async fn an_import_outboxes_the_pending_compaction_intents_of_a_document() {
     assert_eq!(pending, vec![intent]);
 }
 
+/// A host that declared segmented session documents and withdraws the
+/// declaration saves them whole through the provider and the realm handle,
+/// and learns from them which sessions still hold segments. While the store
+/// declares the layout the listing answers and the save is refused. After
+/// the withdrawal and a restart the save names the session it saved, the
+/// listing is clear, and the session's committed document reads back.
+#[tokio::test]
+async fn a_host_saves_segmented_session_documents_whole_through_the_realm_handle() {
+    use std::fmt::Write as _;
+
+    let mut session = meerkat_core::Session::new();
+    for index in 0..4_u64 {
+        // Text no part of which repeats, so the document is several
+        // segments.
+        let mut state = (index + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut text = String::with_capacity(32 * 1024 + 16);
+        while text.len() < 32 * 1024 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            write!(text, "{state:016x}").expect("a string takes the text");
+        }
+        session.push(meerkat_core::types::Message::User(
+            meerkat_core::types::UserMessage::text(text),
+        ));
+    }
+    let document = Arc::new(session.to_persisted_bytes().expect("encode the session"));
+    let runtime_id = LogicalRuntimeId::for_session(session.id());
+
+    let fixture = Fixture::new();
+    let host = fixture.process();
+    host.declare_segmented_documents(true);
+    let provider = fixture.open(&host).await.expect("open");
+    provider
+        .realm
+        .runtime_store()
+        .commit_session_snapshot(
+            &runtime_id,
+            meerkat_runtime::store::SerializedSessionSnapshot {
+                session_snapshot: Arc::clone(&document),
+            },
+        )
+        .await
+        .expect("the document commits");
+    let listing = provider
+        .sessions_holding_segments()
+        .await
+        .expect("the listing answers");
+    assert_eq!(listing.segmented, vec![runtime_id.clone()]);
+    assert!(!listing.is_clear());
+    let refused = provider.save_session_documents_whole().await;
+    assert!(
+        refused.is_err(),
+        "the save is refused while the store declares segments: {refused:?}"
+    );
+    drop(provider);
+    fixture.lapse();
+
+    // The host withdraws the declaration and restarts.
+    let provider = fixture.open(&fixture.process()).await.expect("open again");
+    let report = provider
+        .realm
+        .save_session_documents_whole()
+        .await
+        .expect("the save answers");
+    assert_eq!(report.saved, vec![runtime_id.clone()]);
+    assert!(report.is_clear(), "{report:?}");
+    assert!(
+        provider
+            .realm
+            .sessions_holding_segments()
+            .await
+            .expect("the listing answers")
+            .is_clear(),
+        "no session holds segments"
+    );
+    let committed = provider
+        .realm
+        .runtime_store()
+        .load_committed_whole_blob_snapshot(&runtime_id)
+        .await
+        .expect("the document reads")
+        .expect("a committed document");
+    assert!(
+        committed.bytes() == document.as_slice(),
+        "the committed document reads back"
+    );
+}
+
 /// A provider's topology of a few hundred edges is reconciled at the first
 /// start after an import, and again at a restart onto an empty cache: every
 /// edge is wired once, none is missing, and the restart wires nothing again.
@@ -5642,4 +5990,187 @@ async fn readiness_stays_ready_and_names_the_poisoned_scope() {
         catalog.is_ok(),
         "the session catalog listing answers while a document scope is poisoned: {catalog:?}"
     );
+}
+
+// A scope is handed, when it is let go, to the call that queued for it, and
+// that call's task is woken where the scope was let go. Let go by a task on
+// a worker of a multi-thread runtime, the task is woken on that worker and
+// no other worker takes it. A write of a document lets its scope go through
+// the realm's hand-over record, which lets a scope with a call queued go on
+// a thread of the store's own. The rows ask the same of a read: a read of a
+// document that ends in a task which then holds its worker leaves the
+// document's scope to the read queued behind it, and a read made on another
+// thread is served. The control's task gives its worker up instead.
+mod a_document_read_lets_its_scope_go_as_a_write_does {
+    use meerkat_runtime::store::spi::ScopeId;
+
+    use super::*;
+    use crate::host_store_documents::META_DOCUMENT_FAMILY;
+
+    /// How long the read made on the thread outside may take.
+    const BOUND: Duration = Duration::from_secs(5);
+
+    /// The document the rows read.
+    const DOCUMENT: &str = "row/document";
+
+    /// How the row's task waits for the thread outside once its read ended.
+    #[derive(Clone, Copy)]
+    enum Wait {
+        /// In place, holding its worker: what a synchronous wait does.
+        InPlace,
+        /// Giving its worker up between looks: the control.
+        Yielding,
+    }
+
+    /// What the thread outside the row's runtime saw.
+    struct Outside {
+        /// Whether its read answered within [`BOUND`].
+        served: bool,
+        /// Whether a task it spawned on the row's runtime, right before its
+        /// read, ran within [`BOUND`]: the runtime had a worker to spare.
+        spare_worker_ran: bool,
+    }
+
+    fn read_row(wait: Wait) -> Outside {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("the row's runtime");
+        // The realm and its document, made on this thread: the row's task
+        // holds only the realm handle and the documents.
+        let fixture = Fixture::new();
+        let provider = runtime
+            .block_on(fixture.open(&fixture.process()))
+            .expect("open");
+        let realm = Arc::clone(provider.realm.realm());
+        let documents = provider.realm.documents().clone();
+        runtime
+            .block_on(documents.write(DOCUMENT, Some(b"document".to_vec())))
+            .expect("the document is written");
+        let row_runtime = runtime.handle().clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Outside>();
+        runtime.spawn(async move {
+            // A thread of no runtime of the row's. On the signal it spawns
+            // a task on the row's runtime, to see whether a worker is free,
+            // reads the document on a runtime of its own, and reports.
+            let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+            let (report_tx, report_rx) = std::sync::mpsc::channel::<Outside>();
+            std::thread::spawn({
+                let documents = documents.clone();
+                move || {
+                    let own = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("the outside thread's runtime");
+                    if go_rx.recv().is_err() {
+                        return;
+                    }
+                    let (ran_tx, ran_rx) = std::sync::mpsc::channel::<()>();
+                    row_runtime.spawn(async move {
+                        let _ = ran_tx.send(());
+                    });
+                    let served = own.block_on(async {
+                        matches!(
+                            tokio::time::timeout(BOUND, documents.read(DOCUMENT)).await,
+                            Ok(Ok(Some(_)))
+                        )
+                    });
+                    let spare_worker_ran = ran_rx.recv_timeout(BOUND).is_ok();
+                    let _ = report_tx.send(Outside {
+                        served,
+                        spare_worker_ran,
+                    });
+                }
+            });
+
+            // From a poll of its own, whatever the setup above did: a worker
+            // stops using its LIFO slot after a few tasks in a row from it,
+            // and a task that yields is polled next from the run queue.
+            tokio::task::yield_now().await;
+
+            // A call of the realm has the document's scope. This task's own
+            // read of the document queues for it.
+            let scope = ScopeId::new(META_DOCUMENT_FAMILY, DOCUMENT);
+            let held = realm.lock_scopes(std::slice::from_ref(&scope)).await;
+            let mut own_read = Box::pin(documents.read(DOCUMENT));
+            let queued = tokio::select! {
+                biased;
+                _ = &mut own_read => false,
+                () = std::future::ready(()) => true,
+            };
+            assert!(queued, "the own read answered while the scope was held");
+
+            // A read from another task of this runtime. It says that it
+            // started and, in the same poll, queues for the scope behind
+            // the own read: when this task runs again, it is queued.
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let _queued_behind = tokio::spawn({
+                let documents = documents.clone();
+                async move {
+                    let _ = started_tx.send(());
+                    documents.read(DOCUMENT).await.map(|_| ())
+                }
+            });
+            started_rx.await.expect("the queued read starts");
+
+            // The scope is let go where it is held, the own read has it and
+            // ends, and this task goes on to its wait without yielding in
+            // between.
+            drop(held);
+            let ended = tokio::select! {
+                biased;
+                read = &mut own_read => Some(read),
+                () = std::future::ready(()) => None,
+            };
+            let read = ended
+                .expect("the own read ends at once when the scope is free")
+                .expect("the own read answers");
+            assert!(read.is_some(), "the own read finds the document");
+            let _ = go_tx.send(());
+            let outside = match wait {
+                Wait::InPlace => report_rx
+                    .recv_timeout(BOUND * 3)
+                    .expect("the thread outside reports"),
+                Wait::Yielding => loop {
+                    match report_rx.try_recv() {
+                        Ok(outside) => break outside,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            panic!("the thread outside ended without a report")
+                        }
+                    }
+                },
+            };
+            let _ = done_tx.send(outside);
+        });
+        let outside = done_rx.recv_timeout(BOUND * 4);
+        runtime.shutdown_background();
+        drop(provider);
+        outside.expect("the row's task reports")
+    }
+
+    fn assert_served(outside: &Outside) {
+        assert!(
+            outside.spare_worker_ran,
+            "the row's runtime had no worker to spare: the row shows nothing"
+        );
+        assert!(
+            outside.served,
+            "a read of the document made on another thread was not served within {BOUND:?} while \
+             the worker whose task ended a read of it waited; the runtime's other worker was idle"
+        );
+    }
+
+    #[test]
+    fn a_read_ended_by_a_task_that_then_waits_leaves_the_scope_to_a_read_on_another_thread() {
+        assert_served(&read_row(Wait::InPlace));
+    }
+
+    #[test]
+    fn a_read_ended_by_a_task_that_then_yields_leaves_the_scope_to_a_read_on_another_thread() {
+        assert_served(&read_row(Wait::Yielding));
+    }
 }

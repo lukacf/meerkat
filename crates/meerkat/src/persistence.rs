@@ -509,8 +509,18 @@ impl PersistenceBundle {
     /// realm's service records the realm's opened agent as the agent whose
     /// mandate commissions each schedule it creates or redefines
     /// ([`meerkat_schedule::ScheduleService::new_commissioned`]); every other
-    /// realm's records none.
+    /// realm's records none. The service stands in this bundle's realm
+    /// ([`meerkat_schedule::ScheduleService::stand_in_realm`]): the realm of
+    /// the manifest it was opened with, which is the realm a session this
+    /// host builds stands in when nothing names another.
     pub fn schedule_service(&self) -> meerkat_schedule::ScheduleService {
+        let service = self.schedule_service_of_the_store();
+        #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+        service.stand_in_realm(self.manifest().map(|manifest| manifest.realm.clone()));
+        service
+    }
+
+    fn schedule_service_of_the_store(&self) -> meerkat_schedule::ScheduleService {
         #[cfg(all(
             feature = "session-store",
             feature = "local-authorization",
@@ -1182,6 +1192,7 @@ pub fn bridge_pre_0_8_10_realm_storage_in(
     if let Some(path) = inventory.symlinks.first() {
         return Err(PersistenceError::PreV0810BridgeSymlink { path: path.clone() });
     }
+    inventory.require_complete()?;
     let expected_admission = meerkat_sqlite::fence_lock_path(
         &meerkat_store::migrate::realm_write_admission_target(&paths.root),
     );

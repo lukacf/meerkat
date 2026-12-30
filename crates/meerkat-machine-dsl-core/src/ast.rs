@@ -190,13 +190,13 @@ impl TransitionDef {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum TriggerKindDef {
     Input,
     Signal,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct TriggerDef {
     pub kind: TriggerKindDef,
     pub variant: Ident,
@@ -211,7 +211,7 @@ pub struct GuardDef {
     pub expr: ExprDef,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectEmitDef {
     pub variant: Ident,
     pub fields: Vec<(Ident, ExprDef)>,
@@ -221,7 +221,7 @@ pub struct EffectEmitDef {
 // Expressions
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExprDef {
     // Literals
     Bool(bool),
@@ -359,7 +359,7 @@ pub enum ExprDef {
 // Updates
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)] // variants used by generated code, not all exercised in tests yet
 pub enum UpdateDef {
     Assign {

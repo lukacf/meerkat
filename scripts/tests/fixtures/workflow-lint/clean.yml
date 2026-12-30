@@ -5,7 +5,9 @@
 # and of the fixture reusable workflow, a pull request event GitHub does
 # start workflows for), and the lint must pass it. The blocked event's name
 # outside `on:` (this comment's pull_request_target, the step's condition)
-# is no finding. scripts/test-workflow-lint.sh runs the lint command on it.
+# is no finding, and neither is a line of a script that looks like a step
+# with an action the tree does not hold.
+# scripts/test-workflow-lint.sh runs the lint command on it.
 name: Clean
 on:
   pull_request:
@@ -30,6 +32,12 @@ jobs:
         env:
           JAVA_TOOL_OPTIONS: -Djava.io.tmpdir=${{ runner.temp }}
         run: echo "${JAVA_TOOL_OPTIONS}"
+      - name: Print a step
+        run: |
+          cat <<'YAML'
+          - uses: ./scripts/tests/fixtures/workflow-lint/support/no-such-action
+          - {uses: ./.release-tooling/scripts/tests/fixtures/workflow-lint/support/no-such-action}
+          YAML
   call:
     needs: build
     uses: ./scripts/tests/fixtures/workflow-lint/support/reusable-workflow.yml

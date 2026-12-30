@@ -1,6 +1,7 @@
 import {
   applyConsoleDockPreset,
   buildConsoleDockViewState,
+  closeConsoleDockPanel,
   collectConsoleDockPanelIds,
   consoleDockSplitDirectionAxis,
   consoleDockSplitDirectionPrecedes,
@@ -16,6 +17,7 @@ import {
   updateConsoleDockSplitRatio,
   type ConsoleDockTarget,
   type ConsoleDockNode,
+  type ConsoleDockState,
   type ConsoleDockPanelState,
 } from "./dock";
 
@@ -59,6 +61,23 @@ describe("dock helpers", () => {
     });
 
     expect(removeConsoleDockPanelNode({ kind: "panel", panelId: "solo" }, "solo")).toBeNull();
+  });
+
+  test("closing a nested pane keeps focus beside it and leaves other workspaces alone", () => {
+    const state: ConsoleDockState = {
+      activeTabId: "work", focusedPanelId: "bottom",
+      tabs: [
+        { id: "work", presetId: "two_columns", layout },
+        { id: "other", presetId: "single", layout: { kind: "panel", panelId: "outside" } },
+      ],
+      panels: ["left", "top", "bottom", "outside"].map(id => ({ id, target: null, mode: "console" })),
+    };
+    expect(closeConsoleDockPanel(state, "bottom").focusedPanelId).toBe("top");
+    expect(closeConsoleDockPanel({ ...state, focusedPanelId: "top" }, "top").focusedPanelId).toBe("bottom");
+    expect(closeConsoleDockPanel(state, "top").focusedPanelId).toBe("bottom");
+    const untouched = closeConsoleDockPanel(state, "outside");
+    expect(untouched.panels.map(panel => panel.id)).toEqual(["left", "top", "bottom", "outside"]);
+    expect(untouched.focusedPanelId).toBe("bottom");
   });
 
   test("updates split ratios and clamps them to a safe range", () => {

@@ -2938,9 +2938,12 @@ fn entry_of_hosted_mob(
 ) -> MobEntry {
     let mob_runtime = host.launch_mob.of_hosted_mob(handle);
     let handle = mob_runtime.handle();
-    let console_log = super::mob_console_log::EntryConsoleEvents::of(
-        host.console_events.of_mob(Some(mob_runtime.mob_id())),
-    );
+    // The mob's own console events, as the host's stores name them now: the
+    // entry holds them, and the reader of the mob's journal writes the
+    // records of its members' kickoffs into them.
+    let console_events_of_the_mob = host.console_events.of_mob(Some(mob_runtime.mob_id()));
+    let console_log =
+        super::mob_console_log::EntryConsoleEvents::of(console_events_of_the_mob.clone());
     let mob_events = MobEventsStore::new().with_metadata_table(Arc::clone(&host.metadata_table));
     let identity_plane = mob_runtime.identity_plane().clone();
     let identity_binding_wake = tokio::sync::watch::channel(0_u64).0;
@@ -2962,6 +2965,7 @@ fn entry_of_hosted_mob(
         mob_runtime.private_owners().clone(),
         mob_runtime.speaks_for_composition(),
         mob_runtime.work_order_host_slot(),
+        console_events_of_the_mob,
     );
     let actor_loop_health = crate::actor_loop_health::ActorLoopHealth::shared();
     let actor_loop_probe_task = UnifiedRuntime::spawn_actor_loop_probe(

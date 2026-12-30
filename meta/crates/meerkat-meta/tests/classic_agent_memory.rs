@@ -1135,6 +1135,98 @@ async fn builder_full_memory_stack_installs_engines_and_panel() {
     assert!(err.contains("requires persistent_state"), "{err}");
 }
 
+/// A host gives each memory stage its deployment guidance through the
+/// public doors. The options are made with their setters, since their
+/// types take no literal outside the crate; they reach the engines of a
+/// stack assembled with `attach_memory_engines_with_options`, each stage
+/// its own; and the runtime builder takes them beside the write limit. A
+/// text over the bound is refused where the guidance is made, with the
+/// bound named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_gives_the_memory_stages_their_guidance_through_the_public_doors() {
+    use meerkat_meta::memory::events::{MemoryEventSink, MemoryTimelineEvent};
+    use meerkat_meta::memory::{MAX_STAGE_GUIDANCE_BYTES, StageGuidanceError, StewardWriteScopes};
+    use meerkat_meta::memory_wiring::{
+        MemoryEnginesConfig, MemoryEnginesOptions, MemoryStackSeams,
+        attach_memory_engines_with_options,
+    };
+    use meerkat_meta::{DistillerOptions, StageGuidance, StewardOptions};
+
+    struct NoEvents;
+    impl MemoryEventSink for NoEvents {
+        fn emit(&self, _event: MemoryTimelineEvent) {}
+    }
+
+    assert_eq!(
+        StageGuidance::new(&"x".repeat(MAX_STAGE_GUIDANCE_BYTES + 1)),
+        Err(StageGuidanceError::TooLarge {
+            bytes: MAX_STAGE_GUIDANCE_BYTES + 1,
+            max_bytes: MAX_STAGE_GUIDANCE_BYTES,
+        })
+    );
+    let for_distiller =
+        StageGuidance::new("Delivery dates belong in the order system.").expect("guidance");
+    let for_steward =
+        StageGuidance::new("Keep supplier contacts; drop meeting notes.").expect("guidance");
+    let options = MemoryEnginesOptions::default()
+        .with_distiller(DistillerOptions::default().with_guidance(for_distiller.clone()))
+        .with_steward(StewardOptions::default().with_guidance(for_steward.clone()));
+    assert_eq!(options.distiller.guidance.as_ref(), Some(&for_distiller));
+    assert_eq!(options.steward.guidance.as_ref(), Some(&for_steward));
+
+    let dir = tempfile::tempdir().expect("state dir");
+    let engines = MemoryEnginesConfig {
+        distiller: meerkat_meta::memory::distiller::DistillerConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        steward: meerkat_meta::memory::steward::StewardConfig {
+            enabled: true,
+            ..Default::default()
+        },
+    };
+    let state = dir.path().join("stack");
+    let provider: Arc<dyn AgentMemoryProvider> =
+        Arc::new(SqliteAgentMemoryStore::open(state.join("agent-memory")).expect("memory store"));
+    let stack = attach_memory_engines_with_options(
+        provider,
+        &AgentMemoryConfig::default(),
+        &engines,
+        MemoryStackSeams {
+            persistent_state: Some(state),
+            transcript_store: Some(Arc::new(meerkat::MemoryStore::new())),
+            event_sink: Some(Arc::new(NoEvents)),
+            ..Default::default()
+        },
+        None,
+        StewardWriteScopes::All,
+        options.clone(),
+    )
+    .expect("the stack assembles");
+    assert_eq!(
+        stack
+            .distiller
+            .as_ref()
+            .and_then(|engine| engine.guidance()),
+        Some(&for_distiller)
+    );
+    assert_eq!(
+        stack.steward.as_ref().and_then(|engine| engine.guidance()),
+        Some(&for_steward)
+    );
+
+    let runtime = UnifiedRuntime::builder()
+        .definition(test_definition())
+        .persistent_state(dir.path().join("state"))
+        .persistent_agent_memory_stack(AgentMemoryConfig::default(), engines)
+        .steward_write_scopes(StewardWriteScopes::Identity)
+        .memory_engines_options(options)
+        .build()
+        .await
+        .expect("build with the engines' options");
+    runtime.shutdown().await;
+}
+
 /// Every file named `name` under `root`.
 fn files_named(root: &std::path::Path, name: &str, found: &mut Vec<std::path::PathBuf>) {
     let Ok(entries) = std::fs::read_dir(root) else {

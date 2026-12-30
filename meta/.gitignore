@@ -5,6 +5,7 @@
 .rct/
 .rkat/
 .release-hook-done
+.release-hook-moved-pins
 /.rct-legacy/
 /.rct-legacy-*/
 docs/rct/traceability.legacy-*.md

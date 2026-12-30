@@ -69,10 +69,15 @@ afterEach(async () => {
 });
 
 describe("question sets in the Console", () => {
+  // Scope accessible name lookups to the attention section while the two
+  // counts settle. Walking the entire dock slows each retry on busy CI.
+  const attentionButton = async (name: string | RegExp) =>
+    within(await screen.findByTestId("approval-attention")).findByRole("button", { name });
+
   it("counts an open question set in Needs you and on the Approvals view, and opens the inbox on its card", async () => {
     const { fake } = gateway(person);
     render(<ConsoleApp baseUrl="" transport={fake} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Needs you, 0 pending approvals, 1 question set" }));
+    fireEvent.click(await attentionButton("Needs you, 0 pending approvals, 1 question set"));
     const card = await screen.findByTestId(`question-set:${PENDING_ID}`);
     expect(within(card).getByText("Release plan")).toBeVisible();
     expect(screen.getByTestId("question-set-list").contains(card)).toBe(true);
@@ -81,7 +86,7 @@ describe("question sets in the Console", () => {
   });
 
   const openInbox = async () => {
-    fireEvent.click(await screen.findByRole("button", { name: /^Needs you/ }));
+    fireEvent.click(await attentionButton(/^Needs you/));
     return screen.findByTestId(`question-set:${PENDING_ID}`);
   };
   /** The words and ids of the set: none may be left on the page once the
@@ -145,12 +150,53 @@ describe("question sets in the Console", () => {
     for (const word of SET_WORDS) expect(document.body.innerHTML.includes(word)).toBe(false);
   });
 
+  it("marks the question a refused reply was at fault in, keeps the card and what was picked, and sends the corrected reply on the same request", async () => {
+    const { fake, decided, list } = gateway(person, (params) => {
+      const [first] = params.answers as Array<{ answer: { choice_id?: string } }>;
+      // The gateway takes no `c-eu` for this question: the reply is at fault
+      // in that one answer, the set stays open, and nothing is decided.
+      if (first.answer.choice_id === "c-eu") {
+        throw rpcRefusal(-32602, "the question `q-region` has no choice `c-eu`", {
+          kind: "decision_field_invalid", field: { name: "answer", question_id: "q-region" }, reason: "unknown_choice",
+        });
+      }
+      list([]);
+      return { pending_id: params.pending_id, kind: "question_set", outcome: "answered", decided_at_ms: Date.now() };
+    });
+    render(<ConsoleApp baseUrl="" transport={fake} />);
+    const card = await openInbox();
+    await waitFor(() => expect((within(card).getByRole("radio", { name: "Europe" }) as HTMLInputElement).disabled).toBe(false));
+    fireEvent.click(within(card).getByRole("radio", { name: "Europe" }));
+    fireEvent.click(within(card).getByRole("button", { name: "Send answers" }));
+    await waitFor(() => expect(screen.getByTestId(`question-set:${PENDING_ID}`).dataset.state).toBe("refused"));
+    const refused = screen.getByTestId(`question-set:${PENDING_ID}`);
+    expect(within(refused).getByTestId(`question-set-sentence:${PENDING_ID}`).textContent)
+      .toBe("Part of this reply was not accepted, so nothing was sent. Correct it, then send again.");
+    expect(within(refused).getByTestId(`question-refused:${PENDING_ID}:q-region`).textContent)
+      .toBe("This choice is not one of the question's choices. Pick one of them, then send again.");
+    // What the person picked is still picked, and the set still needs them.
+    expect((within(refused).getByRole("radio", { name: "Europe" }) as HTMLInputElement).checked).toBe(true);
+    await waitFor(() => expect(screen.getByTestId("nav-badge:gating").textContent).toBe("1"));
+    // The correction, on the same card.
+    await waitFor(() => expect((within(refused).getByRole("radio", { name: "United States" }) as HTMLInputElement).disabled).toBe(false));
+    fireEvent.click(within(refused).getByRole("radio", { name: "United States" }));
+    expect(within(refused).queryByTestId(`question-refused:${PENDING_ID}:q-region`) === null).toBe(true);
+    fireEvent.click(within(refused).getByRole("button", { name: "Send answers" }));
+    await waitFor(() => expect(screen.getByTestId(`question-set:${PENDING_ID}`).dataset.state).toBe("answered"));
+    // Two requests for the one set, on the one digest.
+    expect(decided.map((params) => [params.pending_id, params.decision, params.presented_digest, params.answers])).toEqual([
+      [PENDING_ID, "approve", DIGEST, [{ question_id: "q-region", answer: { kind: "choice", choice_id: "c-eu" } }]],
+      [PENDING_ID, "approve", DIGEST, [{ question_id: "q-region", answer: { kind: "choice", choice_id: "c-us" } }]],
+    ]);
+    await waitFor(() => expect(screen.queryByTestId("nav-badge:gating") === null).toBe(true));
+  });
+
   it("says in Needs you and in the inbox that the questions could not be read, and reads them when asked to", async () => {
     const { fake, list } = gateway(person);
     list(new Error("gateway timeout"));
     render(<ConsoleApp baseUrl="" transport={fake} />);
     // The approvals were read (none waits): that count stays, and the words say what was not read.
-    const needsYou = await screen.findByRole("button", { name: "Needs you, 0 pending approvals, Questions unavailable" });
+    const needsYou = await attentionButton("Needs you, 0 pending approvals, Questions unavailable");
     expect(screen.getByTestId("approval-attention").querySelector(".cc-approval-attention__count")?.textContent).toBe("0");
     fireEvent.click(needsYou);
     const notice = await screen.findByTestId("question-set-unavailable");
@@ -158,7 +204,7 @@ describe("question sets in the Console", () => {
     list([questionSet()]);
     fireEvent.click(within(notice).getByRole("button", { name: "Try again" }));
     expect(await screen.findByTestId(`question-set:${PENDING_ID}`)).toBeTruthy();
-    expect(await screen.findByRole("button", { name: "Needs you, 0 pending approvals, 1 question set" })).toBeTruthy();
+    expect(await attentionButton("Needs you, 0 pending approvals, 1 question set")).toBeTruthy();
   });
 
   it("shows a caller who is not a signed-in person the question and what to do, and sends nothing", async () => {
@@ -173,11 +219,11 @@ describe("question sets in the Console", () => {
   });
 });
 
-// An answered set in the asking agent's chat: the chat's active area (below
-// the newest turn) holds what still needs the person, and what was answered
-// stays with the turn it was answered after.
-describe("an answered question set in the agent's chat", () => {
+// The chat's active area holds only what still needs the person.
+describe("questions and alerts in the agent's chat", () => {
   const other = "identity:release-reviewer";
+  const alertId = `decision:${"c".repeat(64)}`;
+  const alertText = "The release needs a scope decider.\nWork can continue.";
   const row = (id: string, label: string) => ({
     identity: id, member_id: id, agent_id: id, label, kind: "member", state: "running", addressable: true,
     affordances: { can_send_message: true }, model_capabilities: { image_input: false },
@@ -189,9 +235,10 @@ describe("an answered question set in the agent's chat", () => {
   /** A gateway with two agents, one earlier turn of the asking agent, one
    * open set of it, and a stream the row writes a later turn to. Its clock
    * (the turns' times and the decision's) is `aheadMs` ahead of the page's. */
-  function chatGateway(aheadMs = 0, moreSets: readonly unknown[] = []) {
+  function chatGateway(aheadMs = 0, moreSets: readonly unknown[] = [], withAlert = false) {
     const clock = () => Date.now() + aheadMs;
     let sets: unknown[] = [questionSet(), ...moreSets];
+    let alerts = withAlert ? [{ pending_id: alertId, origin: { identity }, text: alertText, subject_digest: DIGEST }] : [];
     const decided: Array<Record<string, unknown>> = [];
     const decidedAt: number[] = [];
     const frames: Array<Record<string, unknown>> = [...turn("turn-1", clock() - 600_000, "Plan the release.", "One thing first: which region?")];
@@ -204,7 +251,7 @@ describe("an answered question set in the agent's chat", () => {
         activity_feed: { filter_presets: [], active_preset_id: "all" },
       }) as never,
       loadModules: async () => ({ modules: [] }) as never,
-      capabilities: async () => ({ version: "test", methods: ["meta/console/send", "meta/console/timeline", "meta/gating/pending", "meta/gating/decide", "meta/gating/audit", "meta/gating/questions"] }) as never,
+      capabilities: async () => ({ version: "test", methods: ["meta/console/send", "meta/console/timeline", "meta/gating/pending", "meta/gating/decide", "meta/gating/audit", "meta/gating/questions", "meta/gating/alerts"] }) as never,
       whoami: async () => person,
       queryTimeline: async (input) => ({
         frames: frames.filter((frame) => !input.identity || frame.identity === input.identity) as never,
@@ -219,11 +266,16 @@ describe("an answered question set in the agent's chat", () => {
         if (input.command === "listGatingPending") return { command: input.command, accepted: true, result: { pending: [] } } as never;
         if (input.command === "listGatingAudit") return { command: input.command, accepted: true, result: { entries: [] } } as never;
         if (input.command === "listQuestionSets") return { command: input.command, accepted: true, result: { question_sets: sets } } as never;
+        if (input.command === "listAlerts") return { command: input.command, accepted: true, result: { alerts } } as never;
         if (input.command === "decideGating") {
           const params = { ...(input.params as Record<string, unknown>) };
           decided.push(params);
-          sets = [];
           decidedAt.push(clock());
+          if (params.pending_id === alertId) {
+            alerts = [];
+            return { command: input.command, accepted: true, result: { pending_id: alertId, kind: "alert", outcome: "acknowledged", decided_at_ms: decidedAt.at(-1) } } as never;
+          }
+          sets = [];
           return { command: input.command, accepted: true, result: { pending_id: params.pending_id, kind: "question_set", outcome: "answered", decided_at_ms: decidedAt[decidedAt.length - 1] } } as never;
         }
         return { command: input.command, accepted: true, result: {} } as never;
@@ -236,6 +288,11 @@ describe("an answered question set in the agent's chat", () => {
     };
     return {
       fake, decided, clock,
+      tool(name: string, timestampMs: number) {
+        const frame = { id: name, event: "tool_call_requested", identity, interactionId: "turn-1", timestampMs, data: { id: name, name, args: {} } };
+        frames.push(frame);
+        for (const listener of listeners) listener(frame as never);
+      },
       /** The gateway no longer lists this set (it was resolved elsewhere). */
       drop(pendingId: string) { sets = sets.filter((set) => (set as { pending_id: string }).pending_id !== pendingId); },
       /** The gateway's own time of each decision it answered. */
@@ -263,6 +320,39 @@ describe("an answered question set in the agent's chat", () => {
     await act(async () => { gatewayOf.later("turn-2", "Go on with Europe.", "Europe goes first."); });
     return screen.findByTestId(`chat-turn:${identity}:1`);
   };
+
+  it("leaves an acknowledged alert in place as tools and later turns arrive, without closing an open question", async () => {
+    const gatewayOf = chatGateway(600_000, [], true);
+    render(<ConsoleApp baseUrl="" transport={gatewayOf.fake} />);
+    const first = await chat();
+    const button = await screen.findByTestId(`alert-acknowledge:${alertId}`);
+    act(() => button.focus());
+    fireEvent.click(button);
+    await screen.findByText("Acknowledged");
+    await act(async () => { gatewayOf.tool("workgraph_list", gatewayOf.decidedAt[0]); });
+    const tool = await screen.findByText("workgraph_list");
+    const second = await laterTurn(gatewayOf);
+    expect(first.contains(screen.getByText("Acknowledged"))).toBe(true);
+    const receipt = screen.getByTestId(`alert-receipt:${alertId}`);
+    expect(receipt.compareDocumentPosition(tool) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(receipt.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(receipt.textContent).toContain(alertText);
+    expect(receipt.querySelector("button")).toBeNull();
+    expect(screen.queryByTestId(`alert:${alertId}`)).toBeNull();
+    expect(cards()).toHaveLength(1);
+    expect(second.compareDocumentPosition(cards()[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(gatewayOf.decided).toEqual([{ pending_id: alertId, decision: "approve", presented_digest: DIGEST }]);
+  });
+
+  it("leaves an answered question above tools that arrive without a new user turn", async () => {
+    const gatewayOf = chatGateway();
+    render(<ConsoleApp baseUrl="" transport={gatewayOf.fake} />);
+    sendAnswers(await answerInChat());
+    await waitFor(() => expect(receipts()).toHaveLength(1));
+    await act(async () => { gatewayOf.tool("workgraph_register_read", gatewayOf.decidedAt[0] + 1_000); });
+    const tool = await screen.findByText("workgraph_register_read");
+    expect(receipts()[0].compareDocumentPosition(tool) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
 
   it("sends a set's answers once", async () => {
     const gatewayOf = chatGateway();
@@ -453,7 +543,7 @@ describe("an answered question set in the agent's chat", () => {
     expect((await screen.findByTestId("question-set-notice")).textContent).toBe("This question is no longer listed here.");
     // The first set is answered with the focus in its card.
     const sendButton = within(card).getByRole("button", { name: "Send answers" });
-    sendButton.focus();
+    act(() => sendButton.focus());
     fireEvent.click(sendButton);
     await waitFor(() => expect(receipts().length).toBe(1));
     await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 30)); });

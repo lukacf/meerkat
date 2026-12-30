@@ -272,10 +272,7 @@ async fn run_migration(
         else {
             continue;
         };
-        if matches!(
-            binding.status,
-            WorkAttentionStatus::Stopped | WorkAttentionStatus::Superseded
-        ) {
+        if binding.status.is_terminal() {
             report.skipped_terminal += 1;
             continue;
         }
@@ -285,10 +282,7 @@ async fn run_migration(
             .get_view(None, None, binding.work_ref.item_id.clone())
             .await?
             .into_parts();
-        if matches!(
-            item.status,
-            WorkStatus::Completed | WorkStatus::Cancelled | WorkStatus::Failed
-        ) {
+        if meerkat::WorkGraphMachine::classify_terminality(&item)? {
             report.skipped_terminal += 1;
             continue;
         }

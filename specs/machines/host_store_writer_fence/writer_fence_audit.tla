@@ -37,9 +37,28 @@
 \*     granted.
 \*   AuditNoReacquireAfterFailedOpen: a realm whose open failed its listing
 \*     never acquires again.
-\*   AuditClassificationsMonotone (an action property): no quarantined key,
-\*     conflicted incarnation's record or poison is removed, and no record or
-\*     cause changes, before a reopen.
+\*   AuditClassificationsMonotone (an action property): no quarantined key or
+\*     conflicted incarnation's record is removed and no record changes,
+\*     before a reopen; a poison's cause never changes while the poison
+\*     stands, and a poison leaves only in a step that advances its scope's
+\*     generation by one. That such a step is a recovery of that scope,
+\*     asked for and admitted, is the next property's.
+\*   AuditRecoveryRule (an action property): a poison leaves only in a step
+\*     that asked to recover that very scope, while the writer is live, for
+\*     a cause a reload of the scope lifts, under a token above the one
+\*     recorded at the poison; and a request that meets all of that recovers
+\*     its scope.
+\*   AuditScopeGenerations (an action property): a scope's generation never
+\*     decreases, advances by exactly one in the step that recovers the
+\*     scope, and changes in no other step, a recovery of another scope
+\*     included.
+\*   AuditPoisonTokens (an action property): the token recorded with a
+\*     poison is the token the writer held in the step that recorded the
+\*     poison, and it stands unchanged while the poison stands.
+\*   AuditNoScopeQuarantinedAndPoisoned: no scope is quarantined and
+\*     poisoned, after a recovery too.
+\*   AuditRecoveryAnswered (the recovery part): in every state some arm
+\*     takes a request to recover each key.
 \*
 \* Reachability (the runner): seven scenarios of the fence part are checked
 \* as expected violations of their negations: a resume after a stop
@@ -52,9 +71,14 @@
 \* recorded early, waited out again, then a resume (WaitedOutAgainResumed).
 \* Three of the scopes part: a quarantine and a poison kept across a stop,
 \* a re-acquire and a resume (QuarantineKeptAcrossReacquire,
-\* PoisonKeptAcrossReacquire), and a re-acquire refused after a failed open
-\* listing (FailedOpenRefusesReacquire). One of the chunks part: a chunk's
-\* conflict that quarantines its owner's key too (ChunkOwnerQuarantined).
+\* PoisonKeptAcrossReacquire); a re-acquire refused after a failed open
+\* listing (FailedOpenRefusesReacquire). Three of the recovery part: a scope
+\* recovered once its writer acquired again (RecoveredAfterReacquire); a
+\* scope recovered, poisoned again and recovered again under the next
+\* acquire (RecoveredTwice); and a scope recovered and then quarantined,
+\* which keeps no poison (RecoveredThenQuarantined). One of the chunks part:
+\* a chunk's conflict that quarantines its owner's key too
+\* (ChunkOwnerQuarantined).
 \* With --mutants the runner seeds one defect
 \* at a time into a copy of the generated model and requires TLC to refuse
 \* each with the property it breaks.
@@ -67,14 +91,17 @@ EXTENDS model
 CONSTANTS AuditMaxSteps, AuditPart
 
 \* AuditPart "fence": a second writer and acquires the writer gave up on,
-\* no scope classification. AuditPart "scopes" and "chunks": scope
-\* classification and the open's listing, no second writer and no
-\* abandoned acquire; "scopes" reports two conflicted incarnations of one
-\* key, "chunks" a chunk's conflict under the chunk's own name and under
-\* its owner's key. The two report sets never meet in one key or name,
-\* so each part explores its own alone: together they multiplied the
-\* space about six times.
-AuditScopesParts == {"scopes", "chunks"}
+\* no scope classification. AuditPart "scopes", "chunks" and "recovery":
+\* scope classification, no second writer and no abandoned acquire. "scopes"
+\* reports two conflicted incarnations of one key and "chunks" a chunk's
+\* conflict under the chunk's own name and under its owner's key, both with
+\* an open whose listing may fail. "recovery" asks the writer fence to
+\* recover scopes: its open's listing passes at once, it reports one
+\* conflicted incarnation, and it poisons one of its two keys with a cause no
+\* reload lifts as well. The report sets never meet in one key or name and
+\* the requests need neither the failed listing nor the second incarnation,
+\* so each part explores its own alone: together they multiplied the space.
+AuditScopesParts == {"scopes", "chunks", "recovery"}
 
 \* The highest token any grant may answer, and the most acquires the writer
 \* may have given up on at once.
@@ -115,7 +142,8 @@ VARIABLES
     w_failed_open,         \* the open's listing failed
     w_refused_after_failed_open, \* a re-acquire was refused after it
     w_q_early,             \* a scope was quarantined before the first re-acquire grant
-    w_p_early              \* a scope was poisoned before the first re-acquire grant
+    w_p_early,             \* a scope was poisoned before the first re-acquire grant
+    w_asked                \* the scope this step asked to recover while the rule admitted it, else "none"
 
 storeVars == << st_high, st_holder, st_live >>
 otherVars == << other, other_alive, ever_other, foreign_unseen >>
@@ -128,7 +156,7 @@ auditVars == << st_high, st_holder, st_live, other, other_alive, ever_other,
                 stopped_since_proof, resumed_over_foreign, waited, waited_renewed_twice,
                 w_waited_again, w_waited_own, w_listing_failed, renew_open, commit_open,
                 open_listed, w_failed_open, w_refused_after_failed_open, w_q_early,
-                w_p_early >>
+                w_p_early, w_asked >>
 
 AuditInit ==
     /\ Init
@@ -157,6 +185,7 @@ AuditInit ==
     /\ w_refused_after_failed_open = FALSE
     /\ w_q_early = FALSE
     /\ w_p_early = FALSE
+    /\ w_asked = "none"
 
 \* Whether the machine stops the writer in this step.
 Stops == phase = "Live" /\ phase' = "Stopped"
@@ -164,15 +193,15 @@ Stops == phase = "Live" /\ phase' = "Stopped"
 \* --- the open ------------------------------------------------------------
 
 \* The open's exclusive acquire on an empty realm grants token 1. In the
-\* fence part its listing passes at once; in the scopes part it ends later
-\* (AuditOpenListed, AuditOpenListingFails).
+\* fence and recovery parts its listing passes at once; in the scopes and
+\* chunks parts it ends later (AuditOpenListed, AuditOpenListingFails).
 AuditOpen ==
     /\ st_high = 0
     /\ Open(1)
     /\ st_high' = 1
     /\ st_holder' = 1
     /\ st_live' = TRUE
-    /\ open_listed' = (AuditPart = "fence")
+    /\ open_listed' = (AuditPart \in {"fence", "recovery"})
     /\ UNCHANGED << otherVars, lateVars, proofVars, waitVars,
                     w_failed_open, w_refused_after_failed_open, w_q_early, w_p_early >>
 
@@ -414,11 +443,14 @@ AuditOtherStops ==
 \* reported under: in the scopes part two incarnations of key "k1"; in the
 \* chunks part a chunk "c", reported under its own name (the open's
 \* listing) and under its owner "k2" (the owner's load meets the chunk's
-\* conflict). The scopes a decision site may poison.
+\* conflict); in the recovery part one incarnation of "k1", with one
+\* version and no commit id. The scopes a decision site may poison.
 AuditReports ==
-    IF AuditPart = "chunks"
-    THEN {<< "c", "c" >>, << "k2", "c" >>}
-    ELSE {<< "k1", "k1~a" >>, << "k1", "k1~b" >>}
+    CASE AuditPart = "chunks" -> {<< "c", "c" >>, << "k2", "c" >>}
+      [] AuditPart = "recovery" -> {<< "k1", "k1~a" >>}
+      [] OTHER -> {<< "k1", "k1~a" >>, << "k1", "k1~b" >>}
+AuditReportVersions == IF AuditPart = "recovery" THEN {1} ELSE 1..2
+AuditReportCommitIds == IF AuditPart = "recovery" THEN {{}} ELSE {{}, {"c1"}}
 AuditScopeKeys == {"k1", "k2"}
 
 \* Every generated arm of a conflicted incarnation's report.
@@ -473,6 +505,53 @@ PoisonArms(scope, cause) ==
     \/ ScopePoisonedUnopened(scope, cause)
     \/ ScopePoisonedLost(scope, cause)
 
+\* Every generated arm of a request to recover a scope: the one that
+\* recovers it and the eleven that refuse.
+RecoverArms(scope) ==
+    \/ RecoverScope(scope)
+    \/ RecoverScopeTokenNotAbove(scope)
+    \/ RecoverScopeNeverLifted(scope)
+    \/ RecoverScopeQuarantined(scope)
+    \/ RecoverScopeNotPoisoned(scope)
+    \/ RecoverScopeNotLiveStopped(scope)
+    \/ RecoverScopeNotLiveAcquiring(scope)
+    \/ RecoverScopeNotLiveProving(scope)
+    \/ RecoverScopeNotLiveResuming(scope)
+    \/ RecoverScopeNotLiveWaitingOut(scope)
+    \/ RecoverScopeUnopened(scope)
+    \/ RecoverScopeLost(scope)
+
+\* The causes a reload of the scope lifts, written out here and not read
+\* from the model: a failed preparation or plan, a batch the store refused
+\* or whose outcome stayed unknown, a call dropped while its change was
+\* armed. A body that did not import, a change outside the locked scopes
+\* and a broken adapter rule are lifted by nothing but a reopen.
+AuditLiftedCauses == {"PlanFailed", "Unsettled", "Refused", "Dropped", "PrepareFailed"}
+
+\* The causes a decision site of the audit poisons `scope` with. The
+\* recovery part gives one of its two keys a cause no reload lifts beside
+\* one a reload lifts, and the other key one cause a reload lifts. So the
+\* recovery's properties are judged over three of the eight causes, two a
+\* reload lifts and one it does not; the machine's own row for the causes
+\* holds the other five.
+AuditPoisonCauses(scope) ==
+    CASE AuditPart = "recovery" /\ scope = "k1" -> {"Unsettled"}
+      [] AuditPart = "recovery" /\ scope = "k2" -> {"Dropped", "Adapter"}
+      [] OTHER -> {"Unsettled", "Dropped"}
+
+\* A scope's generation in `generations`: how often it was recovered.
+AuditGeneration(generations, scope) ==
+    IF scope \in DOMAIN generations THEN generations[scope] ELSE 0
+
+\* The rule, read off the state a step starts in: whether the writer fence
+\* recovers `scope` when it is asked now.
+AuditRecovers(scope) ==
+    /\ phase = "Live"
+    /\ scope \in DOMAIN poisoned_scopes
+    /\ poisoned_scopes[scope] \in AuditLiftedCauses
+    /\ scope \in DOMAIN poison_tokens
+    /\ token > poison_tokens[scope]
+
 \* The open's listing ends: it listed, and nothing is reported.
 AuditOpenListed ==
     /\ AuditPart \in AuditScopesParts
@@ -498,7 +577,8 @@ AuditOpenListingFails ==
 \* meets the conflict, or the runtime store's open.
 AuditQuarantine ==
     /\ AuditPart \in AuditScopesParts
-    /\ \E report \in AuditReports, version \in 1..2, commit_ids \in {{}, {"c1"}} :
+    /\ \E report \in AuditReports, version \in AuditReportVersions,
+          commit_ids \in AuditReportCommitIds :
           QuarantineArms(report[1], report[2], version, commit_ids)
     /\ w_q_early' = (w_q_early \/ (grants = 0 /\ quarantined_keys' # {}))
     /\ UNCHANGED << storeVars, otherVars, lateVars, proofVars, waitVars,
@@ -507,11 +587,21 @@ AuditQuarantine ==
 \* A decision site poisons a scope.
 AuditPoison ==
     /\ AuditPart \in AuditScopesParts
-    /\ \E scope \in AuditScopeKeys, cause \in {"Unsettled", "Dropped"} :
+    /\ \E scope \in AuditScopeKeys : \E cause \in AuditPoisonCauses(scope) :
           PoisonArms(scope, cause)
     /\ w_p_early' = (w_p_early \/ (grants = 0 /\ DOMAIN poisoned_scopes' # {}))
     /\ UNCHANGED << storeVars, otherVars, lateVars, proofVars, waitVars,
                     open_listed, w_failed_open, w_refused_after_failed_open, w_q_early >>
+
+\* The realm asks the writer fence to recover a scope, in any state: the
+\* request is answered by the arm that recovers the scope or by one that
+\* refuses, and the audit records the scope of a request the rule admits.
+AuditRecover ==
+    /\ AuditPart = "recovery"
+    /\ \E scope \in AuditScopeKeys :
+          /\ RecoverArms(scope)
+          /\ w_asked' = IF AuditRecovers(scope) THEN scope ELSE "none"
+    /\ UNCHANGED << storeVars, otherVars, lateVars, proofVars, waitVars, scopeVars >>
 
 AuditNext ==
     \/ /\ \/ AuditOpen
@@ -520,6 +610,9 @@ AuditNext ==
           \/ AuditOpenListingFails
           \/ AuditQuarantine
           \/ AuditPoison
+       /\ UNCHANGED << renew_open, commit_open >>
+       /\ w_asked' = "none"
+    \/ /\ AuditRecover
        /\ UNCHANGED << renew_open, commit_open >>
     \/ /\ \/ AuditRenewAnswersStopped
           \/ AuditWindowCloses
@@ -541,6 +634,7 @@ AuditNext ==
                 \/ AuditOtherStops
              /\ UNCHANGED << renew_open, commit_open >>
        /\ UNCHANGED scopeVars
+       /\ w_asked' = "none"
 
 AuditSpec == AuditInit /\ [][AuditNext]_<< vars, auditVars >>
 
@@ -567,17 +661,72 @@ AuditTokenNeverAboveTheStore ==
 AuditNoReacquireAfterFailedOpen ==
     w_failed_open => phase \notin {"Acquiring", "Proving", "Resuming"}
 
-\* The classifications only grow: no key, record or poison is removed, and
-\* no record or cause changes, before a reopen.
+\* No scope is quarantined and poisoned, after a recovery too: the generated
+\* invariant, restated over the audit's own reading of the two records.
+AuditNoScopeQuarantinedAndPoisoned ==
+    quarantined_keys \cap DOMAIN poisoned_scopes = {}
+
+\* The classifications only grow, with one exception. No key or record is
+\* removed and no record changes, before a reopen. A poison's cause never
+\* changes while the poison stands, and a poison leaves only in a step that
+\* advances its scope's generation by one. That such a step is a recovery
+\* of that scope, asked for and admitted, is the next property's.
 AuditClassificationsMonotone ==
     [][ /\ quarantined_keys \subseteq quarantined_keys'
         /\ DOMAIN quarantine_versions \subseteq DOMAIN quarantine_versions'
         /\ \A name \in DOMAIN quarantine_versions :
               /\ quarantine_versions'[name] = quarantine_versions[name]
               /\ quarantine_commit_ids'[name] = quarantine_commit_ids[name]
-        /\ DOMAIN poisoned_scopes \subseteq DOMAIN poisoned_scopes'
-        /\ \A scope \in DOMAIN poisoned_scopes : poisoned_scopes'[scope] = poisoned_scopes[scope]
+        /\ \A scope \in DOMAIN poisoned_scopes :
+              IF scope \in DOMAIN poisoned_scopes'
+              THEN poisoned_scopes'[scope] = poisoned_scopes[scope]
+              ELSE AuditGeneration(scope_generations', scope)
+                     = AuditGeneration(scope_generations, scope) + 1
       ]_<< vars, auditVars >>
+
+\* The rule of the recovery, both ways. A poison leaves only in a step that
+\* asked to recover that very scope, while the writer is live, for a cause a
+\* reload lifts, under a token above the one recorded at the poison: no
+\* other scope's poison leaves beside it, and none leaves without a request.
+\* And a request that meets all of that recovers the scope it names: it is
+\* not refused.
+AuditRecoveryRule ==
+    [][ /\ \A scope \in DOMAIN poisoned_scopes :
+              scope \notin DOMAIN poisoned_scopes'
+                => (AuditRecovers(scope) /\ w_asked' = scope)
+        /\ w_asked' \in AuditScopeKeys => w_asked' \notin DOMAIN poisoned_scopes'
+      ]_<< vars, auditVars >>
+
+\* A scope's generation never decreases, advances by exactly one in the step
+\* that recovers the scope, and changes in no other step: not at a poison,
+\* a refused request, a stop or a resume, and not at the recovery of another
+\* scope.
+AuditScopeGenerations ==
+    [][ /\ DOMAIN scope_generations \subseteq DOMAIN scope_generations'
+        /\ \A scope \in DOMAIN scope_generations' \cup AuditScopeKeys :
+              AuditGeneration(scope_generations', scope)
+                = AuditGeneration(scope_generations, scope)
+                  + (IF scope \in DOMAIN poisoned_scopes /\ scope \notin DOMAIN poisoned_scopes'
+                     THEN 1
+                     ELSE 0)
+      ]_<< vars, auditVars >>
+
+\* The token recorded with a poison is the token the writer held in the
+\* step that recorded the poison, and it stands unchanged while the poison
+\* stands. The rule above reads the model's own record of that token, so
+\* this is what makes the record the one the rule means.
+AuditPoisonTokens ==
+    [][ \A scope \in DOMAIN poisoned_scopes' :
+          /\ scope \in DOMAIN poison_tokens'
+          /\ poison_tokens'[scope] =
+                IF scope \in DOMAIN poisoned_scopes THEN poison_tokens[scope] ELSE token
+      ]_<< vars, auditVars >>
+
+\* Every request to recover a scope is answered: in every state some arm
+\* takes it, for each key. A request no arm takes would leave no step for
+\* the rule above to judge.
+AuditRecoveryAnswered ==
+    AuditPart = "recovery" => \A scope \in AuditScopeKeys : ENABLED RecoverArms(scope)
 
 \* --- witnesses (the runner requires each negation violated) ----------------
 
@@ -613,6 +762,25 @@ NotAuditWitnessPoisonKeptAcrossReacquire == ~AuditWitnessPoisonKeptAcrossReacqui
 
 AuditWitnessFailedOpenRefusesReacquire == w_refused_after_failed_open
 NotAuditWitnessFailedOpenRefusesReacquire == ~AuditWitnessFailedOpenRefusesReacquire
+
+\* The recovery part's witnesses. A scope recovered once its writer acquired
+\* again.
+AuditWitnessRecoveredAfterReacquire ==
+    DOMAIN scope_generations # {} /\ grants >= 1 /\ phase = "Live"
+NotAuditWitnessRecoveredAfterReacquire == ~AuditWitnessRecoveredAfterReacquire
+
+\* A scope recovered, poisoned again and recovered again, which takes a
+\* second acquire: the poison recorded the token the first recovery ran
+\* under.
+AuditWitnessRecoveredTwice ==
+    \E scope \in DOMAIN scope_generations : scope_generations[scope] >= 2
+NotAuditWitnessRecoveredTwice == ~AuditWitnessRecoveredTwice
+
+\* A scope recovered and then quarantined keeps no poison.
+AuditWitnessRecoveredThenQuarantined ==
+    \E scope \in DOMAIN scope_generations :
+        scope \in quarantined_keys /\ scope \notin DOMAIN poisoned_scopes
+NotAuditWitnessRecoveredThenQuarantined == ~AuditWitnessRecoveredThenQuarantined
 
 \* A chunk's conflict recorded under the chunk's own name and met again for
 \* its owner: both keys quarantined over one record.

@@ -198,10 +198,21 @@ test("the reads the switch must cancel are the ones live once the page has settl
 test("between a replaced start's cancellation and its successor's hold the reads are waited for", async () => {
   const second = heldItem(22446.8, 22463.3), third = heldItem(22514.6, 22526.5);
   const held = [second];
-  const reads = await heldReadsBeforeSwitch({ held, phase: "seed", wait, settle: async () => {
-    second.observation.abortedAt = 22525.3;
-    setTimeout(() => held.push(third), 20);
-  } });
+  let sawGap = false;
+  const reads = await heldReadsBeforeSwitch({
+    held, phase: "seed",
+    settle: async () => { second.observation.abortedAt = 22525.3; },
+    wait: async (probe, label) => {
+      const current = await probe();
+      if (current) return current;
+      // Deliver the successor only after a poll saw the gap. A timer can
+      // race the poll or consume the entire test budget on a busy runner.
+      sawGap = true;
+      held.push(third);
+      return wait(probe, label);
+    },
+  });
+  assert.ok(sawGap, "a poll observed the cancellation before the successor arrived");
   assert.deepEqual(reads, [third]);
 });
 

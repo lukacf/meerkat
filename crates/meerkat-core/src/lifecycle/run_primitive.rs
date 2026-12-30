@@ -791,6 +791,55 @@ impl GeminiThinkingLevel {
             Self::High => EffortLevel::High,
         }
     }
+
+    /// The thinking level that names `level` of the shared effort
+    /// vocabulary; `None` for a level this type has no value for (`none`,
+    /// `xhigh`, `max`).
+    pub fn from_effort_level(
+        level: crate::model_profile::capabilities::EffortLevel,
+    ) -> Option<Self> {
+        use crate::model_profile::capabilities::EffortLevel;
+        match level {
+            EffortLevel::Minimal => Some(Self::Minimal),
+            EffortLevel::Low => Some(Self::Low),
+            EffortLevel::Medium => Some(Self::Medium),
+            EffortLevel::High => Some(Self::High),
+            EffortLevel::None | EffortLevel::Xhigh | EffortLevel::Max => None,
+        }
+    }
+}
+
+/// A Gemini thinking level that [`GeminiThinkingLevel`] has no value for,
+/// carried on one request's own copy of the tag
+/// ([`GeminiProviderTag::resolved_thinking_level`]).
+///
+/// The provider-neutral `reasoning_effort` option writes it when it resolves
+/// such a level for a request's route. It is not a serialized vocabulary:
+/// the tag's own thinking level keeps its four values in every stored and
+/// sent form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum GeminiResolvedThinkingLevel {
+    /// `xhigh`, the level above `high`.
+    Xhigh,
+}
+
+impl GeminiResolvedThinkingLevel {
+    /// The level as the generateContent API takes it, in lower case.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Xhigh => "xhigh",
+        }
+    }
+
+    /// This level in the shared effort vocabulary the catalog rows use
+    /// (`ModelCapabilities::effort_levels`).
+    pub fn as_effort_level(self) -> crate::model_profile::capabilities::EffortLevel {
+        use crate::model_profile::capabilities::EffortLevel;
+        match self {
+            Self::Xhigh => EffortLevel::Xhigh,
+        }
+    }
 }
 
 /// Typed shape of Gemini's thinking knob.
@@ -843,6 +892,20 @@ pub struct GeminiProviderTag {
     /// Gemini explicit context-cache resource name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_content_name: Option<String>,
+    /// Request-local thinking level, for a level [`GeminiThinkingLevel`]
+    /// has no value for (`xhigh`). The provider-neutral `reasoning_effort`
+    /// option writes it on one request's own copy of the tag when it
+    /// resolves such a level for the request's route; that copy then carries
+    /// no `thinking_level` and no `thinking.thinking_level`, and the
+    /// generateContent lowering sends this level as `thinkingLevel`. Never
+    /// serialized: it cannot be persisted into session params or sent on a
+    /// wire, and a serialized form that names it is refused. A serialized
+    /// view of a request copy that carries it therefore shows the tag
+    /// without a thinking level; the reasoning effort events report the
+    /// level. Never merged from defaults.
+    #[serde(skip)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    pub resolved_thinking_level: Option<GeminiResolvedThinkingLevel>,
 }
 
 /// Typed projection of OpenAI's reasoning-effort knob.
@@ -1163,6 +1226,7 @@ impl ProviderParamsOverride {
                 tag.thinking.is_some()
                     || tag.thinking_level.is_some()
                     || tag.thinking_budget.is_some()
+                    || tag.resolved_thinking_level.is_some()
             }
             Some(ProviderTag::Unknown { .. }) => true,
         }
@@ -1467,6 +1531,9 @@ impl ProviderTag {
                     google_search: target_google_search,
                     candidate_count: target_candidate_count,
                     cached_content_name: target_cached_content_name,
+                    // Request-local: the target keeps its own level and a
+                    // default's level is ignored.
+                    resolved_thinking_level: _,
                 } = target;
                 let GeminiProviderTag {
                     thinking: default_thinking,
@@ -1478,6 +1545,7 @@ impl ProviderTag {
                     google_search: default_google_search,
                     candidate_count: default_candidate_count,
                     cached_content_name: default_cached_content_name,
+                    resolved_thinking_level: _,
                 } = default;
                 fill(target_thinking, default_thinking);
                 fill(target_thinking_budget, default_thinking_budget);
@@ -1669,6 +1737,9 @@ impl ProviderTag {
                     google_search: target_google_search,
                     candidate_count: target_candidate_count,
                     cached_content_name: target_cached_content_name,
+                    // Request-local: no build default sets it, so there is
+                    // nothing of a default's to clear.
+                    resolved_thinking_level: _,
                 } = target;
                 let GeminiProviderTag {
                     thinking: default_thinking,
@@ -1680,6 +1751,7 @@ impl ProviderTag {
                     google_search: default_google_search,
                     candidate_count: default_candidate_count,
                     cached_content_name: default_cached_content_name,
+                    resolved_thinking_level: _,
                 } = default;
                 clear(target_thinking, default_thinking);
                 clear(target_thinking_budget, default_thinking_budget);
@@ -3597,6 +3669,126 @@ mod tests {
                 ..Default::default()
             })
         );
+    }
+
+    /// The resolved thinking level of the Gemini tag lives on one request's
+    /// own copy: it is never written to a serialized form, never read from
+    /// one, and never taken from a default during a merge. The tag's own
+    /// thinking level keeps its four values, so `xhigh` still does not parse
+    /// there.
+    #[test]
+    fn the_resolved_thinking_level_is_request_local() {
+        use crate::model_profile::capabilities::EffortLevel;
+
+        let resolved = GeminiProviderTag {
+            top_k: Some(20),
+            resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+            ..Default::default()
+        };
+        assert_eq!(GeminiProviderTag::default().resolved_thinking_level, None);
+        assert_eq!(GeminiResolvedThinkingLevel::Xhigh.as_str(), "xhigh");
+        assert_eq!(
+            GeminiResolvedThinkingLevel::Xhigh.as_effort_level(),
+            EffortLevel::Xhigh
+        );
+
+        let serialized = serde_json::to_value(&resolved).expect("the tag serializes");
+        assert_eq!(serialized, serde_json::json!({"top_k": 20}));
+        let read_back: GeminiProviderTag =
+            serde_json::from_value(serialized).expect("the tag reads back");
+        assert_eq!(read_back.resolved_thinking_level, None);
+        assert_eq!(read_back.top_k, Some(20));
+
+        let params = ProviderParamsOverride {
+            provider_tag: Some(ProviderTag::Gemini(resolved.clone())),
+            ..Default::default()
+        };
+        assert!(
+            params.sets_reasoning(),
+            "a copy that carries the level sets a reasoning knob"
+        );
+        assert_eq!(
+            serde_json::to_value(&params).expect("params serialize"),
+            serde_json::json!({"provider_tag": {"provider": "gemini", "top_k": 20}})
+        );
+
+        for serialized in [
+            serde_json::json!({"resolved_thinking_level": "xhigh"}),
+            serde_json::json!({"thinking_level": "xhigh"}),
+            serde_json::json!({"thinking": {"thinking_level": "xhigh"}}),
+        ] {
+            assert!(
+                serde_json::from_value::<GeminiProviderTag>(serialized.clone()).is_err(),
+                "a serialized form cannot carry the level: {serialized}"
+            );
+        }
+
+        // A default's level is ignored: the target keeps its own.
+        let resolved_default = ProviderTag::Gemini(resolved.clone());
+        let mut plain_target = ProviderTag::Gemini(GeminiProviderTag {
+            top_p: Some(0.5),
+            ..Default::default()
+        });
+        plain_target
+            .merge_missing_from(&resolved_default)
+            .expect("same provider family merges");
+        assert_eq!(
+            plain_target,
+            ProviderTag::Gemini(GeminiProviderTag {
+                top_p: Some(0.5),
+                top_k: Some(20),
+                resolved_thinking_level: None,
+                ..Default::default()
+            })
+        );
+
+        let plain_default = ProviderTag::Gemini(GeminiProviderTag {
+            top_p: Some(0.5),
+            thinking_level: Some(GeminiThinkingLevel::High),
+            ..Default::default()
+        });
+        let mut resolved_target = ProviderTag::Gemini(resolved.clone());
+        resolved_target
+            .merge_missing_from(&plain_default)
+            .expect("same provider family merges");
+        assert_eq!(
+            resolved_target,
+            ProviderTag::Gemini(GeminiProviderTag {
+                top_p: Some(0.5),
+                top_k: Some(20),
+                thinking_level: Some(GeminiThinkingLevel::High),
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                ..Default::default()
+            })
+        );
+
+        // Clearing build defaults leaves the target's level alone too.
+        let mut cleared = ProviderTag::Gemini(resolved);
+        cleared.clear_matching_defaults(&resolved_default);
+        assert_eq!(
+            cleared,
+            ProviderTag::Gemini(GeminiProviderTag {
+                resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                ..Default::default()
+            })
+        );
+
+        // The four values the thinking level names, and the three levels of
+        // the shared vocabulary it has no value for.
+        for level in [
+            GeminiThinkingLevel::Minimal,
+            GeminiThinkingLevel::Low,
+            GeminiThinkingLevel::Medium,
+            GeminiThinkingLevel::High,
+        ] {
+            assert_eq!(
+                GeminiThinkingLevel::from_effort_level(level.as_effort_level()),
+                Some(level)
+            );
+        }
+        for level in [EffortLevel::None, EffortLevel::Xhigh, EffortLevel::Max] {
+            assert_eq!(GeminiThinkingLevel::from_effort_level(level), None);
+        }
     }
 
     /// Anthropic cache knobs live on the typed provider tag. The nested form is

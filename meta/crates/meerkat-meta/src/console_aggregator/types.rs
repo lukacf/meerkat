@@ -50,6 +50,11 @@ pub enum ConsoleFrameStatus {
     /// submitted: from here it is delivered or fails, and is never held.
     /// Declared last so the earlier variants keep their discriminants.
     Submitted,
+    /// A reader found a foreign status in an otherwise readable log.
+    /// Retain the original row and expose it for repair. It cannot be
+    /// dispatched, settled or counted as completed by this reader.
+    #[serde(other)]
+    Unrecognized,
 }
 
 impl ConsoleFrameStatus {
@@ -61,6 +66,7 @@ impl ConsoleFrameStatus {
             Self::Delivered => "delivered",
             Self::DeliveryFailed => "delivery_failed",
             Self::Completed => "completed",
+            Self::Unrecognized => "unrecognized",
             Self::Redacted => "redacted",
         }
     }
@@ -73,7 +79,8 @@ impl ConsoleFrameStatus {
             "delivered" => Self::Delivered,
             "delivery_failed" => Self::DeliveryFailed,
             "redacted" => Self::Redacted,
-            _ => Self::Completed,
+            "completed" => Self::Completed,
+            _ => Self::Unrecognized,
         }
     }
 }

@@ -17,6 +17,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Meta, PersistentTransport } from "../src/index.js";
 import type { CallbackHandler } from "../src/transport.js";
 
+import { enterOwnHomes } from "./own-homes.js";
+
 const gateway = process.env.META_RPC_GATEWAY_BIN;
 const skip = !gateway && "META_RPC_GATEWAY_BIN is not set";
 const readOutcome = fileURLToPath(new URL("./fixtures/read-schedule-outcome.py", import.meta.url));
@@ -80,6 +82,10 @@ runtime_mode = "turn_driven"
 external_addressable = true
 `);
       const runnable = declared ? "declared.no-handler" : "undeclared.local-handler";
+      // The gateway takes this process's environment when its transport is
+      // made. It gets homes under the row's directory, so that it writes
+      // nothing under the caller's home.
+      t.after(enterOwnHomes(directory));
       const transport = new RecordingTransport(gateway as string);
       const runtime = await Meta.builder()
         .gateway(gateway as string)

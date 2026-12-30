@@ -4,12 +4,11 @@ use async_trait::async_trait;
 #[cfg(not(feature = "mob"))]
 use meerkat::surface::NoopScheduleMobHost;
 use meerkat::surface::{
-    ScheduledEventDispatch, ScheduledPromptDispatch, SharedScheduleTargetAdapter,
-    SurfaceScheduleMobHost, SurfaceScheduleSessionHost, WakePromptDelivery,
-    accept_schedule_runtime_input_with_reconciliation, admit_wake_prompt,
-    recover_mob_member_identity_from_session_target, schedule_host_supported,
+    ScheduleAdmissionFence, ScheduledEventDispatch, ScheduledPromptDispatch,
+    SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
+    WakePromptDelivery, accept_scheduled_runtime_input, admit_wake_prompt, schedule_host_supported,
     schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
-    spawn_schedule_host,
+    spawn_schedule_host, try_recover_mob_member_identity_from_session_target,
 };
 use meerkat::{
     AgentBuildConfig, DeliveryDispatch, IdentityTargetBinding, Occurrence,
@@ -384,9 +383,14 @@ impl RestScheduleContext {
             ))
             .into());
         }
-        Err(ScheduledSessionUnready::from_attach_error(
-            session_id, error,
-        ))
+        Err(match error {
+            crate::RestAttachError::Runtime(error) => {
+                ScheduledSessionUnready::from_attach_error(session_id, error)
+            }
+            crate::RestAttachError::Restore(error) => {
+                ScheduledSessionUnready::from_session_error(session_id, &error)
+            }
+        })
     }
 
     async fn session_target_probe(
@@ -586,7 +590,7 @@ fn scheduled_materialization_preload_skills(
 #[async_trait]
 impl SurfaceScheduleSessionHost for RestScheduleTargetAdapter {
     /// Its prompt and event deliveries admit through
-    /// `accept_schedule_runtime_input_with_reconciliation` on the calling task.
+    /// `accept_scheduled_runtime_input` on the calling task.
     fn decides_existing_admission(&self) -> bool {
         true
     }
@@ -659,10 +663,7 @@ impl SurfaceScheduleSessionHost for RestScheduleTargetAdapter {
             .load_committed_session_tolerating_tail(session_id)
             .await
             .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
-        Ok(recover_mob_member_identity_from_session_target(
-            binding,
-            session.as_ref(),
-        ))
+        try_recover_mob_member_identity_from_session_target(binding, session.as_ref())
     }
 
     async fn materialize_session(
@@ -898,13 +899,14 @@ async fn deliver_scheduled_prompt(
     ));
     prompt_input.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
 
-    accept_schedule_runtime_input_with_reconciliation(
+    accept_scheduled_runtime_input(
         context.runtime.runtime_adapter.as_ref(),
         session_id,
         occurrence,
         identity,
         Input::Prompt(prompt_input),
         dispatch.materialized_session_id,
+        ScheduleAdmissionFence::Unfenced,
         |input| {
             context
                 .runtime
@@ -966,13 +968,14 @@ async fn deliver_scheduled_event(
     });
     // The wake's typed facts, as a scheduled prompt's turn gets them.
     let turn_context = meerkat::surface::scheduled_turn_context(occurrence)?;
-    accept_schedule_runtime_input_with_reconciliation(
+    accept_scheduled_runtime_input(
         context.runtime.runtime_adapter.as_ref(),
         session_id,
         occurrence,
         identity,
         input,
         dispatch.materialized_session_id,
+        ScheduleAdmissionFence::Unfenced,
         |input| {
             context
                 .runtime
@@ -1004,7 +1007,8 @@ async fn update_peer_ingress_context(
             ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}"))
         })?;
     let keep_alive = session
-        .session_metadata()
+        .restored_metadata()
+        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?
         .ok_or_else(|| {
             ScheduleDomainError::Internal(format!(
                 "session {session_id} is missing session metadata"
@@ -1223,6 +1227,57 @@ mod tests {
             build.resume_session.map(|session| session.id().clone()),
             Some(session_id)
         );
+    }
+
+    /// The REST schedule host builds a scheduled session in its own realm
+    /// when the create spec names none, and in the named realm when the
+    /// spec names one. Its own realm is the realm its schedule service
+    /// states (`the_schedule_service_stands_in_the_realm_this_host_was_loaded_for`),
+    /// and a spec that names another realm is refused before this build.
+    #[tokio::test]
+    async fn scheduled_session_build_names_the_hosts_realm_for_a_spec_that_names_none() {
+        let machine = meerkat_runtime::MeerkatMachine::ephemeral();
+        let own = meerkat_core::RealmId::parse("rest-schedule").expect("realm id");
+        for named in [None, Some("rest-schedule")] {
+            let session_id = SessionId::new();
+            let bindings = machine
+                .prepare_bindings(session_id.clone())
+                .await
+                .expect("prepare runtime bindings");
+            let build = scheduled_session_build_config(
+                &SessionMaterializationSpec {
+                    model: "claude-sonnet-4-6".to_string(),
+                    system_prompt: None,
+                    max_tokens: None,
+                    provider: None,
+                    output_schema: None,
+                    structured_output_retries: None,
+                    provider_params: None,
+                    comms_name: None,
+                    peer_meta: None,
+                    labels: Default::default(),
+                    preload_skills: Vec::new(),
+                    additional_instructions: Vec::new(),
+                    realm_id: named.map(str::to_string),
+                    instance_id: None,
+                    backend: None,
+                    config_generation: None,
+                    keep_alive: false,
+                    app_context: None,
+                },
+                meerkat_core::Session::with_id(session_id),
+                bindings,
+                &own,
+                None,
+                "sqlite",
+            )
+            .expect("valid spec");
+            assert_eq!(
+                build.realm_id,
+                Some(own.clone()),
+                "a spec that names {named:?} is built in the host's realm"
+            );
+        }
     }
 
     #[test]

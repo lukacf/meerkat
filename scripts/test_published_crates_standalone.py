@@ -111,6 +111,7 @@ class FloorResolveProblem(unittest.TestCase):
 # `check` succeed. Every call is logged with its working directory.
 # FLOOR_STUB_PAD (`crate=bytes`) adds that many incompressible bytes under the
 # crate's tests/fixtures, so its archive is at least that large.
+# `tree` prints FLOOR_STUB_TREE, or fails as FLOOR_STUB_TREE_ERROR says.
 FLOOR_CARGO_STUB = r'''
 import io, json, os, pathlib, sys, tarfile
 args, cwd = sys.argv[1:], pathlib.Path.cwd()
@@ -120,12 +121,21 @@ root = pathlib.Path(os.environ["FLOOR_STUB_ROOT"])
 pad = dict(item.split("=") for item in os.environ.get("FLOOR_STUB_PAD", "").split(",") if item)
 crates = {"meta-extension-state": root / "meta/crates/meta-extension-state",
           "meerkat-meta": root / "meta/crates/meerkat-meta", "meerkat-core": root / "crates/meerkat-core"}
+for item in os.environ.get("FLOOR_STUB_EXTRA_MEMBERS", "").split(","):
+    if item:
+        crates[item.split("=")[0]] = root / item.split("=")[1]
 def package(name, path, source=None, kinds=("lib",)):
     return {"id": f"{name} 0.8.31", "name": name, "version": "0.8.31", "source": source,
             "manifest_path": str(path / "Cargo.toml"), "targets": [{"kind": [kind]} for kind in kinds]}
 if args[:2] == ["metadata", "--no-deps"]:
     packages = [package(name, path) for name, path in crates.items()]
     print(json.dumps({"packages": packages, "workspace_members": [p["id"] for p in packages]}))
+elif args[:1] == ["tree"]:
+    error = os.environ.get("FLOOR_STUB_TREE_ERROR")
+    if error:
+        print(error, file=sys.stderr)
+        sys.exit(101)
+    sys.stdout.write(os.environ.get("FLOOR_STUB_TREE", ""))
 elif args[:1] == ["package"]:
     target = pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / "package"
     target.mkdir(parents=True, exist_ok=True)
@@ -153,7 +163,7 @@ elif args[:1] == ["metadata"]:
         package("meerkat-meta", cwd / "meerkat-meta-0.8.31", kinds=("lib", "bin")),
         package("meerkat-core", root / "registry/meerkat-core", source=registry)]}))
 elif args[:1] in (["build"], ["check"]):
-    sys.exit(0)
+    sys.exit(int(os.environ.get("FLOOR_STUB_BUILD_RC", "0")))
 else:
     print(f"floor cargo stub: unexpected command {args}", file=sys.stderr)
     sys.exit(2)
@@ -190,12 +200,12 @@ class FloorFixture:
         return {path.relative_to(self.tmp): (path.stat().st_mtime_ns, path.read_bytes())
                 for path in sorted(self.tmp.rglob("*")) if path.is_file() and path != self.log}
 
-    def run_floor(self, name, *, resolve_only, resolve_error=None, pad=""):
+    def run_floor(self, name, *, resolve_only, resolve_error=None, pad="", mode="release"):
         out = self.tmp / name
         env = dict(self.env, FLOOR_STUB_RESOLVE_ERROR=resolve_error or "", FLOOR_STUB_PAD=pad)
         with unittest.mock.patch.dict(os.environ, env), \
                 contextlib.redirect_stdout(io.StringIO()) as stdout:
-            status = pcs.floor(self.root, "meta", out, "release", False, resolve_only=resolve_only)
+            status = pcs.floor(self.root, "meta", out, mode, False, resolve_only=resolve_only)
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.log.write_text("")
         return status, json.loads((out / "floor.json").read_text()), calls, stdout.getvalue(), out
@@ -234,8 +244,61 @@ class FloorNoBuild(FloorFixture, unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual((built["stage"], built["problems"]), ("build", []))
         self.assertEqual(built["lock_sha256"], resolved["lock_sha256"])
-        self.assertEqual(calls[-1]["args"], ["build", "--workspace", "--lib", "--bins"])
+        self.assertEqual([c["args"] for c in calls if c["args"][0] == "build"],
+                         [["build", "--workspace", "--lib", "--bins", "--timings"]])
         self.assertIn("releasable against published dependencies", stdout)
+
+    def test_pr_floor_still_checks_without_timings(self):
+        status, _, calls, stdout, _ = self.run_floor("out", resolve_only=False, mode="pr")
+        self.assertEqual(status, 0)
+        self.assertEqual(calls[-1]["args"], ["check", "--workspace", "--lib", "--bins"])
+        self.assertNotIn("floor cargo", stdout)
+
+    def test_missing_timings_preserve_a_build_failure(self):
+        self.env["FLOOR_STUB_BUILD_RC"] = "101"
+        status, report, _, stdout, _ = self.run_floor("out", resolve_only=False)
+        self.assertEqual((status, report["stage"]), (1, "build"))
+        self.assertIn("floor cargo timings unavailable", stdout)
+        self.assertTrue(report["problems"])
+
+    def test_timings_keep_repeated_units_and_slow_dependencies(self):
+        path = self.tmp / "cargo-timings" / "cargo-timing.html"
+        path.parent.mkdir()
+        units = [
+            {"name": "meerkat-meta", "target": "", "duration": 90, "start": 1},
+            {"name": "meerkat-meta", "target": "bin", "duration": 2, "start": 91},
+            {"name": "slow", "duration": 30},
+            {"name": "fast", "duration": 1},
+        ]
+        path.write_text("<script>const UNIT_DATA = " + json.dumps(units) + ";</script>")
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            pcs.report_floor_timings(self.tmp, {"meerkat-meta"})
+        rows = [json.loads(line.removeprefix("floor cargo unit (seconds) ")) for line in stdout.getvalue().splitlines()]
+        self.assertEqual([(row["name"], row["duration"]) for row in rows],
+                         [("meerkat-meta", 90), ("meerkat-meta", 2), ("slow", 30)])
+        for malformed in ("", "const UNIT_DATA = [", "const UNIT_DATA = [{}]"):
+            path.write_text(malformed)
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                pcs.report_floor_timings(self.tmp, {"meerkat-meta"})
+            self.assertIn("floor cargo timings unavailable", stdout.getvalue())
+
+    def test_floor_cpu_samples_are_host_wide_and_bounded_to_the_unit(self):
+        path = self.tmp / "cargo-timings" / "cargo-timing.html"
+        path.parent.mkdir()
+        unit = {"name": "meerkat-meta", "start": 2, "duration": 31}
+        for samples, expected in [
+            ([[1, 75], [2, 25], [3, 50], [33, 100]], {"samples": 2, "mean_pct": 37.5}),
+            ([[1, 75]], None), ([], None), (None, None), (["bad"], None),
+            ([[2, 101]], None), ([[2, True]], None),
+        ]:
+            with self.subTest(samples=samples), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                path.write_text("<td>4 (jobs=4 ncpu=4)</td>const UNIT_DATA = " + json.dumps([unit])
+                                + "; const CPU_USAGE = " + json.dumps(samples) + ";")
+                pcs.report_floor_timings(self.tmp, {"meerkat-meta"})
+                row = json.loads(stdout.getvalue().removeprefix("floor cargo unit (seconds) "))
+                self.assertEqual(row["name"], "meerkat-meta")
+                self.assertEqual(row.get("host_cpu"), expected)
+                self.assertEqual((row["jobs"], row["ncpu"]), (4, 4))
 
     def test_no_build_names_a_declaration_crates_io_cannot_resolve(self):
         error = "error: failed to select a version for the requirement `meerkat-core = \"=0.8.31\"`"
@@ -245,6 +308,120 @@ class FloorNoBuild(FloorFixture, unittest.TestCase):
         self.assertIn('meerkat-core = "=0.8.31"', report["problems"][0])
         self.assertNotIn("lock_sha256", report)
         self.assertEqual([call["args"][0] for call in calls], ["metadata", "package", "metadata"])
+
+
+class FloorNeeds(FloorFixture, unittest.TestCase):
+    """`floor-needs` reads, from cargo's dependency tree of a checkout, the
+    in-repo crates outside a product that the product's crates depend on: the
+    crates its floor check resolves from crates.io, before any is published
+    (a cargo stand-in, no network)."""
+
+    # What `cargo tree --prefix none` prints for two root packages: a line a
+    # package, `(*)` on a repeated subtree, a blank line between the roots.
+    TREE = (
+        "meta-extension-state v0.8.31 (/repo/meta/crates/meta-extension-state)\n"
+        "serde v1.0.0\n"
+        "\n"
+        "meerkat-meta v0.8.31 (/repo/meta/crates/meerkat-meta)\n"
+        "meerkat-core v0.8.31 (/repo/crates/meerkat-core)\n"
+        "serde v1.0.0 (*)\n"
+        "meerkat-mob v0.8.31 (/repo/crates/meerkat-mob)\n"
+        "meerkat-core v0.8.31 (/repo/crates/meerkat-core) (*)\n"
+        "meta-extension-state v0.8.31 (/repo/meta/crates/meta-extension-state) (*)\n"
+    )
+    # Members the tree above does not name: a Core crate Meta does not depend
+    # on and another product's crate.
+    MEMBERS = "meerkat-mob=crates/meerkat-mob,rkat=crates/meerkat-cli,meerkat-connect=connect/crates/meerkat-connect"
+
+    def run_needs(self, *extra, tree=TREE, error=""):
+        env = dict(self.env, FLOOR_STUB_TREE=tree, FLOOR_STUB_TREE_ERROR=error, FLOOR_STUB_EXTRA_MEMBERS=self.MEMBERS)
+        with unittest.mock.patch.dict(os.environ, env), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            status = pcs.main(["floor-needs", "--product", "meta", "--root", str(self.root), *extra])
+        calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.log.write_text("")
+        return status, stdout.getvalue(), stderr.getvalue(), calls
+
+    def report(self, *crates):
+        path = self.tmp / "floor.json"
+        path.write_text(json.dumps({"stage": "build", "registry_dependencies": [f"{name} 0.8.31" for name in crates]}))
+        return str(path)
+
+    def test_the_tree_names_the_in_repo_crates_outside_the_product(self):
+        status, stdout, stderr, calls = self.run_needs()
+        self.assertEqual((status, stderr), (0, ""))
+        # Not serde (no crate of this repository), not Meta's own crates, not
+        # the members the tree does not name.
+        self.assertEqual(stdout, "meerkat-core\nmeerkat-mob\n")
+        self.assertEqual([call["args"][0] for call in calls], ["metadata", "tree"])
+        # Asked the way a floor check resolves: the publishing crates as
+        # roots, every feature, every target, development dependencies too.
+        self.assertEqual(calls[1]["args"],
+                         ["tree", "--locked", "--all-features", "--target", "all", "--edges", "normal,build,dev",
+                          "--prefix", "none", "-p", "meta-extension-state", "-p", "meerkat-meta"])
+        self.assertEqual({call["cwd"] for call in calls}, {str(self.root)})
+
+    def test_a_product_without_a_publish_order_asks_for_all_its_crates(self):
+        products = self.root / "ci/products.json"
+        for order, roots in ((["meerkat-meta"], ["meerkat-meta"]), (None, ["meta-extension-state", "meerkat-meta"])):
+            with self.subTest(publish_order=order):
+                meta = {"name": "meta", "root": "meta", **({"publish_order": order} if order else {})}
+                products.write_text(json.dumps({"products": [{"name": "core", "root": ""}, meta]}))
+                status, _, _, calls = self.run_needs()
+                self.assertEqual(status, 0)
+                self.assertEqual(calls[1]["args"][9:], [word for name in roots for word in ("-p", name)])
+
+    def test_a_tree_cargo_cannot_print_is_a_usage_error(self):
+        error = "error: the lock file Cargo.lock needs to be updated but --locked was passed to prevent this"
+        status, stdout, stderr, _ = self.run_needs(error=error)
+        self.assertEqual((status, stdout), (2, ""))
+        self.assertIn("the lock file Cargo.lock needs to be updated", stderr)
+
+    def test_a_tree_without_an_in_repo_dependency_is_a_usage_error(self):
+        tree = "meta-extension-state v0.8.31 (/repo/x)\n\nmeerkat-meta v0.8.31 (/repo/y)\nserde v1.0.0\n"
+        status, stdout, stderr, _ = self.run_needs(tree=tree)
+        self.assertEqual((status, stdout), (2, ""))
+        self.assertIn("names no in-repo crate outside meta/", stderr)
+
+    def test_the_verdict_passes_when_the_resolution_lists_the_same_crates(self):
+        status, stdout, stderr, _ = self.run_needs("--covers-report", self.report("meerkat-mob", "meerkat-core"))
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(stdout, "meta: the dependency tree names the 2 crates the floor resolution lists\n")
+
+    def test_the_verdict_passes_and_says_so_when_only_the_tree_names_a_crate(self):
+        """The record is the default-feature resolution: it leaves out a
+        product crate's own optional dependency that no default feature
+        enables. The lock holds that crate, so the tree is right to name it."""
+        status, stdout, stderr, _ = self.run_needs("--covers-report", self.report("meerkat-core"))
+        self.assertEqual((status, stderr), (0, ""))
+        self.assertEqual(stdout.splitlines(), [
+            "meta: the dependency tree names the 1 crates the floor resolution lists, and 1 it does not list",
+            "  only the dependency tree names: meerkat-mob"])
+
+    def test_the_verdict_fails_when_the_resolution_lists_a_crate_the_tree_does_not_name(self):
+        """A wait that reads the tree did not read that crate (a dependency's
+        optional dependency that only a weak dependency feature refers to)."""
+        status, stdout, _, _ = self.run_needs("--covers-report", self.report("meerkat-core", "meerkat-mob", "rkat"))
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout.splitlines(), [
+            "meta: the floor resolution lists crates the dependency tree does not name",
+            "  only the floor resolution lists: rkat"])
+
+    def test_the_failing_verdict_names_both_differences(self):
+        status, stdout, _, _ = self.run_needs("--covers-report", self.report("meerkat-core", "rkat"))
+        self.assertEqual(status, 1)
+        self.assertEqual(stdout.splitlines(), [
+            "meta: the floor resolution lists crates the dependency tree does not name",
+            "  only the floor resolution lists: rkat",
+            "  only the dependency tree names: meerkat-mob"])
+
+    def test_a_report_without_a_resolution_is_a_usage_error(self):
+        path = self.tmp / "floor.json"
+        path.write_text(json.dumps({"stage": "package", "problems": ["too large"]}))
+        status, stdout, stderr, _ = self.run_needs("--covers-report", str(path))
+        self.assertEqual((status, stdout), (2, ""))
+        self.assertIn("cannot read the resolution", stderr)
 
 
 def crate_archive(directory, crate, files, version="0.9.12", compresslevel=9):
@@ -1278,7 +1455,7 @@ def job_starts(crates, job, partitions, isolate, phase=None):
                 code = pcj.run(list(crates), job, partitions, isolate, pathlib.Path("/census-out"))
             else:
                 code = pcj.run(list(crates), job, partitions, isolate, pathlib.Path("/census-out"), phase,
-                               pcs.CENSUS_STEPS)
+                               pcs.ISOLATED_STEPS)
         except pcj.UsageError:
             return 2, None
     if not commands:
@@ -1479,6 +1656,11 @@ class CensusPhases(unittest.TestCase):
         def command(cmd, cwd, env, log, echo=False):
             where = {out / "ws": "the unpacked workspace", root: "the repository"}.get(cwd, str(cwd))
             self.assertEqual(cmd[0], "cargo")
+            debug = out / "target-standalone" / "debug"
+            self.debug_at_start = debug.exists()
+            if log.name == "demo.naive.log":
+                (debug / "deps").mkdir(parents=True)
+                (debug / "deps" / "demo").write_text("built")
             ran.append((cmd[1:], where, pathlib.Path(env["CARGO_TARGET_DIR"]).relative_to(out).as_posix(), log.name))
             echoed.append(echo)
             work.append(log.name)
@@ -1560,9 +1742,117 @@ class CensusPhases(unittest.TestCase):
         # command of the check.
         self.assertEqual(pcs.CENSUS_PACKAGING, "package")
         self.assertEqual(pcs.CENSUS_STEPS, ("package", "naive-build", "test", "list-standalone", "list-workspace"))
-        self.assertEqual(set(pcs.CENSUS_PART_MEMBERS), set(pcs.CENSUS_STEPS))
+        self.assertEqual(set(pcs.CENSUS_PART_MEMBERS), set(pcs.ISOLATED_STEPS))
+
+    def test_only_the_opted_in_workspace_phase_discards_standalone_debug_before_cargo(self):
+        for flag, phased in ((None, True), ("0", True), ("1", False), ("1", True)):
+            runner = self.tmp / f"runner-{flag}-{phased}"
+            out = runner / "standalone-census"
+            debug = out / "target-standalone" / "debug"
+            with self.subTest(flag=flag, phased=phased), unittest.mock.patch.dict(os.environ, RUNNER_TEMP=str(runner)):
+                os.environ.pop("STANDALONE_CENSUS_DISCARD_DEBUG", None)
+                if flag is not None:
+                    os.environ["STANDALONE_CENSUS_DISCARD_DEBUG"] = flag
+                if phased:
+                    self.phases(out, phased_outputs(), upto=3)
+                    self.assertTrue(self.debug_at_start)
+                    self.assertTrue((debug / "deps" / "demo").is_file())
+                code, _ = self.census(out, phased_outputs(), "list-workspace" if phased else None)
+                keep = not phased or flag != "1"
+                self.assertEqual((code, self.debug_at_start, debug.exists()), (0, keep, keep))
+
+    def test_discard_keeps_the_inputs_and_the_verdict_even_after_a_failed_listing(self):
+        for name in ("every command passes", "the standalone listing fails", "the workspace listing fails"):
+            runner = self.tmp / name
+            out = runner / "standalone-census"
+            outputs, expected, _ = self.SCENARIOS[name]
+            with self.subTest(name), unittest.mock.patch.dict(os.environ, RUNNER_TEMP=str(runner),
+                                                             STANDALONE_CENSUS_DISCARD_DEBUG="1"):
+                self.census(runner / "whole", outputs)
+                self.phases(out, outputs, upto=3)
+                for path in ("target-standalone/package/demo.crate", "target-workspace/debug/deps/demo", "package.log"):
+                    (out / path).parent.mkdir(parents=True, exist_ok=True)
+                    (out / path).write_text("keep")
+                debug = out / "target-standalone" / "debug"
+                kept = {p: p.read_bytes() for p in out.rglob("*") if p.is_file() and debug not in p.parents}
+                self.assertEqual(self.census(out, outputs, "list-workspace")[0], expected)
+                self.assertEqual(self.ran, self.COMMANDS[-1:])
+                self.assertFalse(debug.exists())
+                self.assertEqual({p: p.read_bytes() for p in kept}, kept)
+                self.assertEqual((out / "census.json").read_bytes(), (runner / "whole/census.json").read_bytes())
+
+    def test_discard_needs_a_valid_continuation_under_runner_temp_without_symlinks(self):
+        for case in ("no root", "wrong root", "out", "target", "debug", "missing part", "duplicate",
+                     "missing manifest", "missing debug"):
+            runner = self.tmp / case
+            out = runner / "standalone-census"
+            target = out / "target-standalone"
+            debug = target / "debug"
+            with self.subTest(case), unittest.mock.patch.dict(os.environ, RUNNER_TEMP=str(runner),
+                                                             STANDALONE_CENSUS_DISCARD_DEBUG="1"):
+                self.phases(out, phased_outputs(), upto=3)
+                if case == "missing debug":
+                    shutil.rmtree(debug)
+                    self.assertEqual(self.census(out, phased_outputs(), "list-workspace")[0], 0)
+                    continue
+                if case == "no root":
+                    del os.environ["RUNNER_TEMP"]
+                elif case == "wrong root":
+                    os.environ["RUNNER_TEMP"] = str(self.tmp)
+                elif case == "missing part":
+                    pcs.census_part_path(out, "demo", "list-standalone").unlink()
+                elif case == "duplicate":
+                    pcs.write_census_part(out, "demo", "list-workspace", {"rc": 0, "listing": ""})
+                elif case == "missing manifest":
+                    (out / "ws/demo-0.9.12/Cargo.toml").unlink()
+                else:
+                    path = {"out": out, "target": target, "debug": debug}[case]
+                    moved = path.rename(runner / "elsewhere")
+                    path.symlink_to(moved, target_is_directory=True)
+                with self.assertRaises(FileNotFoundError if case == "missing manifest" else pcs.UsageError):
+                    self.census(out, phased_outputs(), "list-workspace")
+                self.assertEqual(self.ran, [])
+                self.assertEqual((debug / "deps" / "demo").read_text(), "built")
+                self.assertFalse((out / "census.json").exists())
 
     WORK = ["package", "demo.naive.log", "demo.test.log", "demo.list-standalone.log", "demo.list-workspace.log"]
+
+    def test_a_checkpoint_cannot_be_added_after_tests_have_run(self):
+        out = self.tmp / "late-checkpoint"
+        self.packaged(out)
+        for phase in ("naive-build", "test"):
+            self.census(out, phased_outputs(), phase)
+        with self.assertRaisesRegex(pcs.UsageError, "must precede test"):
+            self.census(out, phased_outputs(), "test-build")
+        self.assertFalse(pcs.census_part_path(out, "demo", "test-build").exists())
+
+    def test_checkpoint_preserves_the_test_command_and_cannot_supply_its_verdict(self):
+        for build_rc, test_rc in ((0, 0), (101, 0), (0, 101)):
+            with self.subTest(build_rc=build_rc, test_rc=test_rc):
+                out = self.tmp / f"checkpoint-{build_rc}-{test_rc}"
+                outputs = phased_outputs(test_build=(build_rc, "build log"))
+                if test_rc:
+                    outputs["demo.test.log"] = (test_rc, "test failed")
+                self.packaged(out)
+                with self.assertRaisesRegex(pcs.UsageError, "naive-build"):
+                    self.census(out, outputs, "test-build")
+                self.census(out, outputs, "naive-build")
+                code, _ = self.command_line(out, outputs, "--phase", "test-build")
+                self.assertEqual(code, int(bool(build_rc)))
+                command, cwd, target, _ = self.COMMANDS[1]
+                self.assertEqual(self.ran, [([*command, "--no-run"], cwd, target, "demo.test-build.log")])
+                part = pcs.read_census_part(out, "demo", "test-build")
+                self.assertEqual(part["rc"], build_rc)
+                self.assertFalse(pcs.census_part_path(out, "demo", "test").exists())
+                with self.assertRaisesRegex(pcs.UsageError, "already has"):
+                    self.census(out, outputs, "test-build")
+                with self.assertRaisesRegex(pcs.UsageError, "phase .test."):
+                    self.census(out, outputs, "list-standalone")
+                self.assertEqual(self.census(out, outputs, "test")[0], int(bool(test_rc)))
+                self.assertEqual(self.ran, [self.COMMANDS[1]])
+                self.census(out, outputs, "list-standalone")
+                self.assertEqual(self.census(out, outputs, "list-workspace")[0], int(bool(test_rc)))
+                self.assertEqual(pcs.read_census_part(out, "demo", "test-build"), part)
 
     def test_the_packaging_is_a_step_of_its_own_that_runs_no_command_of_the_check(self):
         out = self.tmp / "phased"
@@ -1954,7 +2244,7 @@ class CensusJobPhases(unittest.TestCase):
     def test_the_isolated_job_hands_each_phase_to_the_census_of_its_crate_alone(self):
         crates = self.crates()
         self.assertEqual(job_starts(crates, pcj.ISOLATED, 8, self.ISOLATE), (0, ["--crate", self.ISOLATE]))
-        for phase in pcs.CENSUS_STEPS:
+        for phase in pcs.ISOLATED_STEPS:
             with self.subTest(phase=phase):
                 code, arguments = job_starts(crates, pcj.ISOLATED, 8, self.ISOLATE, phase)
                 self.assertEqual((code, arguments), (0, ["--crate", self.ISOLATE, "--phase", phase]))
@@ -1987,7 +2277,7 @@ class CensusJobPhases(unittest.TestCase):
                 ])
                 self.assertEqual(printed.getvalue(), f"job {job} of 8: {names}\n")
         with contextlib.redirect_stdout(io.StringIO()) as printed:
-            pcj.plan(crates, 8, self.ISOLATE, pcs.CENSUS_STEPS)
+            pcj.plan(crates, 8, self.ISOLATE, pcs.ISOLATED_STEPS)
         self.assertEqual(printed.getvalue().splitlines()[:9],
                          [*(f"{job}: {names}" for job, names in expected.items()), f"isolated: {self.ISOLATE}"])
 
@@ -2005,7 +2295,7 @@ class CensusJobPhases(unittest.TestCase):
                 self.assertEqual(job_starts(listed, job, 8, isolate, phase), (2, None))
 
     def test_the_command_passes_the_phase_through_and_refuses_one_for_a_partition(self):
-        census = unittest.mock.Mock(release_crates=lambda _root: self.crates(), CENSUS_STEPS=pcs.CENSUS_STEPS)
+        census = unittest.mock.Mock(release_crates=lambda _root: self.crates(), ISOLATED_STEPS=pcs.ISOLATED_STEPS)
         for job, code, started in ((pcj.ISOLATED, 0, 1), ("3", 2, 0)):
             with self.subTest(job=job), \
                     unittest.mock.patch.object(pcj, "start_census", return_value=0) as start, \
@@ -2020,13 +2310,13 @@ class CensusJobPhases(unittest.TestCase):
 
     def test_the_plan_prints_the_phases_after_the_jobs(self):
         with contextlib.redirect_stdout(io.StringIO()) as printed:
-            self.assertEqual(pcj.plan(self.crates(), 8, self.ISOLATE, pcs.CENSUS_STEPS), 0)
+            self.assertEqual(pcj.plan(self.crates(), 8, self.ISOLATE, pcs.ISOLATED_STEPS), 0)
         lines = printed.getvalue().splitlines()
         self.assertEqual([line.split(":")[0] for line in lines[:-1]], pcj.jobs(8))
         self.assertEqual(lines[-2], f"isolated: {self.ISOLATE}")
         self.assertEqual(
             lines[-1],
-            "isolated phases, one step each, in this order: package naive-build test list-standalone list-workspace")
+            "isolated phases, one step each, in this order: package naive-build test-build test list-standalone list-workspace")
         with contextlib.redirect_stdout(io.StringIO()) as printed:
             self.assertEqual(pcj.main(["plan", "--partitions", "8", "--isolate", workflow_census_jobs()[2]]), 0)
         self.assertEqual(printed.getvalue().splitlines()[-1], lines[-1])
@@ -2048,7 +2338,7 @@ class CensusJobPhases(unittest.TestCase):
         with unittest.mock.patch.object(pcj, "start_census", side_effect=census), \
                 unittest.mock.patch.object(pcj, "RESOURCE_INTERVAL_SECONDS", 0.01), \
                 contextlib.redirect_stdout(printed):
-            code = pcj.run(self.crates(), pcj.ISOLATED, 8, self.ISOLATE, out, phase, pcs.CENSUS_STEPS)
+            code = pcj.run(self.crates(), pcj.ISOLATED, 8, self.ISOLATE, out, phase, pcs.ISOLATED_STEPS)
         self.assertEqual(code, 7, "the census's exit code is the step's")
         return printed.getvalue().splitlines()
 
@@ -2289,12 +2579,31 @@ class CensusWorkflow(unittest.TestCase):
     def test_no_job_may_fail_and_leave_the_gate_green(self):
         self.assertNotIn("continue-on-error", "\n".join(self.lines()))
 
-    # The words every census step starts the jobs script with.
+    # The jobs script gets the same arguments inside the memory guard.
     RUN = (
         'python3 scripts/published_crates_standalone_jobs.py run --job "${{ matrix.shard }}" '
         '--partitions 8 --isolate "${STANDALONE_CENSUS_ISOLATED}" '
         '--out "${{ runner.temp }}/standalone-census"'
     ).split()
+    STOP_CACHE = "sccache --stop-server >/dev/null 2>&1 || true;"
+
+    def phase_command(self, phase):
+        command = [*self.RUN, "--phase", phase]
+        if phase == pcs.CENSUS_PACKAGING:
+            return command
+        return [*self.STOP_CACHE.split(), "bash", "scripts/run-memory-limited", f"census-{phase}", *command]
+
+    def test_only_the_workspace_listing_discards_the_standalone_build(self):
+        flag = 'STANDALONE_CENSUS_DISCARD_DEBUG: "1"'
+        text = "\n".join(self.lines())
+        self.assertEqual(text.count("STANDALONE_CENSUS_DISCARD_DEBUG"), 1)
+        step = text.split("      - name: " + self.LATER_PHASES[-1] + "\n")[1].split("      - name: ", 1)[0]
+        self.assertIn("        env:\n          " + flag + "\n", step)
+
+    def test_only_the_isolated_build_serializes_compilers(self):
+        jobs = [line.strip() for line in self.lines() if "CARGO_BUILD_JOBS" in line]
+        self.assertEqual(jobs, ["CARGO_BUILD_JOBS: ${{ matrix.shard == 'isolated' && '1' || '4' }}"])
+
     OUT = "${{ runner.temp }}/standalone-census"
     PHASE_IF = "${{ matrix.shard == 'isolated' }}"
     # The naive build: when the packaging step itself passed, whatever the
@@ -2305,7 +2614,8 @@ class CensusWorkflow(unittest.TestCase):
     PACKAGING = "Standalone census, packaging (before phase 1)"
     PACKAGING_UPLOAD = "Upload census parts after the packaging"
     NAIVE = "Standalone census, phase 1 of 4 (naive build)"
-    LATER_PHASES = ["Standalone census, phase 2 of 4 (tests)",
+    LATER_PHASES = ["Standalone census, phase 2 of 4 (build with declared features)",
+                    "Standalone census, phase 2 of 4 (tests)",
                     "Standalone census, phase 3 of 4 (standalone test names)",
                     "Standalone census, phase 4 of 4 (workspace test names, report)"]
     # The steps every job of the matrix ran before the phases, in order.
@@ -2337,7 +2647,7 @@ class CensusWorkflow(unittest.TestCase):
                     if step["if"] in (self.PHASE_IF, self.NAIVE_IF, self.LATER_PHASE_IF, self.UPLOAD_IF)]
         others = [step for step in steps if step not in confined]
         # Every step the phases added runs in the isolated job alone.
-        self.assertEqual(len(confined), 2 * len(pcs.CENSUS_STEPS))
+        self.assertEqual(len(confined), 2 * len(pcs.ISOLATED_STEPS))
         self.assertEqual([step["name"] for step in others], self.EVERY_JOBS_STEPS)
         # The other jobs' steps are the ones they had: no condition, except
         # that the one-step census leaves the isolated job to the phases and
@@ -2355,15 +2665,14 @@ class CensusWorkflow(unittest.TestCase):
         # A phase's exit status is its step's: nothing forgives it, and the
         # later phases start whatever it was (only a cancelled job stops them).
         self.assertNotIn("continue-on-error", text)
-        self.assertNotIn("|| true", text)
+        self.assertNotIn("|| true", text.replace(self.STOP_CACHE, ""))
         # The packaging starts only when what is before it passed, and the
         # naive build only when the packaging step passed: the one-step
         # census does not build after a failed packaging either.
         self.assertEqual([step["if"] for step in phases],
-                         [self.PHASE_IF, self.NAIVE_IF, *[self.LATER_PHASE_IF] * 3])
-        for step in phases:
-            self.assertEqual(step["run"][: len(self.RUN)], self.RUN)
-            self.assertEqual(len(step["run"]), len(self.RUN) + 2, "the jobs script is the step's whole command")
+                         [self.PHASE_IF, self.NAIVE_IF, *[self.LATER_PHASE_IF] * 4])
+        for step, phase in zip(phases, pcs.ISOLATED_STEPS, strict=True):
+            self.assertEqual(step["run"], self.phase_command(phase))
         # The gate is the one it was: it reads the census job's result.
         self.assertTrue(CENSUS_WORKFLOW.read_text().endswith(self.GATE))
 
@@ -2465,6 +2774,10 @@ class CensusWorkflow(unittest.TestCase):
         # The naive build fails: the later phases still start.
         started = isolated(failing=[self.NAIVE])
         self.assertEqual([name for name in self.LATER_PHASES if name in started], self.LATER_PHASES)
+        # Build failure still records the checkpoint and runs the real tests.
+        started = isolated(failing=[self.LATER_PHASES[0]])
+        self.assertIn("Upload census parts after the declared-feature build", started)
+        self.assertIn(self.LATER_PHASES[1], started)
         # A numbered job starts the steps it always had, also when its
         # census fails, and none of the isolated job's.
         self.assertEqual(self.started(steps, "3"), self.EVERY_JOBS_STEPS)
@@ -2501,7 +2814,7 @@ class CensusWorkflow(unittest.TestCase):
         self.assertEqual([(step["name"], step["if"], step["run"]) for step in whole],
                          [("Standalone census", f"${{{{ matrix.shard != '{pcj.ISOLATED}' }}}}", self.RUN)])
         for step in started:
-            self.assertEqual(step["run"][: len(self.RUN)], self.RUN, step["name"])
+            self.assertEqual(step["run"].count(self.RUN[1]), 1, step["name"])
         self.assertNotIn("STANDALONE_CENSUS_ARGS", text)
         self.assertNotIn("--shard", text)
         self.assertNotIn("published-crates-standalone-census", text)
@@ -2510,26 +2823,26 @@ class CensusWorkflow(unittest.TestCase):
         steps = workflow_census_steps()
         names = [step["name"] for step in steps]
         phased = [index for index, step in enumerate(steps) if step["run"] is not None and "--phase" in step["run"]]
-        # Exactly the census's steps, in its order: the packaging, then the
-        # same commands, each once.
+        # Keep the original commands in order with one build checkpoint.
         self.assertEqual([steps[index]["run"] for index in phased],
-                         [[*self.RUN, "--phase", phase] for phase in pcs.CENSUS_STEPS])
+                         [self.phase_command(phase) for phase in pcs.ISOLATED_STEPS])
         self.assertEqual([steps[index]["name"] for index in phased], [
             "Standalone census, packaging (before phase 1)",
             "Standalone census, phase 1 of 4 (naive build)",
+            "Standalone census, phase 2 of 4 (build with declared features)",
             "Standalone census, phase 2 of 4 (tests)",
             "Standalone census, phase 3 of 4 (standalone test names)",
             "Standalone census, phase 4 of 4 (workspace test names, report)",
         ])
         # Phase, its upload, the next phase, its upload, ..., then the report.
         first = names.index("Standalone census") + 1
-        self.assertEqual(phased, list(range(first, first + 2 * len(pcs.CENSUS_STEPS), 2)))
+        self.assertEqual(phased, list(range(first, first + 2 * len(pcs.ISOLATED_STEPS), 2)))
         report = names.index("Upload census report")
         self.assertEqual(report, phased[-1] + 2)
         self.assertEqual(report, len(steps) - 1)
         parts = pcs.census_part_path(pathlib.Path(self.OUT), "crate", "phase").parent.as_posix()
         self.assertEqual(parts, f"{self.OUT}/parts")
-        for number, (index, phase) in enumerate(zip(phased, pcs.CENSUS_STEPS)):
+        for number, index, phase in zip((0, 1, 2, 2, 3, 4), phased, pcs.ISOLATED_STEPS, strict=True):
             with self.subTest(phase=phase):
                 step, upload = steps[index], steps[index + 1]
                 # The packaging starts when the job's setup passed, and the
@@ -2547,7 +2860,7 @@ class CensusWorkflow(unittest.TestCase):
                                  f"published-crates-standalone-${{{{ matrix.shard }}}}-phase-{number}-{phase}")
                 self.assertEqual(upload["paths"], [parts, f"{self.OUT}/logs"])
         artifacts = [step["artifact"] for step in steps if step["artifact"] is not None]
-        self.assertEqual(len(artifacts), len(pcs.CENSUS_STEPS) + 1)
+        self.assertEqual(len(artifacts), len(pcs.ISOLATED_STEPS) + 1)
         self.assertEqual(len(set(artifacts)), len(artifacts), "an artifact name of its own per upload")
         # The report's upload is every job's, as before the phases.
         self.assertEqual((steps[report]["if"], steps[report]["artifact"], steps[report]["paths"]),

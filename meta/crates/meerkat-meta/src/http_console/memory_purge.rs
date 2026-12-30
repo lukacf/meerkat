@@ -10,13 +10,13 @@ use super::*;
 pub(super) fn purge_requirements(
     identity: Option<String>,
     params: &Value,
-) -> Vec<(&'static str, Option<String>)> {
+) -> Vec<ConsoleRequirement> {
     let target = if params.get("identity").is_some() {
         identity
     } else {
         None
     };
-    vec![(crate::access::ACTION_AGENT_MEMORY_ADMIN, target)]
+    vec![(crate::access::ACTION_AGENT_MEMORY_ADMIN, target.into())]
 }
 
 /// Whether `method` is the purge, which names the identity whose memory

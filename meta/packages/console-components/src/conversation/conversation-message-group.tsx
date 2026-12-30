@@ -1,4 +1,5 @@
 import { CompletedToolDisclosure, ConversationRowStateScope, groupRoutineToolRows } from "./presentation-policy";
+import { renderRowsWithReceipts, type RowReceipts } from "./conversation-approvals";
 import type { MarkdownUrlPolicy } from "./conversation-markdown";
 import clsx from "clsx";
 import { Fragment } from "react";
@@ -83,6 +84,7 @@ export function groupCopyText(group: ConversationTimelineGroup): string {
 
 type ConversationMessageGroupProps = {
   group: ConversationTimelineGroup;
+  receipts?: RowReceipts;
   compact?: boolean;
   Icon?: IconRenderer | null;
   markdownUrlPolicy?: MarkdownUrlPolicy;
@@ -93,6 +95,7 @@ type ConversationMessageGroupProps = {
 
 export function ConversationMessageGroup({
   group,
+  receipts,
   compact = false,
   Icon,
   markdownUrlPolicy,
@@ -106,7 +109,7 @@ export function ConversationMessageGroup({
   if (isUserGroup) {
     return (
       <>
-        {group.entries.map((entry) => (
+        {renderRowsWithReceipts(group.entries, receipts, rows => rows.map((entry) => (
           <div className="cc-conversation-row" data-conversation-row-id={entry.renderKey ?? entry.id} key={entry.renderKey ?? entry.id}>
             <ConversationRowStateScope rowId={entry.renderKey ?? entry.id}>
               <ConversationMessageView
@@ -120,7 +123,7 @@ export function ConversationMessageGroup({
               />
             </ConversationRowStateScope>
           </div>
-        ))}
+        )))}
       </>
     );
   }
@@ -149,12 +152,12 @@ export function ConversationMessageGroup({
         </div>
       ) : null}
       <div className="cc-message-group__body">
-        {groupRoutineToolRows(group.entries, (entry) => entry.kind === "message" && !entry.taskKind && !entry.taskLabel && entry.variant === "rich" ? entry.blocks : undefined).map((run) => {
+        {renderRowsWithReceipts(group.entries, receipts, rows => groupRoutineToolRows(rows, (entry) => entry.kind === "message" && !entry.taskKind && !entry.taskLabel && entry.variant === "rich" ? entry.blocks : undefined).map((run) => {
           const rows = run.rows.map((entry) => <div className="cc-conversation-row" data-conversation-row-id={entry.renderKey ?? entry.id} key={entry.renderKey ?? entry.id}>
             <ConversationRowStateScope rowId={entry.renderKey ?? entry.id}><ConversationMessageView compact={compact} entry={entry} Icon={Icon} onFlowRunMessageMember={onFlowRunMessageMember} onFlowRunRestore={onFlowRunRestore} workGraphActions={workGraphActions} markdownUrlPolicy={markdownUrlPolicy} /></ConversationRowStateScope>
           </div>);
           return <Fragment key={run.rows[0].renderKey ?? run.rows[0].id}>{run.tools.length >= 2 ? <CompletedToolDisclosure blocks={run.tools}>{rows}</CompletedToolDisclosure> : rows}</Fragment>;
-        })}
+        }))}
       </div>
       {showGroupCopy ? (
         <div className="cc-message-group__actions">

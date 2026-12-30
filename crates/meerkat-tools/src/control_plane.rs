@@ -53,6 +53,10 @@ pub struct CatalogControlVisibilityProvider {
     /// failing as an unreadable scope does. `None` never fails.
     #[cfg(test)]
     filter_reads_before_failure: RwLock<Option<usize>>,
+    /// Test-only: whether the read of the owner's deferred authority catalog
+    /// fails, as the read of an owner that cannot be asked does.
+    #[cfg(test)]
+    authority_catalog_reads_fail: std::sync::atomic::AtomicBool,
 }
 
 impl CatalogControlVisibilityProvider {
@@ -86,6 +90,14 @@ impl CatalogControlVisibilityProvider {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some(successful_reads);
+    }
+
+    /// Test-only: fail every later read of the owner's deferred authority
+    /// catalog, as the read of an owner that cannot be asked does.
+    #[cfg(test)]
+    fn fail_authority_catalog_reads_for_test(&self) {
+        self.authority_catalog_reads_fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Resolve the visibility facts the deferred-load path needs from a *bound*
@@ -122,6 +134,46 @@ impl CatalogControlVisibilityProvider {
             visibility_state,
             visible_tool_names,
         })
+    }
+
+    /// The deferred names the bound scope's owner backs now, each with the
+    /// witness it holds: the names a deferred request can be made for, and
+    /// from which source. `Ok(None)` is an owner that keeps no such catalog
+    /// and backs every name. Fail-closed: an absent scope or a failed read
+    /// yields [`NoToolScope`], so the caller makes no request of an owner it
+    /// could not ask.
+    ///
+    /// In tests, an injected `visibility_state_override` stands in for a
+    /// bound scope whose owner keeps no catalog.
+    fn deferred_authority_catalog(
+        &self,
+    ) -> Result<Option<BTreeMap<meerkat_core::ToolName, ToolVisibilityWitness>>, NoToolScope> {
+        #[cfg(test)]
+        if self
+            .visibility_state_override
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+        {
+            return Ok(None);
+        }
+        #[cfg(test)]
+        if self
+            .authority_catalog_reads_fail
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(NoToolScope);
+        }
+
+        let guard = self
+            .scope
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .ok_or(NoToolScope)?
+            .deferred_authority_catalog()
+            .map_err(|_| NoToolScope)
     }
 
     /// The bound scope's staged session filters, composed once for a caller
@@ -164,13 +216,6 @@ impl CatalogControlVisibilityProvider {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let scope = guard.as_ref().ok_or(NoToolScope)?;
         scope.staged_session_filters().map_err(|_| NoToolScope)
-    }
-
-    /// Whether the bound scope's staged session filters allow one name: one
-    /// read of [`Self::staged_session_filters`], for the load path, which
-    /// answers each name it is asked for by itself.
-    fn staged_session_filters_allow_name(&self, name: &str) -> Result<bool, NoToolScope> {
-        Ok(self.staged_session_filters()?.allows(name))
     }
 }
 
@@ -300,6 +345,48 @@ impl CatalogControlDispatcher {
         Some(ToolVisibilityWitness {
             last_seen_provenance: Some(tool_provenance.clone()),
         })
+    }
+
+    /// Whether the session holds a load of `name`, applied at a boundary or
+    /// still staged, that was witnessed with another source than
+    /// `provenance` names. The comparison is the one tool visibility makes:
+    /// the source's kind and id, not the artifact. A load whose witness
+    /// names no source binds the name to none.
+    fn held_by_another_source(
+        visibility_state: &SessionToolVisibilityState,
+        name: &str,
+        provenance: &ToolProvenance,
+    ) -> bool {
+        let held = visibility_state
+            .active_requested_deferred_names
+            .contains(name)
+            || visibility_state
+                .staged_requested_deferred_names
+                .contains(name);
+        held && visibility_state
+            .requested_witnesses
+            .get(name)
+            .and_then(|witness| witness.last_seen_provenance.as_ref())
+            .is_some_and(|held_from| !held_from.same_source(provenance))
+    }
+
+    /// Whether the scope's owner backs a deferred request for `name` from
+    /// the source `provenance` names. `backed` is the owner's deferred tool
+    /// authority catalog; an owner that keeps none (`None`) backs every
+    /// name. The comparison is the one the owner makes: the source's kind
+    /// and id, not the artifact.
+    fn backed_by_the_owner(
+        backed: Option<&BTreeMap<meerkat_core::ToolName, ToolVisibilityWitness>>,
+        name: &str,
+        provenance: &ToolProvenance,
+    ) -> bool {
+        let Some(backed) = backed else {
+            return true;
+        };
+        backed
+            .get(name)
+            .and_then(|witness| witness.last_seen_provenance.as_ref())
+            .is_some_and(|backed_from| backed_from.same_source(provenance))
     }
 
     fn search_results(&self, args: SearchArgs) -> SearchResponse {
@@ -456,6 +543,18 @@ impl CatalogControlDispatcher {
         let mut accepted_authorities = BTreeMap::new();
         let mut noop_names = BTreeSet::new();
         let mut resolutions = Vec::new();
+        // The session's filters, composed at most once for the whole load:
+        // when the first name needs them, and not at all when no name does
+        // (a load of names that are unknown, inline or already asked for
+        // reads nothing). What that one read answered, an unreadable scope
+        // included, is what every name of this load is held against.
+        let mut session_filters: Option<Result<meerkat_core::ComposedToolFilter, NoToolScope>> =
+            None;
+        // The deferred names the scope's owner backs, read at most once for
+        // the whole load, when the first name is about to be accepted.
+        let mut backed_names: Option<
+            Result<Option<BTreeMap<meerkat_core::ToolName, ToolVisibilityWitness>>, NoToolScope>,
+        > = None;
 
         for name in args.names {
             let Some(entry) = catalog
@@ -519,10 +618,11 @@ impl CatalogControlDispatcher {
                         });
                         continue;
                     }
-                    match self
-                        .visibility_provider
-                        .staged_session_filters_allow_name(&name)
-                    {
+                    let allowed = session_filters
+                        .get_or_insert_with(|| self.visibility_provider.staged_session_filters())
+                        .as_ref()
+                        .map(|filters| filters.allows(&name));
+                    match allowed {
                         Ok(true) => {}
                         Ok(false) => {
                             resolutions.push(ToolCatalogLoadResolution {
@@ -535,7 +635,7 @@ impl CatalogControlDispatcher {
                         }
                         // The scope authority could not project filter truth:
                         // fail closed, never compose a local fallback filter.
-                        Err(NoToolScope) => {
+                        Err(_) => {
                             resolutions.push(ToolCatalogLoadResolution {
                                 name,
                                 accepted: false,
@@ -548,6 +648,52 @@ impl CatalogControlDispatcher {
                         }
                     }
                     if !entry.currently_callable() {
+                        resolutions.push(ToolCatalogLoadResolution {
+                            name,
+                            accepted: false,
+                            accepted_noop: false,
+                            rejected_reason: Some(
+                                ToolCatalogLoadRejectedReason::TemporarilyUnavailable,
+                            ),
+                        });
+                        continue;
+                    }
+                    // A name the session holds a load of stays bound to the
+                    // source that load was witnessed with, and the generated
+                    // authority refuses a request for it from another source.
+                    // The name is refused here with its own reason, so that
+                    // the authority is not asked for a change it refuses and
+                    // the run goes on. The other names of this load are
+                    // still judged.
+                    if Self::held_by_another_source(&visibility_state, name.as_str(), provenance) {
+                        resolutions.push(ToolCatalogLoadResolution {
+                            name,
+                            accepted: false,
+                            accepted_noop: false,
+                            rejected_reason: Some(
+                                ToolCatalogLoadRejectedReason::HeldByAnotherSource,
+                            ),
+                        });
+                        continue;
+                    }
+                    // The scope's owner backs the deferred names the last
+                    // model-call boundary mounted, each from the source it
+                    // mounted then, and refuses a request for any other. The
+                    // catalog read here is the dispatcher's as it stands, so
+                    // a name a source brought since that boundary, or took
+                    // over while no load holds it, is not backed yet. The
+                    // name is put off: the next boundary backs it, and one
+                    // precedes the model's next call. An owner that cannot
+                    // be asked is not asked for a request either.
+                    let backed = backed_names
+                        .get_or_insert_with(|| {
+                            self.visibility_provider.deferred_authority_catalog()
+                        })
+                        .as_ref()
+                        .is_ok_and(|backed| {
+                            Self::backed_by_the_owner(backed.as_ref(), name.as_str(), provenance)
+                        });
+                    if !backed {
                         resolutions.push(ToolCatalogLoadResolution {
                             name,
                             accepted: false,
@@ -2142,6 +2288,52 @@ mod tests {
         );
     }
 
+    /// A load reads the session's filters once, however many names it is
+    /// asked for. With one read allowed, a load of all three deferred tools
+    /// accepts all three; the next load needs a read of its own and gets
+    /// none, so its name is refused as temporarily unavailable.
+    #[tokio::test]
+    async fn load_reads_the_session_filters_once() {
+        let (control, visibility_provider) = control_over_three_deferred();
+        visibility_provider.fail_filter_reads_after_for_test(1);
+        let names = [
+            "first_deferred_tool",
+            "second_deferred_tool",
+            "third_deferred_tool",
+        ];
+
+        let outcome = control
+            .dispatch(search_call(LOAD_TOOL_NAME, json!({ "names": names })))
+            .await
+            .unwrap();
+        let answer = outcome.result.text_content();
+        let response: LoadResponse = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            response.accepted_names, names,
+            "one read of the filters serves the whole load: {answer}"
+        );
+
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["first_deferred_tool"] }),
+            ))
+            .await
+            .unwrap();
+        let answer = outcome.result.text_content();
+        let response: LoadResponse = serde_json::from_str(&answer).unwrap();
+        assert_eq!(
+            response.resolutions,
+            vec![ToolCatalogLoadResolution {
+                name: "first_deferred_tool".to_string(),
+                accepted: false,
+                accepted_noop: false,
+                rejected_reason: Some(ToolCatalogLoadRejectedReason::TemporarilyUnavailable),
+            }],
+            "the next load reads the filters again: {answer}"
+        );
+    }
+
     /// Gate (#201): with a `ToolScope` bound, behavior is unchanged — a valid
     /// deferred load is accepted and the `RequestDeferredTools` effect is
     /// emitted as before.
@@ -2335,6 +2527,464 @@ mod tests {
             outcome.session_effects.is_empty(),
             "mismatched deferred owner/provenance authority must not be staged"
         );
+    }
+
+    fn session_tool_of(name: &str, source: &str) -> Arc<ToolDef> {
+        Arc::new(ToolDef {
+            audience: Default::default(),
+            name: name.into(),
+            description: format!("{name} of {source}"),
+            input_schema: json!({ "type": "object" }),
+            provenance: Some(callback_provenance(source)),
+        })
+    }
+
+    /// A session that holds a load of a name from one source does not load a
+    /// same-name tool of another source: the name stays with its first
+    /// source. The control tool refuses that name itself with
+    /// `held_by_another_source`, for a load a boundary applied and for one
+    /// still staged. It still judges the other names of the same load, and
+    /// its effect does not carry the refused name, so the machine is never
+    /// asked for a change it refuses.
+    #[tokio::test]
+    async fn load_refuses_a_name_the_session_holds_from_another_source() {
+        for applied in [true, false] {
+            let first = session_tool_of("orders_lookup", "first");
+            let second = session_tool_of("orders_lookup", "second");
+            let beside = session_tool_of("stock_count", "first");
+            let scope = generated_visibility_scope(
+                vec![Arc::clone(&first), Arc::clone(&beside)].into(),
+                ["orders_lookup".into(), "stock_count".into()]
+                    .into_iter()
+                    .collect(),
+            );
+            scope
+                .add_requested_deferred_authorities(&[
+                    meerkat_core::DeferredToolLoadAuthority::new(
+                        "orders_lookup",
+                        meerkat_core::ToolVisibilityWitness {
+                            last_seen_provenance: first.provenance.clone(),
+                        },
+                    ),
+                ])
+                .expect("the load from the first source is accepted");
+            if applied {
+                scope
+                    .apply_staged(vec![Arc::clone(&first), Arc::clone(&beside)].into())
+                    .expect("a boundary applies the load");
+                scope
+                    .apply_staged(vec![Arc::clone(&second), Arc::clone(&beside)].into())
+                    .expect("a boundary takes the second source's tool");
+            }
+            let dispatcher = Arc::new(ExactCatalogDispatcher {
+                tools: vec![Arc::clone(&second), Arc::clone(&beside)].into(),
+                catalog: vec![
+                    ToolCatalogEntry::session_deferred(
+                        Arc::clone(&second),
+                        true,
+                        callback_provenance("second"),
+                    ),
+                    ToolCatalogEntry::session_deferred(
+                        Arc::clone(&beside),
+                        true,
+                        callback_provenance("first"),
+                    ),
+                ]
+                .into(),
+                pending_sources: Arc::from([]),
+                may_require_control_plane: false,
+            });
+            let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+            visibility_provider.set_scope(scope);
+            let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
+
+            let outcome = control
+                .dispatch(search_call(
+                    LOAD_TOOL_NAME,
+                    json!({ "names": ["orders_lookup", "stock_count"] }),
+                ))
+                .await
+                .unwrap();
+            let answer: serde_json::Value =
+                serde_json::from_str(&outcome.result.text_content()).unwrap();
+
+            assert_eq!(
+                answer["accepted_names"],
+                json!(["stock_count"]),
+                "applied {applied}: only the other name of the load is accepted: {answer}"
+            );
+            assert_eq!(
+                answer["resolutions"],
+                json!([
+                    {
+                        "name": "orders_lookup",
+                        "accepted": false,
+                        "rejected_reason": "held_by_another_source"
+                    },
+                    { "name": "stock_count", "accepted": true }
+                ]),
+                "applied {applied}: the held name is refused with its cause, the other is judged"
+            );
+            assert_eq!(outcome.session_effects.len(), 1, "applied {applied}");
+            let effect = serde_json::to_value(&outcome.session_effects[0]).unwrap();
+            assert_eq!(effect["effect_type"], "request_deferred_tools");
+            let asked = effect["authorities"]
+                .as_array()
+                .expect("the effect lists its authorities")
+                .iter()
+                .map(|authority| authority["name"].clone())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                asked,
+                vec![json!("stock_count")],
+                "applied {applied}: the machine is not asked for the refused name"
+            );
+        }
+    }
+
+    /// A CONTROL for the comparison the refusal makes: the source's kind and
+    /// id, not the artifact. A name the session holds a staged load of from
+    /// the same source, witnessed before that source named an artifact, is
+    /// not refused as held by another source: the load is accepted with the
+    /// witness of the tool as it is mounted now.
+    #[tokio::test]
+    async fn load_does_not_refuse_a_name_held_from_the_same_source_under_another_artifact() {
+        let loaded = session_tool_of("orders_lookup", "first");
+        let mut mounted = (*loaded).clone();
+        mounted.provenance = mounted.provenance.map(|provenance| {
+            provenance.with_artifact(
+                meerkat_core::types::ToolArtifactRef::new("pkg.orders", "sha256:aa").unwrap(),
+            )
+        });
+        let mounted = Arc::new(mounted);
+        let scope = generated_visibility_scope(
+            vec![Arc::clone(&loaded)].into(),
+            ["orders_lookup".into()].into_iter().collect(),
+        );
+        scope
+            .add_requested_deferred_authorities(&[meerkat_core::DeferredToolLoadAuthority::new(
+                "orders_lookup",
+                meerkat_core::ToolVisibilityWitness {
+                    last_seen_provenance: loaded.provenance.clone(),
+                },
+            )])
+            .expect("the load is accepted");
+        let dispatcher = Arc::new(ExactCatalogDispatcher {
+            tools: vec![Arc::clone(&mounted)].into(),
+            catalog: vec![ToolCatalogEntry::session_deferred(
+                Arc::clone(&mounted),
+                true,
+                mounted.provenance.clone().expect("a sourced tool"),
+            )]
+            .into(),
+            pending_sources: Arc::from([]),
+            may_require_control_plane: false,
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        visibility_provider.set_scope(scope);
+        let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
+
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["orders_lookup"] }),
+            ))
+            .await
+            .unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_str(&outcome.result.text_content()).unwrap();
+
+        assert_eq!(
+            answer["resolutions"],
+            json!([{ "name": "orders_lookup", "accepted": true }]),
+            "the same source under another artifact is not another source: {answer}"
+        );
+        assert_eq!(outcome.session_effects.len(), 1);
+    }
+
+    /// The authorities of the deferred request an outcome carries, or none.
+    fn requested_authorities(
+        outcome: &meerkat_core::ToolDispatchOutcome,
+    ) -> Vec<meerkat_core::DeferredToolLoadAuthority> {
+        outcome
+            .session_effects
+            .iter()
+            .find_map(|effect| match effect {
+                SessionEffect::RequestDeferredTools { authorities } => Some(authorities.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// A model-call boundary over `tools`, each of which waits behind the
+    /// catalog: the staged loads are promoted and the scope's owner is given
+    /// the catalog of those tools.
+    fn boundary_over_waiting_tools(scope: &ToolScope, tools: &[Arc<ToolDef>]) {
+        let promoted = scope
+            .promote_staged_visibility()
+            .expect("the boundary promotes the staged loads");
+        scope
+            .apply_staged_projection(
+                tools.to_vec().into(),
+                HashSet::new(),
+                tools.iter().map(|tool| tool.name.clone()).collect(),
+                &promoted,
+            )
+            .expect("the boundary mounts the tools");
+    }
+
+    /// The generated authority backs the deferred names the last model-call
+    /// boundary mounted. The load reads the dispatcher's catalog as it stands
+    /// at the call, so a name a source brought since that boundary is in the
+    /// catalog and is not backed yet. The load puts that name off with
+    /// `temporarily_unavailable`, still judges the other names, and its
+    /// effect does not carry the name: the authority is not asked for a
+    /// change it refuses, and the run goes on. After the boundary that mounts
+    /// the tool the load of the name is accepted, and the authority takes it.
+    #[tokio::test]
+    async fn load_puts_off_a_name_the_authority_does_not_back_yet() {
+        let beside = session_tool_of("stock_count", "first");
+        let late = session_tool_of("returns_lookup", "first");
+        // The last boundary mounted `stock_count` alone.
+        let scope = generated_visibility_scope(
+            vec![Arc::clone(&beside)].into(),
+            ["stock_count".into()].into_iter().collect(),
+        );
+        // The source has brought `returns_lookup` since.
+        let dispatcher = Arc::new(ExactCatalogDispatcher {
+            tools: vec![Arc::clone(&late), Arc::clone(&beside)].into(),
+            catalog: vec![
+                ToolCatalogEntry::session_deferred(
+                    Arc::clone(&late),
+                    true,
+                    callback_provenance("first"),
+                ),
+                ToolCatalogEntry::session_deferred(
+                    Arc::clone(&beside),
+                    true,
+                    callback_provenance("first"),
+                ),
+            ]
+            .into(),
+            pending_sources: Arc::from([]),
+            may_require_control_plane: false,
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        visibility_provider.set_scope(scope.clone());
+        let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
+
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["returns_lookup", "stock_count"] }),
+            ))
+            .await
+            .unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_str(&outcome.result.text_content()).unwrap();
+        assert_eq!(
+            answer["accepted_names"],
+            json!(["stock_count"]),
+            "only the name the authority backs is accepted: {answer}"
+        );
+        assert_eq!(
+            answer["resolutions"],
+            json!([
+                {
+                    "name": "returns_lookup",
+                    "accepted": false,
+                    "rejected_reason": "temporarily_unavailable"
+                },
+                { "name": "stock_count", "accepted": true }
+            ]),
+            "the name that is not backed yet is put off, the other is judged"
+        );
+        let asked = requested_authorities(&outcome);
+        assert_eq!(
+            asked
+                .iter()
+                .map(|authority| authority.name.to_string())
+                .collect::<Vec<_>>(),
+            vec!["stock_count".to_string()],
+            "the authority is not asked for the name it does not back"
+        );
+        scope
+            .add_requested_deferred_authorities(&asked)
+            .expect("the authority takes what the load accepted");
+
+        boundary_over_waiting_tools(&scope, &[Arc::clone(&late), Arc::clone(&beside)]);
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["returns_lookup"] }),
+            ))
+            .await
+            .unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_str(&outcome.result.text_content()).unwrap();
+        assert_eq!(
+            answer["resolutions"],
+            json!([{ "name": "returns_lookup", "accepted": true }]),
+            "after the boundary that mounts the tool the load is accepted: {answer}"
+        );
+        scope
+            .add_requested_deferred_authorities(&requested_authorities(&outcome))
+            .expect("the authority takes the load made after the boundary");
+    }
+
+    /// The load asks the scope's owner which names it backs. When the owner
+    /// cannot be asked (its read fails), the load makes no request of it:
+    /// every name that waits behind the catalog is put off with
+    /// `temporarily_unavailable`, the outcome carries no effect, and a name
+    /// the catalog does not hold is still judged for what it is.
+    #[tokio::test]
+    async fn load_puts_off_every_waiting_name_when_the_owner_cannot_be_asked() {
+        let first = session_tool_of("stock_count", "first");
+        let second = session_tool_of("returns_lookup", "first");
+        let scope = generated_visibility_scope(
+            vec![Arc::clone(&first), Arc::clone(&second)].into(),
+            ["stock_count".into(), "returns_lookup".into()]
+                .into_iter()
+                .collect(),
+        );
+        let dispatcher = Arc::new(ExactCatalogDispatcher {
+            tools: vec![Arc::clone(&first), Arc::clone(&second)].into(),
+            catalog: vec![
+                ToolCatalogEntry::session_deferred(
+                    Arc::clone(&first),
+                    true,
+                    callback_provenance("first"),
+                ),
+                ToolCatalogEntry::session_deferred(
+                    Arc::clone(&second),
+                    true,
+                    callback_provenance("first"),
+                ),
+            ]
+            .into(),
+            pending_sources: Arc::from([]),
+            may_require_control_plane: false,
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        visibility_provider.set_scope(scope);
+        visibility_provider.fail_authority_catalog_reads_for_test();
+        let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
+
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["stock_count", "no_such_tool", "returns_lookup"] }),
+            ))
+            .await
+            .unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_str(&outcome.result.text_content()).unwrap();
+        assert_eq!(
+            answer["accepted_names"],
+            json!([]),
+            "no name is accepted while the owner cannot be asked: {answer}"
+        );
+        let resolutions = answer["resolutions"]
+            .as_array()
+            .expect("one resolution for each name");
+        let resolution = |name: &str| {
+            resolutions
+                .iter()
+                .find(|resolution| resolution["name"] == name)
+                .expect("a resolution for the name")
+        };
+        for name in ["stock_count", "returns_lookup"] {
+            assert_eq!(resolution(name)["accepted"], false, "{answer}");
+            assert_eq!(
+                resolution(name)["rejected_reason"],
+                "temporarily_unavailable",
+                "a name that waits behind the catalog is put off: {answer}"
+            );
+        }
+        assert_eq!(resolution("no_such_tool")["accepted"], false, "{answer}");
+        assert_ne!(
+            resolution("no_such_tool")["rejected_reason"],
+            "temporarily_unavailable",
+            "a name the catalog does not hold is judged for what it is: {answer}"
+        );
+        assert!(
+            requested_authorities(&outcome).is_empty(),
+            "the outcome carries no effect: the owner is asked for nothing"
+        );
+    }
+
+    /// The same when another source took a name since the last boundary and
+    /// the session holds no load of it: the authority still backs the name
+    /// from the source that boundary mounted, and a request witnessed with
+    /// the other source is one it refuses. The load puts the name off, with
+    /// no effect; after the boundary that mounts the other source's tool it
+    /// is accepted, and the authority takes it.
+    #[tokio::test]
+    async fn load_puts_off_a_name_the_authority_backs_from_another_source() {
+        let first = session_tool_of("orders_lookup", "first");
+        let second = session_tool_of("orders_lookup", "second");
+        // The last boundary mounted the first source's tool.
+        let scope = generated_visibility_scope(
+            vec![Arc::clone(&first)].into(),
+            ["orders_lookup".into()].into_iter().collect(),
+        );
+        // The second source carries the name now.
+        let dispatcher = Arc::new(ExactCatalogDispatcher {
+            tools: vec![Arc::clone(&second)].into(),
+            catalog: vec![ToolCatalogEntry::session_deferred(
+                Arc::clone(&second),
+                true,
+                callback_provenance("second"),
+            )]
+            .into(),
+            pending_sources: Arc::from([]),
+            may_require_control_plane: false,
+        });
+        let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
+        visibility_provider.set_scope(scope.clone());
+        let control = CatalogControlDispatcher::new(dispatcher, visibility_provider);
+
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["orders_lookup"] }),
+            ))
+            .await
+            .unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_str(&outcome.result.text_content()).unwrap();
+        assert_eq!(
+            answer["resolutions"],
+            json!([{
+                "name": "orders_lookup",
+                "accepted": false,
+                "rejected_reason": "temporarily_unavailable"
+            }]),
+            "the name the authority backs from another source is put off: {answer}"
+        );
+        assert!(
+            outcome.session_effects.is_empty(),
+            "the authority is not asked for a request it refuses"
+        );
+
+        boundary_over_waiting_tools(&scope, &[Arc::clone(&second)]);
+        let outcome = control
+            .dispatch(search_call(
+                LOAD_TOOL_NAME,
+                json!({ "names": ["orders_lookup"] }),
+            ))
+            .await
+            .unwrap();
+        let answer: serde_json::Value =
+            serde_json::from_str(&outcome.result.text_content()).unwrap();
+        assert_eq!(
+            answer["resolutions"],
+            json!([{ "name": "orders_lookup", "accepted": true }]),
+            "after the boundary that mounts the other source's tool the load is accepted: {answer}"
+        );
+        scope
+            .add_requested_deferred_authorities(&requested_authorities(&outcome))
+            .expect("the authority takes the load made after the boundary");
     }
 
     #[tokio::test]

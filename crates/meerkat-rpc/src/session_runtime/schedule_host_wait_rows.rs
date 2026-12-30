@@ -1543,3 +1543,205 @@ fn the_rpc_host_answers_a_wake_by_the_typed_class_of_the_readyings_refusal() {
          fired occurrence: the same three"
     );
 }
+
+/// Hold the real host's arm answer without changing its request or outcome.
+/// `open_wait_with_timer` cannot insert its wait until this answer is returned.
+struct HoldRealWaitTimerBeforeInsert {
+    inner: Arc<dyn meerkat::WorkWaitTimer>,
+    armed: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    seen: std::sync::Mutex<Option<(meerkat::WorkWaitTimerRequest, String)>>,
+}
+
+#[async_trait::async_trait]
+impl meerkat::WorkWaitTimer for HoldRealWaitTimerBeforeInsert {
+    async fn arm(
+        &self,
+        request: &meerkat::WorkWaitTimerRequest,
+    ) -> Result<meerkat::WorkWaitTimerArmed, meerkat::WorkWaitTimerError> {
+        let armed = self.inner.arm(request).await?;
+        *self.seen.lock().expect("arm observation") =
+            Some((request.clone(), armed.timer_schedule_id.clone()));
+        self.armed.notify_one();
+        self.release.notified().await;
+        Ok(armed)
+    }
+
+    fn wakes_may_be_owed(&self) {
+        self.inner.wakes_may_be_owed();
+    }
+}
+
+/// A wait the tool admitted does not lose its deadline when its real timer
+/// runs before the wait is recorded. The host's own timer is armed, and its
+/// answer is held until the timer's occurrence has completed with no wait
+/// stored; the open then records the wait and observes it at once, so the
+/// waiter's wake is owed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_wait_still_owes_its_wake_when_the_real_timer_completed_before_insert() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let runtime = realm_runtime(&temp, "rpc-held-wait-insert").await;
+    runtime
+        .ensure_schedule_host_started()
+        .await
+        .expect("start the real RPC schedule host");
+    let item = open_item(&runtime).await;
+    let service = runtime.workgraph_service().expect("WorkGraph service");
+    let slot = service.wait_timer_slot().expect("host timer slot").clone();
+    let real_timer = slot.installed().expect("the host's real timer");
+    let gate = Arc::new(HoldRealWaitTimerBeforeInsert {
+        inner: Arc::clone(&real_timer),
+        armed: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        seen: std::sync::Mutex::new(None),
+    });
+    slot.install(gate.clone());
+    let nobody = meerkat_core::SessionId::new();
+    // Start the 300 ms window when the task runs. If admission or arming
+    // fails, the task returns without ever notifying the gate.
+    let mut opening = tokio::spawn(async move {
+        let deadline = chrono::Utc::now() + chrono::Duration::milliseconds(300);
+        let arguments = json!({
+            "id": item,
+            "until": "closed",
+            "deadline_at": deadline.to_rfc3339(),
+            "waiter": { "kind": "session", "session_id": nobody.to_string() },
+        });
+        let result =
+            meerkat::handle_unscoped_workgraph_tools_call(&service, WAIT, &arguments).await;
+        (deadline, result)
+    });
+    tokio::select! {
+        () = gate.armed.notified() => {}
+        result = &mut opening => panic!("wait returned before the arm gate: {result:?}"),
+    }
+    let (requested, timer_id) = gate
+        .seen
+        .lock()
+        .expect("arm observation")
+        .clone()
+        .expect("the real timer returned an id");
+    // The observer can resume after the deadline. Use the store's
+    // admission time and the real occurrence to prove the ordering.
+    let due = requested.due_at();
+    let timer = meerkat::ScheduleId::parse(&timer_id).expect("real timer id");
+    let waits = meerkat::WorkWaitHost::new(runtime.workgraph_store());
+    assert!(
+        waits
+            .wait(
+                &requested.realm_id,
+                &requested.namespace,
+                &requested.wait_id
+            )
+            .await
+            .expect("read before insert")
+            .is_none(),
+        "the gate holds before the durable wait exists"
+    );
+    let scheduled = runtime
+        .schedule_service()
+        .get(&timer)
+        .await
+        .expect("the armed timer");
+    assert_eq!(
+        scheduled.trigger,
+        meerkat::TriggerSpec::Once { due_at_utc: due }
+    );
+    assert!(
+        matches!(
+            &scheduled.target,
+            meerkat::TargetBinding::HostRunnable(binding) if binding.runnable.as_str() == WORKGRAPH_WAIT_RUNNABLE
+        ),
+        "the actual reserved wait handler is the target"
+    );
+    let mut completed = None;
+    // The existing owed-wake row uses this same 1500 x 20ms hang guard.
+    for _ in 0..1500 {
+        completed = runtime
+            .schedule_service()
+            .list_occurrences(&timer)
+            .await
+            .expect("the timer's actual occurrences")
+            .into_iter()
+            .find(|occurrence| occurrence.phase == meerkat::OccurrencePhase::Completed);
+        if completed.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let completed = completed.expect("the real timer handler completed while insert was held");
+    assert_eq!(completed.due_at_utc, due);
+    assert!(
+        completed.completed_at_utc.is_some_and(|at| at >= due),
+        "the real timer completed at or after its due time"
+    );
+    assert!(
+        waits
+            .wait(
+                &requested.realm_id,
+                &requested.namespace,
+                &requested.wait_id
+            )
+            .await
+            .expect("read after the timer completed")
+            .is_none(),
+        "the actual completed handler ran before the wait was stored"
+    );
+    assert!(
+        !opening.is_finished(),
+        "the open call still awaits the gate"
+    );
+    eprintln!(
+        "HELD_INSERT timer_completed={} wait_absent=true observed_at={} deadline={}",
+        serde_json::to_string(&completed).expect("occurrence receipt"),
+        chrono::Utc::now(),
+        requested.deadline_at
+    );
+    gate.release.notify_one();
+    let (deadline, result) = opening.await.expect("the original open task returns");
+    eprintln!("HELD_INSERT original_open_result={result:?}");
+    let receipt =
+        result.expect("the original eligible wait is admitted after the real arm returns");
+    let opened: meerkat::WorkWait =
+        serde_json::from_value(receipt["wait"].clone()).expect("actual wait receipt");
+    assert_eq!(opened.wait_id, requested.wait_id);
+    assert_eq!(opened.deadline_at, deadline);
+    assert_eq!(
+        receipt["timer_schedule_id"].as_str(),
+        Some(timer_id.as_str())
+    );
+    assert!(
+        opened.created_at < deadline,
+        "the store admitted the wait with a future deadline"
+    );
+    assert_eq!(requested.deadline_at, deadline, "no deadline was changed");
+    assert_eq!(
+        opened.wake_state(meerkat::WorkWaitWakeRecipientKind::Waiter),
+        meerkat::WorkWaitWakeState::Owed,
+        "the open itself owes the wake before any later delivery pass"
+    );
+    slot.install(real_timer);
+    let mut stored = stored_wait(&runtime, &opened).await;
+    for _ in 0..1500 {
+        if stored.wake_state(meerkat::WorkWaitWakeRecipientKind::Waiter)
+            != meerkat::WorkWaitWakeState::NotOwed
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        stored = stored_wait(&runtime, &opened).await;
+    }
+    let actual_wake = stored.wake_state(meerkat::WorkWaitWakeRecipientKind::Waiter);
+    let timer_after = runtime.schedule_service().get(&timer).await;
+    let occurrences_after = runtime.schedule_service().list_occurrences(&timer).await;
+    eprintln!(
+        "HELD_INSERT final_wait={} wake={actual_wake:?} timer_after={timer_after:?} occurrences_after={occurrences_after:?}",
+        serde_json::to_string(&stored).expect("stored wait receipt")
+    );
+    runtime.try_shutdown().await.expect("the runtime stops");
+    assert_eq!(
+        actual_wake,
+        meerkat::WorkWaitWakeState::Owed,
+        "an admitted wait must owe its wake after its real deadline even when the original timer completed before insert"
+    );
+}

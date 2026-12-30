@@ -24,6 +24,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `mob_identity_preparation_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/identity_preparation.rs` — MobMachine host preparation realized by the shell: an identity never seated whose host's rule requires its preparation is unseated for it (a roster-owned one by the declared apply, derived again at each apply, a store-owned one by its create, from its row at a start), and a delivery to it is refused retryable; a settle without a construction commits its receipt and its row and leaves the entry owed its seat, which the shell seats Dormant from its spec or embodies for an owed kickoff, and a `constructed` preparation refuses that settle; a host asks for a held construction of the identity, an attempt the mob owns whose spawn ladder alone may open for the entry, and a settle naming that attempt, decided before its deadline and binding the identity's spec, accepts its activation, journaled by the settle's receipt; from then on no abort, expiry or newer attempt replaces it, and only the membership commit that publishes the construction or its failed publication ends it; an abort, the deadline or a refused construction ends a held attempt with the entry still pending, and an identity holds at most one attempt, emitting the construction resolved, settle resolved and construction ended effects
 - `mob_identity_entry_respawn_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor.rs` — MobMachine refuses a fresh-life respawn of an identity entry's member in every phase an entry lives in, realized by the actor: the respawn routes on that verdict, respawning an entry's member on its own session, and the retire-then-spawn admission answers the refusal typed, emitting the respawn refused effect
 - `mob_rotation_target_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/dormant_seat.rs` — MobMachine rotation targets realized by the actor: a same-session successor starts its retirement archive-only on the member's kept binding with its rotation recorded in one step, and its terminal seats the next incarnation Dormant on the same session after the shell released the runtime and kept the session; a restart records a rotation again from its retirement's start row and re-drives it; the intent and its target are recorded together, and a same-session rotation keeps its binding
+- `mob_build_delivery_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine fences new deliveries to the exact live registration that owes release after a build edit
 - `mob_scoped_release_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine scoped member release realized by the actor: a release scoped to a member incarnation that is not the current one on its session is classified stale and releases nothing
 - `mob_member_release_close_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/member_wake.rs` — MobMachine member release close realized by the actor: the incarnation whose registration a release closes is marked as closing in the step that starts the close, no runtime retire is routed to it while the mark stands, and the close's commit reports its end, a closed registration making the member dormant whatever a release of that registration would be answered by then and a close that closed nothing ending the mark alone
 - `mob_placed_retirement_quiesce_authority` (machine `MobMachine`): `crates/meerkat-mob/src/runtime/actor/retirement_io.rs` — MobMachine placed member retirement quiesce realized by the actor: the retiring incarnation of a host-owned member is marked as requested in the step that starts the stage that asks its host to quiesce it, the step that ends the stage records how the quiesce ended, and the arms that authorize that member's trust cleanups require the recorded outcome
@@ -35,6 +36,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `retire-recover-destroy` — member retires, the retire of an absent identity is answered in every phase, durable incarnation recovery preserves monotone identity history, stops/stopped, resumes, shuts down, and destroys cleanly
 - `explicit-resume-records-held-member-dormant` — In a running or stopped mob, a resume that finds a marked live member without a session records it dormant and emits the owner-ended effect. Repeating the input leaves the state unchanged and emits nothing (meerkat-mob test a_marked_live_member_the_resume_found_without_a_session_is_recorded_dormant_and_stays_held).
 - `member-custody-degraded` — a mob start that cannot restore a seated member's custody for a cause of the member's own records the member degraded (the restore and its cause) in every live phase, a later record replaces the cause, a re-attempt that restores it resolves the record, a record for an unseated identity or in a destroyed mob changes nothing, and an ended seat or a destroy takes the record (crates/meerkat-machine-schema/tests/mob_machine_member_custody_region.rs)
+- `placed-spawn-member-work-orders` — a placed spawn that requires member work orders is refused on a host that did not declare them, after the refusals of the capabilities before it and before the checks that follow it, and admitted on a host that declared them; the admitted spawn records the member, a placed spawn that requires nothing forgets it, and a host cannot drop its declaration while such a member is placed there (meerkat-machine-kernels test target mob_host_member_work_orders)
 - `wiring-and-session-binding` — wire and unwire members, enforce known identity for session bindings, expose pending spawn, member session binding changed, and wiring lifecycle notices
 - `flow-and-run-lifecycle` — run flow, start flow, create run, create frame seed, create loop seed, project frame phase, project loop state, start run, complete flow, finish run, mark completed, kickoff resolve started or failed, kickoff clear, flow terminalized, and force cancel running work
 - `event-subscriptions-and-notices` — subscribe agent, all agent, and mob events; emit member, run, flow, progress, terminal, and wiring notices
@@ -1068,6 +1070,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `BeginSpawnExecDeniedMissingCapabilityMcp`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders`
+  - anchors: (unclaimed)
+  - scenarios: `placed-spawn-member-work-orders`
 - `BeginSpawnExecDeniedOwnerBridgeAbsent`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -1348,15 +1353,6 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ReconcileRunning`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
-- `ReconcileStopped`
-  - anchors: `mob_actor_authority`
-  - scenarios: (unclaimed)
-- `ReconcileCompleted`
-  - anchors: `mob_actor_authority`
-  - scenarios: (unclaimed)
-- `ReconcileDestroyed`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `ObserveRuntimeReady`
@@ -2626,6 +2622,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `RevokeHost`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RevokeHostNotRunningStopped`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `RevokeHostNotRunningCompleted`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `RecoverOrdinaryHostBindRequestRunning`
@@ -4703,6 +4705,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `AuthorizeExplicitResumeMemberHeldStopped`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ClassifyMemberBuildDeliveryPending`
+  - anchors: `mob_build_delivery_authority`
+  - scenarios: (unclaimed)
+- `ClassifyMemberBuildDeliveryClear`
+  - anchors: `mob_build_delivery_authority`
+  - scenarios: (unclaimed)
+- `ClassifyMemberBuildDeliveryInactiveStopped`
+  - anchors: `mob_build_delivery_authority`
+  - scenarios: (unclaimed)
+- `ClassifyMemberBuildDeliveryInactiveCompleted`
+  - anchors: `mob_build_delivery_authority`
+  - scenarios: (unclaimed)
+- `ClassifyMemberBuildDeliveryInactiveDestroyed`
+  - anchors: `mob_build_delivery_authority`
   - scenarios: (unclaimed)
 - `ClassifyMemberReleaseRunning`
   - anchors: (unclaimed)
@@ -6998,6 +7015,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ExplicitResumeMemberOperationOwnerEnded`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `SpawnMemberWorkOrdersNotDeclared`
+  - anchors: (unclaimed)
+  - scenarios: `placed-spawn-member-work-orders`
+- `MemberBuildDeliveryClassified`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 
 ### Invariants
 - `stopped_mob_holds_member_run_starts`
@@ -7102,6 +7125,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `host_capability_maps_cover_bound_hosts`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `placed_members_with_work_orders_are_placed`
+  - anchors: (unclaimed)
+  - scenarios: `placed-spawn-member-work-orders`
 - `remote_committed_members_have_peer_endpoints`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -7124,6 +7150,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `placed_completion_custody_is_input_and_sequence_injective`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `kickoff_starting_excludes_pending_and_cancelled`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `placed_kickoff_custody_sets_are_disjoint`
@@ -7307,6 +7336,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `destroyed_mob_holds_no_member_lifecycle`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `wake_retrying_members_are_dormant_or_waking`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `custody_unrestored_members_are_seated`

@@ -110,6 +110,36 @@ async function post(base, endpoint, body) {
   return { status: response.status, body: await response.json(), cache: response.headers.get("cache-control") };
 }
 
+// The rendering and reload step clicks the App's Refresh button with a real
+// pointer. A coordinate click two iframes deep can fall while the console lays
+// out the reply's first streamed character and never reach the button, and
+// the click still returns without an error (main run 48738866576: no
+// call-tool request, no `tools/call` from the App, and a 30 s wait for a count
+// that could not come). The App's handler disables the button for the length
+// of its call, and that call passes the proxy, so an enabled button with no
+// call-tool request means that no handler is running or has run. Only then is
+// the button clicked again, at most three clicks in all: a click that reached
+// the handler is never repeated, so one activation still dispatches exactly
+// once.
+async function clickRefreshWithPointer({ app, requests }) {
+  const button = app.getByRole("button", { name: "Refresh result" });
+  const appCalls = () => requests.filter(request => request.path === "/console/mcp-apps/call-tool").length;
+  const callsBefore = appCalls();
+  const calls = () => appCalls() - callsBefore;
+  const handlerRan = async () => calls() > 0 || await button.isDisabled({ timeout: 1_000 }).catch(() => false);
+  let clicks = 0;
+  let reached = false;
+  while (!reached && clicks < 3) {
+    await button.click();
+    clicks += 1;
+    const deadline = Date.now() + 5_000;
+    while (!(reached = await handlerRan()) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  return { clicks, reached, calls };
+}
+
 async function exerciseLivePolling({ baseUrl, fixture, page, apps, requests, evidence }) {
   const views = ['display', 'display-two', 'display-three'];
   const barrierCommand = action => post(baseUrl, `${fixture}/model-barrier`, { action, id: 'apps-live-polling' });
@@ -347,11 +377,16 @@ async function main() {
     await page.locator('iframe[title="Interactive tool result"]').first().scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(evidence, "stock-native-app-live.png"), fullPage: true });
     let pollingEvidence;
+    let refresh;
     if (longPolling) {
       pollingEvidence = await exerciseLivePolling({ baseUrl, fixture, page, apps, requests, evidence });
     } else {
-      await app.getByRole("button", { name: "Refresh result" }).click();
-      await app.getByText("8 matching records", { exact: true }).waitFor({ timeout: 30_000 });
+      refresh = await clickRefreshWithPointer({ app, requests });
+      const refreshFacts = () => `Refresh: ${refresh.clicks} pointer click(s), ${refresh.calls()} call-tool request(s)`;
+      assert(refresh.reached, `no pointer click made the App call: the button was never seen disabled and no call-tool request passed the proxy. ${refreshFacts()}`);
+      await app.getByText("8 matching records", { exact: true }).waitFor({ timeout: 30_000 }).catch(error => {
+        throw new Error(`${error.message}\n${refreshFacts()}`);
+      });
     }
     const locatorRequest = requests.find(request => request.path === "/console/mcp-apps/resolve" && request.status === 200
       && JSON.parse(request.body).toolCallId === 'fixture-apps-native-display');
@@ -426,10 +461,17 @@ async function main() {
     ]);
     await fs.writeFile(path.join(evidence, "summary.json"), JSON.stringify({
       passed: true, backend, originalToolCalls: displays.length, appActions: refreshes.length, firstRenderMs,
+      refreshPointerClicks: refresh?.clicks,
       pollActions: polls.length, polling: pollingEvidence, locator, sandboxUrl, evidence,
     }, null, 2));
+    // A passing run that needed more than one pointer click says so on a line
+    // of its own, so the rate of lost clicks can be counted from the job logs.
+    if (refresh?.clicks > 1) {
+      console.log(`LOST POINTER CLICK: Refresh took ${refresh.clicks} pointer clicks; the first ${refresh.clicks - 1} made no App call (${backend} backend)`);
+    }
     console.log(JSON.stringify({ passed: true, backend, evidence, originalToolCalls: displays.length,
-      appActions: refreshes.length, pollActions: polls.length, firstRenderMs, heldMs: pollingEvidence?.heldMs }));
+      appActions: refreshes.length, refreshPointerClicks: refresh?.clicks, pollActions: polls.length, firstRenderMs,
+      heldMs: pollingEvidence?.heldMs }));
   } catch (error) {
     if (backendUrl) {
       await fetch(new URL(`${fixture}/requests`, backendUrl))

@@ -478,6 +478,7 @@ impl SqliteWorkGraphStore {
         // host, and lent no timer.
         Ok(Self {
             path,
+            register_writer: Default::default(),
             attention_continuity_witness: std::sync::Arc::new(std::sync::OnceLock::new()),
             built_for_an_opted_in_host: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,

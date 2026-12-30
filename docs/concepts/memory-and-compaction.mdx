@@ -12,6 +12,9 @@ Meerkat handles long-running conversations with two related but distinct systems
 Compaction keeps the active session within practical context limits.
 Memory gives the agent a way to retrieve discarded context later.
 
+**Examples** · Compare [context compaction](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/013-context-compaction-rs) and [semantic recall](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/014-semantic-memory-rs) in Rust.
+The recall example keeps its index only for the life of the process.
+
 ## Why this is a concept
 
 This is not just an implementation detail or optional addon. It shapes how Meerkat thinks about:
@@ -38,7 +41,7 @@ rewrite, or failed memory projection leaves the original transcript intact.
 ### When compaction rebuilds the memory index
 
 With the HNSW semantic memory store, 0.9.21 rebuilt the session's index
-from the database when finalizing a compaction. On main after 0.9.21, if
+from the database when finalizing a compaction. In 0.9.22, if
 the loaded index still matches the session's rows, finalization embeds and
 adds only the new entries. If the index is not loaded, finalization normally
 leaves it unloaded; the first search still pays the cost of building it.
@@ -76,6 +79,19 @@ conversational user message it preceded. Neither injected context nor a prior
 compaction summary is indexed as ordinary semantic memory.
 
 ## Capacity and cadence
+
+The turn machine issues a compaction check when it enters a model-call
+boundary. The check waits for the measurements of that request. The ordinary
+request path or a fallback can use it once, in the same run. A later boundary
+supersedes an unused check. Ending the run withdraws it.
+The check names the run. The request being composed supplies the current turn
+number and event stream. That distinction matters when the agent advances to
+a new turn between issuing a check and building the request.
+
+A check that rewrites the transcript or appends a notice asks the caller to
+compose the request again. Reusing the prepared request would send a view
+from before the change. Session cadence records how far the session has
+progressed. Reading it cannot start another check.
 
 The default compactor can react to these pressure signals:
 

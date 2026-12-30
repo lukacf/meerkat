@@ -260,6 +260,37 @@ impl MobActor {
             .map_err(MobError::from)
     }
 
+    /// A build edit cannot close an operation owner while any member
+    /// reports to it, or while teardown would end work in its own registry.
+    /// The quiescent close repeats the registry check under its admission
+    /// fence so this observation cannot authorize a racing close.
+    pub(super) async fn build_has_dependents(&self, session: &SessionId) -> Result<bool, MobError> {
+        if !self
+            .members_reporting_to_owner_session(session)
+            .await
+            .is_empty()
+        {
+            return Ok(true);
+        }
+        #[cfg(feature = "runtime-adapter")]
+        if let Some(adapter) = self.runtime_adapter.as_ref()
+            && let Some(registration) = adapter.current_session_registration_witness(session).await
+        {
+            let registry = adapter
+                .ops_lifecycle_registry_if_current_registration(&registration)
+                .await
+                .ok_or_else(|| MobError::LifecycleOperationPending {
+                    intent: format!("registration of '{session}' changed during an edit"),
+                })?;
+            return registry.holds_member_operations(session).map_err(|error| {
+                MobError::Internal(format!(
+                    "cannot read active operations of '{session}': {error}"
+                ))
+            });
+        }
+        Ok(false)
+    }
+
     /// The members of this mob whose dispatched work reports to
     /// `owner_session`, a session other than their own: the union of the
     /// members whose live operation binding names that session (the
@@ -726,6 +757,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover the member host");
@@ -750,6 +782,7 @@ mod tests {
                 external_addressable: true,
                 provision_operation_id: "placed-operation".to_string(),
                 operation_owner_session_id: mob_dsl::SessionId::from_domain(&owner),
+                member_work_orders: false,
             })
             .expect("recover the placed member");
         authority

@@ -62,6 +62,9 @@ fn state_over(runtime: &crate::UnifiedRuntime) -> ConsoleJsonState {
         durable_decisions: Default::default(),
         console_audit: None,
         console_attention: None,
+        allowed_origins: Default::default(),
+        listed_gateways: Default::default(),
+        mcp_door: crate::http_console::ConsoleMcpDoor::Off,
     }
 }
 
@@ -78,6 +81,7 @@ async fn console_status(
         HeaderMap::new(),
         "/console/rpc".parse().expect("uri"),
         json!({"jsonrpc": "2.0", "id": 1, "method": "meta/status", "params": {}}),
+        None,
     )
     .await
     .into_response();
@@ -111,6 +115,7 @@ async fn a_console_request_is_served_for_the_mob_the_hosts_resolver_resolves() {
         Some(&resolver),
         &unnamed,
         "meta/list_members",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .expect("a method that serves one mob resolves");
@@ -128,16 +133,30 @@ async fn a_console_request_is_served_for_the_mob_the_hosts_resolver_resolves() {
     // dispatch the state's values, as a door that asked the resolver to
     // resolve would not.
     for method in HOST_SCOPED_CONSOLE_METHODS {
-        let served = console_request_mob(&state, state_runtime, Some(&resolver), &unnamed, method)
-            .await
-            .expect("a method of the host is served");
+        let served = console_request_mob(
+            &state,
+            state_runtime,
+            Some(&resolver),
+            &unnamed,
+            method,
+            ConsoleMobLoad::MayLoad,
+        )
+        .await
+        .expect("a method of the host is served");
         assert_eq!(served.runtime.mob_id(), &captured_id, "{method}");
         assert!(served.mob_events.is_none(), "{method}");
     }
 
-    let served = console_request_mob(&state, state_runtime, None, &unnamed, "meta/list_members")
-        .await
-        .expect("a door without a resolver serves its state's mob");
+    let served = console_request_mob(
+        &state,
+        state_runtime,
+        None,
+        &unnamed,
+        "meta/list_members",
+        ConsoleMobLoad::MayLoad,
+    )
+    .await
+    .expect("a door without a resolver serves its state's mob");
     assert_eq!(served.runtime.mob_id(), &captured_id);
 
     let absent = NamedMob::from_query(Some("console-door-absent-mob".to_string()));
@@ -147,6 +166,7 @@ async fn a_console_request_is_served_for_the_mob_the_hosts_resolver_resolves() {
         Some(&resolver),
         &absent,
         "meta/list_members",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .err();
@@ -270,11 +290,18 @@ async fn console_events_handed(
     named: Option<&meerkat_mob::MobId>,
 ) -> ConsoleEventStore {
     let named = NamedMob::from_query(named.map(|mob| mob.as_str().to_string()));
-    console_request_mob(state, runtime, resolver, &named, "meta/list_members")
-        .await
-        .expect("the request's mob resolves")
-        .console_events
-        .expect("the console keeps console events")
+    console_request_mob(
+        state,
+        runtime,
+        resolver,
+        &named,
+        "meta/list_members",
+        ConsoleMobLoad::MayLoad,
+    )
+    .await
+    .expect("the request's mob resolves")
+    .console_events
+    .expect("the console keeps console events")
 }
 
 /// The console's dispatch is handed the console events of the mob its
@@ -1567,6 +1594,7 @@ async fn a_console_method_served_from_the_launch_mobs_wiring_refuses_a_second_mo
     let mut wrong = Vec::new();
     for method in [
         crate::console_voice::VOICE_OPEN_METHOD,
+        crate::console_voice::VOICE_PREPARE_METHOD,
         crate::console_voice::VOICE_READINESS_METHOD,
         crate::console_voice::VOICE_CLOSE_METHOD,
         crate::console_voice::VOICE_ANSWER_RECEIVED_METHOD,
@@ -1609,14 +1637,25 @@ async fn a_console_method_served_from_the_launch_mobs_wiring_refuses_a_second_mo
     );
 }
 
+/// Preparing an SDP answer contacts a provider. A candidate gateway must
+/// refuse it. As with voice open, the offer stays out of change audit rows.
+#[test]
+fn voice_preparation_requires_an_authoritative_launch_and_stays_out_of_the_audit_log() {
+    let method = crate::console_voice::VOICE_PREPARE_METHOD;
+    let params = json!({"identity":"alice","offer_sdp":"fixture"});
+    assert!(crate::rpc::candidate_launch_refuses(method, &params, None));
+    assert!(!audit::is_audited_console_method(method));
+}
+
 /// The console's list of the methods served from the launch mob's own
-/// wiring names the eight voice methods and nothing else, and the door
+/// wiring names the voice methods and nothing else, and the door
 /// takes them, and the voice channel methods the same handler answers, for
 /// the launch mob only; no other method is taken that way.
 #[test]
 fn the_methods_of_the_launch_mobs_wiring_are_the_voice_methods() {
     let mut voice = [
         crate::console_voice::VOICE_OPEN_METHOD,
+        crate::console_voice::VOICE_PREPARE_METHOD,
         crate::console_voice::VOICE_READINESS_METHOD,
         crate::console_voice::VOICE_CLOSE_METHOD,
         crate::console_voice::VOICE_ANSWER_RECEIVED_METHOD,
@@ -2083,6 +2122,7 @@ async fn the_request_door_states_the_served_mob_and_its_hosts_default_mob() {
         Some(&resolver),
         &NamedMob::from_query(Some(second_id.to_string())),
         "meta/schedule/list",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .expect("the second mob resolves");
@@ -2104,6 +2144,7 @@ async fn the_request_door_states_the_served_mob_and_its_hosts_default_mob() {
             resolver,
             &NamedMob::default(),
             "meta/schedule/list",
+            ConsoleMobLoad::MayLoad,
         )
         .await
         .expect("a request that names no mob is served");
@@ -2322,6 +2363,7 @@ async fn audit_log_holding(changes: &[Value]) -> Arc<crate::console_audit::Conso
             issuer: None,
             subject: None,
             assurance: None,
+            mcp_token_id: None,
             login_scope_digest: None,
         };
         log.record(crate::console_audit::ConsoleAuditEntry::answered(
@@ -3175,7 +3217,8 @@ const TOLD_APART_HERE: &[(&str, &str)] = &[
 /// log, the host's module runtime and a schedule service), the status (its
 /// row needs a second mob that does not run), the stop of a member's run
 /// (its row asks for a member only one of the two mobs has), the row of
-/// the topology methods, and the row of the work order doors (it needs a
+/// the topology methods, the decisions of a signed-in person over a paired
+/// register, and the row of the work order doors (it needs a
 /// console of people under access rules over a launch that binds the
 /// host's part of work orders).
 const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
@@ -3241,6 +3284,14 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
         "the_consoles_methods_of_the_family_tell_two_mobs_apart",
     ),
     (
+        "meta/identity/resolved_tools",
+        "session_observations_use_only_the_named_loaded_team",
+    ),
+    (
+        "meta/identity/routing_status",
+        "session_observations_use_only_the_named_loaded_team",
+    ),
+    (
         "meta/identity/tools",
         "the_consoles_methods_of_the_family_tell_two_mobs_apart",
     ),
@@ -3304,6 +3355,30 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
     (
         "meta/topology/plan",
         "the_console_topology_methods_tell_two_mobs_apart",
+    ),
+    (
+        "meta/workgraph/decisions/create",
+        "the_decision_methods_serve_only_the_register_of_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/decisions/delete",
+        "the_decision_methods_serve_only_the_register_of_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/decisions/list",
+        "the_decision_methods_serve_only_the_register_of_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/decisions/revoke",
+        "the_decision_methods_serve_only_the_register_of_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/decisions/spend",
+        "the_decision_methods_serve_only_the_register_of_the_mob_a_request_names",
+    ),
+    (
+        "meta/workgraph/decisions/update",
+        "the_decision_methods_serve_only_the_register_of_the_mob_a_request_names",
     ),
     (
         "meta/workgraph/orders/accept",
@@ -4133,6 +4208,7 @@ async fn a_requests_governance_reads_the_runtime_of_the_mob_it_is_served_for() {
         Some(&resolver),
         &NamedMob::from_query(Some(second_id.to_string())),
         "meta/list_members",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .expect("the second mob resolves");
@@ -4197,6 +4273,7 @@ async fn a_request_for_a_mob_whose_runtime_governs_sends_is_governed_on_any_cons
         Some(&resolver),
         &NamedMob::from_query(Some(second_id.to_string())),
         "meta/list_members",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .expect("the second mob resolves");
@@ -6006,6 +6083,97 @@ fn an_operator_connected_alice_and_bob(snapshot: &Value) -> bool {
     })
 }
 
+/// The MCP adapter must preserve the target on every step, including the
+/// operation receipt and audit read. Both rosters contain the same names.
+#[tokio::test]
+async fn scoped_mcp_topology_changes_only_the_named_team() {
+    use super::mcp_door::test_client::{create_personal, tool_answer};
+
+    let (_launch_dir, launch) = editable_runtime_with_alice_and_bob("mcp-launch").await;
+    let (_second_dir, second) = editable_runtime_with_alice_and_bob("mcp-second").await;
+    let other = second.mob_id();
+    let state = ConsoleJsonState {
+        mcp_door: super::ConsoleMcpDoor::On,
+        decisions: crate::console_auth_config::parse_console_auth_config(&json!({
+            "provider": "jwt", "accounts": "personal",
+            "shared_secret": DOOR_ROWS_SIGNING_SECRET,
+            "email_allowlist": [DOOR_ROWS_ADMIN, DOOR_ROWS_WITHOUT_RULES],
+        }))
+        .expect("personal sign-in"),
+        ..door_rows_state(&launch, other.as_str())
+    };
+    let (app, _resolver) = console_of_two_mobs_over(state, &launch, &second);
+    let permissions = &["topology_read", "topology_write"];
+    let create = |email| {
+        let login = door_rows_token(email);
+        let app = app.clone();
+        async move { create_personal(&app, &login, permissions, json!({"kind":"never"})).await }
+    };
+    let grant = create(DOOR_ROWS_ADMIN).await;
+    let token = grant["token"].as_str();
+    let restricted = create(DOOR_ROWS_WITHOUT_RULES).await;
+    let mut params = json!({
+        "mob_id":other,"operations":alice_bob_operations("connect"),"expected_revision":0,
+    });
+    let plan = tool_answer(&app, token, "meta_plan_topology", params.clone())
+        .await
+        .expect("preview");
+    assert_eq!(plan["authority"], json!(other));
+    assert_eq!(plan["base_revision"], 0);
+    params["idempotency_key"] = json!("connect-only-on-second");
+    assert!(
+        tool_answer(
+            &app,
+            restricted["token"].as_str(),
+            "meta_apply_topology",
+            params.clone()
+        )
+        .await
+        .is_err()
+    );
+    let receipt = tool_answer(&app, token, "meta_apply_topology", params.clone())
+        .await
+        .expect("apply on second");
+    assert_eq!(receipt["status"], "applied");
+    assert_eq!(receipt["revision"], 1);
+    let replay = tool_answer(&app, token, "meta_apply_topology", params)
+        .await
+        .expect("idempotent retry");
+    assert_eq!(replay["operation_id"], receipt["operation_id"]);
+    for (team, revision) in [(launch.mob_id(), 0), (other, 1)] {
+        let mob = json!({"mob_id":team});
+        let view = tool_answer(&app, token, "meta_topology", mob.clone())
+            .await
+            .expect("view");
+        assert_eq!(view["revision"], revision);
+        assert_eq!(an_operator_connected_alice_and_bob(&view), revision == 1);
+        let audit = tool_answer(&app, token, "meta_topology_audit", mob)
+            .await
+            .expect("audit");
+        let appears = audit["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .any(|row| row["operation_id"] == receipt["operation_id"]);
+        assert_eq!(appears, revision == 1);
+        let operation = tool_answer(
+            &app,
+            token,
+            "meta_topology_operation",
+            json!({"mob_id":team, "operation_id":receipt["operation_id"]}),
+        )
+        .await;
+        if revision == 1 {
+            assert_eq!(
+                operation.expect("operation")["operation_id"],
+                receipt["operation_id"]
+            );
+        } else {
+            assert!(operation.is_err());
+        }
+    }
+}
+
 /// The console's topology methods tell two mobs apart. On a console of two
 /// mobs whose members have the same names, an administrator's apply that
 /// names the second mob connects that mob's two members and moves that
@@ -6443,30 +6611,6 @@ async fn rule_without_mobs_grants_no_topology_action_in_a_second_mob() {
     );
 }
 
-/// A delivery record of the host in its wire form: the delivery
-/// `delivery_id`, made for the mob `mob_id` names (for the host's default
-/// mob when it names none).
-fn delivery_rows_record(delivery_id: &str, mob_id: Option<&str>) -> Value {
-    let mut record = json!({
-        "delivery_id": delivery_id,
-        "route_id": "route-1",
-        "recipient": "desk",
-        "sink": "webhook",
-        "target_module": "delivery",
-        "payload": { "text": "hello" },
-        "status": "delivered",
-        "attempts": [],
-        "first_attempt_ms": 1,
-        "final_attempt_ms": 1,
-        "idempotency_key": null,
-        "sink_adapter": null,
-    });
-    if let Some(mob_id) = mob_id {
-        record["mob_id"] = json!(mob_id);
-    }
-    record
-}
-
 /// The console's delivery history is served per mob. On a console of two
 /// mobs whose host made one delivery for each, an administrator's request
 /// that names the second mob lists the second mob's delivery alone, and a
@@ -6500,10 +6644,11 @@ async fn the_consoles_delivery_history_lists_the_deliveries_of_the_mob_it_names(
             (OF_THE_LAUNCH_MOB, None),
             (OF_THE_SECOND_MOB, Some(second_mob.as_str())),
         ] {
-            owner.record_delivery_for_test(
-                serde_json::from_value(delivery_rows_record(delivery_id, mob_id))
-                    .expect("a delivery record"),
-            );
+            owner.record_delivery_for_test(crate::runtime::DeliveryRecord::sent_for_test(
+                delivery_id,
+                mob_id,
+                "desk",
+            ));
         }
     }
     let mut state = door_rows_state(&launch, &second_mob);
@@ -6544,6 +6689,12 @@ async fn the_consoles_delivery_history_lists_the_deliveries_of_the_mob_it_names(
                     .collect()
             })
             .unwrap_or_default();
+        let row = &body["result"]["deliveries"][0];
+        if row["receipt_contract"] != "adapter_receipt_v1"
+            || row["attempts"] != json!([{ "attempt": 1, "status": "sent", "backoff_ms": 0 }])
+        {
+            wrong.push(format!("missing delivery evidence for {named}: {row}"));
+        }
         if listed != [expected] {
             wrong.push(format!(
                 "a request that names {named}: lists {listed:?}, not {expected:?} alone: \
@@ -6615,11 +6766,11 @@ async fn the_consoles_delivery_history_of_a_second_mob_hides_a_delivery_to_an_ag
     {
         let mut owner = owner.lock().await;
         for (delivery_id, recipient) in [(TO_THE_PRIVATE_AGENT, "alice"), (TO_NO_AGENT, "desk")] {
-            let mut record = delivery_rows_record(delivery_id, Some(second_mob.as_str()));
-            record["recipient"] = json!(recipient);
-            owner.record_delivery_for_test(
-                serde_json::from_value(record).expect("a delivery record"),
-            );
+            owner.record_delivery_for_test(crate::runtime::DeliveryRecord::sent_for_test(
+                delivery_id,
+                Some(second_mob.as_str()),
+                recipient,
+            ));
         }
     }
     let mut state = door_rows_state(&launch, &second_mob);
@@ -6741,9 +6892,12 @@ async fn the_notice_of_an_approval_for_a_second_mobs_private_agent_is_judged_in_
                 )
                 .pending_id
                 .expect("the action waits for an approval");
-            let mut record = delivery_rows_record(delivery_id, Some(second_mob.as_str()));
-            record["recipient"] = json!("approvals@example.com");
-            record["payload"] = json!({
+            let mut record = crate::runtime::DeliveryRecord::sent_for_test(
+                delivery_id,
+                Some(second_mob.as_str()),
+                "approvals@example.com",
+            );
+            record.payload = json!({
                 "kind": "gating_approval_request",
                 "pending_id": pending_id,
                 "action_id": format!("action-of-{delivery_id}"),
@@ -6753,10 +6907,8 @@ async fn the_notice_of_an_approval_for_a_second_mobs_private_agent_is_judged_in_
                 "requested_approver": "bob",
                 "deadline_at_ms": 1,
             });
-            record["idempotency_key"] = json!(format!("gating-approval-{pending_id}"));
-            owner.record_delivery_for_test(
-                serde_json::from_value(record).expect("a delivery record"),
-            );
+            record.idempotency_key = Some(format!("gating-approval-{pending_id}"));
+            owner.record_delivery_for_test(record);
         }
     }
     let mut state = door_rows_state(&launch, &second_mob);
@@ -6846,9 +6998,8 @@ async fn a_gating_request_with_no_origin_is_its_request_mobs() {
         )
         .expect("the host's module runtime")
     };
-    // Three requests with no origin, then the stored state as an owner
-    // keeps it: the rows of the first name the second mob, the rows of the
-    // third are gone.
+    // A legacy document only has audit rows to identify each request's
+    // mob. The first names the second mob. The third has no surviving row.
     let mut first = an_owner();
     let mut pend = || {
         let evaluated = first.evaluate_gating_action(
@@ -6871,6 +7022,7 @@ async fn a_gating_request_with_no_origin_is_its_request_mobs() {
     let (of_the_launch_mob, action_of_the_launch_mob) = pend();
     let (of_no_known_mob, action_of_no_known_mob) = pend();
     let mut stored = first.gating_state_snapshot();
+    stored.as_v2_for_test();
     stored
         .audit
         .retain(|entry| entry.action_id != action_of_no_known_mob);
@@ -7416,6 +7568,7 @@ async fn a_console_audit_row_of_a_mob_the_host_created_is_of_the_mob_that_stands
             issuer: None,
             subject: None,
             assurance: None,
+            mcp_token_id: None,
             login_scope_digest: None,
         };
         log.record(crate::console_audit::ConsoleAuditEntry::answered(
@@ -7628,6 +7781,7 @@ async fn a_member_row_and_a_tool_call_row_of_a_mob_are_of_the_mob_that_stands_un
             issuer: None,
             subject: None,
             assurance: None,
+            mcp_token_id: None,
             login_scope_digest: None,
         };
         let params = match set {
@@ -7988,6 +8142,11 @@ const WORKGRAPH_REQUESTS: &[(&str, &str)] = &[
         "meta/workgraph/close",
         r#"{"id":"ITEM","expected_revision":987654,"status":"completed"}"#,
     ),
+    (
+        "meta/workgraph/dispose",
+        r#"{"key":"door-rows-stale-review","action":"cancel","reason":"door rows",
+            "items":[{"id":"ITEM","expected_revision":987654}]}"#,
+    ),
     ("meta/workgraph/events", "{}"),
     (
         "meta/workgraph/evidence/add",
@@ -8013,6 +8172,10 @@ const WORKGRAPH_REQUESTS: &[(&str, &str)] = &[
     ("meta/workgraph/ready", "{}"),
     (
         "meta/workgraph/release",
+        r#"{"id":"ITEM","expected_revision":987654}"#,
+    ),
+    (
+        "meta/workgraph/unblock",
         r#"{"id":"ITEM","expected_revision":987654}"#,
     ),
     (
@@ -8297,13 +8460,14 @@ async fn launch_with_a_graph(temp: &tempfile::TempDir) -> crate::UnifiedRuntime 
         "console-door-host-realm".to_string(),
         meerkat::WorkNamespace::default(),
     );
-    Box::pin(launch_with_the_graph(temp, graph)).await
+    Box::pin(launch_with_the_graph(temp, graph, None)).await
 }
 
-/// [`launch_with_a_graph`], with `graph` as the launch's WorkGraph service.
+/// [`launch_with_a_graph`], with a chosen graph and optionally its paired register.
 async fn launch_with_the_graph(
     temp: &tempfile::TempDir,
     graph: meerkat::WorkGraphService,
+    register: Option<Arc<dyn meerkat::WorkRegisterStore>>,
 ) -> crate::UnifiedRuntime {
     let store: Arc<dyn meerkat_runtime::RuntimeStore> =
         Arc::new(meerkat_runtime::InMemoryRuntimeStore::new());
@@ -8341,6 +8505,7 @@ async fn launch_with_the_graph(
     .expect("the launch adopts the runtime machine")
     .with_runtime_delivery(crate::MobRuntimeDelivery::new(store, jobs))
     .with_workgraph_service(Some(graph))
+    .with_member_work_register_tools(register)
     .with_agent_mob_tools(Arc::new(std::sync::RwLock::new(None)))
     .expect("the agent mob tools")
     .with_child_mob_storage(crate::ChildMobStorage::ProcessBound)
@@ -8430,6 +8595,120 @@ async fn the_workgraph_methods_read_and_change_the_graph_of_a_hosted_mob_a_reque
         "a WorkGraph method is not served from the graph of the hosted mob its request names:\n{}",
         wrong.join("\n")
     );
+}
+
+/// The launch and the hosted mob share a store. Give the same person
+/// grants for the same work id in both mobs, but put the item only in the
+/// hosted mob. A grant alone cannot tell the two graphs apart.
+#[tokio::test]
+async fn the_decision_methods_serve_only_the_register_of_the_mob_a_request_names() {
+    use super::console_token_lapse_tests::{console_rpc_as, human_claims, now_seconds, token};
+    use crate::console_work_grants::with_test_grants;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let stores = crate::workgraph_wiring::WorkGraphStores::ephemeral();
+    let launch = Box::pin(launch_with_the_graph(
+        &temp,
+        stores.service("console-door-host-realm"),
+        Some(stores.register()),
+    ))
+    .await;
+    let hosted = hosted_mob_of(&launch, definition_of_a_hosts_mob("decisions")).await;
+    let state = ConsoleJsonState {
+        runtime: Some(launch.mob_runtime().clone()),
+        ..super::console_human_admission_tests::state()
+    };
+    let app = console_json_router_with_state(state).layer(axum::Extension(launch.mob_resolver()));
+    let person = token(human_claims(), Some(now_seconds() + 3600));
+    let work = console_rpc_as(
+        &app,
+        Some(&person),
+        "meta/workgraph/create",
+        json!({"mob_id": hosted, "title":"Release"}),
+    )
+    .await;
+    let item = &work["result"]["item"];
+    assert!(item["id"].is_string(), "{work}");
+    let grant = |mob: &str, reference: &str| {
+        json!({
+            "issuer":"https://trusted.meta.localhost", "subject":"oidc-sub-7",
+            "mob_id":mob, "work_id":item["id"], "scope":["release"],
+            "duration":"once", "reference":reference,
+        })
+    };
+    let grants = json!([
+        grant(&launch.mob_id(), "launch"),
+        grant(hosted.as_str(), "hosted")
+    ]);
+    with_test_grants(&grants.to_string(), async {
+        let claim = console_rpc_as(&app, Some(&person), "meta/workgraph/claim", json!({
+            "mob_id":hosted, "id":item["id"], "expected_revision":item["revision"], "as_decider":true,
+        })).await;
+        assert!(claim["result"].is_object(), "{claim}");
+
+        // Ask each method before it changes the hosted register. A missing
+        // selector and the launch id must both reach the launch graph.
+        let ask = |method: &'static str, mut params: Value| {
+            let (app, person, launch, hosted) = (&app, &person, &launch, &hosted);
+            Box::pin(async move {
+                let default = console_rpc_as(app, Some(person), method, params.clone()).await;
+                params["mob_id"] = json!(launch.mob_id());
+                let named = console_rpc_as(app, Some(person), method, params.clone()).await;
+                assert_eq!(named, default, "{method}");
+                if method == "meta/workgraph/decisions/list" {
+                    assert_eq!(named["result"]["decisions"], json!([]), "{named}");
+                    assert!(named["result"].get("grants").is_none(), "{named}");
+                } else if params.get("work_id").is_some() {
+                    assert_eq!(named["error"]["code"], -32030, "{method}: {named}");
+                } else {
+                    assert_eq!(named["error"]["data"]["kind"], "responsibility_not_found", "{method}: {named}");
+                }
+                params["mob_id"] = json!(hosted);
+                let reply = console_rpc_as(app, Some(person), method, params).await;
+                assert!(reply["result"].is_object(), "{method}: {reply}");
+                reply["result"].clone()
+            })
+        };
+        let list = |state: &str| ask("meta/workgraph/decisions/list", json!({"state":state}));
+        let created = ask("meta/workgraph/decisions/create", json!({
+            "work_id":item["id"], "input_key":"first", "scope":["release"],
+            "question":"Release?", "verdict":"approved", "statement":"Release today"
+        })).await;
+        let first = &created["receipt"];
+        let id = &first["responsibility_id"];
+        let updated = ask("meta/workgraph/decisions/update", json!({
+            "responsibility_id":id, "ruling_id":first["ruling_id"],
+            "expected_version":first["responsibility_version"], "input_key":"edit",
+            "verdict":"approved", "statement":"Release tomorrow"
+        })).await;
+        let replacement = &updated["receipt"];
+        let revoked = ask("meta/workgraph/decisions/revoke", json!({
+            "responsibility":id, "ruling":replacement["ruling_id"],
+            "expected_version":replacement["responsibility_version"], "reason":"Postponed"
+        })).await;
+        assert_eq!(revoked["revoked"], true);
+        let page = list("revoked").await;
+        let row = &page["decisions"][0];
+        assert_eq!(row["id"], replacement["ruling_id"], "{page}");
+        let deleted = ask("meta/workgraph/decisions/delete", json!({
+            "responsibility_id":id, "ruling_id":row["id"], "expected_version":row["version"],
+            "input_key":"archive", "reason":"Archived"
+        })).await;
+        let approved = ask("meta/workgraph/decisions/create", json!({
+            "responsibility_id":id, "expected_version":deleted["receipt"]["responsibility_version"],
+            "input_key":"second", "scope":["release"], "question":"Retry?",
+            "verdict":"approved", "statement":"Retry once"
+        })).await;
+        let retry = &approved["receipt"];
+        let spent = ask("meta/workgraph/decisions/spend", json!({
+            "responsibility_id":id, "ruling_id":retry["ruling_id"],
+            "expected_version":retry["responsibility_version"], "input_key":"use", "action_id":"release-1"
+        })).await;
+        assert_eq!(spent["outcome"], "committed");
+        assert_eq!(list("spent").await["decisions"][0]["spent_action_id"], "release-1");
+    }).await;
+    drop(app);
+    shut_down_with_its_hosted_mob(&launch, &hosted).await;
 }
 
 /// A goal confirmation is made in the graph of a hosted mob its request
@@ -9064,12 +9343,13 @@ async fn a_mob_of_undecided_creation_is_listed_for_the_launch_mob_alone() {
 /// the family beside the two that create, which the row gives each graph
 /// its items with, and the confirmation, which only a signed-in person
 /// makes.
-const WORKGRAPH_CHANGES: [&str; 14] = [
+const WORKGRAPH_CHANGES: [&str; 16] = [
     "meta/workgraph/update",
     "meta/workgraph/evidence/add",
     "meta/workgraph/claim",
     "meta/workgraph/release",
     "meta/workgraph/block",
+    "meta/workgraph/unblock",
     "meta/workgraph/link",
     "meta/workgraph/attention/pause",
     "meta/workgraph/attention/resume",
@@ -9079,19 +9359,21 @@ const WORKGRAPH_CHANGES: [&str; 14] = [
     "meta/workgraph/policy/escalate",
     "meta/workgraph/attention/break_glass_reassign",
     "meta/workgraph/close",
+    "meta/workgraph/dispose",
     "meta/workgraph/attention/prune",
 ];
 
 /// The changes of [`WORKGRAPH_CHANGES`] that are answered a result in the
-/// row below, in the order it asks them: the same thirteen for each of its
+/// row below, in the order it asks them: the same fifteen for each of its
 /// two mobs. The one other change is refused there, for each mob alike
 /// ([`WORKGRAPH_CHANGE_REFUSED`]).
-const WORKGRAPH_CHANGES_THAT_LAND: [&str; 13] = [
+const WORKGRAPH_CHANGES_THAT_LAND: [&str; 15] = [
     "meta/workgraph/update",
     "meta/workgraph/evidence/add",
     "meta/workgraph/claim",
     "meta/workgraph/release",
     "meta/workgraph/block",
+    "meta/workgraph/unblock",
     "meta/workgraph/link",
     "meta/workgraph/attention/pause",
     "meta/workgraph/attention/resume",
@@ -9099,6 +9381,7 @@ const WORKGRAPH_CHANGES_THAT_LAND: [&str; 13] = [
     "meta/workgraph/policy/escalate",
     "meta/workgraph/attention/break_glass_reassign",
     "meta/workgraph/close",
+    "meta/workgraph/dispose",
     "meta/workgraph/attention/prune",
 ];
 
@@ -9184,6 +9467,15 @@ async fn a_workgraph_change_lands_in_the_graph_of_the_mob_its_request_names_and_
             mob_id,
         )
         .await;
+        let reviewed = ask(
+            "meta/workgraph/create",
+            json!({"title": format!("an item reviewed for cancellation of {named}")}),
+            mob_id,
+        )
+        .await;
+        let reviewed_id = reviewed["result"]["item"]["id"]
+            .as_str()
+            .expect("an item was created for the group disposition");
         let held = goal("a goal that is paused", "door-rows-holds").await;
         let moved = goal("a goal that is reassigned", "door-rows-hands-over").await;
         let closing = goal("a goal that is closed", "door-rows-closes").await;
@@ -9244,7 +9536,10 @@ async fn a_workgraph_change_lands_in_the_graph_of_the_mob_its_request_names_and_
                     "expected_revision": item_now,
                     "evidence": {"kind": "note", "id": "door-rows"},
                 }),
-                "meta/workgraph/claim" | "meta/workgraph/release" | "meta/workgraph/block" => {
+                "meta/workgraph/claim"
+                | "meta/workgraph/release"
+                | "meta/workgraph/block"
+                | "meta/workgraph/unblock" => {
                     json!({"id": item_id, "expected_revision": item_now})
                 }
                 "meta/workgraph/link" => {
@@ -9279,6 +9574,15 @@ async fn a_workgraph_change_lands_in_the_graph_of_the_mob_its_request_names_and_
                     "id": item_id,
                     "expected_revision": item_now,
                     "status": "completed",
+                }),
+                "meta/workgraph/dispose" => json!({
+                    "key": "door-rows-reviewed-cancellation",
+                    "action": "cancel",
+                    "reason": "door rows",
+                    "items": [{
+                        "id": reviewed_id,
+                        "expected_revision": item_revision(reviewed_id).await,
+                    }],
                 }),
                 _ => json!({}),
             };
@@ -13782,7 +14086,7 @@ async fn an_attention_record_is_reconciled_through_the_door_by_an_access_admin_a
         &opted_in,
     )
     .expect("the store of the host that opted in");
-    let launch = Box::pin(launch_with_the_graph(&temp, graph)).await;
+    let launch = Box::pin(launch_with_the_graph(&temp, graph, None)).await;
 
     let sign_in = || {
         crate::console_auth_config::parse_console_auth_config(&json!({

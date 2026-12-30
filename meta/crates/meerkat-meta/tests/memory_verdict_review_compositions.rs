@@ -129,7 +129,10 @@ impl OfferedMemoryTool {
         self.schema["properties"]["action"]["enum"].clone()
     }
 
-    /// The tool is the one the last release shipped, digest for digest.
+    /// The tool is the one the last release shipped, with the one argument
+    /// every `memory` tool has gained since: `review_by`, a string. Without
+    /// that argument the input schema is the released one, digest for
+    /// digest.
     fn assert_is_the_released_tool(&self, whose: &str) {
         assert_eq!(
             self.actions(),
@@ -142,10 +145,21 @@ impl OfferedMemoryTool {
             "{whose} is offered the released tool's description: {}",
             self.description
         );
+        let mut schema = self.schema.clone();
+        let review_by = schema
+            .get_mut("properties")
+            .and_then(Value::as_object_mut)
+            .and_then(|properties| properties.remove("review_by"));
         assert_eq!(
-            sha256_hex(canonical(&self.schema).as_bytes()),
+            review_by.as_ref().map(|argument| &argument["type"]),
+            Some(&json!("string")),
+            "{whose} is offered the argument `review_by`: {}",
+            self.schema
+        );
+        assert_eq!(
+            sha256_hex(canonical(&schema).as_bytes()),
             RELEASED_SCHEMA_SHA256,
-            "{whose} is offered the released tool's input schema: {}",
+            "without `review_by`, {whose} is offered the released tool's input schema: {}",
             self.schema
         );
     }

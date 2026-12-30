@@ -13,6 +13,8 @@ import { createTwoRootGateway, ensureAbortSignalAny, type TwoRootGateway } from 
 
 const voice = vi.hoisted(() => ({
   start: vi.fn(async () => {}),
+  prepare: vi.fn(async () => {}),
+  discardPreparation: vi.fn(),
   close: vi.fn(async () => {}),
 }));
 vi.mock("./use-voice-controller", () => ({
@@ -48,6 +50,8 @@ beforeEach(() => {
   window.localStorage.clear();
   window.sessionStorage.clear();
   voice.start.mockClear();
+  voice.prepare.mockClear();
+  voice.discardPreparation.mockClear();
   let pending = Promise.resolve();
   Object.defineProperty(navigator, "locks", { configurable: true, value: { request: (_key: string, callback: () => unknown) => {
     const next = pending.then(callback); pending = next.then(() => {}, () => {}); return next;
@@ -73,6 +77,8 @@ describe("voice for an agent of the launch mob", () => {
     expect(readiness(gateway).length).toBeGreaterThan(0);
     expect(readiness(gateway).every((params) => JSON.stringify(Object.keys(params ?? {})) === JSON.stringify(["identity"]))).toBe(true);
     expect(readiness(gateway).some((params) => params?.identity === "reviewer")).toBe(true);
+    // Readiness alone, without a host ticket capability, cannot prepare media.
+    expect(voice.prepare).not.toHaveBeenCalled();
     // And voice starts with the member as before.
     await act(async () => { fireEvent.click(button); });
     expect(voice.start.mock.calls).toEqual([[{ identity: "reviewer", label: "Launch reviewer" }]]);
@@ -104,6 +110,7 @@ describe("voice for an agent of a root the host created beside the launch mob", 
     // Pressing it starts nothing and says the reason where the console says what it could not do.
     await act(async () => { fireEvent.click(control); });
     expect(voice.start).not.toHaveBeenCalled();
+    expect(voice.prepare).not.toHaveBeenCalled();
     expect((await screen.findByTestId("console-action-error")).textContent).toContain(reason);
     // No mob id in what a person reads.
     expect(reason.includes("support")).toBe(false);

@@ -1311,3 +1311,285 @@ async fn rpc_run_killed_while_two_steers_wait_then_a_third_admitted_before_the_r
          after it within one request: {first_carried:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A turn that fails after a tool round, on the JSON-RPC session runtime
+// ---------------------------------------------------------------------------
+
+/// The realm of the failed-turn rows.
+const FAILED_TURN_REALM: &str = "failed-after-a-tool-round";
+
+/// A model that answers by what its request carries: one call of
+/// [`PROBE_TOOL`] when the last user message asks for the tool and no tool
+/// result follows it; the error of a model call whose authorization cannot
+/// be obtained when a tool result follows the last user message and the
+/// model is armed; text otherwise. A run that began again from its prompt,
+/// without its tool round, would be asked for the tool a second time.
+#[derive(Default)]
+struct ToolRoundThenUnauthorized {
+    armed: std::sync::atomic::AtomicBool,
+    requests: AtomicUsize,
+    tool_calls: AtomicUsize,
+    unauthorized: AtomicUsize,
+    /// What the newest request carried.
+    last_request: std::sync::Mutex<String>,
+}
+
+#[async_trait::async_trait]
+impl LlmClient for ToolRoundThenUnauthorized {
+    fn project_replay_messages(
+        &self,
+        messages: &[meerkat_core::Message],
+    ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: &'a LlmRequest,
+    ) -> std::pin::Pin<
+        Box<dyn futures::Stream<Item = Result<LlmEvent, meerkat_client::LlmError>> + Send + 'a>,
+    > {
+        use std::sync::atomic::Ordering::SeqCst;
+        let index = self.requests.fetch_add(1, SeqCst);
+        let messages = &request.messages;
+        *self
+            .last_request
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = format!("{messages:?}");
+        let last_user = messages
+            .iter()
+            .rposition(|message| matches!(message, meerkat_core::Message::User(_)));
+        let after_round = last_user.is_some_and(|index| {
+            messages[index..]
+                .iter()
+                .any(|message| matches!(message, meerkat_core::Message::ToolResults { .. }))
+        });
+        let wants_tool = last_user
+            .is_some_and(|index| format!("{:?}", messages[index]).contains("use the tool"));
+        let usage = meerkat_core::TurnUsage::host_declared(
+            meerkat_core::Provider::Anthropic,
+            &request.model,
+            Default::default(),
+        );
+        if after_round && self.armed.load(SeqCst) {
+            self.unauthorized.fetch_add(1, SeqCst);
+            return Box::pin(futures::stream::iter(vec![Err(
+                meerkat_client::LlmError::OperationAuthorizationUnavailable,
+            )]));
+        }
+        if !after_round && wants_tool {
+            self.tool_calls.fetch_add(1, SeqCst);
+            return Box::pin(futures::stream::iter(vec![
+                Ok(LlmEvent::ToolCallComplete {
+                    id: format!("probe-call-{index}"),
+                    name: PROBE_TOOL.into(),
+                    args: serde_json::json!({}),
+                    meta: None,
+                }),
+                Ok(LlmEvent::UsageUpdate { usage }),
+                Ok(LlmEvent::Done {
+                    outcome: LlmDoneOutcome::success(meerkat_core::StopReason::ToolUse),
+                }),
+            ]));
+        }
+        Box::pin(futures::stream::iter(vec![
+            Ok(LlmEvent::TextDelta {
+                delta: "probed".into(),
+                meta: None,
+            }),
+            Ok(LlmEvent::UsageUpdate { usage }),
+            Ok(LlmEvent::Done {
+                outcome: LlmDoneOutcome::success(meerkat_core::StopReason::EndTurn),
+            }),
+        ]))
+    }
+
+    fn provider(&self) -> meerkat_core::Provider {
+        meerkat_core::Provider::Anthropic
+    }
+
+    async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+        Ok(())
+    }
+}
+
+/// An RPC runtime over a realm of `backend` in `root`, opened as a host
+/// opens it.
+async fn failed_turn_runtime(
+    root: &std::path::Path,
+    backend: meerkat_store::RealmBackend,
+) -> Arc<SessionRuntime> {
+    let (_manifest, bundle) =
+        meerkat::open_realm_persistence_in(root, FAILED_TURN_REALM, Some(backend), None)
+            .await
+            .expect("open the realm");
+    let runtime = Arc::new(
+        SessionRuntime::new(
+            AgentFactory::new(root.join("agent-sessions")),
+            Config::default(),
+            10,
+            bundle,
+            crate::router::NotificationSink::noop(),
+        )
+        .expect("compose the RPC session runtime"),
+    );
+    runtime.set_realm_context(
+        Some(meerkat_core::connection::RealmId::parse(FAILED_TURN_REALM).expect("realm id")),
+        None,
+        None,
+    );
+    runtime
+}
+
+/// The committed transcript of `id` after the system prompt, one label a
+/// row.
+async fn committed_row_labels(runtime: &SessionRuntime, id: &SessionId) -> Vec<String> {
+    runtime
+        .service
+        .load_authoritative_session(id)
+        .await
+        .expect("read the committed session")
+        .expect("the session is committed")
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(user) => Some(format!("user {}", user.text_content())),
+            Message::BlockAssistant(assistant) => {
+                Some(if assistant.tool_calls().next().is_some() {
+                    "assistant tool use".to_string()
+                } else {
+                    format!("assistant {}", assistant.text_blocks().collect::<String>())
+                })
+            }
+            Message::ToolResults { .. } => Some("tool results".to_string()),
+            Message::SystemNotice(_) => Some("notice".to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A turn admitted as `turn/start` admits it takes one tool round, and the
+/// model call that follows cannot be authorized: the run ends with no
+/// terminal of its turn. The caller of that turn is answered with the turn's
+/// failure and its cause. The round is committed, so the run is not begun
+/// again from its prompt: the model is asked for the tool once. The session
+/// keeps serving in the same process: a later `turn/start` completes with
+/// the model shown the call, its result and the notice that closed the run,
+/// the committed transcript holds the failed turn's prompt, its call, the
+/// call's result and that one notice, and `session/archive` answers.
+///
+/// Up to 0.9.22 the failed turn's caller on a SQLite realm was answered
+/// that the runtime session was unregistered, and every later `turn/start`
+/// and `session/archive` of that process was refused; on a JSONL realm the
+/// run was begun again from its prompt.
+async fn a_turn_that_fails_after_a_tool_round_is_answered_and_the_session_keeps_serving(
+    backend: meerkat_store::RealmBackend,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let root = tempfile::tempdir().expect("tempdir");
+    let runtime = failed_turn_runtime(root.path(), backend).await;
+    let model = Arc::new(ToolRoundThenUnauthorized::default());
+    // A session the runtime builds again gets the same model.
+    runtime.set_default_llm_client(Some(model.clone()));
+    let build_config = AgentBuildConfig {
+        llm_client_override: Some(model.clone()),
+        ..AgentBuildConfig::new(MODEL)
+    };
+    let session_id = runtime
+        .create_session(build_config, None, None, Vec::new())
+        .await
+        .expect("create the session");
+    let counts = || {
+        (
+            model.requests.load(SeqCst),
+            model.tool_calls.load(SeqCst),
+            model.unauthorized.load(SeqCst),
+        )
+    };
+
+    // An ordinary turn first, so the session has a committed boundary.
+    let first = tokio::time::timeout(DEADLINE, run_turn(&runtime, &session_id, "first"))
+        .await
+        .expect("the first turn answers")
+        .expect("the first turn completes");
+    assert_eq!(first.text, "probed");
+
+    // The turn that fails at the model call after its tool round.
+    model.armed.store(true, SeqCst);
+    let failed = tokio::time::timeout(DEADLINE, run_turn(&runtime, &session_id, "use the tool"))
+        .await
+        .expect("the failing turn answers")
+        .expect_err("the turn fails");
+    model.armed.store(false, SeqCst);
+    let told = format!("{failed:?}");
+    assert!(
+        told.contains("operation authorization unavailable"),
+        "the caller of the failed turn is told its failure, with the cause: {told}"
+    );
+    assert_eq!(
+        counts(),
+        (3, 1, 1),
+        "the model was asked for the first turn, for the tool round and for what follows it, \
+         and not again"
+    );
+
+    // This surface retires the live runtime of a session whose turn failed,
+    // and the session's next turn builds it again: that the session serves
+    // is what the later turn and the archive show.
+    let later = tokio::time::timeout(DEADLINE, run_turn(&runtime, &session_id, "again"))
+        .await
+        .expect("the later turn answers")
+        .expect("a later turn completes");
+    assert_eq!(later.text, "probed");
+    assert_eq!(
+        counts(),
+        (4, 1, 1),
+        "the later turn asks the model once, and the model is never asked for the tool again"
+    );
+    let shown = model
+        .last_request
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        shown.contains(PROBE_TOOL) && shown.contains("InterruptedByRecovery"),
+        "the later turn's request shows the model the call, its result and the notice"
+    );
+    assert_eq!(
+        committed_row_labels(&runtime, &session_id).await,
+        vec![
+            "user first".to_string(),
+            "assistant probed".to_string(),
+            "user use the tool".to_string(),
+            "assistant tool use".to_string(),
+            "tool results".to_string(),
+            "notice".to_string(),
+            "user again".to_string(),
+            "assistant probed".to_string(),
+        ],
+        "the committed transcript holds the failed turn's prompt, its call, the call's result \
+         and one notice, and then the later turn"
+    );
+
+    tokio::time::timeout(DEADLINE, runtime.archive_session(&session_id))
+        .await
+        .expect("the archive answers")
+        .expect("the archive succeeds");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_turn_that_fails_after_a_tool_round_is_answered_and_the_session_keeps_serving_sqlite() {
+    a_turn_that_fails_after_a_tool_round_is_answered_and_the_session_keeps_serving(
+        meerkat_store::RealmBackend::Sqlite,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_turn_that_fails_after_a_tool_round_is_answered_and_the_session_keeps_serving_jsonl() {
+    a_turn_that_fails_after_a_tool_round_is_answered_and_the_session_keeps_serving(
+        meerkat_store::RealmBackend::Jsonl,
+    )
+    .await;
+}

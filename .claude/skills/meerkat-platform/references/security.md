@@ -552,15 +552,24 @@ realm's MCP attachment identity key. None of these are written to config files.
 
 ### OS keychain (keyring)
 
-The default store is file-backed on purpose: macOS keychain reads can prompt
-during ordinary CLI runs. Rust hosts can opt into the OS keychain with
+The default store is file-backed on purpose, on every platform and for every
+stock surface: macOS keychain reads can prompt during ordinary CLI runs. Rust
+hosts can opt into the OS keychain with
 `TokenStoreBackend::Keyring { service_name }` or `TokenStoreBackend::Auto`
 (`TokenStoreBackend::default_keyring_auto()`: service `meerkat-auth`, file
 fallback root as above); the facade feature is `native-keyring`. Keychain
 accounts are `<realm>:<binding>[:<profile>]`. Auto keeps one authoritative
 backend per key and falls back to the file store only when the keychain is
-positively absent; a denial or locked keychain is reported, never treated as a
+positively absent, which only Windows reports (a logon session with no
+credential store); a denial or locked keychain is reported, never treated as a
 missing credential.
+
+On Linux the keychain is the kernel keyring, reached through the session
+keyring of the process. A process that cannot use its session keyring (a
+revoked one, as a long-running background process on a headless host can
+have) gets `keyring credential store failed: ...` from every load, save and
+clear, also for a credential the file store holds: nothing falls back. Keep
+such a host on the file store.
 
 0.9 keychain behavior: keychain calls run off async workers (at most 2 at once
 per process, one per credential); status reads never touch the keychain;

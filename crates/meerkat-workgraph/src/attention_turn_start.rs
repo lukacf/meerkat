@@ -640,6 +640,11 @@ pub enum AttentionTurnHandOverError<E> {
 pub trait AttentionTurnHandOver {
     type Error;
 
+    /// A later external dependency cleared while a start was outstanding.
+    /// Only a prompt to check this binding once at resolution. This neither
+    /// hands over a turn nor changes the outcome of the offer.
+    fn dependency_waiting(&self, _binding: &WorkAttentionBinding) {}
+
     async fn hand_over(
         &self,
         turn: &StartedAttentionTurn,
@@ -709,7 +714,8 @@ fn told_outside(
     match decision {
         AttentionTurnStartDecision::Started { starts } => Ok(starts),
         AttentionTurnStartDecision::UpToDate => Err(AttentionTurnNotStarted::UpToDate),
-        AttentionTurnStartDecision::AlreadyStarted => {
+        AttentionTurnStartDecision::AlreadyStarted
+        | AttentionTurnStartDecision::AlreadyStartedWithDependency => {
             Err(AttentionTurnNotStarted::AlreadyStarted { outstanding })
         }
         AttentionTurnStartDecision::ClaimLost => Err(AttentionTurnNotStarted::ClaimLost),
@@ -1041,7 +1047,14 @@ where
         .await?;
     // The start a record names as outstanding is read only for that verdict.
     // It is a reading for the caller: nothing here acts on it.
-    let outstanding = if decision == AttentionTurnStartDecision::AlreadyStarted {
+    if decision == AttentionTurnStartDecision::AlreadyStartedWithDependency {
+        hand_over.dependency_waiting(binding);
+    }
+    let outstanding = if matches!(
+        decision,
+        AttentionTurnStartDecision::AlreadyStarted
+            | AttentionTurnStartDecision::AlreadyStartedWithDependency
+    ) {
         let row = ledger
             .ledger_row(&work_ref.realm_id, &work_ref.namespace, &binding.binding_id)
             .await?;

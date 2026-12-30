@@ -816,8 +816,9 @@ credential_account = "team_key"
 
 /// The catalog ids with a minor version and the ids a Copilot account lists
 /// them under.
-const CATALOG_AND_ACCOUNT_IDS: [(&str, &str); 2] = [
+const CATALOG_AND_ACCOUNT_IDS: [(&str, &str); 3] = [
     ("claude-opus-5-5", "claude-opus-5.5"),
+    ("claude-opus-5-6", "claude-opus-5.6"),
     ("claude-fable-5-2", "claude-fable-5.2"),
 ];
 
@@ -1097,7 +1098,7 @@ auth_profile = "anthropic_key"
 fn a_copilot_anthropic_route_with_no_model_named_runs_the_catalog_default() {
     let catalog_default =
         meerkat_models::default_model(Provider::Anthropic).expect("an Anthropic catalog model");
-    assert_eq!(catalog_default, CATALOG_AND_ACCOUNT_IDS[0].0);
+    assert_eq!(catalog_default, "claude-opus-5-6");
     let device_sign_in = ACCOUNT_ROUTES.replace(
         "[realm.global.binding.copilot_anthropic]\n",
         &format!(

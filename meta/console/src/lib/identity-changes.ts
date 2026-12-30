@@ -108,6 +108,15 @@ export interface DirectoryVerdict {
 
 export interface DirectoryProfile extends DirectoryVerdict {
   profile: string;
+  /** The configured default is information, not an offer to override it. */
+  model?: string;
+  /** Exact IDs this caller may select on this profile alone. */
+  modelChoices?: readonly string[];
+  /** Why the host refuses a create with an unlisted name and no authority
+   * labels: `no_rule` (the default denies that request), `rule_denies`,
+   * `approval_unavailable` or `no_policy`. Unknown causes are preserved.
+   * Absent on other entries and from a gateway that does not say. */
+  cause?: string;
 }
 
 export interface DirectoryPeer extends DirectoryVerdict {
@@ -116,10 +125,21 @@ export interface DirectoryPeer extends DirectoryVerdict {
   profile: string;
 }
 
+/** Who the caller is for the host's rules, as the directory says it: the
+ * kind a rule's `requester` selects by (`agent`, `host`, `human`; advisory)
+ * and, for the host, its surface (`console` for a console whose sign-in
+ * names no person). */
+export interface DirectoryRequester {
+  kind: string;
+  surface?: string;
+}
+
 export interface IdentityDirectoryPage {
   profiles: DirectoryProfile[];
   peers: DirectoryPeer[];
   next?: string;
+  /** Absent from a gateway that does not say. */
+  requester?: DirectoryRequester;
 }
 
 function verdictOf(entry: Raw): DirectoryVerdict {
@@ -131,13 +151,37 @@ function verdictOf(entry: Raw): DirectoryVerdict {
   };
 }
 
+/** The directory's requester: an object that names its kind, or none. */
+function directoryRequesterOf(value: unknown): DirectoryRequester | undefined {
+  const raw = rawOf(value);
+  const kind = textOf(raw?.kind);
+  if (!raw || !kind) return undefined;
+  const surface = textOf(raw.surface);
+  return { kind, ...(surface ? { surface } : {}) };
+}
+
+/** Never turn a blank or padded choice into a different model ID. */
+function isModelId(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.trim() === value;
+}
+
 /** A page of `meta/identity/directory`. */
 export function parseIdentityDirectory(value: unknown): IdentityDirectoryPage {
   const page = rawOf(value) ?? {};
   const profiles = (Array.isArray(page.profiles) ? page.profiles : []).flatMap((entry): DirectoryProfile[] => {
     const raw = rawOf(entry);
     const profile = textOf(raw?.profile);
-    return raw && profile ? [{ profile, ...verdictOf(raw) }] : [];
+    if (!raw || !profile) return [];
+    // The cause is a profile's: a peer's entry carries none.
+    const cause = textOf(raw.cause);
+    const modelChoices = Array.isArray(raw.model_choices) ? [...new Set(raw.model_choices.filter(isModelId))] : [];
+    return [{
+      profile,
+      ...verdictOf(raw),
+      ...(cause ? { cause } : {}),
+      ...(isModelId(raw.model) ? { model: raw.model } : {}),
+      ...(modelChoices.length ? { modelChoices } : {}),
+    }];
   });
   const peers = (Array.isArray(page.peers) ? page.peers : []).flatMap((entry): DirectoryPeer[] => {
     const raw = rawOf(entry);
@@ -147,7 +191,8 @@ export function parseIdentityDirectory(value: unknown): IdentityDirectoryPage {
     return [{ name, ...(displayName ? { displayName } : {}), profile: textOf(raw.profile) ?? "", ...verdictOf(raw) }];
   });
   const next = textOf(page.next);
-  return { profiles, peers, ...(next ? { next } : {}) };
+  const requester = directoryRequesterOf(page.requester);
+  return { profiles, peers, ...(next ? { next } : {}), ...(requester ? { requester } : {}) };
 }
 
 /** How, when and at whose request an agent came to exist, as its record
@@ -167,6 +212,7 @@ export interface AgentProvenance {
 export interface AgentSummary {
   name: string;
   displayName?: string;
+  presentationGroup?: string;
   profile: string;
   specDigest: string;
   specRevision?: number;
@@ -188,6 +234,17 @@ export interface AgentSummary {
 }
 
 export interface AgentRecord extends AgentSummary {
+  /** Untrusted observation. Only read it against this exact record and live member. */
+  instructionStatus?: unknown;
+  /** Configuration, not a report of a running session. */
+  model?: string;
+  modelOverride?: string;
+  profileModel?: string;
+  /** The prior runtime may still be attached. Absence or false proves no activation. */
+  buildReleaseOwed?: boolean;
+  /** Missing means this host offers no edit. An empty list permits
+   * handing back an existing override without selecting a new one. */
+  modelChoices?: readonly string[];
   instructions: string[];
   context?: unknown;
   labels: Record<string, string>;
@@ -212,11 +269,17 @@ function provenanceOf(value: unknown): AgentProvenance | undefined {
   };
 }
 
+/** Match the gateway and SDKs at the edges of a nonblank name. */
+export function presentationGroupOf(value: string | undefined): string {
+  return value?.trim() ? value.replace(/^[ \t\n\r\v\f]+|[ \t\n\r\v\f]+$/g, "") : "";
+}
+
 function summaryOf(raw: Raw): AgentSummary | null {
   const name = textOf(raw.name);
   const specDigest = textOf(raw.spec_digest);
   if (!name || !specDigest) return null;
   const displayName = textOf(raw.display_name);
+  const presentationGroup = presentationGroupOf(textOf(raw.presentation_group));
   const specRevision = numberOf(raw.spec_revision);
   const provenance = provenanceOf(raw.provenance);
   const addressability = textOf(raw.addressability);
@@ -224,6 +287,7 @@ function summaryOf(raw: Raw): AgentSummary | null {
   return {
     name,
     ...(displayName ? { displayName } : {}),
+    ...(presentationGroup ? { presentationGroup } : {}),
     profile: textOf(raw.profile) ?? "",
     specDigest,
     ...(specRevision !== undefined ? { specRevision } : {}),
@@ -260,6 +324,13 @@ export function parseAgentRecord(value: unknown): AgentRecord | null {
   }
   return {
     ...summary,
+    ...(raw.instruction_status != null ? { instructionStatus: raw.instruction_status } : {}),
+    ...(isModelId(raw.model) ? { model: raw.model } : {}),
+    ...(isModelId(raw.model_override) ? { modelOverride: raw.model_override } : {}),
+    ...(typeof raw.build_release_owed === "boolean" ? { buildReleaseOwed: raw.build_release_owed } : {}),
+    ...(isModelId(raw.profile_model) ? { profileModel: raw.profile_model } : {}),
+    ...(Array.isArray(raw.model_choices) && raw.model_choices.every(isModelId)
+      ? { modelChoices: [...new Set(raw.model_choices)] } : {}),
     instructions: textsOf(raw.instructions),
     ...(raw.context !== undefined && raw.context !== null ? { context: raw.context } : {}),
     labels,
@@ -313,10 +384,7 @@ export interface ScheduleRef {
   name?: string;
 }
 
-/** What became of the schedules that target an agent: paused by its
- * archive, resumed by its unarchive, ended by its removal. Only the first
- * answer of such a change states it; the same request answered again
- * states none. */
+/** The schedule owner's report for this attempt. */
 export interface SchedulesFollowed {
   /** `paused`, `resumed` or `ended`. */
   effect: string;
@@ -325,9 +393,6 @@ export interface SchedulesFollowed {
   /** A schedule could not be read or changed: the list is what was done
    * so far, and the same request sent again follows the rest. */
   incomplete: boolean;
-  /** The console's own: the same request was sent again after an answer
-   * that was incomplete, and that answer states nothing of the schedules. */
-  askedAgain?: boolean;
 }
 
 export interface AgentOutcome {
@@ -340,6 +405,7 @@ export interface AgentOutcome {
   /** `seated` or `owed`, on a create. */
   seat?: string;
   instructions?: InstructionOutcome;
+  buildRelease?: "deferred" | "blocked";
   schedules?: SchedulesFollowed;
 }
 
@@ -420,29 +486,11 @@ function agentOutcomeOf(value: unknown): AgentOutcome | null {
     ...(specDigest ? { specDigest } : {}),
     ...(specRevision !== undefined ? { specRevision } : {}),
     ...(seat ? { seat } : {}),
+    ...(raw.build_release === "deferred" || raw.build_release === "blocked"
+      ? { buildRelease: raw.build_release } : {}),
     ...(instructionKind ? { instructions: { kind: instructionKind, ...(reason ? { reason } : {}) } } : {}),
     ...(schedules ? { schedules } : {}),
   };
-}
-
-/**
- * The outcome of a request that was sent again, with what its first answer
- * said of the agent's schedules. The same request answered again states
- * the agent's state and nothing of its schedules, so an answer is never
- * taken whole in place of the first: where it says nothing of an agent's
- * schedules and the first answer did, the first answer's word stays, marked
- * as asked again. An answer that states them itself is kept as it is.
- */
-export function keepFirstSchedules(first: IdentityOutcome, again: IdentityOutcome): IdentityOutcome {
-  if (!("agents" in first) || !("agents" in again)) return again;
-  let kept = false;
-  const agents = again.agents.map((agent) => {
-    const said = first.agents.find((known) => known.name === agent.name)?.schedules;
-    if (agent.schedules || !said) return agent;
-    kept = true;
-    return { ...agent, schedules: { ...said, askedAgain: true } };
-  });
-  return kept ? { ...again, agents } : again;
 }
 
 /** The answer of a change or of the operation read; null for an answer
@@ -564,6 +612,8 @@ export type IdentityChangeKind = "create" | "update" | "archive" | "unarchive" |
 
 export interface NewAgentDraft {
   profile: string;
+  /** An explicit choice only. Empty or absent follows the profile. */
+  model?: string;
   name: string;
   displayName: string;
   /** One text area: one section. */
@@ -575,11 +625,14 @@ export interface NewAgentDraft {
   /** How it runs: `autonomous_host`, `turn_driven`, or empty for an agent
    * that runs as its profile says. */
   runtimeMode: string;
+  /** The display group for the section the sidebar, the
+   * roster and the topology list the agent in. Empty or absent for none. */
+  group?: string;
 }
 
 export const EMPTY_NEW_AGENT_DRAFT: NewAgentDraft = {
   profile: "", name: "", displayName: "", instructions: "", firstMessage: "", peers: [],
-  addressability: "addressable", runtimeMode: "",
+  addressability: "addressable", runtimeMode: "", group: "",
 };
 
 /** The create request of one agent, without its `request_id`. A member the
@@ -588,12 +641,15 @@ export const EMPTY_NEW_AGENT_DRAFT: NewAgentDraft = {
  * (`toolsCreateOf`), where the form made any: the agent's `tool_overrides`. */
 export function createAgentsRequest(draft: NewAgentDraft, toolOverrides?: Raw): Raw {
   const displayName = draft.displayName.trim();
+  const group = presentationGroupOf(draft.group);
   return {
     agents: [{
       name: draft.name.trim(),
       profile: draft.profile,
+      ...(draft.model ? { model: draft.model } : {}),
       ...(displayName ? { display_name: displayName } : {}),
       ...(draft.instructions.trim() ? { instructions: [draft.instructions] } : {}),
+      ...(group ? { presentation_group: group } : {}),
       ...(draft.firstMessage.trim() ? { first_message: draft.firstMessage } : {}),
       ...(draft.peers.length ? { peers: [...draft.peers] } : {}),
       ...(draft.addressability && draft.addressability !== "addressable" ? { addressability: draft.addressability } : {}),
@@ -609,12 +665,17 @@ export interface AgentLabelDraft {
 }
 
 export interface AgentEditDraft {
+  /** Omit to keep the choice, use an empty string to follow the profile. */
+  model?: string;
   displayName: string;
   /** One text area per section of the agent's instructions. */
   instructions: string[];
   /** The context as JSON text; empty for none. */
   context: string;
+  /** Editable labels, including the legacy `group` label. */
   labels: AgentLabelDraft[];
+  /** Empty clears the display group. Absent leaves it unchanged. */
+  group?: string;
   profile: string;
   peers: string[];
   /** Who reaches it: `addressable` or `internal_only`. */
@@ -627,10 +688,14 @@ export interface AgentEditDraft {
  * display name opens with an empty one. */
 export function editDraftOf(record: AgentRecord): AgentEditDraft {
   return {
+    ...(record.modelChoices !== undefined ? { model: record.modelOverride ?? "" } : {}),
     displayName: record.displayName ?? "",
     instructions: record.instructions.length ? [...record.instructions] : [""],
     context: record.context === undefined ? "" : JSON.stringify(record.context, null, 2),
-    labels: Object.entries(record.labels).map(([key, value]) => ({ key, value })),
+    labels: Object.entries(record.labels)
+      .filter(([key]) => key !== "console_group")
+      .map(([key, value]) => ({ key, value })),
+    group: record.presentationGroup ?? "",
     profile: record.profile,
     peers: [...record.peers],
     addressability: record.addressability ?? "addressable",
@@ -647,7 +712,9 @@ export type UpdateAgentRequest =
    * form sets nothing the record does not hold already. */
   | { request: Raw; changed: boolean }
   /** The context is no JSON value, so no request can carry it. */
-  | { contextError: string };
+  | { contextError: string }
+  | { labelsError: string }
+  | { modelError: string };
 
 /** The update request of an agent: only what the form changed, against the
  * record it was opened on, at that record's spec digest. */
@@ -656,8 +723,13 @@ export function updateAgentRequest(record: AgentRecord, draft: AgentEditDraft): 
   // A display name the form emptied is sent as it is: the gateway says
   // what is wrong with it, at its field.
   const displayName = draft.displayName.trim();
-  if (displayName !== (record.displayName ?? "")) set.display_name = displayName;
-  const instructions = draft.instructions.filter((section) => section.trim().length > 0);
+  if (draft.displayName !== (record.displayName ?? "") && displayName !== (record.displayName ?? "")) {
+    set.display_name = displayName;
+  }
+  // Preserve untouched sections byte for byte. Only an explicit edit that
+  // empties a section should drop it from the replacement list.
+  const instructions = draft.instructions.filter((section, index) =>
+    section === record.instructions[index] || section.trim().length > 0);
   if (!sameJson(instructions, record.instructions)) set.instructions = instructions;
   const contextText = draft.context.trim();
   if (contextText) {
@@ -674,16 +746,33 @@ export function updateAgentRequest(record: AgentRecord, draft: AgentEditDraft): 
   }
   const labels: Record<string, string> = {};
   for (const { key, value } of draft.labels) {
-    if (key.trim()) labels[key.trim()] = value;
+    const name = Object.hasOwn(record.labels, key) ? key : key.trim();
+    if (name === "console_group") return { labelsError: "The host reserves the console_group label." };
+    if (name) labels[name] = value;
+  }
+  if (draft.group !== undefined) {
+    const group = presentationGroupOf(draft.group);
+    if (group !== (record.presentationGroup ?? "")) {
+      if (group) set.presentation_group = group;
+      else set.clear_presentation_group = true;
+    }
   }
   const labelsSet: Record<string, string> = {};
   for (const [key, value] of Object.entries(labels)) {
     if (record.labels[key] !== value) labelsSet[key] = value;
   }
-  const labelsRemove = Object.keys(record.labels).filter((key) => !Object.hasOwn(labels, key));
+  const labelsRemove = Object.keys(record.labels).filter((key) => key !== "console_group" && !Object.hasOwn(labels, key));
   if (Object.keys(labelsSet).length) set.labels = labelsSet;
   if (labelsRemove.length) set.labels_remove = labelsRemove;
   if (draft.profile && draft.profile !== record.profile) set.profile = draft.profile;
+  if (draft.model !== undefined && draft.model !== (record.modelOverride ?? "")) {
+    if (set.profile) return { modelError: "Change the profile and model separately." };
+    if (!record.modelChoices || (draft.model !== "" && !record.modelChoices.includes(draft.model))) {
+      return { modelError: "This model choice is unavailable. Check the agent’s current settings." };
+    }
+    if (draft.model === "") set.clear_model = true;
+    else set.model = draft.model;
+  }
   if (draft.addressability && draft.addressability !== (record.addressability ?? "addressable")) set.addressability = draft.addressability;
   // An update's absent way of running is unchanged, so no request hands it
   // back to the profile: a form that names none sets none.
@@ -744,19 +833,23 @@ export function requestIdFor(slot: RequestIdSlot | null, change: IdentityChangeK
 export type IdentityFormField =
   | "name"
   | "profile"
+  | "model"
   | "display_name"
   | "instructions"
   | "first_message"
   | "peers"
   | "context"
   | "labels"
+  | "group"
   | "addressability"
   | "runtime_mode";
 
 const CREATE_FIELDS: Readonly<Record<string, IdentityFormField>> = {
   name: "name",
   profile: "profile",
+  model: "model",
   display_name: "display_name",
+  presentation_group: "group",
   instructions: "instructions",
   first_message: "first_message",
   peers: "peers",
@@ -766,11 +859,15 @@ const CREATE_FIELDS: Readonly<Record<string, IdentityFormField>> = {
 
 const UPDATE_FIELDS: Readonly<Record<string, IdentityFormField>> = {
   "set.display_name": "display_name",
+  "set.presentation_group": "group",
+  "set.clear_presentation_group": "group",
   "set.instructions": "instructions",
   "set.context": "context",
   "set.labels": "labels",
   "set.labels_remove": "labels",
   "set.profile": "profile",
+  "set.model": "model",
+  "set.clear_model": "model",
   "set.addressability": "addressability",
   "set.runtime_mode_override": "runtime_mode",
   peers_add: "peers",
@@ -786,11 +883,13 @@ export function refusalFormField(change: IdentityChangeKind, path: string | unde
   // An element of a list belongs to the list's field.
   const member = path.replace(/\[\d+\]$/, "");
   if (change === "create") {
-    // The console's create names one agent.
     const own = /^agents\[0\]\.(.+)$/.exec(member);
     return own ? CREATE_FIELDS[own[1]] ?? null : null;
   }
-  if (change === "update") return UPDATE_FIELDS[member] ?? null;
+  if (change === "update") {
+    if (member.startsWith("set.labels.")) return "labels";
+    return UPDATE_FIELDS[member] ?? null;
+  }
   return null;
 }
 
@@ -918,7 +1017,7 @@ function schedulesSentence(followed: SchedulesFollowed, done: string): string | 
  * What a change did to the schedules that target its agent, in words: how
  * many, what was done, and which by name. A schedule without a name is
  * counted and never shown by its id (the ids are for Technical details).
- * Nothing for an answer that states none (a replay, a team whose host
+ * Nothing for an answer that states none (a superseded change, a team whose host
  * gives the family no schedules), for a change that had none to follow,
  * and for an effect this console has no words for.
  */
@@ -943,13 +1042,9 @@ export function schedulesWords(followed: SchedulesFollowed | undefined): string[
   const sentence = schedulesSentence(followed, done);
   if (sentence) lines.push(sentence);
   if (followed.incomplete) {
-    if (followed.askedAgain) {
-      lines.push("Not every schedule could be changed at first. The team was asked again to follow the rest.");
-    } else {
-      lines.push(sentence
-        ? "Not every schedule could be changed. Try again to follow the rest."
-        : "Its schedules could not be changed. Try again to follow them.");
-    }
+    lines.push(sentence
+      ? "Not every schedule could be changed. Try again to follow the rest."
+      : "Its schedules could not be changed. Try again to follow them.");
   }
   return lines;
 }
@@ -976,11 +1071,9 @@ export function plannedSchedulesWords(planned: SchedulesFollowed | undefined): s
   }
 }
 
-/** Whether a change's answer says that not every schedule was followed
- * and the same request has not been sent again since: trying again is
- * then what follows the rest. */
+/** A partial result can be retried under the same request id. */
 export function schedulesOweRetry(outcome: IdentityOutcome): boolean {
-  return "agents" in outcome && outcome.agents.some((agent) => agent.schedules?.incomplete === true && !agent.schedules.askedAgain);
+  return "agents" in outcome && outcome.agents.some((agent) => agent.schedules?.incomplete === true);
 }
 
 /** What the host's roster and an agent's record say of one name, as a
@@ -1066,7 +1159,13 @@ export function outcomeWords(change: IdentityChangeKind, outcome: IdentityOutcom
   lines.push(...schedulesWords(agent?.schedules));
   const instructions = instructionOutcomeWords(agent?.instructions);
   if (instructions) lines.push(instructions);
-  return { tone: "ok", title, lines };
+  const release = change === "update" && state === "committed" && agent?.buildRelease;
+  if (release === "deferred") {
+    lines.push("Settings saved. The host deferred the switch. Check Details again after the current work finishes.");
+  } else if (release === "blocked") {
+    lines.push("Settings saved. The host could not release the previous runtime. Check Details before relying on the changes.");
+  }
+  return { tone: release || schedulesOweRetry(outcome) ? "warn" : "ok", title, lines };
 }
 
 /**
@@ -1289,6 +1388,98 @@ export function verdictWords(entry: DirectoryVerdict): VerdictWords {
       // A verdict this console does not know: shown as it is, and it
       // disables nothing.
       return { label: entry.verdict || "Unknown", tone: "neutral", detail: [...entry.lines, ...(entry.reason ? [entry.reason] : [])], pickable: true };
+  }
+}
+
+/** What New agent says over its profiles when none of them can be picked. */
+export interface NoPickableProfileWords {
+  title: string;
+  /** Why none can be picked and where to check the host's policy. */
+  lines: string[];
+}
+
+/** Describe the caller the directory reports. Omit the requester detail
+ * when the kind is absent or unknown. */
+function directoryRequesterWords(requester: DirectoryRequester | undefined): { asks: string; reported?: string } {
+  switch (requester?.kind) {
+    case "human":
+      return { asks: "a signed-in person asks", reported: '{"kind": "human"}' };
+    case "agent":
+      return { asks: "an agent asks", reported: '{"kind": "agent"}' };
+    case "host": {
+      const surface = requester.surface;
+      if (!surface) return { asks: "the host asks", reported: '{"kind": "host"}' };
+      const reported = `{"kind": "host", "surface": ${JSON.stringify(surface)}}`;
+      if (surface === "console") return { asks: "this console asks", reported };
+      if (surface === "rpc") return { asks: "the host's own code asks", reported };
+      return { asks: `the host's surface ${JSON.stringify(surface)} asks`, reported };
+    }
+    default:
+      return { asks: "you ask" };
+  }
+}
+
+/**
+ * New agent explains why no profile can be picked and where to check the
+ * policy. `no_rule` describes the default for an unlisted name without
+ * authority labels. A rule can still cover this caller for a listed name.
+ *
+ * Null while a profile can be picked, and for a team that lists no profile:
+ * that has a hint of its own. The cause is said when every profile is
+ * refused for the same one, and this console knows it; causes that differ,
+ * a cause it does not know and a gateway that gives none leave what is
+ * common to them.
+ */
+export function noPickableProfileWords(directory: { profiles: DirectoryProfile[]; requester?: DirectoryRequester }): NoPickableProfileWords | null {
+  const { profiles } = directory;
+  if (profiles.length === 0 || profiles.some((entry) => verdictWords(entry).pickable)) return null;
+  const title = "None of these profiles can be picked.";
+  const policy = "the host's identity policy (\"identity_creation\")";
+  const { asks, reported } = directoryRequesterWords(directory.requester);
+  const cause = profiles.every((entry) => entry.cause === profiles[0].cause) ? profiles[0].cause : undefined;
+  switch (cause) {
+    case "no_rule": {
+      const guidance = `Check how ${policy} covers this caller and these profiles.`;
+      return {
+        title,
+        lines: [
+          "For an unlisted name without authority labels, the host denies the request by default.",
+          reported ? `${guidance} Reported requester: ${reported}.` : guidance,
+        ],
+      };
+    }
+    case "rule_denies":
+      return {
+        title,
+        lines: [
+          `A rule of the host denies a new agent of each of these profiles when ${asks} for one.`,
+          `To allow it, that rule is changed in ${policy}.`,
+        ],
+      };
+    case "approval_unavailable":
+      return {
+        title,
+        lines: [
+          `The host needs an approver when ${asks} for a new agent of these profiles, but cannot identify one.`,
+          `Check the approver specified by the rule or default in ${policy}.`,
+        ],
+      };
+    case "no_policy":
+      return {
+        title,
+        lines: [
+          "This team runs without an enabled identity policy, so no agent is created or changed while it runs.",
+          "To allow it, the team is started with an identity policy (\"identity_creation\") that is enabled.",
+        ],
+      };
+    default:
+      return {
+        title,
+        lines: [
+          `The host's rules do not allow a new agent of any of these profiles when ${asks} for one.`,
+          `That is changed in ${policy}.`,
+        ],
+      };
   }
 }
 

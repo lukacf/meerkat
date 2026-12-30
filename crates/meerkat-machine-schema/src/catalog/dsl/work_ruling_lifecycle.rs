@@ -5,7 +5,7 @@
 //! parties that take part answer it; the decider rules on it; a later
 //! ruling can replace that ruling. This machine owns which of those
 //! happens, by whom, at which version of the responsibility, and on which
-//! facts: the record's phase (absent, proposed, ruled, superseded) and
+//! facts: the record's phase (absent, proposed, ruled, superseded, revoked, spent, deleted) and
 //! whether its ruling replaced another.
 //!
 //! # Scope discipline
@@ -55,8 +55,13 @@
 //!   scope and in affected work: a replacement takes nothing out of force
 //!   that it does not decide), and the host's answer that the decider
 //!   holds a grant for it.
-//! - A replaced ruling moves to superseded and nowhere else: it is never
+//! - A replaced ruling moves to superseded: it is never
 //!   absent again, never proposed again and never ruled again.
+//!
+//! - The original decider, still bound and granted, may revoke an
+//!   operative ruling or spend an eligible one-time approval. Neither
+//!   step erases a record or revives what the ruling replaced. Only a
+//!   soft deletion is available afterwards, with the same authority.
 //!
 //! # Staging discipline
 //!
@@ -115,6 +120,31 @@ pub enum WorkRulingActorRelation {
     Informed,
     /// The bound actor takes no part in the responsibility.
     Neither,
+}
+
+/// A step requested on a ruling without a replacement.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkRulingWithdrawal {
+    /// The original decider withdraws the ruling.
+    #[default]
+    Revoke,
+    /// Record a one-time use.
+    Spend,
+    /// Keep the record in the audit history only.
+    Delete,
 }
 
 /// The ruling a new ruling names as the one it replaces, as the machine of
@@ -262,7 +292,7 @@ pub enum WorkRulingFactsNeeded {
 
 machine! {
     machine WorkRulingLifecycleMachine {
-        version: 1,
+        version: 2,
         rust: "self" / "catalog::dsl::work_ruling_lifecycle",
 
         state {
@@ -276,7 +306,7 @@ machine! {
             replaced_another = false,
         }
 
-        terminal [Superseded]
+        terminal [Deleted]
 
         phase WorkRulingLifecyclePhase {
             // No proposal stands under this id.
@@ -286,8 +316,14 @@ machine! {
             // The decider ruled; the ruling is operative.
             Ruled,
             // A later ruling replaced the ruling. The record is kept as it
-            // was ruled. Terminal.
+            // was ruled.
             Superseded,
+            // Withdrawn by its original decider.
+            Revoked,
+            // Consumed by one identified action.
+            Spent,
+            // Hidden from the active ledger. Every earlier step remains.
+            Deleted,
         }
 
         input WorkRulingLifecycleInput {
@@ -332,6 +368,19 @@ machine! {
             // replaced ruling under the input's own responsibility, so it
             // states true for every record it finds.
             Supersede { of_this_responsibility: bool },
+            // Change a ruling without a replacement. The actor
+            // must match both the current binding and the original record.
+            // Only spending depends on the approval's one-time terms.
+            Withdraw {
+                actor: Enum<WorkRulingActorRelation>,
+                expected_version: u64,
+                responsibility_version: u64,
+                original_decider: bool,
+                scope_within_binding: bool,
+                action: Enum<WorkRulingWithdrawal>,
+                spendable: bool,
+                grant: Enum<WorkRulingGrantAnswer>
+            },
         }
 
         effect WorkRulingLifecycleEffect {
@@ -398,7 +447,7 @@ machine! {
         // ------------------------------------------------------------------
 
         transition ProposeUnbound {
-            per_phase [Absent, Proposed, Ruled, Superseded]
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
             on input Propose { actor, expected_version, responsibility_version, affects_under }
             guard "unbound" { actor == WorkRulingActorRelation::Unbound }
             update {}
@@ -407,7 +456,7 @@ machine! {
         }
 
         transition ProposeNoPart {
-            per_phase [Absent, Proposed, Ruled, Superseded]
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
             on input Propose { actor, expected_version, responsibility_version, affects_under }
             guard "no_part" { actor == WorkRulingActorRelation::Neither }
             update {}
@@ -416,7 +465,7 @@ machine! {
         }
 
         transition ProposeStale {
-            per_phase [Absent, Proposed, Ruled, Superseded]
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
             on input Propose { actor, expected_version, responsibility_version, affects_under }
             guard "takes_part" { takes_part(actor) }
             guard "another_version" { expected_version != responsibility_version }
@@ -426,7 +475,7 @@ machine! {
         }
 
         transition ProposeOnExisting {
-            per_phase [Proposed, Ruled, Superseded]
+            per_phase [Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
             on input Propose { actor, expected_version, responsibility_version, affects_under }
             guard "takes_part" { takes_part(actor) }
             guard "this_version" { expected_version == responsibility_version }
@@ -464,7 +513,7 @@ machine! {
         // ------------------------------------------------------------------
 
         transition AnswerUnbound {
-            per_phase [Absent, Proposed, Ruled, Superseded]
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
             on input Answer { actor, expected_version, responsibility_version }
             guard "unbound" { actor == WorkRulingActorRelation::Unbound }
             update {}
@@ -473,7 +522,7 @@ machine! {
         }
 
         transition AnswerNoPart {
-            per_phase [Absent, Proposed, Ruled, Superseded]
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
             on input Answer { actor, expected_version, responsibility_version }
             guard "no_part" { actor == WorkRulingActorRelation::Neither }
             update {}
@@ -482,7 +531,7 @@ machine! {
         }
 
         transition AnswerStale {
-            per_phase [Absent, Proposed, Ruled, Superseded]
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
             on input Answer { actor, expected_version, responsibility_version }
             guard "takes_part" { takes_part(actor) }
             guard "another_version" { expected_version != responsibility_version }
@@ -502,7 +551,7 @@ machine! {
         }
 
         transition AnswerNotOpen {
-            per_phase [Ruled, Superseded]
+            per_phase [Ruled, Superseded, Revoked, Spent, Deleted]
             on input Answer { actor, expected_version, responsibility_version }
             guard "takes_part" { takes_part(actor) }
             guard "this_version" { expected_version == responsibility_version }
@@ -530,7 +579,7 @@ machine! {
         // ------------------------------------------------------------------
 
         transition RuleUnbound {
-            per_phase [Absent, Proposed, Ruled, Superseded]
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
             on input Rule { actor, expected_version, responsibility_version, scope_within_binding, exceptions_within, replaces, replacement_covers, host_answers_installed, grant }
             guard "unbound" { actor == WorkRulingActorRelation::Unbound }
             update {}
@@ -539,7 +588,7 @@ machine! {
         }
 
         transition RuleNoPart {
-            per_phase [Absent, Proposed, Ruled, Superseded]
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
             on input Rule { actor, expected_version, responsibility_version, scope_within_binding, exceptions_within, replaces, replacement_covers, host_answers_installed, grant }
             guard "no_part" { actor == WorkRulingActorRelation::Neither }
             update {}
@@ -548,7 +597,7 @@ machine! {
         }
 
         transition RuleNotDecider {
-            per_phase [Absent, Proposed, Ruled, Superseded]
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
             on input Rule { actor, expected_version, responsibility_version, scope_within_binding, exceptions_within, replaces, replacement_covers, host_answers_installed, grant }
             guard "not_the_decider" { takes_part_without_deciding(actor) }
             update {}
@@ -557,7 +606,7 @@ machine! {
         }
 
         transition RuleStale {
-            per_phase [Absent, Proposed, Ruled, Superseded]
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
             on input Rule { actor, expected_version, responsibility_version, scope_within_binding, exceptions_within, replaces, replacement_covers, host_answers_installed, grant }
             guard "decider" { actor == WorkRulingActorRelation::Decider }
             guard "another_version" { expected_version != responsibility_version }
@@ -577,7 +626,7 @@ machine! {
         }
 
         transition RuleNotOpen {
-            per_phase [Ruled, Superseded]
+            per_phase [Ruled, Superseded, Revoked, Spent, Deleted]
             on input Rule { actor, expected_version, responsibility_version, scope_within_binding, exceptions_within, replaces, replacement_covers, host_answers_installed, grant }
             guard "decider" { actor == WorkRulingActorRelation::Decider }
             guard "this_version" { expected_version == responsibility_version }
@@ -736,7 +785,7 @@ machine! {
         // ------------------------------------------------------------------
 
         transition SupersedeNotOperative {
-            per_phase [Absent, Proposed, Superseded]
+            per_phase [Absent, Proposed, Superseded, Revoked, Spent, Deleted]
             on input Supersede { of_this_responsibility }
             update {}
             to Absent
@@ -759,6 +808,236 @@ machine! {
             update {}
             to Superseded
             emit RulingMoved { to: WorkRulingLifecyclePhase::Superseded }
+        }
+
+        // Withdrawal. Resolve identity and version before the ruling and
+        // its terms, then require a current grant held through the write.
+
+        transition WithdrawUnbound {
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "unbound" { actor == WorkRulingActorRelation::Unbound }
+            update {}
+            to Absent
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::ActorRequired }
+        }
+
+        transition WithdrawNoPart {
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "no_part" { actor == WorkRulingActorRelation::Neither }
+            update {}
+            to Absent
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::ResponsibilityNotFound }
+        }
+
+        transition WithdrawNotDecider {
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "not_the_decider" { takes_part_without_deciding(actor) }
+            update {}
+            to Absent
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::NotTheDecider }
+        }
+
+        transition WithdrawStale {
+            per_phase [Absent, Proposed, Ruled, Superseded, Revoked, Spent, Deleted]
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "another_version" { expected_version != responsibility_version }
+            update {}
+            to Absent
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::StaleRegisterVersion }
+        }
+
+        transition WithdrawNotOperative {
+            per_phase [Absent, Proposed, Deleted]
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            update {}
+            to Absent
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::RulingNotOperative }
+        }
+
+        transition WithdrawAnotherDecidersRuling {
+            per_phase [Ruled, Superseded, Revoked, Spent]
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "another_decider" { original_decider == false }
+            update {}
+            to Ruled
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::NotTheDecider }
+        }
+
+        transition WithdrawOutsideScope {
+            per_phase [Ruled, Superseded, Revoked, Spent]
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "original_decider" { original_decider }
+            guard "outside_the_bound_scope" { scope_within_binding == false }
+            update {}
+            to Ruled
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::OutsideDeciderScope }
+        }
+
+        transition WithdrawHistorical {
+            per_phase [Superseded, Revoked, Spent]
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "original_decider" { original_decider }
+            guard "within_the_bound_scope" { scope_within_binding }
+            guard "retain_history" { action != WorkRulingWithdrawal::Delete }
+            update {}
+            to Superseded
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::RulingNotOperative }
+        }
+
+        transition SpendUnavailable {
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "ruled" { self.lifecycle_phase == Phase::Ruled }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "original_decider" { original_decider }
+            guard "within_the_bound_scope" { scope_within_binding }
+            guard "spend" { action == WorkRulingWithdrawal::Spend }
+            guard "not_spendable" { spendable == false }
+            update {}
+            to Ruled
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::RulingNotOperative }
+        }
+
+        transition WithdrawNeedsGrant {
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "ruled" { self.lifecycle_phase == Phase::Ruled }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "original_decider" { original_decider }
+            guard "within_the_bound_scope" { scope_within_binding }
+            guard "terms_allow" { action != WorkRulingWithdrawal::Spend || spendable }
+            guard "grant_not_asked" { grant == WorkRulingGrantAnswer::NotAsked }
+            update {}
+            to Ruled
+            emit FactsRequired { facts: WorkRulingFactsNeeded::DecisionGrant }
+        }
+
+        transition DeleteNeedsGrant {
+            per_phase [Superseded, Revoked, Spent]
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "original_decider" { original_decider }
+            guard "within_the_bound_scope" { scope_within_binding }
+            guard "delete" { action == WorkRulingWithdrawal::Delete }
+            guard "grant_not_asked" { grant == WorkRulingGrantAnswer::NotAsked }
+            update {}
+            to Superseded
+            emit FactsRequired { facts: WorkRulingFactsNeeded::DecisionGrant }
+        }
+
+        transition WithdrawNotGranted {
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "ruled" { self.lifecycle_phase == Phase::Ruled }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "original_decider" { original_decider }
+            guard "within_the_bound_scope" { scope_within_binding }
+            guard "terms_allow" { action != WorkRulingWithdrawal::Spend || spendable }
+            guard "grant_not_granted" { grant == WorkRulingGrantAnswer::NotGranted }
+            update {}
+            to Ruled
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::AuthorityNotLive }
+        }
+
+        transition DeleteNotGranted {
+            per_phase [Superseded, Revoked, Spent]
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "original_decider" { original_decider }
+            guard "within_the_bound_scope" { scope_within_binding }
+            guard "delete" { action == WorkRulingWithdrawal::Delete }
+            guard "grant_not_granted" { grant == WorkRulingGrantAnswer::NotGranted }
+            update {}
+            to Superseded
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::AuthorityNotLive }
+        }
+
+        transition WithdrawGrantNotKnown {
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "ruled" { self.lifecycle_phase == Phase::Ruled }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "original_decider" { original_decider }
+            guard "within_the_bound_scope" { scope_within_binding }
+            guard "terms_allow" { action != WorkRulingWithdrawal::Spend || spendable }
+            guard "grant_not_known" { grant == WorkRulingGrantAnswer::NotKnown }
+            update {}
+            to Ruled
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::AuthorityNotKnown }
+        }
+
+        transition DeleteGrantNotKnown {
+            per_phase [Superseded, Revoked, Spent]
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "original_decider" { original_decider }
+            guard "within_the_bound_scope" { scope_within_binding }
+            guard "delete" { action == WorkRulingWithdrawal::Delete }
+            guard "grant_not_known" { grant == WorkRulingGrantAnswer::NotKnown }
+            update {}
+            to Superseded
+            emit InputRefused { reason: WorkRulingLifecycleRefusal::AuthorityNotKnown }
+        }
+
+        transition Revoke {
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "ruled" { self.lifecycle_phase == Phase::Ruled }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "original_decider" { original_decider }
+            guard "within_the_bound_scope" { scope_within_binding }
+            guard "granted" { grant == WorkRulingGrantAnswer::Granted }
+            guard "revoke" { action == WorkRulingWithdrawal::Revoke }
+            update {}
+            to Revoked
+            emit RulingMoved { to: WorkRulingLifecyclePhase::Revoked }
+        }
+
+        transition Spend {
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "ruled" { self.lifecycle_phase == Phase::Ruled }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "original_decider" { original_decider }
+            guard "within_the_bound_scope" { scope_within_binding }
+            guard "granted" { grant == WorkRulingGrantAnswer::Granted }
+            guard "spend" { action == WorkRulingWithdrawal::Spend }
+            guard "spendable" { spendable }
+            update {}
+            to Spent
+            emit RulingMoved { to: WorkRulingLifecyclePhase::Spent }
+        }
+
+        transition Delete {
+            on input Withdraw { actor, expected_version, responsibility_version, original_decider, scope_within_binding, action, spendable, grant }
+            guard "recorded" {
+                self.lifecycle_phase == Phase::Ruled || self.lifecycle_phase == Phase::Superseded
+                    || self.lifecycle_phase == Phase::Revoked || self.lifecycle_phase == Phase::Spent
+            }
+            guard "decider" { actor == WorkRulingActorRelation::Decider }
+            guard "this_version" { expected_version == responsibility_version }
+            guard "original_decider" { original_decider }
+            guard "within_the_bound_scope" { scope_within_binding }
+            guard "granted" { grant == WorkRulingGrantAnswer::Granted }
+            guard "delete" { action == WorkRulingWithdrawal::Delete }
+            update {}
+            to Deleted
+            emit RulingMoved { to: WorkRulingLifecyclePhase::Deleted }
         }
     }
 }

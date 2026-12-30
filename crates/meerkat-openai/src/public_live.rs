@@ -1,5 +1,4 @@
-//! Public OpenAI Live (`gpt-live-1.1`, `gpt-live-1`) broker adapter over
-//! `oai_rt_rs::live`.
+//! Public OpenAI Live broker adapter over `oai_rt_rs::live`.
 //!
 //! This module owns provider mechanics only. It validates a registry-minted
 //! realtime target for the public Live API, creates the WebRTC session with a
@@ -38,6 +37,11 @@ use oai_rt_rs::live::{
     InitialRole, InitialText, InitialTextType, LiveClient, LiveReceiver, LiveSender, MessageType,
     Nullable, ServerEvent, ServerFrame, SessionConfig, Voice, WebRtcTransport,
 };
+use oai_rt_rs::live::{
+    ClientConfig, ConnectionRequest, DataChannelConfig, EventPermissions, IncomingWebhookEvent,
+    LiveConnection, ServerEventSelector, SessionSnapshot, WebRtcStartup,
+};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::OpenAiBackendKind;
@@ -982,6 +986,17 @@ impl std::fmt::Debug for PublicLiveContextSeed {
     }
 }
 
+// Additional API names from the 2026-12-18 Live release. Remove this
+// supplement when the pinned oai-rt-rs VOICES table includes them.
+// https://developers.openai.com/api/docs/guides/live-conversations#voice-options
+const ADDITIONAL_LIVE_VOICES: &[&str] = &[
+    "aabha", "bailin", "lino", "nader", "orkun", "sandeul", "senda", "tanyang", "yaz", "yomna",
+];
+
+fn is_known_public_live_voice(voice: &str) -> bool {
+    oai_rt_rs::live::VOICES.contains(&voice) || ADDITIONAL_LIVE_VOICES.contains(&voice)
+}
+
 impl PublicLiveOpenConfig {
     /// Construct the minimum verified public session shape.
     ///
@@ -1000,14 +1015,15 @@ impl PublicLiveOpenConfig {
         if voice.trim().is_empty() {
             return Err(GptLiveBrokerError::MissingVoice);
         }
-        if !oai_rt_rs::live::VOICES.contains(&voice.as_str()) {
+        if !is_known_public_live_voice(&voice) {
             // Public voice names are extensible and custom voices exist, so
             // this is not a rejection; the provider answers an unknown name
             // with HTTP 403 "Voice session access denied", which this note
             // makes diagnosable without exposing the configured value.
             tracing::warn!(
                 known_voices = ?oai_rt_rs::live::VOICES,
-                "public Live voice is not one of the released public voice names"
+                additional_voices = ?ADDITIONAL_LIVE_VOICES,
+                "unrecognized public Live voice name"
             );
         }
         Ok(Self {
@@ -1018,7 +1034,8 @@ impl PublicLiveOpenConfig {
         })
     }
 
-    /// Lower host-catalog guidance into the startup-only `session.instructions`.
+    /// Lower host-catalog guidance into `session.instructions` at startup,
+    /// or an acknowledged instructions append for automatic peers.
     /// Raw `live/open` prose never reaches this seam.
     #[must_use]
     pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
@@ -1133,10 +1150,133 @@ impl std::fmt::Debug for PublicLiveOpenConfig {
     }
 }
 
+/// A single-use Instant Connect answer for the original peer. The host
+/// associates this value with the authorized caller and target until expiry
+/// or cancellation. Automatic peers start on connection. Webhook peers wait
+/// for an authenticated server start.
+pub struct PublicLivePreparedConnection {
+    startup: TicketStartup,
+    answer_sdp: String,
+    offer_digest: [u8; 32],
+    target: std::sync::Arc<PreparedTarget>,
+    expires_at: u64,
+}
+
+// A browser cannot select the mode or supply a replacement proof.
+enum TicketStartup {
+    Webhook,
+    Automatic(Box<SessionConfig>),
+}
+
+/// Only a locator. This check grants no authority over a Live session.
+#[must_use]
+pub fn valid_automatic_session_id(id: &str) -> bool {
+    id.strip_prefix("live_").is_some_and(|suffix| {
+        (1..=128).contains(&suffix.len())
+            && suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    })
+}
+
+fn automatic_client() -> ClientConfig {
+    ClientConfig {
+        data_channel: DataChannelConfig {
+            allowed_client_events: Some(EventPermissions::Selected(Vec::new())),
+            allowed_server_events: Some(EventPermissions::Selected(
+                [
+                    "session.started",
+                    "session.input_transcript.delta",
+                    "session.output_transcript.delta",
+                ]
+                .into_iter()
+                .map(|event_type| ServerEventSelector {
+                    event_type: event_type.to_owned(),
+                    response_event: None,
+                })
+                .collect(),
+            )),
+        },
+    }
+}
+
+fn matches_automatic_start(expected: &SessionConfig, actual: &SessionSnapshot, id: &str) -> bool {
+    let voice = |config: &Option<AudioConfig>| {
+        config
+            .as_ref()
+            .and_then(|audio| audio.output.as_ref()?.voice.clone())
+    };
+    actual.id == id
+        && actual.model == expected.model
+        && actual.instructions == expected.instructions
+        && actual.delegation == Field::Value(DelegationConfig::Client)
+        && actual.client == expected.client
+        && voice(&actual.audio) == voice(&expected.audio)
+        && actual.input.as_ref().is_none_or(Vec::is_empty)
+}
+
+impl std::fmt::Debug for PublicLivePreparedConnection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PublicLivePreparedConnection(<redacted>)")
+    }
+}
+
+impl PublicLivePreparedConnection {
+    /// Return only to the peer which supplied the corresponding SDP offer.
+    #[must_use]
+    pub fn answer_sdp(&self) -> &str {
+        &self.answer_sdp
+    }
+
+    /// Provider expiry in Unix seconds.
+    #[must_use]
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+
+    /// Match the exact offer, including its original line endings.
+    #[must_use]
+    pub fn matches_offer(&self, offer_sdp: &str) -> bool {
+        self.offer_digest == <[u8; 32]>::from(Sha256::digest(offer_sdp.as_bytes()))
+    }
+
+    fn expired(&self) -> bool {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(true, |now| now.as_secs() >= self.expires_at)
+    }
+}
+
+/// Decode an **already signature-verified** Live webhook. Returns the opaque
+/// application reference and provider session ID for a connected WebRTC peer.
+/// Direct calls without a reference and unrelated webhook events are ignored.
+/// The host still checks replay, request ownership, expiry and the reference
+/// before using the session ID. Never accept a session ID from the browser.
+pub fn parse_connected_webhook(raw: &[u8]) -> Result<Option<(String, String)>, GptLiveBrokerError> {
+    let IncomingWebhookEvent::Connected { data, .. } =
+        serde_json::from_slice(raw).map_err(|_| protocol_error())?
+    else {
+        return Ok(None);
+    };
+    let Some(value) = data.app.as_ref().and_then(|app| app.get("ref")) else {
+        return Ok(None);
+    };
+    let reference = value
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(protocol_error)?;
+    if data.session_id.trim().is_empty() {
+        return Err(protocol_error());
+    }
+    Ok(Some((reference.to_owned(), data.session_id)))
+}
+
 /// Concrete provider factory admitted from one exact resolved realtime target.
 pub struct PublicLiveBrokerFactory {
-    model: String,
     client: LiveClient,
+    target: std::sync::Arc<PreparedTarget>,
+    request_timeout: std::time::Duration,
+    event_capacity: usize,
     #[cfg(feature = "test-realtime-fixtures")]
     thinking_capture: Option<thinking_capture::Capture>,
     #[cfg(feature = "test-realtime-fixtures")]
@@ -1153,7 +1293,16 @@ impl std::fmt::Debug for PublicLiveBrokerFactory {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct PreparedTarget {
+    model: String,
+    endpoint: String,
+    credential_identity: meerkat_core::AuthCredentialIdentity,
+    credential_digest: [u8; 32],
+}
+
 struct AdmittedPublicLiveTarget {
+    credential_identity: meerkat_core::AuthCredentialIdentity,
     model: String,
     api_key: String,
     base_url: Option<String>,
@@ -1217,12 +1366,25 @@ impl PublicLiveBrokerFactory {
         admitted: AdmittedPublicLiveTarget,
         options: ClientOptions,
     ) -> Result<Self, ProviderClientError> {
+        // A prepared transport must not cross a target change between
+        // preparation and the host's fresh resolution at open. Keep only a
+        // private equality witness, never expose or persist it.
+        let target = std::sync::Arc::new(PreparedTarget {
+            model: admitted.model,
+            endpoint: options.base_url.to_string(),
+            credential_identity: admitted.credential_identity,
+            credential_digest: Sha256::digest(admitted.api_key.as_bytes()).into(),
+        });
+        let request_timeout = options.request_timeout;
+        let event_capacity = options.event_capacity;
         let client = LiveClient::with_options(&admitted.api_key, options).map_err(|_| {
             ProviderClientError::ClientInit("failed to construct public Live client".to_string())
         })?;
         Ok(Self {
-            model: admitted.model,
             client,
+            target,
+            request_timeout,
+            event_capacity,
             #[cfg(feature = "test-realtime-fixtures")]
             thinking_capture: thinking_capture::Capture::current(),
             #[cfg(feature = "test-realtime-fixtures")]
@@ -1234,9 +1396,8 @@ impl PublicLiveBrokerFactory {
     /// `gpt-live` family, not experimental, realtime-capable. This is the
     /// one statement of them: the broker applies it to the resolved target's
     /// witness, and a host composing a public Live authority applies it to
-    /// its identity's catalog profile, so both admit the same rows
-    /// (`gpt-live-1.1`, `gpt-live-1`) and a new released Live model is a
-    /// catalog row and nothing else.
+    /// its identity's catalog profile. Both admit the same rows when a
+    /// new released Live model joins the catalog.
     pub fn admit_model_profile(profile: &ModelProfile) -> Result<(), ProviderClientError> {
         if profile.model_family != GPT_LIVE_MODEL_FAMILY {
             return Err(ProviderClientError::MissingFeature(
@@ -1276,10 +1437,162 @@ impl PublicLiveBrokerFactory {
             .resolved_secret()
             .ok_or(ProviderClientError::NoCredentialMaterial)?;
         Ok(AdmittedPublicLiveTarget {
+            credential_identity: connection.credential_identity,
             model: identity.model,
             api_key,
             base_url: connection.backend_profile.base_url.clone(),
         })
+    }
+
+    /// Prepare transport only. No session settings, dialogue or instructions
+    /// leave the host here. A ticket ID is useful only for refresh and is
+    /// deliberately discarded. Cancellation and expiry call for a new peer.
+    pub async fn prepare_connection(
+        &self,
+        offer_sdp: &str,
+        webhook_ref: &str,
+    ) -> Result<PublicLivePreparedConnection, GptLiveBrokerError> {
+        if offer_sdp.trim().is_empty() {
+            return Err(GptLiveBrokerError::MissingOfferSdp);
+        }
+        if webhook_ref.trim().is_empty() {
+            return Err(protocol_error());
+        }
+        self.prepare_ticket(offer_sdp, TicketStartup::Webhook, Some(webhook_ref))
+            .await
+    }
+
+    /// Prepare a webhook-free peer. The host generates a fresh unpredictable
+    /// reference per peer. The marker is visible on the data channel and is
+    /// never used as a credential. Only a replay from the provider can bind it.
+    /// The browser receives no private guidance, history or command permission.
+    pub async fn prepare_automatic_connection(
+        &self,
+        offer_sdp: &str,
+        reference: &str,
+        voice: &str,
+    ) -> Result<PublicLivePreparedConnection, GptLiveBrokerError> {
+        if reference.trim().is_empty() {
+            return Err(protocol_error());
+        }
+        let marker = format!(
+            "Wait for the user to speak. Keep this connection reference private. {:x}",
+            Sha256::digest(reference.as_bytes())
+        );
+        let public = PublicLiveOpenConfig::new(offer_sdp, voice)?.with_instructions(marker);
+        let mut session = self.session_config(&public);
+        session.client = Some(automatic_client());
+        self.prepare_ticket(offer_sdp, TicketStartup::Automatic(Box::new(session)), None)
+            .await
+    }
+
+    async fn prepare_ticket(
+        &self,
+        offer_sdp: &str,
+        startup: TicketStartup,
+        webhook_ref: Option<&str>,
+    ) -> Result<PublicLivePreparedConnection, GptLiveBrokerError> {
+        let ticket = self
+            .client
+            .create_connection(&ConnectionRequest {
+                transport: WebRtcTransport::WebRtc {
+                    sdp: offer_sdp.to_owned(),
+                },
+                session: match &startup {
+                    TicketStartup::Webhook => None,
+                    TicketStartup::Automatic(session) => Some(session.as_ref().clone()),
+                },
+                app: webhook_ref.map(|reference| {
+                    [("ref".to_owned(), serde_json::Value::from(reference))]
+                        .into_iter()
+                        .collect()
+                }),
+            })
+            .await
+            .map_err(map_live_error)?;
+        let prepared = PublicLivePreparedConnection {
+            startup,
+            answer_sdp: ticket.transport.sdp().to_owned(),
+            offer_digest: Sha256::digest(offer_sdp.as_bytes()).into(),
+            target: self.target.clone(),
+            expires_at: ticket.expires_at,
+        };
+        if prepared.expired() {
+            return Err(protocol_error());
+        }
+        Ok(prepared)
+    }
+
+    /// Attach the selected transport. A webhook caller must supply an
+    /// authenticated ID. Automatic startup instead takes an untrusted
+    /// browser locator and first verifies the provider's immutable replay.
+    /// Both modes hold the private seed until answer delivery.
+    pub async fn open_prepared(
+        &self,
+        config: PublicLiveOpenConfig,
+        prepared: PublicLivePreparedConnection,
+        session_id: &str,
+    ) -> Result<PublicLiveBootstrap, GptLiveBrokerError> {
+        if prepared.target != self.target
+            || !prepared.matches_offer(&config.offer_sdp)
+            || prepared.expired()
+            || session_id.trim().is_empty()
+        {
+            return Err(protocol_error());
+        }
+        let config = self.session_config(&config);
+        let seed = match &prepared.startup {
+            TicketStartup::Webhook => PreparedSeed::Start(Box::new(config)),
+            TicketStartup::Automatic(expected) => {
+                if !valid_automatic_session_id(session_id) || config.audio != expected.audio {
+                    return Err(protocol_error());
+                }
+                PreparedSeed::Automatic(AutomaticSeed::from_config(config)?)
+            }
+        };
+        // Only an explicit 503 on the attach handshake may be retried.
+        let attach = || async {
+            match &prepared.startup {
+                TicketStartup::Webhook => self.client.attach_pending(session_id).await,
+                TicketStartup::Automatic(_) => self.client.attach(session_id).await,
+            }
+        };
+        let mut sideband = tokio::time::timeout(self.request_timeout, async {
+            for ms in [50, 100, 200] {
+                match attach().await {
+                    Err(LiveError::Http { status: 503, .. }) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    }
+                    result => return result,
+                }
+            }
+            attach().await
+        })
+        .await
+        .map_err(|_| map_live_error(LiveError::Timeout))?
+        .map_err(map_live_error)?;
+
+        if let TicketStartup::Automatic(expected) = &prepared.startup {
+            // The first event must be the original provider startup replay.
+            // Until proven, there is no broker, event recording, automatic
+            // response, or cleanup command. Dropping this sideband only
+            // detaches our observer, even if the locator named another call.
+            let frame = tokio::time::timeout(
+                self.request_timeout.min(std::time::Duration::from_secs(3)),
+                sideband.next_event(),
+            )
+            .await
+            .map_err(|_| protocol_error())?
+            .map_err(|_| protocol_error())?
+            .ok_or_else(protocol_error)?;
+            let ServerEvent::Started { session, .. } = frame.event else {
+                return Err(protocol_error());
+            };
+            if prepared.expired() || !matches_automatic_start(expected, &session, session_id) {
+                return Err(protocol_error());
+            }
+        }
+        Ok(self.bootstrap(prepared.answer_sdp, sideband, Some(seed)))
     }
 
     /// Create the public WebRTC session and attach its sideband before
@@ -1362,28 +1675,49 @@ impl PublicLiveBrokerFactory {
             .attach(&created.session.id)
             .await
             .map_err(map_live_error)?;
+        Ok(self.bootstrap(answer_sdp, sideband, None))
+    }
+
+    fn bootstrap(
+        &self,
+        answer_sdp: String,
+        sideband: LiveConnection,
+        seed: Option<PreparedSeed>,
+    ) -> PublicLiveBootstrap {
+        let session_started_observed = matches!(seed, Some(PreparedSeed::Automatic(_)));
+        let prepared = seed.map(|seed| {
+            Box::new(PreparedStart {
+                config: Mutex::new(Some(seed)),
+                timeout: self.request_timeout,
+                event_capacity: self.event_capacity,
+            })
+        });
         let (sender, receiver) = sideband.split();
         #[cfg(feature = "test-realtime-fixtures")]
         if let Some(capture) = &self.thinking_capture {
             capture.record(thinking_capture::EventKind::SessionAttached);
         }
-        Ok(PublicLiveBootstrap {
+        PublicLiveBootstrap {
             answer_sdp,
             session: PublicLiveBrokerSession {
+                prepared,
                 sender,
                 receiver: Mutex::new(receiver),
-                state: Mutex::new(SessionState::default()),
+                state: Mutex::new(SessionState {
+                    session_started_observed,
+                    ..SessionState::default()
+                }),
                 #[cfg(feature = "test-realtime-fixtures")]
                 thinking_capture: self.thinking_capture.clone(),
                 #[cfg(feature = "test-realtime-fixtures")]
                 provider_recording: self.provider_recording.clone(),
             },
-        })
+        }
     }
 
     fn session_config(&self, config: &PublicLiveOpenConfig) -> SessionConfig {
         SessionConfig {
-            model: self.model.clone(),
+            model: self.target.model.clone(),
             // WebRTC negotiates media; only the voice is selected here.
             audio: Some(AudioConfig {
                 format: None,
@@ -1401,6 +1735,8 @@ impl PublicLiveBrokerFactory {
             // always has a provider that is listening.
             wake_policy: None,
             idle_timeout_s: None,
+            speech_eagerness: None,
+            safety_identifier: Field::Absent,
         }
     }
 
@@ -1496,11 +1832,68 @@ mod finished_notice_pause {
     }
 }
 
+/// One use only, under the existing answer-delivery gate.
+enum PreparedSeed {
+    Start(Box<SessionConfig>),
+    Automatic(AutomaticSeed),
+}
+
+struct AutomaticSeed {
+    instructions: Option<String>,
+    history: Option<String>,
+}
+
+impl AutomaticSeed {
+    fn from_config(config: SessionConfig) -> Result<Self, GptLiveBrokerError> {
+        config.validate().map_err(|_| protocol_error())?;
+        let instructions = match config.instructions {
+            Field::Absent => None,
+            Field::Value(text) if !text.trim().is_empty() => Some(text),
+            _ => return Err(protocol_error()),
+        };
+        // A running session has no startup input field. Keep the canonical
+        // roles and ordering in a quiet data append. In particular, never
+        // concatenate prior user speech into the trusted guidance.
+        let history = config
+            .input
+            .map(|items| serde_json::to_string(&items))
+            .transpose()
+            .map_err(|_| protocol_error())?
+            .map(|text| {
+                format!("Earlier conversation, for context only. Do not answer past turns.\n{text}")
+            });
+        // Reject an unsupported seed before attaching or writing any prefix.
+        for text in instructions.iter().chain(&history) {
+            if text.len() > CONTEXT_FRAGMENT_MAX_BYTES * SessionState::MAX_PENDING_APPENDS
+                || context_fragments(text).len() > SessionState::MAX_PENDING_APPENDS
+            {
+                return Err(protocol_error());
+            }
+        }
+        Ok(Self {
+            instructions,
+            history,
+        })
+    }
+}
+
+struct PreparedStart {
+    config: Mutex<Option<PreparedSeed>>,
+    timeout: std::time::Duration,
+    event_capacity: usize,
+}
+
+enum ReceiveUntil {
+    Observation,
+    Started { remaining_frames: usize },
+}
+
 /// Opaque connected sideband handle for one public Live session.
 ///
 /// Provider session identity and raw events are intentionally not exposed.
 /// Events are lowered to sanitized observations inside this crate.
 pub struct PublicLiveBrokerSession {
+    prepared: Option<Box<PreparedStart>>,
     sender: LiveSender,
     receiver: Mutex<LiveReceiver>,
     state: Mutex<SessionState>,
@@ -1527,8 +1920,85 @@ impl PublicLiveBrokerSession {
         }
     }
 
-    /// Seed one ordered canonical commentary envelope after the answer has
-    /// been delivered and the sideband has attached. The exact commentary
+    async fn start_prepared(
+        &self,
+        prepared: &PreparedStart,
+        commentary: Option<&str>,
+    ) -> Result<(), GptLiveBrokerError> {
+        // Consume before writing. A cancelled or ambiguous command can
+        // never be issued a second time. The SDK driver reads concurrently.
+        let seed = prepared
+            .config
+            .lock()
+            .await
+            .take()
+            .ok_or_else(protocol_error)?;
+        let session = match seed {
+            PreparedSeed::Start(config) => *config,
+            PreparedSeed::Automatic(seed) => {
+                // A running peer must never hear an unsolicited answer to
+                // prior turns. The sealed seed already owns all history.
+                if commentary.is_some() {
+                    return Err(protocol_error());
+                }
+                return self.apply_automatic_seed(seed).await;
+            }
+        };
+        let mut receiver = self.receiver.lock().await;
+        {
+            let state = self.state.lock().await;
+            if state.close_requested || state.closed_observed || state.session_started_observed {
+                return Err(protocol_error());
+            }
+            self.sender
+                .send_startup(WebRtcStartup::Start { session })
+                .await
+                .map_err(map_live_error)?;
+        }
+        self.receive_until(
+            &mut receiver,
+            ReceiveUntil::Started {
+                remaining_frames: prepared.event_capacity,
+            },
+        )
+        .await?;
+        let state = self.state.lock().await;
+        if !state.session_started_observed || state.closed_observed || state.close_requested {
+            return Err(protocol_error());
+        }
+        Ok(())
+    }
+
+    async fn apply_automatic_seed(&self, seed: AutomaticSeed) -> Result<(), GptLiveBrokerError> {
+        self.ensure_automatic_ready().await?;
+        if let Some(guidance) = seed.instructions {
+            let token = self.append_instructions_context(guidance).await?;
+            self.await_seed_receipt(PendingAppendLane::Instructions, token)
+                .await?;
+            self.ensure_automatic_ready().await?;
+        }
+        if let Some(history) = seed.history {
+            let token = self.append_thinking_context(history).await?;
+            self.await_seed_receipt(PendingAppendLane::Thinking, token)
+                .await?;
+            self.ensure_automatic_ready().await?;
+        }
+        Ok(())
+    }
+
+    async fn ensure_automatic_ready(&self) -> Result<(), GptLiveBrokerError> {
+        let state = self.state.lock().await;
+        if !state.session_started_observed || state.closed_observed || state.close_requested {
+            return Err(protocol_error());
+        }
+        Ok(())
+    }
+
+    /// After answer delivery, start a webhook session or append trusted
+    /// guidance and quiet history to a verified automatic session. Wait
+    /// for the provider's exact receipts, even with no commentary seed.
+    /// Automatic peers accept only the sealed quiet seed. Other peers may
+    /// also seed one canonical commentary envelope. The exact commentary
     /// acknowledgement is the server-side readiness evidence when a seed
     /// exists. Valid observations that race ahead of the acknowledgement are
     /// preserved in order. Any missing, ambiguous, or mismatched
@@ -1538,42 +2008,70 @@ impl PublicLiveBrokerSession {
         commentary: Option<String>,
     ) -> Result<(), GptLiveBrokerError> {
         let seeded = async {
+            if let Some(prepared) = &self.prepared {
+                tokio::time::timeout(
+                    prepared.timeout,
+                    self.start_prepared(prepared, commentary.as_deref()),
+                )
+                .await
+                .map_err(|_| map_live_error(LiveError::Timeout))??;
+            }
             let Some(commentary) = commentary else {
                 return Ok(());
             };
             let token = self.append_session_context(commentary).await?;
-            let mut deferred = VecDeque::new();
-            loop {
-                match self.next_observation().await? {
-                    Some(GptLiveBrokerObservation::SessionContextAppendAcknowledged {
-                        token: acknowledged,
-                    }) if acknowledged == token => break,
-                    Some(GptLiveBrokerObservation::SessionContextAppendAcknowledged { .. }) => {
-                        return Err(protocol_error());
-                    }
-                    Some(GptLiveBrokerObservation::UnsupportedProviderEvent) => {
-                        return Err(protocol_error());
-                    }
-                    Some(observation) => deferred.push_back(observation),
-                    None => {
-                        return Err(GptLiveBrokerError::Transport {
-                            class: GptLiveBrokerTerminalClass::Protocol,
-                        });
-                    }
-                }
-            }
-            if !deferred.is_empty() {
-                let mut state = self.state.lock().await;
-                deferred.append(&mut state.queued_observations);
-                state.queued_observations = deferred;
-            }
-            Ok(())
+            self.await_seed_receipt(PendingAppendLane::Session, token)
+                .await
         }
         .await;
         if seeded.is_err() {
             let _ = self.close().await;
         }
         seeded
+    }
+
+    async fn await_seed_receipt(
+        &self,
+        lane: PendingAppendLane,
+        token: GptLiveAppendToken,
+    ) -> Result<(), GptLiveBrokerError> {
+        use GptLiveBrokerObservation as Observation;
+        let mut deferred = VecDeque::new();
+        loop {
+            let receipt = match self.next_observation().await?.ok_or_else(protocol_error)? {
+                Observation::SessionContextAppendAcknowledged { token } => {
+                    (PendingAppendLane::Session, token)
+                }
+                Observation::InstructionsContextAppendAcknowledged { token } => {
+                    (PendingAppendLane::Instructions, token)
+                }
+                Observation::ThinkingContextAppendAcknowledged { token } => {
+                    (PendingAppendLane::Thinking, token)
+                }
+                Observation::UnsupportedProviderEvent
+                | Observation::SessionContextAppendRejected { .. }
+                | Observation::InstructionsContextAppendRejected { .. }
+                | Observation::InstructionsContextAppendInterruptedByClose { .. }
+                | Observation::ThinkingContextAppendRejected { .. }
+                | Observation::ThinkingContextAppendInterruptedByClose { .. } => {
+                    return Err(protocol_error());
+                }
+                observation => {
+                    deferred.push_back(observation);
+                    continue;
+                }
+            };
+            if receipt != (lane, token) {
+                return Err(protocol_error());
+            }
+            break;
+        }
+        if !deferred.is_empty() {
+            let mut state = self.state.lock().await;
+            deferred.append(&mut state.queued_observations);
+            state.queued_observations = deferred;
+        }
+        Ok(())
     }
 
     /// Append canonical Meerkat context as commentary without granting it
@@ -2233,12 +2731,37 @@ impl PublicLiveBrokerSession {
         &self,
     ) -> Result<Option<GptLiveBrokerObservation>, GptLiveBrokerError> {
         let mut receiver = self.receiver.lock().await;
+        self.receive_until(&mut receiver, ReceiveUntil::Observation)
+            .await
+    }
+
+    // One ordered receive path for both direct and prepared sessions. During
+    // startup keep every observation queued for the ordinary consumer.
+    async fn receive_until(
+        &self,
+        receiver: &mut LiveReceiver,
+        mut until: ReceiveUntil,
+    ) -> Result<Option<GptLiveBrokerObservation>, GptLiveBrokerError> {
         loop {
             {
                 let mut state = self.state.lock().await;
-                if let Some(observation) = state.queued_observations.pop_front() {
-                    tracing::debug!(?observation, "public Live lowered a sideband observation");
-                    return Ok(Some(observation));
+                match &mut until {
+                    ReceiveUntil::Observation => {
+                        if let Some(observation) = state.queued_observations.pop_front() {
+                            tracing::debug!(
+                                ?observation,
+                                "public Live lowered a sideband observation"
+                            );
+                            return Ok(Some(observation));
+                        }
+                    }
+                    ReceiveUntil::Started { remaining_frames } => {
+                        if state.session_started_observed {
+                            return Ok(None);
+                        }
+                        *remaining_frames =
+                            remaining_frames.checked_sub(1).ok_or_else(protocol_error)?;
+                    }
                 }
             }
             // Missing transcript events are neither silence nor completion.
@@ -2276,6 +2799,16 @@ impl PublicLiveBrokerSession {
                 }
                 return Ok(None);
             };
+            if matches!(until, ReceiveUntil::Started { .. })
+                && matches!(
+                    frame.event,
+                    ServerEvent::Error { .. }
+                        | ServerEvent::Closed { .. }
+                        | ServerEvent::Warmed { .. }
+                )
+            {
+                return Err(protocol_error());
+            }
             let mut state = self.state.lock().await;
             #[cfg(feature = "test-realtime-fixtures")]
             if let (
@@ -2711,17 +3244,16 @@ struct FinishedUserTurn {
 /// user's request. Turn synthesis stays a display concern.
 #[derive(Default)]
 struct DelegationWindow {
-    user_chunks: Vec<String>,
+    // An assistant backchannel can split a word. Preserve the provider's
+    // user stream, including deltas consisting entirely of whitespace.
+    user_transcript: String,
     assistant_chunks: Vec<String>,
 }
 
 impl DelegationWindow {
     fn push(&mut self, role: GptLiveTurnRole, chunk: String) {
-        if chunk.trim().is_empty() {
-            return;
-        }
         match role {
-            GptLiveTurnRole::User => self.user_chunks.push(chunk),
+            GptLiveTurnRole::User => self.user_transcript.push_str(&chunk),
             GptLiveTurnRole::Assistant | GptLiveTurnRole::Unknown => {
                 self.assistant_chunks.push(chunk);
             }
@@ -2743,11 +3275,22 @@ struct SessionState {
     window_finished_user_turns: Vec<GptLiveRepresentedUserTurn>,
     /// The previous delegation's executor request, re-presented when a
     /// delegation arrives without any new user transcript in its window.
+    /// A text-chat row ends it: the spoken request before a typed turn was
+    /// asked once and is never re-presented after that turn.
     last_request: Option<String>,
     /// Provider id of the client delegation created while a user turn was
-    /// open (mid-utterance): the next user turn to finish before another
-    /// client delegation continues that utterance.
+    /// open (mid-utterance): the next user turn with words to finish before
+    /// another client delegation continues that utterance, while the user's
+    /// sentence is still going on. A user turn without words in between is
+    /// no part of it and leaves the mark. A later client delegation ends it
+    /// whether it is accepted or refused for want of a request, and so does
+    /// a gap on the transcript positions longer than one sentence shows
+    /// ([`Self::end_continuation_after_a_sentence_pause`]).
     continuation_of: Option<String>,
+    /// Session-timeline end of the user's speech so far: the furthest
+    /// `end_ms` of an input transcript delta that carried words. The point
+    /// the gap that ends a continuation is measured from.
+    user_speech_end_ms: Option<f64>,
     window: DelegationWindow,
     seen_delegation_ids: HashSet<String>,
     queued_observations: VecDeque<GptLiveBrokerObservation>,
@@ -2928,6 +3471,7 @@ impl Default for SessionState {
             window_finished_user_turns: Vec::new(),
             last_request: None,
             continuation_of: None,
+            user_speech_end_ms: None,
             window: DelegationWindow::default(),
             seen_delegation_ids: HashSet::new(),
             queued_observations: VecDeque::new(),
@@ -3553,11 +4097,20 @@ impl SessionState {
     /// local runs forcing that overlap). Unlike a deferred cue it does not
     /// wait for the user's floor: context typed in the chat must be in
     /// place before the model answers the user.
+    ///
+    /// A text-chat row is also a boundary for the re-present rule of client
+    /// delegations: the user's turn after the last spoken request was typed,
+    /// so a delegation the model creates next with nothing spoken has no
+    /// request of its own and must not run that earlier request again.
+    /// Speech after the typed turn fills the next delegation's window as
+    /// always. The boundary is the row's reservation, held or sent: the
+    /// release of a held row is not a second one.
     fn hold_or_send_text_chat(
         &mut self,
         token: GptLiveAppendToken,
         events: Vec<ClientEvent>,
     ) -> Option<Vec<ClientEvent>> {
+        self.last_request = None;
         if self.close_requested || self.closed_observed {
             // Never held past a close: sent (or refused) now, and settled
             // by the close like any in-flight append.
@@ -3729,6 +4282,7 @@ impl SessionState {
                     self.unanswered_user_input = true;
                     self.user_request_open = true;
                 }
+                self.end_continuation_after_a_sentence_pause(&delta, start_ms, end_ms);
                 self.record_transcript_delta(GptLiveTurnRole::User, delta);
                 self.measure_provider_input_latency(end_ms);
             }
@@ -3847,8 +4401,13 @@ impl SessionState {
             | ServerEvent::Ringing { .. }
             | ServerEvent::Answered { .. }
             | ServerEvent::TransportFailed { .. } => {}
-            ServerEvent::Response { .. } => {
-                // Client delegation never produces backend Responses events.
+            // The camera is a WebRTC input to Live only. A sampled fragment
+            // on the sideband carries neither a new task nor permission to
+            // forward media to the durable executor. Drop it at this boundary.
+            ServerEvent::DelegationVideoDelta { .. } => {}
+            ServerEvent::Warmed { .. } | ServerEvent::Response { .. } => {
+                // Both paths use client delegation and start directly.
+                // Neither sends a warm command or enables Responses.
                 self.queued_observations
                     .push_back(GptLiveBrokerObservation::UnsupportedProviderEvent);
             }
@@ -4084,6 +4643,58 @@ impl SessionState {
         self.reflected_input_samples.saturating_mul(1000) / SIDEBAND_INPUT_SAMPLE_RATE_HZ
     }
 
+    /// Apply one user transcript delta's span to the continuation rule,
+    /// before the delta joins a turn.
+    ///
+    /// A delegation created at a pause inside the user's sentence is
+    /// continued by the rest of that sentence, and by nothing else: a delta
+    /// with words positioned more than [`CONTINUATION_TRANSCRIPT_GAP_MS`]
+    /// after the user's speech so far starts a new utterance, and from then
+    /// on what the user says is not more words for the earlier request's
+    /// job (with no such end, a question asked 18 s later, which the voice
+    /// answered itself, was reported as continuing the delegation and
+    /// steered into its job). The bound is what a pause in which the user
+    /// still holds the floor can read on transcript positions; the constant
+    /// says how it is derived and what the comparison is at exactly the
+    /// bound.
+    ///
+    /// The gap is read from positions on the session timeline, never from
+    /// arrival or from the model's speech, so a word of the delegated
+    /// sentence that is transcribed late still continues it, unless a word
+    /// of a later utterance arrived before it: that word has ended the
+    /// continuation, and the late word joins the later turn. The gap is
+    /// measured from the user's speech so far, not from the delegation, so
+    /// a sentence carried on word by word stays one sentence. A turn that
+    /// holds words from both sides of such a gap is not reported at all: a
+    /// turn is reported whole.
+    ///
+    /// A delta without words is not speech (the transcriber's lone space
+    /// once the model has begun to answer) and no part of an utterance: it
+    /// neither ends a continuation nor moves the point the gap is measured
+    /// from.
+    fn end_continuation_after_a_sentence_pause(&mut self, delta: &str, start_ms: f64, end_ms: f64) {
+        if delta.trim().is_empty() {
+            return;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let sentence_gap_ms = CONTINUATION_TRANSCRIPT_GAP_MS as f64;
+        if self.continuation_of.is_some()
+            && self
+                .user_speech_end_ms
+                .is_some_and(|speech_end_ms| start_ms - speech_end_ms > sentence_gap_ms)
+        {
+            tracing::debug!(
+                start_ms,
+                "public Live user speech is positioned after more than a sentence's gap; the earlier delegation's continuation ended"
+            );
+            self.continuation_of = None;
+        }
+        self.user_speech_end_ms = Some(
+            self.user_speech_end_ms
+                .map_or(end_ms, |speech_end_ms| speech_end_ms.max(end_ms)),
+        );
+    }
+
     fn measure_provider_input_latency(&mut self, transcribed_through_ms: f64) {
         let measured_at_reflected_clock_ms = self.reflected_input_clock_ms();
         // Provider spans are non-negative milliseconds; anything else
@@ -4211,9 +4822,11 @@ impl SessionState {
         let transcript = join_segments(&open.segments);
         self.window.push(open.role, open.window_transcript());
         if open.role == GptLiveTurnRole::User {
-            if let Some(delegation) = self.continuation_of.take()
-                && !transcript.trim().is_empty()
-            {
+            let wordless = transcript.trim().is_empty();
+            // A user turn without words is no part of an utterance: it
+            // continues no delegation and leaves the mark for the next user
+            // turn that carries words.
+            if !wordless && let Some(delegation) = self.continuation_of.take() {
                 self.queued_observations.push_back(
                     GptLiveBrokerObservation::UserTurnContinuesDelegation {
                         turn: GptLiveTurnRef(open.provider_ref.clone()),
@@ -4222,12 +4835,17 @@ impl SessionState {
                     },
                 );
             }
-            let row = GptLiveRepresentedUserTurn {
-                turn: GptLiveTurnRef(open.provider_ref.clone()),
-                transcript: transcript.clone(),
-            };
-            self.window_finished_user_turns.push(row.clone());
-            self.last_user_turn = Some(FinishedUserTurn { rows: vec![row] });
+            // A user turn without words (a transcript delta that carried
+            // none opened it) is no request: a later delegation never
+            // re-presents it, so the last utterance with words stands.
+            if !wordless {
+                let row = GptLiveRepresentedUserTurn {
+                    turn: GptLiveTurnRef(open.provider_ref.clone()),
+                    transcript: transcript.clone(),
+                };
+                self.window_finished_user_turns.push(row.clone());
+                self.last_user_turn = Some(FinishedUserTurn { rows: vec![row] });
+            }
         }
         tracing::info!(
             turn = %open.provider_ref,
@@ -4275,12 +4893,21 @@ impl SessionState {
         // and carry no turn boundary, so an assistant delta between two
         // parts of one request does not split it; what the assistant said
         // in the window travels separately as context. A delegation with
-        // no new user transcript re-presents the previous request.
+        // no new user transcript re-presents the previous request, unless a
+        // typed turn followed that request (`hold_or_send_text_chat` ends
+        // it): then, as on a channel that has heard no request at all, the
+        // delegation has nothing to act on.
         let request_transcript = if request_transcript.is_empty() {
             match self.last_request.as_ref() {
                 Some(previous) => previous.clone(),
                 None => {
-                    // No user input exists to become the task.
+                    // No spoken request exists to become the task. Like an
+                    // accepted client delegation (below), this one ends any
+                    // earlier continuation: the user's next turn is not
+                    // more words for the job before it. It joins no turn:
+                    // an open user turn stays open and finishes at the next
+                    // speaker change.
+                    self.continuation_of = None;
                     self.queued_observations.push_back(
                         GptLiveBrokerObservation::DelegationActionableInputUnsupported {
                             delegation: reference,
@@ -4316,18 +4943,27 @@ impl SessionState {
         // user turn finished since the previous delegation (or, with none,
         // the rows behind the last user utterance), so the canonical commit
         // verifies those rows and appends none.
+        //
+        // An open user turn without words is no row either: a transcript
+        // delta that carried none opened it (the transcriber's lone space
+        // after the model began answering). The delegation still ends it, as
+        // it ends any open user turn, and re-presents the committed user
+        // turns the way a detached delegation does. No fresh turn is
+        // announced, since this one is the channel's open user turn.
         let finished_in_window = std::mem::take(&mut self.window_finished_user_turns);
         // A new client delegation ends any earlier continuation; one taking
         // an open user turn starts its own (the user may still be speaking).
         self.continuation_of = None;
         let (turn_ref, transcript, represented_turns) = match self.open_turn.take() {
-            Some(open) if open.role == GptLiveTurnRole::User => {
+            Some(open)
+                if open.role == GptLiveTurnRole::User
+                    && !join_segments(&open.segments).trim().is_empty() =>
+            {
                 self.continuation_of = Some(reference.0.clone());
                 let transcript = join_segments(&open.segments);
                 (open.provider_ref, transcript, Vec::new())
             }
-            other => {
-                self.open_turn = other;
+            open => {
                 let represented = if finished_in_window.is_empty() {
                     self.last_user_turn
                         .as_ref()
@@ -4341,11 +4977,17 @@ impl SessionState {
                 } else {
                     join_window_chunks(represented.iter().map(|row| row.transcript.as_str()))
                 };
-                (
-                    self.mint_turn(GptLiveTurnRole::User).0,
-                    transcript,
-                    represented,
-                )
+                let turn_ref = match open {
+                    Some(wordless) if wordless.role == GptLiveTurnRole::User => {
+                        self.continuation_of = Some(reference.0.clone());
+                        wordless.provider_ref
+                    }
+                    other => {
+                        self.open_turn = other;
+                        self.mint_turn(GptLiveTurnRole::User).0
+                    }
+                };
+                (turn_ref, transcript, represented)
             }
         };
         tracing::debug!(
@@ -4398,7 +5040,7 @@ impl SessionState {
             open.window_start = open.segments.len();
         }
         (
-            join_window_chunks(window.user_chunks.iter().map(String::as_str)),
+            window.user_transcript.trim().to_owned(),
             join_window_chunks(window.assistant_chunks.iter().map(String::as_str)),
         )
     }
@@ -4449,6 +5091,48 @@ const USER_FLOOR_SPEECH_DBFS: f64 = -50.0;
 /// Frozen like the Turbo S bounds: an utterance whose own pause exceeds it is
 /// a finding, never a bump.
 const USER_FLOOR_SILENCE_RELEASE_MS: u64 = 1_600;
+
+/// Largest gap on transcript positions, between the end of the user's
+/// speech so far and the start of the next delta with words, that still
+/// continues a delegation
+/// ([`SessionState::end_continuation_after_a_sentence_pause`]).
+///
+/// The rule it serves is in audio terms: the rest of a sentence follows
+/// after a pause in which the user still holds the floor, fewer than
+/// [`USER_FLOOR_SILENCE_RELEASE_MS`] (1600 ms) of reflected-input silence.
+/// A transcript position does not show that pause. The provider gives each
+/// delta a 200 ms step, and the committed recordings place a delta in the
+/// step in which its words end, so the gap before a delta holds the pause
+/// and the time its words take to say.
+///
+/// Derived from the two committed provider recordings (S104 and S106: 163
+/// deltas with words, each one step long) against the audio of their clips
+/// (20 ms windows against [`USER_FLOOR_SPEECH_DBFS`]). The 151 gaps inside
+/// an utterance read 0 ms (69), 200 ms (61), 400 ms (19) and 600 ms (2),
+/// also in a clip whose audio holds no pause above 100 ms (600 ms in
+/// `haul_e9`); across the five audible pauses of 160 to 460 ms the gap
+/// reads between 260 ms less and 140 ms more than the audio. A gap inside
+/// an utterance thus exceeds the audible pause under it by at most 600 ms,
+/// and 1600 ms of audio plus 600 ms is this bound.
+///
+/// The comparison is strict: a gap of exactly 2200 ms continues, the next
+/// step (2400 ms) does not. The floor's silence is counted in whole 200 ms
+/// reflected frames, and a frame the pause only begins or ends in counts as
+/// speech, so a pause that still holds the floor can last just under
+/// 1800 ms of audio; with 600 ms on top it stays under 2400 ms, which on
+/// 200 ms steps is at most 2200 ms.
+///
+/// The longest pause inside one scripted utterance, 1020 ms, reads 1400 or
+/// 1600 ms before a delta whose words take 600 ms and 1600 or 1800 ms
+/// before one of 800 ms. The other side has no measurement behind it: the
+/// smallest gap between two utterances in the recordings, 3400 ms, is the
+/// spacing of the scenario's clips. Two requests whose gap is 2200 ms or
+/// less are one request to this rule.
+///
+/// The 600 ms is what two recordings of one model show, not a bound the
+/// provider states: a delta whose words take longer to say than any
+/// recorded one adds more, and a continuation then ends inside a sentence.
+const CONTINUATION_TRANSCRIPT_GAP_MS: u64 = 2_200;
 
 /// Audio-clock length of model output silence after which a response is
 /// treated as ended and a deferred result cue is sent
@@ -5144,34 +5828,54 @@ mod tests {
                 "openai-live-released-model"
             ))
         ));
-        assert!(matches!(
-            PublicLiveBrokerFactory::try_from_target(realtime_target(
-                "gpt-live-1.1",
-                OpenAiBackendKind::ChatGptBackend
-            )),
-            Err(ProviderClientError::MissingFeature(
-                "openai-live-openai-api-backend"
+        for model in ["gpt-live-1", "gpt-live-1.1", "gpt-live-1.2"] {
+            assert!(matches!(
+                PublicLiveBrokerFactory::try_from_target(realtime_target(
+                    model,
+                    OpenAiBackendKind::ChatGptBackend
+                )),
+                Err(ProviderClientError::MissingFeature(
+                    "openai-live-openai-api-backend"
+                ))
+            ));
+            let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
+                model,
+                OpenAiBackendKind::OpenAiApi,
             ))
-        ));
-        // The original public Live model stays admitted for hosts that pin
-        // it; the session then names that model, not the default.
-        let pinned = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1",
-            OpenAiBackendKind::OpenAiApi,
-        ))
-        .expect("the original released public row admits");
-        let pinned_session = pinned.session_config(
-            &PublicLiveOpenConfig::new("v=0\r\nOFFER", "marin").expect("valid config"),
-        );
-        assert_eq!(pinned_session.model, "gpt-live-1");
+            .expect("released public row admits");
+            let config = PublicLiveOpenConfig::new("v=0\r\nOFFER", "marin").expect("valid config");
+            assert_eq!(factory.session_config(&config).model, model);
+            let rendered = format!("{factory:?}");
+            assert!(!rendered.contains("credential-secret"));
+            assert!(!rendered.contains("gpt-live"));
+        }
+    }
+
+    #[test]
+    fn public_live_voice_names_are_advisory_and_custom_names_survive() {
+        for voice in [
+            "marin", "aabha", "bailin", "lino", "nader", "orkun", "sandeul", "senda", "tanyang",
+            "yaz", "yomna",
+        ] {
+            assert!(is_known_public_live_voice(voice), "{voice}");
+        }
+        let custom = "custom-private-voice";
+        assert!(!is_known_public_live_voice(custom));
+        let config = PublicLiveOpenConfig::new("v=0", custom).expect("custom name");
+        assert!(!format!("{config:?}").contains(custom));
         let factory = PublicLiveBrokerFactory::try_from_target(realtime_target(
-            "gpt-live-1.1",
+            "gpt-live-1.2",
             OpenAiBackendKind::OpenAiApi,
         ))
-        .expect("released public row admits");
-        let rendered = format!("{factory:?}");
-        assert!(!rendered.contains("credential-secret"));
-        assert!(!rendered.contains("gpt-live"));
+        .expect("admitted factory");
+        let session = factory.session_config(&config);
+        assert_eq!(
+            session
+                .audio
+                .and_then(|audio| audio.output)
+                .and_then(|output| output.voice),
+            Some(Voice::Named(custom.to_string()))
+        );
     }
 
     #[test]
@@ -6400,7 +7104,7 @@ mod tests {
         assert_eq!(transcript, "just tell me the word count once it 's saved");
         assert_eq!(
             request_transcript,
-            "just tell me the word count once it 's saved"
+            "just tell me the word count once it's saved"
         );
 
         // A second delegation with no new user speech re-presents the same
@@ -6538,6 +7242,179 @@ mod tests {
                 && &represented_turns[0].turn == tail_turn
                 && represented_turns[0].transcript == " named it"
         ));
+    }
+
+    /// The transcriber can deliver a delta without words (a lone space)
+    /// after the model began answering; it opens a user turn of its own. A
+    /// client delegation created while that turn is open finds no words in
+    /// it: the request is the user turn the model's answer finished, which
+    /// is already a committed row. The delegation re-presents that row under
+    /// the wordless turn, as a delegation that finds no user turn open does
+    /// under a detached one. Joined to the wordless turn's own transcript it
+    /// carried no request, and nothing could be admitted for it.
+    #[test]
+    fn delegation_on_a_wordless_open_user_turn_re_presents_the_finished_user_turn() {
+        let mut state = SessionState::default();
+        state
+            .apply_frame(frame(input_delta("make it Thursday instead")))
+            .unwrap();
+        let started = drain(&mut state);
+        let GptLiveBrokerObservation::TurnStarted {
+            turn: spoken_turn, ..
+        } = &started[0]
+        else {
+            panic!("user turn start");
+        };
+        let spoken_turn = spoken_turn.clone();
+        // The model begins its own answer, which finishes the user's turn.
+        state.apply_frame(frame(output_delta("Sure,"))).unwrap();
+        drain(&mut state);
+        // A delta without words arrives and opens a user turn.
+        state.apply_frame(frame(input_delta(" "))).unwrap();
+        let opened = drain(&mut state);
+        let Some(wordless_turn) = opened.iter().find_map(|observation| match observation {
+            GptLiveBrokerObservation::TurnStarted {
+                turn,
+                role: GptLiveTurnRole::User,
+            } => Some(turn.clone()),
+            _ => None,
+        }) else {
+            panic!("the wordless delta opens a user turn: {opened:?}");
+        };
+        state
+            .apply_frame(frame(delegation_created("dlg_wordless", "client")))
+            .unwrap();
+        let joined = drain(&mut state);
+        assert_eq!(
+            joined.len(),
+            1,
+            "the open turn is the delegation's turn, so no detached turn is announced: {joined:?}"
+        );
+        let GptLiveBrokerObservation::ClientDelegationFinal {
+            turn,
+            transcript,
+            request_transcript,
+            represented_turns,
+            ..
+        } = &joined[0]
+        else {
+            panic!("delegation final: {joined:?}");
+        };
+        assert_eq!(
+            turn, &wordless_turn,
+            "the delegation ends the open user turn"
+        );
+        assert_eq!(
+            transcript, "make it Thursday instead",
+            "the delegation carries the words of the request, never a blank transcript"
+        );
+        assert_eq!(request_transcript, "make it Thursday instead");
+        assert_eq!(
+            represented_turns
+                .iter()
+                .map(|row| (row.turn.clone(), row.transcript.clone()))
+                .collect::<Vec<_>>(),
+            vec![(spoken_turn, "make it Thursday instead".to_owned())],
+            "the finished user turn is re-presented; the wordless turn is no row"
+        );
+        // The delegation was created while a user turn was open, so the next
+        // user turn to finish continues its utterance, as for any open turn.
+        state.apply_frame(frame(output_delta(" on it."))).unwrap();
+        state
+            .apply_frame(frame(input_delta("and invite the whole team")))
+            .unwrap();
+        state.apply_frame(frame(output_delta("Okay."))).unwrap();
+        let later = drain(&mut state);
+        assert!(
+            later.iter().any(|observation| matches!(
+                observation,
+                GptLiveBrokerObservation::UserTurnContinuesDelegation { delegation, transcript, .. }
+                    if delegation.0 == "dlg_wordless" && transcript == "and invite the whole team"
+            )),
+            "{later:?}"
+        );
+    }
+
+    /// A user turn that finished without words is never a delegation's
+    /// request. A detached delegation re-presents the user turns that carry
+    /// words, in its window or behind the last utterance, and leaves the
+    /// wordless one out: re-presented alone it gave the delegation a blank
+    /// transcript, and nothing could be admitted for it.
+    #[test]
+    fn detached_delegation_never_re_presents_a_wordless_user_turn() {
+        let mut state = SessionState::default();
+        state
+            .apply_frame(frame(input_delta("make it Thursday instead")))
+            .unwrap();
+        let started = drain(&mut state);
+        let GptLiveBrokerObservation::TurnStarted {
+            turn: spoken_turn, ..
+        } = &started[0]
+        else {
+            panic!("user turn start");
+        };
+        let spoken_turn = spoken_turn.clone();
+        state.apply_frame(frame(output_delta("Sure,"))).unwrap();
+        // A wordless user turn opens and the model's next words finish it.
+        state.apply_frame(frame(input_delta(" "))).unwrap();
+        state
+            .apply_frame(frame(output_delta(" one moment.")))
+            .unwrap();
+        drain(&mut state);
+        state
+            .apply_frame(frame(delegation_created("dlg_first", "client")))
+            .unwrap();
+        let first = drain(&mut state);
+        let Some(GptLiveBrokerObservation::ClientDelegationFinal {
+            transcript,
+            represented_turns,
+            ..
+        }) = first.last()
+        else {
+            panic!("delegation final: {first:?}");
+        };
+        assert_eq!(transcript, "make it Thursday instead");
+        assert_eq!(
+            represented_turns
+                .iter()
+                .map(|row| (row.turn.clone(), row.transcript.clone()))
+                .collect::<Vec<_>>(),
+            vec![(spoken_turn.clone(), "make it Thursday instead".to_owned())],
+            "only the user turn that carries words is re-presented"
+        );
+
+        // Only a wordless user turn finishes before the next delegation: it
+        // re-presents the previous request, not the wordless turn.
+        state.apply_frame(frame(input_delta(" "))).unwrap();
+        state
+            .apply_frame(frame(output_delta(" Still on it.")))
+            .unwrap();
+        drain(&mut state);
+        state
+            .apply_frame(frame(delegation_created("dlg_second", "client")))
+            .unwrap();
+        let second = drain(&mut state);
+        let Some(GptLiveBrokerObservation::ClientDelegationFinal {
+            transcript,
+            request_transcript,
+            represented_turns,
+            ..
+        }) = second.last()
+        else {
+            panic!("delegation final: {second:?}");
+        };
+        assert_eq!(
+            transcript, "make it Thursday instead",
+            "a delegation never carries a blank transcript"
+        );
+        assert_eq!(request_transcript, "make it Thursday instead");
+        assert_eq!(
+            represented_turns
+                .iter()
+                .map(|row| (row.turn.clone(), row.transcript.clone()))
+                .collect::<Vec<_>>(),
+            vec![(spoken_turn, "make it Thursday instead".to_owned())]
+        );
     }
 
     #[test]
@@ -9862,6 +10739,69 @@ mod tests {
         assert!(continuation_markers(&drain(&mut state)).is_empty());
     }
 
+    /// A user turn without words is no part of an utterance (the
+    /// transcriber's lone space after the model began answering opens one),
+    /// so it is not the rest of a sentence either: the mark a delegation
+    /// created mid-sentence left stays for the next user turn that carries
+    /// words. Taken by the turn without words, the mark was gone, and the
+    /// rest of the sentence finished as an ordinary turn that nothing passed
+    /// on to the delegation's worker.
+    #[test]
+    fn a_user_turn_without_words_leaves_a_delegations_continuation_in_place() {
+        let mut state = SessionState::default();
+        state
+            .apply_frame(frame(input_delta("write a note of two hundred words")))
+            .unwrap();
+        state
+            .apply_frame(frame(delegation_created("dlg_split", "client")))
+            .unwrap();
+        drain(&mut state);
+        // The model begins answering, a delta without words opens a user
+        // turn, and the model's next words finish it.
+        state.apply_frame(frame(output_delta("On it,"))).unwrap();
+        state.apply_frame(frame(input_delta(" "))).unwrap();
+        state
+            .apply_frame(frame(output_delta(" one moment.")))
+            .unwrap();
+        let without_words = drain(&mut state);
+        assert!(
+            continuation_markers(&without_words).is_empty(),
+            "a turn without words continues nothing: {without_words:?}"
+        );
+        // The rest of the sentence arrives, and the model's next words finish
+        // it.
+        state
+            .apply_frame(frame(input_delta(" into notes dot md")))
+            .unwrap();
+        state.apply_frame(frame(output_delta(" Noted."))).unwrap();
+        let observations = drain(&mut state);
+        let markers = continuation_markers(&observations);
+        assert_eq!(
+            markers.len(),
+            1,
+            "the words after the turn without words continue the delegation: {observations:?}"
+        );
+        assert_eq!(markers[0].1, "dlg_split");
+        let marker_at = observations
+            .iter()
+            .position(|o| {
+                matches!(
+                    o,
+                    GptLiveBrokerObservation::UserTurnContinuesDelegation { .. }
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            &observations[marker_at + 1],
+            GptLiveBrokerObservation::TurnFinished { turn, role: GptLiveTurnRole::User, transcript }
+                if turn.0 == markers[0].0 && transcript == " into notes dot md"
+        ));
+        // The continuation is used once: a later user turn is ordinary speech.
+        state.apply_frame(frame(input_delta("and thanks"))).unwrap();
+        state.apply_frame(frame(output_delta(" Sure."))).unwrap();
+        assert!(continuation_markers(&drain(&mut state)).is_empty());
+    }
+
     #[test]
     fn a_detached_delegation_or_a_newer_delegation_starts_no_stale_continuation() {
         // Detached: the assistant spoke first, no user turn was open.
@@ -9897,6 +10837,610 @@ mod tests {
         let markers = continuation_markers(&drain(&mut state));
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0].1, "dlg_two");
+    }
+
+    /// The largest gap one sentence shows on transcript positions: the bound
+    /// of the continuation rule.
+    #[allow(clippy::cast_precision_loss)]
+    const SENTENCE_PAUSE_MS: f64 = CONTINUATION_TRANSCRIPT_GAP_MS as f64;
+
+    /// Session-timeline end of the delegated words in
+    /// [`state_with_mid_utterance_delegation`].
+    const DELEGATED_WORDS_END_MS: f64 = 1200.0;
+
+    /// A spoken request whose last word ends at [`DELEGATED_WORDS_END_MS`],
+    /// delegated while its turn is still open (the model's decision point
+    /// lies inside the last word, as in the recorded streams).
+    fn state_with_mid_utterance_delegation(id: &str) -> SessionState {
+        let mut state = SessionState::default();
+        state
+            .apply_frame(frame(input_delta_span(
+                "write a note of two hundred words",
+                1000.0,
+                DELEGATED_WORDS_END_MS,
+            )))
+            .unwrap();
+        state
+            .apply_frame(frame(delegation_created_at(id, "client", 1000.0)))
+            .unwrap();
+        drain(&mut state);
+        state
+    }
+
+    fn finished_user_turns(observations: &[GptLiveBrokerObservation]) -> Vec<String> {
+        observations
+            .iter()
+            .filter_map(|observation| match observation {
+                GptLiveBrokerObservation::TurnFinished {
+                    role: GptLiveTurnRole::User,
+                    transcript,
+                    ..
+                } => Some(transcript.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Words the user speaks after the delegated sentence has ended are a
+    /// new utterance: an ordinary turn, never more words for the job of the
+    /// request before it. The shape is the recorded one: the request is
+    /// delegated at its last word, the model acknowledges it, and seconds
+    /// later the user asks something the voice answers itself.
+    ///
+    /// The later words are not lost either: they finish as a user turn and
+    /// are the request of the next delegation, once.
+    #[test]
+    fn words_spoken_after_the_delegated_sentence_ended_are_an_ordinary_turn() {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        state
+            .apply_frame(frame(output_delta_span("On it.", 1800.0, 2200.0)))
+            .unwrap();
+        drain(&mut state);
+        // 18.4 s after the delegated words, as in the recorded stream.
+        state
+            .apply_frame(frame(input_delta_span(
+                "which venue did I mention",
+                19_600.0,
+                19_800.0,
+            )))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span("Lisbon.", 20_000.0, 20_200.0)))
+            .unwrap();
+        let observations = drain(&mut state);
+        assert_eq!(
+            finished_user_turns(&observations),
+            ["which venue did I mention"],
+            "the later words finish as a user turn: {observations:?}"
+        );
+        assert!(
+            continuation_markers(&observations).is_empty(),
+            "words spoken 18.4 s after the delegated sentence were reported as continuing its delegation: {observations:?}"
+        );
+        // The model then delegates them: they are that delegation's request.
+        state
+            .apply_frame(frame(delegation_created_at(
+                "dlg_venue",
+                "client",
+                20_300.0,
+            )))
+            .unwrap();
+        let delegated = drain(&mut state);
+        assert!(
+            delegated.iter().any(|observation| matches!(
+                observation,
+                GptLiveBrokerObservation::ClientDelegationFinal { delegation, request_transcript, .. }
+                    if delegation.0 == "dlg_venue" && request_transcript == "which venue did I mention"
+            )),
+            "the later words are the next delegation's request: {delegated:?}"
+        );
+    }
+
+    /// The bound itself. A delta with words positioned at most the bound
+    /// after the user's speech so far is the same sentence and continues the
+    /// delegation; one millisecond more and it is a new utterance.
+    #[test]
+    fn the_sentence_pause_decides_whether_speech_continues_a_delegation() {
+        let continues = |pause_ms: f64| {
+            let mut state = state_with_mid_utterance_delegation("dlg_note");
+            let start_ms = DELEGATED_WORDS_END_MS + pause_ms;
+            state
+                .apply_frame(frame(input_delta_span(
+                    " into notes dot md",
+                    start_ms,
+                    start_ms + 200.0,
+                )))
+                .unwrap();
+            state
+                .apply_frame(frame(output_delta_span(
+                    "On it.",
+                    start_ms + 400.0,
+                    start_ms + 600.0,
+                )))
+                .unwrap();
+            let observations = drain(&mut state);
+            assert_eq!(
+                finished_user_turns(&observations),
+                [" into notes dot md"],
+                "the words finish as a user turn whatever the pause: {observations:?}"
+            );
+            let markers = continuation_markers(&observations);
+            assert!(
+                markers
+                    .iter()
+                    .all(|(_, delegation)| delegation == "dlg_note")
+            );
+            !markers.is_empty()
+        };
+        assert!(continues(0.0), "no gap at all");
+        assert!(
+            continues(1020.0),
+            "a gap as long as the longest pause inside a scripted utterance"
+        );
+        assert!(
+            continues(SENTENCE_PAUSE_MS),
+            "a gap of exactly the bound is still inside the sentence"
+        );
+        assert!(
+            !continues(SENTENCE_PAUSE_MS + 1.0),
+            "words positioned after more than the bound were reported as continuing the delegation"
+        );
+    }
+
+    /// Whether a delta with words positioned `gap_ms` after the delegated
+    /// words of [`state_with_mid_utterance_delegation`] finishes as a turn
+    /// that continues the delegation.
+    fn continues_after_a_gap_of(gap_ms: f64) -> bool {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        let start_ms = DELEGATED_WORDS_END_MS + gap_ms;
+        state
+            .apply_frame(frame(input_delta_span(
+                " into notes dot md",
+                start_ms,
+                start_ms + 200.0,
+            )))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span(
+                "On it.",
+                start_ms + 400.0,
+                start_ms + 600.0,
+            )))
+            .unwrap();
+        let observations = drain(&mut state);
+        assert_eq!(
+            finished_user_turns(&observations),
+            [" into notes dot md"],
+            "the words finish as a user turn whatever the gap: {observations:?}"
+        );
+        !continuation_markers(&observations).is_empty()
+    }
+
+    /// The bound on the provider's own grid. Positions come in 200 ms
+    /// steps, so the gaps a stream can show around the bound are 2000, 2200
+    /// and 2400 ms: the first two continue the delegation, the third does
+    /// not. A pause in which the user still holds the floor can read
+    /// exactly 2200 ms, which is why that gap must still continue.
+    #[test]
+    fn a_gap_of_the_bound_continues_a_delegation_and_one_step_more_does_not() {
+        assert!(
+            continues_after_a_gap_of(2000.0),
+            "a gap one step below the bound was not reported as continuing the delegation"
+        );
+        assert!(
+            continues_after_a_gap_of(2200.0),
+            "a gap of exactly the bound was not reported as continuing the delegation"
+        );
+        assert!(
+            !continues_after_a_gap_of(2400.0),
+            "a gap one step above the bound was reported as continuing the delegation"
+        );
+    }
+
+    /// The 200 ms step in which words that end at `end_audio_ms` on the
+    /// audio clock are positioned: the committed recordings show a delta
+    /// in the step where its words end.
+    fn position_of_words_ending_at(end_audio_ms: f64) -> (f64, f64) {
+        let start_ms = (end_audio_ms / 200.0).floor() * 200.0;
+        (start_ms, start_ms + 200.0)
+    }
+
+    /// The longest pause inside one scripted utterance is 1020 ms of audio
+    /// (the S103 monologue). On positions it reads longer: the delta after
+    /// the pause is placed where its words end, so the gap holds the pause
+    /// and the time those words take to say. Before a delta of 600 ms it
+    /// reads 1400 or 1600 ms and before one of 800 ms 1600 or 1800 ms,
+    /// depending on where in their step the delegated words ended. All four
+    /// continue the delegation.
+    #[test]
+    fn the_longest_scripted_pause_continues_a_delegation_before_a_long_delta() {
+        const SCRIPTED_PAUSE_MS: f64 = 1020.0;
+        // The delegated words are positioned in the step that ends at
+        // DELEGATED_WORDS_END_MS: they ended early or late inside it.
+        for delegated_words_end_audio_ms in
+            [DELEGATED_WORDS_END_MS - 199.0, DELEGATED_WORDS_END_MS - 1.0]
+        {
+            for delta_spoken_ms in [600.0, 800.0] {
+                let (start_ms, end_ms) = position_of_words_ending_at(
+                    delegated_words_end_audio_ms + SCRIPTED_PAUSE_MS + delta_spoken_ms,
+                );
+                let mut state = state_with_mid_utterance_delegation("dlg_note");
+                state
+                    .apply_frame(frame(input_delta_span(
+                        " into notes dot md",
+                        start_ms,
+                        end_ms,
+                    )))
+                    .unwrap();
+                state
+                    .apply_frame(frame(output_delta_span(
+                        "On it.",
+                        end_ms + 200.0,
+                        end_ms + 400.0,
+                    )))
+                    .unwrap();
+                let observations = drain(&mut state);
+                assert!(
+                    !continuation_markers(&observations).is_empty(),
+                    "a 1020 ms pause before a delta of {delta_spoken_ms} ms, read as a gap of {} ms, was not reported as continuing the delegation: {observations:?}",
+                    start_ms - DELEGATED_WORDS_END_MS
+                );
+            }
+        }
+    }
+
+    /// The other side, as far as the recordings go: the smallest gap
+    /// between two utterances in the committed recordings is 3400 ms (the
+    /// spacing of the scenario's clips, not a property of speech). Words
+    /// after such a gap are a new utterance.
+    #[test]
+    fn the_smallest_recorded_gap_between_two_utterances_ends_a_continuation() {
+        assert!(
+            !continues_after_a_gap_of(3400.0),
+            "words positioned 3400 ms after the delegated words were reported as continuing the delegation"
+        );
+    }
+
+    /// The pause is measured from the user's previous word, not from the
+    /// delegation: a sentence carried on word by word stays one sentence
+    /// however long it gets, and continues its delegation as one turn.
+    #[test]
+    fn a_sentence_carried_on_word_by_word_continues_its_delegation() {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        // 1200 ms after the delegated words, then 1200 ms after that word:
+        // 2600 ms from the delegated words, each pause inside the bound.
+        state
+            .apply_frame(frame(input_delta_span(" into", 2400.0, 2600.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(input_delta_span(" notes dot md", 3800.0, 4000.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span("On it.", 4400.0, 4600.0)))
+            .unwrap();
+        let observations = drain(&mut state);
+        let continued: Vec<(&str, &str)> = observations
+            .iter()
+            .filter_map(|observation| match observation {
+                GptLiveBrokerObservation::UserTurnContinuesDelegation {
+                    delegation,
+                    transcript,
+                    ..
+                } => Some((delegation.0.as_str(), transcript.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            continued,
+            [("dlg_note", " into notes dot md")],
+            "{observations:?}"
+        );
+    }
+
+    /// A turn that carries on the sentence and then, after the pause that
+    /// ends a sentence, holds later words too (nobody spoke in between, so
+    /// the turn stayed open) is not reported as continuing: a turn is
+    /// reported whole, and its later words are not the delegation's.
+    #[test]
+    fn a_later_pause_inside_the_continuing_turn_ends_the_continuation() {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        state
+            .apply_frame(frame(input_delta_span(" into notes", 2000.0, 2200.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(input_delta_span(
+                " and what time is it",
+                9000.0,
+                9200.0,
+            )))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span("It is noon.", 9600.0, 9800.0)))
+            .unwrap();
+        let observations = drain(&mut state);
+        assert_eq!(
+            finished_user_turns(&observations),
+            [" into notes and what time is it"],
+            "every word stays in the user's turn: {observations:?}"
+        );
+        assert!(
+            continuation_markers(&observations).is_empty(),
+            "a turn holding words spoken 6.8 s later was reported as continuing the delegation: {observations:?}"
+        );
+    }
+
+    /// The boundary belongs to the delegation it ended, not to the channel:
+    /// a request spoken later and delegated at a pause in its own sentence
+    /// arms its own continuation, and the rest of that sentence continues
+    /// it.
+    #[test]
+    fn a_request_delegated_after_the_boundary_is_continued_by_its_own_sentence() {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        state
+            .apply_frame(frame(input_delta_span("also book a table", 9000.0, 9200.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(delegation_created_at("dlg_table", "client", 9000.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(input_delta_span(" for two", 9600.0, 9800.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span("Booking.", 10_200.0, 10_400.0)))
+            .unwrap();
+        let observations = drain(&mut state);
+        let markers = continuation_markers(&observations);
+        assert_eq!(markers.len(), 1, "{observations:?}");
+        assert_eq!(markers[0].1, "dlg_table");
+    }
+
+    /// The rule reads positions on the session timeline, never the order of
+    /// arrival and never the model's speech: the last word of the delegated
+    /// sentence, transcribed late (after the model already acknowledged the
+    /// request), still continues its delegation.
+    #[test]
+    fn a_late_transcript_of_the_delegated_sentence_still_continues_it() {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        state
+            .apply_frame(frame(output_delta_span("On it.", 1800.0, 2200.0)))
+            .unwrap();
+        // Spoken right after the delegated words, delivered after the
+        // model's acknowledgement.
+        state
+            .apply_frame(frame(input_delta_span(" please", 1400.0, 1600.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span(" Working.", 2400.0, 2600.0)))
+            .unwrap();
+        let observations = drain(&mut state);
+        let markers = continuation_markers(&observations);
+        assert_eq!(markers.len(), 1, "{observations:?}");
+        assert_eq!(markers[0].1, "dlg_note");
+    }
+
+    /// The point the gap is measured from is the furthest end of the user's
+    /// speech so far, not the end of the delta that arrived last: an
+    /// earlier word transcribed late never moves it back. Here the sentence
+    /// goes on at 2400 ms, an earlier word (1400 to 1600 ms) arrives after
+    /// it, and the next word is positioned at 4400 ms: 1800 ms after the
+    /// speech so far, but 2800 ms after the late word's end, which is more
+    /// than the bound. The turn still continues the delegation.
+    #[test]
+    fn a_late_earlier_word_does_not_move_the_pause_reference_back() {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        state
+            .apply_frame(frame(input_delta_span(" into", 2400.0, 2600.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(input_delta_span(" please", 1400.0, 1600.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(input_delta_span(" notes dot md", 4400.0, 4600.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span("On it.", 5000.0, 5200.0)))
+            .unwrap();
+        let observations = drain(&mut state);
+        let continued: Vec<(&str, &str)> = observations
+            .iter()
+            .filter_map(|observation| match observation {
+                GptLiveBrokerObservation::UserTurnContinuesDelegation {
+                    delegation,
+                    transcript,
+                    ..
+                } => Some((delegation.0.as_str(), transcript.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            continued,
+            [("dlg_note", " into please notes dot md")],
+            "a late earlier word moved the pause reference back and the sentence was cut: {observations:?}"
+        );
+    }
+
+    /// The label a continuation carries in the line the adapter writes for
+    /// every observation it hands on. The keyless replay row
+    /// `s106_replay_reports_no_later_turn_as_continuing_an_earlier_delegation`
+    /// counts that label in a replay's lines and expects none; renamed here
+    /// alone, its count would stay at zero for the wrong reason. A rename
+    /// changes this row and that one together.
+    #[test]
+    fn a_continuation_is_handed_on_under_the_label_the_replay_row_counts() {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        state
+            .apply_frame(frame(input_delta_span(
+                " into notes dot md",
+                1400.0,
+                1600.0,
+            )))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span("On it.", 1800.0, 2000.0)))
+            .unwrap();
+        let rendered: Vec<String> = drain(&mut state)
+            .iter()
+            .filter(|observation| {
+                matches!(
+                    observation,
+                    GptLiveBrokerObservation::UserTurnContinuesDelegation { .. }
+                )
+            })
+            .map(|observation| format!("{observation:?}"))
+            .collect();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        assert!(
+            rendered[0].contains("kind: \"user_turn_continues_delegation\""),
+            "{rendered:?}"
+        );
+    }
+
+    /// The released form of the defect: a typed turn between the delegated
+    /// request and the user's later words changed nothing, and the later
+    /// words, answered by the voice itself, were reported as continuing the
+    /// earlier delegation. After the pause that ends a sentence they are an
+    /// ordinary turn, with or without a typed turn in between.
+    #[test]
+    fn words_spoken_after_a_typed_turn_and_a_pause_do_not_continue_the_earlier_delegation() {
+        for typed_turn in [false, true] {
+            let mut state = state_with_spoken_delegation();
+            if typed_turn {
+                let (typed, events) =
+                    text_chat_append(&mut state, "From the text chat: make it four people");
+                assert!(state.hold_or_send_text_chat(typed, events).is_some());
+            }
+            state
+                .apply_frame(frame(input_delta_at("what time is it", 3000.0)))
+                .unwrap();
+            state
+                .apply_frame(frame(output_delta_span("It is noon.", 3500.0, 3600.0)))
+                .unwrap();
+            let observations = drain(&mut state);
+            assert_eq!(
+                finished_user_turns(&observations),
+                ["what time is it"],
+                "typed_turn={typed_turn}: {observations:?}"
+            );
+            assert!(
+                continuation_markers(&observations).is_empty(),
+                "typed_turn={typed_turn}: words spoken 3 s after the delegated request were reported as continuing its delegation: {observations:?}"
+            );
+        }
+    }
+
+    /// A transcript delta without words is not speech (the transcriber's
+    /// lone space once the model has begun to answer): it does not move the
+    /// point the gap is measured from. Here it lies 800 ms after the
+    /// delegated words and opens a user turn of its own, which the model's
+    /// next words finish. The user's next words are positioned 3000 ms
+    /// after the delegated words, but only 2000 ms after the delta without
+    /// words: they are a new utterance, not the rest of the delegated
+    /// sentence.
+    #[test]
+    fn a_delta_without_words_does_not_move_the_point_a_sentence_pause_is_measured_from() {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        state
+            .apply_frame(frame(output_delta_span("On it,", 1800.0, 1900.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(input_delta_span(
+                " ",
+                DELEGATED_WORDS_END_MS + 800.0,
+                DELEGATED_WORDS_END_MS + 1000.0,
+            )))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span(" one moment.", 2300.0, 2400.0)))
+            .unwrap();
+        let without_words = drain(&mut state);
+        assert!(
+            continuation_markers(&without_words).is_empty(),
+            "a turn without words continues nothing: {without_words:?}"
+        );
+        let start_ms = DELEGATED_WORDS_END_MS + 3000.0;
+        assert!(
+            start_ms - (DELEGATED_WORDS_END_MS + 1000.0) <= SENTENCE_PAUSE_MS,
+            "the words are positioned within the bound of the delta without words"
+        );
+        state
+            .apply_frame(frame(input_delta_span(
+                "what time is it",
+                start_ms,
+                start_ms + 200.0,
+            )))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span(
+                "It is noon.",
+                start_ms + 600.0,
+                start_ms + 800.0,
+            )))
+            .unwrap();
+        let observations = drain(&mut state);
+        assert_eq!(
+            finished_user_turns(&observations),
+            ["what time is it"],
+            "the later words finish as a user turn: {observations:?}"
+        );
+        assert!(
+            continuation_markers(&observations).is_empty(),
+            "words positioned 3.0 s after the delegated sentence were reported as continuing its delegation, measured from a delta without words: {observations:?}"
+        );
+    }
+
+    /// Nor does a delta without words end a continuation, wherever it lies
+    /// on the timeline. Here it lies 2800 ms after the delegated words; a
+    /// word of the delegated sentence that is transcribed late (200 ms after
+    /// those words on the timeline) arrives after it and still continues the
+    /// delegation.
+    #[test]
+    fn a_delta_without_words_does_not_end_a_continuation() {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        state
+            .apply_frame(frame(output_delta_span("On it,", 1800.0, 1900.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(input_delta_span(
+                " ",
+                DELEGATED_WORDS_END_MS + 2800.0,
+                DELEGATED_WORDS_END_MS + 3000.0,
+            )))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span(" one moment.", 4300.0, 4400.0)))
+            .unwrap();
+        let without_words = drain(&mut state);
+        assert!(
+            continuation_markers(&without_words).is_empty(),
+            "a turn without words continues nothing: {without_words:?}"
+        );
+        state
+            .apply_frame(frame(input_delta_span(
+                " please",
+                DELEGATED_WORDS_END_MS + 200.0,
+                DELEGATED_WORDS_END_MS + 400.0,
+            )))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span(" Working.", 4600.0, 4800.0)))
+            .unwrap();
+        let observations = drain(&mut state);
+        let continued: Vec<(&str, &str)> = observations
+            .iter()
+            .filter_map(|observation| match observation {
+                GptLiveBrokerObservation::UserTurnContinuesDelegation {
+                    delegation,
+                    transcript,
+                    ..
+                } => Some((delegation.0.as_str(), transcript.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            continued,
+            [("dlg_note", " please")],
+            "a delta without words ended the continuation before a late word of the delegated sentence arrived: {observations:?}"
+        );
     }
 
     #[test]
@@ -10287,6 +11831,59 @@ mod tests {
     }
 
     #[test]
+    fn backchannels_preserve_user_deltas_across_display_turns() {
+        // S103: the assistant can speak inside a word. A user delta can
+        // also carry the only whitespace between two words.
+        let mut state = SessionState::default();
+        for event in [
+            input_delta("the client is the Marig"),
+            output_delta(" Mm-h"),
+            input_delta("old"),
+            output_delta("mm."),
+            input_delta(" account"),
+            output_delta("okay"),
+            input_delta("  "),
+            output_delta("yes"),
+            input_delta("today"),
+        ] {
+            state.apply_frame(frame(event)).unwrap();
+        }
+        let before = drain(&mut state);
+        let last_user_turn = before
+            .iter()
+            .rev()
+            .find_map(|o| match o {
+                GptLiveBrokerObservation::TurnStarted {
+                    turn,
+                    role: GptLiveTurnRole::User,
+                } => Some(turn),
+                _ => None,
+            })
+            .unwrap();
+        state
+            .apply_frame(frame(delegation_created("dlg_103", "client")))
+            .unwrap();
+        let joined = drain(&mut state);
+        let [
+            GptLiveBrokerObservation::ClientDelegationFinal {
+                turn,
+                transcript,
+                request_transcript,
+                ..
+            },
+        ] = joined.as_slice()
+        else {
+            panic!("one join: {joined:?}");
+        };
+        assert_eq!(turn, last_user_turn);
+        assert_eq!(transcript, "today");
+        assert_eq!(
+            request_transcript,
+            "the client is the Marigold account  today"
+        );
+    }
+
+    #[test]
     fn non_client_delegation_leaves_the_window_open() {
         // A delegation nobody acts on produces no executor input, so it must
         // not drain the user's words: the next client delegation still sees
@@ -10367,7 +11964,7 @@ mod tests {
             .apply_frame(frame(output_delta("it is Tuesday")))
             .unwrap();
         state
-            .apply_frame(frame(input_delta("also add a summary")))
+            .apply_frame(frame(input_delta(" also add a summary")))
             .unwrap();
         drain(&mut state);
         state
@@ -10385,7 +11982,7 @@ mod tests {
         else {
             panic!("one join: {joined:?}");
         };
-        assert_eq!(transcript, "also add a summary");
+        assert_eq!(transcript, " also add a summary");
         assert_eq!(request_transcript, "what day is it also add a summary");
         assert_eq!(
             assistant_context, "on it it is Tuesday",
@@ -10473,6 +12070,548 @@ mod tests {
                 && request_transcript == "first half"
                 && assistant_context == "working on it"
         ));
+    }
+
+    /// A typed turn is not a spoken request. Its rows reach the voice as
+    /// quiet text-chat context; when the provider then creates a client
+    /// delegation and the user has said nothing since the previous spoken
+    /// request's own delegation, that earlier request must not be handed to
+    /// the executor a second time: the user asked for it once, and the turn
+    /// after it was typed. (Seen in the Live gate's fork-and-merge scenario:
+    /// after the typed correction the voice model delegated with nothing
+    /// spoken, and the doubling request ran again.)
+    #[test]
+    fn a_delegation_after_a_text_chat_row_with_nothing_spoken_does_not_rerun_the_spoken_request() {
+        let mut state = SessionState::default();
+        // The spoken request and its delegation.
+        state
+            .apply_frame(frame(input_delta("double the number")))
+            .unwrap();
+        state
+            .apply_frame(frame(delegation_created("dlg_spoken", "client")))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span("one moment", 1500.0, 2000.0)))
+            .unwrap();
+        drain(&mut state);
+        // The typed turn's rows on the quiet lane: the prompt row goes out,
+        // the model starts to speak, and the reply row is held behind its
+        // audible response.
+        let (prompt, events) =
+            text_chat_append(&mut state, "From the text chat: change the number to 21");
+        assert!(
+            state.hold_or_send_text_chat(prompt, events).is_some(),
+            "sent: nothing is audible"
+        );
+        model_output(&mut state, true, 3);
+        let (reply, events) =
+            text_chat_append(&mut state, "From the text chat: The numbers are 21 and 42.");
+        assert!(
+            state.hold_or_send_text_chat(reply, events).is_none(),
+            "held while the response is audible"
+        );
+        drain(&mut state);
+        // The provider creates a client delegation; the user has said
+        // nothing since the spoken request's own delegation.
+        state
+            .apply_frame(frame(delegation_created("dlg_after_typed", "client")))
+            .unwrap();
+        let observed = drain(&mut state);
+        let rerun = observed.iter().any(|observation| {
+            matches!(
+                observation,
+                GptLiveBrokerObservation::ClientDelegationFinal { request_transcript, .. }
+                    if request_transcript == "double the number"
+            )
+        });
+        assert!(
+            !rerun,
+            "the spoken request before the typed turn was handed to the executor a second time: {observed:?}"
+        );
+    }
+
+    /// What the adapter does with that delegation is what it does with one
+    /// on a channel that has heard no request at all
+    /// (`a_refused_stray_delegation_is_never_named_as_running`): the same
+    /// typed observation, nothing new outstanding, no in-progress notice.
+    #[test]
+    fn a_delegation_after_a_text_chat_row_with_nothing_spoken_is_refused_like_a_stray() {
+        let mut stray = SessionState::default();
+        stray
+            .apply_frame(frame(delegation_created("dlg_stray", "client")))
+            .unwrap();
+        assert!(matches!(
+            drain(&mut stray).as_slice(),
+            [GptLiveBrokerObservation::DelegationActionableInputUnsupported { delegation }]
+                if delegation.__opaque_provider_id() == "dlg_stray"
+        ));
+
+        let mut state = state_with_spoken_delegation();
+        let (typed, events) =
+            text_chat_append(&mut state, "From the text chat: make it four people");
+        assert!(state.hold_or_send_text_chat(typed, events).is_some());
+        let outstanding = state.outstanding_delegations.clone();
+        let due_notices = state.due_progress_notices.clone();
+        state
+            .apply_frame(frame(delegation_created("dlg_after_typed", "client")))
+            .unwrap();
+        assert!(matches!(
+            drain(&mut state).as_slice(),
+            [GptLiveBrokerObservation::DelegationActionableInputUnsupported { delegation }]
+                if delegation.__opaque_provider_id() == "dlg_after_typed"
+        ));
+        assert_eq!(
+            state.outstanding_delegations, outstanding,
+            "the refused delegation is not outstanding"
+        );
+        assert_eq!(
+            state.due_progress_notices, due_notices,
+            "no in-progress notice is owed for it"
+        );
+    }
+
+    /// The typed turn ends the earlier request, not the user's words since
+    /// it: the window still holds every word spoken since the previous
+    /// delegation. Words the voice answered itself before the typed turn
+    /// are therefore the request of a delegation created after it, with
+    /// nothing spoken in between. That is the behaviour before this
+    /// boundary existed and it is pinned here as it stands: refusing such a
+    /// delegation needs a rule for which spoken words a typed turn retires
+    /// (the window as well as the request), and that rule is not made here.
+    #[test]
+    fn words_the_voice_answered_before_a_typed_turn_are_the_request_of_a_delegation_after_it() {
+        let mut state = state_with_spoken_delegation();
+        state
+            .apply_frame(frame(input_delta_at("what is the number now", 5000.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span("it is seven", 6000.0, 6500.0)))
+            .unwrap();
+        drain(&mut state);
+        let (typed, events) =
+            text_chat_append(&mut state, "From the text chat: make it four people");
+        assert!(state.hold_or_send_text_chat(typed, events).is_some());
+        state
+            .apply_frame(frame(delegation_created_at(
+                "dlg_after_typed",
+                "client",
+                9000.0,
+            )))
+            .unwrap();
+        let observations = drain(&mut state);
+        let requests: Vec<&str> = observations
+            .iter()
+            .filter_map(|observation| match observation {
+                GptLiveBrokerObservation::ClientDelegationFinal {
+                    request_transcript, ..
+                } => Some(request_transcript.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            ["what is the number now"],
+            "the words spoken since the previous delegation are the request: {observations:?}"
+        );
+    }
+
+    /// The same holds for words that joined the earlier request as the rest
+    /// of its sentence: they continued that delegation, and they are also in
+    /// the window, so a delegation created after a typed turn is handed
+    /// them as its request. Pinned as it stands, for the same reason.
+    #[test]
+    fn words_that_joined_a_request_before_a_typed_turn_are_the_request_of_a_delegation_after_it() {
+        let mut state = state_with_mid_utterance_delegation("dlg_note");
+        state
+            .apply_frame(frame(input_delta_span(" and sign it", 1300.0, 1700.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span("On it.", 2500.0, 2900.0)))
+            .unwrap();
+        let continued = drain(&mut state);
+        let markers = continuation_markers(&continued);
+        assert_eq!(markers.len(), 1, "{continued:?}");
+        assert_eq!(
+            markers[0].1, "dlg_note",
+            "the rest of the sentence continued the request: {continued:?}"
+        );
+        let (typed, events) =
+            text_chat_append(&mut state, "From the text chat: make it four people");
+        assert!(state.hold_or_send_text_chat(typed, events).is_some());
+        state
+            .apply_frame(frame(delegation_created_at(
+                "dlg_after_typed",
+                "client",
+                9000.0,
+            )))
+            .unwrap();
+        let observations = drain(&mut state);
+        let requests: Vec<&str> = observations
+            .iter()
+            .filter_map(|observation| match observation {
+                GptLiveBrokerObservation::ClientDelegationFinal {
+                    request_transcript, ..
+                } => Some(request_transcript.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            ["and sign it"],
+            "the words spoken since the previous delegation are the request: {observations:?}"
+        );
+    }
+
+    /// The boundary ends the earlier request only. A request the user speaks
+    /// after the typed turn fills the next delegation's window and runs
+    /// once; with no typed turn after it, a later delegation with nothing
+    /// spoken re-presents it as before.
+    #[test]
+    fn a_request_spoken_after_a_text_chat_row_runs_once_and_is_re_presented_as_before() {
+        let mut state = state_with_spoken_delegation();
+        let (typed, events) =
+            text_chat_append(&mut state, "From the text chat: make it four people");
+        assert!(state.hold_or_send_text_chat(typed, events).is_some());
+        state
+            .apply_frame(frame(input_delta_at("and order a taxi", 3000.0)))
+            .unwrap();
+        drain(&mut state);
+        state
+            .apply_frame(frame(delegation_created_at("dlg_new", "client", 3000.5)))
+            .unwrap();
+        let first = drain(&mut state);
+        let requests: Vec<&str> = first
+            .iter()
+            .filter_map(|observation| match observation {
+                GptLiveBrokerObservation::ClientDelegationFinal {
+                    request_transcript, ..
+                } => Some(request_transcript.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            ["and order a taxi"],
+            "the request spoken after the typed turn runs once: {first:?}"
+        );
+        // No typed turn since: the re-present rule applies to it.
+        state
+            .apply_frame(frame(output_delta_span("on it", 3500.0, 3600.0)))
+            .unwrap();
+        drain(&mut state);
+        state
+            .apply_frame(frame(delegation_created_at("dlg_again", "client", 3700.0)))
+            .unwrap();
+        let again = drain(&mut state);
+        assert!(
+            again.iter().any(|observation| matches!(
+                observation,
+                GptLiveBrokerObservation::ClientDelegationFinal { request_transcript, .. }
+                    if request_transcript == "and order a taxi"
+            )),
+            "with no typed turn in between, the previous request is re-presented: {again:?}"
+        );
+    }
+
+    /// A text-chat row HELD behind an audible response is the same boundary
+    /// as one sent at once: the typed turn happened when its rows were
+    /// reserved, not when the hold lets them go. Both rows of a typed turn
+    /// arrive while the model is audible and are held; the delegation the
+    /// provider then creates with nothing spoken is refused like a stray,
+    /// and the earlier spoken request is not handed to the executor again.
+    #[test]
+    fn a_delegation_after_held_text_chat_rows_with_nothing_spoken_is_refused_like_a_stray() {
+        let mut state = state_with_spoken_delegation();
+        model_output(&mut state, true, 3);
+        let (prompt, events) =
+            text_chat_append(&mut state, "From the text chat: make it four people");
+        assert!(
+            state.hold_or_send_text_chat(prompt, events).is_none(),
+            "held while the response is audible"
+        );
+        let (reply, events) =
+            text_chat_append(&mut state, "From the text chat: The table is for four.");
+        assert!(
+            state.hold_or_send_text_chat(reply, events).is_none(),
+            "held behind the first"
+        );
+        drain(&mut state);
+        state
+            .apply_frame(frame(delegation_created("dlg_after_typed", "client")))
+            .unwrap();
+        let observed = drain(&mut state);
+        assert!(
+            observed.iter().any(|observation| matches!(
+                observation,
+                GptLiveBrokerObservation::DelegationActionableInputUnsupported { delegation }
+                    if delegation.__opaque_provider_id() == "dlg_after_typed"
+            )),
+            "the delegation after the held typed turn is refused like a stray: {observed:?}"
+        );
+        assert!(
+            !observed.iter().any(|observation| matches!(
+                observation,
+                GptLiveBrokerObservation::ClientDelegationFinal { .. }
+            )),
+            "a held typed turn let the earlier spoken request run again: {observed:?}"
+        );
+        assert_eq!(
+            state.held_text_chat.len(),
+            2,
+            "both rows are still held: the boundary did not wait for their release"
+        );
+    }
+
+    /// The release of a held text-chat row is not a second boundary. The
+    /// typed row is held behind an audible response; the user then speaks a
+    /// new request, whose delegation runs once; the response ends and the
+    /// held row is released. That request was spoken after the typed turn,
+    /// so a later delegation with nothing spoken still re-presents it.
+    #[test]
+    fn a_request_spoken_while_a_text_chat_row_is_held_is_still_re_presented_after_its_release() {
+        let mut state = state_with_spoken_delegation();
+        model_output(&mut state, true, 3);
+        let (typed, events) =
+            text_chat_append(&mut state, "From the text chat: make it four people");
+        assert!(
+            state.hold_or_send_text_chat(typed, events).is_none(),
+            "held while the response is audible"
+        );
+        state
+            .apply_frame(frame(input_delta_at("and order a taxi", 3000.0)))
+            .unwrap();
+        drain(&mut state);
+        state
+            .apply_frame(frame(delegation_created_at("dlg_new", "client", 3000.5)))
+            .unwrap();
+        let first = drain(&mut state);
+        let requests: Vec<&str> = first
+            .iter()
+            .filter_map(|observation| match observation {
+                GptLiveBrokerObservation::ClientDelegationFinal {
+                    request_transcript, ..
+                } => Some(request_transcript.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            requests,
+            ["and order a taxi"],
+            "the request spoken while the typed row was held runs once: {first:?}"
+        );
+        // The response ends; the held row goes out.
+        model_output(&mut state, false, 8);
+        assert_eq!(released_text_chat(&mut state), [typed]);
+        // Nothing typed since that request was spoken.
+        state
+            .apply_frame(frame(output_delta_span("on it", 3500.0, 3600.0)))
+            .unwrap();
+        drain(&mut state);
+        state
+            .apply_frame(frame(delegation_created_at("dlg_again", "client", 3700.0)))
+            .unwrap();
+        let again = drain(&mut state);
+        assert!(
+            again.iter().any(|observation| matches!(
+                observation,
+                GptLiveBrokerObservation::ClientDelegationFinal { request_transcript, .. }
+                    if request_transcript == "and order a taxi"
+            )),
+            "the release of the held row ended the re-present rule for a request spoken after the typed turn: {again:?}"
+        );
+    }
+
+    /// A refused delegation ends the earlier continuation, as an accepted
+    /// one does. A request delegated while the user's turn was still open
+    /// arms a continuation: the next user turn to finish is reported as
+    /// continuing that delegation. After a typed turn, a delegation created
+    /// with nothing spoken is refused; the turn the user speaks next, which
+    /// the voice answers itself, must then be an ordinary turn and not more
+    /// words for the earlier job.
+    ///
+    /// The same sequence WITHOUT the refused delegation still reports the
+    /// next spoken turn as continuing the earlier delegation: a typed turn
+    /// alone does not end a continuation. The next turn is positioned
+    /// inside the gap one sentence shows ([`CONTINUATION_TRANSCRIPT_GAP_MS`]
+    /// after the delegated words), the only stretch in which a turn can
+    /// continue a delegation at all; past it the turn is ordinary either way
+    /// (`words_spoken_after_a_typed_turn_and_a_pause_do_not_continue_the_earlier_delegation`).
+    #[test]
+    fn a_refused_delegation_ends_the_earlier_continuation() {
+        let next_spoken_turn = |refused_delegation: bool| {
+            // Spoken request, delegated while its turn is still open.
+            let mut state = state_with_spoken_delegation();
+            let (typed, events) =
+                text_chat_append(&mut state, "From the text chat: make it four people");
+            assert!(state.hold_or_send_text_chat(typed, events).is_some());
+            if refused_delegation {
+                state
+                    .apply_frame(frame(delegation_created("dlg_after_typed", "client")))
+                    .unwrap();
+                assert!(
+                    drain(&mut state).iter().any(|observation| matches!(
+                        observation,
+                        GptLiveBrokerObservation::DelegationActionableInputUnsupported { delegation }
+                            if delegation.__opaque_provider_id() == "dlg_after_typed"
+                    )),
+                    "the delegation after the typed turn is refused"
+                );
+            }
+            // The user speaks again, one second after the delegated words,
+            // and the voice answers itself.
+            state
+                .apply_frame(frame(input_delta_at("what time is it", 1000.0)))
+                .unwrap();
+            state
+                .apply_frame(frame(output_delta_span("It is noon.", 3500.0, 3600.0)))
+                .unwrap();
+            drain(&mut state)
+        };
+        let continues_the_earlier_delegation = |observed: &[GptLiveBrokerObservation]| {
+            observed.iter().any(|observation| {
+                matches!(
+                    observation,
+                    GptLiveBrokerObservation::UserTurnContinuesDelegation { delegation, transcript, .. }
+                        if delegation.0 == "dlg_cue" && transcript == "what time is it"
+                )
+            })
+        };
+        let finished_as_a_user_turn = |observed: &[GptLiveBrokerObservation]| {
+            observed.iter().any(|observation| {
+                matches!(
+                    observation,
+                    GptLiveBrokerObservation::TurnFinished { role: GptLiveTurnRole::User, transcript, .. }
+                        if transcript == "what time is it"
+                )
+            })
+        };
+
+        let after_refusal = next_spoken_turn(true);
+        assert!(
+            finished_as_a_user_turn(&after_refusal),
+            "the next spoken turn finishes as a user turn: {after_refusal:?}"
+        );
+        assert!(
+            !continues_the_earlier_delegation(&after_refusal),
+            "after the refused delegation the next spoken turn was reported as continuing the earlier delegation: {after_refusal:?}"
+        );
+
+        let without_refusal = next_spoken_turn(false);
+        assert!(
+            finished_as_a_user_turn(&without_refusal),
+            "the next spoken turn finishes as a user turn: {without_refusal:?}"
+        );
+        assert!(
+            continues_the_earlier_delegation(&without_refusal),
+            "with no delegation in between, the next spoken turn still continues the earlier delegation: {without_refusal:?}"
+        );
+    }
+
+    /// The refused path after a typed turn, on the shape that left a channel
+    /// refusing every turn: a user turn without words is open (the
+    /// transcriber's lone space once the model has begun to answer) when the
+    /// provider creates a client delegation with nothing spoken since the
+    /// typed turn. The delegation is refused like a stray: nothing is handed
+    /// to the executor, and it joins no turn. The open turn stays the
+    /// channel's user turn and finishes at the next speaker change, and the
+    /// user's next turn starts and finishes like any other. No continuation
+    /// is left either: that next turn, spoken inside the pause one sentence
+    /// holds, is not more words for the earlier job.
+    #[test]
+    fn a_refused_delegation_on_a_turn_without_words_leaves_the_turn_to_finish_and_no_continuation()
+    {
+        let user_turns_started = |observed: &[GptLiveBrokerObservation]| -> Vec<String> {
+            observed
+                .iter()
+                .filter_map(|observation| match observation {
+                    GptLiveBrokerObservation::TurnStarted {
+                        turn,
+                        role: GptLiveTurnRole::User,
+                    } => Some(turn.0.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let user_turns_finished = |observed: &[GptLiveBrokerObservation]| -> Vec<(String, String)> {
+            observed
+                .iter()
+                .filter_map(|observation| match observation {
+                    GptLiveBrokerObservation::TurnFinished {
+                        turn,
+                        role: GptLiveTurnRole::User,
+                        transcript,
+                    } => Some((turn.0.clone(), transcript.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // A spoken request, delegated while its turn is still open, then a
+        // typed turn.
+        let mut state = state_with_spoken_delegation();
+        let (typed, events) =
+            text_chat_append(&mut state, "From the text chat: make it four people");
+        assert!(state.hold_or_send_text_chat(typed, events).is_some());
+        drain(&mut state);
+        // A delta without words opens a user turn.
+        state
+            .apply_frame(frame(input_delta_span(" ", 2100.0, 2200.0)))
+            .unwrap();
+        let opened = user_turns_started(&drain(&mut state));
+        assert_eq!(opened.len(), 1, "a delta without words opens a user turn");
+        // The provider creates a client delegation; nothing was spoken since
+        // the typed turn.
+        state
+            .apply_frame(frame(delegation_created_at(
+                "dlg_after_typed",
+                "client",
+                2300.0,
+            )))
+            .unwrap();
+        let refused = drain(&mut state);
+        assert!(
+            matches!(
+                refused.as_slice(),
+                [GptLiveBrokerObservation::DelegationActionableInputUnsupported { delegation }]
+                    if delegation.__opaque_provider_id() == "dlg_after_typed"
+            ),
+            "the delegation after the typed turn is refused like a stray and joins no turn: {refused:?}"
+        );
+        // The model's next words finish the open turn.
+        state
+            .apply_frame(frame(output_delta_span("Noted.", 2400.0, 2600.0)))
+            .unwrap();
+        let after_speech = drain(&mut state);
+        let finished = user_turns_finished(&after_speech);
+        assert_eq!(
+            finished.iter().map(|(turn, _)| turn).collect::<Vec<_>>(),
+            [&opened[0]],
+            "the open user turn finishes at the next speaker change: {after_speech:?}"
+        );
+        assert!(
+            continuation_markers(&after_speech).is_empty(),
+            "a turn without words continues nothing: {after_speech:?}"
+        );
+        // The user's next turn, one second after the delegated words, which
+        // the voice answers itself.
+        state
+            .apply_frame(frame(input_delta_at("what time is it", 1000.0)))
+            .unwrap();
+        state
+            .apply_frame(frame(output_delta_span("It is noon.", 3500.0, 3600.0)))
+            .unwrap();
+        let next_turn = drain(&mut state);
+        let started = user_turns_started(&next_turn);
+        assert_eq!(started.len(), 1, "the next user turn starts: {next_turn:?}");
+        assert_eq!(
+            user_turns_finished(&next_turn),
+            [(started[0].clone(), "what time is it".to_owned())],
+            "the next user turn finishes: {next_turn:?}"
+        );
+        assert!(
+            continuation_markers(&next_turn).is_empty(),
+            "after the refused delegation the next spoken turn was reported as continuing the earlier delegation: {next_turn:?}"
+        );
     }
 
     #[test]
@@ -12101,6 +14240,7 @@ mod tests {
 
     #[derive(Default)]
     struct Capture {
+        video: bool,
         create_body: Option<Value>,
         create_authorization: Option<String>,
         attach_authorization: Option<String>,
@@ -12114,6 +14254,11 @@ mod tests {
         body: Bytes,
     ) -> Response {
         let mut capture = capture.lock().expect("capture lock");
+        let answer = if capture.video {
+            VIDEO_ANSWER
+        } else {
+            AUDIO_ANSWER
+        };
         capture.create_body = serde_json::from_slice(&body).ok();
         capture.create_authorization = headers
             .get("authorization")
@@ -12122,7 +14267,7 @@ mod tests {
         (
             StatusCode::CREATED,
             [("content-type", "application/json")],
-            json!({"session":{"id":"live_fixture"},"transport":{"type":"webrtc","sdp":"v=0\r\nPUBLIC_ANSWER_SDP"}})
+            json!({"session":{"id":"live_fixture"},"transport":{"type":"webrtc","sdp":answer}})
                 .to_string(),
         )
             .into_response()
@@ -12166,7 +14311,15 @@ mod tests {
     }
 
     async fn serve_sideband(mut socket: WebSocket, capture: SharedCapture) {
-        let snapshot = json!({"id":"live_fixture","model":"gpt-live-1.1","status":"active","expires_at":12345.5});
+        let model = capture
+            .lock()
+            .expect("capture lock")
+            .create_body
+            .as_ref()
+            .expect("create body")["session"]["model"]
+            .clone();
+        let snapshot =
+            json!({"id":"live_fixture","model":model,"status":"active","expires_at":12345.5});
         send_json(
             &mut socket,
             json!({"type":"session.started","event_id":"s","session":snapshot}),
@@ -12183,7 +14336,24 @@ mod tests {
         assert_eq!(seed["type"], "session.commentary.append");
         assert!(seed["delegation_id"].is_null());
         send_json(&mut socket, json!({"type":"session.commentary.appended","event_id":"a1","client_event_id":seed["event_id"],"start_ms":1.0,"end_ms":1.0})).await;
-        send_json(&mut socket, delegation_created("dlg_public", "client")).await;
+        let mut created = delegation_created("dlg_public", "client");
+        let video = capture.lock().expect("capture lock").video;
+        if video {
+            created["delegation"]["video_frame_count"] = json!(1);
+        }
+        send_json(&mut socket, created).await;
+        if video {
+            let chunk = json!({
+                "type":"session.delegation.video.delta", "event_id":"vid1",
+                "delegation_id":"dlg_public", "frame_index":0, "offset_ms":3400,
+                "mime_type":"image/jpeg", "chunk_index":0, "chunk_count":1,
+                "delta":"cHJpdmF0ZQ=="
+            });
+            // Replayed video must not create another delegation, interrupt
+            // voice, or put image content into an observation.
+            send_json(&mut socket, chunk.clone()).await;
+            send_json(&mut socket, chunk).await;
+        }
         expect_progress_notice(&mut socket, &capture, "dlg_public").await;
         send_json(&mut socket, output_delta("one moment")).await;
         let release = recv_json(&mut socket, &capture).await;
@@ -12213,8 +14383,24 @@ mod tests {
         send_json(socket, json!({"type":"session.instructions.appended","event_id":"n1","client_event_id":notice["event_id"],"start_ms":1.0,"end_ms":1.0})).await;
     }
 
-    async fn local_server() -> (String, SharedCapture, tokio::task::JoinHandle<()>) {
-        let capture = Arc::new(std::sync::Mutex::new(Capture::default()));
+    const AUDIO_OFFER: &str = "v=0\r\nOFFER_SDP";
+    const AUDIO_ANSWER: &str = "v=0\r\nPUBLIC_ANSWER_SDP";
+    // Signaling fixture only. The broker must carry SDP verbatim in both
+    // directions, leaving codec negotiation to the two WebRTC endpoints.
+    const VIDEO_OFFER: &str = concat!(
+        "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
+        "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=sendonly\r\n"
+    );
+    const VIDEO_ANSWER: &str = concat!(
+        "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\n",
+        "m=video 9 UDP/TLS/RTP/SAVPF 102\r\na=rtpmap:102 H264/90000\r\na=recvonly\r\n"
+    );
+
+    async fn local_server(video: bool) -> (String, SharedCapture, tokio::task::JoinHandle<()>) {
+        let capture = Arc::new(std::sync::Mutex::new(Capture {
+            video,
+            ..Capture::default()
+        }));
         let app = Router::new()
             .route("/v1/live/sessions", post(create_session))
             .route("/v1/live/sessions/{session_id}/attach", get(attach))
@@ -12229,31 +14415,711 @@ mod tests {
         (format!("http://{address}/v1/"), capture, server)
     }
 
+    #[test]
+    fn instant_connect_parses_only_referenced_webrtc_connections() {
+        let mut event = json!({"id":"evt_1","type":"live.transport.connected","object":"event",
+            "created_at":1800000000_u64,"data":{"type":"webrtc","session_id":"live_fixture"}});
+        let parse = |event: &Value| parse_connected_webhook(event.to_string().as_bytes());
+        assert_eq!(parse(&event).unwrap(), None);
+        assert_eq!(parse(&json!({"type":"elsewhere"})).unwrap(), None);
+        event["data"]["app"] = json!({"ref":"opaque"});
+        assert_eq!(
+            parse(&event).unwrap(),
+            Some(("opaque".into(), "live_fixture".into()))
+        );
+        for invalid in [json!(null), json!(" "), json!(5)] {
+            event["data"]["app"]["ref"] = invalid;
+            assert_protocol_error(parse(&event).unwrap_err());
+        }
+        event["data"]["app"]["ref"] = json!("opaque");
+        event["data"]["session_id"] = json!("");
+        assert_protocol_error(parse(&event).unwrap_err());
+        event["data"]["session_id"] = json!("live_fixture");
+        event["data"]["type"] = json!("sip");
+        assert_protocol_error(parse(&event).unwrap_err());
+    }
+
+    #[derive(Default)]
+    struct InstantFixture {
+        capture: SharedCapture,
+        attaches: std::sync::atomic::AtomicUsize,
+        wrote_start: tokio::sync::Notify,
+        confirm_start: tokio::sync::Notify,
+        replay_override: std::sync::Mutex<Option<Value>>,
+        receipt_override: std::sync::Mutex<Option<Value>>,
+        detached: tokio::sync::Notify,
+    }
+
+    async fn prepare_instant(
+        State(fixture): State<Arc<InstantFixture>>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let mut capture = fixture.capture.lock().unwrap();
+        capture.create_body = Some(serde_json::from_slice(&body).unwrap());
+        capture.create_authorization = Some(headers["authorization"].to_str().unwrap().to_string());
+        (
+            StatusCode::CREATED,
+            axum::Json(json!({
+                "id":"ticket_only","expires_at":4102444800_u64,
+                "transport":{"type":"webrtc","sdp":VIDEO_ANSWER}
+            })),
+        )
+            .into_response()
+    }
+
+    async fn attach_instant(
+        State(fixture): State<Arc<InstantFixture>>,
+        headers: HeaderMap,
+        upgrade: WebSocketUpgrade,
+    ) -> Response {
+        if fixture
+            .attaches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        fixture.capture.lock().unwrap().attach_authorization =
+            Some(headers["authorization"].to_str().unwrap().to_string());
+        upgrade.on_upgrade(move |mut socket| async move {
+            let Some(Ok(AxumMessage::Text(text))) = socket.recv().await else {
+                return;
+            };
+            let startup = serde_json::from_str(&text).unwrap();
+            fixture.capture.lock().unwrap().client_events.push(startup);
+            send_json(&mut socket, input_delta("first")).await;
+            fixture.wrote_start.notify_one();
+            fixture.confirm_start.notified().await;
+            send_json(&mut socket, instant_started()).await;
+            send_json(&mut socket, output_delta("second")).await;
+            let _ = recv_json(&mut socket, &fixture.capture).await;
+            let _ = recv_json(&mut socket, &fixture.capture).await;
+            send_json(&mut socket, session_closed()).await;
+        })
+    }
+
+    fn instant_started() -> Value {
+        json!({"type":"session.started", "event_id":"s",
+            "session":{"id":"live_fixture","model":"gpt-live-1.2","status":"active","expires_at":4102444800_u64}
+        })
+    }
+
+    async fn attach_wrong_session(
+        State(fixture): State<Arc<InstantFixture>>,
+        upgrade: WebSocketUpgrade,
+    ) -> Response {
+        upgrade.on_upgrade(move |mut socket| async move {
+            let _ = recv_json(&mut socket, &fixture.capture).await;
+            send_json(&mut socket, instant_started()).await;
+        })
+    }
+
+    fn automatic_replay(fixture: &InstantFixture) -> Value {
+        let capture = fixture.capture.lock().unwrap();
+        let mut session = capture.create_body.as_ref().unwrap()["session"].clone();
+        session["id"] = json!("live_auto");
+        session["status"] = json!("active");
+        session["expires_at"] = json!(4102444800_u64);
+        json!({"type":"session.started", "event_id":"s", "session":session})
+    }
+
+    async fn attach_automatic(
+        State(fixture): State<Arc<InstantFixture>>,
+        headers: HeaderMap,
+        upgrade: WebSocketUpgrade,
+    ) -> Response {
+        fixture
+            .attaches
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        fixture.capture.lock().unwrap().attach_authorization =
+            Some(headers["authorization"].to_str().unwrap().to_string());
+        upgrade.on_upgrade(move |mut socket| async move {
+            let alternate = fixture.replay_override.lock().unwrap().take();
+            if let Some(replay) = alternate {
+                send_json(&mut socket, replay).await;
+            } else {
+                send_json(&mut socket, automatic_replay(&fixture)).await;
+                send_json(&mut socket, input_audio(false)).await;
+                send_json(&mut socket, output_audio(false)).await;
+                send_json(&mut socket, input_delta("first")).await;
+            }
+            while let Some(Ok(AxumMessage::Text(text))) = socket.recv().await {
+                let event: Value = serde_json::from_str(&text).unwrap();
+                fixture
+                    .capture
+                    .lock()
+                    .unwrap()
+                    .client_events
+                    .push(event.clone());
+                match event["type"].as_str() {
+                    Some("session.instructions.append" | "session.thinking.append") => {
+                        fixture.wrote_start.notify_one();
+                        fixture.confirm_start.notified().await;
+                        let mut receipt = ack(event["event_id"].as_str());
+                        receipt["type"] = json!(format!("{}ed", event["type"].as_str().unwrap()));
+                        if event["type"] == "session.instructions.append" {
+                            send_json(&mut socket, output_delta("second")).await;
+                        }
+                        let receipt = fixture
+                            .receipt_override
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .unwrap_or(receipt);
+                        send_json(&mut socket, receipt).await;
+                    }
+                    Some("session.close") => {
+                        let mut closed = session_closed();
+                        closed["session"]["id"] = json!("live_auto");
+                        closed["session"]["model"] = json!("gpt-live-1.2");
+                        send_json(&mut socket, closed).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            fixture.detached.notify_one();
+        })
+    }
+
+    async fn instant_server() -> (String, Arc<InstantFixture>, tokio::task::JoinHandle<()>) {
+        let fixture = Arc::new(InstantFixture::default());
+        let app = Router::new()
+            .route("/v1/live/connections", post(prepare_instant))
+            .route("/v1/live/sessions/live_fixture/attach", get(attach_instant))
+            .route("/v1/live/sessions/live_auto/attach", get(attach_automatic))
+            .route(
+                "/v1/live/sessions/live_other/attach",
+                get(attach_wrong_session),
+            )
+            .with_state(Arc::clone(&fixture));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{address}/v1/"), fixture, server)
+    }
+
+    fn instant_factory(base_url: &str, model: &str) -> PublicLiveBrokerFactory {
+        PublicLiveBrokerFactory::__try_from_target_with_base_url(
+            realtime_target(model, OpenAiBackendKind::OpenAiApi),
+            base_url,
+        )
+        .unwrap()
+    }
+
+    fn automatic_config() -> PublicLiveOpenConfig {
+        use meerkat_core::types::UserMessage;
+        PublicLiveOpenConfig::new(VIDEO_OFFER, "sandeul")
+            .unwrap()
+            .with_instructions("Server guidance.")
+            .with_history(&[Message::User(UserMessage::text("Private history."))])
+    }
+
+    #[tokio::test]
+    async fn instant_connect_automatic_verifies_early_media_and_waits_for_both_private_receipts() {
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        let prepared = factory
+            .prepare_automatic_connection(VIDEO_OFFER, "opaque", "sandeul")
+            .await
+            .unwrap();
+        {
+            let capture = fixture.capture.lock().unwrap();
+            let body = capture.create_body.as_ref().unwrap();
+            assert!(body.get("app").is_none());
+            assert_eq!(body["transport"]["sdp"], VIDEO_OFFER);
+            let session = &body["session"];
+            assert_eq!(session["model"], "gpt-live-1.2");
+            assert_eq!(session["audio"]["output"]["voice"], "sandeul");
+            assert_eq!(session["delegation"]["type"], "client");
+            assert!(session.get("input").is_none());
+            assert!(session["instructions"].is_string());
+            assert_eq!(
+                session["client"]["data_channel"],
+                json!({
+                    "allowed_client_events": [],
+                    "allowed_server_events": [
+                        {"type":"session.started"},
+                        {"type":"session.input_transcript.delta"},
+                        {"type":"session.output_transcript.delta"}
+                    ]
+                })
+            );
+            for sensitive in ["opaque", "Server guidance.", "Private history."] {
+                assert!(!body.to_string().contains(sensitive));
+            }
+        }
+        let config = automatic_config().with_context_summary("Earlier facts.");
+        let expected = serde_json::to_value(factory.session_config(&config)).unwrap();
+        assert_eq!(expected["input"][0]["role"], "developer");
+        assert_eq!(expected["input"][1]["role"], "user");
+        let (answer, session) = factory
+            .open_prepared(config, prepared, "live_auto")
+            .await
+            .unwrap()
+            .into_parts();
+        assert_eq!(answer, VIDEO_ANSWER);
+        {
+            let capture = fixture.capture.lock().unwrap();
+            assert_eq!(
+                capture.attach_authorization.as_deref(),
+                Some("Bearer credential-secret")
+            );
+            assert!(capture.client_events.is_empty());
+        }
+        let ready = session.await_ready_and_seed_session_context(None);
+        tokio::pin!(ready);
+        for (index, command) in ["session.instructions.append", "session.thinking.append"]
+            .into_iter()
+            .enumerate()
+        {
+            tokio::select! {
+                result = &mut ready => panic!("ready before receipt: {result:?}"),
+                () = fixture.wrote_start.notified() => {}
+            }
+            assert!(futures::poll!(&mut ready).is_pending());
+            {
+                let capture = fixture.capture.lock().unwrap();
+                assert_eq!(capture.client_events.len(), index + 1);
+                let event = &capture.client_events[index];
+                assert_eq!(event["type"], command);
+                if index == 0 {
+                    assert_eq!(event["content"], "Server guidance.");
+                } else {
+                    let (_, history) = event["content"].as_str().unwrap().split_once('\n').unwrap();
+                    assert_eq!(
+                        serde_json::from_str::<Value>(history).unwrap(),
+                        expected["input"]
+                    );
+                }
+            }
+            fixture.confirm_start.notify_one();
+        }
+        ready.await.unwrap();
+        let mut ordered = Vec::new();
+        while ordered.len() < 2 {
+            if let GptLiveBrokerObservation::UserTranscriptFragment { text, .. }
+            | GptLiveBrokerObservation::AssistantTranscriptFragment { text, .. } =
+                session.next_observation().await.unwrap().unwrap()
+            {
+                ordered.push(text);
+            }
+        }
+        assert_eq!(ordered, ["first", "second"]);
+        session.close().await.unwrap();
+        while session.next_observation().await.unwrap().is_some() {}
+        assert_eq!(fixture.capture.lock().unwrap().client_events.len(), 4);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn instant_connect_automatic_never_writes_to_an_unverified_session_even_to_close_it() {
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        for (pointer, replacement) in [
+            ("/session/id", json!("live_foreign")),
+            ("/session/instructions", json!("different peer")),
+            ("/session/model", json!("gpt-live-1.1")),
+            ("/session/audio/output/voice", json!("marin")),
+            ("/session/delegation", Value::Null),
+            (
+                "/session/client/data_channel/allowed_server_events",
+                json!([]),
+            ),
+            ("", input_delta("unrelated private speech")),
+        ] {
+            let ticket = factory
+                .prepare_automatic_connection(VIDEO_OFFER, "opaque", "sandeul")
+                .await
+                .unwrap();
+            let mut replay = automatic_replay(&fixture);
+            *replay.pointer_mut(pointer).unwrap() = replacement;
+            *fixture.replay_override.lock().unwrap() = Some(replay);
+            assert_protocol_error(
+                factory
+                    .open_prepared(automatic_config(), ticket, "live_auto")
+                    .await
+                    .unwrap_err(),
+            );
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                fixture.detached.notified(),
+            )
+            .await
+            .unwrap();
+            assert!(fixture.capture.lock().unwrap().client_events.is_empty());
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn instant_connect_automatic_rejects_invalid_locators_voice_or_oversize_before_attach() {
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        let prepare = || factory.prepare_automatic_connection(VIDEO_OFFER, "opaque", "sandeul");
+        assert!(valid_automatic_session_id("live_0-Z_b"));
+        assert!(!valid_automatic_session_id(&format!(
+            "live_{}",
+            "a".repeat(129)
+        )));
+        for id in [
+            "",
+            "live_",
+            "session_x",
+            "live_a/b",
+            "live_?x",
+            "live_é",
+            "live_x ",
+        ] {
+            assert_protocol_error(
+                factory
+                    .open_prepared(automatic_config(), prepare().await.unwrap(), id)
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        for config in [
+            PublicLiveOpenConfig::new(VIDEO_OFFER, "marin").unwrap(),
+            automatic_config().with_instructions(
+                "a".repeat(CONTEXT_FRAGMENT_MAX_BYTES * SessionState::MAX_PENDING_APPENDS + 1),
+            ),
+        ] {
+            assert_protocol_error(
+                factory
+                    .open_prepared(config, prepare().await.unwrap(), "live_auto")
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        assert_eq!(
+            fixture.attaches.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn instant_connect_automatic_rejects_unsolicited_commentary_before_private_seed() {
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        let ticket = factory
+            .prepare_automatic_connection(VIDEO_OFFER, "opaque", "sandeul")
+            .await
+            .unwrap();
+        let (_, session) = factory
+            .open_prepared(automatic_config(), ticket, "live_auto")
+            .await
+            .unwrap()
+            .into_parts();
+        assert_protocol_error(
+            session
+                .await_ready_and_seed_session_context(Some("prior messages".into()))
+                .await
+                .unwrap_err(),
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fixture.detached.notified(),
+        )
+        .await
+        .unwrap();
+        let capture = fixture.capture.lock().unwrap();
+        assert_eq!(capture.client_events.len(), 2);
+        assert_eq!(capture.client_events[0]["type"], "session.input_audio.mute");
+        assert_eq!(capture.client_events[1]["type"], "session.close");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn instant_connect_automatic_wrong_lane_receipt_fails_closed_without_history_or_replay() {
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        let ticket = factory
+            .prepare_automatic_connection(VIDEO_OFFER, "opaque", "sandeul")
+            .await
+            .unwrap();
+        let (_, session) = factory
+            .open_prepared(automatic_config(), ticket, "live_auto")
+            .await
+            .unwrap()
+            .into_parts();
+        let ready = session.await_ready_and_seed_session_context(None);
+        tokio::pin!(ready);
+        tokio::select! {
+            result = &mut ready => panic!("ready before receipt: {result:?}"),
+            () = fixture.wrote_start.notified() => {}
+        }
+        let event = fixture.capture.lock().unwrap().client_events[0].clone();
+        *fixture.receipt_override.lock().unwrap() = Some(thinking_ack(event["event_id"].as_str()));
+        fixture.confirm_start.notify_one();
+        assert_protocol_error(ready.await.unwrap_err());
+        assert_protocol_error(
+            session
+                .await_ready_and_seed_session_context(None)
+                .await
+                .unwrap_err(),
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fixture.detached.notified(),
+        )
+        .await
+        .unwrap();
+        let capture = fixture.capture.lock().unwrap();
+        assert_eq!(capture.client_events.len(), 3);
+        assert_eq!(
+            capture.client_events[0]["type"],
+            "session.instructions.append"
+        );
+        assert_eq!(capture.client_events[1]["type"], "session.input_audio.mute");
+        assert_eq!(capture.client_events[2]["type"], "session.close");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn instant_connect_defers_private_start_and_requires_started_even_without_commentary() {
+        use meerkat_core::types::UserMessage;
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        let prepared = factory
+            .prepare_connection(VIDEO_OFFER, "opaque")
+            .await
+            .unwrap();
+        assert_eq!(prepared.expires_at(), 4102444800_u64);
+        assert_eq!(prepared.answer_sdp(), VIDEO_ANSWER);
+        assert!(prepared.matches_offer(VIDEO_OFFER));
+        assert!(!prepared.matches_offer(AUDIO_OFFER));
+        assert_eq!(
+            format!("{prepared:?}"),
+            "PublicLivePreparedConnection(<redacted>)"
+        );
+        {
+            let capture = fixture.capture.lock().unwrap();
+            assert_eq!(
+                capture.create_body,
+                Some(json!({
+                    "transport":{"type":"webrtc","sdp":VIDEO_OFFER},"app":{"ref":"opaque"}
+                }))
+            );
+            assert_eq!(
+                capture.create_authorization.as_deref(),
+                Some("Bearer credential-secret")
+            );
+            assert_eq!(capture.attach_authorization, None);
+        }
+        let config = PublicLiveOpenConfig::new(VIDEO_OFFER, "sandeul")
+            .unwrap()
+            .with_instructions("Server guidance.")
+            .with_history(&[Message::User(UserMessage::text("Private history."))]);
+        let expected = serde_json::to_value(factory.session_config(&config)).unwrap();
+        let (answer, session) = instant_factory(&url, "gpt-live-1.2")
+            .open_prepared(config, prepared, "live_fixture")
+            .await
+            .unwrap()
+            .into_parts();
+        assert_eq!(answer, VIDEO_ANSWER);
+        assert_eq!(
+            fixture.attaches.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert!(
+            session
+                .prepared
+                .as_ref()
+                .unwrap()
+                .config
+                .lock()
+                .await
+                .is_some()
+        );
+        {
+            let capture = fixture.capture.lock().unwrap();
+            assert_eq!(
+                capture.attach_authorization.as_deref(),
+                Some("Bearer credential-secret")
+            );
+            assert!(capture.client_events.is_empty());
+        }
+        let ready = session.await_ready_and_seed_session_context(None);
+        tokio::pin!(ready);
+        tokio::select! {
+            result = &mut ready => panic!("ready before provider start: {result:?}"),
+            () = fixture.wrote_start.notified() => {}
+        }
+        assert!(futures::poll!(&mut ready).is_pending());
+        {
+            let capture = fixture.capture.lock().unwrap();
+            assert_eq!(
+                capture.client_events,
+                [json!({"type":"session.start","session":expected})]
+            );
+            assert_eq!(expected["delegation"]["type"], "client");
+            assert_eq!(
+                expected["input"][0]["content"][0]["text"],
+                "Private history."
+            );
+            assert_eq!(expected["instructions"], "Server guidance.");
+        }
+        fixture.confirm_start.notify_one();
+        ready.await.unwrap();
+        assert!(session.state.lock().await.session_started_observed);
+        let mut ordered = Vec::new();
+        while ordered.len() < 2 {
+            if let GptLiveBrokerObservation::UserTranscriptFragment { text, .. }
+            | GptLiveBrokerObservation::AssistantTranscriptFragment { text, .. } =
+                session.next_observation().await.unwrap().unwrap()
+            {
+                ordered.push(text);
+            }
+        }
+        assert_eq!(ordered, ["first", "second"]);
+        session.close().await.unwrap();
+        while session.next_observation().await.unwrap().is_some() {}
+        assert_eq!(fixture.capture.lock().unwrap().client_events.len(), 3);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn instant_connect_requires_the_verified_session_and_never_replays_start() {
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        let prepared = factory
+            .prepare_connection(VIDEO_OFFER, "opaque")
+            .await
+            .unwrap();
+        let config = PublicLiveOpenConfig::new(VIDEO_OFFER, "sandeul").unwrap();
+        let (_, session) = factory
+            .open_prepared(config, prepared, "live_other")
+            .await
+            .unwrap()
+            .into_parts();
+        for _ in 0..2 {
+            assert_protocol_error(
+                session
+                    .await_ready_and_seed_session_context(None)
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        assert_eq!(fixture.capture.lock().unwrap().client_events.len(), 1);
+        assert!(!session.state.lock().await.session_started_observed);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn instant_connect_closed_before_answer_receipt_sends_no_private_start() {
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        let prepared = factory
+            .prepare_connection(VIDEO_OFFER, "opaque")
+            .await
+            .unwrap();
+        let config = PublicLiveOpenConfig::new(VIDEO_OFFER, "sandeul").unwrap();
+        let (_, session) = factory
+            .open_prepared(config, prepared, "live_fixture")
+            .await
+            .unwrap()
+            .into_parts();
+        session.close().await.unwrap();
+        assert_protocol_error(
+            session
+                .await_ready_and_seed_session_context(None)
+                .await
+                .unwrap_err(),
+        );
+        assert!(fixture.capture.lock().unwrap().client_events.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn instant_connect_refuses_retargeted_expired_and_wrong_offer_before_attach() {
+        let (url, fixture, server) = instant_server().await;
+        let factory = instant_factory(&url, "gpt-live-1.2");
+        let config = PublicLiveOpenConfig::new(VIDEO_OFFER, "sandeul").unwrap();
+        let prepare = || factory.prepare_connection(VIDEO_OFFER, "opaque");
+        let wrong_model = instant_factory(&url, "gpt-live-1.1");
+        let ticket = prepare().await.unwrap();
+        assert_protocol_error(
+            wrong_model
+                .open_prepared(config.clone(), ticket, "live_fixture")
+                .await
+                .unwrap_err(),
+        );
+        let wrong_offer = PublicLiveOpenConfig::new(AUDIO_OFFER, "sandeul").unwrap();
+        let ticket = prepare().await.unwrap();
+        assert_protocol_error(
+            factory
+                .open_prepared(wrong_offer, ticket, "live_fixture")
+                .await
+                .unwrap_err(),
+        );
+        let mut expired = prepare().await.unwrap();
+        expired.expires_at = 0;
+        assert_protocol_error(
+            factory
+                .open_prepared(config, expired, "live_fixture")
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(
+            fixture.attaches.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn broker_creates_attaches_seeds_and_lowers_public_events() {
-        let (base_url, capture, server) = local_server().await;
+        check_public_session("gpt-live-1.1", "marin", false).await;
+    }
+
+    #[tokio::test]
+    async fn broker_opens_opt_in_gpt_live_1_2_with_new_voice() {
+        check_public_session("gpt-live-1.2", "sandeul", false).await;
+    }
+
+    #[tokio::test]
+    async fn broker_passes_video_sdp_and_keeps_sampled_images_out_of_client_delegation() {
+        check_public_session("gpt-live-1.2", "sandeul", true).await;
+    }
+
+    async fn check_public_session(model: &str, voice: &str, video: bool) {
+        let (offer, answer) = if video {
+            (VIDEO_OFFER, VIDEO_ANSWER)
+        } else {
+            (AUDIO_OFFER, AUDIO_ANSWER)
+        };
+        let (base_url, capture, server) = local_server(video).await;
         let factory = PublicLiveBrokerFactory::__try_from_target_with_base_url(
-            realtime_target("gpt-live-1.1", OpenAiBackendKind::OpenAiApi),
+            realtime_target(model, OpenAiBackendKind::OpenAiApi),
             &base_url,
         )
         .expect("admitted factory");
-        let config = PublicLiveOpenConfig::new("v=0\r\nOFFER_SDP", "marin")
+        let config = PublicLiveOpenConfig::new(offer, voice)
             .expect("valid config")
             .with_instructions("Catalog guidance.");
         let bootstrap = factory.open(config).await.expect("public bootstrap");
-        assert_eq!(bootstrap.answer_sdp(), "v=0\r\nPUBLIC_ANSWER_SDP");
-        assert!(!format!("{bootstrap:?}").contains("PUBLIC_ANSWER_SDP"));
+        assert_eq!(bootstrap.answer_sdp(), answer);
+        assert!(!format!("{bootstrap:?}").contains(if video {
+            "H264"
+        } else {
+            "PUBLIC_ANSWER_SDP"
+        }));
         let (_, session) = bootstrap.into_parts();
         {
             let capture = capture.lock().expect("capture lock");
             let body = capture.create_body.as_ref().expect("create body");
-            assert_eq!(body["session"]["model"], "gpt-live-1.1");
+            assert_eq!(body["session"]["model"], model);
             assert_eq!(body["session"]["delegation"]["type"], "client");
-            assert_eq!(body["session"]["audio"]["output"]["voice"], "marin");
+            assert_eq!(body["session"]["audio"]["output"]["voice"], voice);
             assert!(body["session"]["audio"].get("format").is_none());
             assert_eq!(body["session"]["instructions"], "Catalog guidance.");
             assert_eq!(body["transport"]["type"], "webrtc");
-            assert_eq!(body["transport"]["sdp"], "v=0\r\nOFFER_SDP");
+            assert_eq!(body["transport"]["sdp"], offer);
+            assert!(body["session"].get("video").is_none());
+            assert!(body["session"].get("speech_eagerness").is_none());
+            assert!(body["session"].get("safety_identifier").is_none());
             assert_eq!(
                 capture.create_authorization.as_deref(),
                 Some("Bearer credential-secret")

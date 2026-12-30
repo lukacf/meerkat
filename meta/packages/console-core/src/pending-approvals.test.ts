@@ -170,6 +170,31 @@ test("synchronous loader errors release the polling slot and repeated explicit i
   slow.resolve({ pending: [row()] }); await refresh; await tick(); assert.equal(calls, 3); resource.dispose();
 });
 
+test("refresh during a pending poll waits for the requested follow-up", async () => {
+  const poll = deferred<unknown>();
+  const manual = deferred<unknown>();
+  let calls = 0;
+  const resource = createPendingApprovalResource({
+    scopeKey: "a", environment: clock().environment,
+    load: () => ++calls === 1 ? poll.promise : manual.promise, decide: async () => ({}),
+  });
+  try {
+    await tick();
+    let settled = false;
+    const pending = resource.refresh().then(() => { settled = true; });
+    poll.resolve({ pending: [row()] });
+    await tick();
+    assert.equal(calls, 2);
+    assert.equal(settled, false);
+    manual.resolve({ pending: [] });
+    await pending;
+    assert.equal(resource.getSnapshot().requests.length, 0);
+    assert.equal(calls, 2);
+  } finally {
+    resource.dispose();
+  }
+});
+
 test("revocation clears decision history and a late failed read cannot downgrade forbidden", async () => {
   const c = clock(), slow = deferred<unknown>(); let reads = 0;
   const resource = createPendingApprovalResource({ scopeKey: "a", environment: c.environment,

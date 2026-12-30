@@ -115,8 +115,10 @@ impl UnifiedRuntime {
     /// while the document store cannot tell who holds the id; it binds, but
     /// its members resolve no document caller, it is no valid document owner
     /// and nobody manages it, until it is destroyed or a later restore of it
-    /// binds normally. Empty without extension tool bundles or document
-    /// bindings.
+    /// binds normally. A candidate launch does not open the document store
+    /// for its tool bundles, so it lists every mob it bound, each with an
+    /// error that names the candidate launch. Empty without extension tool
+    /// bundles or document bindings.
     #[cfg(feature = "extension-state")]
     pub fn extension_mob_quarantines(&self) -> Vec<crate::extension_state::MobIdQuarantine> {
         self.extension_authority
@@ -175,12 +177,20 @@ impl UnifiedRuntime {
     ///
     /// This is the default mob's form of the operation: the member joins
     /// the mob the launch names.
+    ///
+    /// A candidate launch spawns no member: the spawn is refused before
+    /// anything of the member exists
+    /// ([`MobRuntimeError::is_candidate_launch_refusal`]).
     pub async fn spawn(&self, spec: SpawnMemberSpec) -> Result<SpawnResult, MobRuntimeError> {
         spawn_in(&self.default_mob_resolved(), spec).await
     }
 
     /// Spawn many members, firing `post_spawn_hook` once on success with all ids.
     /// The default mob's form: the members join the mob the launch names.
+    ///
+    /// A candidate launch refuses a list that names a member, as
+    /// [`Self::spawn`] refuses one; an empty list is answered with no member
+    /// on every launch.
     pub async fn spawn_many(
         &self,
         specs: Vec<SpawnMemberSpec>,
@@ -194,10 +204,20 @@ impl UnifiedRuntime {
 /// hook is the default mob's, so it is told of a member of the default mob
 /// alone; a failure is reported on the host's error hook whichever mob it
 /// was.
+///
+/// A candidate launch spawns no member: it certifies a composition without
+/// acting for it. The spawn is refused before the label check, the
+/// reservation and the mob's own spawn, so nothing of the member exists and
+/// no hook is told ([`MobRuntimeError::is_candidate_launch_refusal`]).
 pub(super) async fn spawn_in(
     mob: &super::MobEntryRef<'_>,
     mut spec: SpawnMemberSpec,
 ) -> Result<SpawnResult, MobRuntimeError> {
+    if !mob.speaks_for_composition() {
+        return Err(MobRuntimeError::candidate_launch_refusal(
+            crate::mob_handle_runtime::CANDIDATE_LAUNCH_SPAWNS_NO_MEMBER,
+        ));
+    }
     if let Some(labels) = spec.labels.as_ref() {
         crate::member_comms_id::validate_host_member_creation_labels(labels)
             .map_err(MobRuntimeError::InvalidConfig)?;
@@ -234,10 +254,19 @@ pub(super) async fn spawn_in(
 
 /// Spawn many members of the resolved mob `mob`, as [`spawn_in`] spawns
 /// one: the default mob's post-spawn hook is told once, with all ids.
+///
+/// A candidate launch is refused as [`spawn_in`] refuses it, for any list
+/// that names a member. An empty list spawns nothing and is answered as
+/// before, by a candidate too.
 pub(super) async fn spawn_many_in(
     mob: &super::MobEntryRef<'_>,
     mut specs: Vec<SpawnMemberSpec>,
 ) -> Result<Vec<SpawnResult>, MobRuntimeError> {
+    if !specs.is_empty() && !mob.speaks_for_composition() {
+        return Err(MobRuntimeError::candidate_launch_refusal(
+            crate::mob_handle_runtime::CANDIDATE_LAUNCH_SPAWNS_NO_MEMBER,
+        ));
+    }
     let requested_member_ids = specs
         .iter()
         .map(|spec| spec.identity.to_string())

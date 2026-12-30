@@ -749,6 +749,8 @@ impl IoTaskError {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     #[cfg(feature = "workspace-tests")]
+    mod kept_close_rows;
+    #[cfg(feature = "workspace-tests")]
     mod marks_rows;
     #[cfg(feature = "workspace-tests")]
     mod order_rows;

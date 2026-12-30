@@ -45,15 +45,8 @@ const QUERY_TIMELINE_METHOD: &str = "meta/console/query_timeline";
 /// whatever mob a request names; without the selector it answers, of the
 /// entries members made, the launch mob's members' alone. The decision
 /// list is not among them: a decision names no member and no mob. Sorted,
-/// one name per line.
-const HOST_LIST_METHODS: &[&str] = &[
-    "meta/console/attention",
-    "meta/console/audit",
-    "meta/gating/alerts",
-    "meta/gating/audit",
-    "meta/gating/pending",
-    "meta/gating/questions",
-];
+/// with approval reads supplied separately by their operation rules.
+const HOST_LIST_METHODS: &[&str] = &["meta/console/attention", "meta/console/audit"];
 
 /// The console methods of the host: a method on this list answers from
 /// values of the host and takes no mob as a selector of what it answers.
@@ -74,29 +67,36 @@ const HOST_LIST_METHODS: &[&str] = &[
 /// mob's members' alone unless the request selects every mob. A method
 /// joins it only with the row that asks a request that names another mob
 /// to be answered as one that names none. Sorted, one name per line.
-pub(super) const CONSOLE_METHODS_OF_THE_HOST: &[&str] = &[
-    "meta/access/enable",
-    "meta/access/get",
-    "meta/access/groups/delete",
-    "meta/access/groups/set",
-    "meta/access/preview",
-    "meta/access/rules/delete",
-    "meta/access/rules/upsert",
-    "meta/access/set",
-    "meta/access/status",
-    "meta/blob/upload",
-    "meta/console/attention",
-    "meta/console/attention/dismiss",
-    "meta/console/audit",
-    "meta/console/whoami",
-    "meta/decisions/list",
-    "meta/decisions/rendering",
-    "meta/gating/alerts",
-    "meta/gating/audit",
-    "meta/gating/decide",
-    "meta/gating/pending",
-    "meta/gating/questions",
-];
+pub(super) static CONSOLE_METHODS_OF_THE_HOST: std::sync::LazyLock<Vec<&'static str>> =
+    std::sync::LazyLock::new(|| {
+        let mut methods = vec![
+            "meta/access/enable",
+            "meta/access/get",
+            "meta/access/groups/delete",
+            "meta/access/groups/set",
+            "meta/access/preview",
+            "meta/access/rules/delete",
+            "meta/access/rules/upsert",
+            "meta/access/set",
+            "meta/access/status",
+            "meta/blob/upload",
+            "meta/console/attention",
+            "meta/console/attention/dismiss",
+            "meta/console/audit",
+            "meta/console/whoami",
+            "meta/decisions/list",
+            "meta/decisions/rendering",
+        ];
+        methods.extend(
+            crate::approval_operations::ALL
+                .iter()
+                .copied()
+                .filter(|op| op.console().is_some())
+                .map(crate::approval_operations::Operation::method),
+        );
+        methods.sort_unstable();
+        methods
+    });
 
 /// Whether `method` is a console method of the host
 /// ([`CONSOLE_METHODS_OF_THE_HOST`]).
@@ -251,7 +251,9 @@ impl MobsSelector {
             Some(value) => Some(value.as_str() == Some(EVERY_MOB)),
         };
         let named = |member: &str| object.get(member).is_some_and(|value| !value.is_null());
-        let parameter = if HOST_LIST_METHODS.contains(&method) {
+        let parameter = if HOST_LIST_METHODS.contains(&method)
+            || crate::approval_operations::console(method).is_some_and(|rule| rule.takes_mobs)
+        {
             MobsParameter::Taken
         } else if method != QUERY_TIMELINE_METHOD {
             MobsParameter::NotTaken

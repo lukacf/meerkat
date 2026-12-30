@@ -177,6 +177,7 @@ export interface RoutingSectionView {
   }>;
   deliveries: Array<{
     delivery_id: string;
+    receipt_contract?: "adapter_receipt_v1";
     route_id: string;
     recipient: string;
     sink: string;
@@ -641,39 +642,27 @@ export function normalizeRoutingSectionView(value: unknown): RoutingSectionView 
         if (!deliveryId || !routeId || !recipient || !sink || !targetModule || !status || firstAttempt === undefined || finalAttempt === undefined) {
           return null;
         }
-        const attempts = Array.isArray(delivery.attempts)
-          ? delivery.attempts
-            .map((attemptRaw) => {
-              const attempt = attemptRaw && typeof attemptRaw === "object" ? attemptRaw as Record<string, unknown> : null;
-              if (!attempt) {
-                return null;
-              }
-              const attemptNumber = normalizeFiniteNumber(attempt.attempt);
-              const attemptStatus = trimString(attempt.status);
-              const backoff = normalizeFiniteNumber(attempt.backoff_ms);
-              if (attemptNumber === undefined || !attemptStatus || backoff === undefined) {
-                return null;
-              }
-              return {
-                attempt: attemptNumber,
-                status: attemptStatus,
-                backoff_ms: backoff,
-              };
-            })
-            .filter((attempt): attempt is RoutingSectionView["deliveries"][number]["attempts"][number] => Boolean(attempt))
-          : [];
+        // Older gateways fabricated a successful attempt even when the
+        // adapter returned null. Trust only one matching, versioned receipt.
+        const rows = delivery.attempts;
+        const row = Array.isArray(rows) && rows.length === 1 ? rows[0] : null;
+        const observed = delivery.receipt_contract === "adapter_receipt_v1"
+          && (status === "sent" || status === "failed" || status === "unconfirmed")
+          && delivery.status === status
+          && row?.attempt === 1 && row.status === status && row.backoff_ms === 0;
         return {
           delivery_id: deliveryId,
+          ...(observed ? { receipt_contract: "adapter_receipt_v1" as const } : {}),
           route_id: routeId,
           recipient,
           sink,
           target_module: targetModule,
-          status,
+          status: observed ? status : "unconfirmed",
           first_attempt_ms: firstAttempt,
           final_attempt_ms: finalAttempt,
-          attempts,
+          attempts: observed ? [{ attempt: 1, status, backoff_ms: 0 }] : [],
           ...(trimString(delivery.idempotency_key) ? { idempotency_key: trimString(delivery.idempotency_key) } : {}),
-          ...(trimString(delivery.sink_adapter) ? { sink_adapter: trimString(delivery.sink_adapter) } : {}),
+          ...(observed && trimString(delivery.sink_adapter) ? { sink_adapter: trimString(delivery.sink_adapter) } : {}),
         };
       })
       .filter((entry): entry is RoutingSectionView["deliveries"][number] => Boolean(entry))

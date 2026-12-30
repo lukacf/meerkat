@@ -132,6 +132,7 @@ async fn a_refused_request_on_the_aggregator_entry_names_the_member_as_the_calle
             rpc_request_with_params(method, json!({ "identity": identity })),
             true,
             false,
+            None,
             Some(&controller),
             Some(&view),
             &crate::console_aggregator::ConsoleSendScope::Anonymous,

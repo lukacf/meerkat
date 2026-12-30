@@ -957,20 +957,24 @@ impl Bundle {
 
     /// Run a read under the locks of the scopes it reads, so it never
     /// observes a change whose batch has not committed.
+    ///
+    /// The scopes are held as a write holds them and never armed: however
+    /// the read ends (answered, refused, dropped), they are let go through
+    /// the realm, which lets a scope with a call queued for it go where
+    /// that call can run.
     async fn read<T, F>(&self, locks: Locks, read: F) -> Result<T, MobStoreError>
     where
         F: Future<Output = Result<T, MobStoreError>>,
     {
-        let mut guards = self.realm.lock_scopes(&self.scope_ids(locks)).await;
-        for guard in &guards {
+        let guards = self.realm.lock_scopes(&self.scope_ids(locks)).await;
+        let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), guards);
+        for guard in scopes.guards() {
             self.realm.check_scope(guard).map_err(read_error)?;
         }
-        self.check_witnesses(&mut guards)
+        self.check_witnesses(scopes.guards_mut())
             .await
             .map_err(read_error)?;
-        let out = read.await;
-        drop(guards);
-        out
+        read.await
     }
 
     /// Run a write: self-fence, lock the touched scopes, self-fence again

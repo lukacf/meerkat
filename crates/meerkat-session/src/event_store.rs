@@ -127,6 +127,80 @@ pub struct RawStoredEvent {
     pub event: Box<serde_json::value::RawValue>,
 }
 
+/// One of an event store's readers of a durable row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EventRowReader {
+    /// The reader that decodes a row to a [`StoredEvent`].
+    Typed,
+    /// The reader that hands a row out with its payload unparsed.
+    Raw,
+    /// The reader that rebuilds the store's index of a log.
+    Index,
+}
+
+impl std::fmt::Display for EventRowReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Typed => "typed reader",
+            Self::Raw => "raw reader",
+            Self::Index => "index reader",
+        })
+    }
+}
+
+/// Why an event store declines a row: one of its own readers could not read
+/// the row back.
+///
+/// It names the reader, the kind of failure and the column the reader
+/// stopped at, and holds nothing of the row. A decoder's own message can
+/// quote the value it stopped at, so that message is not kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableEventRow {
+    reader: EventRowReader,
+    category: serde_json::error::Category,
+    column: usize,
+}
+
+impl UnreadableEventRow {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new(reader: EventRowReader, error: &serde_json::Error) -> Self {
+        Self {
+            reader,
+            category: error.classify(),
+            column: error.column(),
+        }
+    }
+
+    /// The reader that could not read the row back.
+    #[must_use]
+    pub fn reader(&self) -> EventRowReader {
+        self.reader
+    }
+
+    /// The column of the row at which that reader stopped.
+    #[must_use]
+    pub fn column(&self) -> usize {
+        self.column
+    }
+}
+
+impl std::fmt::Display for UnreadableEventRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let failure = match self.category {
+            serde_json::error::Category::Io => "input",
+            serde_json::error::Category::Syntax => "syntax",
+            serde_json::error::Category::Data => "data",
+            serde_json::error::Category::Eof => "end of input",
+        };
+        write!(
+            f,
+            "the {} cannot read the row back: {failure} error at column {}",
+            self.reader, self.column
+        )
+    }
+}
+
 /// Store-owned proof of one canonical transcript-rewrite audit prefix.
 ///
 /// This is an output receipt, not a consumer cursor. File offsets, log
@@ -1065,6 +1139,46 @@ pub trait EventStore: Send + Sync {
         self.append_envelopes(session_id, &envelopes).await
     }
 
+    /// Why this store declines the row it would write for `envelope`, or
+    /// `None` when it records it.
+    ///
+    /// A store declines a row that one of its own readers could not read
+    /// back: written, such a row is durable and unreadable at once. The
+    /// file store declines a row that none of its readers reads back
+    /// because it holds an object key the JSON layer reserves (a key that
+    /// begins with `$serde_json::private::`). A store
+    /// that answers `Some` here refuses the same envelope in
+    /// [`EventStore::append_envelopes`] and writes nothing of that batch.
+    /// The answer depends on the envelope alone, so a caller whose append
+    /// failed can ask whether the row was declined: the projection of a
+    /// session's event stream leaves a declined event out and goes on, where
+    /// any other failed append ends it. An envelope whose row cannot be
+    /// written at all is no declined row: the answer for it is `None`, and
+    /// its append fails and ends the projection as before.
+    ///
+    /// The exact appends of an interaction terminal
+    /// ([`EventStore::append_interaction_terminal_exact`] and its batch
+    /// form) decline no row, because a terminal's publisher has no way to
+    /// go on without its terminal: such a terminal is refused where its
+    /// value enters, not at the store. A stream's copy of a terminal is
+    /// declined like any other row, and the projection does not leave that
+    /// copy out: a terminal that its publisher wrote is then a stored row
+    /// no reader reads back, so the projection halts as it does for any log
+    /// it cannot go on with, and its fault carries this answer and nothing
+    /// of the row.
+    ///
+    /// The default declines nothing, which is right for a store whose reads
+    /// decode no stored bytes. A store that hands its calls to another store
+    /// forwards this one too.
+    fn unreadable_row(
+        &self,
+        session_id: &SessionId,
+        envelope: &EventEnvelope<AgentEvent>,
+    ) -> Option<UnreadableEventRow> {
+        let _ = (session_id, envelope);
+        None
+    }
+
     /// Persist a fail-closed marker after detached event projection halts.
     async fn record_projection_halt(
         &self,
@@ -1272,6 +1386,13 @@ const PENDING_REWRITE_HEAD_CAPACITY: usize = 256;
 /// event row an unbounded per-page read.
 #[cfg(not(target_arch = "wasm32"))]
 const EVENT_LOG_ANCHOR_SAMPLE_BYTES: usize = 64;
+
+/// What every object key the JSON layer reserves for values of its own begins
+/// with. An object whose first key is one of them is not read back as the
+/// object it is. The writer emits these characters as they are, so a row
+/// whose text does not hold them holds no such key.
+#[cfg(not(target_arch = "wasm32"))]
+const RESERVED_JSON_KEY_NAMESPACE: &str = "$serde_json::private::";
 
 /// Native identity of an event log file, used to decide whether a decoded
 /// prefix index can be reused without re-reading the rows it covers.
@@ -1483,6 +1604,20 @@ struct EventLogIndexRegistryEntry {
 struct EventLogIndexRegistry {
     entries: BTreeMap<String, EventLogIndexRegistryEntry>,
     access_clock: u64,
+}
+
+/// What the end of a log held for a read of its last rows.
+#[cfg(not(target_arch = "wasm32"))]
+enum TailRows<T> {
+    /// Every row at or past the floor, newest first. The row before them
+    /// was read too.
+    Whole(Vec<T>),
+    /// Every row read is at or past the floor, newest first. Whether a row
+    /// before them is too is not known from these bytes.
+    Partial(Vec<T>),
+    /// The bytes are not the end of the log its head describes, or hold a
+    /// row this reader cannot read.
+    Unreadable,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2039,6 +2174,19 @@ impl Drop for SequenceAllocationLock {
     fn drop(&mut self) {
         let _ = self._lock.unlock();
     }
+}
+
+/// What an append does with a row that no reader of this store could read
+/// back.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnreadableRows {
+    /// The append fails before anything of its batch is written.
+    Declined,
+    /// The row is written as any other. The exact append of an interaction
+    /// terminal writes this way: its publisher has no way to go on without
+    /// the terminal.
+    Written,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2701,10 +2849,83 @@ impl FileEventStore {
         }
     }
 
+    /// The row a line of the log is, as the typed reader takes it.
+    fn typed_row(line: &str) -> Result<StoredEvent, serde_json::Error> {
+        serde_json::from_str(line)
+    }
+
+    /// The row a line of the log is, as the raw reader takes it.
+    fn raw_row(line: &str) -> Result<RawStoredEventWire, serde_json::Error> {
+        serde_json::from_str(line)
+    }
+
+    /// The row a line of the log is, as the index reader takes it.
+    fn index_row(line: &str) -> Result<IndexedStoredEventWire, serde_json::Error> {
+        serde_json::from_str(line)
+    }
+
+    /// The first of this store's readers that could not read `line` back,
+    /// when one could not.
+    ///
+    /// The readers are asked only about a row that holds the reserved key
+    /// namespace. Every other row is read by the readers that share this
+    /// store's row shape with its writer.
+    fn row_no_reader_reads_back(line: &str) -> Option<UnreadableEventRow> {
+        if !line.contains(RESERVED_JSON_KEY_NAMESPACE) {
+            return None;
+        }
+        if let Err(error) = Self::typed_row(line) {
+            return Some(UnreadableEventRow::new(EventRowReader::Typed, &error));
+        }
+        if let Err(error) = Self::raw_row(line) {
+            return Some(UnreadableEventRow::new(EventRowReader::Raw, &error));
+        }
+        match Self::index_row(line) {
+            Err(error) => Some(UnreadableEventRow::new(EventRowReader::Index, &error)),
+            // The index reader also asks every payload whether it is a
+            // rewrite row.
+            Ok(row) => meerkat_core::event::transcript_rewrite_commits_from_payload(&row.event)
+                .err()
+                .map(|error| UnreadableEventRow::new(EventRowReader::Index, &error)),
+        }
+    }
+
+    /// The row this store writes for `envelope` under `seq`.
+    fn row_for(seq: u64, envelope: &EventEnvelope<AgentEvent>) -> StoredEvent {
+        StoredEvent {
+            seq,
+            schema_version: EVENT_SCHEMA_VERSION,
+            timestamp: SystemTime::now(),
+            source: envelope.source.clone(),
+            mob_id: envelope.mob_id.clone(),
+            stream_seq: envelope.seq,
+            event: envelope.payload.clone(),
+        }
+    }
+
+    /// The first of this store's readers that could not read back the row
+    /// the generic append would write for `envelope`, when one could not.
+    ///
+    /// The row is built as the append builds it and asked of the same
+    /// readers. Its sequence and its time are fixed, not those the append
+    /// would give it, so that the answer depends on the envelope alone: no
+    /// reader's verdict depends on either, only the column it stops at. A
+    /// row that does not serialize is the append's own failure, not a
+    /// declined row.
+    fn envelope_no_reader_reads_back(
+        envelope: &EventEnvelope<AgentEvent>,
+    ) -> Option<UnreadableEventRow> {
+        let row = StoredEvent {
+            timestamp: SystemTime::UNIX_EPOCH,
+            ..Self::row_for(0, envelope)
+        };
+        Self::row_no_reader_reads_back(&serde_json::to_string(&row).ok()?)
+    }
+
     fn decode_event_line(&self, line: &str) -> Result<StoredEvent, EventStoreError> {
         #[cfg(test)]
         self.decoded_rows.fetch_add(1, Ordering::Relaxed);
-        let event: StoredEvent = serde_json::from_str(line)
+        let event = Self::typed_row(line)
             .map_err(|error| EventStoreError::Serialization(error.to_string()))?;
         if event.schema_version != EVENT_SCHEMA_VERSION {
             return Err(EventStoreError::SchemaVersionMismatch {
@@ -2730,7 +2951,7 @@ impl FileEventStore {
     ) -> Result<(RawStoredEvent, EventSourceIdentity), EventStoreError> {
         #[cfg(test)]
         self.decoded_rows.fetch_add(1, Ordering::Relaxed);
-        let wire: RawStoredEventWire = serde_json::from_str(line)
+        let wire = Self::raw_row(line)
             .map_err(|error| EventStoreError::Serialization(error.to_string()))?;
         if wire.schema_version != EVENT_SCHEMA_VERSION {
             return Err(EventStoreError::SchemaVersionMismatch {
@@ -2754,7 +2975,7 @@ impl FileEventStore {
     ) -> Result<IndexedStoredEventWire, EventStoreError> {
         #[cfg(test)]
         self.decoded_rows.fetch_add(1, Ordering::Relaxed);
-        let wire: IndexedStoredEventWire = serde_json::from_str(line)
+        let wire = Self::index_row(line)
             .map_err(|error| EventStoreError::Serialization(error.to_string()))?;
         if wire.schema_version != EVENT_SCHEMA_VERSION {
             return Err(EventStoreError::SchemaVersionMismatch {
@@ -3278,6 +3499,235 @@ impl FileEventStore {
         )))
     }
 
+    /// Whether this process has built the sparse index of this log. Asking
+    /// creates no registry entry and evicts none.
+    async fn event_log_index_is_built(&self, session_id: &SessionId) -> bool {
+        let index = {
+            let registry = self.index_registry.lock().await;
+            registry
+                .entries
+                .get(&session_id.to_string())
+                .map(|entry| Arc::clone(&entry.index))
+        };
+        match index {
+            Some(index) => index.lock().await.fingerprint.is_some(),
+            None => false,
+        }
+    }
+
+    /// Validates a log this process has not read before an exact append
+    /// takes the store's append lock.
+    ///
+    /// An exact append asks the sparse index which rows already hold its
+    /// identity, and a process that has not built that index reads and
+    /// validates the whole log to answer. Under the append lock that read
+    /// holds back the appends of every other session of this store, so it is
+    /// made here, where it holds this log's index alone. Under the lock the
+    /// append finds the index this left, or builds it again where the log
+    /// changed in between. A failure is left to that second read, which
+    /// reports it from where it was always reported.
+    async fn validate_unread_event_log_before_append_lock(&self, session_id: &SessionId) {
+        if !self.event_log_index_is_built(session_id).await {
+            let _ = self.refresh_event_log_index(session_id, None).await;
+        }
+    }
+
+    /// The last rows of a log, read backwards from its durable head.
+    ///
+    /// A bounded read whose rows are the last rows of the log asks for rows
+    /// whose place the durable head already proves. The head names the log's
+    /// length, its last sequence and its last row; before it is used it is
+    /// checked against the file (identity, timestamps, length, a sample of
+    /// the last row) and moved over the rows appended since, which is what
+    /// `last_seq` and every append already rely on. A process that has not
+    /// built this log's sparse index would otherwise read and validate the
+    /// whole log to learn where its last rows start.
+    ///
+    /// The rows are taken from the end of the log. The newest must begin
+    /// where the head says its last row begins and carry the head's last
+    /// sequence, and the sequences must fall strictly from there to the
+    /// first row below `from_seq`, which is read too.
+    ///
+    /// `None` leaves the read to the indexed read, which validates the whole
+    /// log and answers or fails as before: this process has built the index,
+    /// the platform has no file identity to hold a head to, the log has no
+    /// current head, the page ends before the log does, its rows pass the
+    /// bounds below, the rows found are not the head's, a row cannot be
+    /// read, the file cannot be read, or the log changed while it was read.
+    /// Nothing is kept: the index stays unbuilt until a read or an exact
+    /// append needs it.
+    async fn read_tail_from_durable_head<T>(
+        &self,
+        session_id: &SessionId,
+        from_seq: u64,
+        max_rows: usize,
+        decode: &impl Fn(&Self, &str) -> Result<(u64, T), EventStoreError>,
+    ) -> Option<Vec<T>> {
+        /// Rows a tail read answers at most.
+        const MAX_ROWS: u64 = 64;
+        /// Bytes a tail read takes from the end of the log at most.
+        const MAX_BYTES: u64 = 4 * 1024 * 1024;
+        /// Bytes of the first step back from the end.
+        const FIRST_STEP: u64 = 64 * 1024;
+
+        if cfg!(not(unix)) || self.event_log_index_is_built(session_id).await {
+            return None;
+        }
+        let head = self
+            .read_current_event_log_head(session_id)
+            .await
+            .ok()
+            .flatten()?;
+        let anchor = head.last_line?;
+        let end = head.covered_log_len;
+        if anchor.byte_offset.checked_add(anchor.byte_len) != Some(end) {
+            return None;
+        }
+        // Sequences rise strictly, so the rows at or past `from_seq` are
+        // among the last `rows_to_the_end` rows of the log: none of them
+        // where `from_seq` is past the last sequence. The page reaches the
+        // end of the log when it can hold that many, and the rows read below
+        // are never more.
+        let rows_to_the_end = head
+            .through_log_seq
+            .checked_sub(from_seq)
+            .map_or(0, |earlier_rows| earlier_rows.saturating_add(1));
+        if rows_to_the_end > MAX_ROWS
+            || u64::try_from(max_rows).is_ok_and(|limit| rows_to_the_end > limit)
+        {
+            return None;
+        }
+        // One row more. The row before the page shows where the page begins,
+        // and the last row is read even for an empty page, to hold the head
+        // to it.
+        let lines_wanted = usize::try_from(rows_to_the_end + 1).ok()?;
+
+        let mut file = tokio::fs::File::open(self.log_path(session_id))
+            .await
+            .ok()?;
+        let before = Self::event_log_fingerprint_from_metadata(&file.metadata().await.ok()?);
+        if before != head.covered_log_fingerprint {
+            return None;
+        }
+
+        // Step back from the end until the bytes read hold the wanted lines
+        // whole, or begin the log.
+        let mut step = FIRST_STEP;
+        let (window, whole_from, start) = loop {
+            let start = end.saturating_sub(step);
+            let window_len = usize::try_from(end - start).ok()?;
+            file.seek(SeekFrom::Start(start)).await.ok()?;
+            let mut window = vec![0_u8; window_len];
+            file.read_exact(&mut window).await.ok()?;
+            // The window holds whole lines from its first line break on, or
+            // from its first byte where it starts at the log's.
+            let whole_from = if start == 0 {
+                0
+            } else {
+                window
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(window.len(), |line_break| line_break + 1)
+            };
+            let whole_lines = window
+                .get(whole_from..)
+                .unwrap_or_default()
+                .split(|byte| *byte == b'\n')
+                .count()
+                .saturating_sub(1);
+            if start == 0 || whole_lines >= lines_wanted {
+                break (window, whole_from, start);
+            }
+            if step >= MAX_BYTES {
+                return None;
+            }
+            step = step.saturating_mul(4).min(MAX_BYTES);
+        };
+        let whole_rows_offset = start.checked_add(u64::try_from(whole_from).ok()?)?;
+        let newest_first = match self.tail_rows_newest_first(
+            window.get(whole_from..).unwrap_or_default(),
+            whole_rows_offset,
+            anchor,
+            head.through_log_seq,
+            from_seq,
+            decode,
+        ) {
+            TailRows::Whole(rows) => rows,
+            // Every row read is wanted and the bytes begin the log: these
+            // are all of its rows.
+            TailRows::Partial(rows) if start == 0 => rows,
+            TailRows::Partial(_) | TailRows::Unreadable => return None,
+        };
+        let after = Self::event_log_fingerprint_from_metadata(&file.metadata().await.ok()?);
+        if after != before {
+            return None;
+        }
+        let mut rows = newest_first;
+        rows.reverse();
+        Some(rows)
+    }
+
+    /// The rows of `whole_rows` at or past `from_seq`, newest first.
+    ///
+    /// `whole_rows` is the end of a log from byte `whole_rows_offset` on and
+    /// holds whole lines only. Its last row must be the head's: it begins at
+    /// the anchor's offset and carries `through_log_seq`.
+    fn tail_rows_newest_first<T>(
+        &self,
+        whole_rows: &[u8],
+        whole_rows_offset: u64,
+        anchor: EventLogLineAnchor,
+        through_log_seq: u64,
+        from_seq: u64,
+        decode: &impl Fn(&Self, &str) -> Result<(u64, T), EventStoreError>,
+    ) -> TailRows<T> {
+        let mut rows = Vec::new();
+        let mut newer_seq: Option<u64> = None;
+        let mut rest = whole_rows;
+        while let Some((line_break, before_break)) = rest.split_last() {
+            // A line ends at its line break and starts after the break of
+            // the line before it.
+            if *line_break != b'\n' {
+                return TailRows::Unreadable;
+            }
+            let line_start = before_break
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |earlier_break| earlier_break + 1);
+            let Some((earlier, line)) = rest.split_at_checked(line_start) else {
+                return TailRows::Unreadable;
+            };
+            rest = earlier;
+            let Ok(line) = std::str::from_utf8(line) else {
+                return TailRows::Unreadable;
+            };
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok((seq, row)) = decode(self, line) else {
+                return TailRows::Unreadable;
+            };
+            match newer_seq {
+                None => {
+                    let offset = u64::try_from(line_start)
+                        .ok()
+                        .and_then(|within| whole_rows_offset.checked_add(within));
+                    if seq != through_log_seq || offset != Some(anchor.byte_offset) {
+                        return TailRows::Unreadable;
+                    }
+                }
+                Some(newer) if seq >= newer => return TailRows::Unreadable,
+                Some(_) => {}
+            }
+            if seq < from_seq {
+                return TailRows::Whole(rows);
+            }
+            newer_seq = Some(seq);
+            rows.push(row);
+        }
+        TailRows::Partial(rows)
+    }
+
     async fn read_indexed(
         &self,
         session_id: &SessionId,
@@ -3310,6 +3760,10 @@ impl FileEventStore {
     /// wants back; only the per-line decode differs. Two copies of this loop
     /// would be two chances for the raw read to disagree with the typed one
     /// about which rows a log holds.
+    ///
+    /// A bounded read of the last rows of a log this process has not indexed
+    /// is answered from the log's end instead
+    /// ([`Self::read_tail_from_durable_head`]).
     async fn read_indexed_with<T>(
         &self,
         session_id: &SessionId,
@@ -3319,6 +3773,13 @@ impl FileEventStore {
     ) -> Result<Vec<T>, EventStoreError> {
         if max_rows == Some(0) {
             return Ok(Vec::new());
+        }
+        if let Some(limit) = max_rows
+            && let Some(rows) = self
+                .read_tail_from_durable_head(session_id, from_seq, limit, &decode)
+                .await
+        {
+            return Ok(rows);
         }
         const MAX_STABILITY_ATTEMPTS: usize = 3;
         let path = self.log_path(session_id);
@@ -4155,6 +4616,7 @@ impl FileEventStore {
         &self,
         session_id: &SessionId,
         envelopes: &[EventEnvelope<AgentEvent>],
+        unreadable_rows: UnreadableRows,
     ) -> Result<Vec<StoredEvent>, EventStoreError> {
         debug_assert!(!envelopes.is_empty());
 
@@ -4176,19 +4638,17 @@ impl FileEventStore {
                     "serialized event batch is too large to index in memory".to_string(),
                 )
             })?;
-            let stored = StoredEvent {
-                seq: next_seq,
-                schema_version: EVENT_SCHEMA_VERSION,
-                timestamp: SystemTime::now(),
-                source: envelope.source.clone(),
-                mob_id: envelope.mob_id.clone(),
-                stream_seq: envelope.seq,
-                event: envelope.payload.clone(),
-            };
-            lines.push_str(
-                &serde_json::to_string(&stored)
-                    .map_err(|err| EventStoreError::Serialization(err.to_string()))?,
-            );
+            let stored = Self::row_for(next_seq, envelope);
+            let line = serde_json::to_string(&stored)
+                .map_err(|err| EventStoreError::Serialization(err.to_string()))?;
+            // A row no reader of this store could read back is declined
+            // here, before anything of the batch is written.
+            if unreadable_rows == UnreadableRows::Declined
+                && let Some(unreadable) = Self::row_no_reader_reads_back(&line)
+            {
+                return Err(EventStoreError::Serialization(unreadable.to_string()));
+            }
+            lines.push_str(&line);
             lines.push('\n');
             let relative_end = u64::try_from(lines.len()).map_err(|_| {
                 EventStoreError::Store(
@@ -4336,6 +4796,15 @@ impl EventStore for FileEventStore {
                         .to_string(),
                 });
             }
+            // This is a stream's copy of a terminal. It is declined like
+            // any row of this append, with the store's own refusal, before
+            // the exact append would read the row a publisher may have
+            // written: that read's failure would quote the stored value.
+            // The exact append itself, which the terminal's publisher
+            // calls, declines no row.
+            if let Some(unreadable) = Self::envelope_no_reader_reads_back(envelope) {
+                return Err(EventStoreError::Serialization(unreadable.to_string()));
+            }
             return self
                 .append_interaction_terminal_exact(session_id, interaction_id, envelope)
                 .await
@@ -4345,10 +4814,20 @@ impl EventStore for FileEventStore {
         let _guard = self.append_lock.lock().await;
         tokio::fs::create_dir_all(&self.root).await?;
         let _sequence_lock = self.acquire_sequence_lock(session_id).await?;
-        let stored = self.append_envelopes_locked(session_id, envelopes).await?;
+        let stored = self
+            .append_envelopes_locked(session_id, envelopes, UnreadableRows::Declined)
+            .await?;
         stored.last().map(|event| event.seq).ok_or_else(|| {
             EventStoreError::Store("nonempty append produced no durable events".to_string())
         })
+    }
+
+    fn unreadable_row(
+        &self,
+        _session_id: &SessionId,
+        envelope: &EventEnvelope<AgentEvent>,
+    ) -> Option<UnreadableEventRow> {
+        Self::envelope_no_reader_reads_back(envelope)
     }
 
     async fn append_interaction_terminal_exact(
@@ -4359,6 +4838,8 @@ impl EventStore for FileEventStore {
     ) -> Result<ExactInteractionAppend, EventStoreError> {
         validate_exact_interaction_terminal(interaction_id, envelope)?;
 
+        self.validate_unread_event_log_before_append_lock(session_id)
+            .await;
         let _guard = self.append_lock.lock().await;
         tokio::fs::create_dir_all(&self.root).await?;
         // This durable lock extends exact-ID atomicity across separately
@@ -4372,7 +4853,11 @@ impl EventStore for FileEventStore {
         match occupant {
             None => {
                 let mut inserted = self
-                    .append_envelopes_locked(session_id, std::slice::from_ref(envelope))
+                    .append_envelopes_locked(
+                        session_id,
+                        std::slice::from_ref(envelope),
+                        UnreadableRows::Written,
+                    )
                     .await?;
                 let stored = inserted.pop().ok_or_else(|| {
                     EventStoreError::Store(
@@ -4424,6 +4909,8 @@ impl EventStore for FileEventStore {
             return Ok(Vec::new());
         }
 
+        self.validate_unread_event_log_before_append_lock(session_id)
+            .await;
         let _guard = self.append_lock.lock().await;
         tokio::fs::create_dir_all(&self.root).await?;
         // One durable lock covers the complete occupant verdict and the one
@@ -4473,7 +4960,7 @@ impl EventStore for FileEventStore {
         // One JSONL write/flush/fsync for the entire missing suffix. All
         // conflicts and prefix-shape checks have completed before this point.
         let inserted = self
-            .append_envelopes_locked(session_id, &missing_envelopes)
+            .append_envelopes_locked(session_id, &missing_envelopes, UnreadableRows::Written)
             .await?;
         if inserted.len() != missing_envelopes.len() {
             return Err(EventStoreError::Store(format!(
@@ -4496,6 +4983,8 @@ impl EventStore for FileEventStore {
             .map_err(|error| EventStoreError::Serialization(error.to_string()))?;
         let incoming_summary = final_assistant_text.map(ToOwned::to_owned);
 
+        self.validate_unread_event_log_before_append_lock(session_id)
+            .await;
         let _guard = self.append_lock.lock().await;
         tokio::fs::create_dir_all(&self.root).await?;
         let _sequence_lock = self.acquire_sequence_lock(session_id).await?;
@@ -4523,7 +5012,11 @@ impl EventStore for FileEventStore {
                     event,
                 );
                 let mut inserted = self
-                    .append_envelopes_locked(session_id, std::slice::from_ref(&envelope))
+                    .append_envelopes_locked(
+                        session_id,
+                        std::slice::from_ref(&envelope),
+                        UnreadableRows::Declined,
+                    )
                     .await?;
                 let stored = inserted.pop().ok_or_else(|| {
                     EventStoreError::Store(
@@ -7185,6 +7678,83 @@ mod tests {
         Ok(())
     }
 
+    /// A process that has not read a log validates it before its exact
+    /// append takes the store's append lock. The validation reads the whole
+    /// log; under the lock, the appends of every other session of the store
+    /// would wait for it.
+    #[tokio::test]
+    async fn cold_exact_append_validates_the_log_before_it_takes_the_append_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let writer = FileEventStore::new(&root);
+        let history: Vec<_> = (0..2_048)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+
+        for form in ["one terminal", "a batch of terminals"] {
+            let session_id = SessionId::new();
+            writer.append(&session_id, &history).await?;
+
+            let store = FileEventStore::new(&root);
+            store.reset_decoded_rows();
+            // The append lock is held, as it is while another session
+            // appends.
+            let held = Arc::clone(&store.append_lock).lock_owned().await;
+            let appending = tokio::spawn({
+                let store = store.clone();
+                let session_id = session_id.clone();
+                async move {
+                    let interaction_id = new_interaction_id();
+                    let terminal = completed_interaction_envelope(interaction_id, 1, None, "first");
+                    if form == "one terminal" {
+                        store
+                            .append_interaction_terminal_exact(
+                                &session_id,
+                                interaction_id,
+                                &terminal,
+                            )
+                            .await
+                            .map(|_| ())
+                    } else {
+                        store
+                            .append_interaction_terminals_exact_batch(
+                                &session_id,
+                                0,
+                                &[(interaction_id, terminal)],
+                            )
+                            .await
+                            .map(|_| ())
+                    }
+                }
+            });
+            let validated = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while store.decoded_rows() < 2_048 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await;
+            assert!(
+                validated.is_ok(),
+                "{form}: the log is validated while the append lock is held elsewhere: \
+                 {} of 2048 rows read",
+                store.decoded_rows()
+            );
+            drop(held);
+            appending.await??;
+            assert!(
+                store.decoded_rows() < 2 * 2_048,
+                "{form}: under the lock the append uses the index it built: {} rows read",
+                store.decoded_rows()
+            );
+            assert_eq!(store.last_seq(&session_id).await?, 2_049);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn file_event_store_appends_and_reads_session_log()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -7437,6 +8007,556 @@ mod tests {
         Ok(())
     }
 
+    /// The sequences and the stored bytes of a page, to compare two reads.
+    fn page_rows(page: &[StoredEvent]) -> Result<Vec<(u64, String)>, serde_json::Error> {
+        page.iter()
+            .map(|row| Ok((row.seq, serde_json::to_string(row)?)))
+            .collect()
+    }
+
+    /// A process that has not read this log yet answers a page that reaches
+    /// the log's end from the end of the log: it decodes the page's rows and
+    /// the one before them, however long the log is, and it answers the same
+    /// page again at the same cost. A page that starts past the last row is
+    /// answered empty without a row being read.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_event_store_cold_tail_page_is_read_from_the_end_of_the_log()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let store = FileEventStore::new(&root);
+        let events: Vec<_> = (0..4_096)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        store.append(&session_id, &events).await?;
+
+        for (from_seq, page_len, expected_len) in [
+            (4_081_u64, 16_usize, 16_usize),
+            (4_096, 16, 1),
+            (4_090, 64, 7),
+            (4_097, 16, 0),
+        ] {
+            // What the process that wrote the log answers from its index.
+            let indexed = store
+                .read_from_bounded(&session_id, from_seq, page_len)
+                .await?;
+            assert_eq!(indexed.len(), expected_len);
+
+            let cold = FileEventStore::new(&root);
+            for read in ["the first read", "the second read"] {
+                cold.reset_decoded_rows();
+                let page = cold
+                    .read_from_bounded(&session_id, from_seq, page_len)
+                    .await?;
+                assert_eq!(
+                    page_rows(&page)?,
+                    page_rows(&indexed)?,
+                    "{read} of the page from {from_seq} answers the indexed read's rows"
+                );
+                assert!(
+                    cold.decoded_rows() <= expected_len + 1,
+                    "{read} of the cold tail page from {from_seq} decoded {} rows of 4096",
+                    cold.decoded_rows()
+                );
+            }
+        }
+
+        // A process that appends before it has read the log still answers
+        // the log's end from the end: its append moved the head and built
+        // no index.
+        let cold = FileEventStore::new(&root);
+        cold.append(
+            &session_id,
+            &[AgentEvent::TurnStarted {
+                turn_number: 4_096,
+                assistant_message_id: None,
+            }],
+        )
+        .await?;
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 4_082, 16).await?;
+        assert_eq!(page.first().map(|row| row.seq), Some(4_082));
+        assert_eq!(page.last().map(|row| row.seq), Some(4_097));
+        assert_eq!(page.len(), 16);
+        assert!(
+            cold.decoded_rows() <= 16 + 1,
+            "the tail page after this process's own append decoded {} rows of 4097",
+            cold.decoded_rows()
+        );
+        Ok(())
+    }
+
+    /// A log that has grown past its durable head is still answered from its
+    /// end: the rows after the head are read to move the head forward, then
+    /// the page's rows and the one before them.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_event_store_cold_tail_page_follows_a_log_longer_than_its_head()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let store = FileEventStore::new(&root);
+        let turns = |range: std::ops::Range<u32>| -> Vec<AgentEvent> {
+            range
+                .map(|turn_number| AgentEvent::TurnStarted {
+                    turn_number,
+                    assistant_message_id: None,
+                })
+                .collect()
+        };
+        store.append(&session_id, &turns(0..1_000)).await?;
+        let head_path = store.event_log_head_path(&session_id);
+        let head_of_a_thousand = std::fs::read(&head_path)?;
+        store.append(&session_id, &turns(1_000..1_005)).await?;
+        // The head an earlier append left, over the log five rows longer.
+        std::fs::write(&head_path, &head_of_a_thousand)?;
+        let indexed = store.read_from_bounded(&session_id, 990, 16).await?;
+        assert_eq!(indexed.last().map(|row| row.seq), Some(1_005));
+
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 990, 16).await?;
+        assert_eq!(page_rows(&page)?, page_rows(&indexed)?);
+        assert!(
+            cold.decoded_rows() <= 5 + 16 + 1,
+            "the rows after the head, the page and the row before it: {} of 1005",
+            cold.decoded_rows()
+        );
+        Ok(())
+    }
+
+    /// What the tail read leaves to the indexed read, which validates the
+    /// whole log: a page that ends before the log does, a head whose last
+    /// sequence its last row does not carry, a log that is not the file its
+    /// head describes, a log with no head, and a page whose rows are larger
+    /// than the tail read takes from the end of a log.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_event_store_tail_read_leaves_the_rest_to_the_validating_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let store = FileEventStore::new(&root);
+        let events: Vec<_> = (0..512)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        store.append(&session_id, &events).await?;
+        let tail = store.read_from_bounded(&session_id, 497, 16).await?;
+        assert_eq!(tail.last().map(|row| row.seq), Some(512));
+
+        // A page that ends before the log does.
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let middle = cold.read_from_bounded(&session_id, 400, 16).await?;
+        assert_eq!(middle.last().map(|row| row.seq), Some(415));
+        assert!(
+            cold.decoded_rows() >= 512,
+            "a page inside the log builds the validated index: {}",
+            cold.decoded_rows()
+        );
+
+        // A head that names a last sequence its last row does not carry.
+        let honest = store
+            .read_exact_event_log_head(&session_id)
+            .await?
+            .ok_or("the log has a current head")?;
+        let mut one_too_far = honest.clone();
+        one_too_far.through_log_seq += 1;
+        store.write_event_log_head(&session_id, one_too_far).await?;
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 498, 16).await?;
+        assert_eq!(page_rows(&page)?, page_rows(&tail[1..])?);
+        assert!(
+            cold.decoded_rows() >= 512,
+            "a head that disagrees with its last row leaves the read to the index: {}",
+            cold.decoded_rows()
+        );
+        store.write_event_log_head(&session_id, honest).await?;
+
+        // The same bytes in another file: not the file the head was written
+        // for.
+        let log = store.log_path(&session_id);
+        let copy = log.with_extension("copy");
+        std::fs::write(&copy, std::fs::read(&log)?)?;
+        std::fs::rename(&copy, &log)?;
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 497, 16).await?;
+        assert_eq!(page_rows(&page)?, page_rows(&tail)?);
+        assert!(
+            cold.decoded_rows() >= 512,
+            "a log changed behind its head is read in full: {}",
+            cold.decoded_rows()
+        );
+
+        // No head at all.
+        std::fs::remove_file(store.event_log_head_path(&session_id))?;
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 497, 16).await?;
+        assert_eq!(page_rows(&page)?, page_rows(&tail)?);
+        assert!(
+            cold.decoded_rows() >= 512,
+            "a log without a head is read in full: {}",
+            cold.decoded_rows()
+        );
+
+        // Sixteen rows of 400 KiB each: more than a tail read takes.
+        let large_session = SessionId::new();
+        let large: Vec<_> = (0..20)
+            .map(|_| AgentEvent::TextComplete {
+                content: "x".repeat(400 * 1024),
+                assistant_message_id: None,
+            })
+            .collect();
+        store.append(&large_session, &large).await?;
+        let indexed = store.read_from_bounded(&large_session, 5, 16).await?;
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&large_session, 5, 16).await?;
+        assert_eq!(page_rows(&page)?, page_rows(&indexed)?);
+        assert!(
+            cold.decoded_rows() >= 20 + 16,
+            "a page too large for the tail read builds the validated index: {}",
+            cold.decoded_rows()
+        );
+        Ok(())
+    }
+
+    /// The tail read does not hide a row damaged before the page, it meets
+    /// it later. A process that has not read the log answers the log's last
+    /// page from its end; its next exact append, which validates the whole
+    /// log, fails with the error the validating read reports and appends
+    /// nothing; and so does a read of a page inside the log.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_event_store_damage_before_the_tail_fails_the_next_exact_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let store = FileEventStore::new(&root);
+        let events: Vec<_> = (0..128)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        store.append(&session_id, &events).await?;
+
+        // The first row's schema version is changed in place, the length
+        // kept, and a writer that shares no index with this process appends
+        // one row. The durable head still covers the 128 rows it was written
+        // for and is held to them by its last row; the log is one row longer.
+        let path = store.log_path(&session_id);
+        let mut bytes = tokio::fs::read(&path).await?;
+        let needle = b"\"schema_version\":2";
+        let position = bytes
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .ok_or("the first row carries the current schema version")?;
+        bytes[position + needle.len() - 1] = b'3';
+        tokio::fs::write(&path, &bytes).await?;
+        let appended = StoredEvent {
+            seq: 129,
+            schema_version: EVENT_SCHEMA_VERSION,
+            timestamp: SystemTime::now(),
+            source: EventSourceIdentity::external("independent-test-writer"),
+            mob_id: None,
+            stream_seq: 129,
+            event: AgentEvent::TurnStarted {
+                turn_number: 129,
+                assistant_message_id: None,
+            },
+        };
+        let mut appended_bytes = serde_json::to_vec(&appended)?;
+        appended_bytes.push(b'\n');
+        let mut log = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await?;
+        log.write_all(&appended_bytes).await?;
+        log.flush().await?;
+        log.sync_all().await?;
+        drop(log);
+        let damaged_len = std::fs::metadata(&path)?.len();
+
+        // A process that has not read the log answers its last page.
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold
+            .read_from_bounded(&session_id, 114, 16)
+            .await
+            .map_err(|error| format!("the read of the last page met the damaged row: {error}"))?;
+        assert_eq!(
+            page.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            (114..=129).collect::<Vec<u64>>()
+        );
+        assert!(
+            cold.decoded_rows() <= 1 + 16 + 1,
+            "the row after the head, the page and the row before it: {} of 129",
+            cold.decoded_rows()
+        );
+
+        // Its next exact append validates the whole log, and is refused.
+        let interaction_id = new_interaction_id();
+        let terminal = completed_interaction_envelope(interaction_id, 1, None, "first");
+        let error = cold
+            .append_interaction_terminal_exact(&session_id, interaction_id, &terminal)
+            .await
+            .expect_err("an exact append validates the log it appends to");
+        assert!(
+            matches!(
+                error,
+                EventStoreError::SchemaVersionMismatch {
+                    expected: EVENT_SCHEMA_VERSION,
+                    found: 3,
+                }
+            ),
+            "the exact append reports the damaged row: {error}"
+        );
+        let error = cold
+            .append_interaction_terminals_exact_batch(&session_id, 0, &[(interaction_id, terminal)])
+            .await
+            .expect_err("an exact batch validates the log it appends to");
+        assert!(
+            matches!(
+                error,
+                EventStoreError::SchemaVersionMismatch {
+                    expected: EVENT_SCHEMA_VERSION,
+                    found: 3,
+                }
+            ),
+            "the exact batch reports the damaged row: {error}"
+        );
+        assert_eq!(
+            std::fs::metadata(&path)?.len(),
+            damaged_len,
+            "a refused exact append writes nothing"
+        );
+
+        // A page inside the log is read by the validating read.
+        let error = cold
+            .read_from_bounded(&session_id, 1, 16)
+            .await
+            .expect_err("a page inside the log is validated");
+        assert!(
+            matches!(
+                error,
+                EventStoreError::SchemaVersionMismatch {
+                    expected: EVENT_SCHEMA_VERSION,
+                    found: 3,
+                }
+            ),
+            "the read of a page inside the log reports the damaged row: {error}"
+        );
+
+        // The tail read keeps no record of a validation that failed: the
+        // last page is still answered from the end of the log.
+        let again = cold.read_from_bounded(&session_id, 114, 16).await?;
+        assert_eq!(page_rows(&again)?, page_rows(&page)?);
+        Ok(())
+    }
+
+    /// The tail read holds the rows it reads to a strictly falling sequence,
+    /// as the validating read holds every row of a log to a strictly rising
+    /// one. A log written again byte for byte, under a head written again
+    /// for it, still answers its last page from its end. With two
+    /// neighbouring rows of that page carrying each other's sequence, under
+    /// a head that is as current for the file, the page is not answered from
+    /// the end of the log: it is left to the validating read, which refuses
+    /// the log.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn file_event_store_tail_read_leaves_rows_out_of_sequence_to_the_validating_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let store = FileEventStore::new(&root);
+        let events: Vec<_> = (0..128)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        store.append(&session_id, &events).await?;
+        let head = store
+            .read_exact_event_log_head(&session_id)
+            .await?
+            .ok_or("the log has a current head")?;
+        let path = store.log_path(&session_id);
+        let mut bytes = tokio::fs::read(&path).await?;
+
+        // The log written again as it is. Its times change, so the head is
+        // written again for the file as it now stands: the same boundary and
+        // last row, the file's present identity and times.
+        tokio::fs::write(&path, &bytes).await?;
+        let mut current = head.clone();
+        current.covered_log_fingerprint =
+            FileEventStore::event_log_fingerprint_from_metadata(&std::fs::metadata(&path)?);
+        store.write_event_log_head(&session_id, current).await?;
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let page = cold.read_from_bounded(&session_id, 113, 16).await?;
+        assert_eq!(
+            page.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            (113..=128).collect::<Vec<u64>>()
+        );
+        assert!(
+            cold.decoded_rows() <= 16 + 1,
+            "the page and the row before it, from the end of the rewritten log: {} of 128",
+            cold.decoded_rows()
+        );
+
+        // Rows 120 and 121 take each other's sequence in place, lengths
+        // kept. A row begins with its sequence; its stream sequence, further
+        // on in the row, stays. The last row is untouched, so the head's
+        // last row still holds.
+        let row_start = |bytes: &[u8], needle: &[u8]| {
+            bytes
+                .windows(needle.len())
+                .position(|window| window == needle)
+        };
+        let earlier_row = b"{\"seq\":120,";
+        let later_row = b"{\"seq\":121,";
+        let earlier = row_start(&bytes, earlier_row).ok_or("row 120 begins with its sequence")?;
+        let later = row_start(&bytes, later_row).ok_or("row 121 begins with its sequence")?;
+        bytes[earlier + earlier_row.len() - 2] = b'1';
+        bytes[later + later_row.len() - 2] = b'0';
+        tokio::fs::write(&path, &bytes).await?;
+        let mut current = head;
+        current.covered_log_fingerprint =
+            FileEventStore::event_log_fingerprint_from_metadata(&std::fs::metadata(&path)?);
+        store.write_event_log_head(&session_id, current).await?;
+        assert!(
+            store
+                .read_exact_event_log_head(&session_id)
+                .await?
+                .is_some(),
+            "the head is current for the changed file"
+        );
+
+        // A process that has not read the log asks for its last page. On its
+        // way back from the end the tail read meets the higher sequence
+        // after the lower one and declines; the validating read refuses the
+        // log.
+        let cold = FileEventStore::new(&root);
+        let error = match cold.read_from_bounded(&session_id, 113, 16).await {
+            Ok(page) => {
+                return Err(format!(
+                    "the last page was answered from rows out of sequence: {:?}",
+                    page.iter().map(|row| row.seq).collect::<Vec<_>>()
+                )
+                .into());
+            }
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("is not strictly greater than"),
+            "the validating read refuses the log for its sequence: {error}"
+        );
+        Ok(())
+    }
+
+    /// The event projection writes the derived session files from the log
+    /// read back from the row it has just appended, with the unbounded read,
+    /// which a process that holds no index of the log answers by building
+    /// one. So the first event projected after a restart validates the
+    /// whole log, in the projection's own pass, and an exact append that
+    /// follows it reads the log no second time.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn the_first_projected_event_of_a_cold_process_validates_the_log()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("events");
+        let session_id = SessionId::new();
+        let history: Vec<_> = (0..2_048)
+            .map(|turn_number| AgentEvent::TurnStarted {
+                turn_number,
+                assistant_message_id: None,
+            })
+            .collect();
+        let writer = FileEventStore::new(&root);
+        writer.append(&session_id, &history).await?;
+        // The derived files hold every row of the log, as they do when the
+        // process that wrote them stops.
+        let projector = crate::projector::SessionProjector::new(temp.path().join("derived"));
+        let mut projected_through = 0;
+        for _ in 0..2_048 {
+            if projected_through >= 2_048 {
+                break;
+            }
+            projected_through = projector
+                .project(&writer, &session_id, projected_through + 1)
+                .await?;
+        }
+        assert_eq!(projected_through, 2_048);
+
+        // A new process reads the log's last rows, as a restore does for
+        // the stream tail: from the end of the log.
+        let cold = FileEventStore::new(&root);
+        cold.reset_decoded_rows();
+        let tail = cold.read_from_bounded(&session_id, 2_033, 16).await?;
+        assert_eq!(tail.len(), 16);
+        let read_for_tail = cold.decoded_rows();
+        assert!(
+            read_for_tail <= 17,
+            "the last page is read from the end of the log: {read_for_tail} rows read"
+        );
+
+        // The projection's pass for the first event after the restart. The
+        // append relies on the durable head.
+        cold.append(
+            &session_id,
+            &[AgentEvent::TurnStarted {
+                turn_number: 2_048,
+                assistant_message_id: None,
+            }],
+        )
+        .await?;
+        let read_for_append = cold.decoded_rows() - read_for_tail;
+        assert!(
+            read_for_append < 2_048,
+            "the append reads no log: {read_for_append} rows read"
+        );
+        // The read of the appended row validates the whole log, once.
+        let before_projection = cold.decoded_rows();
+        assert_eq!(projector.project(&cold, &session_id, 2_049).await?, 2_049);
+        let read_for_projection = cold.decoded_rows() - before_projection;
+        assert!(
+            (2_049..2 * 2_048).contains(&read_for_projection),
+            "the projection's read of the appended row validates the whole log once: \
+             {read_for_projection} rows read"
+        );
+
+        // An exact append after it uses the index that pass built.
+        let before_terminal = cold.decoded_rows();
+        let interaction_id = new_interaction_id();
+        let terminal = completed_interaction_envelope(interaction_id, 1, None, "first");
+        cold.append_interaction_terminal_exact(&session_id, interaction_id, &terminal)
+            .await?;
+        let read_for_terminal = cold.decoded_rows() - before_terminal;
+        assert!(
+            read_for_terminal < 2_048,
+            "the exact append reads the log no second time: {read_for_terminal} rows read"
+        );
+        assert_eq!(cold.last_seq(&session_id).await?, 2_050);
+        Ok(())
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     async fn file_event_store_index_tracks_clone_and_independent_append_growth()
@@ -7581,8 +8701,10 @@ mod tests {
             "an in-flight Arc remains valid after registry eviction"
         );
 
+        // The unbounded read needs the index; a bounded read of a log's last
+        // rows is answered from the log's end and would rebuild nothing.
         store.reset_decoded_rows();
-        let rebuilt = store.read_from_bounded(&retained_session, 1, 1).await?;
+        let rebuilt = store.read_from(&retained_session, 1).await?;
         assert_eq!(rebuilt.len(), 1);
         assert_eq!(rebuilt[0].seq, 1);
         assert_eq!(
@@ -8610,5 +9732,398 @@ mod tests {
             "a released sequence lock is free while a spawned process holds a copy of its descriptor"
         );
         drop(copy);
+    }
+
+    /// An object key the JSON layer reads as a value of its own when it is
+    /// the first key of its object.
+    const RESERVED_KEY: &str = "$serde_json::private::RawValue";
+
+    /// A number no reason for a declined row may quote.
+    const UNQUOTED_VALUE: &str = "4815162342";
+
+    /// Tool-call arguments from `text`, built by the argument type's own
+    /// constructor, which takes any JSON object.
+    fn tool_call_arguments(text: String) -> meerkat_core::event::ToolCallArguments {
+        let raw = serde_json::value::RawValue::from_string(text).expect("the text is JSON");
+        meerkat_core::event::ToolCallArguments::from_raw_json(&raw)
+            .expect("the argument type takes any JSON object")
+    }
+
+    fn tool_call(args: meerkat_core::event::ToolCallArguments) -> AgentEvent {
+        AgentEvent::ToolCallRequested {
+            id: "call-1".to_string(),
+            name: "read_file".to_string(),
+            args,
+        }
+    }
+
+    /// A tool call whose arguments hold `RESERVED_KEY` after an ordinary key;
+    /// written, the key is the first of its object. A session refuses such
+    /// arguments where they enter, so these rows build the event themselves:
+    /// the store's rule is about a row, however an event came to hold it.
+    fn tool_call_no_reader_reads_back() -> AgentEvent {
+        tool_call(tool_call_arguments(format!(
+            r#"{{"path":"notes.txt","{RESERVED_KEY}":{UNQUOTED_VALUE}}}"#
+        )))
+    }
+
+    fn text_complete(content: &str) -> AgentEvent {
+        AgentEvent::TextComplete {
+            content: content.to_string(),
+            assistant_message_id: None,
+        }
+    }
+
+    /// The bytes of a session's log and of its head; a file that is not
+    /// there is `None`.
+    fn log_and_head(
+        store: &FileEventStore,
+        session_id: &SessionId,
+    ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
+        (
+            std::fs::read(store.log_path(session_id)).ok(),
+            std::fs::read(store.event_log_head_path(session_id)).ok(),
+        )
+    }
+
+    /// A row that the store's own readers could not read back is declined
+    /// before anything is written: the append fails, the log and its head
+    /// are what they were, and the log goes on.
+    #[tokio::test]
+    async fn the_file_store_declines_a_row_its_readers_cannot_read_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = FileEventStore::new(temp.path().join("events"));
+        let session_id = SessionId::new();
+        store
+            .append(&session_id, &[text_complete("before")])
+            .await?;
+        let before = log_and_head(&store, &session_id);
+
+        let declined = store
+            .append(&session_id, &[tool_call_no_reader_reads_back()])
+            .await;
+
+        assert!(
+            matches!(declined, Err(EventStoreError::Serialization(_))),
+            "the store declines a row its readers cannot read back: {declined:?}"
+        );
+        let reason = declined.expect_err("the row is declined").to_string();
+        assert!(
+            !reason.contains(UNQUOTED_VALUE) && !reason.contains("notes.txt"),
+            "the reason quotes nothing of the row: {reason}"
+        );
+        assert_eq!(
+            log_and_head(&store, &session_id),
+            before,
+            "a declined row leaves the log and its head as they were"
+        );
+
+        assert_eq!(
+            store.append(&session_id, &[text_complete("after")]).await?,
+            2,
+            "the log goes on at the next sequence"
+        );
+        assert_eq!(store.read_from(&session_id, 1).await?.len(), 2);
+        assert_eq!(
+            store
+                .read_raw_from(&session_id, 1)
+                .await?
+                .map(|rows| rows.len()),
+            Some(2)
+        );
+        let started_on_this_log = FileEventStore::new(temp.path().join("events"));
+        assert_eq!(
+            started_on_this_log.read_from(&session_id, 1).await?.len(),
+            2,
+            "a store that starts on this log reads it whole"
+        );
+        Ok(())
+    }
+
+    /// One row the readers could not read back declines its whole batch:
+    /// none of the batch is written.
+    #[tokio::test]
+    async fn one_row_no_reader_reads_back_declines_its_whole_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = FileEventStore::new(temp.path().join("events"));
+        let session_id = SessionId::new();
+
+        let declined = store
+            .append(
+                &session_id,
+                &[
+                    text_complete("first"),
+                    tool_call_no_reader_reads_back(),
+                    text_complete("third"),
+                ],
+            )
+            .await;
+
+        assert!(
+            matches!(declined, Err(EventStoreError::Serialization(_))),
+            "the store declines the batch: {declined:?}"
+        );
+        assert_eq!(
+            log_and_head(&store, &session_id),
+            (None, None),
+            "nothing of a declined batch is written"
+        );
+        assert_eq!(store.last_seq(&session_id).await?, 0);
+        Ok(())
+    }
+
+    /// What decides is the read-back, not the key's presence: a row that
+    /// quotes the key in a text, holds it as a string value, or holds it
+    /// behind a key that is written before it, reads back and is recorded.
+    #[tokio::test]
+    async fn the_file_store_records_a_row_that_holds_the_key_where_it_reads_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = FileEventStore::new(temp.path().join("events"));
+        let session_id = SessionId::new();
+        let rows = [
+            text_complete(&format!("the key {RESERVED_KEY} in a sentence")),
+            tool_call(tool_call_arguments(format!(
+                r#"{{"note":"{RESERVED_KEY}"}}"#
+            ))),
+            tool_call(tool_call_arguments(format!(
+                r#"{{"!written-first":0,"{RESERVED_KEY}":5}}"#
+            ))),
+        ];
+
+        assert_eq!(store.append(&session_id, &rows).await?, 3);
+
+        assert_eq!(store.read_from(&session_id, 1).await?.len(), 3);
+        assert_eq!(
+            store
+                .read_raw_from(&session_id, 1)
+                .await?
+                .map(|rows| rows.len()),
+            Some(3)
+        );
+        let started_on_this_log = FileEventStore::new(temp.path().join("events"));
+        assert_eq!(
+            started_on_this_log.read_from(&session_id, 1).await?.len(),
+            3
+        );
+        Ok(())
+    }
+
+    /// Asked about an envelope, the store answers for the row it would write
+    /// and writes nothing: the first reader that could not read the row
+    /// back, in words that quote nothing of it, and `None` for a row it
+    /// records. A row one reader would take for another value is declined
+    /// by the reader that does not read it at all.
+    #[tokio::test]
+    async fn the_file_store_says_which_reader_cannot_read_a_row_back()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = FileEventStore::new(temp.path().join("events"));
+        let session_id = SessionId::new();
+        let envelope =
+            |event: AgentEvent| EventEnvelope::new_session(session_id.clone(), 7, None, event);
+
+        let unreadable = store
+            .unreadable_row(&session_id, &envelope(tool_call_no_reader_reads_back()))
+            .expect("the store declines the row");
+        assert_eq!(unreadable.reader(), EventRowReader::Typed);
+        assert_eq!(
+            unreadable.to_string(),
+            format!(
+                "the typed reader cannot read the row back: data error at column {}",
+                unreadable.column()
+            ),
+            "the reason names the reader, the kind of failure and the column, and no more"
+        );
+
+        // The key alone in its object, over a text that is JSON: the typed
+        // reader takes the object for that JSON, which is not what was
+        // written, and the raw reader does not read it.
+        let mut alone = serde_json::Map::new();
+        alone.insert(
+            RESERVED_KEY.to_string(),
+            serde_json::Value::String(r#"{"path":"other.txt"}"#.to_string()),
+        );
+        let taken_for_another_value = tool_call(
+            meerkat_core::event::ToolCallArguments::from_value(serde_json::Value::Object(alone))?,
+        );
+        let unreadable = store
+            .unreadable_row(&session_id, &envelope(taken_for_another_value.clone()))
+            .expect("the store declines the row");
+        assert_eq!(unreadable.reader(), EventRowReader::Raw);
+        let reason = unreadable.to_string();
+        assert!(
+            !reason.contains("other.txt") && !reason.contains(RESERVED_KEY),
+            "the reason quotes nothing of the row: {reason}"
+        );
+        let declined = store.append(&session_id, &[taken_for_another_value]).await;
+        assert!(
+            matches!(declined, Err(EventStoreError::Serialization(_))),
+            "the store declines the row: {declined:?}"
+        );
+
+        for recorded in [
+            text_complete("plain"),
+            text_complete(&format!("the key {RESERVED_KEY} in a sentence")),
+            tool_call(tool_call_arguments(format!(
+                r#"{{"!written-first":0,"{RESERVED_KEY}":5}}"#
+            ))),
+        ] {
+            assert_eq!(
+                store.unreadable_row(&session_id, &envelope(recorded)),
+                None,
+                "a row the readers read back is not declined"
+            );
+        }
+
+        assert_eq!(
+            log_and_head(&store, &session_id),
+            (None, None),
+            "asking writes nothing, and neither does a declined append"
+        );
+        Ok(())
+    }
+
+    /// A rewrite receipt holds texts and no object whose keys a writer
+    /// chose. One whose texts quote the key is recorded, read back and
+    /// replayed as any other.
+    #[tokio::test]
+    async fn the_file_store_records_a_rewrite_receipt_whose_texts_quote_the_key()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = FileEventStore::new(temp.path().join("events"));
+        let session_id = SessionId::new();
+        let record = transcript_rewrite_record(1, "A", "B", None, RESERVED_KEY);
+        let receipt = transcript_rewrite_receipt(
+            TranscriptRewritePrefixAccumulator::empty(),
+            std::slice::from_ref(&record.commit),
+        );
+        let terminal_text = format!("the key {RESERVED_KEY} in a sentence");
+
+        let appended = store
+            .append_transcript_rewrite_receipt_exact(&session_id, &receipt, Some(&terminal_text))
+            .await?;
+        assert!(matches!(
+            appended,
+            ExactTranscriptRewriteReceiptAppend::Inserted(_)
+        ));
+
+        assert_eq!(store.read_from(&session_id, 1).await?.len(), 1);
+        assert_eq!(
+            store
+                .read_raw_from(&session_id, 1)
+                .await?
+                .map(|rows| rows.len()),
+            Some(1)
+        );
+        let started_on_this_log = FileEventStore::new(temp.path().join("events"));
+        assert_eq!(
+            started_on_this_log.read_from(&session_id, 1).await?.len(),
+            1
+        );
+        assert!(matches!(
+            started_on_this_log
+                .append_transcript_rewrite_receipt_exact(
+                    &session_id,
+                    &receipt,
+                    Some(&terminal_text)
+                )
+                .await?,
+            ExactTranscriptRewriteReceiptAppend::Replayed(_)
+        ));
+        Ok(())
+    }
+
+    /// The exact append of an interaction terminal, which a terminal's
+    /// publisher calls, declines no row: such a terminal is refused where
+    /// its value enters, not at the store. A stream's copy of the terminal
+    /// is declined like any row the generic append is handed, whether or
+    /// not a publication wrote the terminal, with the store's own refusal
+    /// and before the stored row is read.
+    #[tokio::test]
+    async fn the_exact_append_of_a_terminal_declines_no_row_and_its_copy_is_declined()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let store = FileEventStore::new(temp.path().join("events"));
+        let session_id = SessionId::new();
+        let interaction_id = new_interaction_id();
+        let mut output = serde_json::Map::new();
+        output.insert("path".to_string(), serde_json::json!("notes.txt"));
+        output.insert(
+            RESERVED_KEY.to_string(),
+            serde_json::Value::from(UNQUOTED_VALUE.parse::<u64>()?),
+        );
+        let terminal = EventEnvelope::new_with_source(
+            EventSourceIdentity::interaction(interaction_id),
+            7,
+            None,
+            AgentEvent::InteractionComplete {
+                interaction_id,
+                result: "done".to_string(),
+                structured_output: Some(serde_json::Value::Object(output)),
+            },
+        );
+        let answer = store
+            .unreadable_row(&session_id, &terminal)
+            .expect("the store declines a stream's copy of the terminal");
+        assert_eq!(answer.reader(), EventRowReader::Typed);
+        assert_eq!(
+            store.unreadable_row(&session_id, &terminal),
+            Some(answer.clone()),
+            "the answer depends on the envelope alone"
+        );
+        let own_refusal = |declined: &EventStoreError| {
+            matches!(
+                declined,
+                EventStoreError::Serialization(reason) if *reason == answer.to_string()
+            )
+        };
+
+        let declined = store
+            .append_envelopes(&session_id, std::slice::from_ref(&terminal))
+            .await
+            .expect_err("a copy of a terminal no publication wrote is declined");
+        assert!(
+            own_refusal(&declined),
+            "the store's own refusal, which quotes nothing of the row: {declined:?}"
+        );
+        assert_eq!(log_and_head(&store, &session_id), (None, None));
+
+        let published = store
+            .append_interaction_terminal_exact(&session_id, interaction_id, &terminal)
+            .await?;
+        assert!(
+            matches!(published, ExactInteractionAppend::Inserted(_)),
+            "the exact append writes the terminal as before"
+        );
+        let after_publication = log_and_head(&store, &session_id);
+
+        let declined = store
+            .append_envelopes(&session_id, std::slice::from_ref(&terminal))
+            .await
+            .expect_err("a copy of a published terminal is declined");
+        assert!(
+            own_refusal(&declined),
+            "the store's own refusal, made before the stored row is read: {declined:?}"
+        );
+
+        // The limit of the exact append itself, as it was: it looks for the
+        // stored terminal and fails at a row no reader reads back.
+        let exact_again = store
+            .append_interaction_terminal_exact(&session_id, interaction_id, &terminal)
+            .await
+            .map(|_| ());
+        assert!(
+            matches!(exact_again, Err(EventStoreError::Serialization(_))),
+            "the exact append fails at the stored row"
+        );
+        assert_eq!(
+            log_and_head(&store, &session_id),
+            after_publication,
+            "neither a declined copy nor the failed exact append writes anything"
+        );
+        Ok(())
     }
 }

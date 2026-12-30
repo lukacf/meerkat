@@ -155,6 +155,20 @@ describe("MetaBuilder chainable methods", () => {
     );
   });
 
+  it("sessionIdentityConfigRoot() sets sessionIdentityConfigRoot and returns this", () => {
+    const builder = Meta.builder();
+    const result = builder.sessionIdentityConfigRoot("/srv/meta/volume");
+    assert.equal(result, builder);
+    assert.equal(builder._config.sessionIdentityConfigRoot, "/srv/meta/volume");
+  });
+
+  it("sessionIdentityConfigRoot() rejects an empty path", () => {
+    assert.throws(
+      () => Meta.builder().sessionIdentityConfigRoot("  "),
+      /sessionIdentityConfigRoot path must not be empty/,
+    );
+  });
+
   it("nativeRealm() sets nativeRealm and returns this", () => {
     const builder = Meta.builder();
     const realm = {
@@ -306,6 +320,36 @@ describe("MetaBuilder chainable methods", () => {
     assert.equal(builder._config.consoleReadOnly, true);
   });
 
+  it("consoleAllowedOrigins() keeps the host's strings as given, in a copy of its own, and returns this", () => {
+    const builder = Meta.builder();
+    assert.equal(builder._config.consoleAllowedOrigins, null);
+    // The gateway is the one parser: nothing is rewritten here.
+    const origins = ["https://console.example.test", "HTTPS://Other.example.test:443"];
+    const result = builder.consoleAllowedOrigins(origins);
+    assert.equal(result, builder);
+    assert.deepEqual(builder._config.consoleAllowedOrigins, origins);
+    origins.push("https://later.example.test");
+    assert.deepEqual(builder._config.consoleAllowedOrigins, [
+      "https://console.example.test",
+      "HTTPS://Other.example.test:443",
+    ]);
+  });
+
+  it("consoleAllowedOrigins() refuses one string for the list and an entry that is no origin string", () => {
+    const builder = Meta.builder();
+    assert.throws(
+      () => builder.consoleAllowedOrigins("https://console.example.test" as unknown as string[]),
+      /a list of origin strings/,
+    );
+    for (const entry of ["", null, 443, ["https://console.example.test"]]) {
+      assert.throws(
+        () => builder.consoleAllowedOrigins(["https://console.example.test", entry as unknown as string]),
+        /non-empty origin strings/,
+      );
+    }
+    assert.equal(builder._config.consoleAllowedOrigins, null);
+  });
+
   it("consoleListNestedMobs() sets consoleListNestedMobs and returns this", () => {
     const builder = Meta.builder();
     const result = builder.consoleListNestedMobs(false);
@@ -313,6 +357,41 @@ describe("MetaBuilder chainable methods", () => {
     assert.equal(builder._config.consoleListNestedMobs, false);
     builder.consoleListNestedMobs(true);
     assert.equal(builder._config.consoleListNestedMobs, true);
+  });
+
+  it("consoleLog() sets the retention and returns this", () => {
+    const builder = Meta.builder();
+    assert.equal(builder._config.consoleLogRetentionMs, null);
+    const thirtyDaysMs = 30 * 24 * 60 * 60 * 1_000;
+    const result = builder.consoleLog({ retentionMs: thirtyDaysMs });
+    assert.equal(result, builder);
+    assert.equal(builder._config.consoleLogRetentionMs, thirtyDaysMs);
+    builder.consoleLog({ retentionMs: 3_600_000 });
+    assert.equal(builder._config.consoleLogRetentionMs, 3_600_000);
+  });
+
+  it("consoleLog() refuses a retention below one hour", () => {
+    for (const retentionMs of [0, 1, 3_599_999, -3_600_000]) {
+      assert.throws(
+        () => Meta.builder().consoleLog({ retentionMs }),
+        /at least 3600000/,
+        String(retentionMs),
+      );
+    }
+  });
+
+  it("consoleLog() refuses a retention that is no whole number", () => {
+    for (const retentionMs of ["30d", 3_600_000.5, null, undefined, true, Number.NaN]) {
+      assert.throws(
+        () => Meta.builder().consoleLog({ retentionMs: retentionMs as number }),
+        /whole number of milliseconds/,
+        String(retentionMs),
+      );
+    }
+    assert.throws(
+      () => Meta.builder().consoleLog(undefined as unknown as { retentionMs: number }),
+      /whole number of milliseconds/,
+    );
   });
 
   it("consoleFetchTimeoutMs() sets consoleFetchTimeoutMs and returns this", () => {
@@ -507,6 +586,7 @@ describe("MetaBuilder default config", () => {
     assert.equal(cfg.consoleConfigPath, null);
     assert.equal(cfg.meerkatConfigPath, null);
     assert.equal(cfg.providerCredentialsRoot, null);
+    assert.equal(cfg.sessionIdentityConfigRoot, null);
     assert.equal(cfg.nativeRealm, null);
     assert.equal(cfg.memberAuthBinding, null);
     assert.equal(cfg.httpListen, null);
@@ -515,6 +595,7 @@ describe("MetaBuilder default config", () => {
     assert.equal(cfg.consoleRequireAppAuth, null);
     assert.equal(cfg.consoleReadOnly, null);
     assert.equal(cfg.consoleListNestedMobs, null);
+    assert.equal(cfg.consoleMcp, null);
     assert.equal(cfg.consoleFetchTimeoutMs, null);
     assert.equal(cfg.demoLlm, false);
     assert.equal(cfg.memberCommsAddress, null);

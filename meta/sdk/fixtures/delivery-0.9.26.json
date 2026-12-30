@@ -1,0 +1,84 @@
+{
+  "deliveries": [
+    {
+      "attempts": [
+        {
+          "attempt": 1,
+          "backoff_ms": 0,
+          "status": "sent"
+        }
+      ],
+      "delivery_id": "delivery-000000",
+      "final_attempt_ms": 1797503677005,
+      "first_attempt_ms": 1797503677005,
+      "idempotency_key": null,
+      "payload": {
+        "fixture": {
+          "status": "failed"
+        }
+      },
+      "recipient": "fixture",
+      "route_id": "route-000000",
+      "sink": "test",
+      "sink_adapter": null,
+      "status": "sent",
+      "target_module": "delivery"
+    },
+    {
+      "attempts": [
+        {
+          "attempt": 1,
+          "backoff_ms": 0,
+          "status": "sent"
+        }
+      ],
+      "delivery_id": "delivery-000001",
+      "final_attempt_ms": 1797503678005,
+      "first_attempt_ms": 1797503678005,
+      "idempotency_key": null,
+      "payload": {
+        "fixture": null
+      },
+      "recipient": "fixture",
+      "route_id": "route-000001",
+      "sink": "test",
+      "sink_adapter": null,
+      "status": "sent",
+      "target_module": "delivery"
+    },
+    {
+      "attempts": [
+        {
+          "attempt": 1,
+          "backoff_ms": 250,
+          "status": "transient_failure"
+        },
+        {
+          "attempt": 2,
+          "backoff_ms": 250,
+          "status": "transient_failure"
+        },
+        {
+          "attempt": 3,
+          "backoff_ms": 0,
+          "status": "sent"
+        }
+      ],
+      "delivery_id": "delivery-000002",
+      "final_attempt_ms": 1797503679505,
+      "first_attempt_ms": 1797503679005,
+      "idempotency_key": null,
+      "payload": {
+        "fixture": {
+          "status": "failed"
+        }
+      },
+      "recipient": "fixture",
+      "route_id": "route-000002",
+      "sink": "test",
+      "sink_adapter": null,
+      "status": "sent",
+      "target_module": "delivery"
+    }
+  ]
+}

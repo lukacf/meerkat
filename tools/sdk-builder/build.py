@@ -101,17 +101,17 @@ def build_runtime(features: list[str], root: Path) -> Path:
 
 
 def emit_schemas(root: Path) -> None:
-    """Run the schema emitter."""
-    cmd = [
-        "cargo", "run", "-p", "meerkat-contracts",
-        "--features", "schema",
-        "--bin", "emit-schemas",
-    ]
-    print(f"Emitting schemas: {' '.join(cmd)}")
-    result = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
-    if result.returncode != 0:
-        print(f"Schema emission failed:\n{result.stderr}", file=sys.stderr)
-        sys.exit(1)
+    """Run the host schema emitters."""
+    cargo = str(root / "scripts" / "repo-cargo")
+    for command in (
+        [cargo, "run", "-p", "meerkat-contracts", "--features", "schema", "--bin", "emit-schemas"],
+        [cargo, "run", "-p", "meerkat-files", "--example", "emit-file-schemas"],
+    ):
+        print(f"Emitting schemas: {' '.join(command)}")
+        result = subprocess.run(command, cwd=root, capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f"Schema emission failed:\n{result.stderr}", file=sys.stderr)
+            sys.exit(1)
 
 
 def run_codegen(root: Path) -> None:

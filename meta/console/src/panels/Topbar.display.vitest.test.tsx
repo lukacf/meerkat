@@ -104,6 +104,49 @@ describe("Topbar (B15) and its Display popover", () => {
     expect(view.getByTestId("theme-toggle").getAttribute("aria-label")).toBe("Switch to light mode");
   });
 
+  it("reveals the full team, status and host when the bar has to truncate", () => {
+    const view = render(<Topbar {...base} mobStatus="unknown" brandLabel="Operations console" />);
+    const trigger = view.getByRole("button", { name: /Team details, Operations team/ });
+    fireEvent.click(trigger);
+    const dialog = view.getByRole("dialog", { name: "Team details" });
+    expect(dialog).toHaveFocus();
+    expect(Array.from(dialog.querySelectorAll("dd"), node => node.textContent)).toEqual([
+      "Operations team", "not observed", "staging", "Operations console",
+    ]);
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(trigger).toHaveFocus();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("focuses a read-only identity popover and returns to its trigger on Escape", () => {
+    const view = render(<Topbar {...base} identity={{ kind: "anonymous", label: "Guest", detail: "No sign-in" }} />);
+    const trigger = view.getByRole("button", { name: "Guest, No sign-in" });
+    fireEvent.click(trigger);
+    const details = view.getByTestId("identity-popover");
+    expect(document.activeElement).toBe(details);
+    fireEvent.keyDown(details, { key: "Escape" });
+    expect(view.queryByTestId("identity-popover")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("warns about unsent work before sign-out and submits only once while local drafts clear", () => {
+    const onSignOut = vi.fn(() => new Promise<void>(() => {}));
+    const identity = {
+      kind: "person", label: "Pat", detail: "Signed in", onSignOut,
+      signOut: { href: "/logout", method: "post" as const },
+    };
+    const view = render(<Topbar {...base} identity={identity} />);
+    fireEvent.click(view.getByRole("button", { name: "Pat, Signed in" }));
+    expect(view.getByTestId("identity-popover")).toHaveFocus();
+    const action = view.getByRole("button", { name: "Sign out" });
+    expect(action).toHaveAccessibleDescription(/clears your queued messages and drafts/);
+    const form = action.closest("form")!;
+    expect(fireEvent.submit(form)).toBe(false);
+    expect(view.getByRole("button", { name: "Signing out…" })).toBeDisabled();
+    expect(fireEvent.submit(form)).toBe(false);
+    expect(onSignOut).toHaveBeenCalledTimes(1);
+  });
+
   it("opens Display with Theme, Style, Density and Motion, applies a choice at once and resets", () => {
     const onChooseDisplay = vi.fn();
     const onResetDisplay = vi.fn();

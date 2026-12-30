@@ -113,6 +113,7 @@ echo "  Updated ContractVersion::CURRENT to $VERSION"
 # 3. Regenerate schemas + SDK types
 echo "==> Emitting schemas..."
 "$CARGO" run -p meerkat-contracts --features schema --bin emit-schemas
+"$CARGO" run -p meerkat-files --example emit-file-schemas
 
 echo "==> Running SDK codegen..."
 "$PYTHON" "$ROOT/tools/sdk-codegen/generate.py"

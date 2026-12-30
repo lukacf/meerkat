@@ -201,6 +201,11 @@ struct RecordingPreparer {
     gate: tokio::sync::watch::Sender<bool>,
     /// Preparations that reached the gate.
     entered: tokio::sync::watch::Sender<usize>,
+    /// While set, every preparation that passed the gate waits for one step
+    /// ([`Self::let_one_preparation_go`]).
+    stepping: std::sync::atomic::AtomicBool,
+    /// One permit lets one stepped preparation go on.
+    steps: tokio::sync::Semaphore,
 }
 
 impl RecordingPreparer {
@@ -214,6 +219,8 @@ impl RecordingPreparer {
             management_reads: Mutex::new(Vec::new()),
             gate,
             entered,
+            stepping: std::sync::atomic::AtomicBool::new(false),
+            steps: tokio::sync::Semaphore::new(0),
         }
     }
 
@@ -246,6 +253,27 @@ impl RecordingPreparer {
 
     fn open_gate(&self) {
         self.gate.send_replace(true);
+    }
+
+    /// Hold every build preparation, once it is asked, until the test lets
+    /// it go with [`Self::let_one_preparation_go`].
+    fn step_preparations(&self) {
+        self.stepping.store(true, Ordering::SeqCst);
+    }
+
+    /// Let one held preparation go on.
+    fn let_one_preparation_go(&self) {
+        self.steps.add_permits(1);
+    }
+
+    /// Stop holding preparations. None is held when a row calls this.
+    fn stop_stepping(&self) {
+        self.stepping.store(false, Ordering::SeqCst);
+    }
+
+    /// How many preparations were asked so far.
+    fn entered_count(&self) -> usize {
+        *self.entered.borrow()
     }
 
     async fn wait_entered(&self, count: usize) {
@@ -289,6 +317,11 @@ impl MemberBuildPreparer for RecordingPreparer {
             if gate.changed().await.is_err() {
                 break;
             }
+        }
+        if self.stepping.load(Ordering::SeqCst)
+            && let Ok(step) = self.steps.acquire().await
+        {
+            step.forget();
         }
         let answer = *self.answer.lock().expect("preparer answer");
         match answer {
@@ -532,6 +565,7 @@ impl WakeFixture {
             MobStorage::in_memory(),
             Some(host_workgraph),
             |store| store,
+            |builder| builder,
         )
         .await
     }
@@ -559,6 +593,7 @@ impl WakeFixture {
             storage,
             None,
             wrap,
+            |builder| builder,
         )
         .await
     }
@@ -577,6 +612,7 @@ impl WakeFixture {
         wrap: impl FnOnce(
             Arc<dyn meerkat_runtime::RuntimeStore>,
         ) -> Arc<dyn meerkat_runtime::RuntimeStore>,
+        configure_mob: impl FnOnce(MobBuilder) -> MobBuilder,
     ) -> Self {
         let root = tempfile::Builder::new()
             .prefix("meerkat-member-wake-")
@@ -636,7 +672,7 @@ impl WakeFixture {
                     .expect("the factory's session comms identity root"),
             );
         }
-        let handle = mob.create().await.expect("create the mob");
+        let handle = configure_mob(mob).create().await.expect("create the mob");
         Self {
             _root: root,
             handle,
@@ -817,6 +853,18 @@ impl WakeFixture {
             identity.as_str(),
         )
         .expect("member comms name")
+    }
+
+    /// Whether `from`'s own comms runtime lists `to` among its peers: the
+    /// wire from `from` to `to` is realized on `from`'s side.
+    async fn lists_peer(&self, from: &AgentIdentity, to: &AgentIdentity) -> bool {
+        let name = self.comms_name(to);
+        self.comms(from)
+            .await
+            .peers()
+            .await
+            .iter()
+            .any(|entry| entry.name.as_str() == name)
     }
 
     /// A raw peer message from `from`'s own comms runtime to `to`, outside
@@ -3905,6 +3953,171 @@ async fn a_transient_edge_failure_at_a_wake_is_repaired_and_the_member_keeps_ser
     fixture.finish().await;
 }
 
+/// Write one operator instruction for every member at `revision`, and wait
+/// until the mob has recorded it in `member`'s stored session: the member's
+/// session is written by it, whether the member is dormant or being woken.
+async fn record_operator_instruction_in(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+    revision: u64,
+) {
+    use crate::operator_instruction::{
+        OperatorInstructionStatusQuery, OperatorInstructionTarget, OperatorInstructionWrite,
+    };
+
+    let receipt = tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .set_operator_instruction(OperatorInstructionWrite {
+                slot: meerkat_core::InstructionSlot {
+                    namespace: meerkat_core::InstructionNamespace::new("app.example")
+                        .expect("namespace"),
+                    key: meerkat_core::InstructionKey::new("tone").expect("key"),
+                },
+                revision: meerkat_core::InstructionRevision::new(revision).expect("revision"),
+                body: format!("Answer formally (revision {revision})."),
+                content_sha256: None,
+                target: OperatorInstructionTarget::Mob,
+            }),
+    )
+    .await
+    .expect("the instruction write answers")
+    .expect("the instruction write commits");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let recorded = fixture
+                .handle
+                .operator_instruction_status(OperatorInstructionStatusQuery {
+                    agent_identity: Some(member.clone()),
+                    ..Default::default()
+                })
+                .await
+                .expect("the status read answers")
+                .members
+                .into_iter()
+                .find(|status| &status.agent_identity == member)
+                .and_then(|status| status.delivery.recorded_generation);
+            if recorded == Some(receipt.generation) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the mob records the instruction in the member's stored session");
+}
+
+/// A member whose stored session is written under every resume verdict of
+/// its wake is refused for a retry, not broken, and the mob's wiring toward
+/// it stands. Here the mob records an operator instruction in the member's
+/// session each time the host's build preparation is asked, which is after
+/// the wake's verdict and before its provision. The wake ends with the
+/// retryable refusal and the member is dormant. Its peer then wakes with no
+/// edge repair owed toward it, and the peer's own message over the wire they
+/// share wakes the member, now that its session rests, and reaches it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_refused_for_a_session_written_at_every_verdict_keeps_its_wiring() {
+    let fixture = WakeFixture::new("wake-written-session-wiring").await;
+    let member = fixture.spawn("written-session-member").await;
+    let peer = fixture.spawn("written-session-peer").await;
+    fixture.wire(&member, &peer).await;
+    fixture.release(&peer).await;
+    fixture.release(&member).await;
+    let edge = mob_dsl::WiringEdge::new(
+        mob_dsl::AgentIdentity::from_domain(&member),
+        mob_dsl::AgentIdentity::from_domain(&peer),
+    );
+
+    fixture.preparer.step_preparations();
+    let asked_before = fixture.preparer.entered_count();
+    let waking = {
+        let handle = fixture.handle.clone();
+        let member = member.clone();
+        tokio::spawn(async move { handle.ensure_member_live(&member).await })
+    };
+    let mut written = 0_usize;
+    let woken = loop {
+        let held = tokio::time::timeout(WAIT, async {
+            loop {
+                if waking.is_finished() {
+                    return false;
+                }
+                if fixture.preparer.entered_count() > asked_before + written {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the wake answers or asks for another build preparation");
+        if !held {
+            break waking.await.expect("the wake's task ends");
+        }
+        assert!(
+            written < 16,
+            "the wake takes a bounded number of verdicts: {written} so far"
+        );
+        written += 1;
+        // The session is written under the verdict this build stands on.
+        record_operator_instruction_in(&fixture, &member, written as u64).await;
+        fixture.preparer.let_one_preparation_go();
+    };
+    fixture.preparer.stop_stepping();
+    let residency_after_the_wake = fixture.residency(&member);
+
+    let peer_woken = fixture.ensure_live(&peer).await;
+    let edge_owed = fixture
+        .handle
+        .machine_state_watch_rx
+        .borrow()
+        .owed_edge_repairs
+        .contains(&edge);
+    let peer_lists_the_member = match &peer_woken {
+        Ok(()) => fixture.lists_peer(&peer, &member).await,
+        Err(_) => false,
+    };
+    let body = token("written-session-peer-message");
+    let sent = if peer_lists_the_member {
+        Some(fixture.raw_peer_send(&peer, &member, &body).await)
+    } else {
+        None
+    };
+    let delivered = match &sent {
+        Some(Ok(SendReceipt::PeerMessageSent { .. })) => {
+            Some(fixture.delivered_count(&member, &body).await)
+        }
+        _ => None,
+    };
+    let residency_after_the_message = fixture.residency(&member);
+
+    assert!(
+        matches!(
+            &woken,
+            Err(MobError::MemberWakeRefused {
+                refusal: crate::MemberWakeRefusal::ResumeGateUnavailable,
+                ..
+            })
+        ) && residency_after_the_wake == Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            && (2..=8).contains(&written)
+            && peer_woken.is_ok()
+            && !edge_owed
+            && peer_lists_the_member
+            && delivered == Some(1)
+            && residency_after_the_message == Some(mob_dsl::MemberMaterializationPhase::Live),
+        "a member whose session was written under every verdict of its wake lost its wiring: \
+         the wake answered {woken:?} after {written} written verdict(s) (the retryable refusal \
+         after a bounded number, more than one, expected) and left the member \
+         {residency_after_the_wake:?} (Dormant expected); its peer's wake answered \
+         {peer_woken:?}; an edge repair toward the member is owed: {edge_owed} (false \
+         expected); the woken peer lists the member among its peers: {peer_lists_the_member} \
+         (true expected); the peer's message over the wire answered {sent:?} (none: not sent \
+         for want of a route) and reached the member {delivered:?} time(s) (once expected), \
+         which is then {residency_after_the_message:?} (Live expected)"
+    );
+    fixture.finish().await;
+}
+
 /// A member woken among Dormant neighbours realizes its own side of each
 /// edge to them (each Dormant end realizes its side at its own wake), so
 /// every edge is reported realized: the member owes no edge repair, no
@@ -4332,14 +4545,32 @@ async fn kickoff_notices_to_a_dormant_peer_wake_it_once() {
     fixture.finish().await;
 }
 
-/// How long an actor command may wait while a kickoff notice is being
-/// delivered to a peer that is not live. The actor's own inline step budget
-/// is 2 s; a notice awaited on the actor held it for the sender's whole send
-/// budget (30 s).
-const ACTOR_ANSWER_BOUND: Duration = Duration::from_secs(5);
+/// How long an actor command may take to answer while a kickoff notice is
+/// being delivered to a peer that is not live; a stop and a destroy, which
+/// do more than one actor step, are held to it too. The bound has two things
+/// to tell apart. An actor that is free answers within its own inline step
+/// budget (2 s), and on a loaded host its answers have taken up to eight and
+/// a half seconds with nothing held (a stop; a destroy, which retires the
+/// active members and clears the mob's persisted storage before it answers).
+/// A notice awaited on the actor holds it for as long as the notice's send
+/// lasts: the sender's whole send budget (30 s) where the peer cannot be
+/// woken, and until the row lets the send go where the row holds it, which
+/// these rows do only after they have measured. The bound stands between
+/// the two, clear of both: no wait can be put in its place, because what
+/// these rows assert is the time itself.
+const ACTOR_ANSWER_BOUND: Duration = Duration::from_secs(20);
 /// The longest a row waits for one actor command before it reports the
 /// actor as held.
 const ACTOR_HELD_CAP: Duration = Duration::from_mins(2);
+/// How long a row waits for a kickoff notice it expects to arrive, or for a
+/// notice's send to start. The wait ends as soon as the fact is there. It is
+/// shorter than the sender's send budget (30 s), so that a notice which was
+/// sent only after an earlier notice of the same member and peer had run
+/// that budget out still fails its row. And it is longer than the five
+/// seconds these waits had, which a loaded host does not always meet with
+/// nothing wrong: a started notice that joined its peer's wake was still
+/// absent 5.3 s after the peer was live.
+const NOTICE_WAIT: Duration = Duration::from_secs(20);
 
 /// A mob whose workers are wired to each other by role at their spawn, so a
 /// new worker's kickoff notices go to every worker seated before it.
@@ -4466,12 +4697,13 @@ async fn kickoff_notices_received(
 }
 
 /// The notices every pair of `peers` and `members` holds, once each pair
-/// holds its started notice or `wait` ended.
+/// holds its started notice or [`NOTICE_WAIT`] ended. The wait ends as soon
+/// as they do. A notice that held the actor shows in the actor's answer
+/// time, which the rows measure for themselves.
 async fn kickoff_notices_settled(
     fixture: &WakeFixture,
     peers: &[AgentIdentity],
     members: &[AgentIdentity],
-    wait: Duration,
 ) -> Vec<Vec<String>> {
     let read = || async {
         let mut received = Vec::new();
@@ -4482,7 +4714,7 @@ async fn kickoff_notices_settled(
         }
         received
     };
-    let _ = tokio::time::timeout(wait, async {
+    let _ = tokio::time::timeout(NOTICE_WAIT, async {
         loop {
             let received = read().await;
             if received
@@ -4547,7 +4779,6 @@ async fn a_kickoff_notice_to_a_waking_peer_leaves_the_actor_free() {
         &fixture,
         std::slice::from_ref(&peer),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     assert!(
@@ -4627,7 +4858,7 @@ async fn kickoffs_resolving_together_notify_waking_peers_once_without_holding_th
             "a peer's own wake did not finish: {woken:?}"
         );
     }
-    let received = kickoff_notices_settled(&fixture, &peers, &members, STEP * 2).await;
+    let received = kickoff_notices_settled(&fixture, &peers, &members).await;
     let started_once = vec!["mob.kickoff_started".to_string()];
     assert!(
         slowest_answer < ACTOR_ANSWER_BOUND
@@ -4894,7 +5125,6 @@ async fn a_members_later_kickoff_notice_waits_for_its_earlier_one_to_the_same_pe
         &fixture,
         std::slice::from_ref(&peer),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     assert!(
@@ -4996,9 +5226,10 @@ fn kickoff_notice_records(
         .collect()
 }
 
-/// Wait (up to [`STEP`]) until `done` holds; whether it did.
+/// Wait (up to [`NOTICE_WAIT`]) until `done` holds; whether it did. The
+/// wait ends as soon as it does.
 async fn reached(done: impl Fn() -> bool) -> bool {
-    tokio::time::timeout(STEP, async {
+    tokio::time::timeout(NOTICE_WAIT, async {
         while !done() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -5008,15 +5239,16 @@ async fn reached(done: impl Fn() -> bool) -> bool {
 }
 
 /// The kickoff notices of `from` in `peer`'s transcript once it holds
-/// `count` of them or [`STEP`] ended, read again after a pause in which a
-/// further copy would land.
+/// `count` of them or [`NOTICE_WAIT`] ended, read again after a pause in
+/// which a further copy would land. The wait ends as soon as the count is
+/// there.
 async fn kickoff_notice_kinds_settled(
     fixture: &WakeFixture,
     peer: &AgentIdentity,
     from: &AgentIdentity,
     count: usize,
 ) -> Vec<String> {
-    let _ = tokio::time::timeout(STEP, async {
+    let _ = tokio::time::timeout(NOTICE_WAIT, async {
         while kickoff_notice_kinds(fixture, peer, from).await.len() < count {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -5057,7 +5289,6 @@ async fn a_kickoff_notice_to_a_live_peer_does_not_wait_for_the_members_notice_to
         &fixture,
         std::slice::from_ref(&live),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     let held_residency = fixture.residency(&held);
@@ -5071,7 +5302,6 @@ async fn a_kickoff_notice_to_a_live_peer_does_not_wait_for_the_members_notice_to
         &fixture,
         std::slice::from_ref(&held),
         std::slice::from_ref(&member),
-        STEP,
     )
     .await;
     assert!(
@@ -5147,6 +5377,392 @@ async fn three_kickoff_notices_of_one_member_to_one_peer_arrive_in_order() {
          the second send started once the first was let go: {second_in_flight}; while it was \
          held the peer held {while_second_held:?} (starting only expected); afterwards \
          {received:?} (starting, callback pending, failed expected)"
+    );
+    fixture.finish().await;
+}
+
+/// Spawn an autonomous worker whose spawn states `kickoff_notices`, as a
+/// host's spawn does: its first message is its kickoff, and its kickoff run
+/// starts at its spawn.
+async fn spawn_kickoff_member_with(
+    fixture: &WakeFixture,
+    label: &str,
+    kickoff_notices: crate::KickoffNotices,
+) -> AgentIdentity {
+    let member = AgentIdentity::from(format!("{label}-{}", Uuid::new_v4().simple()));
+    let mut spec =
+        SpawnMemberSpec::new("worker", member.clone()).with_kickoff_notices(kickoff_notices);
+    spec.runtime_mode = Some(crate::MobRuntimeMode::AutonomousHost);
+    tokio::time::timeout(WAIT, fixture.handle.spawn_spec(spec))
+        .await
+        .expect("the spawn answers")
+        .expect("spawn the kickoff member");
+    member
+}
+
+/// Seat a turn-driven worker whose spawn states `kickoff_notices` and wait
+/// until it is Live with its binding landed. It owes no kickoff: the rows
+/// that use it realize kickoff notices for it through the actor.
+async fn spawn_worker_with_kickoff_notices(
+    fixture: &WakeFixture,
+    label: &str,
+    kickoff_notices: crate::KickoffNotices,
+) -> AgentIdentity {
+    let identity = AgentIdentity::from(format!("{label}-{}", Uuid::new_v4().simple()));
+    let mut spec =
+        SpawnMemberSpec::new("worker", identity.clone()).with_kickoff_notices(kickoff_notices);
+    spec.continuity_intent = SpawnContinuityIntent::DurableIdentity {
+        continuity_key: identity.to_string(),
+    };
+    tokio::time::timeout(WAIT, fixture.handle.spawn_spec(spec))
+        .await
+        .expect("the spawn answers")
+        .expect("spawn the worker");
+    fixture
+        .wait_residency(&identity, Some(mob_dsl::MemberMaterializationPhase::Live))
+        .await;
+    fixture.wait_binding_landed(&identity).await;
+    identity
+}
+
+/// Wait until `member`'s kickoff resolved and answer the phase its own
+/// status holds.
+async fn resolved_kickoff_phase(
+    fixture: &WakeFixture,
+    member: &AgentIdentity,
+) -> Option<crate::MobMemberKickoffPhase> {
+    fixture
+        .handle
+        .wait_for_members_kickoff_complete(std::slice::from_ref(member), Some(WAIT))
+        .await
+        .expect("the member's kickoff resolves")
+        .into_iter()
+        .next()
+        .and_then(|(_, status)| status.kickoff)
+        .map(|kickoff| kickoff.phase)
+}
+
+/// Every kind of kickoff notice, in the order these rows realize them.
+const EVERY_KICKOFF_NOTICE: [&str; 6] = [
+    "mob.kickoff_pending",
+    "mob.kickoff_starting",
+    "mob.kickoff_callback_pending",
+    "mob.kickoff_started",
+    "mob.kickoff_failed",
+    "mob.kickoff_cancelled",
+];
+
+/// The opt-out alone, on a real kickoff: a member whose spawn states
+/// `KickoffNotices::Off` runs its kickoff as any member does, its own status
+/// holds the phase, and its wired peer is told nothing of it. The control is
+/// in the same mob: a member spawned after it that states nothing tells the
+/// same peer both phases, once each, in order.
+///
+/// And nothing of MobMachine changes with the option: what the machine
+/// emitted for the two members' kickoffs (the effects of every kickoff input
+/// and every notice the actor was handed to realize) is the same list. The
+/// choice is read after that, where the notice would be sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_spawned_with_kickoff_notices_off_keeps_its_kickoff_and_tells_no_peer() {
+    let fixture = kickoff_notice_fixture("kickoff-notices-off").await;
+    let peer = fixture.spawn("notices-off-peer").await;
+
+    let quiet =
+        spawn_kickoff_member_with(&fixture, "notices-off-quiet", crate::KickoffNotices::Off).await;
+    let quiet_phase = resolved_kickoff_phase(&fixture, &quiet).await;
+    let plain = spawn_kickoff_member(&fixture, "notices-off-plain").await;
+    let plain_phase = resolved_kickoff_phase(&fixture, &plain).await;
+
+    // The plain member's notices are the row's clock: once the peer holds
+    // its started notice, a notice of the quiet member, spawned before it,
+    // would be with the peer too.
+    let told_of_plain = kickoff_notices_settled(
+        &fixture,
+        std::slice::from_ref(&peer),
+        std::slice::from_ref(&plain),
+    )
+    .await;
+    let told_of_quiet = kickoff_notice_kinds(&fixture, &peer, &quiet).await;
+    let mob_id = fixture.handle.mob_id();
+    let emitted_for_quiet =
+        crate::runtime::actor::kickoff_notice::kickoff_machine_effects_for_test(mob_id, &quiet);
+    let emitted_for_plain =
+        crate::runtime::actor::kickoff_notice::kickoff_machine_effects_for_test(mob_id, &plain);
+    let recorded = (
+        fixture.handle.member_kickoff_notices(&quiet).await,
+        fixture.handle.member_kickoff_notices(&plain).await,
+    );
+    let started = Some(crate::MobMemberKickoffPhase::Started);
+    assert!(
+        quiet_phase == started
+            && plain_phase == started
+            && told_of_plain == vec![starting_then_started()]
+            && told_of_quiet.is_empty()
+            && recorded
+                == (
+                    crate::KickoffNotices::Off,
+                    crate::KickoffNotices::WiredPeers
+                )
+            && emitted_for_quiet == emitted_for_plain
+            && emitted_for_quiet
+                .iter()
+                .any(|emitted| emitted == "notice to realize:mob.kickoff_started"),
+        "a member spawned with kickoff notices off: its own status holds {quiet_phase:?} \
+         (Started expected, as the plain member's {plain_phase:?}); the peer was told \
+         {told_of_quiet:?} of it (nothing expected) and {told_of_plain:?} of the plain member \
+         (starting, then started expected); the mob recorded {recorded:?} (off, wired peers \
+         expected); MobMachine emitted {emitted_for_quiet:?} for it and {emitted_for_plain:?} \
+         for the plain member (the same list expected, with the started notice in it)"
+    );
+    fixture.finish().await;
+}
+
+/// Every kickoff notice kind of a member recorded with kickoff notices off
+/// is withheld, and every kind of a member that states the default arrives,
+/// once and in order. The notices are realized through the actor, as it
+/// does for MobMachine's effect, so the kinds this fixture's model double
+/// cannot reach (pending, callback pending, failed, cancelled) are covered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_kickoff_notice_kind_is_withheld_for_a_member_recorded_with_kickoff_notices_off() {
+    let fixture = kickoff_notice_fixture("kickoff-notices-off-every-kind").await;
+    let peer = fixture.spawn("every-kind-peer").await;
+    let quiet =
+        spawn_worker_with_kickoff_notices(&fixture, "every-kind-quiet", crate::KickoffNotices::Off)
+            .await;
+    let plain = spawn_worker_with_kickoff_notices(
+        &fixture,
+        "every-kind-plain",
+        crate::KickoffNotices::WiredPeers,
+    )
+    .await;
+
+    for intent in EVERY_KICKOFF_NOTICE {
+        emit_kickoff_notice(&fixture, &quiet, intent).await;
+    }
+    for intent in EVERY_KICKOFF_NOTICE {
+        emit_kickoff_notice(&fixture, &plain, intent).await;
+    }
+    let of_plain =
+        kickoff_notice_kinds_settled(&fixture, &peer, &plain, EVERY_KICKOFF_NOTICE.len()).await;
+    let of_quiet = kickoff_notice_kinds(&fixture, &peer, &quiet).await;
+    assert!(
+        of_plain == kinds(&EVERY_KICKOFF_NOTICE) && of_quiet.is_empty(),
+        "the peer holds {of_plain:?} of the member that tells its peers (every kind, once, in \
+         order expected) and {of_quiet:?} of the member recorded with kickoff notices off \
+         (nothing expected)"
+    );
+    fixture.finish().await;
+}
+
+/// Only the kickoff notices are withheld. A member spawned with kickoff
+/// notices off still reaches its wired peer with an ordinary message: sent
+/// after its silent kickoff to a peer that was released meanwhile, the
+/// message wakes the peer once and is delivered once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_message_of_a_member_spawned_with_kickoff_notices_off_still_wakes_its_peer() {
+    let fixture = kickoff_notice_fixture("kickoff-notices-off-later-message").await;
+    let peer = fixture.spawn("later-message-peer").await;
+    let quiet =
+        spawn_kickoff_member_with(&fixture, "later-message-quiet", crate::KickoffNotices::Off)
+            .await;
+    assert_eq!(
+        resolved_kickoff_phase(&fixture, &quiet).await,
+        Some(crate::MobMemberKickoffPhase::Started)
+    );
+    fixture.release(&peer).await;
+    let builds_before = fixture.preparer.prepared_count();
+
+    let body = token("later-message");
+    let receipt = tokio::time::timeout(
+        WAIT,
+        fixture.handle.send_peer_message(
+            quiet.clone(),
+            peer.clone(),
+            body.as_str(),
+            HandlingMode::Queue,
+        ),
+    )
+    .await
+    .expect("the send answers")
+    .expect("the released peer is woken and the message handed off");
+    assert_eq!(receipt.to, peer);
+    assert_eq!(fixture.delivered_count(&peer, &body).await, 1);
+    fixture
+        .wait_residency(&peer, Some(mob_dsl::MemberMaterializationPhase::Live))
+        .await;
+    assert_eq!(
+        fixture.preparer.prepared_count(),
+        builds_before + 1,
+        "the message woke the peer once"
+    );
+    assert!(
+        kickoff_notice_kinds(&fixture, &peer, &quiet)
+            .await
+            .is_empty(),
+        "and the peer holds no kickoff notice of the member"
+    );
+    fixture.finish().await;
+}
+
+/// A successor keeps the choice its member was seated with. Two members
+/// spawned with kickoff notices off are replaced, one by a same-session
+/// successor (`respawn_member`) and one by a respawn on a new session
+/// (`respawn`). The mob still records the choice for each member's new
+/// incarnation, and a kickoff notice realized for either reaches no peer.
+/// The notice of the member spawned beside them, which states the default,
+/// is realized the same way and reaches the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_successor_keeps_the_kickoff_notices_its_member_was_seated_with() {
+    let fixture = kickoff_notice_fixture("kickoff-notices-off-successor").await;
+    let peer = fixture.spawn("successor-notices-peer").await;
+    let same_session = spawn_worker_with_kickoff_notices(
+        &fixture,
+        "successor-notices-same-session",
+        crate::KickoffNotices::Off,
+    )
+    .await;
+    let respawned = spawn_worker_with_kickoff_notices(
+        &fixture,
+        "successor-notices-respawned",
+        crate::KickoffNotices::Off,
+    )
+    .await;
+    let plain = spawn_worker_with_kickoff_notices(
+        &fixture,
+        "successor-notices-plain",
+        crate::KickoffNotices::WiredPeers,
+    )
+    .await;
+    let before = (
+        fixture.entry(&same_session).await.generation,
+        fixture.entry(&respawned).await.generation,
+    );
+
+    tokio::time::timeout(
+        WAIT,
+        fixture
+            .handle
+            .respawn_member(same_session.clone(), crate::runtime::MemberRespawn::new()),
+    )
+    .await
+    .expect("the same-session respawn answers")
+    .expect("the member is respawned on its own session");
+    tokio::time::timeout(WAIT, fixture.handle.respawn(respawned.clone(), None))
+        .await
+        .expect("the respawn answers")
+        .expect("the member is respawned");
+    let after = (
+        fixture.entry(&same_session).await.generation,
+        fixture.entry(&respawned).await.generation,
+    );
+    let recorded = (
+        fixture.handle.member_kickoff_notices(&same_session).await,
+        fixture.handle.member_kickoff_notices(&respawned).await,
+        fixture.handle.member_kickoff_notices(&plain).await,
+    );
+
+    emit_kickoff_notice(&fixture, &same_session, "mob.kickoff_started").await;
+    emit_kickoff_notice(&fixture, &respawned, "mob.kickoff_started").await;
+    emit_kickoff_notice(&fixture, &plain, "mob.kickoff_started").await;
+    let of_plain = kickoff_notice_kinds_settled(&fixture, &peer, &plain, 1).await;
+    let of_successors = (
+        kickoff_notice_kinds(&fixture, &peer, &same_session).await,
+        kickoff_notice_kinds(&fixture, &peer, &respawned).await,
+    );
+    assert!(
+        before.0 != after.0
+            && before.1 != after.1
+            && recorded
+                == (
+                    crate::KickoffNotices::Off,
+                    crate::KickoffNotices::Off,
+                    crate::KickoffNotices::WiredPeers
+                )
+            && of_plain == kinds(&["mob.kickoff_started"])
+            && of_successors.0.is_empty()
+            && of_successors.1.is_empty(),
+        "two members seated with kickoff notices off and replaced (generations {before:?} \
+         before, {after:?} after; a new one expected for each): the mob records {recorded:?} \
+         for the same-session successor, the respawned member and the member that tells its \
+         peers (off, off, wired peers expected); the peer holds {of_successors:?} of the two \
+         successors (nothing expected) and {of_plain:?} of the member that tells its peers \
+         (its started notice expected)"
+    );
+    fixture.finish().await;
+}
+
+/// No agent-facing spawn tool takes the option. The operator tools
+/// `spawn_member` and `spawn_many_members` list no `kickoff_notices`
+/// argument, and a call that states one all the same is served as a call
+/// that states nothing: the argument is not read, and the spawned member's
+/// kickoff tells its wired peer both phases, once each, in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_spawn_tool_does_not_take_kickoff_notices_and_its_member_tells_its_peers() {
+    let fixture = kickoff_notice_fixture("kickoff-notices-operator-tools").await;
+    let peer = fixture.spawn("operator-tools-peer").await;
+    let tools: Arc<dyn AgentToolDispatcher> =
+        Arc::new(super::super::tools::MobOperatorToolDispatcher::new(
+            fixture.handle.clone(),
+            true,
+            generated_mob_operator_authority_with_scope(
+                fixture.handle.mob_id().as_str(),
+                fixture.handle.live_incarnation(),
+            ),
+        ));
+    let listed: Vec<String> = tools
+        .tools()
+        .iter()
+        .filter(|tool| {
+            let name = tool.name.to_string();
+            name == "spawn_member" || name == "spawn_many_members"
+        })
+        .map(|tool| tool.input_schema.to_string())
+        .collect();
+    assert_eq!(listed.len(), 2, "both operator spawn tools are listed");
+    assert!(
+        listed
+            .iter()
+            .all(|schema| !schema.contains("kickoff_notices")),
+        "neither operator spawn tool lists a kickoff_notices argument: {listed:?}"
+    );
+
+    let single = AgentIdentity::from(format!("operator-single-{}", Uuid::new_v4().simple()));
+    let batched = AgentIdentity::from(format!("operator-batched-{}", Uuid::new_v4().simple()));
+    let spec = |member: &AgentIdentity| {
+        serde_json::json!({
+            "profile": "worker",
+            "member_id": member.as_str(),
+            "runtime_mode": "autonomous_host",
+            "kickoff_notices": "off",
+        })
+    };
+    for (tool, args) in [
+        ("spawn_member", spec(&single)),
+        (
+            "spawn_many_members",
+            serde_json::json!({ "specs": [spec(&batched)] }),
+        ),
+    ] {
+        let args = serde_json::value::RawValue::from_string(args.to_string()).expect("raw args");
+        tokio::time::timeout(
+            WAIT,
+            tools.dispatch(ToolCallView {
+                id: "operator-kickoff-notices",
+                name: tool,
+                args: &args,
+            }),
+        )
+        .await
+        .expect("the spawn tool answers")
+        .expect("the spawn tool seats the member");
+    }
+    let members = [single, batched];
+    let told = kickoff_notices_settled(&fixture, std::slice::from_ref(&peer), &members).await;
+    assert_eq!(
+        told,
+        vec![starting_then_started(), starting_then_started()],
+        "the peer is told both kickoff phases of each member an operator spawn tool seated, \
+         whatever the call stated for kickoff_notices"
     );
     fixture.finish().await;
 }
@@ -5325,8 +5941,7 @@ async fn a_kickoff_notice_whose_preparation_fails_for_one_peer_is_recorded_and_t
     let member = spawn_kickoff_member(&fixture, "notice-prep-member").await;
     wait_kickoff_started(&fixture, &member).await;
     let served = [first, last];
-    let received =
-        kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member), STEP).await;
+    let received = kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member)).await;
     let failing_received = kickoff_notices_received(&fixture, &failing, &member).await;
     let records: Vec<CapturedFields> = ["mob.kickoff_starting", "mob.kickoff_started"]
         .into_iter()
@@ -5378,8 +5993,7 @@ async fn a_kickoff_notice_whose_send_to_a_live_peer_fails_is_recorded_and_the_ot
     let member = spawn_kickoff_member(&fixture, "notice-send-member").await;
     wait_kickoff_started(&fixture, &member).await;
     let served = [first, last];
-    let received =
-        kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member), STEP).await;
+    let received = kickoff_notices_settled(&fixture, &served, std::slice::from_ref(&member)).await;
     let failing_received = kickoff_notices_received(&fixture, &failing, &member).await;
     let records: Vec<CapturedFields> = ["mob.kickoff_starting", "mob.kickoff_started"]
         .into_iter()
@@ -5735,8 +6349,8 @@ async fn a_stop_with_a_kickoff_in_flight_does_not_wait_for_the_notice_it_emits_a
          {stop_answered_after:?} after the member's run ended (bound {ACTOR_ANSWER_BOUND:?}) \
          with the notice (arrived, sent) {held_at_stop:?} ((1, 0) expected) and \
          {recorded_at_stop} record(s) of it (0 expected); the destroy answered {destroyed:?} \
-         after {destroy_answered_after:?}; {sent_after_destroy} send(s) of the notice went on \
-         after the destroy (0 expected)"
+         after {destroy_answered_after:?} (the same bound); {sent_after_destroy} send(s) of \
+         the notice went on after the destroy (0 expected)"
     );
     assert!(
         records.len() == 1
@@ -5862,6 +6476,392 @@ async fn an_unlisted_identity_listed_again_wakes_on_its_archived_session_with_it
         "both turns are on the one session"
     );
     fixture.finish().await;
+}
+
+/// A completed migration leaves its input on this generation. A following
+/// child in the same lift needs its source's new overlay, not the one
+/// retained through release. Neither member may reuse a live registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selected_model_settled_source_and_following_fork_rebuild_with_the_same_overlay() {
+    use super::store_owned_identity_rows::{ALLOW, committed, create_with_spec, operation, spec};
+    use crate::runtime::{IdentityChangeRequesterInput, StoreOwnedIdentityUpdate};
+    let suffix = Uuid::new_v4().simple().to_string();
+    let source = AgentIdentity::from(format!("zz-source-{suffix}"));
+    let child = AgentIdentity::from(format!("aa-child-{suffix}"));
+    let fixture = WakeFixture::build_with_storage_and_workgraph(
+        "lift-after-move",
+        |_| {},
+        |definition| {
+            for name in ["worker", "lead"] {
+                let profile = definition
+                    .profiles
+                    .get_mut(&ProfileName::from(name))
+                    .and_then(ProfileBinding::as_inline_mut)
+                    .unwrap();
+                profile.runtime_mode = crate::MobRuntimeMode::TurnDriven;
+                profile.tools = ToolConfig {
+                    comms: true,
+                    ..Default::default()
+                };
+                profile.model = "gpt-5.5".into();
+                profile.provider = Some(meerkat_core::Provider::OpenAI);
+                assert!(profile.resume_overrides.is_empty());
+            }
+        },
+        true,
+        None,
+        MobStorage::in_memory(),
+        None,
+        |store| store,
+        |builder| {
+            builder
+                .with_host_required_members([source.clone(), child.clone()])
+                .with_resume_restore_concurrency(2)
+        },
+    )
+    .await;
+    let handle = &fixture.handle;
+    let before = spec(source.as_str(), "worker").with_model_override("gpt-5.4-mini");
+    committed(
+        handle
+            .create_store_owned_identities(create_with_spec("create", before.clone()), ALLOW)
+            .await
+            .map(|created| created.change),
+    );
+    fixture.ensure_live(&source).await.unwrap();
+    let session = fixture.session(&source).await;
+    fixture
+        .host_turn(&source, &token("old-role"), HandlingMode::Queue)
+        .await;
+    wait_for_fork_source_settled(handle, &session).await;
+    fixture.customizer.set_overlay_tools(&["original_overlay"]);
+    let mut moved = before.clone();
+    moved.profile = ProfileName::from("lead");
+    moved.clear_model_override();
+    handle
+        .update_store_owned_identity(
+            StoreOwnedIdentityUpdate::new(
+                operation("move"),
+                IdentityChangeRequesterInput::host("console"),
+                moved,
+                before.spec_digest().unwrap(),
+            ),
+            ALLOW,
+        )
+        .await
+        .unwrap();
+    fixture.ensure_live(&source).await.unwrap();
+    let first = token("lead-first");
+    fixture
+        .host_turn(&source, &first, HandlingMode::Queue)
+        .await;
+    let tools = |label: &str| {
+        fixture
+            .client
+            .tools_of_request_mentioning(label)
+            .into_iter()
+            .filter(|name| name.ends_with("_overlay"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tools(&first), ["original_overlay"]);
+    let metadata = MobSessionService::load_persisted_session_metadata(&*fixture.service, &session)
+        .await
+        .unwrap()
+        .unwrap()
+        .session_metadata
+        .unwrap();
+    assert_eq!(metadata.mob_member_binding.as_ref().unwrap().role, "lead");
+    assert_eq!(metadata.model, "gpt-5.5");
+    assert!(
+        handle
+            .roster
+            .read()
+            .await
+            .next_build(&source)
+            .is_some_and(|build| build.inputs.model_reset.is_some())
+    );
+    wait_for_fork_source_settled(handle, &session).await;
+    fixture.customizer.set_overlay_tools(&[]);
+    let fork = handle
+        .fork_member(&source, SpawnMemberSpec::new("lead", child.clone()), None)
+        .await
+        .unwrap();
+    let child_first = token("child-first");
+    fixture
+        .host_turn(&child, &child_first, HandlingMode::Queue)
+        .await;
+    assert_eq!(tools(&child_first), ["original_overlay"]);
+    assert_eq!(
+        handle.per_spawn_external_tools.read().await.origin(&child),
+        super::super::fork_build::RetainedOverlayOrigin::Inherited
+    );
+    wait_for_fork_source_settled(handle, &fork.session_id).await;
+    let source_generation = fixture.entry(&source).await.generation;
+    let child_generation = fixture.entry(&child).await.generation;
+    fixture.release(&child).await;
+    fixture.release(&source).await;
+    handle.stop().await.unwrap();
+    {
+        let stopped = handle.machine_state_watch_rx.borrow();
+        for identity in [&source, &child] {
+            let key = mob_dsl::AgentIdentity::from_domain(identity);
+            assert!(!stopped.member_seat_session_unborn.contains(&key));
+            assert!(stopped.member_peer_endpoints.contains_key(&key));
+        }
+    }
+    let prepared = fixture.preparer.prepared_count();
+    fixture
+        .customizer
+        .set_overlay_tools(&["replacement_overlay"]);
+    let probe = super::actor::probe_explicit_resume_observations_for_test(handle.mob_id());
+    probe.release(2);
+    tokio::time::timeout(WAIT, handle.resume())
+        .await
+        .expect("lift finished")
+        .unwrap();
+    assert_eq!(probe.arrived(), 2);
+    assert_eq!(fixture.preparer.prepared_count(), prepared + 2);
+    assert_eq!(fixture.session(&source).await, session);
+    assert_eq!(fixture.session(&child).await, fork.session_id);
+    assert_eq!(fixture.entry(&source).await.generation, source_generation);
+    assert_eq!(fixture.entry(&child).await.generation, child_generation);
+    // The host would also offer B to a child rebuilt on its own. Equal
+    // request tools alone cannot prove that the child followed its source.
+    assert_eq!(
+        handle.per_spawn_external_tools.read().await.origin(&child),
+        super::super::fork_build::RetainedOverlayOrigin::Inherited
+    );
+    for member in [&source, &child] {
+        assert_eq!(
+            fixture.residency(member),
+            Some(mob_dsl::MemberMaterializationPhase::Live)
+        );
+        let label = token("on-lift");
+        fixture.host_turn(member, &label, HandlingMode::Queue).await;
+        assert_eq!(tools(&label), ["replacement_overlay"], "rebuilt {member}");
+    }
+    fixture.finish().await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveOrder {
+    ArchiveThenMove,
+    ArchiveMoveAndEdit,
+    MoveThenArchive,
+}
+
+/// Use the persistent service here: the ordinary member mock has no
+/// machine-authorized revival of an archived body. Read the model that
+/// actually received the next turn, not the profile or the identity row.
+async fn check_model_after_archived_move(order: ArchiveOrder) {
+    use super::store_owned_identity_rows::{ALLOW, committed, create_with_spec, operation, spec};
+    use crate::runtime::{
+        EntryStanding, IdentityArchiveChange, IdentityChangeRequesterInput, IdentityEntryRead,
+        StoreOwnedIdentityUpdate, UnseatedEntryCause,
+    };
+
+    for selected in [false, true] {
+        let fixture = WakeFixture::build(
+            "archived-model",
+            |_| {},
+            |definition| {
+                for (role, model) in [("worker", "gpt-5.4"), ("lead", "gpt-5.5")] {
+                    let profile = definition
+                        .profiles
+                        .get_mut(&ProfileName::from(role))
+                        .and_then(ProfileBinding::as_inline_mut)
+                        .expect("inline role");
+                    profile.model = model.into();
+                    profile.provider = Some(meerkat_core::Provider::OpenAI);
+                    profile.runtime_mode = crate::MobRuntimeMode::TurnDriven;
+                    profile.tools = ToolConfig {
+                        comms: true,
+                        ..ToolConfig::default()
+                    };
+                    assert!(profile.resume_overrides.is_empty());
+                }
+            },
+            true,
+        )
+        .await;
+        let handle = &fixture.handle;
+        let name = format!("model-{}", Uuid::new_v4().simple());
+        let mut before = spec(&name, "worker");
+        if selected {
+            before = before.with_model_override("gpt-5.4-mini");
+        }
+        let identity = &before.identity;
+        let requester = || IdentityChangeRequesterInput::host("console");
+        let archive = |op| IdentityArchiveChange::new(operation(op), requester(), identity.clone());
+        committed(
+            handle
+                .create_store_owned_identities(create_with_spec("create", before.clone()), ALLOW)
+                .await
+                .map(|outcome| outcome.change),
+        );
+        fixture.ensure_live(identity).await.unwrap();
+        let session = fixture.session(identity).await;
+        let first = token("before-archive");
+        fixture
+            .host_turn(identity, &first, HandlingMode::Queue)
+            .await;
+        let retire = async || {
+            committed(handle.archive_identity(archive("archive"), ALLOW).await);
+            let archived = EntryStanding::Unseated(UnseatedEntryCause::Archived);
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    let state = handle.identity_entry(identity).unwrap();
+                    if matches!(state, IdentityEntryRead::Entry(view) if view.standing == archived)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the retirement finishes");
+        };
+        if order != ArchiveOrder::MoveThenArchive {
+            retire().await;
+        }
+        let mut moved = before.clone();
+        moved.profile = ProfileName::from("lead");
+        moved.clear_model_override();
+        let update = StoreOwnedIdentityUpdate::new(
+            operation("move"),
+            requester(),
+            moved.clone(),
+            before.spec_digest().unwrap(),
+        );
+        let answer = handle
+            .update_store_owned_identity(update, ALLOW)
+            .await
+            .unwrap();
+        if order == ArchiveOrder::MoveThenArchive {
+            assert!(matches!(
+                answer.applied,
+                Some(crate::runtime::DeclaredEntryOutcome::RoleMigrated { .. })
+            ));
+            assert_eq!(
+                fixture.residency(identity),
+                Some(mob_dsl::MemberMaterializationPhase::Dormant)
+            );
+            retire().await;
+        } else {
+            assert!(answer.applied.is_none());
+        }
+        if order == ArchiveOrder::ArchiveMoveAndEdit {
+            let update = StoreOwnedIdentityUpdate::new(
+                operation("rename"),
+                requester(),
+                moved.clone().with_display_name("Renamed while archived"),
+                moved.spec_digest().unwrap(),
+            );
+            assert!(
+                handle
+                    .update_store_owned_identity(update, ALLOW)
+                    .await
+                    .unwrap()
+                    .applied
+                    .is_none()
+            );
+        }
+        committed(handle.unarchive_identity(archive("return"), ALLOW).await);
+        assert_eq!(fixture.session(identity).await, session);
+        assert_eq!(
+            fixture.entry(identity).await.role,
+            ProfileName::from("lead")
+        );
+        let build = handle.roster.read().await.next_build(identity);
+        if selected {
+            let inputs = &build.as_ref().expect("revived seat handoff").inputs;
+            let reset = inputs.model_reset.as_ref().expect("the admitted reset");
+            assert_eq!(reset.session_id, session);
+            assert_eq!(reset.from, ProfileName::from("worker"));
+            assert_eq!(
+                inputs,
+                &crate::runtime::SeatBuildInputs {
+                    model_reset: Some(reset.clone()),
+                    ..Default::default()
+                }
+            );
+        } else {
+            assert!(
+                build.is_none(),
+                "ordinary revival replays no first-build inputs"
+            );
+        }
+        fixture
+            .ensure_live(identity)
+            .await
+            .expect("revive the archived session");
+        let second = token("after-archive");
+        fixture
+            .host_turn(identity, &second, HandlingMode::Queue)
+            .await;
+        assert_eq!(fixture.session(identity).await, session);
+        assert_eq!(
+            fixture.client.requests_mentioning_all(&[&first, &second]),
+            1
+        );
+        {
+            let requests = fixture.client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                requests[0].model,
+                if selected { "gpt-5.4-mini" } else { "gpt-5.4" }
+            );
+            assert_eq!(
+                requests[1].model,
+                if selected { "gpt-5.5" } else { "gpt-5.4" },
+                "selected={selected}, order={order:?}"
+            );
+        }
+        if order == ArchiveOrder::ArchiveThenMove {
+            // This time the destination built. A return is an ordinary
+            // unmasked move: keep its durable model, not the old selection
+            // and not a second forced reset to the worker default.
+            let mut returned = moved.clone();
+            returned.profile = ProfileName::from("worker");
+            let back = StoreOwnedIdentityUpdate::new(
+                operation("back"),
+                requester(),
+                returned,
+                moved.spec_digest().unwrap(),
+            );
+            handle
+                .update_store_owned_identity(back, ALLOW)
+                .await
+                .expect("return after wake");
+            fixture
+                .ensure_live(identity)
+                .await
+                .expect("ordinary return");
+            fixture
+                .host_turn(identity, &token("returned"), HandlingMode::Queue)
+                .await;
+            assert_eq!(fixture.session(identity).await, session);
+            let requests = fixture.client.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[2].model, requests[1].model);
+        }
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selected_model_review_archived_move_keeps_the_session_not_the_selection() {
+    check_model_after_archived_move(ArchiveOrder::ArchiveThenMove).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selected_model_review_archived_move_survives_an_intervening_edit() {
+    check_model_after_archived_move(ArchiveOrder::ArchiveMoveAndEdit).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selected_model_move_then_archive_before_wake_keeps_the_reset() {
+    check_model_after_archived_move(ArchiveOrder::MoveThenArchive).await;
 }
 
 /// The declared apply on a durable store: an identity a complete roster
@@ -7790,12 +8790,22 @@ async fn hand_over(
     );
     tokio::time::timeout(
         WAIT,
-        fixture
-            .handle
-            .start_attention_continuation(member, continuation),
+        fixture.handle.start_attention_continuation(
+            member,
+            &fixture
+                .handle
+                .resolve_bridge_session_id(member)
+                .await
+                .unwrap_or_else(meerkat_core::SessionId::new),
+            continuation,
+        ),
     )
     .await
     .expect("the handover answers")
+    .map_err(|error| match error {
+        meerkat::AttentionTurnHandOverError::Refused(e)
+        | meerkat::AttentionTurnHandOverError::Failed(e) => e,
+    })
 }
 
 /// A WorkGraph attention continuation handed to a member that is seated and

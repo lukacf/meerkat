@@ -18,6 +18,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `writer_fence_failed_attempts` — host_store_writer_fence_machine.rs::a_failed_attempt_leaves_the_writer_stopped returns a failed, timed-out or held takeover acquire, a failed listing and a failed resume renew to Stopped, counts a timed-out acquire, and keeps a grant whose listing failed as the writer's own lease, which the next attempt takes over
 - `writer_fence_open_listing_failed` — host_store_writer_fence_machine.rs::a_realm_whose_open_listing_failed_never_reacquires records that the open's listing failed in every opened phase, refuses it unopened or lost, and refuses every later re-acquire of the stopped writer, changing nothing
 - `writer_fence_scope_classification` — host_store_writer_fence_machine.rs::a_quarantine_records_each_conflicted_incarnation_under_its_key, a_recorded_incarnation_quarantines_a_new_key_and_keeps_its_record, a_scope_poison_keeps_its_first_cause, a_scope_is_quarantined_or_poisoned_never_both, scope_classifications_survive_a_stop_a_reacquire_and_a_resume and scope_classifications_are_refused_unopened_or_lost record a key and each conflicted incarnation once, add the key a recorded incarnation is met for without touching its record, keep the first poison cause, refuse a second classification, keep both through a stop, a re-acquire and a resume, and refuse both unopened or lost, in every opened phase
+- `writer_fence_scope_recovery` — host_store_writer_fence_machine.rs::a_scope_poison_records_the_token_it_was_poisoned_under, a_scope_poison_records_the_token_the_writer_holds_while_it_reacquires, a_poisoned_scope_is_recovered_only_under_a_token_above_its_poisons, a_recovery_waits_for_a_live_writer, a_recovery_lifts_only_the_causes_a_reload_lifts, a_recovered_scope_is_poisoned_and_recovered_again, a_recovery_changes_its_own_scope_alone, a_quarantined_scope_is_not_recovered and a_recovery_is_refused_unopened_or_lost record the writer's token with a poison, recover a poisoned scope only while the writer is live under a token above that one and only from a cause a reload lifts, remove the poison with its token and advance that scope's generation by one, and refuse every other request for a typed reason, changing nothing
 - `writer_fence_unknown_holders` — host_store_writer_fence_machine.rs::an_unknown_holder_is_waited_out_only_after_a_timed_out_acquire loses the realm to an unknown holder with no acquire timed out, waits out one while an acquire had timed out, refuses a re-acquire until its lease ended, loses the realm when the same holder still holds the fence with its lease moved later, and waits out again one whose lease did not move
 - `writer_fence_loss` — host_store_writer_fence_machine.rs::the_realm_is_lost_once_and_for_good loses the realm to a foreign batch, a fenced-out resume renew, a grant at or below the installed token and a poison, keeps the first cause, and refuses every later input and every answer the writer did not ask for
 
@@ -430,6 +431,42 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ScopePoisonedLost`
   - anchors: `host_store_writer_fence`
   - scenarios: `writer_fence_scope_classification`
+- `RecoverScope`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `RecoverScopeTokenNotAbove`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `RecoverScopeNeverLifted`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `RecoverScopeQuarantined`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `RecoverScopeNotPoisoned`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `RecoverScopeNotLiveStopped`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `RecoverScopeNotLiveAcquiring`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `RecoverScopeNotLiveProving`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `RecoverScopeNotLiveResuming`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `RecoverScopeNotLiveWaitingOut`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `RecoverScopeUnopened`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `RecoverScopeLost`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
 
 ### Effects
 - `WriterOpened`
@@ -471,6 +508,12 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ScopePoisonRecorded`
   - anchors: `host_store_writer_fence`
   - scenarios: `writer_fence_scope_classification`
+- `ScopeRecovered`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `ScopeRecoveryRefused`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
 
 ### Invariants
 - `unopened_holds_nothing`
@@ -478,10 +521,16 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `writer_fence_open`, `writer_fence_scope_classification`
 - `no_scope_is_quarantined_and_poisoned`
   - anchors: `host_store_writer_fence`
-  - scenarios: `writer_fence_scope_classification`
+  - scenarios: `writer_fence_scope_classification`, `writer_fence_scope_recovery`
 - `quarantine_records_are_whole`
   - anchors: `host_store_writer_fence`
   - scenarios: `writer_fence_scope_classification`
+- `poison_tokens_follow_the_poisons`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
+- `no_poison_token_is_above_the_token`
+  - anchors: `host_store_writer_fence`
+  - scenarios: `writer_fence_scope_recovery`
 - `live_writer_is_not_stopped`
   - anchors: `host_store_writer_fence`
   - scenarios: `writer_fence_stop`

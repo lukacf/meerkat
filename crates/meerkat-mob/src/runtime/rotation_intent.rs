@@ -140,6 +140,12 @@ pub(crate) struct RotationSuccessor {
     pub(crate) effective_model_override: Option<String>,
     #[serde(default, skip_serializing_if = "crate::DefinitionWiring::is_applies")]
     pub(crate) definition_wiring: crate::DefinitionWiring,
+    /// The member's recorded choice for its kickoff notices, which the next
+    /// incarnation keeps. Left out when it is the default; a record written
+    /// before this member reads as the default, and a reader that predates
+    /// it ignores the key and seats the next incarnation telling its peers.
+    #[serde(default, skip_serializing_if = "crate::KickoffNotices::is_wired_peers")]
+    pub(crate) kickoff_notices: crate::KickoffNotices,
     /// The owed kickoff's prompt (a rotation's initial message).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) kickoff_prompt: Option<ContentInput>,

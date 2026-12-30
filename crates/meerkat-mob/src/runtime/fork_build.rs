@@ -1384,6 +1384,9 @@ pub(crate) fn member_resume_spec(
     spec.spawned_by = entry.spawned_by.clone();
     spec.fork_job = entry.fork_job.clone();
     spec.definition_wiring = entry.definition_wiring;
+    // (The member's recorded kickoff notices are not restated here: a
+    // rebuild writes no spawn row, and the roster's record, not this
+    // request, decides the notices of a kickoff the member still owes.)
     // An approval branch is restored as the branch it is: its typed
     // creation source admits its reserved identity and label.
     spec.approval_branch = entry.approval_branch.clone();

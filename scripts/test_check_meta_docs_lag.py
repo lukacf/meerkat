@@ -117,9 +117,19 @@ class DocsLagTests(unittest.TestCase):
         with self.assertRaisesRegex(lag.LagCheckError, "no source_commit"):
             lag.manifest_source(missing)
 
-    def run_command(self, manifest: Path) -> subprocess.CompletedProcess[str]:
+    def run_command(self, manifest: Path, *extra: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, str(SCRIPT), "--manifest", str(manifest), "--repo", str(self.repo.root), "--max-lag", "0"],
+            [
+                sys.executable,
+                str(SCRIPT),
+                "--manifest",
+                str(manifest),
+                "--repo",
+                str(self.repo.root),
+                "--max-lag",
+                "0",
+                *extra,
+            ],
             capture_output=True,
             text=True,
         )
@@ -140,6 +150,41 @@ class DocsLagTests(unittest.TestCase):
         result = self.run_command(self.repo.manifest("1" * 40))
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         self.assertIn("cannot determine lag", result.stdout)
+
+    def test_a_disabled_publication_workflow_is_a_notice_with_the_measured_lag(self) -> None:
+        self.repo.commit({"meta/docs/introduction.mdx": "moved\n"}, "docs")
+        manifest = self.repo.manifest(self.mirrored)
+        for state in sorted(lag.DISABLED_PUBLICATION_STATES):
+            with self.subTest(state=state):
+                result = self.run_command(manifest, "--publication-state", state)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("1 commit(s) ahead, 1 changing meta/docs", result.stdout)
+                self.assertIn(
+                    "::notice title=Meta docs mirror lag::not checked: the publication workflow is disabled "
+                    f"({state}); 1 commit(s) changing meta/docs are not mirrored",
+                    result.stdout.splitlines(),
+                )
+                self.assertNotIn("docs/meta misses", result.stdout)
+
+    def test_a_disabled_publication_workflow_does_not_hold_an_unknown_lag_either(self) -> None:
+        result = self.run_command(self.repo.manifest("1" * 40), "--publication-state", "disabled_manually")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("cannot determine lag", result.stdout)
+        self.assertIn("not checked: the publication workflow is disabled (disabled_manually)", result.stdout)
+
+    def test_every_other_publication_state_holds_the_check(self) -> None:
+        moved = self.repo.commit({"meta/docs/introduction.mdx": "moved\n"}, "docs")
+        manifest = self.repo.manifest(self.mirrored)
+        # `active`, a workflow that is gone, a state GitHub adds later, a
+        # state the caller could not read, and a near miss of a disabled one.
+        for state in ("active", "deleted", "paused", "unknown", "", "disabled", "DISABLED_MANUALLY"):
+            with self.subTest(state=state):
+                result = self.run_command(manifest, "--publication-state", state)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(moved[:12], result.stdout)
+                self.assertNotIn("not checked", result.stdout)
+        unknown_lag = self.run_command(self.repo.manifest("1" * 40), "--publication-state", "active")
+        self.assertEqual(unknown_lag.returncode, 2, unknown_lag.stdout + unknown_lag.stderr)
 
 
 class SourceAgreementTests(unittest.TestCase):

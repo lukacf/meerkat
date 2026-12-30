@@ -33,7 +33,7 @@ from launchkit.local_application_registry import LocalApplicationRegistry
 from launchkit.remote_deployment import RemoteProductActionNotSent
 from launchkit.local_application_source import create_local_application_source
 from launchkit.projects import DraftConflict
-from launchkit.runtime_selection import MetaToolkitRuntimeTarget
+from launchkit import runtime_selection
 from test_local_application_source import initial
 from test_meta_toolkit_runtime_selection import product, no_product_execution
 
@@ -138,7 +138,7 @@ def manual_host(f):
 
 def test_exact_target_launcher_selects_actual_registry_before_returning_original_app(dispatch, monkeypatch):
     f = dispatch
-    assert type(f.initial.target) is MetaToolkitRuntimeTarget
+    assert type(f.initial.target) is runtime_selection.MetaToolkitRuntimeTarget
     calls = []
 
     def factory():
@@ -152,7 +152,7 @@ def test_exact_target_launcher_selects_actual_registry_before_returning_original
 
     modules = {"trusted_local.selection": SimpleNamespace(runtime=factory),
         "launchkit.forge_application_host": SimpleNamespace(ForgeApplicationHost=ForgeApplicationHost),
-        "launchkit.runtime_selection": SimpleNamespace(MetaToolkitRuntimeTarget=MetaToolkitRuntimeTarget),
+        "launchkit.runtime_selection": runtime_selection,
         "launchkit.server": SimpleNamespace(app=f.app, select_local_application_runtime=selected,
             select_application_host=lambda value: pytest.fail("A product target cannot select a manual host."))}
 
@@ -189,7 +189,7 @@ def test_toolkit_application_launcher_binds_registry_and_build_owner_to_model_ow
     chosen = launch.ToolkitApplicationSelection(f.initial.target, owner)
     modules = {"trusted_local.selection": SimpleNamespace(runtime=lambda: chosen),
         "launchkit.forge_application_host": SimpleNamespace(ForgeApplicationHost=ForgeApplicationHost),
-        "launchkit.runtime_selection": SimpleNamespace(MetaToolkitRuntimeTarget=MetaToolkitRuntimeTarget),
+        "launchkit.runtime_selection": runtime_selection,
         "launchkit.server": SimpleNamespace(app=f.app,
             select_local_application_runtime=f.namespace["select_local_application_runtime"],
             select_application_host=lambda value: pytest.fail("A product target cannot select a manual host."))}

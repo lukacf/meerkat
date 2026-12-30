@@ -246,6 +246,11 @@ pub fn live_emit_paths() -> BTreeSet<PathBuf> {
     set.insert(PathBuf::from(
         "crates/meerkat-machine-kernels/src/generated/mod.rs",
     ));
+    // Machine codegen writes this explicit typed projection through
+    // machines::typed_projections::kernel_module alongside the legacy kernels.
+    set.insert(PathBuf::from(
+        "crates/meerkat-machine-kernels/src/generated/meerkat_typed.rs",
+    ));
     for machine in canonical_machine_schemas() {
         set.insert(PathBuf::from(format!(
             "crates/meerkat-machine-kernels/src/generated/{}.rs",
@@ -380,6 +385,37 @@ mod tests {
             findings.is_empty(),
             "expected no findings, got {findings:?}"
         );
+    }
+
+    #[test]
+    fn live_emit_roster_accepts_typed_projection_and_rejects_unknown_sibling() {
+        let dir = tempdir().expect("tempdir");
+        let root = dir.path();
+        let emit = live_emit_paths();
+        let typed = "crates/meerkat-machine-kernels/src/generated/meerkat_typed.rs";
+        let orphan =
+            "crates/meerkat-machine-kernels/src/generated/unregistered_typed_projection.rs";
+        assert!(emit.contains(Path::new(typed)));
+        assert!(!emit.contains(Path::new(orphan)));
+
+        write(root, typed, "// @generated — test fixture\n");
+        let findings = audit_with_emit_set(root, &emit).expect("audit typed projection");
+        assert!(findings.is_empty(), "unexpected findings: {findings:?}");
+
+        write(root, orphan, "// @generated — unregistered fixture\n");
+        let forbidden = AuditFinding::ForbiddenHeader {
+            path: PathBuf::from(orphan),
+        };
+        let findings = audit_with_emit_set(root, &emit).expect("audit unknown sibling");
+        assert_eq!(findings, vec![forbidden.clone()]);
+
+        write(root, typed, "// missing generated marker\n");
+        let findings = audit_with_emit_set(root, &emit).expect("audit both directions");
+        assert_eq!(findings.len(), 2, "expected both findings: {findings:?}");
+        assert!(findings.contains(&forbidden));
+        assert!(findings.contains(&AuditFinding::MissingHeader {
+            path: PathBuf::from(typed),
+        }));
     }
 
     #[test]

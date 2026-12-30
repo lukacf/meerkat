@@ -5,12 +5,11 @@ use async_trait::async_trait;
 #[cfg(not(feature = "mob"))]
 use meerkat::surface::NoopScheduleMobHost;
 use meerkat::surface::{
-    ScheduledEventDispatch, ScheduledPromptDispatch, SharedScheduleTargetAdapter,
-    SurfaceScheduleMobHost, SurfaceScheduleSessionHost, WakePromptDelivery,
-    accept_schedule_runtime_input_with_reconciliation, admit_wake_prompt,
-    recover_mob_member_identity_from_session_target, schedule_host_supported,
+    ScheduleAdmissionFence, ScheduledEventDispatch, ScheduledPromptDispatch,
+    SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
+    WakePromptDelivery, accept_scheduled_runtime_input, admit_wake_prompt, schedule_host_supported,
     schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
-    spawn_schedule_host,
+    spawn_schedule_host, try_recover_mob_member_identity_from_session_target,
 };
 use meerkat::{
     DeliveryDispatch, IdentityTargetBinding, Occurrence, ScheduleDeliveryIdentity,
@@ -796,6 +795,11 @@ impl McpScheduleContext {
                 "materialized session is archived: {session_id}"
             )));
         }
+        if preexisting_authoritative {
+            session
+                .validate_for_resume()
+                .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
+        }
         let existing_router = ingress.logical_router(&session_id).await;
         if preexisting_authoritative {
             if existing_router.is_some() {
@@ -979,6 +983,8 @@ impl McpScheduleContext {
                     initial_tool_visibility_state: None,
                     tool_access_policy: None,
                     declared_tool_restriction: None,
+                    // No tool discovery choice: the build does what it did before.
+                    tool_discovery: Default::default(),
                     tool_dispatch_admission: None,
                     application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
                     tool_consequence_policy_registry: None,
@@ -1162,7 +1168,7 @@ fn scheduled_materialization_preload_skills(
 #[async_trait]
 impl SurfaceScheduleSessionHost for McpScheduleTargetAdapter {
     /// Its prompt and event deliveries admit through
-    /// `accept_schedule_runtime_input_with_reconciliation` on the calling task.
+    /// `accept_scheduled_runtime_input` on the calling task.
     fn decides_existing_admission(&self) -> bool {
         true
     }
@@ -1216,7 +1222,11 @@ impl SurfaceScheduleSessionHost for McpScheduleTargetAdapter {
                 detail: refusal.to_string(),
             });
         }
-        if committed.session_metadata().is_none() {
+        if committed
+            .restored_metadata()
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?
+            .is_none()
+        {
             return Ok(meerkat::surface::WakeSessionStanding::NeverDeliveredHere {
                 detail: format!(
                     "the stored session {session_id} is not made live for a wake: its record holds no session metadata to build from"
@@ -1241,10 +1251,7 @@ impl SurfaceScheduleSessionHost for McpScheduleTargetAdapter {
             .load_committed_session_tolerating_tail(session_id)
             .await
             .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?;
-        Ok(recover_mob_member_identity_from_session_target(
-            binding,
-            session.as_ref(),
-        ))
+        try_recover_mob_member_identity_from_session_target(binding, session.as_ref())
     }
 
     async fn materialize_session(
@@ -1494,13 +1501,14 @@ async fn deliver_scheduled_prompt(
     ));
     prompt_input.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
 
-    accept_schedule_runtime_input_with_reconciliation(
+    accept_scheduled_runtime_input(
         context.runtime_adapter.as_ref(),
         session_id,
         occurrence,
         identity,
         Input::Prompt(prompt_input),
         dispatch.materialized_session_id,
+        ScheduleAdmissionFence::Unfenced,
         |input| {
             context
                 .runtime_adapter
@@ -1561,13 +1569,14 @@ async fn deliver_scheduled_event(
     });
     // The wake's typed facts, as a scheduled prompt's turn gets them.
     let turn_context = meerkat::surface::scheduled_turn_context(occurrence)?;
-    accept_schedule_runtime_input_with_reconciliation(
+    accept_scheduled_runtime_input(
         context.runtime_adapter.as_ref(),
         session_id,
         occurrence,
         identity,
         input,
         dispatch.materialized_session_id,
+        ScheduleAdmissionFence::Unfenced,
         |input| {
             context
                 .runtime_adapter
@@ -1598,7 +1607,8 @@ async fn update_peer_ingress_context(
                 ScheduleDomainError::InvalidSchedule(format!("session not found: {_session_id}"))
             })?;
         let keep_alive = session
-            .session_metadata()
+            .restored_metadata()
+            .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?
             .ok_or_else(|| {
                 ScheduleDomainError::Internal(format!(
                     "session {_session_id} is missing session metadata"

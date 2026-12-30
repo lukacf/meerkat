@@ -1062,6 +1062,24 @@ mod tests {
         ];
         for (outcome, class) in cases {
             assert_eq!(outcome.class(), class, "{outcome:?}");
+            // An observer may receive a completion type or the body-free
+            // class directly. Both paths must agree with the typed result.
+            let wire = serde_json::to_value(&outcome).expect("outcome");
+            let tag = &wire["completion_type"];
+            let projected = serde_json::to_value(class).expect("class");
+            assert!(projected.is_string());
+            for value in [tag, &projected] {
+                assert_eq!(
+                    serde_json::from_value::<CompletionClass>(value.clone())
+                        .expect("completion class"),
+                    class
+                );
+            }
+            if class == CompletionClass::CallbackPending {
+                assert_eq!(projected, "callback_pending");
+            } else {
+                assert_eq!(tag, &projected);
+            }
         }
     }
 

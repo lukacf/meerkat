@@ -37,10 +37,16 @@ use super::*;
 
 #[path = "wait_host_tests/carrier_lookup_rows.rs"]
 mod carrier_lookup_rows;
+#[path = "wait_host_tests/deadline_millisecond_census.rs"]
+mod deadline_millisecond_census;
+#[path = "wait_host_tests/deadline_millisecond_rows.rs"]
+mod deadline_millisecond_rows;
 #[path = "wait_host_tests/late_answer_rows.rs"]
 mod late_answer_rows;
 #[path = "wait_host_tests/mandate_gate_rows.rs"]
 mod mandate_gate_rows;
+#[path = "wait_host_tests/member_session_holder_rows.rs"]
+mod member_session_holder_rows;
 #[path = "wait_host_tests/mob_holding_rows.rs"]
 mod mob_holding_rows;
 #[path = "wait_host_tests/never_delivered_rows.rs"]
@@ -55,6 +61,8 @@ mod reserved_runnable_rows;
 mod timer_removal_rows;
 #[path = "wait_host_tests/undecodable_row_rows.rs"]
 mod undecodable_row_rows;
+#[path = "wait_host_tests/wait_recorded_late_rows.rs"]
+mod wait_recorded_late_rows;
 
 const WAIT: &str = "workgraph_wait";
 const REALM: &str = "realm-a";
@@ -104,10 +112,54 @@ struct RecordingSessionHost {
     probe_fails: Mutex<Vec<SessionId>>,
     /// The session of every standing this host was asked for.
     standing_asked: Mutex<Vec<SessionId>>,
+    /// The sessions this host's own records say are a mob member's, each
+    /// with the mob and the member.
+    members_sessions: Mutex<Vec<(SessionId, String, String)>>,
+    /// Sessions whose record this host cannot read right now when it is
+    /// asked whose member's session one is.
+    record_unread: Mutex<Vec<SessionId>>,
+    /// The session of every question whose member's session one is.
+    member_asked: Mutex<Vec<SessionId>>,
+    /// The action every question about a session carried, as text, with
+    /// the session it asked about: the question whose member's session one
+    /// is, and the probe.
+    question_actions: Mutex<Vec<(Option<SessionId>, String)>>,
     gate: Mutex<Option<Arc<Gate>>>,
 }
 
 impl RecordingSessionHost {
+    /// The action every question this host was asked about `session`
+    /// carried, as text. A delivery is no question and is not among them.
+    fn question_actions_about(&self, session: &SessionId) -> Vec<String> {
+        self.question_actions
+            .lock()
+            .expect("question actions")
+            .iter()
+            .filter(|(about, _)| about.as_ref() == Some(session))
+            .map(|(_, action)| action.clone())
+            .collect()
+    }
+
+    /// From now on this host's record of `session` says it is the session
+    /// of the member `member` of the mob `mob_id`, as the stored record of a
+    /// member's session does.
+    fn record_as_a_members(&self, session: &SessionId, mob_id: &str, member: &str) {
+        self.members_sessions
+            .lock()
+            .expect("members' sessions")
+            .push((session.clone(), mob_id.to_string(), member.to_string()));
+    }
+
+    /// How often this host was asked whose member's session `session` is.
+    fn member_asked_of(&self, session: &SessionId) -> usize {
+        self.member_asked
+            .lock()
+            .expect("questions whose member's session one is")
+            .iter()
+            .filter(|asked| *asked == session)
+            .count()
+    }
+
     /// How often this host was asked for the standing of `session`.
     fn standing_asked_of(&self, session: &SessionId) -> usize {
         self.standing_asked
@@ -139,6 +191,13 @@ impl SurfaceScheduleSessionHost for RecordingSessionHost {
         &self,
         binding: &SessionTargetBinding,
     ) -> Result<TargetProbeOutcome, ScheduleDomainError> {
+        self.question_actions
+            .lock()
+            .expect("question actions")
+            .push((
+                binding.resolved_session_id().cloned(),
+                format!("{:?}", binding.action()),
+            ));
         if binding.resolved_session_id().is_some_and(|id| {
             self.probe_fails
                 .lock()
@@ -203,6 +262,51 @@ impl SurfaceScheduleSessionHost for RecordingSessionHost {
                 WakeSessionStanding::Unclassified
             },
         )
+    }
+
+    /// Whose member's session a session target is, as the session service
+    /// answers it from the session's stored record: asked for a resumable
+    /// session alone, the member where this host's record of the session
+    /// names one, and nothing for any other session.
+    async fn recover_session_target_identity(
+        &self,
+        binding: &SessionTargetBinding,
+    ) -> Result<Option<IdentityTargetBinding>, ScheduleDomainError> {
+        let SessionTargetBinding::ResumableSession { session_id, action } = binding else {
+            return Ok(None);
+        };
+        self.member_asked
+            .lock()
+            .expect("questions whose member's session one is")
+            .push(session_id.clone());
+        self.question_actions
+            .lock()
+            .expect("question actions")
+            .push((Some(session_id.clone()), format!("{action:?}")));
+        if self
+            .record_unread
+            .lock()
+            .expect("sessions whose record cannot be read")
+            .contains(session_id)
+        {
+            return Err(ScheduleDomainError::Internal(
+                "the session's record cannot be read right now".to_string(),
+            ));
+        }
+        let members_sessions = self.members_sessions.lock().expect("members' sessions");
+        Ok(members_sessions
+            .iter()
+            .find(|(session, _, _)| session == session_id)
+            .map(|(_, mob_id, member)| {
+                IdentityTargetBinding::resumable(
+                    mob_member_schedule_identity(&meerkat_core::MobMemberBinding {
+                        mob_id: mob_id.clone(),
+                        role: String::new(),
+                        member: member.clone(),
+                    }),
+                    action.clone(),
+                )
+            }))
     }
 
     async fn materialize_session(
@@ -331,6 +435,8 @@ struct RecordingMobHost {
     /// While set, the lane fails every delivery for good with this reason.
     refuse_with: Mutex<Option<DeliveryFailureReason>>,
     delivered: Mutex<Vec<MemberDelivery>>,
+    /// Hold one member delivery while a second wait host recovers the store.
+    gate: Mutex<Option<Arc<Gate>>>,
     /// The idempotency key of every identity delivery asked of a mob this
     /// host holds, admitted or not.
     attempts: Mutex<Vec<String>>,
@@ -341,16 +447,33 @@ struct RecordingMobHost {
     /// While set, this host cannot read the membership of a mob it holds:
     /// asked which member a name names, it answers that it cannot say now.
     membership_unread: AtomicBool,
+    /// While set, this host answers which member the id of a holder's
+    /// member owner key names ([`ASKED_KEYING`]). Otherwise it keeps the
+    /// trait's answer, as a host that does not answer the question does,
+    /// and records nothing of it.
+    answers_for_keys: AtomicBool,
+    /// The members this host holds and wakes no holder under, each by its
+    /// mob and its id.
+    no_holders: Mutex<Vec<(String, String)>>,
+    /// While set, the member id this host names for every key it answers a
+    /// member for, whatever id the key holds.
+    keyed_as: Mutex<Option<String>>,
     /// What this host was asked about members' identities, in order:
     /// whether it holds the mob ([`ASKED_HOLDING`]), which member a name
     /// names ([`ASKED_NAMING`]) and to deliver ([`ASKED_DELIVERY`]).
     asked: Mutex<Vec<&'static str>>,
+    /// The action every question whether this host holds a mob carried,
+    /// as text.
+    holding_question_actions: Mutex<Vec<String>>,
 }
 
 /// A mob host was asked whether it holds a member's mob.
 const ASKED_HOLDING: &str = "holding";
 /// A mob host was asked which member of a mob a name names.
 const ASKED_NAMING: &str = "naming";
+/// A mob host that answers the question was asked which member of a mob
+/// the id of a holder's member owner key names.
+const ASKED_KEYING: &str = "keying";
 /// A mob host was asked to deliver to a member's identity.
 const ASKED_DELIVERY: &str = "delivery";
 
@@ -373,6 +496,15 @@ impl RecordingMobHost {
         self.asked().iter().filter(|asked| **asked == what).count()
     }
 
+    /// The action every question whether this host holds a mob carried, as
+    /// text. A delivery is no question and is not among them.
+    fn holding_question_actions(&self) -> Vec<String> {
+        self.holding_question_actions
+            .lock()
+            .expect("holding question actions")
+            .clone()
+    }
+
     fn enroll(&self, mob_id: &str, member: &str, session_id: &SessionId) {
         let mut mobs = self.mobs.lock().expect("mobs");
         if !mobs.iter().any(|mob| mob == mob_id) {
@@ -390,6 +522,15 @@ impl RecordingMobHost {
         let key = (mob_id.to_string(), member.to_string());
         self.members.lock().expect("members").remove(&key);
         self.retired.lock().expect("retired members").push(key);
+    }
+
+    /// From now on this host wakes no holder under the id `member` of the
+    /// mob `mob_id`, whether or not it holds a member under it.
+    fn wake_no_holder_under(&self, mob_id: &str, member: &str) {
+        self.no_holders
+            .lock()
+            .expect("the members no holder is woken under")
+            .push((mob_id.to_string(), member.to_string()));
     }
 
     /// The current session of the member `binding` names; `None` for a
@@ -473,6 +614,11 @@ impl SurfaceScheduleMobHost for RecordingMobHost {
             .lock()
             .expect("attempts")
             .push(identity.idempotency_key.clone());
+        let gate = self.gate.lock().expect("gate").take();
+        if let Some(gate) = gate {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
         if self.unavailable.load(Ordering::SeqCst) {
             return Err(ScheduleDomainError::DeliveryRepairDeferred {
                 detail: "the mob is stopped".to_string(),
@@ -553,6 +699,10 @@ impl SurfaceScheduleMobHost for RecordingMobHost {
             return MobIdentityHolding::CannotSay;
         };
         self.asked.lock().expect("asked").push(ASKED_HOLDING);
+        self.holding_question_actions
+            .lock()
+            .expect("holding question actions")
+            .push(format!("{:?}", binding.action()));
         if self.mobs.lock().expect("mobs").contains(&member.mob_id) {
             MobIdentityHolding::HeldHere
         } else {
@@ -586,6 +736,49 @@ impl SurfaceScheduleMobHost for RecordingMobHost {
             }
         } else {
             MobMemberNamed::NoMember
+        }
+    }
+
+    /// Which member of a mob this host holds the id of a holder's member
+    /// owner key names, among the members it wakes as holders, once a row
+    /// has it answer the question: the member enrolled under exactly that
+    /// id, unless the row has it wake no holder under it. Until then it
+    /// keeps the trait's answer and records nothing. A mob it does not hold
+    /// is not its to speak of, and while its membership cannot be read it
+    /// says so.
+    async fn member_keyed(&self, mob_id: &str, member_id: &str) -> MobMemberNamed {
+        if !self.answers_for_keys.load(Ordering::SeqCst) {
+            return MobMemberNamed::CannotSay;
+        }
+        self.asked.lock().expect("asked").push(ASKED_KEYING);
+        if !self
+            .mobs
+            .lock()
+            .expect("mobs")
+            .iter()
+            .any(|mob| mob == mob_id)
+        {
+            return MobMemberNamed::CannotSay;
+        }
+        if self.membership_unread.load(Ordering::SeqCst) {
+            return MobMemberNamed::NotNow;
+        }
+        let key = (mob_id.to_string(), member_id.to_string());
+        let wakes_no_holder = self
+            .no_holders
+            .lock()
+            .expect("the members no holder is woken under")
+            .contains(&key);
+        if wakes_no_holder || !self.members.lock().expect("members").contains_key(&key) {
+            return MobMemberNamed::NoMember;
+        }
+        let named = self
+            .keyed_as
+            .lock()
+            .expect("the id named for every key")
+            .clone();
+        MobMemberNamed::Member {
+            member_id: named.unwrap_or_else(|| member_id.to_string()),
         }
     }
 }

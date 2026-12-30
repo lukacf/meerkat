@@ -904,8 +904,8 @@ async fn a_console_caller_who_may_not_address_a_second_mob_learns_nothing_of_its
         }
     }
     // A caller whose rule selects the second mob reads an agent of it. (A
-    // read that names no agent, a list for one, is judged with no
-    // resource, which a rule that selects mobs never grants.)
+    // read that names no agent, a list for one, is served to that caller
+    // for that mob too: the rows of `console_capability_list` ask it.)
     let to_its_own_person = console_rpc(
         &app,
         OF_THE_SECOND_MOB,
@@ -1089,6 +1089,11 @@ async fn the_consoles_methods_of_the_family_tell_two_mobs_apart() {
 /// action on some agents, and what that caller's calls are answered.
 #[path = "console_capability_list_tests.rs"]
 mod console_capability_list;
+
+/// What the directory read says of a profile the host's rules refuse the
+/// caller, and of who the caller is for those rules.
+#[path = "identity_directory_cause_tests.rs"]
+mod directory_causes;
 
 // ---- An agent's own identity tools ----
 
@@ -1328,6 +1333,14 @@ async fn phase_once(
 /// decision is presented to its approvers, and the person's decide is
 /// attested by the declared ingress.
 async fn approved(host: &UnifiedRuntime, decision_id: &str) -> Result<(), String> {
+    decided(host, decision_id, true).await
+}
+
+/// The chat person [`OWNER`] decides the decision `decision_id`, approving
+/// it where `approve` and rejecting it otherwise: the decision is presented
+/// to its approvers, and the person's decide is attested by the declared
+/// ingress.
+async fn decided(host: &UnifiedRuntime, decision_id: &str, approve: bool) -> Result<(), String> {
     use meerkat_core::approval::decision::{
         ApproverId, DecisionReference, PresentationAudience, PresentationRecord,
     };
@@ -1375,7 +1388,7 @@ async fn approved(host: &UnifiedRuntime, decision_id: &str) -> Result<(), String
         "method": "meta/decisions/decide",
         "params": {
             "decision_id": decision_id,
-            "approve": true,
+            "approve": approve,
             "presented_digest": row.descriptor.subject_digest.to_string(),
             "attestation": {
                 "ingress": "chat",

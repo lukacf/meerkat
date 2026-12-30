@@ -733,6 +733,9 @@
         "package": "meerkat-connect",
         "target": "test:recipe_candidate_adapter",
         "scope": "target",
+        "features": [
+          "setup"
+        ],
         "sources": [
           "connect/crates/meerkat-connect/tests/recipe_candidate_adapter.rs"
         ]
@@ -790,6 +793,32 @@
         ],
         "sources": [
           "connect/crates/toolkit-mobkit/tests/discovery.rs"
+        ]
+      }
+    ],
+    "connect/crates/toolkit-package/tests/fixtures/node-install/activation.json": [
+      {
+        "package": "meerkat-connect",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "local-mcpb"
+        ],
+        "sources": [
+          "connect/crates/meerkat-connect/src/provisioning/mcpb.rs"
+        ]
+      }
+    ],
+    "connect/crates/toolkit-package/tests/fixtures/node-install/package.json": [
+      {
+        "package": "meerkat-connect",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "local-mcpb"
+        ],
+        "sources": [
+          "connect/crates/meerkat-connect/src/provisioning/mcpb.rs"
         ]
       }
     ],
@@ -1032,6 +1061,16 @@
         ]
       }
     ],
+    "crates/meerkat-comms/skills/mob-communication-core/SKILL.md": [
+      {
+        "package": "meerkat-comms",
+        "target": "lib",
+        "scope": "package",
+        "sources": [
+          "crates/meerkat-comms/src/lib.rs"
+        ]
+      }
+    ],
     "crates/meerkat-comms/skills/mob-communication/SKILL.md": [
       {
         "package": "meerkat-comms",
@@ -1101,6 +1140,16 @@
         ],
         "sources": [
           "crates/meerkat-runtime/tests/supervisor_bridge_command_manifest.rs"
+        ]
+      }
+    ],
+    "crates/meerkat-core/src/agent.rs": [
+      {
+        "package": "meerkat-meta",
+        "target": "test:capability_invariant_choke",
+        "scope": "target",
+        "sources": [
+          "meta/crates/meerkat-meta/tests/capability_invariant_choke.rs"
         ]
       }
     ],
@@ -1284,6 +1333,19 @@
         ]
       }
     ],
+    "crates/meerkat-machine-codegen/src/artifacts.rs": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "package",
+        "features": [
+          "machine-authority"
+        ],
+        "sources": [
+          "crates/xtask/src/private_machine_codegen.rs"
+        ]
+      }
+    ],
     "crates/meerkat-machine-kernels/src/generated/meerkat.rs": [
       {
         "package": "meerkat-machine-codegen",
@@ -1413,6 +1475,14 @@
         "sources": [
           "tests/integration/tests/e2e_fast_lane.rs"
         ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "tests/integration/tests/host_council_ceiling.rs"
+        ]
       }
     ],
     "crates/meerkat-mob/src/": [
@@ -1454,6 +1524,16 @@
         ]
       }
     ],
+    "crates/meerkat-mob/tests/forked_participant_host_ceiling.rs": [
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "tests/integration/tests/host_council_ceiling.rs"
+        ]
+      }
+    ],
     "crates/meerkat-mob/tests/support/live_plane.rs": [
       {
         "package": "meerkat-integration-tests",
@@ -1471,6 +1551,14 @@
         "scope": "target",
         "sources": [
           "tests/integration/tests/e2e_fast_lane.rs"
+        ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-mob/tests/forked_participant_host_ceiling.rs"
         ]
       }
     ],
@@ -1493,6 +1581,14 @@
       {
         "package": "meerkat-integration-tests",
         "target": "test:e2e_fast_lane",
+        "scope": "target",
+        "sources": [
+          "crates/meerkat-mob/tests/support/shared.rs"
+        ]
+      },
+      {
+        "package": "meerkat-integration-tests",
+        "target": "test:host_council_ceiling",
         "scope": "target",
         "sources": [
           "crates/meerkat-mob/tests/support/shared.rs"
@@ -1613,6 +1709,16 @@
         ]
       }
     ],
+    "crates/meerkat-schedule/src/runnable.rs": [
+      {
+        "package": "meerkat-meta",
+        "target": "test:capability_invariant_choke",
+        "scope": "target",
+        "sources": [
+          "meta/crates/meerkat-meta/tests/capability_invariant_choke.rs"
+        ]
+      }
+    ],
     "crates/meerkat-session/skills/session-management/SKILL.md": [
       {
         "package": "meerkat-session",
@@ -1620,6 +1726,16 @@
         "scope": "package",
         "sources": [
           "crates/meerkat-session/src/lib.rs"
+        ]
+      }
+    ],
+    "crates/meerkat-session/src/ephemeral.rs": [
+      {
+        "package": "meerkat-meta",
+        "target": "test:capability_invariant_choke",
+        "scope": "target",
+        "sources": [
+          "meta/crates/meerkat-meta/tests/capability_invariant_choke.rs"
         ]
       }
     ],
@@ -1701,6 +1817,16 @@
         "scope": "package",
         "sources": [
           "crates/meerkat-workgraph/src/lib.rs"
+        ]
+      }
+    ],
+    "crates/meerkat-workgraph/src/order_service.rs": [
+      {
+        "package": "meerkat-meta",
+        "target": "test:capability_invariant_choke",
+        "scope": "target",
+        "sources": [
+          "meta/crates/meerkat-meta/tests/capability_invariant_choke.rs"
         ]
       }
     ],
@@ -2995,6 +3121,8 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
           "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
@@ -3029,7 +3157,8 @@
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs",
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
-          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs"
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3039,6 +3168,8 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
           "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
@@ -3073,7 +3204,8 @@
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs",
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
-          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs"
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3083,6 +3215,8 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
           "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
@@ -3117,7 +3251,8 @@
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs",
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
-          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs"
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
         ]
       }
     ],
@@ -3138,6 +3273,8 @@
         "target": "lib",
         "scope": "target",
         "tests": [
+          "mob_generation_recovery_tlc_accepts_both_durable_source_orders",
+          "mob_generation_recovery_tlc_rejects_refusal_and_regression_mutants",
           "mob_member_removal_profile_preserves_authority_and_requires_scenario_successors",
           "mob_member_removal_tlc_controls",
           "mob_placed_completion_custody_profile_preserves_authority_and_requires_successors",
@@ -3172,7 +3309,18 @@
           "crates/xtask/src/machines/mob_remote_turn_custody.rs",
           "crates/xtask/src/machines/submit_rejection.rs",
           "crates/xtask/src/machines/mob_placed_completion_custody.rs",
-          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs"
+          "crates/xtask/src/machines/mob_placed_kickoff_custody.rs",
+          "crates/xtask/src/machines/mob_generation_recovery.rs"
+        ]
+      }
+    ],
+    "specs/machines/typed-catalog.sha256.json": [
+      {
+        "package": "xtask",
+        "target": "lib",
+        "scope": "package",
+        "sources": [
+          "crates/xtask/src/machines/typed_projections.rs"
         ]
       }
     ],
@@ -3454,6 +3602,26 @@
       "why": "The schema emitter (make regen-schemas) writes artifacts/schemas; no test reads it through this binary."
     },
     {
+      "source": "crates/meerkat-files/examples/emit-file-schemas.rs",
+      "literal": "artifacts/schemas",
+      "why": "The file schema emitter writes its output here. Its test generates the schema in memory from the service types."
+    },
+    {
+      "source": "crates/meerkat-mcp-server/src/tests/skill_resources_config_tests.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-rest/src/tests/skill_resources_config_tests.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."
+    },
+    {
+      "source": "crates/meerkat-rpc/src/router.rs",
+      "literal": "docs",
+      "why": "The documents directory of a plugin fixture that SkillResourcePlugin::new builds below a tempdir in the router's skill resource rows; they write and read only that fixture, not the repository's docs."
+    },
+    {
       "source": "crates/meerkat-workgraph/src/store/attention_weighing/witness.rs",
       "literal": "../x/..",
       "why": "A store label handed to the witness location, chosen because it is no file name: the row asserts that it still names one file inside the witness directory. Nothing is read through it."
@@ -3502,6 +3670,21 @@
       "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
       "literal": "scripts/core-workspace-args.mjs",
       "why": "Writes a fake argument helper inside the temporary Make fixture; the repository helper is not read or invoked."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/tests",
+      "why": "Creates a scripts/tests directory only inside the temporary Make fixture; no directory in the checkout is read."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/verify-exclusivity-guard-prefix.py",
+      "why": "Writes and invokes a fake Python driver inside the temporary Make fixture; the repository driver is not read or invoked."
+    },
+    {
+      "source": "crates/xtask/tests/ci_gate_requires_rmat.rs",
+      "literal": "scripts/tests/test_exclusivity_guard_prefix.py",
+      "why": "Writes and invokes a fake Python parser test inside the temporary Make fixture; the repository test script is not read or invoked."
     }
   ]
 }

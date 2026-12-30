@@ -94,6 +94,14 @@ impl From<ColdPredecessorSettleError> for SessionError {
                             ..
                         },
                     ) => SessionError::WholeBlobAuditedEndpointDivergence { id },
+                    // A store refusal that lasts until the scope is recovered
+                    // or the realm is reopened keeps its typed store error,
+                    // as the session service's own recoveries keep it.
+                    meerkat_runtime::recovery::DurableTailRecoveryError::Store(error)
+                        if error.is_refused_until_reopen() =>
+                    {
+                        SessionError::Store(Box::new(error))
+                    }
                     error => SessionError::Agent(AgentError::InternalError(format!(
                         "durable-tail recovery for session {id}: {error}"
                     ))),
@@ -196,5 +204,49 @@ mod tests {
             ColdPredecessorSettleRefusal::Session(SessionError::NotFound { id: id.clone() }),
         ));
         assert!(matches!(passed, SessionError::NotFound { id: found } if found == id));
+    }
+
+    /// A settlement whose durable-tail recovery met a store refusal that
+    /// lasts until the scope is recovered or the realm is reopened answers
+    /// the store's typed error, of which a host can ask the store's own
+    /// predicate. Any other failure of that recovery stays internal.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tail_recovery_that_met_the_stores_refusal_keeps_it_typed() {
+        use meerkat_runtime::recovery::DurableTailRecoveryError;
+        use meerkat_runtime::store::RuntimeStoreError;
+        use meerkat_runtime::store::spi::SpiError;
+
+        let id = SessionId::new();
+        let refused = mapped(
+            &id,
+            PredecessorSettlementRefusal::Tail(DurableTailRecoveryError::Store(
+                SpiError::ScopePoisoned {
+                    scope: "rt:poisoned".to_string(),
+                    cause: "the store refused the batch".to_string(),
+                }
+                .into_read(),
+            )),
+        );
+        assert!(
+            matches!(
+                &refused,
+                SessionError::Store(source)
+                    if source
+                        .downcast_ref::<RuntimeStoreError>()
+                        .is_some_and(RuntimeStoreError::is_poisoned_scope_refusal)
+            ),
+            "a recovery's refusal was answered as something else: {refused:?}"
+        );
+        let failed = mapped(
+            &id,
+            PredecessorSettlementRefusal::Tail(DurableTailRecoveryError::Store(
+                RuntimeStoreError::ReadFailed("other".to_string()),
+            )),
+        );
+        assert!(
+            matches!(failed, SessionError::Agent(AgentError::InternalError(_))),
+            "a recovery failure that is not a refusal changed its class: {failed:?}"
+        );
     }
 }

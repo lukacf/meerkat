@@ -234,6 +234,54 @@ async fn idle_on_a_direct_ask(
     observed
 }
 
+/// A direct observation a row expects unknown for `cause` alone, read as
+/// the typed answer it is. The scan repeats an attempt only while what
+/// stands between its answer and idle is something a repeat can cure, and
+/// an attempt that carries `cause` is not one of those. So where evidence
+/// moved between the two passes of that attempt the answer names `unstable`
+/// beside `cause`, and where a member's read was not available it is the
+/// unknown of [`unknown_for_an_unavailable_read`] with `cause` in it. Both
+/// are correct answers: the row then asks again within the step bound, and
+/// every answer on the way must be one of those. Any other answer fails the
+/// row with the answer it got. When the scan repeats is the scan's own:
+/// nothing here changes it.
+async fn unknown_on_a_direct_ask(
+    handle: &MobHandle,
+    what: &str,
+    cause: MobUnknownCause,
+) -> MobIdleObservation {
+    let waited = tokio::time::timeout(STEP, async {
+        loop {
+            let observed = handle.observe_idle().await.expect("observe");
+            let causes = causes_of(&observed);
+            if causes == [cause] {
+                break observed;
+            }
+            let named = causes.contains(&cause);
+            let moved_beside = causes
+                .iter()
+                .all(|other| *other == cause || *other == MobUnknownCause::Unstable);
+            assert!(
+                named && (moved_beside || unknown_for_an_unavailable_read(&observed, &[cause])),
+                "{what}: expected unknown for {cause:?} alone, or beside it evidence that moved \
+                 or a member read that was not available: {observed:?}"
+            );
+            eprintln!(
+                "ROW {what}: a conservative unknown on the way to {cause:?} alone: {observed:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let Ok(observed) = waited else {
+        panic!(
+            "{what}: the mob did not stand unknown for {cause:?} alone: {:?}",
+            handle.observe_idle().await
+        );
+    };
+    observed
+}
+
 /// Observe `handle` until the observation satisfies `settled`, within the
 /// step bound.
 async fn observed_on(
@@ -1050,14 +1098,23 @@ async fn the_scan_does_not_wait_for_the_operations_adapters_bindings() {
         loop {
             test_seam::ask_ops_adapter(&mob_id);
             let observed = scene.handle.observe_idle().await.expect("observe");
-            if let Some(adapter) = test_seam::take_ops_adapter(&mob_id) {
+            // An observation whose member read was not available on an
+            // attempt, or whose every attempt found its passes differing,
+            // does not stand idle though its scan hands out the adapter.
+            // Wait for the settled state this step asserts: a scan that
+            // handed out the adapter and stood idle. An adapter handed out
+            // with an observation that did not stand idle is dropped, and
+            // the next round asks again.
+            if let Some(adapter) = test_seam::take_ops_adapter(&mob_id)
+                && observed.standing() == MobStanding::Idle
+            {
                 break (adapter, observed);
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("a scan of the running mob hands out its adapter");
+    .expect("a scan of the running mob hands out its adapter and stands idle");
     assert_eq!(before.standing(), MobStanding::Idle, "{before:?}");
 
     // Another thread holds the bindings' lock, as a holder that calls the
@@ -1272,7 +1329,15 @@ async fn a_member_of_another_mob_seated_under_a_members_session_is_unknown() {
 
     let observed = scene
         .observed_when("unknown by another mob's member", |observed| {
-            observed.unread.owned_mob_members_unread == 1 && observed.accounted.is_none()
+            // An attempt whose read of a member was not available, or whose
+            // two passes differ, names a second cause beside this one for
+            // that observation. Wait for the settled state this row
+            // asserts: the seated member is the only unknown, and the
+            // released read answers idle.
+            observed.unread.owned_mob_members_unread == 1
+                && observed.accounted.is_none()
+                && causes_of(observed) == [MobUnknownCause::OwnedMobMembersUnread]
+                && observed.is_idle()
         })
         .await;
     eprintln!("ROW another mob's member is seated under a member's session: {observed:?}");
@@ -1354,7 +1419,14 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         .expect("register the other mob's member");
     let seating = scene
         .observed_when("busy by a member being seated", |observed| {
+            // An observation whose two passes differ, or one that saw work
+            // of the session's own in a pass, also counts one member with
+            // work. Wait for the settled state this step asserts: the only
+            // work is the member being seated, and the second word stands
+            // idle.
             observed.accounted.member_work == 1
+                && observed.accounted.member_work_seating_only == 1
+                && observed.without_seated_members(0).standing() == MobStanding::Idle
         })
         .await;
     eprintln!("ROW a member being seated: {}", words(&seating));
@@ -1372,7 +1444,15 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         .expect("the other mob's member is seated");
     let seated = scene
         .observed_when("unknown by a seated member", |observed| {
-            observed.unread.owned_mob_members_unread == 1 && observed.accounted.is_none()
+            // An attempt whose read of a member was not available, or whose
+            // two passes differ, names a second cause beside this one for
+            // that observation. Wait for the settled state this step
+            // asserts: the seated member is the only unknown, and the
+            // second word stands idle.
+            observed.unread.owned_mob_members_unread == 1
+                && observed.accounted.is_none()
+                && causes_of(observed) == [MobUnknownCause::OwnedMobMembersUnread]
+                && observed.without_seated_members(0).standing() == MobStanding::Idle
         })
         .await;
     eprintln!("ROW the member seated: {}", words(&seated));
@@ -1441,7 +1521,15 @@ async fn the_second_word_leaves_out_the_members_a_session_seats_in_every_phase()
         .expect("the other mob's member retires");
     let retiring = scene
         .observed_when("busy by a member being retired", |observed| {
+            // The end of the session's own operation above wakes the
+            // session, and while that short run lasts the session has work
+            // of its own; an observation whose two passes straddle the
+            // run's start or end is unstable. Wait for the settled state
+            // this step asserts: the only work is the retiring member, and
+            // the second word stands idle.
             observed.accounted.member_work == 1
+                && observed.accounted.member_work_seating_only == 1
+                && observed.without_seated_members(0).standing() == MobStanding::Idle
         })
         .await;
     eprintln!("ROW a member being retired: {}", words(&retiring));
@@ -1648,9 +1736,37 @@ async fn a_mob_whose_autonomous_member_is_at_rest_stands_idle() {
         }
     })
     .await;
-    let read = service
-        .runtime_adapter
-        .session_quiescence(&session_id, &comms);
+    // A runtime read that does not wait answers "unavailable" at once where
+    // a lock it needs is write-held: a correct answer, and never "quiet".
+    // The row asks again within the step bound and judges the first answer
+    // that is not one of those.
+    let answered = tokio::time::timeout(STEP, async {
+        loop {
+            let read = service
+                .runtime_adapter
+                .session_quiescence(&session_id, &comms);
+            if !matches!(
+                &read,
+                meerkat_runtime::SessionQuiescenceRead::Unavailable(
+                    meerkat_runtime::SessionQuiescenceUnavailable::SessionMapBusy
+                        | meerkat_runtime::SessionQuiescenceUnavailable::OperationsRegistryBusy
+                )
+            ) {
+                break read;
+            }
+            eprintln!("ROW an autonomous member at rest, a writer held the read: {read:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let Ok(read) = answered else {
+        panic!(
+            "the member's read stayed held by a writer: {:?}",
+            service
+                .runtime_adapter
+                .session_quiescence(&session_id, &comms)
+        );
+    };
     eprintln!("ROW an autonomous member at rest, quiescence read: {read:?}");
     eprintln!("ROW an autonomous member at rest, observation: {last:?}");
     assert!(
@@ -1808,7 +1924,16 @@ async fn an_item_in_a_marked_object_is_busy_and_a_gone_object_is_unknown() {
     );
     marks.note_inbox_handover(&scene.first_session, &gone, None, HandoverSite::Row);
     drop(gone);
-    let unknown = scene.handle.observe_idle().await.expect("observe");
+    // The turn that took the item has ended, and its runtime may still count
+    // a step of its own after that. An observation such a step falls into
+    // names `unstable` beside the cause, a correct answer, and the row asks
+    // again within the step bound until the cause stands alone.
+    let unknown = unknown_on_a_direct_ask(
+        &scene.handle,
+        "a marked object is gone",
+        MobUnknownCause::PeerDeliveryUnconfirmed,
+    )
+    .await;
     eprintln!("ROW a marked object is gone, UNKNOWN: {unknown:?}");
     assert_eq!(
         causes_of(&unknown),
@@ -1817,7 +1942,12 @@ async fn an_item_in_a_marked_object_is_busy_and_a_gone_object_is_unknown() {
     );
     assert_eq!(unknown.unread.peer_delivery_unconfirmed, 1, "{unknown:?}");
     assert!(unknown.accounted.is_none(), "{unknown:?}");
-    let still = scene.handle.observe_idle().await.expect("observe");
+    let still = unknown_on_a_direct_ask(
+        &scene.handle,
+        "the gone object, asked again",
+        MobUnknownCause::PeerDeliveryUnconfirmed,
+    )
+    .await;
     assert_eq!(
         causes_of(&still),
         [MobUnknownCause::PeerDeliveryUnconfirmed],
@@ -1897,10 +2027,11 @@ async fn the_marks_of_a_mobs_last_member_end_when_its_retirement_archived_its_se
         "ROW the last member retired, the first observation: {:?}",
         ended.standing()
     );
-    for _ in 0..40 {
-        if ended.standing() == MobStanding::Idle {
-            break;
-        }
+    // The retirement's terminal ends the marks; the scan reads that on a
+    // later observation. The wait has the file's step bound, as its other
+    // waits do.
+    let deadline = tokio::time::Instant::now() + STEP;
+    while ended.standing() != MobStanding::Idle && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
         ended = scene.handle.observe_idle().await.expect("observe");
     }
@@ -2209,7 +2340,14 @@ async fn a_cancelled_flow_run_marks_the_member_it_dispatched_to_and_no_other() {
     service.release_runtime_turns();
 
     let marked = observed_on(&handle, "unknown by the aborted run alone", |observed| {
-        observed.unread.aborted_task_left_work > 0 && observed.accounted.is_none()
+        // The held turn is released just above. An attempt whose read of a
+        // member was not available, or whose two passes differ, names a
+        // second cause beside this one for that observation. Wait for the
+        // settled state this step asserts: the aborted run's mark is the
+        // only unknown. How many members it marks stays an assertion.
+        observed.unread.aborted_task_left_work > 0
+            && observed.accounted.is_none()
+            && causes_of(observed) == [MobUnknownCause::AbortedTaskLeftWork]
     })
     .await;
     eprintln!("ROW a flow run's task was aborted past its grace: {marked:?}");
@@ -3508,7 +3646,19 @@ async fn a_dormant_member_whose_store_does_not_answer_keeps_the_mob_unknown() {
     // The double does not support the read of the delivery authority. What
     // the release left behind drains on the actor's own loop first.
     let unsupported = observed_on(&scene.handle, "settled", |observed| {
-        observed.standing() != MobStanding::Busy
+        // An attempt whose read of a member was not available, or whose
+        // two passes differ, names a second cause beside this one for that
+        // observation. Wait for the settled state this step asserts: the
+        // unreadable session is the only unknown. An observation that
+        // stands idle on the way fails the row here: the wait must not
+        // pass over one. How many sessions it counts stays an assertion.
+        assert_ne!(
+            observed.standing(),
+            MobStanding::Idle,
+            "a mob whose dormant member's store does not answer never stands idle on the \
+             way: {observed:?}"
+        );
+        causes_of(observed) == [MobUnknownCause::SessionsNotReadable]
     })
     .await;
     eprintln!("ROW a dormant member, the delivery authority read unsupported: {unsupported:?}");

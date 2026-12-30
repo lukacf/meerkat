@@ -23,7 +23,7 @@ use crate::realtime_transcript_sidecar::{
     PreparedRealtimeTranscriptRebase, RealtimeTranscriptSidecarError,
     RealtimeTranscriptSnapshotReasonV1, SessionRealtimeTranscriptProjection,
 };
-use crate::service::MobToolAuthorityContext;
+use crate::service::{MobToolAuthorityContext, SessionError, SessionRestoreRecord};
 use crate::session_durable_config_authority;
 use crate::time_compat::SystemTime;
 #[cfg(target_arch = "wasm32")]
@@ -117,10 +117,14 @@ impl SessionGeneration {
 }
 
 #[cfg(test)]
+mod abandoned_scan_tests;
+#[cfg(test)]
 mod activation_places_tests;
 mod activation_retirement;
 #[cfg(test)]
 mod assistant_message_identity_tests;
+#[cfg(test)]
+mod assistant_rows_pressure_tests;
 pub mod context_control;
 mod digest_accumulator;
 mod guidance;
@@ -149,7 +153,7 @@ mod transcript_history;
 
 pub(crate) use activation_retirement::{ActivationRetirement, with_retired_activation_bodies};
 pub use digest_accumulator::TranscriptDigestMidstate;
-pub(crate) use digest_accumulator::TranscriptMessages;
+pub(crate) use digest_accumulator::{TranscriptMessages, TranscriptRowsStamp};
 pub use guidance::{
     GuidanceBuildRoad, GuidanceDeferReason, GuidanceRoad, GuidanceRunStartOutcome,
     GuidanceStateError, GuidanceUnavailableReason, ProductGuidance, SessionGuidance,
@@ -180,7 +184,7 @@ pub use instruction_activation::{
 };
 pub(crate) use instruction_activation::{
     instruction_activation_offsets, instruction_activation_places,
-    project_instruction_activation_rows, refuse_own_retired_activation_head,
+    project_instruction_activation_rows_in_place, refuse_own_retired_activation_head,
     retired_activation_row, superseded_activation_rows,
 };
 pub(crate) use instruction_target::InstructionFold;
@@ -1720,6 +1724,11 @@ impl SessionMetadataDocument {
     pub fn try_into_view(self) -> Result<PersistedSessionMetadataView, serde_json::Error> {
         PersistedSessionMetadataView::try_from_metadata_map(self.session_id, &self.metadata)
     }
+
+    /// Project the committed document for a caller without returning decoder details.
+    pub fn restore_into_view(self) -> Result<PersistedSessionMetadataView, SessionError> {
+        PersistedSessionMetadataView::restore_from_metadata_map(self.session_id, &self.metadata)
+    }
 }
 
 /// Partially decode a persisted session envelope into its metadata-only
@@ -1932,6 +1941,14 @@ fn persisted_session_decode_error(message: impl Into<String>) -> serde_json::Err
         std::io::ErrorKind::InvalidData,
         message.into(),
     ))
+}
+
+/// The settings decoded together from one snapshot before actor construction.
+/// A missing record is distinct from a rejected one.
+pub struct RestoredSessionSettings {
+    pub metadata: Option<SessionMetadata>,
+    pub deferred_turn: Option<SessionDeferredTurnState>,
+    pub build_state: Option<SessionBuildState>,
 }
 
 impl Session {
@@ -4155,10 +4172,11 @@ pub struct SessionRunCursor {
     /// transcript a compaction rewrote; see
     /// [`crate::SessionCheckpointer::rebase_run`]), with this commit or an
     /// earlier one: its inputs are already in the committed history, so a
-    /// failure of the run consumes them and never replays them. Set on the
-    /// re-base's own commit and on every later commit of the run, a resumed
-    /// run's included. A cursor without the field reads `false`, and a cursor
-    /// that is `false` is written without it.
+    /// failure of the run never replays them. They end with the run:
+    /// consumed where the run ends in a terminal of its own, abandoned
+    /// otherwise. Set on the re-base's own commit and on every later commit
+    /// of the run, a resumed run's included. A cursor without the field
+    /// reads `false`, and a cursor that is `false` is written without it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub rebased: bool,
 }
@@ -5795,11 +5813,22 @@ impl SessionDeferredTurnState {
     }
 
     /// Stage one callback tool-results message for the next turn.
+    ///
+    /// A callback's result is a tool result entering the session. One the
+    /// session cannot keep (structured data or host data that uses a
+    /// reserved JSON key, nests deeper than a value is kept, or cannot be
+    /// written) is replaced, before anything of it is staged, by the tool
+    /// error that answers its call, as in a round: the staged document
+    /// never holds it.
     pub fn try_stage_tool_results(
         &mut self,
         results: Vec<ToolResult>,
         accepted_at: SystemTime,
     ) -> Result<usize, DeferredToolResultsIngressError> {
+        let results: Vec<ToolResult> = results
+            .into_iter()
+            .map(crate::reserved_json_key::UnkeptToolResult::kept_or_tool_error)
+            .collect();
         let mut incoming_by_id = BTreeMap::new();
         for result in &results {
             if incoming_by_id
@@ -6000,6 +6029,27 @@ impl From<ModelBoundaryProjectionError> for crate::error::AgentError {
             error.to_string(),
         ))
     }
+}
+
+/// Everything [`Session::messages_for_model_boundary`] reads of its
+/// session: which rows the transcript holds, whose session it is (a row
+/// reads differently to the session that wrote it and to one that copied
+/// it) and the session's undelivered fork seed. The projection is a function
+/// of these and nothing else, so two sessions with equal inputs project the
+/// same model boundary, and whoever kept something computed from a
+/// projection compares the inputs to learn whether the session still
+/// projects it.
+///
+/// A step added to the projection that reads another fact of the session
+/// adds that fact here.
+///
+/// Process-local, like the [`TranscriptRowsStamp`] it holds: never stored,
+/// never sent.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ModelBoundaryInputs {
+    rows: TranscriptRowsStamp,
+    session_id: SessionId,
+    fork_seed: Option<serde_json::Value>,
 }
 
 /// Failure when appending an identity-bearing System message.
@@ -6763,7 +6813,12 @@ impl Session {
         // index. `None` means the buffer is byte-identical, so the retained
         // midstate stays valid. Either way audited graph metadata is
         // independent and remains untouched.
-        let buffer = self.messages.begin_in_place_scan();
+        //
+        // The scan changes no row below `start`, and says so as it begins:
+        // a caller that drops this future between two rows leaves a scan
+        // that never reports, and the next scan resolves it from that row
+        // on, as the error return below does.
+        let buffer = self.messages.begin_in_place_scan_from(start);
         let lowest_mutated = match crate::image_content::externalize_messages_from_reporting_lowest(
             blob_store, buffer, start,
         )
@@ -7250,13 +7305,8 @@ impl Session {
         committed
     }
 
-    /// Apply an identity-bearing provider realtime transcript event.
-    ///
-    /// This is the canonical append authority for provider-managed realtime
-    /// turns. Provider item ids, predecessor links, and content segment ids
-    /// reduce into the in-memory projection while the exact typed event is
-    /// appended to the authenticated HeadCanonical component sidecar.
-    /// WholeBlob serialization alone materializes the accumulated projection.
+    /// Append a previously validated event. For live provider input, use
+    /// [`Self::try_append_realtime_transcript_event`] to handle rejection.
     pub fn append_realtime_transcript_event(
         &mut self,
         event: RealtimeTranscriptEvent,
@@ -7264,6 +7314,8 @@ impl Session {
         self.append_realtime_transcript_event_with_origin(event, None)
     }
 
+    /// Append a previously validated event from a channel. Live callers
+    /// use [`Self::try_append_realtime_transcript_event_for_channel`].
     pub fn append_realtime_transcript_event_for_channel(
         &mut self,
         event: RealtimeTranscriptEvent,
@@ -7277,18 +7329,54 @@ impl Session {
         event: RealtimeTranscriptEvent,
         channel_id: Option<crate::LiveChannelId>,
     ) -> RealtimeTranscriptApplyOutcome {
+        self.try_append_realtime_transcript_event_with_origin(event, channel_id)
+            .unwrap_or_else(|err| {
+                fail_closed_generated_restore(
+                    "realtime-transcript",
+                    <serde_json::Error as serde::de::Error>::custom(err),
+                )
+            })
+    }
+
+    /// Apply an identity-bearing live event through the canonical reducer.
+    /// A refusal is recoverable. The sidecar, rows and usage advance only
+    /// after the reducer accepts the event. HeadCanonical retains the exact
+    /// typed event in its authenticated sidecar. WholeBlob serialization
+    /// materializes the accumulated projection.
+    pub fn try_append_realtime_transcript_event(
+        &mut self,
+        event: RealtimeTranscriptEvent,
+    ) -> Result<RealtimeTranscriptApplyOutcome, crate::error::AgentError> {
+        self.try_append_realtime_transcript_event_with_origin(event, None)
+    }
+
+    /// Apply a live event with its originating channel under the same
+    /// authority as [`Self::try_append_realtime_transcript_event`].
+    pub fn try_append_realtime_transcript_event_for_channel(
+        &mut self,
+        event: RealtimeTranscriptEvent,
+        channel_id: crate::LiveChannelId,
+    ) -> Result<RealtimeTranscriptApplyOutcome, crate::error::AgentError> {
+        self.try_append_realtime_transcript_event_with_origin(event, Some(channel_id))
+    }
+
+    fn try_append_realtime_transcript_event_with_origin(
+        &mut self,
+        event: RealtimeTranscriptEvent,
+        channel_id: Option<crate::LiveChannelId>,
+    ) -> Result<RealtimeTranscriptApplyOutcome, crate::error::AgentError> {
         let applied = match channel_id {
             Some(channel) => self
                 .realtime_transcript
                 .apply_event_from_channel(event, Some(channel)),
             None => self.realtime_transcript.apply_event(event),
         };
-        let (commit, recorded) = applied.unwrap_or_else(|err| {
-            fail_closed_generated_restore(
-                "realtime-transcript",
-                <serde_json::Error as serde::de::Error>::custom(err),
-            )
-        });
+        let (commit, recorded) = applied.map_err(|err| match err {
+            RealtimeTranscriptSidecarError::Reducer(rejection) => {
+                crate::error::AgentError::ConfigError(rejection.to_string())
+            }
+            other => crate::error::AgentError::InternalError(other.to_string()),
+        })?;
         let start = self.messages.len() as u64;
         let messages = commit
             .messages
@@ -7326,7 +7414,7 @@ impl Session {
         if commit.usage != Usage::default() {
             self.record_cumulative_usage(commit.usage);
         }
-        commit.outcome
+        Ok(commit.outcome)
     }
 
     /// Preview replay/rejection for non-text realtime user content without
@@ -7436,13 +7524,31 @@ impl Session {
         content_index: u32,
         observation_id: Option<crate::LiveContextObservationId>,
     ) -> Result<crate::LiveAssistantPlaybackTarget, crate::error::AgentError> {
+        if observation_id
+            .as_ref()
+            .is_some_and(|id| id.channel_id() != channel_id)
+        {
+            return Err(crate::error::AgentError::ConfigError(
+                "live assistant playback observation channel mismatch".into(),
+            ));
+        }
+        let state = self.realtime_transcript.state();
+        // The receipt registry has one entry per provider item. Returning a
+        // target here would let callers bind a fresh output handle to a
+        // terminal item, even if the replay did not mutate the transcript.
+        if state.has_playback_settlement(item_id) {
+            return Err(crate::error::AgentError::ConfigError(
+                "live assistant playback target already settled".into(),
+            ));
+        }
         if let Some(existing) = realtime_transcript_revision::live_assistant_playback_target(
-            self.realtime_transcript.state(),
+            state,
             channel_id.as_str(),
             item_id,
             content_index,
         ) {
-            if existing.response_id() == response_id {
+            if existing.response_id() == response_id && existing.interaction_id() == interaction_id
+            {
                 if observation_id
                     .as_ref()
                     .is_some_and(|id| existing.context_observation_id() != Some(id))
@@ -7456,10 +7562,10 @@ impl Session {
             }
 
             return Err(crate::error::AgentError::ConfigError(
-                "live assistant playback target response identity mismatch".to_string(),
+                "live assistant playback target admission mismatch".to_string(),
             ));
         }
-        let _ = self.append_realtime_transcript_event(
+        self.try_append_realtime_transcript_event(
             RealtimeTranscriptEvent::AssistantPlaybackTargetAdmitted {
                 channel_id: channel_id.to_string(),
                 interaction_id,
@@ -7468,7 +7574,7 @@ impl Session {
                 content_index,
             }
             .with_context_observation(observation_id),
-        );
+        )?;
         realtime_transcript_revision::live_assistant_playback_target(
             self.realtime_transcript.state(),
             channel_id.as_str(),
@@ -7481,6 +7587,14 @@ impl Session {
                     .to_string(),
             )
         })
+    }
+
+    /// A provider item with a terminal receipt cannot start new playback,
+    /// even under a different interaction or segment identity.
+    pub fn has_live_assistant_playback_settlement(&self, item_id: &str) -> bool {
+        self.realtime_transcript
+            .state()
+            .has_playback_settlement(item_id)
     }
 
     pub fn live_assistant_playback_settlement(
@@ -7511,7 +7625,7 @@ impl Session {
         item_id: &str,
         content_index: u32,
     ) -> Result<(), crate::error::AgentError> {
-        let _ = self.append_realtime_transcript_event(
+        self.try_append_realtime_transcript_event(
             RealtimeTranscriptEvent::AssistantPlaybackTargetResolved {
                 channel_id: channel_id.to_string(),
                 interaction_id,
@@ -7519,7 +7633,7 @@ impl Session {
                 item_id: item_id.to_string(),
                 content_index,
             },
-        );
+        )?;
         Ok(())
     }
 
@@ -7537,7 +7651,7 @@ impl Session {
         stop_reason: crate::StopReason,
         usage: crate::TurnUsage,
     ) -> Result<(), crate::error::AgentError> {
-        let _ = self.append_realtime_transcript_event(
+        self.try_append_realtime_transcript_event(
             RealtimeTranscriptEvent::AssistantPlaybackTerminalObserved {
                 channel_id: channel_id.to_string(),
                 interaction_id,
@@ -7548,7 +7662,7 @@ impl Session {
                 stop_reason,
                 usage,
             },
-        );
+        )?;
         Ok(())
     }
 
@@ -7567,6 +7681,17 @@ impl Session {
             item_id,
             content_index,
         )
+    }
+
+    /// The session has one active playback slot across all channels.
+    /// Callers must still match its exact identity before resolving it.
+    #[must_use]
+    pub fn active_live_assistant_playback_target(
+        &self,
+    ) -> Option<crate::LiveAssistantPlaybackTarget> {
+        self.realtime_transcript
+            .state()
+            .active_live_assistant_playback_target()
     }
 
     /// Return the one active assistant playback target for an exact channel.
@@ -7935,6 +8060,10 @@ impl Session {
         &self,
         messages: &[Message],
     ) -> Result<Vec<Message>, ModelBoundaryProjectionError> {
+        crate::digest_observability::record_transcript_pass(
+            crate::digest_observability::TranscriptPass::BoundaryProjection,
+            messages.len(),
+        );
         // Every operator-instruction entry row read here holds the bytes its
         // typed identity names: the transcript buffer verifies each row once,
         // and a row cannot change in place without dropping that record.
@@ -7950,6 +8079,12 @@ impl Session {
                 .get(crate::fork_notice::SESSION_FORK_SEED_KEY),
         );
         let forked = crate::fork_notice::project_fork_rows(self.id(), messages, copied.as_ref());
+        if forked.is_some() {
+            crate::digest_observability::record_transcript_pass(
+                crate::digest_observability::TranscriptPass::BoundaryCopy,
+                messages.len(),
+            );
+        }
         let messages = forked.as_deref().unwrap_or(messages);
         // A key whose newest activation row is the session's own keeps that
         // row's body; a torn document that retired it fails closed. The
@@ -7961,14 +8096,18 @@ impl Session {
                 reason,
             }
         })?;
-        let prompts = crate::types::materialize_latest_system_prompt_versions(messages);
-        let mut projected =
-            project_instruction_activation_rows(self.id(), &prompts).map_err(|reason| {
-                ModelBoundaryProjectionError {
-                    session_id: self.id().clone(),
-                    reason,
-                }
-            })?;
+        // The one copy of the rows: every later step writes into it.
+        let mut projected = crate::types::materialize_latest_system_prompt_versions(messages);
+        crate::digest_observability::record_transcript_pass(
+            crate::digest_observability::TranscriptPass::BoundaryCopy,
+            messages.len(),
+        );
+        project_instruction_activation_rows_in_place(self.id(), &mut projected).map_err(
+            |reason| ModelBoundaryProjectionError {
+                session_id: self.id().clone(),
+                reason,
+            },
+        )?;
         // Operator-instruction entries a fork copied read as history in the
         // child.
         operator_instructions::project_verified_operator_instruction_messages_in_place(
@@ -7977,6 +8116,40 @@ impl Session {
         );
         crate::types::strip_tool_result_host_metadata(&mut projected);
         Ok(projected)
+    }
+
+    /// Which rows this session's transcript buffer holds
+    /// ([`TranscriptRowsStamp`]): process-local, never stored, never sent.
+    /// It is not the transcript's revision
+    /// ([`Self::transcript_revision`]), which is the durable digest of the
+    /// rows: two sessions read back from one stored document have one
+    /// revision and two stamps.
+    pub(crate) fn transcript_rows_stamp(&self) -> TranscriptRowsStamp {
+        self.messages.rows_stamp()
+    }
+
+    /// The sums a pressure estimate takes of the transcript's assistant
+    /// rows, with their shape, when the transcript buffer can vouch for
+    /// them. The buffer measures each assistant row once and keeps the
+    /// sums; they are process-local, never stored, never sent, and part of
+    /// no digest ([`crate::agent::compact::AssistantRowsPressure`]).
+    pub(crate) fn assistant_rows_pressure(
+        &self,
+    ) -> Option<crate::agent::compact::AssistantRowsPressure> {
+        self.messages.assistant_rows_pressure()
+    }
+
+    /// Everything [`Self::messages_for_model_boundary`] reads of this
+    /// session: see [`ModelBoundaryInputs`].
+    pub(crate) fn model_boundary_inputs(&self) -> ModelBoundaryInputs {
+        ModelBoundaryInputs {
+            rows: self.transcript_rows_stamp(),
+            session_id: self.id().clone(),
+            fork_seed: self
+                .metadata()
+                .get(crate::fork_notice::SESSION_FORK_SEED_KEY)
+                .cloned(),
+        }
     }
 
     /// The text [`Session::last_assistant_text`] returns, paired with the
@@ -8556,6 +8729,56 @@ impl Session {
     /// Try to load SessionMetadata through generated restore authority.
     pub fn try_session_metadata(&self) -> Result<Option<SessionMetadata>, serde_json::Error> {
         try_session_metadata_from_map(&self.metadata)
+    }
+
+    /// Read metadata for a caller, preserving absence and redacting decoder details.
+    pub fn restored_metadata(&self) -> Result<Option<SessionMetadata>, SessionError> {
+        self.try_session_metadata()
+            .map_err(|_| SessionError::restore_rejected(SessionRestoreRecord::Metadata))
+    }
+
+    /// Read lifecycle terminal for a caller, preserving absence and redacting decoder details.
+    pub fn restored_lifecycle_terminal(
+        &self,
+    ) -> Result<Option<SessionLifecycleTerminal>, SessionError> {
+        self.try_lifecycle_terminal()
+            .map_err(|_| SessionError::restore_rejected(SessionRestoreRecord::LifecycleTerminal))
+    }
+
+    /// Read build state for a caller, preserving absence and redacting decoder details.
+    pub fn restored_build_state(&self) -> Result<Option<SessionBuildState>, SessionError> {
+        self.try_build_state()
+            .map_err(|_| SessionError::restore_rejected(SessionRestoreRecord::BuildState))
+    }
+
+    /// Check the exact body selected for actor construction before handing
+    /// it to code that relies on already restored machine facts. Independent
+    /// observations such as history need only decode the records they use.
+    pub fn validate_for_resume(&self) -> Result<(), SessionError> {
+        self.restore_settings()
+            .map(drop)
+            .map_err(SessionError::restore_rejected)
+    }
+
+    /// Decode the selected snapshot once. The runtime store remains the
+    /// authority for archive status even when the document terminal decodes.
+    pub fn restore_settings(&self) -> Result<RestoredSessionSettings, SessionRestoreRecord> {
+        let metadata = self
+            .try_session_metadata()
+            .map_err(|_| SessionRestoreRecord::Metadata)?;
+        let deferred_turn = self
+            .try_deferred_turn_state()
+            .map_err(|_| SessionRestoreRecord::DeferredTurn)?;
+        self.try_lifecycle_terminal()
+            .map_err(|_| SessionRestoreRecord::LifecycleTerminal)?;
+        let build_state = self
+            .try_build_state()
+            .map_err(|_| SessionRestoreRecord::BuildState)?;
+        Ok(RestoredSessionSettings {
+            metadata,
+            deferred_turn,
+            build_state,
+        })
     }
 
     /// Store durable deferred-turn control state in the session metadata map.
@@ -11810,19 +12033,38 @@ impl PersistedSessionMetadataView {
         session_id: SessionId,
         metadata: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            session_id,
-            session_metadata: try_session_metadata_from_map(metadata)?,
-            lifecycle_terminal: try_lifecycle_terminal_from_map(metadata)?,
-        })
+        Self::decode(session_id, metadata).map_err(|(_, error)| error)
     }
 
     /// Project the view from a fully materialized session document.
     pub fn try_from_session(session: &Session) -> Result<Self, serde_json::Error> {
+        Self::try_from_metadata_map(session.id().clone(), session.metadata())
+    }
+
+    /// Preserve the failed record for callers without disclosing its contents.
+    pub fn restore_from_metadata_map(
+        session_id: SessionId,
+        metadata: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, SessionError> {
+        Self::decode(session_id, metadata)
+            .map_err(|(record, _)| SessionError::restore_rejected(record))
+    }
+
+    /// Apply the same caller projection when a store supplies a full snapshot.
+    pub fn restore_from_session(session: &Session) -> Result<Self, SessionError> {
+        Self::restore_from_metadata_map(session.id().clone(), session.metadata())
+    }
+
+    fn decode(
+        session_id: SessionId,
+        metadata: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Self, (SessionRestoreRecord, serde_json::Error)> {
         Ok(Self {
-            session_id: session.id().clone(),
-            session_metadata: session.try_session_metadata()?,
-            lifecycle_terminal: session.try_lifecycle_terminal()?,
+            session_id,
+            session_metadata: try_session_metadata_from_map(metadata)
+                .map_err(|error| (SessionRestoreRecord::Metadata, error))?,
+            lifecycle_terminal: try_lifecycle_terminal_from_map(metadata)
+                .map_err(|error| (SessionRestoreRecord::LifecycleTerminal, error))?,
         })
     }
 
@@ -11836,6 +12078,43 @@ impl PersistedSessionMetadataView {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
+
+    #[test]
+    fn restore_rejected_preserves_record_kind_and_absence() {
+        fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        assert_unwind_safe::<crate::SurfaceSessionRecoveryError>();
+        let empty = Session::new();
+        assert!(empty.restored_metadata().unwrap().is_none());
+        empty.validate_for_resume().unwrap();
+        for (key, record) in [
+            (SESSION_METADATA_KEY, "metadata"),
+            (SESSION_DEFERRED_TURN_STATE_KEY, "deferred_turn"),
+            (SESSION_LIFECYCLE_TERMINAL_KEY, "lifecycle_terminal"),
+            (SESSION_BUILD_STATE_KEY, "build_state"),
+        ] {
+            let mut session = Session::new();
+            let sentinel = serde_json::json!("private test value");
+            session.set_metadata_unchecked(key, sentinel.clone());
+            let Err(crate::SurfaceSessionRecoveryError::RestoreRejected(category)) =
+                crate::session_recovery::SessionDefaults::from_session(&session)
+            else {
+                panic!("a rejected snapshot must not supply defaults");
+            };
+            assert_eq!(serde_json::to_value(category).unwrap(), record);
+            let refusal = session.validate_for_resume().unwrap_err();
+            assert!(refusal.is_restore_rejected());
+            assert!(!refusal.to_string().contains("private test value"));
+            assert_eq!(
+                refusal.structured_data().unwrap(),
+                serde_json::json!({
+                    "kind": "session_restore_rejected",
+                    "record": record,
+                    "retryable": false
+                })
+            );
+            assert_eq!(session.metadata().get(key), Some(&sentinel));
+        }
+    }
 
     #[test]
     fn a_system_notice_record_appends_its_requests_once_with_its_notice() {
@@ -15946,6 +16225,297 @@ mod tests {
             }))
             .expect("origins committed before the field existed still load");
         assert!(restored.provider_item_ids().is_empty());
+    }
+
+    #[test]
+    fn live_playback_settled_start_replay_never_reoccupies_the_slot() {
+        let channel = crate::LiveChannelId::new("live");
+        let interaction = crate::InteractionId::new();
+        let start = |session: &mut Session| {
+            session.admit_live_assistant_playback_target(&channel, interaction, "a", "item-a", 0)
+        };
+        let settled = crate::LiveAssistantPlaybackSettlement {
+            evidence: crate::LiveAssistantPlaybackEvidence::Unmeasured,
+            authoritative_final: None,
+            completion: None,
+        };
+        let close = RealtimeTranscriptEvent::AssistantPlaybackTerminalSettled {
+            channel_id: channel.to_string(),
+            interaction_id: interaction,
+            response_id: "a".into(),
+            item_id: "item-a".into(),
+            content_index: 0,
+            settlement: Box::new(settled.clone()),
+        };
+        let mut session = Session::new();
+        let target = start(&mut session).unwrap();
+        session
+            .try_append_realtime_transcript_event(close.clone())
+            .unwrap();
+        let mut wire = serde_json::to_value(&session).unwrap();
+        let restored: Session = serde_json::from_value(wire.clone()).unwrap();
+        // An earlier writer might have saved the duplicate admission.
+        wire["metadata"][SESSION_REALTIME_TRANSCRIPT_STATE_KEY]["assistant_playback_target"] =
+            serde_json::to_value(&target).unwrap();
+        let legacy: Session = serde_json::from_value(wire).unwrap();
+        for mut current in [session, restored, legacy] {
+            assert!(current.active_live_assistant_playback_target().is_none());
+            let prefix = current.realtime_component_event_prefix().unwrap();
+            assert!(matches!(
+                start(&mut current),
+                Err(crate::error::AgentError::ConfigError(_))
+            ));
+            assert_eq!(current.realtime_component_event_prefix().unwrap(), prefix);
+            assert!(current.active_live_assistant_playback_target().is_none());
+            current
+                .try_append_realtime_transcript_event(close.clone())
+                .unwrap();
+            assert!(current.active_live_assistant_playback_target().is_none());
+            let next = current
+                .admit_live_assistant_playback_target(&channel, interaction, "b", "item-b", 0)
+                .unwrap();
+            assert!(matches!(
+                start(&mut current),
+                Err(crate::error::AgentError::ConfigError(_))
+            ));
+            current
+                .try_append_realtime_transcript_event(close.clone())
+                .unwrap();
+            assert_eq!(current.active_live_assistant_playback_target(), Some(next));
+            assert_eq!(
+                current.live_assistant_playback_settlement(&channel, interaction, "a", "item-a", 0),
+                Some(settled.clone())
+            );
+            assert!(current.messages().is_empty());
+        }
+    }
+
+    #[test]
+    fn live_playback_duplicate_start_in_verified_sidecar_keeps_settlement_terminal() {
+        let channel = crate::LiveChannelId::new("live");
+        let interaction = crate::InteractionId::new();
+        let start = RealtimeTranscriptEvent::AssistantPlaybackTargetAdmitted {
+            channel_id: channel.to_string(),
+            interaction_id: interaction,
+            response_id: "a".into(),
+            item_id: "item-a".into(),
+            content_index: 0,
+        };
+        let close = RealtimeTranscriptEvent::AssistantPlaybackTerminalSettled {
+            channel_id: channel.to_string(),
+            interaction_id: interaction,
+            response_id: "a".into(),
+            item_id: "item-a".into(),
+            content_index: 0,
+            settlement: Box::new(crate::LiveAssistantPlaybackSettlement {
+                evidence: crate::LiveAssistantPlaybackEvidence::Unmeasured,
+                authoritative_final: None,
+                completion: None,
+            }),
+        };
+        let mut session = Session::new();
+        let resolved = RealtimeTranscriptEvent::AssistantPlaybackTargetResolved {
+            channel_id: channel.to_string(),
+            interaction_id: interaction,
+            response_id: "a".into(),
+            item_id: "item-a".into(),
+            content_index: 0,
+        };
+        for event in [
+            start.clone(),
+            close.clone(),
+            start.clone(),
+            close,
+            start,
+            resolved,
+        ] {
+            session.try_append_realtime_transcript_event(event).unwrap();
+            if session
+                .live_assistant_playback_settlement(&channel, interaction, "a", "item-a", 0)
+                .is_some()
+            {
+                assert!(session.active_live_assistant_playback_target().is_none());
+            }
+        }
+        assert!(session.active_live_assistant_playback_target().is_none());
+        let suffix = session
+            .prepare_realtime_component_event_suffix()
+            .unwrap()
+            .unwrap();
+        let rows = suffix
+            .events()
+            .iter()
+            .enumerate()
+            .map(|(offset, event)| {
+                crate::StoredComponentEventRow::new(offset as u64, event.bytes().to_vec())
+            })
+            .collect();
+        let verified =
+            crate::VerifiedComponentEventSequence::verify_full(suffix.successor().clone(), rows)
+                .unwrap();
+        session
+            .install_verified_realtime_component_sequence(&verified)
+            .unwrap();
+        assert!(session.active_live_assistant_playback_target().is_none());
+        assert!(
+            session
+                .live_assistant_playback_settlement(&channel, interaction, "a", "item-a", 0)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn live_playback_conflicts_preserve_target_and_realtime_prefix() {
+        let mut session = Session::new();
+        let channel = crate::LiveChannelId::new("first");
+        let other = crate::LiveChannelId::new("second");
+        let interaction = crate::InteractionId::new();
+        let next = crate::InteractionId::new();
+        let target = session
+            .admit_live_assistant_playback_target(&channel, interaction, "response", "item", 0)
+            .unwrap();
+        let before = serde_json::to_value(&session).unwrap();
+        let prefix = session.realtime_component_event_prefix().unwrap();
+        assert_eq!(
+            session
+                .admit_live_assistant_playback_target(&channel, interaction, "response", "item", 0)
+                .unwrap(),
+            target
+        );
+        assert!(matches!(
+            session.admit_live_assistant_playback_target(&channel, next, "response", "item", 0),
+            Err(crate::error::AgentError::ConfigError(_))
+        ));
+        assert!(matches!(
+            session.admit_live_assistant_playback_target_with_context_observation(
+                &other,
+                next,
+                "next",
+                "next-item",
+                0,
+                Some(crate::LiveContextObservationId::new(
+                    "captured",
+                    other.clone()
+                )),
+            ),
+            Err(crate::error::AgentError::ConfigError(_))
+        ));
+        assert!(matches!(
+            session.observe_live_assistant_playback_terminal(
+                &channel,
+                next,
+                "response",
+                "item",
+                0,
+                crate::LiveAssistantPlaybackEvidence::Unmeasured,
+                StopReason::Cancelled,
+                test_turn_usage(Usage::default()),
+            ),
+            Err(crate::error::AgentError::ConfigError(_))
+        ));
+        assert!(matches!(
+            session.resolve_live_assistant_playback_target(
+                &other,
+                interaction,
+                "response",
+                "item",
+                0
+            ),
+            Err(crate::error::AgentError::ConfigError(_))
+        ));
+        assert_eq!(
+            session.active_live_assistant_playback_target(),
+            Some(target)
+        );
+        assert_eq!(session.realtime_component_event_prefix().unwrap(), prefix);
+        assert_eq!(serde_json::to_value(&session).unwrap(), before);
+        session
+            .resolve_live_assistant_playback_target(&channel, interaction, "response", "item", 0)
+            .unwrap();
+        assert!(session.active_live_assistant_playback_target().is_none());
+        let next_target = session
+            .admit_live_assistant_playback_target(&other, next, "next", "next-item", 0)
+            .unwrap();
+        assert!(next_target.context_observation_id().is_none());
+    }
+
+    #[test]
+    fn live_realtime_rejection_rolls_back_channel_and_context() {
+        let mut session = Session::new();
+        let channel = crate::LiveChannelId::new("live");
+        session
+            .try_append_realtime_transcript_event(
+                RealtimeTranscriptEvent::AssistantTranscriptDelta {
+                    response_id: "response".into(),
+                    delta_id: "delta".into(),
+                    item_id: "item".into(),
+                    previous_item_id: None,
+                    content_index: 0,
+                    delta: "spoken".into(),
+                },
+            )
+            .unwrap();
+        let before = serde_json::to_value(&session).unwrap();
+        let prefix = session.realtime_component_event_prefix().unwrap();
+        let observation = crate::LiveContextObservationId::new("captured", channel.clone());
+        // Valid evidence, but no active target. Generated authority refuses
+        // the snapshot after tentative item origin and context stamping.
+        let snapshot = RealtimeTranscriptEvent::AssistantPlaybackSnapshotCommitted {
+            channel_id: channel.to_string(),
+            interaction_id: crate::InteractionId::new(),
+            response_id: "response".into(),
+            item_id: "item".into(),
+            content_index: 0,
+            text: "spoken".into(),
+            evidence: crate::LiveAssistantPlaybackEvidence::CallerConfirmedSnapshot(
+                "spoken".into(),
+            ),
+        }
+        .with_context_observation(Some(observation.clone()));
+        assert!(matches!(
+            session.try_append_realtime_transcript_event_for_channel(snapshot, channel.clone()),
+            Err(crate::error::AgentError::ConfigError(_))
+        ));
+        let malformed = RealtimeTranscriptEvent::UserContentFinal {
+            idempotency_key: "bad-image".into(),
+            item_id: "image".into(),
+            previous_item_id: None,
+            content_index: 0,
+            content: Vec::new(),
+        }
+        .with_context_observation(Some(observation));
+        let rejected = session
+            .try_append_realtime_transcript_event_for_channel(malformed, channel)
+            .unwrap();
+        assert!(matches!(
+            rejected.user_content,
+            Some(crate::RealtimeUserContentApplyOutcome::RejectedInvalidIdentity { .. })
+        ));
+        assert_eq!(session.realtime_component_event_prefix().unwrap(), prefix);
+        assert_eq!(serde_json::to_value(&session).unwrap(), before);
+    }
+
+    #[test]
+    fn live_playback_corrupt_persisted_target_still_fails_restore() {
+        let mut session = Session::new();
+        session
+            .admit_live_assistant_playback_target(
+                &crate::LiveChannelId::new("live"),
+                crate::InteractionId::new(),
+                "response",
+                "item",
+                0,
+            )
+            .unwrap();
+        let mut wire = serde_json::to_value(&session).unwrap();
+        let restored = serde_json::from_value::<Session>(wire.clone()).unwrap();
+        assert_eq!(
+            restored.active_live_assistant_playback_target(),
+            session.active_live_assistant_playback_target()
+        );
+        wire["metadata"][SESSION_REALTIME_TRANSCRIPT_STATE_KEY]["assistant_playback_target"]["item_id"] =
+            serde_json::json!("");
+        assert!(serde_json::from_value::<Session>(wire).is_err());
     }
 
     #[test]
@@ -20316,6 +20886,103 @@ mod tests {
             before,
             "typed ingress refusals must leave the valid pending continuation intact"
         );
+    }
+
+    /// A callback's result that the session cannot keep is staged as the
+    /// tool error that answers its call: the staged document never holds
+    /// the result, it is written and reads back, and the same result handed
+    /// again is the no-op a redelivery is.
+    #[test]
+    fn a_callback_result_the_session_cannot_keep_is_staged_as_a_tool_error() {
+        let nested = |depth: usize| {
+            format!(
+                "{{\"rows\":{}1{}}}",
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        };
+        let structured = |json: String| {
+            ToolResult::with_blocks(
+                "callback-a".to_string(),
+                vec![crate::types::ContentBlock::Structured {
+                    data: serde_json::value::RawValue::from_string(json)
+                        .expect("the text is taken as raw JSON"),
+                }],
+                false,
+            )
+        };
+        let mut with_host_data =
+            ToolResult::new("callback-a".to_string(), "answered".to_string(), false);
+        with_host_data.host_metadata.insert(
+            "example.protocol".to_string(),
+            serde_json::json!({ "$serde_json::private::RawValue": 1, "zz": "private-notes" }),
+        );
+
+        for (case, handed) in [
+            (
+                "structured data with a reserved key behind another key",
+                structured(
+                    r#"{"path":"private-notes","$serde_json::private::RawValue":1}"#.to_string(),
+                ),
+            ),
+            (
+                "structured data nested one level past the bound",
+                structured(nested(crate::MAX_JSON_NESTING + 1)),
+            ),
+            ("structured data nested 200 deep", structured(nested(200))),
+            ("host data with a reserved key", with_host_data),
+        ] {
+            let mut state = SessionDeferredTurnState::default();
+            assert_eq!(
+                state
+                    .try_stage_tool_results(vec![handed.clone()], SystemTime::UNIX_EPOCH)
+                    .expect("the result is staged"),
+                1,
+                "{case}"
+            );
+            let written = serde_json::to_string(&state)
+                .unwrap_or_else(|error| panic!("{case}: the staged state is written: {error}"));
+            // The tool error names the namespace, as every refusal of such a
+            // key does; nothing of the result itself is held: neither the
+            // key's own name nor the data.
+            assert!(
+                !written.contains("RawValue")
+                    && !written.contains("private-notes")
+                    && !written.contains("[[["),
+                "{case}: the staged state holds nothing of the result: {written}"
+            );
+            assert!(
+                written.contains("was not kept"),
+                "{case}: the staged result is the tool error: {written}"
+            );
+            let read_back: SessionDeferredTurnState = serde_json::from_str(&written)
+                .unwrap_or_else(|error| panic!("{case}: the staged state reads back: {error}"));
+            assert_eq!(
+                serde_json::to_string(&read_back).expect("the state is written again"),
+                written,
+                "{case}"
+            );
+            assert_eq!(
+                state
+                    .try_stage_tool_results(vec![handed], SystemTime::UNIX_EPOCH)
+                    .expect("a redelivery is taken"),
+                0,
+                "{case}: the same result handed again stages nothing"
+            );
+        }
+
+        // A result the session keeps is staged as it was handed.
+        let kept = structured(nested(crate::MAX_JSON_NESTING));
+        let mut state = SessionDeferredTurnState::default();
+        assert_eq!(
+            state
+                .try_stage_tool_results(vec![kept], SystemTime::UNIX_EPOCH)
+                .expect("the result is staged"),
+            1
+        );
+        let written = serde_json::to_string(&state).expect("the staged state is written");
+        assert!(written.contains("[[["), "the kept result is staged whole");
+        assert!(!written.contains("was not kept"));
     }
 
     #[test]

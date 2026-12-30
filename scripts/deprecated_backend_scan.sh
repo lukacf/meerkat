@@ -41,6 +41,13 @@ lower_token="${lower_prefix}${lower_suffix}"
 upper_token="${upper_prefix}${lower_suffix}"
 PATTERN="${upper_token}|${lower_token}|sessions_${lower_token}_path|memory\\.${lower_token}|session_index\\.${lower_token}|${lower_token}-store"
 
+# The scan reads every file under the root, tracked or not (--hidden,
+# --no-ignore-vcs). One root-level name is left out: a hosted run's cloud
+# sign-in step writes a short-lived credentials file, gha-creds-<random>.json,
+# into the checkout root, and part of it is random text that now and then
+# spells the backend's name, which failed the gate with nothing in the change
+# to explain it. The leading slash holds the exclusion to the root: a file of
+# that name anywhere below it is read like any other.
 matches=$(cd "$ROOT_DIR" && rg -n -H -e "$PATTERN" \
   --hidden \
   --no-ignore-vcs \
@@ -63,6 +70,7 @@ matches=$(cd "$ROOT_DIR" && rg -n -H -e "$PATTERN" \
   --glob '!scripts/deprecated_backend_scan.sh' \
   --glob '!crates/xtask/tests/buildbuddy_static_lanes.rs' \
   --glob '!nohup.out' \
+  --glob '!/gha-creds-*.json' \
   . || true)
 
 mkdir -p "$(dirname "$OUTPUT_FILE")"
@@ -91,6 +99,12 @@ if [[ -n "$matches" ]]; then
     || true)
   if [[ -n "$filtered" ]]; then
     echo "Deprecated-backend gate failed: found forbidden backend references outside CHANGELOG.md." >&2
+    # File names only, never a matching line: this output is a job log anyone
+    # can read, and the scan reads untracked files too, so a matching line
+    # can be a line that must not be printed there. The lines are in the
+    # report file.
+    echo "Files with a forbidden reference (the matching lines are in the report):" >&2
+    printf "%s\n" "$filtered" | cut -d: -f1 | sed -e 's|^\./||' | LC_ALL=C sort -u | sed -e 's/^/  /' >&2
     echo "See $OUTPUT_FILE for full report." >&2
     if [[ "$FAIL_ON_MATCHES" == true ]]; then
       exit 1

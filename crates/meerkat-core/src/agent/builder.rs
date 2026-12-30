@@ -73,6 +73,9 @@ pub struct AgentBuilder {
     pub(super) hook_run_overrides: HookRunOverrides,
     pub(super) post_commit_hooks: Option<Arc<crate::hooks::PostCommitHookDispatcher>>,
     pub(super) compactor: Option<Arc<dyn crate::compact::Compactor>>,
+    /// The host's stated choice of whether the model is told that a
+    /// compaction is near. `None` states nothing, and the model is told.
+    pub(super) compaction_near_notice: Option<bool>,
     pub(super) compaction_curator: Option<Arc<dyn crate::compact::CompactionCurator>>,
     pub(super) memory_store: Option<Arc<dyn crate::memory::MemoryStore>>,
     pub(super) compaction_commit_coordinator:
@@ -261,6 +264,7 @@ impl AgentBuilder {
             hook_run_overrides: HookRunOverrides::default(),
             post_commit_hooks: None,
             compactor: None,
+            compaction_near_notice: None,
             compaction_curator: None,
             memory_store: None,
             compaction_commit_coordinator: None,
@@ -478,6 +482,19 @@ impl AgentBuilder {
     /// Set the context compactor.
     pub fn compactor(mut self, compactor: Arc<dyn crate::compact::Compactor>) -> Self {
         self.compactor = Some(compactor);
+        self
+    }
+
+    /// State whether the model is told that a compaction is near (a host's
+    /// `[compaction] near_notice`). A builder that is told nothing here
+    /// tells the model, as an agent with a compactor always has.
+    ///
+    /// `false` withholds the built-in notice and nothing else: the
+    /// handover tool stays in the session's surface, what the model
+    /// records with it is carried through the next compaction, and the
+    /// compactor's own trigger is not touched.
+    pub fn compaction_near_notice(mut self, tell: bool) -> Self {
+        self.compaction_near_notice = Some(tell);
         self
     }
 
@@ -787,6 +804,8 @@ impl AgentBuilder {
             admitted_hook_topology: crate::hooks::HookMandatoryTopology::none(),
             post_commit_hooks,
             compactor: self.compactor,
+            tells_compaction_is_near: self.compaction_near_notice.unwrap_or(true),
+            model_request_answered: false,
             compaction_curator: self.compaction_curator,
             last_input_tokens: 0,
             run_usage_baseline: crate::types::Usage::default(),
@@ -795,9 +814,7 @@ impl AgentBuilder {
             run_reasoning_effort: None,
             run_usage_suspended_run: None,
             compaction_cadence,
-            pending_compaction_boundary_index: None,
-            pending_compaction_request_pressure: None,
-            pending_compaction_request_budget: None,
+            compaction_check: Default::default(),
             post_compaction_pressure_check: None,
             memory_store: self.memory_store,
             compaction_commit_coordinator: self.compaction_commit_coordinator,
@@ -809,6 +826,7 @@ impl AgentBuilder {
             product_guidance_road: self.product_guidance_road,
             terminal_error_detail: None,
             terminal_error_metadata: None,
+            fallback_resume_sign_in: None,
             run_completed_hooks_applied: false,
             run_completed_event_emitted: false,
             run_lifecycle_publication: crate::agent::RunLifecyclePublication::default(),
@@ -1153,8 +1171,8 @@ impl AgentBuilder {
         self
     }
 
-    /// The product guidance the build matched to this agent's session by
-    /// its composed tools. A fresh run start gives the session each one
+    /// The product guidance the build matched to this agent's session. A
+    /// fresh run start gives the session each one
     /// that the session's guidance state holds as due, as one typed
     /// skill-context block at the head of the run's input. `road` is what
     /// the build says of the run-start road: the agent states it to the
@@ -2043,6 +2061,36 @@ mod tests {
         ));
     }
 
+    /// The builder's own default for the near-compaction notice. A builder
+    /// that is told nothing tells the model, `compaction_near_notice(true)`
+    /// states the same, and `compaction_near_notice(false)` withholds the
+    /// notice. The factory always states the choice, so this is the row for
+    /// a host that composes an agent with the builder itself.
+    #[tokio::test]
+    async fn test_builder_tells_near_compaction_unless_told_not_to() {
+        let mut built = Vec::new();
+        for stated in [None, Some(true), Some(false)] {
+            let builder = AgentBuilder::new();
+            let builder = match stated {
+                Some(tell) => builder.compaction_near_notice(tell),
+                None => builder,
+            };
+            let agent = builder
+                .build_standalone(
+                    Arc::new(MockClient),
+                    Arc::new(MockTools),
+                    Arc::new(MockStore),
+                )
+                .await;
+            built.push(agent.tells_compaction_is_near);
+        }
+        assert_eq!(
+            built,
+            vec![true, true, false],
+            "nothing stated, stated on, stated off"
+        );
+    }
+
     /// A resume whose explicit prompt is exactly the newest prompt row the
     /// model reads appends nothing: the transcript stays as it was.
     #[tokio::test]
@@ -2781,6 +2829,107 @@ mod tests {
             agent.tool_scope.visible_tool_names().unwrap(),
             names(&["echo", "kept"]),
             "the witnessed tool lists once a projection from its own source arrives"
+        );
+    }
+
+    /// A build on a generated owner that an earlier build of the session
+    /// left in place, as a runtime registration that outlived its session's
+    /// task holds it, is not refused for a tool the session loaded from the
+    /// catalog. The earlier build loaded `echo` while it waited behind the
+    /// catalog; this build mounts no tool of that name. The owner keeps the
+    /// load, and the tool is offered again once a boundary mounts it.
+    #[cfg(feature = "workspace-tests")]
+    #[tokio::test]
+    async fn a_build_on_a_kept_owner_is_not_refused_for_a_tool_the_session_loaded() {
+        let kept = test_tool_with_provenance("kept", "kept-source");
+        let loaded = test_tool_with_provenance("echo", "echo-source");
+        let owner = Arc::new(crate::tool_scope::GeneratedTestToolVisibilityOwner::new());
+        let names = |list: &[&str]| -> BTreeSet<crate::types::ToolName> {
+            list.iter()
+                .map(|name| crate::types::ToolName::from(*name))
+                .collect()
+        };
+        {
+            let earlier: Arc<[Arc<ToolDef>]> = vec![Arc::clone(&kept), Arc::clone(&loaded)].into();
+            let scope = crate::tool_scope::ToolScope::new_with_visibility_owner(
+                Arc::clone(&earlier),
+                std::collections::HashSet::new(),
+                [loaded.name.clone()].into_iter().collect(),
+                generated_visibility_owner_from(owner.clone()),
+            )
+            .expect("the earlier build installs its catalogs");
+            scope
+                .add_requested_deferred_authorities(&[crate::DeferredToolLoadAuthority::new(
+                    "echo",
+                    crate::ToolVisibilityWitness {
+                        last_seen_provenance: loaded.provenance.clone(),
+                    },
+                )])
+                .expect("the load is accepted");
+            scope
+                .apply_staged(earlier)
+                .expect("the boundary applies the load");
+        }
+        assert_eq!(
+            owner
+                .visibility_state()
+                .unwrap()
+                .active_requested_deferred_names,
+            names(&["echo"]),
+            "the kept owner holds the load"
+        );
+        // The session stored what its owner holds, as a persisted session
+        // does, so this build runs its first step and then the restore of
+        // that state.
+        let mut session = Session::new();
+        session
+            .set_tool_visibility_state(
+                AuthorizedSessionToolVisibilityState::from_generated_authority(
+                    owner.visibility_state().unwrap(),
+                ),
+            )
+            .expect("visibility state should serialize");
+
+        let agent = AgentBuilder::new()
+            .resume_session(session)
+            .with_epoch_cursor_state(Arc::new(crate::runtime_epoch::EpochCursorState::new()))
+            .with_runtime_test_visibility_owner(generated_visibility_owner_from(owner.clone()))
+            .build_inner(
+                Arc::new(MockClient),
+                Arc::new(StaticTools::new(vec![Arc::clone(&kept)].into())),
+                Arc::new(MockStore),
+            )
+            .await
+            .expect("the build on the kept owner is not refused for the loaded name");
+
+        assert_eq!(
+            agent.tool_scope.visible_tool_names().unwrap(),
+            names(&["kept"]),
+            "a name no tool of the build carries is not offered"
+        );
+        assert_eq!(
+            owner
+                .visibility_state()
+                .unwrap()
+                .active_requested_deferred_names,
+            names(&["echo"]),
+            "the owner still holds the load"
+        );
+
+        let current = agent.tool_scope.visibility_state().unwrap();
+        agent
+            .tool_scope
+            .apply_staged_projection(
+                vec![Arc::clone(&kept), Arc::clone(&loaded)].into(),
+                std::collections::HashSet::new(),
+                [loaded.name.clone()].into_iter().collect(),
+                &current,
+            )
+            .expect("the boundary that mounts the tool applies");
+        assert_eq!(
+            agent.tool_scope.visible_tool_names().unwrap(),
+            names(&["echo", "kept"]),
+            "the load still stands once the tool is mounted again"
         );
     }
 

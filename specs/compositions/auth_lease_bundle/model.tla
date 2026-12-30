@@ -3,7 +3,7 @@ EXTENDS TLC, Naturals, Sequences, FiniteSets
 
 \* Generated composition model for auth_lease_bundle.
 
-CONSTANTS AuthLifecyclePhaseValues, BooleanValues, CredentialUseDispositionValues, CredentialUseIntentValues, NatValues, RefreshFailureDispositionValues, SetOfStringValues, SourceCredentialPublicationDispositionValues, StoredPublicationAdoptionDispositionValues, StringValues
+CONSTANTS AuthLifecyclePhaseValues, BooleanValues, CredentialUseDispositionValues, CredentialUseIntentValues, FallbackResumeAdmissionDispositionValues, NatValues, RefreshFailureDispositionValues, SetOfStringValues, SourceCredentialPublicationDispositionValues, StoredPublicationAdoptionDispositionValues, StringValues
 
 None == [tag |-> "none", value |-> "none"]
 Some(v) == [tag |-> "some", value |-> v]
@@ -501,7 +501,7 @@ auth_machine_ResolveRefreshFailureDispositionTransientRefreshing(arg_http_status
        /\ packet.payload.local_credential_unusable = arg_local_credential_unusable
        /\ ~HigherPriorityReady("auth_machine_authority")
        /\ auth_machine_phase = "Refreshing"
-       /\ ((packet.payload.local_credential_unusable = FALSE) /\ (packet.payload.http_status # Some(401)) /\ (packet.payload.http_status # Some(403)) /\ (packet.payload.oauth_error_code # Some("invalid_grant")) /\ (packet.payload.oauth_error_code # Some("invalid_client")) /\ (packet.payload.oauth_error_code # Some("unauthorized_client")) /\ (packet.payload.oauth_error_code # Some("invalid_scope")) /\ (packet.payload.oauth_error_code # Some("access_denied")) /\ (packet.payload.oauth_error_code # Some("permission_denied")) /\ (packet.payload.oauth_error_code # Some("expired_token")))
+       /\ ((packet.payload.local_credential_unusable = FALSE) /\ (packet.payload.http_status # Some(401)) /\ (packet.payload.http_status # Some(403)) /\ (packet.payload.oauth_error_code # Some("invalid_grant")) /\ (packet.payload.oauth_error_code # Some("invalid_client")) /\ (packet.payload.oauth_error_code # Some("unauthorized_client")) /\ (packet.payload.oauth_error_code # Some("invalid_scope")) /\ (packet.payload.oauth_error_code # Some("access_denied")) /\ (packet.payload.oauth_error_code # Some("permission_denied")) /\ (packet.payload.oauth_error_code # Some("expired_token")) /\ (packet.payload.oauth_error_code # Some("bad_refresh_token")))
        /\ auth_machine_phase' = "Refreshing"
        /\ UnchangedFrame_e634650bed955f68
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -523,7 +523,7 @@ auth_machine_ResolveRefreshFailureDispositionPermanentRefreshing(arg_http_status
        /\ packet.payload.local_credential_unusable = arg_local_credential_unusable
        /\ ~HigherPriorityReady("auth_machine_authority")
        /\ auth_machine_phase = "Refreshing"
-       /\ (IF (packet.payload.local_credential_unusable = TRUE) THEN TRUE ELSE (IF (packet.payload.http_status = Some(401)) THEN TRUE ELSE (IF (packet.payload.http_status = Some(403)) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("invalid_grant")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("invalid_client")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("unauthorized_client")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("invalid_scope")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("access_denied")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("permission_denied")) THEN TRUE ELSE (packet.payload.oauth_error_code = Some("expired_token")))))))))))
+       /\ (IF (packet.payload.local_credential_unusable = TRUE) THEN TRUE ELSE (IF (packet.payload.http_status = Some(401)) THEN TRUE ELSE (IF (packet.payload.http_status = Some(403)) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("invalid_grant")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("invalid_client")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("unauthorized_client")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("invalid_scope")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("access_denied")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("permission_denied")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("expired_token")) THEN TRUE ELSE (packet.payload.oauth_error_code = Some("bad_refresh_token"))))))))))))
        /\ auth_machine_phase' = "Refreshing"
        /\ UnchangedFrame_e634650bed955f68
        /\ pending_inputs' = SeqRemove(pending_inputs, packet)
@@ -5193,6 +5193,194 @@ auth_machine_ResolveStoredPublicationAdoptionKeepReleased(arg_stored_published_a
        /\ model_step_count' = model_step_count + 1
 
 
+auth_machine_ResolveFallbackResumeAdmissionAdmitValid ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveFallbackResumeAdmission"
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Valid"
+       /\ auth_machine_credential_present
+       /\ auth_machine_phase' = "Valid"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "FallbackResumeAdmissionResolved", payload |-> [disposition |-> "Admit"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveFallbackResumeAdmissionAdmitValid"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveFallbackResumeAdmissionAdmitValid", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Valid"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveFallbackResumeAdmissionAdmitExpiring ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveFallbackResumeAdmission"
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Expiring"
+       /\ auth_machine_credential_present
+       /\ auth_machine_phase' = "Expiring"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "FallbackResumeAdmissionResolved", payload |-> [disposition |-> "Admit"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveFallbackResumeAdmissionAdmitExpiring"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveFallbackResumeAdmissionAdmitExpiring", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Expiring"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveFallbackResumeAdmissionAdmitExpired ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveFallbackResumeAdmission"
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Expired"
+       /\ auth_machine_credential_present
+       /\ auth_machine_phase' = "Expired"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "FallbackResumeAdmissionResolved", payload |-> [disposition |-> "Admit"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveFallbackResumeAdmissionAdmitExpired"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveFallbackResumeAdmissionAdmitExpired", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Expired"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveFallbackResumeAdmissionAdmitRefreshing ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveFallbackResumeAdmission"
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Refreshing"
+       /\ auth_machine_credential_present
+       /\ auth_machine_phase' = "Refreshing"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "FallbackResumeAdmissionResolved", payload |-> [disposition |-> "Admit"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveFallbackResumeAdmissionAdmitRefreshing"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveFallbackResumeAdmissionAdmitRefreshing", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Refreshing"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveFallbackResumeAdmissionHoldNoCredentialValid ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveFallbackResumeAdmission"
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Valid"
+       /\ (auth_machine_credential_present = FALSE)
+       /\ auth_machine_phase' = "Valid"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "FallbackResumeAdmissionResolved", payload |-> [disposition |-> "HoldNoCredential"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveFallbackResumeAdmissionHoldNoCredentialValid"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveFallbackResumeAdmissionHoldNoCredentialValid", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Valid"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveFallbackResumeAdmissionHoldNoCredentialExpiring ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveFallbackResumeAdmission"
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Expiring"
+       /\ (auth_machine_credential_present = FALSE)
+       /\ auth_machine_phase' = "Expiring"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "FallbackResumeAdmissionResolved", payload |-> [disposition |-> "HoldNoCredential"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveFallbackResumeAdmissionHoldNoCredentialExpiring"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveFallbackResumeAdmissionHoldNoCredentialExpiring", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Expiring"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveFallbackResumeAdmissionHoldNoCredentialExpired ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveFallbackResumeAdmission"
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Expired"
+       /\ (auth_machine_credential_present = FALSE)
+       /\ auth_machine_phase' = "Expired"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "FallbackResumeAdmissionResolved", payload |-> [disposition |-> "HoldNoCredential"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveFallbackResumeAdmissionHoldNoCredentialExpired"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveFallbackResumeAdmissionHoldNoCredentialExpired", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Expired"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveFallbackResumeAdmission"
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Refreshing"
+       /\ (auth_machine_credential_present = FALSE)
+       /\ auth_machine_phase' = "Refreshing"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "FallbackResumeAdmissionResolved", payload |-> [disposition |-> "HoldNoCredential"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Refreshing"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveFallbackResumeAdmission"
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "ReauthRequired"
+       /\ auth_machine_phase' = "ReauthRequired"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "FallbackResumeAdmissionResolved", payload |-> [disposition |-> "HoldNewSignInRequired"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "ReauthRequired"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
+auth_machine_ResolveFallbackResumeAdmissionHoldAbsentReleased ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "auth_machine"
+       /\ packet.variant = "ResolveFallbackResumeAdmission"
+       /\ ~HigherPriorityReady("auth_machine_authority")
+       /\ auth_machine_phase = "Released"
+       /\ auth_machine_phase' = "Released"
+       /\ UnchangedFrame_e634650bed955f68
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "auth_machine", variant |-> "FallbackResumeAdmissionResolved", payload |-> [disposition |-> "HoldNoCredential"], effect_id |-> (model_step_count + 1), source_transition |-> "ResolveFallbackResumeAdmissionHoldAbsentReleased"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "auth_machine", transition |-> "ResolveFallbackResumeAdmissionHoldAbsentReleased", actor |-> "auth_machine_authority", step |-> (model_step_count + 1), from_phase |-> auth_machine_phase, to_phase |-> "Released"]}
+       /\ UnchangedFrame_6d338e6154d09149
+       /\ model_step_count' = model_step_count + 1
+
+
 auth_machine_oauth_flow_membership_consistent == ((DOMAIN auth_machine_oauth_browser_flow_providers = auth_machine_oauth_browser_flow_ids) /\ (DOMAIN auth_machine_oauth_browser_flow_redirect_uris = auth_machine_oauth_browser_flow_ids) /\ (DOMAIN auth_machine_oauth_browser_flow_expires_at_millis = auth_machine_oauth_browser_flow_ids) /\ (DOMAIN auth_machine_oauth_device_flow_providers = auth_machine_oauth_device_flow_ids) /\ (DOMAIN auth_machine_oauth_device_flow_expires_at_millis = auth_machine_oauth_device_flow_ids) /\ (\A flow_id \in auth_machine_oauth_device_poll_ids : (flow_id \in auth_machine_oauth_device_flow_ids)) /\ (auth_machine_oauth_outstanding_flow_count = (Cardinality(auth_machine_oauth_browser_flow_ids) + Cardinality(auth_machine_oauth_device_flow_ids))))
 auth_machine_released_oauth_membership_drained == (IF (auth_machine_phase # "Released") THEN TRUE ELSE (auth_machine_oauth_outstanding_flow_count = 0))
 auth_machine_released_not_release_draining == (IF (auth_machine_phase # "Released") THEN TRUE ELSE (auth_machine_release_draining = FALSE))
@@ -5215,8 +5403,8 @@ EntryPacketAdmissible_auth_machine(packet) ==
     \/ /\ (packet.variant = "BeginRefresh") /\ (auth_machine_phase = "Expiring")
     \/ /\ (packet.variant = "BeginRefresh") /\ (auth_machine_phase = "Expired")
     \/ /\ (packet.variant = "CompleteRefresh") /\ (auth_machine_phase = "Refreshing") /\ ((IF (packet.payload.new_expires_at = None) THEN TRUE ELSE (packet.payload.now_ts < (IF "value" \in DOMAIN packet.payload.new_expires_at THEN packet.payload.new_expires_at["value"] ELSE None))))
-    \/ /\ (packet.variant = "ResolveRefreshFailureDisposition") /\ (auth_machine_phase = "Refreshing") /\ (((packet.payload.local_credential_unusable = FALSE) /\ (packet.payload.http_status # Some(401)) /\ (packet.payload.http_status # Some(403)) /\ (packet.payload.oauth_error_code # Some("invalid_grant")) /\ (packet.payload.oauth_error_code # Some("invalid_client")) /\ (packet.payload.oauth_error_code # Some("unauthorized_client")) /\ (packet.payload.oauth_error_code # Some("invalid_scope")) /\ (packet.payload.oauth_error_code # Some("access_denied")) /\ (packet.payload.oauth_error_code # Some("permission_denied")) /\ (packet.payload.oauth_error_code # Some("expired_token"))))
-    \/ /\ (packet.variant = "ResolveRefreshFailureDisposition") /\ (auth_machine_phase = "Refreshing") /\ ((IF (packet.payload.local_credential_unusable = TRUE) THEN TRUE ELSE (IF (packet.payload.http_status = Some(401)) THEN TRUE ELSE (IF (packet.payload.http_status = Some(403)) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("invalid_grant")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("invalid_client")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("unauthorized_client")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("invalid_scope")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("access_denied")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("permission_denied")) THEN TRUE ELSE (packet.payload.oauth_error_code = Some("expired_token"))))))))))))
+    \/ /\ (packet.variant = "ResolveRefreshFailureDisposition") /\ (auth_machine_phase = "Refreshing") /\ (((packet.payload.local_credential_unusable = FALSE) /\ (packet.payload.http_status # Some(401)) /\ (packet.payload.http_status # Some(403)) /\ (packet.payload.oauth_error_code # Some("invalid_grant")) /\ (packet.payload.oauth_error_code # Some("invalid_client")) /\ (packet.payload.oauth_error_code # Some("unauthorized_client")) /\ (packet.payload.oauth_error_code # Some("invalid_scope")) /\ (packet.payload.oauth_error_code # Some("access_denied")) /\ (packet.payload.oauth_error_code # Some("permission_denied")) /\ (packet.payload.oauth_error_code # Some("expired_token")) /\ (packet.payload.oauth_error_code # Some("bad_refresh_token"))))
+    \/ /\ (packet.variant = "ResolveRefreshFailureDisposition") /\ (auth_machine_phase = "Refreshing") /\ ((IF (packet.payload.local_credential_unusable = TRUE) THEN TRUE ELSE (IF (packet.payload.http_status = Some(401)) THEN TRUE ELSE (IF (packet.payload.http_status = Some(403)) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("invalid_grant")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("invalid_client")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("unauthorized_client")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("invalid_scope")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("access_denied")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("permission_denied")) THEN TRUE ELSE (IF (packet.payload.oauth_error_code = Some("expired_token")) THEN TRUE ELSE (packet.payload.oauth_error_code = Some("bad_refresh_token")))))))))))))
     \/ /\ (packet.variant = "RefreshFailed") /\ (auth_machine_phase = "Refreshing") /\ ((packet.payload.disposition = "Transient"))
     \/ /\ (packet.variant = "RefreshFailed") /\ (auth_machine_phase = "Refreshing") /\ ((packet.payload.disposition = "ReauthRequired"))
     \/ /\ (packet.variant = "MarkReauthRequired") /\ (auth_machine_phase = "Valid")
@@ -5404,6 +5592,16 @@ EntryPacketAdmissible_auth_machine(packet) ==
     \/ /\ (packet.variant = "ResolveStoredPublicationAdoption") /\ (auth_machine_phase = "Expired")
     \/ /\ (packet.variant = "ResolveStoredPublicationAdoption") /\ (auth_machine_phase = "Refreshing")
     \/ /\ (packet.variant = "ResolveStoredPublicationAdoption") /\ (auth_machine_phase = "Released")
+    \/ /\ (packet.variant = "ResolveFallbackResumeAdmission") /\ (auth_machine_phase = "Valid") /\ (auth_machine_credential_present)
+    \/ /\ (packet.variant = "ResolveFallbackResumeAdmission") /\ (auth_machine_phase = "Expiring") /\ (auth_machine_credential_present)
+    \/ /\ (packet.variant = "ResolveFallbackResumeAdmission") /\ (auth_machine_phase = "Expired") /\ (auth_machine_credential_present)
+    \/ /\ (packet.variant = "ResolveFallbackResumeAdmission") /\ (auth_machine_phase = "Refreshing") /\ (auth_machine_credential_present)
+    \/ /\ (packet.variant = "ResolveFallbackResumeAdmission") /\ (auth_machine_phase = "Valid") /\ ((auth_machine_credential_present = FALSE))
+    \/ /\ (packet.variant = "ResolveFallbackResumeAdmission") /\ (auth_machine_phase = "Expiring") /\ ((auth_machine_credential_present = FALSE))
+    \/ /\ (packet.variant = "ResolveFallbackResumeAdmission") /\ (auth_machine_phase = "Expired") /\ ((auth_machine_credential_present = FALSE))
+    \/ /\ (packet.variant = "ResolveFallbackResumeAdmission") /\ (auth_machine_phase = "Refreshing") /\ ((auth_machine_credential_present = FALSE))
+    \/ /\ (packet.variant = "ResolveFallbackResumeAdmission") /\ (auth_machine_phase = "ReauthRequired")
+    \/ /\ (packet.variant = "ResolveFallbackResumeAdmission") /\ (auth_machine_phase = "Released")
 
 EntryPacketAdmissible(packet) ==
     CASE
@@ -5819,6 +6017,16 @@ CoreNext ==
     \/ \E arg_stored_published_at_millis \in 0..2 : auth_machine_ResolveStoredPublicationAdoptionKeepExpired(arg_stored_published_at_millis)
     \/ \E arg_stored_published_at_millis \in 0..2 : auth_machine_ResolveStoredPublicationAdoptionKeepRefreshing(arg_stored_published_at_millis)
     \/ \E arg_stored_published_at_millis \in 0..2 : auth_machine_ResolveStoredPublicationAdoptionKeepReleased(arg_stored_published_at_millis)
+    \/ auth_machine_ResolveFallbackResumeAdmissionAdmitValid
+    \/ auth_machine_ResolveFallbackResumeAdmissionAdmitExpiring
+    \/ auth_machine_ResolveFallbackResumeAdmissionAdmitExpired
+    \/ auth_machine_ResolveFallbackResumeAdmissionAdmitRefreshing
+    \/ auth_machine_ResolveFallbackResumeAdmissionHoldNoCredentialValid
+    \/ auth_machine_ResolveFallbackResumeAdmissionHoldNoCredentialExpiring
+    \/ auth_machine_ResolveFallbackResumeAdmissionHoldNoCredentialExpired
+    \/ auth_machine_ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing
+    \/ auth_machine_ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired
+    \/ auth_machine_ResolveFallbackResumeAdmissionHoldAbsentReleased
     \/ OwnerFeedback_auth_machine_auth_release_oauth_flow_drain_ExpireOAuthBrowserFlow
     \/ OwnerFeedback_auth_machine_auth_release_oauth_flow_drain_ExpireOAuthDeviceFlow
     \/ QuiescentStutter

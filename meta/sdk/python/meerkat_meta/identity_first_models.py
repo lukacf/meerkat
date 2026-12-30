@@ -8,8 +8,9 @@ from enum import Enum
 from typing import Any, Literal
 
 from .errors import ContractMismatchError
+from .identities import _read_presentation_group
 
-from .models import ToolArtifactRef
+from .models import ToolArtifactRef, validate_tool_discovery
 
 _VALID_ORIGINS = frozenset({"connector", "scheduler", "policy", "flow", "system"})
 MAX_IDENTITY_BACKGROUND_WARM_CONCURRENCY = 16
@@ -569,6 +570,13 @@ class DurableAgentSpec:
     ``ContentInput``); ``None`` leaves meerkat's fallback spawn prompt in
     place. Both fields are omitted from the wire when unset, so a roster that
     never sets them is byte-identical to earlier SDKs.
+
+    ``labels`` are the agent's labels. For the keys named here a roster
+    provider's entry is the authority, also over the value a build
+    customizer gives such a key: every seat of the agent's member carries
+    them, and at the next roster pass (a start, or ``reconcile``) each
+    label named here is set on the member, which keeps its conversation. A
+    label only taken out stays on the member until the agent is respawned.
     """
 
     identity: str
@@ -798,6 +806,12 @@ class ExternalToolDef:
     #: Installed artifact this tool's handler came from; verified by the
     #: gateway against the host's installed artifacts. Attribution only.
     artifact: ToolArtifactRef | None = None
+    #: ``"deferred"`` lets the tool wait behind the member's deferred tool
+    #: catalog, so its definition is sent to the model only after the model
+    #: has found and loaded it; ``"inline"`` sends it with every request.
+    #: ``None`` leaves it unsaid: the wire object carries no ``discovery``
+    #: key, and the gateway sends the tool with every request.
+    discovery: Literal["inline", "deferred"] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -807,6 +821,9 @@ class ExternalToolDef:
         }
         if self.artifact is not None:
             out["artifact"] = self.artifact.to_wire()
+        discovery = validate_tool_discovery(self.discovery)
+        if discovery is not None:
+            out["discovery"] = discovery
         return out
 
     @classmethod
@@ -817,6 +834,7 @@ class ExternalToolDef:
             description=data["description"],
             input_schema=data["input_schema"],
             artifact=ToolArtifactRef.from_wire(artifact) if artifact is not None else None,
+            discovery=data.get("discovery"),
         )
 
 
@@ -926,6 +944,7 @@ class AgentBuildDraft:
         description: str = "",
         input_schema: dict[str, Any] | None = None,
         artifact: ToolArtifactRef | None = None,
+        discovery: Literal["inline", "deferred"] | None = None,
     ) -> None:
         """Register a callable external tool on this build.
 
@@ -952,6 +971,13 @@ class AgentBuildDraft:
                 (defaults to ``{"type": "object"}``).
             artifact: Optional installed artifact this handler came from,
                 verified by the gateway against the host's installed artifacts.
+            discovery: ``"deferred"`` lets the tool wait behind the member's
+                deferred tool catalog: its definition is sent to the model
+                only after the model has found the tool with
+                ``tool_catalog_search`` and loaded it with
+                ``tool_catalog_load``. ``"inline"``, or leaving it out, sends
+                the definition with every request, as before. It changes how
+                the tool is offered, never who may use it.
         """
         if not isinstance(name, str):
             raise TypeError(f"tool name must be a string, got {type(name).__name__}: {name!r}")
@@ -961,8 +987,10 @@ class AgentBuildDraft:
             raise TypeError(
                 f"artifact must be ToolArtifactRef, got {type(artifact).__name__}: {artifact!r}"
             )
+        validate_tool_discovery(discovery)
         # Registering a name again replaces its definition wholesale: a
-        # registration without an artifact never inherits the previous one's.
+        # registration without an artifact never inherits the previous one's,
+        # nor its discovery.
         self.external_tools = [tool for tool in self.external_tools if tool.name != name]
         self.external_tools.append(
             ExternalToolDef(
@@ -970,6 +998,7 @@ class AgentBuildDraft:
                 description=description,
                 input_schema=input_schema if input_schema is not None else {"type": "object"},
                 artifact=artifact,
+                discovery=discovery,
             )
         )
         self._tool_handlers[name] = handler
@@ -2095,11 +2124,13 @@ class ConsoleIdentityRecord:
     The typed identity -> session map: ``session_id`` is the member's
     current durable binding.
 
-    ``labels`` are display data: ``labels["role"]`` keeps the roster
-    provider's own value (often human role prose) and falls back to the
-    profile name only when the provider set none. It is not profile or
-    instruction authority; instructions come from the runtime's mob
-    definition and the projected roster.
+    ``labels`` are display data, as the Console shows them. Under
+    ``labels["role"]`` it lists the member's role in its mob (the name of
+    its profile), whatever label named ``role`` the member carries; an
+    agent with no live member is listed with its profile there, unless its
+    declared labels name a role. It is not profile or instruction
+    authority; instructions come from the runtime's mob definition and the
+    projected roster.
     """
 
     identity: str
@@ -2117,6 +2148,8 @@ class ConsoleIdentityRecord:
     #: :attr:`IdentityStatus.member_id`; ``None`` when unknown, and for
     #: a raw runtime-alias record.
     member_id: str | None = None
+    #: Display-only group, independent of the legacy group label.
+    presentation_group: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ConsoleIdentityRecord:
@@ -2132,4 +2165,7 @@ class ConsoleIdentityRecord:
             topology_peers=[str(peer) for peer in data.get("topology_peers", [])],
             labels={str(k): str(v) for k, v in (data.get("labels") or {}).items()},
             member_id=data.get("member_id"),
+            presentation_group=_read_presentation_group(
+                data.get("presentation_group"), "Console identity record"
+            ),
         )

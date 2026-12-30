@@ -63,7 +63,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
     proc_macro_deps = all_crate_deps(
@@ -111,7 +111,7 @@ rust_library(
         "//crates/meerkat-mcp-server:__pkg__",
     ],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
     proc_macro_deps = all_crate_deps(
@@ -163,7 +163,7 @@ rust_test(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
     tags = [
@@ -171,6 +171,7 @@ rust_test(
         "unit",
     ],
     size = "large",
+    timeout = "eternal",
     data = [
         ":package_runfiles",
     ],
@@ -224,7 +225,7 @@ rust_binary(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "rkat-mcp",
         "CARGO_MANIFEST_DIR": "crates/meerkat-mcp-server",
     },
@@ -282,7 +283,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "binary_fatal_error_display",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
@@ -290,6 +291,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
@@ -356,7 +358,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "binary_stdio_e2e",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
@@ -428,7 +430,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "binary_tracing_stderr",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
@@ -436,6 +438,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         ":package_runfiles",
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
@@ -502,7 +505,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "config_tool_provider_routes",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
@@ -510,6 +513,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
     ],
@@ -575,7 +579,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "confinement_startup",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
@@ -583,6 +587,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
     ],
@@ -648,7 +653,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "live_mcp_matrix",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
@@ -662,6 +667,7 @@ rust_test(
         "//tests/fixtures/mcp-test-server:package_runfiles",
         "//tests/fixtures/surface-build-fixtures:package_runfiles",
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
+        "//:tests/fixtures/live_smoke/support.rs",
     ],
     env = {
         "RUST_MIN_STACK": "8388608",
@@ -725,7 +731,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "mcp_binding_input",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
@@ -733,6 +739,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
     ],
@@ -798,7 +805,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "realm_config_ingress",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
@@ -806,6 +813,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
     ],
@@ -871,7 +879,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "runtime_backed_ingress",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
@@ -879,6 +887,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
     ],
@@ -944,7 +953,7 @@ rust_test(
     ],
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "shell_limit_variables",
         "CARGO_MANIFEST_DIR": "./crates/meerkat-mcp-server",
     },
@@ -952,6 +961,7 @@ rust_test(
         "fast",
     ],
     size = "medium",
+    timeout = "long",
     data = [
         "//crates/meerkat-mcp-server:rkat_mcp_bin",
     ],
@@ -1002,7 +1012,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "crates/meerkat-mcp-server",
     },
     tags = [
@@ -1045,7 +1055,7 @@ rust_binary(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "rkat-mcp",
         "CARGO_MANIFEST_DIR": "crates/meerkat-mcp-server",
     },
@@ -1095,7 +1105,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_MANIFEST_DIR": "crates/meerkat-mcp-server",
     },
     tags = [
@@ -1142,7 +1152,7 @@ rust_binary(
     srcs = glob(["src/**/*.rs"]),
     visibility = ["//visibility:public"],
     rustc_env = {
-        "CARGO_PKG_VERSION": "0.9.21",
+        "CARGO_PKG_VERSION": "0.9.41",
         "CARGO_BIN_NAME": "rkat-mcp",
         "CARGO_MANIFEST_DIR": "crates/meerkat-mcp-server",
     },

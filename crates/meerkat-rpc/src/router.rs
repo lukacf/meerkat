@@ -374,11 +374,30 @@ struct MobStreamEventNotificationParams<'a> {
 }
 
 impl NotificationSink {
-    /// Create a new notification sink backed by the given channel sender.
+    /// Create a sink with its own connection budget. For a connection that
+    /// also sends callbacks, use [`Self::for_callback_route`].
     pub fn new(tx: mpsc::Sender<RpcNotification>) -> Self {
+        Self::with_outbound_admission(tx, RpcOutboundAdmission::production().for_connection())
+    }
+
+    /// Share a connection's outbound budget with its callback route.
+    /// Pass this sink to [`MethodRouter::new`] and the same route to
+    /// [`MethodRouter::with_callback_route`] so replies, notifications and
+    /// callbacks all reserve against the same limit.
+    pub fn for_callback_route(
+        tx: mpsc::Sender<RpcNotification>,
+        route: &crate::callback_dispatcher::CallbackRoute,
+    ) -> Self {
+        Self::with_outbound_admission(tx, route.outbound_admission())
+    }
+
+    pub(crate) fn with_outbound_admission(
+        tx: mpsc::Sender<RpcNotification>,
+        outbound_admission: RpcOutboundAdmission,
+    ) -> Self {
         Self {
             tx,
-            outbound_admission: RpcOutboundAdmission::production(),
+            outbound_admission,
             stream_terminal_admission: RpcStreamTerminalAdmission::production(),
         }
     }
@@ -1784,8 +1803,21 @@ pub const CONSENT_DECIDE_METHOD: &str = "approval/consent_decide";
 /// [`MethodRouter::dispatch_with_decision_event`].
 pub const DECISION_DECIDE_METHOD: &str = "decision/decide";
 
+/// Register access the host permits on a single authenticated connection.
+pub enum WorkRegisterAccess {
+    /// A reader, including a candidate who may never file inputs.
+    ReadOnly(meerkat::WorkRegisterService),
+    /// A participant with a service bound to its own identity and host facts.
+    Participant(meerkat::WorkRegisterService),
+}
+
+/// Recheck this connection's authenticated party on each register call.
+/// A missing answer denies the call, including reads.
+pub type WorkRegisterResolver = Arc<dyn Fn() -> Option<WorkRegisterAccess> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct MethodRouter {
+    pub(crate) register_resolver: Option<WorkRegisterResolver>,
     #[cfg(feature = "local-authorization")]
     governed_connection: Option<Arc<crate::governed_jsonl::GovernedConnection>>,
     /// The operator of this router's stdio connection, who decides durable
@@ -1945,6 +1977,7 @@ impl MethodRouter {
         Ok(Self {
             #[cfg(feature = "local-authorization")]
             governed_connection: None,
+            register_resolver: None,
             #[cfg(all(unix, feature = "local-authorization"))]
             decision_operator: None,
             runtime,
@@ -2559,6 +2592,7 @@ impl MethodRouter {
         Self {
             #[cfg(feature = "local-authorization")]
             governed_connection: None,
+            register_resolver: None,
             #[cfg(all(unix, feature = "local-authorization"))]
             decision_operator: None,
             runtime,
@@ -2634,8 +2668,14 @@ impl MethodRouter {
         self
     }
 
+    pub(crate) fn outbound_admission(&self) -> RpcOutboundAdmission {
+        self.notification_sink.outbound_admission.clone()
+    }
+
     /// Bind this router to its connection's callback route: callback tools
     /// registered and sessions created through it route to that connection.
+    /// Construct the sink first with [`NotificationSink::for_callback_route`].
+    /// This method leaves the budget of already cloned sinks unchanged.
     pub fn with_callback_route(mut self, route: crate::callback_dispatcher::CallbackRoute) -> Self {
         self.callback_route = Some(route);
         self
@@ -2791,12 +2831,17 @@ impl MethodRouter {
                 format!("an authenticated consent event only decides {CONSENT_DECIDE_METHOD}"),
             );
         }
-        handlers::approval::handle_consent_decide(
-            id,
-            request.params.as_deref(),
-            self.runtime.clone(),
-            event,
-        )
+        self.notification_sink
+            .outbound_admission
+            .scope_responses(async {
+                handlers::approval::handle_consent_decide(
+                    id,
+                    request.params.as_deref(),
+                    self.runtime.clone(),
+                    event,
+                )
+            })
+            .await
     }
 
     /// Dispatch one durable decision whose human event the embedding host's
@@ -2834,12 +2879,17 @@ impl MethodRouter {
                 format!("an authenticated decision event only decides {DECISION_DECIDE_METHOD}"),
             );
         }
-        handlers::decision::handle_decide_event(
-            id,
-            request.params.as_deref(),
-            self.runtime.clone(),
-            event,
-        )
+        self.notification_sink
+            .outbound_admission
+            .scope_responses(async {
+                handlers::decision::handle_decide_event(
+                    id,
+                    request.params.as_deref(),
+                    self.runtime.clone(),
+                    event,
+                )
+            })
+            .await
     }
 
     /// Dispatch a request to the appropriate handler.
@@ -2883,6 +2933,26 @@ impl MethodRouter {
             .await
     }
 
+    fn register_reader(&self) -> Option<meerkat::WorkRegisterService> {
+        // The runtime binding supports legacy single-party readers only.
+        // A denied connection must never inherit that reader.
+        match &self.register_resolver {
+            None => self.runtime.work_register_service(),
+            Some(resolve) => match resolve()? {
+                WorkRegisterAccess::ReadOnly(service)
+                | WorkRegisterAccess::Participant(service) => Some(service),
+            },
+        }
+    }
+
+    #[cfg(feature = "workgraph")]
+    fn register_writer(&self) -> Option<meerkat::WorkRegisterService> {
+        match self.register_resolver.as_ref()?()? {
+            WorkRegisterAccess::ReadOnly(_) => None,
+            WorkRegisterAccess::Participant(service) => Some(service.with_commit_fence()),
+        }
+    }
+
     /// Route `request` and answer it under its own id. JSON-RPC answers a
     /// request under the request's id, so a response its handler built with
     /// none gets the request's id here, once for every route.
@@ -2892,7 +2962,9 @@ impl MethodRouter {
         request_context: Option<RequestContext>,
     ) -> Option<RoutedRpcResponse> {
         let request_id = request.id.clone();
-        routed_arm(|| self.route_request(request, request_context))
+        self.notification_sink
+            .outbound_admission
+            .scope_responses(routed_arm(|| self.route_request(request, request_context)))
             .await
             .map(|routed| routed.answering(request_id))
     }
@@ -2942,6 +3014,21 @@ impl MethodRouter {
 
         let id = request.id.clone();
         let params = request.params.as_deref();
+
+        // A participant on the register socket has no implied access
+        // to the host's sessions, tools, configuration or other methods.
+        if self.register_resolver.is_some()
+            && !matches!(
+                request.method.as_str(),
+                "workgraph/register/read" | "workgraph/register/cite" | "workgraph/register/input"
+            )
+        {
+            return Some(RoutedRpcResponse::new(RpcResponse::error(
+                id,
+                error::METHOD_NOT_FOUND,
+                "This connection serves register methods only",
+            )));
+        }
 
         #[cfg(feature = "local-authorization")]
         if let Some(connection) = &self.governed_connection {
@@ -3267,9 +3354,23 @@ impl MethodRouter {
                 })
                 .await
             }
+            #[cfg(feature = "workgraph")]
+            "workgraph/register/input" => {
+                routed_arm(|| {
+                    handlers::workgraph::handle_register_input(id, params, self.register_writer())
+                })
+                .await
+            }
+            #[cfg(feature = "workgraph")]
+            "workgraph/register/cite" => {
+                routed_arm(|| {
+                    handlers::workgraph::register_cite_for(id, params, self.register_reader())
+                })
+                .await
+            }
             "workgraph/register/read" => {
                 routed_arm(|| {
-                    handlers::workgraph::handle_register_read(id, params, self.runtime.clone())
+                    handlers::workgraph::register_read_for(id, params, self.register_reader())
                 })
                 .await
             }
@@ -13173,6 +13274,617 @@ mod tests {
         }
     }
 
+    /// Requests that reach a session after its first turn was admitted and
+    /// before that turn has built the session. A session created with
+    /// `initial_turn: "deferred"` is staged, and its first `turn/start`
+    /// builds it; a create that runs its first turn itself lists its session
+    /// while that turn builds it.
+    mod first_turn_build_window {
+        use super::create_with_a_refused_level::{assert_refused_for_its_level, only_high_router};
+        use super::*;
+
+        // Bounds a failure only; the passing paths never wait for it.
+        const FAILURE_BOUND: Duration = Duration::from_secs(30);
+        /// How long a request sent into the window is watched for an answer.
+        /// While the first turn is held before its build nothing can answer
+        /// it, so a row waits this long once and races nothing.
+        const WATCHED: Duration = Duration::from_millis(300);
+
+        async fn call(
+            router: &MethodRouter,
+            method: &str,
+            params: serde_json::Value,
+        ) -> RpcResponse {
+            router
+                .dispatch(make_request(method, params))
+                .await
+                .expect("response")
+        }
+
+        /// Send `method`; the task holds its answer.
+        fn send(
+            router: &MethodRouter,
+            method: &'static str,
+            params: serde_json::Value,
+        ) -> tokio::task::JoinHandle<RpcResponse> {
+            let router = router.clone();
+            tokio::spawn(async move { call(&router, method, params).await })
+        }
+
+        /// Send a `turn/start` with `prompt`; the task holds its answer.
+        fn turn(
+            router: &MethodRouter,
+            session_id: &str,
+            prompt: &str,
+        ) -> tokio::task::JoinHandle<RpcResponse> {
+            send(
+                router,
+                "turn/start",
+                serde_json::json!({ "session_id": session_id, "prompt": prompt }),
+            )
+        }
+
+        async fn answer_of(
+            request: tokio::task::JoinHandle<RpcResponse>,
+            context: &str,
+        ) -> RpcResponse {
+            tokio::time::timeout(FAILURE_BOUND, request)
+                .await
+                .unwrap_or_else(|_| panic!("{context}: no answer"))
+                .unwrap_or_else(|error| panic!("{context}: request task: {error}"))
+        }
+
+        /// `request` is not answered while the first turn is held before
+        /// its build.
+        async fn assert_waits_for_the_build(
+            request: &mut tokio::task::JoinHandle<RpcResponse>,
+            context: &str,
+        ) {
+            let early = tokio::time::timeout(WATCHED, request).await;
+            assert!(
+                early.is_err(),
+                "{context} waits for the first turn's build; it was answered while the build \
+                 was held: {early:?}"
+            );
+        }
+
+        /// A deferred session on `router`.
+        async fn deferred_create(router: &MethodRouter, create: serde_json::Value) -> String {
+            let created = call(router, "session/create", create).await;
+            assert!(created.error.is_none(), "{created:?}");
+            result_value(&created)["session_id"]
+                .as_str()
+                .expect("a deferred create returns its session id")
+                .to_string()
+        }
+
+        /// A router whose provider holds every call until the row releases
+        /// it, with one deferred session on it.
+        struct Deferred {
+            router: MethodRouter,
+            _notifications: mpsc::Receiver<RpcNotification>,
+            session_id: String,
+            calls: Arc<tokio::sync::watch::Sender<usize>>,
+            release: Arc<tokio::sync::Semaphore>,
+            requests: Arc<StdMutex<Vec<String>>>,
+        }
+
+        async fn deferred_session() -> Deferred {
+            let calls = Arc::new(tokio::sync::watch::channel(0usize).0);
+            let release = Arc::new(tokio::sync::Semaphore::new(0));
+            let requests = Arc::new(StdMutex::new(Vec::new()));
+            let (router, notifications) = test_router_with_llm(Arc::new(GatedLlmClient {
+                calls: Arc::clone(&calls),
+                release: Arc::clone(&release),
+                requests: Arc::clone(&requests),
+            }))
+            .await;
+            let session_id = deferred_create(
+                &router,
+                serde_json::json!({"prompt": "seed", "initial_turn": "deferred"}),
+            )
+            .await;
+            Deferred {
+                router,
+                _notifications: notifications,
+                session_id,
+                calls,
+                release,
+                requests,
+            }
+        }
+
+        impl Deferred {
+            fn turn(&self, prompt: &str) -> tokio::task::JoinHandle<RpcResponse> {
+                turn(&self.router, &self.session_id, prompt)
+            }
+
+            /// Wait until the provider has been called `count` times.
+            async fn provider_calls(&self, count: usize) {
+                let mut seen = self.calls.subscribe();
+                tokio::time::timeout(FAILURE_BOUND, seen.wait_for(|calls| *calls >= count))
+                    .await
+                    .expect("the provider is called")
+                    .expect("the provider's call count stays readable");
+            }
+
+            /// The transcripts the provider was called with, in order.
+            fn provider_requests(&self) -> Vec<String> {
+                self.requests
+                    .lock()
+                    .expect("recorded requests lock poisoned")
+                    .clone()
+            }
+        }
+
+        /// A second `turn/start` that reaches a deferred session while its
+        /// first turn is admitted and has not built the session yet is not
+        /// answered that the session does not exist. It waits for that
+        /// build and is admitted behind the first turn, as a request sent
+        /// once the session is built is: both requests are answered, each
+        /// with a turn of its own.
+        #[tokio::test]
+        async fn a_second_turn_start_waits_for_the_first_turns_build() {
+            let deferred = deferred_session().await;
+            let pause = deferred.router.runtime.pause_first_turns_before_promotion();
+            let first = deferred.turn("first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+
+            let mut second = deferred.turn("second prompt");
+            assert_waits_for_the_build(&mut second, "a second turn/start").await;
+            pause.release();
+
+            // The first turn builds the session and waits at its provider;
+            // the second is admitted behind it and runs once it has ended.
+            deferred.provider_calls(1).await;
+            deferred.release.add_permits(1);
+            deferred.provider_calls(2).await;
+            deferred.release.add_permits(1);
+            let first = answer_of(first, "the first turn").await;
+            let second = answer_of(second, "the second turn").await;
+            assert!(first.error.is_none(), "the first turn: {first:?}");
+            assert!(second.error.is_none(), "the second turn: {second:?}");
+            let requests = deferred.provider_requests();
+            assert_eq!(
+                requests.len(),
+                2,
+                "each request ran a turn of its own: {requests:?}"
+            );
+            assert!(
+                requests[0].contains("first prompt") && !requests[0].contains("second prompt"),
+                "the first turn's request holds the first prompt alone: {requests:?}"
+            );
+            assert!(
+                requests[1].contains("second prompt"),
+                "the second turn's request holds the second prompt: {requests:?}"
+            );
+        }
+
+        /// When the first turn's build fails, the session is staged again
+        /// and the waiting request becomes its first turn. Here the route
+        /// takes `high` alone and the session holds `low`, so every build is
+        /// refused for the level: the first request is answered that
+        /// refusal, the waiting request is answered the same refusal by a
+        /// build of its own, and the session stays, for a turn that names a
+        /// level the route takes.
+        #[tokio::test]
+        async fn a_second_turn_start_is_the_first_turn_when_the_first_build_fails() {
+            let (router, _notifications) = only_high_router().await;
+            let session_id = deferred_create(
+                &router,
+                serde_json::json!({
+                    "prompt": "seed",
+                    "initial_turn": "deferred",
+                    "reasoning_effort": "low",
+                }),
+            )
+            .await;
+            let sid = meerkat_core::SessionId::parse(&session_id).expect("session id parses");
+            let pause = router.runtime.pause_first_turns_before_promotion();
+            let first = turn(&router, &session_id, "first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+
+            let mut second = turn(&router, &session_id, "second prompt");
+            assert_waits_for_the_build(&mut second, "a second turn/start").await;
+            pause.release();
+
+            let first = answer_of(first, "the first turn").await;
+            assert_refused_for_its_level(&first, "low", "the first turn");
+            let second = answer_of(second, "the second turn").await;
+            assert_refused_for_its_level(&second, "low", "the second turn");
+
+            assert!(
+                router.runtime.pending_session_exists(&sid).await,
+                "the session is staged again after both refused builds"
+            );
+            let ran = call(
+                &router,
+                "turn/start",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "prompt": "third prompt",
+                    "reasoning_effort": "high",
+                }),
+            )
+            .await;
+            assert!(
+                ran.error.is_none(),
+                "a turn naming `high` after the two refused turns: {ran:?}"
+            );
+        }
+
+        /// The session of a create that runs its first turn is listed while
+        /// that turn builds it. A `turn/start` sent to it then waits like
+        /// one sent to a deferred session. When the create's build is
+        /// refused for the level, the create leaves no session, as it does
+        /// when nothing waits, and the waiting request is answered that
+        /// there is none.
+        #[tokio::test]
+        async fn a_turn_start_waiting_on_a_refused_create_is_answered_not_found() {
+            let (router, _notifications) = only_high_router().await;
+            let pause = router.runtime.pause_first_turns_before_promotion();
+            let creating = send(
+                &router,
+                "session/create",
+                serde_json::json!({"prompt": "hello", "reasoning_effort": "low"}),
+            );
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the create's first turn reaches the pause before its build");
+            let listed = call(&router, "session/list", serde_json::json!({})).await;
+            let session_id = result_value(&listed)["sessions"][0]["session_id"]
+                .as_str()
+                .expect("the create's session is listed while its first turn builds it")
+                .to_string();
+
+            let mut second = turn(&router, &session_id, "second prompt");
+            assert_waits_for_the_build(&mut second, "a turn/start for the create's session").await;
+            pause.release();
+
+            let created = answer_of(creating, "the create").await;
+            assert_refused_for_its_level(&created, "low", "the create");
+            assert!(
+                created
+                    .error
+                    .as_ref()
+                    .is_some_and(|refused| !refused.message.contains("cleanup failed")),
+                "the refused create removed its session: {created:?}"
+            );
+            let second = answer_of(second, "the waiting turn").await;
+            assert_eq!(
+                second.error.as_ref().map(|error| error.code),
+                Some(error::SESSION_NOT_FOUND),
+                "the waiting request after the create left no session: {second:?}"
+            );
+            let listed = call(&router, "session/list", serde_json::json!({})).await;
+            assert_eq!(
+                result_value(&listed)["sessions"],
+                serde_json::json!([]),
+                "a create refused for its level leaves no session"
+            );
+        }
+
+        /// The other request that reserves a session's capacity is a typed
+        /// runtime input, such as a peer response. Its ingress waits for a
+        /// running turn before it reserves, so it does not meet the window:
+        /// sent while the first turn is held before its build, it is not
+        /// answered until that turn lets it in, and is then accepted.
+        #[tokio::test]
+        async fn a_peer_response_terminal_is_accepted_after_the_first_turns_build() {
+            let deferred = deferred_session().await;
+            let pause = deferred.router.runtime.pause_first_turns_before_promotion();
+            let first = deferred.turn("first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+
+            let mut terminal = send(
+                &deferred.router,
+                "session/peer_response_terminal",
+                serde_json::json!({
+                    "session_id": deferred.session_id,
+                    "peer_id": uuid::Uuid::new_v4().to_string(),
+                    "request_id": uuid::Uuid::new_v4().to_string(),
+                    "status": "completed",
+                    "result": {"answer": "done"},
+                }),
+            );
+            assert_waits_for_the_build(&mut terminal, "a peer response").await;
+            pause.release();
+
+            // Every provider call of the first turn, and of a turn the peer
+            // response starts, goes through.
+            deferred.release.add_permits(8);
+            let first = answer_of(first, "the first turn").await;
+            assert!(first.error.is_none(), "the first turn: {first:?}");
+            let terminal = answer_of(terminal, "the peer response").await;
+            assert!(
+                terminal.error.is_none(),
+                "the peer response after the first turn let it in: {terminal:?}"
+            );
+        }
+
+        /// A session that is gone when the waiting request asks again is
+        /// answered by the session service: not found. Here the first turn's
+        /// build is refused and the session is archived before the waiting
+        /// request, held by the row, asks again.
+        #[tokio::test]
+        async fn a_waiting_turn_start_is_answered_not_found_when_the_session_is_gone() {
+            let (router, _notifications) = only_high_router().await;
+            let session_id = deferred_create(
+                &router,
+                serde_json::json!({
+                    "prompt": "seed",
+                    "initial_turn": "deferred",
+                    "reasoning_effort": "low",
+                }),
+            )
+            .await;
+            let pause = router.runtime.pause_first_turns_before_promotion();
+            let waits = router.runtime.pause_waits_for_first_turn_build();
+            let first = turn(&router, &session_id, "first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+            let second = turn(&router, &session_id, "second prompt");
+            tokio::time::timeout(FAILURE_BOUND, waits.reached())
+                .await
+                .expect("the second request waits for the first turn's build");
+            pause.release();
+
+            let first = answer_of(first, "the first turn").await;
+            assert_refused_for_its_level(&first, "low", "the first turn");
+            let archived = call(
+                &router,
+                "session/archive",
+                serde_json::json!({ "session_id": session_id }),
+            )
+            .await;
+            assert!(archived.error.is_none(), "the archive: {archived:?}");
+            waits.release();
+
+            let second = answer_of(second, "the waiting turn").await;
+            assert_eq!(
+                second.error.as_ref().map(|error| error.code),
+                Some(error::SESSION_NOT_FOUND),
+                "the waiting request after the session was archived: {second:?}"
+            );
+        }
+
+        /// A request that outwaits the first turn's build is answered that
+        /// the session is busy, typed and retryable, and costs the first
+        /// turn nothing. The row shortens the wait; the answer is the one
+        /// the real bound gives.
+        #[tokio::test]
+        async fn a_turn_start_that_outwaits_the_first_build_is_answered_busy() {
+            let deferred = deferred_session().await;
+            deferred
+                .router
+                .runtime
+                .set_first_turn_build_wait_for_testing(
+                    Duration::from_millis(200),
+                    Duration::from_millis(10),
+                );
+            let pause = deferred.router.runtime.pause_first_turns_before_promotion();
+            let first = deferred.turn("first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+
+            let second = answer_of(deferred.turn("second prompt"), "the second turn").await;
+            let busy = second
+                .error
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected the busy refusal, got {second:?}"));
+            assert_eq!(busy.code, error::SESSION_BUSY, "{busy:?}");
+            assert_eq!(
+                busy.message,
+                format!(
+                    "session {} is already being materialized",
+                    deferred.session_id
+                ),
+            );
+            pause.release();
+
+            deferred.provider_calls(1).await;
+            deferred.release.add_permits(1);
+            let first = answer_of(first, "the first turn").await;
+            assert!(first.error.is_none(), "the first turn: {first:?}");
+            let requests = deferred.provider_requests();
+            assert_eq!(requests.len(), 1, "the first turn alone ran: {requests:?}");
+            assert!(
+                requests[0].contains("first prompt") && !requests[0].contains("second prompt"),
+                "nothing of the refused request was admitted: {requests:?}"
+            );
+        }
+
+        /// A create that runs its first turn holds its session until it has
+        /// answered. Here the create is held between its refused first turn
+        /// and the removal of its session: the session is staged again with
+        /// its capacity, the refused turn's own cleanup has run, and the
+        /// request that waited for the build asks again at every interval.
+        /// It does not take the session over, and once the create has
+        /// removed the session it is answered that there is none.
+        #[tokio::test]
+        async fn a_waiting_turn_start_leaves_a_refused_creates_session_to_the_create() {
+            let (router, _notifications) = only_high_router().await;
+            let pause = router.runtime.pause_first_turns_before_promotion();
+            let removal = router.runtime.pause_refused_creates_before_removal();
+            let creating = send(
+                &router,
+                "session/create",
+                serde_json::json!({"prompt": "hello", "reasoning_effort": "low"}),
+            );
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the create's first turn reaches the pause before its build");
+            let listed = call(&router, "session/list", serde_json::json!({})).await;
+            let session_id = result_value(&listed)["sessions"][0]["session_id"]
+                .as_str()
+                .expect("the create's session is listed while its first turn builds it")
+                .to_string();
+            let sid = meerkat_core::SessionId::parse(&session_id).expect("session id parses");
+
+            let mut second = turn(&router, &session_id, "second prompt");
+            assert_waits_for_the_build(&mut second, "a turn/start for the create's session").await;
+            pause.release();
+
+            tokio::time::timeout(FAILURE_BOUND, removal.reached())
+                .await
+                .expect("the refused create reaches the pause before it removes its session");
+            assert!(
+                router.runtime.pending_session_exists(&sid).await,
+                "the refused build staged the create's session again"
+            );
+            // The waiting request asks again at every interval, and each
+            // time finds a session staged with its capacity that the create
+            // alone still holds.
+            let early = tokio::time::timeout(WATCHED, &mut second).await;
+            assert!(
+                early.is_err(),
+                "the waiting request leaves the session to the create that holds it; it was \
+                 answered while the create was held: {early:?}"
+            );
+            removal.release();
+
+            let created = answer_of(creating, "the create").await;
+            assert_refused_for_its_level(&created, "low", "the create");
+            assert!(
+                created
+                    .error
+                    .as_ref()
+                    .is_some_and(|refused| !refused.message.contains("cleanup failed")),
+                "the refused create removed its session: {created:?}"
+            );
+            let second = answer_of(second, "the waiting turn").await;
+            assert_eq!(
+                second.error.as_ref().map(|error| error.code),
+                Some(error::SESSION_NOT_FOUND),
+                "the waiting request after the create left no session: {second:?}"
+            );
+            let listed = call(&router, "session/list", serde_json::json!({})).await;
+            assert_eq!(
+                result_value(&listed)["sessions"],
+                serde_json::json!([]),
+                "a create refused for its level leaves no session"
+            );
+        }
+
+        /// A shutdown that begins while a request waits for the first
+        /// turn's build answers that request the typed shutdown refusal:
+        /// after each interval the wait asks whether the runtime still
+        /// admits work, before it looks at the session again. The shutdown
+        /// returns.
+        #[tokio::test]
+        async fn a_waiting_turn_start_is_refused_when_the_runtime_shuts_down() {
+            let deferred = deferred_session().await;
+            let pause = deferred.router.runtime.pause_first_turns_before_promotion();
+            let first = deferred.turn("first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+            let mut second = deferred.turn("second prompt");
+            assert_waits_for_the_build(&mut second, "a second turn/start").await;
+
+            let runtime = Arc::clone(&deferred.router.runtime);
+            let shutdown = tokio::spawn(async move { runtime.shutdown().await });
+            let second = answer_of(second, "the waiting turn").await;
+            let refused = second
+                .error
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected the shutdown refusal, got {second:?}"));
+            assert_eq!(
+                refused.code,
+                meerkat_contracts::ErrorCode::SessionRuntimeUnavailable.jsonrpc_code(),
+                "{refused:?}"
+            );
+            assert_eq!(
+                refused.data.as_ref().and_then(|data| data.get("kind")),
+                Some(&serde_json::json!("runtime_shutting_down")),
+                "{refused:?}"
+            );
+
+            // The first turn is released into the shutdown and is answered
+            // too; what it is answered is not this row's subject.
+            pause.release();
+            deferred.release.add_permits(8);
+            answer_of(first, "the first turn").await;
+            tokio::time::timeout(FAILURE_BOUND, shutdown)
+                .await
+                .expect("the shutdown returns")
+                .expect("the shutdown's task ends");
+        }
+
+        /// A request that waited takes the session of a failed first build
+        /// over only after the cleanup of the request that sent that turn:
+        /// the cleanup retires the failed turn's runtime with every input
+        /// queued on it. Here that cleanup is held before it starts: the
+        /// session is staged again with its capacity, and the waiting
+        /// request, asking again at every interval, does not take it and
+        /// is not answered. Once the cleanup has run, the first request is
+        /// answered its refusal and the waiting request, by a build of its
+        /// own, the same.
+        #[tokio::test]
+        async fn a_waiting_turn_start_takes_a_failed_builds_session_over_after_its_cleanup() {
+            let (router, _notifications) = only_high_router().await;
+            let session_id = deferred_create(
+                &router,
+                serde_json::json!({
+                    "prompt": "seed",
+                    "initial_turn": "deferred",
+                    "reasoning_effort": "low",
+                }),
+            )
+            .await;
+            let sid = meerkat_core::SessionId::parse(&session_id).expect("session id parses");
+            let pause = router.runtime.pause_first_turns_before_promotion();
+            let cleanup = router.runtime.pause_next_completion_cleanup();
+            let first = turn(&router, &session_id, "first prompt");
+            tokio::time::timeout(FAILURE_BOUND, pause.reached())
+                .await
+                .expect("the first turn reaches the pause before its build");
+
+            let mut second = turn(&router, &session_id, "second prompt");
+            assert_waits_for_the_build(&mut second, "a second turn/start").await;
+            pause.release();
+
+            tokio::time::timeout(FAILURE_BOUND, cleanup.reached())
+                .await
+                .expect("the first request reaches the pause before its cleanup");
+            assert!(
+                router.runtime.pending_session_exists(&sid).await,
+                "the refused build staged the session again"
+            );
+            // The waiting request asks again at every interval, and each
+            // time finds a session staged with its capacity on which the
+            // first request's hold still stands.
+            let early = tokio::time::timeout(WATCHED, &mut second).await;
+            assert!(
+                early.is_err(),
+                "the waiting request takes the session over only after the first request's \
+                 cleanup; it was answered while that cleanup was held: {early:?}"
+            );
+            assert!(
+                !first.is_finished(),
+                "the first request is answered after its cleanup"
+            );
+            cleanup.release();
+
+            let first = answer_of(first, "the first turn").await;
+            assert_refused_for_its_level(&first, "low", "the first turn");
+            let second = answer_of(second, "the second turn").await;
+            assert_refused_for_its_level(&second, "low", "the second turn");
+            assert!(
+                router.runtime.pending_session_exists(&sid).await,
+                "the session is staged again after both refused builds"
+            );
+        }
+    }
+
     /// A `session/create` whose reasoning effort level the model's route
     /// does not take. With a first turn the create is refused and leaves no
     /// session; a deferred create has answered its session id before the
@@ -13236,7 +13948,7 @@ mod tests {
             }
         }
 
-        async fn only_high_router() -> (MethodRouter, mpsc::Receiver<RpcNotification>) {
+        pub(super) async fn only_high_router() -> (MethodRouter, mpsc::Receiver<RpcNotification>) {
             test_router_with_llm(Arc::new(OnlyHighLlmClient)).await
         }
 
@@ -13269,7 +13981,11 @@ mod tests {
 
         /// The answer is the typed refusal of `requested`, which the route
         /// that states `high` alone does not take.
-        fn assert_refused_for_its_level(answer: &RpcResponse, requested: &str, context: &str) {
+        pub(super) fn assert_refused_for_its_level(
+            answer: &RpcResponse,
+            requested: &str,
+            context: &str,
+        ) {
             let refused = answer
                 .error
                 .as_ref()
@@ -13898,7 +14614,9 @@ mod tests {
     /// a stock authorization-policy test or a host-authentication test.
     #[tokio::test]
     async fn a_matching_consent_event_reaches_the_approval_owner() {
-        let (router, _rx) = test_router().await;
+        let (mut router, _rx) = test_router().await;
+        let pool = RpcOutboundAdmission::new(8 * 1024 * 1024, 2);
+        router.notification_sink.outbound_admission = pool.for_connection();
         let approval_id = pending_runtime_approval(&router).await;
         let refused = router
             .dispatch_with_consent_event(
@@ -13985,6 +14703,11 @@ mod tests {
         let decided = decide().await;
         assert!(decided.error.is_none(), "{:?}", decided.error);
         assert_eq!(result_value(&decided)["status"], "approved");
+        // The direct reply holds this connection's only slot until written.
+        assert!(router.outbound_admission().try_admit(1).is_err());
+        assert!(pool.for_connection().try_admit(1).is_ok());
+        drop(decided);
+        assert!(router.outbound_admission().try_admit(1).is_ok());
         assert_eq!(effect.entered(), 0, "the decision itself executes nothing");
 
         meerkat_core::dispatch_retained_consent_attempt(&effect, &context, &consent_id)
@@ -15123,6 +15846,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn outbound_connection_notifications_and_responses_share_one_slot() {
+        let pool = RpcOutboundAdmission::new(8 * 1024 * 1024, 2);
+        let (mut a, mut rx) = test_router().await;
+        let (mut b, _other_rx) = test_router().await;
+        a.notification_sink.outbound_admission = pool.for_connection();
+        b.notification_sink.outbound_admission = pool.for_connection();
+
+        assert!(a.notification_sink.emit_notification("test/event", &true));
+        let rejected = a
+            .dispatch(make_request_no_params("initialize"))
+            .await
+            .unwrap();
+        assert_eq!(rejected.error.unwrap().code, error::BUDGET_EXHAUSTED);
+        let other = b
+            .dispatch(make_request_no_params("initialize"))
+            .await
+            .unwrap();
+        assert!(other.result.is_some());
+        drop(rx.try_recv().unwrap());
+        let resumed = a
+            .dispatch(make_request_no_params("initialize"))
+            .await
+            .unwrap();
+        assert!(resumed.result.is_some());
+        assert!(!a.notification_sink.emit_notification("test/event", &true));
+        drop(resumed);
+        assert!(a.notification_sink.emit_notification("test/event", &true));
+    }
+
     /// 1. `initialize` returns server capabilities with server info and methods.
     #[tokio::test]
     async fn initialize_returns_capabilities() {
@@ -15297,6 +16050,1133 @@ mod tests {
                     .await
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Skill resources declared in realm configuration (`[skills.resources]`)
+    // -----------------------------------------------------------------------
+
+    /// The source id of the skill resource fixture's repository.
+    const SKILL_RESOURCE_SOURCE: &str = "dc256086-0d2f-4f61-a307-320d4148107f";
+    const SKILL_RESOURCE_GUIDE: &str = "# Guide\n\nthe skill's own reference\n";
+    const SKILL_RESOURCE_CONVENTIONS: &str = "# Conventions\n\nread by two skills\n";
+
+    /// A plugin directory: the skills `alpha` and `beta` in
+    /// `<plugin>/skills/<skill>/`, each with one reference of its own, and
+    /// one document beside them.
+    struct SkillResourcePlugin {
+        _temp: tempfile::TempDir,
+        root: std::path::PathBuf,
+    }
+
+    impl SkillResourcePlugin {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap().join("plugin");
+            for skill in ["alpha", "beta"] {
+                let dir = root.join("skills").join(skill);
+                std::fs::create_dir_all(dir.join("references")).unwrap();
+                std::fs::write(
+                    dir.join("SKILL.md"),
+                    format!("---\nname: {skill}\ndescription: {skill}\n---\nBody of {skill}.\n"),
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.join("references").join("guide.md"),
+                    SKILL_RESOURCE_GUIDE,
+                )
+                .unwrap();
+            }
+            std::fs::create_dir_all(root.join("docs")).unwrap();
+            std::fs::write(
+                root.join("docs").join("conventions.md"),
+                SKILL_RESOURCE_CONVENTIONS,
+            )
+            .unwrap();
+            Self { _temp: temp, root }
+        }
+
+        fn key(skill: &str) -> serde_json::Value {
+            serde_json::json!({ "source_uuid": SKILL_RESOURCE_SOURCE, "skill_name": skill })
+        }
+
+        /// The plugin's skills as a configured filesystem repository.
+        fn repository(&self) -> serde_json::Value {
+            serde_json::json!({
+                "name": "team",
+                "source_uuid": SKILL_RESOURCE_SOURCE,
+                "type": "filesystem",
+                "path": self.root.join("skills"),
+            })
+        }
+
+        /// `alpha` named for its own resources, and the plugin's document
+        /// declared for `alpha` and `beta`.
+        fn resources(&self) -> serde_json::Value {
+            serde_json::json!({
+                "skills": [Self::key("alpha")],
+                "shared_documents": [{
+                    "plugin_root": self.root,
+                    "document": "docs/conventions.md",
+                    "skills": [Self::key("alpha"), Self::key("beta")],
+                }],
+            })
+        }
+
+        /// A patch that configures the repository and declares `resources`.
+        fn patch(&self, resources: serde_json::Value) -> serde_json::Value {
+            serde_json::json!({
+                "skills": { "repositories": [self.repository()], "resources": resources },
+            })
+        }
+    }
+
+    /// A model that calls the tool its prompt names: a last user message
+    /// holding `CALL <tool> <json arguments>` is answered with that tool
+    /// call, every other request with the text "ok". It records the tool
+    /// names each request offers and every tool result it is sent.
+    #[derive(Default)]
+    struct SkillResourceScriptLlmClient {
+        offered: std::sync::Mutex<Vec<Vec<String>>>,
+        results: std::sync::Mutex<Vec<(bool, String)>>,
+    }
+
+    impl SkillResourceScriptLlmClient {
+        /// The tool names of the newest request, sorted.
+        fn last_offered(&self) -> Vec<String> {
+            let mut offered = self
+                .offered
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("a request reached the model");
+            offered.sort();
+            offered
+        }
+
+        /// The newest tool result the model was sent: whether it is an
+        /// error, and its text.
+        fn last_result(&self) -> (bool, String) {
+            self.results
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("the model was sent a tool result")
+        }
+
+        /// The newest tool result as the JSON answer of a call that
+        /// succeeded.
+        fn last_answer(&self) -> serde_json::Value {
+            let (is_error, text) = self.last_result();
+            assert!(!is_error, "the call must succeed: {text}");
+            serde_json::from_str(&text)
+                .unwrap_or_else(|error| panic!("JSON answer ({error}): {text}"))
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for SkillResourceScriptLlmClient {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> Pin<
+            Box<dyn futures::Stream<Item = Result<meerkat_client::LlmEvent, LlmError>> + Send + 'a>,
+        > {
+            self.offered.lock().unwrap().push(
+                request
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.to_string())
+                    .collect(),
+            );
+            let asked = match request.messages.last() {
+                Some(meerkat_core::Message::User(user)) => {
+                    let text = user.text_content();
+                    text.find("CALL ").and_then(|at| {
+                        let (name, arguments) = text[at + "CALL ".len()..].split_once(' ')?;
+                        let arguments = serde_json::Deserializer::from_str(arguments)
+                            .into_iter::<serde_json::Value>()
+                            .next()?
+                            .ok()?;
+                        Some((name.to_string(), arguments))
+                    })
+                }
+                Some(meerkat_core::Message::ToolResults { results, .. }) => {
+                    self.results.lock().unwrap().extend(
+                        results
+                            .iter()
+                            .map(|result| (result.is_error, result.text_content())),
+                    );
+                    None
+                }
+                _ => None,
+            };
+            let usage = Ok(meerkat_client::LlmEvent::UsageUpdate {
+                usage: meerkat_core::TurnUsage::host_declared(
+                    meerkat_core::Provider::Anthropic,
+                    &request.model,
+                    meerkat_core::Usage::default(),
+                ),
+            });
+            let events = match asked {
+                Some((name, args)) => vec![
+                    Ok(meerkat_client::LlmEvent::ToolCallComplete {
+                        id: format!("call_{name}"),
+                        name,
+                        args,
+                        meta: None,
+                    }),
+                    usage,
+                    Ok(meerkat_client::LlmEvent::Done {
+                        outcome: meerkat_client::LlmDoneOutcome::success(StopReason::ToolUse),
+                    }),
+                ],
+                None => vec![
+                    Ok(meerkat_client::LlmEvent::TextDelta {
+                        delta: "ok".to_string(),
+                        meta: None,
+                    }),
+                    usage,
+                    Ok(meerkat_client::LlmEvent::Done {
+                        outcome: meerkat_client::LlmDoneOutcome::success(StopReason::EndTurn),
+                    }),
+                ],
+            };
+            Box::pin(stream::iter(events))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Anthropic
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// A router whose session builds read the config store, as the
+    /// `rkat-rpc` binary composes its runtime, with `llm_client` as the
+    /// model.
+    async fn test_router_reading_the_config_store(
+        llm_client: Arc<dyn LlmClient>,
+    ) -> (
+        MethodRouter,
+        mpsc::Receiver<RpcNotification>,
+        tempfile::TempDir,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        // The builtin tools on, as the `rkat-rpc` binary builds its
+        // factory: a session has them unless it is created with
+        // `enable_builtins: false`.
+        let factory = AgentFactory::new(temp.path().join("sessions")).builtins(true);
+        let config = anthropic_test_config();
+        let store: Arc<dyn meerkat::SessionStore> = Arc::new(meerkat::MemoryStore::new());
+        let config_store: Arc<dyn ConfigStore> = Arc::new(MemoryConfigStore::new(
+            config.clone(),
+            meerkat_models::canonical(),
+        ));
+        let runtime = SessionRuntime::new_with_config_store(
+            factory,
+            config,
+            Arc::clone(&config_store),
+            10,
+            runtime_backed_persistence(store),
+            NotificationSink::noop(),
+        )
+        .expect("compose the RPC session runtime");
+        runtime.set_default_llm_client(Some(llm_client));
+        runtime.set_config_runtime(Arc::new(ConfigRuntime::new(
+            Arc::clone(&config_store),
+            temp.path().join("config_state.json"),
+        )));
+        let runtime = Arc::new(runtime);
+        let (notif_tx, notif_rx) = mpsc::channel(100);
+        let router = MethodRouter::new(runtime, config_store, NotificationSink::new(notif_tx))
+            .expect("construct runtime authority");
+        (router, notif_rx, temp)
+    }
+
+    /// `method` answered without an error.
+    async fn skill_resource_call(
+        router: &MethodRouter,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        let response = router
+            .dispatch(make_request(method, params))
+            .await
+            .unwrap_or_else(|| panic!("{method} answers"));
+        assert!(response.error.is_none(), "{method} failed: {response:?}");
+        result_value(&response)
+    }
+
+    fn skill_list_prompt(skill: &str) -> String {
+        format!(
+            "CALL skill_list_resources {}",
+            SkillResourcePlugin::key(skill)
+        )
+    }
+
+    fn skill_read_prompt(skill: &str, path: &str) -> String {
+        format!(
+            "CALL skill_read_resource {}",
+            serde_json::json!({
+                "source_uuid": SKILL_RESOURCE_SOURCE,
+                "skill_name": skill,
+                "path": path,
+            })
+        )
+    }
+
+    /// `config/patch` takes the `[compaction]` key that switches the
+    /// near-compaction notice, answers it as it is stored, and `config/get`
+    /// hands it back. A realm that states nothing holds no such key.
+    #[tokio::test]
+    async fn config_patch_takes_the_near_compaction_switch_and_config_get_hands_it_back() {
+        let llm = Arc::new(SkillResourceScriptLlmClient::default());
+        let (router, _notif_rx, _temp) = test_router_reading_the_config_store(llm).await;
+
+        let unstated = skill_resource_call(&router, "config/get", serde_json::json!({})).await;
+        assert_eq!(
+            unstated["config"]["compaction"].get("near_notice"),
+            None,
+            "a realm that states nothing holds no switch: {}",
+            unstated["config"]["compaction"]
+        );
+
+        for stated in [false, true] {
+            let written = skill_resource_call(
+                &router,
+                "config/patch",
+                serde_json::json!({ "compaction": { "near_notice": stated } }),
+            )
+            .await;
+            assert_eq!(
+                written["config"]["compaction"]["near_notice"],
+                serde_json::json!(stated),
+                "the write answers the switch as it is stored: {}",
+                written["config"]["compaction"]
+            );
+            let read = skill_resource_call(&router, "config/get", serde_json::json!({})).await;
+            assert_eq!(
+                read["config"]["compaction"]["near_notice"],
+                serde_json::json!(stated),
+                "a read hands the switch back: {}",
+                read["config"]["compaction"]
+            );
+        }
+    }
+
+    /// `config/set` carries the near-compaction switch as part of the whole
+    /// document. The document a read answered, with the switch stated, is
+    /// set as a whole, the write answers the switch as it is stored, and
+    /// the next read hands it back. The write replaces the document: one
+    /// that leaves the switch out holds no such key afterwards.
+    #[tokio::test]
+    async fn config_set_takes_the_near_compaction_switch_with_the_whole_document() {
+        let llm = Arc::new(SkillResourceScriptLlmClient::default());
+        let (router, _notif_rx, _temp) = test_router_reading_the_config_store(llm).await;
+        let read_document = || async {
+            skill_resource_call(&router, "config/get", serde_json::json!({})).await["config"]
+                .clone()
+        };
+
+        for stated in [false, true] {
+            let mut document = read_document().await;
+            document["compaction"]["near_notice"] = serde_json::json!(stated);
+            let written = skill_resource_call(
+                &router,
+                "config/set",
+                serde_json::json!({ "config": document }),
+            )
+            .await;
+            assert_eq!(
+                written["config"]["compaction"]["near_notice"],
+                serde_json::json!(stated),
+                "the whole-document write answers the switch as it is stored: {}",
+                written["config"]["compaction"]
+            );
+            assert_eq!(
+                read_document().await["compaction"]["near_notice"],
+                serde_json::json!(stated),
+                "a read hands the switch back after a whole-document write"
+            );
+        }
+
+        let mut document = read_document().await;
+        let left_out = document["compaction"]
+            .as_object_mut()
+            .expect("the document has a compaction section")
+            .remove("near_notice");
+        assert_eq!(
+            left_out,
+            Some(serde_json::json!(true)),
+            "the document read holds the switch the last write stated"
+        );
+        skill_resource_call(
+            &router,
+            "config/set",
+            serde_json::json!({ "config": document }),
+        )
+        .await;
+        let replaced = read_document().await;
+        assert_eq!(
+            replaced["compaction"].get("near_notice"),
+            None,
+            "a whole document that leaves the switch out replaces one that stated it: {}",
+            replaced["compaction"]
+        );
+    }
+
+    /// `config/patch` declares skill resources, and a session created after
+    /// it has the two skill resource tools and reads what is declared under
+    /// each named key. A session built before the write keeps the tools it
+    /// was built with. The server builds its sessions with the builtin
+    /// tools on; a session created with `enable_builtins: false` has
+    /// neither tool, declared or not.
+    #[tokio::test]
+    async fn config_patch_declares_skill_resources_for_the_sessions_built_after_it() {
+        let plugin = SkillResourcePlugin::new();
+        let llm = Arc::new(SkillResourceScriptLlmClient::default());
+        let (router, _notif_rx, _temp) = test_router_reading_the_config_store(llm.clone()).await;
+        let resource_tools = ["skill_list_resources", "skill_read_resource"];
+        let offers = |offered: &[String]| {
+            resource_tools
+                .iter()
+                .filter(|tool| offered.iter().any(|name| name == *tool))
+                .count()
+        };
+        // A session with no option of its own: the server's default.
+        let create = |prompt: String| serde_json::json!({ "prompt": prompt });
+
+        // Before any declaration: no session has either tool.
+        let earlier = skill_resource_call(
+            &router,
+            "session/create",
+            create(skill_list_prompt("alpha")),
+        )
+        .await["session_id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let undeclared = llm.last_offered();
+        assert!(
+            undeclared.iter().any(|tool| tool == "datetime"),
+            "the session has the builtin tools: {undeclared:?}"
+        );
+        assert_eq!(offers(&undeclared), 0, "{undeclared:?}");
+        assert!(llm.last_result().0, "an undeclared resource is not listed");
+
+        let written =
+            skill_resource_call(&router, "config/patch", plugin.patch(plugin.resources())).await;
+        assert_eq!(
+            written["config"]["skills"]["resources"],
+            plugin.resources(),
+            "the write answers the section as it is stored"
+        );
+
+        // A session built after the write: both tools, and nothing else new.
+        let session = skill_resource_call(
+            &router,
+            "session/create",
+            create(skill_list_prompt("alpha")),
+        )
+        .await["session_id"]
+            .as_str()
+            .expect("session id")
+            .to_string();
+        let mut expected = undeclared.clone();
+        expected.extend(resource_tools.map(String::from));
+        expected.sort();
+        assert_eq!(llm.last_offered(), expected);
+        let listing = llm.last_answer();
+        assert_eq!(
+            listing["artifacts"]
+                .as_array()
+                .expect("artifacts")
+                .iter()
+                .map(|artifact| artifact["path"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["references/guide.md", "shared/docs/conventions.md"]
+        );
+        for (skill, path, content) in [
+            ("alpha", "references/guide.md", SKILL_RESOURCE_GUIDE),
+            (
+                "alpha",
+                "shared/docs/conventions.md",
+                SKILL_RESOURCE_CONVENTIONS,
+            ),
+            (
+                "beta",
+                "shared/docs/conventions.md",
+                SKILL_RESOURCE_CONVENTIONS,
+            ),
+        ] {
+            skill_resource_call(
+                &router,
+                "turn/start",
+                serde_json::json!({
+                    "session_id": session,
+                    "prompt": skill_read_prompt(skill, path),
+                }),
+            )
+            .await;
+            assert_eq!(
+                llm.last_answer()["artifact"]["content"],
+                content,
+                "{skill} reads {path}"
+            );
+        }
+        // What the declaration does not name stays refused.
+        skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": session,
+                "prompt": skill_read_prompt("beta", "references/guide.md"),
+            }),
+        )
+        .await;
+        let (is_error, text) = llm.last_result();
+        assert!(
+            is_error && !text.contains("the skill's own reference"),
+            "{text}"
+        );
+
+        // The session built before the write keeps the tools it was built
+        // with: nothing of a declaration is added to a built session.
+        skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": earlier,
+                "prompt": skill_list_prompt("alpha"),
+            }),
+        )
+        .await;
+        assert_eq!(llm.last_offered(), undeclared);
+        assert!(llm.last_result().0);
+
+        // A session created without the builtin tools has neither tool,
+        // though the realm declares.
+        skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": skill_list_prompt("alpha"),
+                "enable_builtins": false,
+            }),
+        )
+        .await;
+        let bare = llm.last_offered();
+        assert!(
+            !bare.iter().any(|tool| tool == "datetime"),
+            "the session has no builtin tools: {bare:?}"
+        );
+        assert_eq!(offers(&bare), 0, "{bare:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // A preloaded skill that does not resolve (`preload_skills`)
+    // -----------------------------------------------------------------------
+
+    /// A router whose realm configures the plugin's skills as a repository:
+    /// `alpha` and `beta` resolve there, and no other name does.
+    async fn test_router_with_the_plugins_skills(
+        plugin: &SkillResourcePlugin,
+    ) -> (
+        MethodRouter,
+        mpsc::Receiver<RpcNotification>,
+        tempfile::TempDir,
+    ) {
+        let llm = Arc::new(SkillResourceScriptLlmClient::default());
+        let (router, notif_rx, temp) = test_router_reading_the_config_store(llm).await;
+        skill_resource_call(
+            &router,
+            "config/patch",
+            serde_json::json!({ "skills": { "repositories": [plugin.repository()] } }),
+        )
+        .await;
+        (router, notif_rx, temp)
+    }
+
+    /// What an answer or an event says of a skill the build left out
+    /// because the repository has no such skill.
+    fn skill_left_out(skill: &str) -> serde_json::Value {
+        serde_json::json!({
+            "skill_key": SkillResourcePlugin::key(skill),
+            "reason": { "reason_type": "not_found", "key": SkillResourcePlugin::key(skill) },
+        })
+    }
+
+    /// The `session/event` payloads written until the run of `session`
+    /// completes, in order.
+    async fn session_events_until_the_run_completes(
+        notif_rx: &mut mpsc::Receiver<RpcNotification>,
+    ) -> Vec<serde_json::Value> {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut payloads = Vec::new();
+            loop {
+                let notif = notif_rx.recv().await.expect("notification");
+                if notif.method != "session/event" {
+                    continue;
+                }
+                let payload = notification_params!(notif)["event"]["payload"].clone();
+                let completed = payload["type"] == "run_completed";
+                payloads.push(payload);
+                if completed {
+                    break payloads;
+                }
+            }
+        })
+        .await
+        .expect("the run's events are written to the connection")
+    }
+
+    /// `session/create` with a preloaded skill that does not resolve creates
+    /// the session with the skills that do and runs its first turn. A
+    /// request that did not take the turn's events (`session_events: false`)
+    /// is told which skill was left out in its answer, beside the run
+    /// result, and is written no `session/event` for it. The next turn's
+    /// answer says nothing of it.
+    #[tokio::test]
+    async fn a_create_that_took_no_events_names_the_preloaded_skill_it_left_out() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, mut notif_rx, _temp) = test_router_with_the_plugins_skills(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "hello",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(created["text"], "ok", "the run went on: {created}");
+        assert_eq!(
+            created["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "the answer names the skill that was left out: {created}"
+        );
+
+        let next = skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": created["session_id"],
+                "prompt": "again",
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(next["text"], "ok");
+        assert!(
+            next.get("skill_resolution_failures").is_none(),
+            "a later turn's answer does not repeat the build's report: {next}"
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        while let Ok(notif) = notif_rx.try_recv() {
+            assert_ne!(
+                notif.method, "session/event",
+                "a request that opted out is written no session event: {notif:?}"
+            );
+        }
+    }
+
+    /// A request that takes its turn's events reads the same report from
+    /// them: the `skill_resolution_failed` event is written before the run's
+    /// own events, once, and the answer does not say it a second time.
+    #[tokio::test]
+    async fn a_create_that_took_its_events_reads_the_skill_left_out_from_them() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, mut notif_rx, _temp) = test_router_with_the_plugins_skills(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "hello",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+            }),
+        )
+        .await;
+        assert_eq!(created["text"], "ok", "the run went on: {created}");
+        assert!(
+            created.get("skill_resolution_failures").is_none(),
+            "the events say it; the answer does not say it again: {created}"
+        );
+
+        let events = session_events_until_the_run_completes(&mut notif_rx).await;
+        let kinds: Vec<_> = events.iter().map(|event| event["type"].clone()).collect();
+        let reports: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "skill_resolution_failed")
+            .map(|event| {
+                serde_json::json!({ "skill_key": event["skill_key"], "reason": event["reason"] })
+            })
+            .collect();
+        assert_eq!(reports, [skill_left_out("gamma")], "{kinds:?}");
+        assert_eq!(
+            kinds.first(),
+            Some(&serde_json::json!("skill_resolution_failed")),
+            "the report precedes the run's own events: {kinds:?}"
+        );
+    }
+
+    /// A keep-alive create answers once its session is built, with a result
+    /// that holds no turn, while its first turn runs on. That answer is the
+    /// only one the request gets, so a request that takes no events is told
+    /// in it which preloaded skill the build left out.
+    #[cfg(feature = "comms")]
+    #[tokio::test]
+    async fn a_keep_alive_create_that_took_no_events_names_the_skill_left_out_when_it_answers() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_with_the_plugins_skills(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "hello",
+                "keep_alive": true,
+                "comms_name": "preload-keep-alive",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(
+            created["turns"], 0,
+            "the create answered when its session was built: {created}"
+        );
+        assert_eq!(
+            created["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "the answer names the skill that was left out: {created}"
+        );
+    }
+
+    /// A create whose preloaded skills all resolve answers the run result
+    /// with no such member, events taken or not.
+    #[tokio::test]
+    async fn a_create_that_left_no_skill_out_answers_no_such_member() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_with_the_plugins_skills(&plugin).await;
+        for session_events in [false, true] {
+            let created = skill_resource_call(
+                &router,
+                "session/create",
+                serde_json::json!({
+                    "prompt": "hello",
+                    "preload_skills": [SkillResourcePlugin::key("alpha")],
+                    "session_events": session_events,
+                }),
+            )
+            .await;
+            assert_eq!(created["text"], "ok");
+            assert!(
+                created.get("skill_resolution_failures").is_none(),
+                "session_events {session_events}: {created}"
+            );
+        }
+    }
+
+    /// A deferred create runs no turn: its own answer names the session and
+    /// has no such member. Its first `turn/start` is the first turn after
+    /// the build, so that turn's answer, for a request that took no events,
+    /// names the skill the build left out. The second turn's answer does
+    /// not.
+    #[tokio::test]
+    async fn a_deferred_creates_first_turn_names_the_skill_left_out_and_its_second_does_not() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_with_the_plugins_skills(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "seed",
+                "initial_turn": "deferred",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+            }),
+        )
+        .await;
+        assert!(
+            created.get("text").is_none(),
+            "setup: the deferred create ran no turn: {created}"
+        );
+        assert!(
+            created.get("skill_resolution_failures").is_none(),
+            "a create that ran no turn answers no such member: {created}"
+        );
+
+        let first = skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": created["session_id"],
+                "prompt": "hello",
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(first["text"], "ok", "the run went on: {first}");
+        assert_eq!(
+            first["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "the first turn's answer names the skill that was left out: {first}"
+        );
+
+        let second = skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": created["session_id"],
+                "prompt": "again",
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(second["text"], "ok");
+        assert!(
+            second.get("skill_resolution_failures").is_none(),
+            "a later turn's answer does not repeat the build's report: {second}"
+        );
+    }
+
+    /// Fails its first provider call with a refusal that is not retried and
+    /// answers "ok" to every later one.
+    #[derive(Default)]
+    struct FailsItsFirstCallLlmClient {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmClient for FailsItsFirstCallLlmClient {
+        fn project_replay_messages(
+            &self,
+            messages: &[meerkat_core::Message],
+        ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+            Ok(messages.to_vec())
+        }
+
+        fn stream<'a>(
+            &'a self,
+            request: &'a meerkat_client::LlmRequest,
+        ) -> Pin<
+            Box<dyn futures::Stream<Item = Result<meerkat_client::LlmEvent, LlmError>> + Send + 'a>,
+        > {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Box::pin(stream::iter(vec![Err(LlmError::InvalidRequest {
+                    message: "synthetic provider refusal".to_string(),
+                })]));
+            }
+            Box::pin(stream::iter(vec![
+                Ok(meerkat_client::LlmEvent::TextDelta {
+                    delta: "ok".to_string(),
+                    meta: None,
+                }),
+                Ok(meerkat_client::LlmEvent::UsageUpdate {
+                    usage: meerkat_core::TurnUsage::host_declared(
+                        meerkat_core::Provider::Anthropic,
+                        &request.model,
+                        meerkat_core::Usage::default(),
+                    ),
+                }),
+                Ok(meerkat_client::LlmEvent::Done {
+                    outcome: meerkat_client::LlmDoneOutcome::success(StopReason::EndTurn),
+                }),
+            ]))
+        }
+
+        fn provider(&self) -> meerkat_core::Provider {
+            meerkat_core::Provider::Anthropic
+        }
+
+        async fn health_check(&self) -> Result<(), LlmError> {
+            Ok(())
+        }
+    }
+
+    /// A router as [`test_router_with_the_plugins_skills`] makes one, whose
+    /// model fails its first call.
+    async fn test_router_whose_first_model_call_fails(
+        plugin: &SkillResourcePlugin,
+    ) -> (
+        MethodRouter,
+        mpsc::Receiver<RpcNotification>,
+        tempfile::TempDir,
+    ) {
+        let llm = Arc::new(FailsItsFirstCallLlmClient::default());
+        let (router, notif_rx, temp) = test_router_reading_the_config_store(llm).await;
+        skill_resource_call(
+            &router,
+            "config/patch",
+            serde_json::json!({ "skills": { "repositories": [plugin.repository()] } }),
+        )
+        .await;
+        (router, notif_rx, temp)
+    }
+
+    /// A caller that takes no events learns which skill the build left out
+    /// although the first turn failed. A failed turn has no run result to
+    /// carry the list and does not use it up: the answer of the second
+    /// turn, the first that ends with a result, names the skill, and the
+    /// third turn's answer does not.
+    #[tokio::test]
+    async fn a_failed_first_turn_leaves_the_skill_left_out_to_the_second_turns_answer() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_whose_first_model_call_fails(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "seed",
+                "initial_turn": "deferred",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+            }),
+        )
+        .await;
+        let turn = |prompt: &'static str| {
+            make_request(
+                "turn/start",
+                serde_json::json!({
+                    "session_id": created["session_id"],
+                    "prompt": prompt,
+                    "session_events": false,
+                }),
+            )
+        };
+
+        let failed = router
+            .dispatch(turn("hello"))
+            .await
+            .expect("the first turn answers");
+        assert!(
+            failed.error.is_some(),
+            "setup: the first turn fails at its model call: {failed:?}"
+        );
+
+        let second = router
+            .dispatch(turn("again"))
+            .await
+            .expect("the second turn answers");
+        assert!(second.error.is_none(), "the second turn runs: {second:?}");
+        let second = result_value(&second);
+        assert_eq!(second["text"], "ok", "the run went on: {second}");
+        assert_eq!(
+            second["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "the first answer with a run result names the skill that was left out: {second}"
+        );
+
+        let third = router
+            .dispatch(turn("once more"))
+            .await
+            .expect("the third turn answers");
+        assert!(third.error.is_none(), "the third turn runs: {third:?}");
+        let third = result_value(&third);
+        assert!(
+            third.get("skill_resolution_failures").is_none(),
+            "a later turn's answer does not repeat the build's report: {third}"
+        );
+    }
+
+    /// A keep-alive create that takes no events names the skill in the
+    /// answer it writes when its session is built, and that answer settles
+    /// what the build owes. Its first turn runs on and fails here; the next
+    /// turn, which ends with a result, does not name the skill a second
+    /// time.
+    #[cfg(feature = "comms")]
+    #[tokio::test]
+    async fn a_keep_alive_create_that_named_the_skill_left_out_leaves_no_later_answer_to_name_it() {
+        let plugin = SkillResourcePlugin::new();
+        let (router, _notif_rx, _temp) = test_router_whose_first_model_call_fails(&plugin).await;
+
+        let created = skill_resource_call(
+            &router,
+            "session/create",
+            serde_json::json!({
+                "prompt": "hello",
+                "keep_alive": true,
+                "comms_name": "preload-keep-alive-settled",
+                "preload_skills": [
+                    SkillResourcePlugin::key("alpha"),
+                    SkillResourcePlugin::key("gamma"),
+                ],
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(
+            created["turns"], 0,
+            "setup: the create answered when its session was built: {created}"
+        );
+        assert_eq!(
+            created["skill_resolution_failures"],
+            serde_json::json!([skill_left_out("gamma")]),
+            "setup: the create's answer names the skill that was left out: {created}"
+        );
+
+        // The create's own first turn fails at its model call. The next
+        // turn waits for it and is the first that ends with a result.
+        let next = skill_resource_call(
+            &router,
+            "turn/start",
+            serde_json::json!({
+                "session_id": created["session_id"],
+                "prompt": "again",
+                "session_events": false,
+            }),
+        )
+        .await;
+        assert_eq!(next["text"], "ok", "the run went on: {next}");
+        assert!(
+            next.get("skill_resolution_failures").is_none(),
+            "the create's answer named the skill; no later answer names it again: {next}"
+        );
+    }
+
+    /// A declaration that is wrong without a look at the file system is
+    /// refused at the write as invalid params whose typed data names the
+    /// configuration key and a reason code, through `config/patch` and
+    /// `config/set`; the realm document keeps its bytes and the
+    /// configuration its generation.
+    #[tokio::test]
+    async fn config_writes_refuse_a_wrong_skill_resource_declaration_by_its_key() {
+        let plugin = SkillResourcePlugin::new();
+        let temp = tempfile::tempdir().unwrap();
+        let (document, store) = stated_config_document(&temp).await;
+        let (router, _notif_rx) = test_router_with_config_store(store).await;
+        let before = skill_resource_call(&router, "config/get", serde_json::json!({})).await;
+        let bytes_before = tokio::fs::read_to_string(&document).await.unwrap();
+        let shared = |plugin_root: serde_json::Value, document: &str, skills: &[&str]| {
+            serde_json::json!({
+                "plugin_root": plugin_root,
+                "document": document,
+                "skills": skills.iter().map(|skill| SkillResourcePlugin::key(skill)).collect::<Vec<_>>(),
+            })
+        };
+        let root = serde_json::json!(plugin.root);
+        let cases = [
+            (
+                "a plugin root that is not absolute",
+                serde_json::json!({
+                    "shared_documents": [
+                        shared(root.clone(), "docs/conventions.md", &["alpha"]),
+                        shared(serde_json::json!("plugin"), "docs/glossary.md", &["alpha"]),
+                    ],
+                }),
+                "skills.resources.shared_documents[1]",
+                "plugin_root_not_absolute",
+            ),
+            (
+                "a document path that leaves the plugin root",
+                serde_json::json!({
+                    "shared_documents": [shared(root.clone(), "../conventions.md", &["alpha"])],
+                }),
+                "skills.resources.shared_documents[0]",
+                "document_path_refused",
+            ),
+            (
+                "a shared document that names no skill",
+                serde_json::json!({
+                    "shared_documents": [shared(root.clone(), "docs/conventions.md", &[])],
+                }),
+                "skills.resources.shared_documents[0]",
+                "no_skill",
+            ),
+            (
+                "one listed name for two files of a skill",
+                serde_json::json!({
+                    "shared_documents": [
+                        shared(root.clone(), "docs/conventions.md", &["alpha"]),
+                        shared(
+                            serde_json::json!(plugin.root.join("skills")),
+                            "docs/conventions.md",
+                            &["alpha"],
+                        ),
+                    ],
+                }),
+                "skills.resources.shared_documents[1]",
+                "listing_name_taken",
+            ),
+        ];
+        for (case, resources, key, reason) in cases {
+            let patch = plugin.patch(resources);
+            let mut replaced = before["config"].clone();
+            replaced["skills"] = patch["skills"].clone();
+            for (method, params) in [
+                ("config/patch", patch.clone()),
+                ("config/set", serde_json::json!({ "config": replaced })),
+            ] {
+                let response = router
+                    .dispatch(make_request(method, params))
+                    .await
+                    .expect("a config write answers");
+                assert_eq!(
+                    error_code(&response),
+                    error::INVALID_PARAMS,
+                    "{case} through {method}: {response:?}"
+                );
+                assert_eq!(
+                    response.error.as_ref().and_then(|error| error.data.clone()),
+                    Some(serde_json::json!({
+                        "type": "skill_resource_declaration_refused",
+                        "key": key,
+                        "reason": reason,
+                    })),
+                    "{case} through {method}: the typed data names the key and the reason"
+                );
+                let message = error_message(&response);
+                assert!(
+                    message.contains(key),
+                    "{case} through {method}: the text names the key: {message}"
+                );
+                assert_eq!(
+                    tokio::fs::read_to_string(&document).await.unwrap(),
+                    bytes_before,
+                    "{case} through {method}: the realm document keeps its bytes"
+                );
+            }
+        }
+        let after = skill_resource_call(&router, "config/get", serde_json::json!({})).await;
+        assert_eq!(
+            after, before,
+            "a refused write stores nothing and moves no generation"
+        );
+        assert!(
+            after["config"]["skills"].get("resources").is_none(),
+            "a config that declares nothing answers no resources member"
+        );
     }
 
     #[cfg(feature = "mob")]
@@ -18232,14 +20112,50 @@ mod tests {
                 )
                 .unwrap();
                 let capture = Capture::default();
-                let writer = capture.clone();
-                let subscriber = tracing_subscriber::fmt()
-                    .with_max_level(tracing::Level::TRACE)
-                    .with_ansi(false)
-                    .without_time()
-                    .with_writer(move || writer.clone())
-                    .finish();
-                let guard = tracing::subscriber::set_default(subscriber);
+                let subscriber = |writer: Capture| {
+                    tracing_subscriber::fmt()
+                        .with_max_level(tracing::Level::TRACE)
+                        .with_ansi(false)
+                        .without_time()
+                        .with_writer(move || writer.clone())
+                        .finish()
+                };
+                // Keep interest in the capture when another thread with no
+                // subscriber first registers one of these callsites.
+                let _anchor = tracing::Dispatch::new(subscriber(Capture::default()));
+                let guard = tracing::subscriber::set_default(subscriber(capture.clone()));
+
+                // While this capture is installed, another row can reach the
+                // handler's callsite first on a thread with no subscriber.
+                // A missing mob needs no actor on this row's parked runtime.
+                let uncaptured_state = Arc::clone(&state);
+                let uncaptured_runtime = Arc::clone(&router.runtime);
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let params = serde_json::value::RawValue::from_string(
+                        serde_json::json!({
+                            "member_ref": meerkat_contracts::WireMemberRef::encode(
+                                "uncaptured-missing-mob", "uncaptured-member",
+                            ),
+                            "job_id": "uncaptured-missing-job",
+                        })
+                        .to_string(),
+                    )
+                    .unwrap();
+                    let response = runtime.block_on(handlers::jobs::handle_member_job(
+                        Some(RpcId::Num(1)),
+                        Some(&params),
+                        &uncaptured_state,
+                        &uncaptured_runtime,
+                    ));
+                    assert!(response.error.is_some(), "the uncaptured call misses");
+                })
+                .join()
+                .expect("the uncaptured call finishes");
+
                 let response = handlers::jobs::handle_member_job(
                     Some(RpcId::Num(1)),
                     Some(&params),
@@ -18250,6 +20166,10 @@ mod tests {
                 drop(guard);
                 assert!(response.error.is_some(), "staging: the call misses");
                 let text = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+                assert!(
+                    text.contains("mob/member_job: not answered"),
+                    "the handler's line is captured after another thread reaches it first: {text}"
+                );
                 text.lines().map(str::to_string).collect::<Vec<String>>()
             }
         };
@@ -20608,6 +22528,9 @@ mod tests {
             .session_delivery
             .clone()
             .unwrap();
+        // Simulate having written both responses before filling the budget.
+        drop(created);
+        drop(opened);
         let held: Vec<_> = (0..256).map(|_| admission.try_admit(1).unwrap()).collect();
         let first = router
             .dispatch(make_request(
@@ -20618,7 +22541,8 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert!(first.error.is_none());
+        // The turn ran, but its result shares the saturated notification budget.
+        assert_eq!(first.error.unwrap().code, error::BUDGET_EXHAUSTED);
         tokio::time::timeout(Duration::from_secs(2), async {
             while delivery.lock().await.dropped == 0 {
                 tokio::task::yield_now().await;
@@ -34383,6 +36307,536 @@ provider_params = { provider_tag = { provider = "anthropic", cache_control = "di
             assert!(
                 result_value(&owner)["work_ref"].is_string(),
                 "the owner submits internal work to its entry: {owner:?}"
+            );
+        }
+    }
+
+    /// A host states, per spawn, whether a member's kickoff phases are told
+    /// to its wired peers: `kickoff_notices` of `mob/spawn` and of a
+    /// `mob/spawn_many` spec, `"wired_peers"` (as before, and when the member
+    /// is absent) or `"off"`. The kickoff itself is not touched: the first
+    /// message runs, and the member's status holds the phase.
+    #[cfg(feature = "mob")]
+    mod kickoff_notices_rpc {
+        use super::*;
+
+        /// Bounds a failure only; a passing row never waits for it.
+        const BOUND: Duration = Duration::from_mins(1);
+
+        /// The member these rows read. It is seated first, on the `desk`
+        /// role; the role rule wires every `worker` to it at that worker's
+        /// spawn, and wires no worker to another worker, so a worker is
+        /// woken by nothing but its own first message.
+        const LISTENER: &str = "listener";
+
+        /// The worker whose spawn states `kickoff_notices`.
+        const QUIET: &str = "quiet-one";
+        /// The worker whose spawn states nothing: the control of each row.
+        const PLAIN: &str = "plain-one";
+
+        const QUIET_FIRST_MESSAGE: &str = "first message of the quiet worker";
+        const PLAIN_FIRST_MESSAGE: &str = "first message of the plain worker";
+
+        struct Rig {
+            router: MethodRouter,
+            /// Every model request of every member, in the order made.
+            requests: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
+            _notifications: mpsc::Receiver<RpcNotification>,
+        }
+
+        async fn rig() -> Rig {
+            let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (router, notifications) =
+                test_router_with_llm(Arc::new(RecordingMockLlmClient::new(Arc::clone(&requests))))
+                    .await;
+            Rig {
+                router,
+                requests,
+                _notifications: notifications,
+            }
+        }
+
+        async fn call(rig: &Rig, method: &str, params: serde_json::Value) -> RpcResponse {
+            rig.router
+                .dispatch(make_request(method, params))
+                .await
+                .expect("response")
+        }
+
+        /// The success result of `method`, failing the row with `what` when
+        /// the call is refused.
+        async fn ok(
+            rig: &Rig,
+            method: &str,
+            params: serde_json::Value,
+            what: &str,
+        ) -> serde_json::Value {
+            let response = call(rig, method, params).await;
+            assert!(
+                response.error.is_none(),
+                "{what}: {method} was refused: {:?}",
+                response.error
+            );
+            result_value(&response)
+        }
+
+        /// Poll `found` until it answers, failing the row with `what` past
+        /// [`BOUND`].
+        async fn until<T, F, Fut>(what: &str, mut found: F) -> T
+        where
+            F: FnMut() -> Fut,
+            Fut: std::future::Future<Output = Option<T>>,
+        {
+            tokio::time::timeout(BOUND, async {
+                loop {
+                    if let Some(value) = found().await {
+                        return value;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what} within the bound"))
+        }
+
+        /// A mob with the listener seated: a `desk` role and a `worker`
+        /// role, wired to each other by the definition's role rule.
+        async fn mob_with_listener(rig: &Rig, mob_id: &str) {
+            let profile = serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "external_addressable": true,
+                "tools": {"comms": true},
+            });
+            ok(
+                rig,
+                "mob/create",
+                serde_json::json!({
+                    "definition": {
+                        "id": mob_id,
+                        "profiles": {"desk": profile.clone(), "worker": profile},
+                        "wiring": {"role_wiring": [{"a": "desk", "b": "worker"}]},
+                    }
+                }),
+                "the mob is created",
+            )
+            .await;
+            ok(
+                rig,
+                "mob/spawn",
+                serde_json::json!({
+                    "mob_id": mob_id,
+                    "profile": "desk",
+                    "agent_identity": LISTENER,
+                    "runtime_mode": "turn_driven",
+                }),
+                "the listener is seated",
+            )
+            .await;
+        }
+
+        /// The `mob/spawn` request of a turn-driven worker with a first
+        /// message, stating `kickoff_notices` when the row gives one.
+        fn worker_spawn(
+            mob_id: &str,
+            identity: &str,
+            first_message: &str,
+            kickoff_notices: Option<&str>,
+        ) -> serde_json::Value {
+            let mut params = worker_spec(identity, first_message, kickoff_notices);
+            params["mob_id"] = serde_json::json!(mob_id);
+            params
+        }
+
+        /// One `mob/spawn_many` spec of such a worker.
+        fn worker_spec(
+            identity: &str,
+            first_message: &str,
+            kickoff_notices: Option<&str>,
+        ) -> serde_json::Value {
+            let mut spec = serde_json::json!({
+                "profile": "worker",
+                "agent_identity": identity,
+                "runtime_mode": "turn_driven",
+                "initial_message": first_message,
+            });
+            if let Some(kickoff_notices) = kickoff_notices {
+                spec["kickoff_notices"] = serde_json::json!(kickoff_notices);
+            }
+            spec
+        }
+
+        /// The phase `member`'s kickoff resolved to, as its status holds it
+        /// (`mob/wait_kickoff`). The wait answers a turn-driven member's
+        /// status at once (it waits for autonomous members only), so it is
+        /// asked until the phase is one a kickoff ends in.
+        async fn resolved_kickoff_phase(rig: &Rig, mob_id: &str, member: &str) -> String {
+            until(&format!("{member}'s kickoff resolves"), || async {
+                let waited = ok(
+                    rig,
+                    "mob/wait_kickoff",
+                    serde_json::json!({
+                        "mob_id": mob_id,
+                        "member_ids": [member],
+                        "timeout_ms": 60_000,
+                    }),
+                    "a member's kickoff is waited for",
+                )
+                .await;
+                let members = waited["members"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("the wait answers its members: {waited}"));
+                assert_eq!(members.len(), 1, "one member was asked for: {waited}");
+                assert_eq!(members[0]["agent_identity"], member, "{waited}");
+                let phase = members[0]["kickoff"]["phase"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{member}'s status holds its kickoff: {waited}"));
+                matches!(phase, "started" | "failed" | "cancelled").then(|| phase.to_string())
+            })
+            .await
+        }
+
+        /// Every text `value` holds, in document order.
+        fn texts_of(value: &serde_json::Value, into: &mut Vec<String>) {
+            match value {
+                serde_json::Value::String(text) => into.push(text.clone()),
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        texts_of(item, into);
+                    }
+                }
+                serde_json::Value::Object(members) => {
+                    for item in members.values() {
+                        texts_of(item, into);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        /// The kickoff notices of `from` among `texts`, by kind and in
+        /// order, read from the model-facing rendering of a peer lifecycle
+        /// notice (`format_peer_lifecycle_projection`).
+        fn kickoff_notices_of(texts: &[String], from: &str) -> Vec<String> {
+            texts
+                .iter()
+                .flat_map(|text| text.split("Peer lifecycle notice from ").skip(1))
+                .filter_map(|notice| {
+                    let (sender, rest) = notice.split_once("Kind: ")?;
+                    if !sender.contains(from) {
+                        return None;
+                    }
+                    let kind = rest
+                        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '_'))
+                        .next()?;
+                    kind.starts_with("mob.kickoff_").then(|| kind.to_string())
+                })
+                .collect()
+        }
+
+        /// The kickoff notices of `from` that the listener's transcript
+        /// holds, in transcript order (`mob/member_history`, every page).
+        async fn listener_holds(rig: &Rig, mob_id: &str, from: &str) -> Vec<String> {
+            let mut texts = Vec::new();
+            let mut from_index = 0_u64;
+            loop {
+                let answer = ok(
+                    rig,
+                    "mob/member_history",
+                    serde_json::json!({
+                        "mob_id": mob_id,
+                        "agent_identity": LISTENER,
+                        "from_index": from_index,
+                    }),
+                    "the listener's transcript is read",
+                )
+                .await;
+                texts_of(&answer["page"]["messages"], &mut texts);
+                match answer["page"]["next_index"].as_u64() {
+                    Some(next) if next > from_index => from_index = next,
+                    _ => break,
+                }
+            }
+            kickoff_notices_of(&texts, from)
+        }
+
+        /// The kickoff notices of `from` that any model request made so far
+        /// carried: a member that was told ran a turn for what it was told.
+        fn requests_carried(rig: &Rig, from: &str) -> Vec<String> {
+            let mut texts = Vec::new();
+            for request in rig
+                .requests
+                .lock()
+                .expect("recorded requests lock poisoned")
+                .iter()
+            {
+                let request = serde_json::to_value(request).expect("a model request serializes");
+                texts_of(&request, &mut texts);
+            }
+            kickoff_notices_of(&texts, from)
+        }
+
+        /// How many model requests carried `text`.
+        fn requests_holding(rig: &Rig, text: &str) -> usize {
+            rig.requests
+                .lock()
+                .expect("recorded requests lock poisoned")
+                .iter()
+                .filter(|request| {
+                    serde_json::to_string(request)
+                        .expect("a model request serializes")
+                        .contains(text)
+                })
+                .count()
+        }
+
+        /// What a peer holds when it was told a member's kickoff once per
+        /// phase, in the order the kickoff went through them.
+        fn starting_then_started() -> Vec<String> {
+            vec![
+                "mob.kickoff_starting".to_string(),
+                "mob.kickoff_started".to_string(),
+            ]
+        }
+
+        /// Wait until the listener was told that `member`'s kickoff started
+        /// and ran a turn for it, and answer what its transcript then holds
+        /// of that member. The notice of the last phase is the last one
+        /// sent, so every notice of that member is with the listener then.
+        async fn listener_told_of(rig: &Rig, mob_id: &str, member: &str) -> Vec<String> {
+            let held = until(
+                &format!("the listener is told that {member}'s kickoff started"),
+                || async {
+                    let held = listener_holds(rig, mob_id, member).await;
+                    held.iter()
+                        .any(|kind| kind == "mob.kickoff_started")
+                        .then_some(held)
+                },
+            )
+            .await;
+            until(
+                &format!("the listener runs a turn for {member}'s started notice"),
+                || async {
+                    requests_carried(rig, member)
+                        .iter()
+                        .any(|kind| kind == "mob.kickoff_started")
+                        .then_some(())
+                },
+            )
+            .await;
+            held
+        }
+
+        /// The control of the rig, and what a deployment that states nothing
+        /// keeps: a worker spawned with a first message and no
+        /// `kickoff_notices` tells its wired peer each phase of its kickoff,
+        /// once, and the peer runs a turn for what it is told.
+        #[tokio::test]
+        async fn a_spawn_that_states_nothing_tells_its_wired_peer_of_the_kickoff() {
+            let rig = rig().await;
+            let mob = "kickoff-notices-unstated";
+            mob_with_listener(&rig, mob).await;
+
+            ok(
+                &rig,
+                "mob/spawn",
+                worker_spawn(mob, PLAIN, PLAIN_FIRST_MESSAGE, None),
+                "a worker with a first message spawns",
+            )
+            .await;
+            assert_eq!(resolved_kickoff_phase(&rig, mob, PLAIN).await, "started");
+            assert_eq!(
+                listener_told_of(&rig, mob, PLAIN).await,
+                starting_then_started(),
+                "the listener is told each phase of the worker's kickoff once"
+            );
+            assert_eq!(
+                requests_holding(&rig, PLAIN_FIRST_MESSAGE),
+                1,
+                "the worker's first message ran once"
+            );
+        }
+
+        /// The default, stated: `kickoff_notices: "wired_peers"` reads as a
+        /// spawn that states nothing.
+        #[tokio::test]
+        async fn a_spawn_that_states_wired_peers_tells_its_wired_peer_of_the_kickoff() {
+            let rig = rig().await;
+            let mob = "kickoff-notices-stated-default";
+            mob_with_listener(&rig, mob).await;
+
+            ok(
+                &rig,
+                "mob/spawn",
+                worker_spawn(mob, PLAIN, PLAIN_FIRST_MESSAGE, Some("wired_peers")),
+                "a spawn may state the default kickoff notices",
+            )
+            .await;
+            assert_eq!(resolved_kickoff_phase(&rig, mob, PLAIN).await, "started");
+            assert_eq!(
+                listener_told_of(&rig, mob, PLAIN).await,
+                starting_then_started(),
+                "the listener is told each phase of the worker's kickoff once"
+            );
+            assert_eq!(
+                requests_holding(&rig, PLAIN_FIRST_MESSAGE),
+                1,
+                "the worker's first message ran once"
+            );
+        }
+
+        /// The opt-out alone: a worker spawned with `kickoff_notices: "off"`
+        /// runs its first message once and its status holds the kickoff
+        /// started, and its wired peer is told nothing of it and runs no
+        /// turn for it. The control is in the same mob: a worker spawned
+        /// after it, stating nothing, tells the same peer both phases, so
+        /// the silence is the first worker's and not the rig's.
+        #[tokio::test]
+        async fn a_spawn_that_states_kickoff_notices_off_tells_its_wired_peer_nothing() {
+            let rig = rig().await;
+            let mob = "kickoff-notices-off";
+            mob_with_listener(&rig, mob).await;
+
+            ok(
+                &rig,
+                "mob/spawn",
+                worker_spawn(mob, QUIET, QUIET_FIRST_MESSAGE, Some("off")),
+                "a spawn may state that its kickoff is told to no peer",
+            )
+            .await;
+            assert_eq!(
+                resolved_kickoff_phase(&rig, mob, QUIET).await,
+                "started",
+                "the quiet worker's status holds its kickoff"
+            );
+            assert_eq!(
+                requests_holding(&rig, QUIET_FIRST_MESSAGE),
+                1,
+                "the quiet worker's first message ran once"
+            );
+
+            ok(
+                &rig,
+                "mob/spawn",
+                worker_spawn(mob, PLAIN, PLAIN_FIRST_MESSAGE, None),
+                "a worker with a first message spawns",
+            )
+            .await;
+            assert_eq!(resolved_kickoff_phase(&rig, mob, PLAIN).await, "started");
+            assert_eq!(
+                listener_told_of(&rig, mob, PLAIN).await,
+                starting_then_started(),
+                "the listener is told each phase of the plain worker's kickoff once"
+            );
+
+            let held = listener_holds(&rig, mob, QUIET).await;
+            let carried = requests_carried(&rig, QUIET);
+            assert!(
+                held.is_empty() && carried.is_empty(),
+                "a worker spawned with kickoff_notices off told its wired peer of its kickoff: \
+                 the peer's transcript holds {held:?} of it and model requests carried \
+                 {carried:?} (nothing expected of either)"
+            );
+            assert_eq!(
+                requests_holding(&rig, QUIET_FIRST_MESSAGE),
+                1,
+                "the quiet worker ran no second turn"
+            );
+        }
+
+        /// A batch states the choice per member: of two workers spawned by
+        /// one `mob/spawn_many`, the one whose spec states `"off"` tells the
+        /// wired peer nothing and the other tells it both phases.
+        #[tokio::test]
+        async fn a_batch_spawn_states_kickoff_notices_per_member() {
+            let rig = rig().await;
+            let mob = "kickoff-notices-batch";
+            mob_with_listener(&rig, mob).await;
+
+            let spawned = ok(
+                &rig,
+                "mob/spawn_many",
+                serde_json::json!({
+                    "mob_id": mob,
+                    "specs": [
+                        worker_spec(QUIET, QUIET_FIRST_MESSAGE, Some("off")),
+                        worker_spec(PLAIN, PLAIN_FIRST_MESSAGE, None),
+                    ],
+                }),
+                "a batch spec may state that its member's kickoff is told to no peer",
+            )
+            .await;
+            let statuses: Vec<&str> = spawned["results"]
+                .as_array()
+                .unwrap_or_else(|| panic!("the batch answers its results: {spawned}"))
+                .iter()
+                .map(|entry| entry["status"].as_str().unwrap_or("no status"))
+                .collect();
+            assert_eq!(statuses, ["spawned", "spawned"], "{spawned}");
+
+            assert_eq!(resolved_kickoff_phase(&rig, mob, QUIET).await, "started");
+            assert_eq!(resolved_kickoff_phase(&rig, mob, PLAIN).await, "started");
+            assert_eq!(
+                listener_told_of(&rig, mob, PLAIN).await,
+                starting_then_started(),
+                "the listener is told each phase of the plain worker's kickoff once"
+            );
+            let held = listener_holds(&rig, mob, QUIET).await;
+            let carried = requests_carried(&rig, QUIET);
+            assert!(
+                held.is_empty() && carried.is_empty(),
+                "a batch member spawned with kickoff_notices off told its wired peer of its \
+                 kickoff: the peer's transcript holds {held:?} of it and model requests \
+                 carried {carried:?} (nothing expected of either)"
+            );
+            assert_eq!(
+                (
+                    requests_holding(&rig, QUIET_FIRST_MESSAGE),
+                    requests_holding(&rig, PLAIN_FIRST_MESSAGE)
+                ),
+                (1, 1),
+                "each worker's first message ran once"
+            );
+        }
+
+        /// The member takes its two values and no other: a value outside
+        /// them is refused as invalid params that name the value, on both
+        /// doors, and nothing is spawned.
+        #[tokio::test]
+        async fn a_kickoff_notices_value_outside_the_two_is_refused() {
+            let rig = rig().await;
+            let mob = "kickoff-notices-refused";
+            mob_with_listener(&rig, mob).await;
+
+            let single = call(
+                &rig,
+                "mob/spawn",
+                worker_spawn(mob, QUIET, QUIET_FIRST_MESSAGE, Some("sometimes")),
+            )
+            .await;
+            let batch = call(
+                &rig,
+                "mob/spawn_many",
+                serde_json::json!({
+                    "mob_id": mob,
+                    "specs": [worker_spec(PLAIN, PLAIN_FIRST_MESSAGE, Some("sometimes"))],
+                }),
+            )
+            .await;
+            for (door, response) in [("mob/spawn", &single), ("mob/spawn_many", &batch)] {
+                assert_eq!(error_code(response), error::INVALID_PARAMS, "{door}");
+                let message = error_message(response);
+                assert!(
+                    message.contains("unknown variant `sometimes`")
+                        && message.contains("`wired_peers`")
+                        && message.contains("`off`"),
+                    "{door} names the refused value and the two it takes: {message}"
+                );
+            }
+            assert_eq!(
+                requests_holding(&rig, QUIET_FIRST_MESSAGE)
+                    + requests_holding(&rig, PLAIN_FIRST_MESSAGE),
+                0,
+                "a refused spawn runs no first message"
             );
         }
     }

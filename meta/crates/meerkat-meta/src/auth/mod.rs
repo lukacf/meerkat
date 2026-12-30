@@ -1,5 +1,6 @@
 //! JWT validation, JWKS caching, and OIDC discovery for API authentication.
 
+pub(crate) mod mcp;
 pub mod peer_keys;
 pub mod session_fence;
 

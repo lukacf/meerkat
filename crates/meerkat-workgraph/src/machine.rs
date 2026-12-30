@@ -325,10 +325,114 @@ fn attention_delegated_authority_to_dsl(
     }
 }
 
+/// A terminal outcome witnessed by the lifecycle machine. A requested
+/// close target uses the same vocabulary but cannot attest that an item
+/// has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkItemEnd {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl WorkItemEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WorkGraphMachine;
 
 impl WorkGraphMachine {
+    /// Read the actual end of an item. Only a generated live verdict
+    /// produces None. A refused projection is never evidence of liveness.
+    pub fn terminal_outcome(item: &WorkItem) -> Result<Option<WorkItemEnd>, WorkGraphError> {
+        if !Self::classify_terminality(item)? {
+            return Ok(None);
+        }
+        // The generated verdict witnesses the end. Project its precise
+        // kind from the same checkpoint that produced the verdict.
+        Ok(Some(match item.machine_state.lifecycle_phase {
+            wg_dsl::WorkLifecycleState::Completed => WorkItemEnd::Completed,
+            wg_dsl::WorkLifecycleState::Failed => WorkItemEnd::Failed,
+            wg_dsl::WorkLifecycleState::Cancelled => WorkItemEnd::Cancelled,
+            _ => {
+                return Err(WorkGraphError::Store(format!(
+                    "work item {} has an unrepresentable terminal outcome",
+                    item.id
+                )));
+            }
+        }))
+    }
+
+    /// The generated close-status admission shared by the write path and
+    /// surfaces that validate a request before reading the item.
+    pub fn close_target(status: WorkStatus) -> Result<Option<WorkItemEnd>, WorkGraphError> {
+        use wg_dsl::WorkCloseStatusAdmissionKind as Verdict;
+        Ok(match classify_close_status_admission(status)? {
+            Verdict::AdmittedCompleted => Some(WorkItemEnd::Completed),
+            Verdict::AdmittedCancelled => Some(WorkItemEnd::Cancelled),
+            Verdict::AdmittedFailed => Some(WorkItemEnd::Failed),
+            Verdict::DeniedNonTerminal => None,
+        })
+    }
+
+    /// A page and a worker checking for outstanding claims need the
+    /// same complete selection. Filter independent facts first. A refused
+    /// candidate must reach the caller before it can cut a page or
+    /// conclude that the worker has no open claim.
+    pub(crate) fn matches_work_set(
+        item: &WorkItem,
+        statuses: &[WorkStatus],
+        labels: &[String],
+        include_terminal: bool,
+    ) -> Result<bool, WorkGraphError> {
+        if !labels.iter().all(|label| item.labels.contains(label)) {
+            return Ok(false);
+        }
+        if !include_terminal {
+            if Self::classify_terminality(item)? {
+                return Ok(false);
+            }
+        } else if !statuses.is_empty() {
+            Self::validate_item_projection(item)?;
+        }
+        Ok(statuses.is_empty() || statuses.contains(&item.status))
+    }
+
+    /// Both graph indexes count the same typed observations. The owner
+    /// still decides the join under the parent's own policy.
+    pub(crate) fn child_join_for<'a>(
+        item: &WorkItem,
+        children: impl Iterator<Item = Option<&'a WorkItem>>,
+    ) -> Result<ChildJoinDisposition, WorkGraphError> {
+        let mut active = 0u64;
+        let mut failed = 0u64;
+        let mut cancelled = 0u64;
+        for child in children {
+            // Every incoming parent edge needs a witness. Omitting its
+            // endpoint would count it exactly like a completed child.
+            let child = child.ok_or_else(|| {
+                WorkGraphError::Store(format!(
+                    "work item {} has an incomplete child observation",
+                    item.id
+                ))
+            })?;
+            match Self::terminal_outcome(child)? {
+                Some(WorkItemEnd::Completed) => {}
+                Some(WorkItemEnd::Failed) => failed = failed.saturating_add(1),
+                Some(WorkItemEnd::Cancelled) => cancelled = cancelled.saturating_add(1),
+                None => active = active.saturating_add(1),
+            }
+        }
+        Self::classify_child_join(item, active, failed, cancelled)
+    }
+
     /// Mechanically assert that a `WorkItem`'s projected lifecycle fields agree
     /// with its machine-owned `machine_state` authority.
     ///
@@ -1083,6 +1187,7 @@ impl WorkGraphMachine {
         item.owner = Some(request.owner.clone());
         item.claim = Some(WorkClaim {
             owner: request.owner,
+            claim_revision: Some(dsl_state.revision),
             claimed_at: now,
             lease_expires_at,
             expiry_observed_at: None,
@@ -1197,6 +1302,26 @@ impl WorkGraphMachine {
         Ok((item, event))
     }
 
+    /// Lift an explicit block at the observed revision. A worker must
+    /// still claim the open item through the ordinary eligibility checks.
+    pub fn unblock_item(
+        mut item: WorkItem,
+        expected_revision: u64,
+        now: DateTime<Utc>,
+    ) -> Result<(WorkItem, WorkGraphEvent), WorkGraphError> {
+        let dsl_state = apply_item_dsl(
+            &item,
+            item.machine_state.unresolved_blocker_count,
+            wg_dsl::WorkGraphLifecycleInput::Unblock { expected_revision },
+            Some(expected_revision),
+        )?;
+        item.machine_state = dsl_state;
+        sync_item_from_machine_state(&mut item)?;
+        item.updated_at = now;
+        let event = item_event(&item, WorkGraphEventKind::Unblocked, now)?;
+        Ok((item, event))
+    }
+
     /// Set or clear the item's audience: the machine's `SetAudience`, bound
     /// to the revision the writer read. Nothing else of the item changes.
     /// Whether the writer may set this audience is the host's grant, which
@@ -1254,26 +1379,20 @@ impl WorkGraphMachine {
         // CloseCompleted, AdmittedCancelled -> CloseCancelled, AdmittedFailed ->
         // CloseFailed, DeniedNonTerminal -> the exact same InvalidTransition
         // rejection. Fails closed.
-        let dsl_input = match classify_close_status_admission(request.status)? {
-            wg_dsl::WorkCloseStatusAdmissionKind::AdmittedCompleted => {
-                wg_dsl::WorkGraphLifecycleInput::CloseCompleted {
-                    expected_revision: request.expected_revision,
-                    at_utc_ms: datetime_to_millis(now),
-                }
-            }
-            wg_dsl::WorkCloseStatusAdmissionKind::AdmittedCancelled => {
-                wg_dsl::WorkGraphLifecycleInput::CloseCancelled {
-                    expected_revision: request.expected_revision,
-                    at_utc_ms: datetime_to_millis(now),
-                }
-            }
-            wg_dsl::WorkCloseStatusAdmissionKind::AdmittedFailed => {
-                wg_dsl::WorkGraphLifecycleInput::CloseFailed {
-                    expected_revision: request.expected_revision,
-                    at_utc_ms: datetime_to_millis(now),
-                }
-            }
-            wg_dsl::WorkCloseStatusAdmissionKind::DeniedNonTerminal => {
+        let dsl_input = match Self::close_target(request.status)? {
+            Some(WorkItemEnd::Completed) => wg_dsl::WorkGraphLifecycleInput::CloseCompleted {
+                expected_revision: request.expected_revision,
+                at_utc_ms: datetime_to_millis(now),
+            },
+            Some(WorkItemEnd::Cancelled) => wg_dsl::WorkGraphLifecycleInput::CloseCancelled {
+                expected_revision: request.expected_revision,
+                at_utc_ms: datetime_to_millis(now),
+            },
+            Some(WorkItemEnd::Failed) => wg_dsl::WorkGraphLifecycleInput::CloseFailed {
+                expected_revision: request.expected_revision,
+                at_utc_ms: datetime_to_millis(now),
+            },
+            None => {
                 return Err(WorkGraphError::InvalidTransition(
                     "close requires a terminal status".to_string(),
                 ));
@@ -1490,7 +1609,7 @@ impl WorkGraphMachine {
         existing_items: &[WorkItem],
         existing_edges: &[WorkEdge],
     ) -> Result<(), WorkGraphError> {
-        let topology_state = topology_state(existing_items, existing_edges);
+        let topology_state = topology_state(existing_items, existing_edges, &edge.to_id);
         apply_link_validation_dsl(
             topology_state,
             wg_dsl::WorkGraphLifecycleInput::ValidateLink {
@@ -2125,7 +2244,18 @@ fn cancelled_child_join_policy_from_dsl(
 fn topology_state(
     existing_items: &[WorkItem],
     existing_edges: &[WorkEdge],
+    start: &WorkItemId,
 ) -> WorkGraphMachineState {
+    // Both dependency kinds point from prerequisite to dependent. A path
+    // may alternate between them. Project the paths from the proposed
+    // target into each guard's key space, leaving admission to ValidateLink.
+    let reachable = dependency_reachability(existing_edges, start);
+    let paths = |kind| {
+        reachable
+            .iter()
+            .map(|target| dependency_path_key(kind, start, target))
+            .collect()
+    };
     WorkGraphMachineState {
         topology_item_keys: existing_items
             .iter()
@@ -2135,43 +2265,35 @@ fn topology_state(
             .iter()
             .map(|edge| work_edge_key(edge.kind, &edge.from_id, &edge.to_id))
             .collect(),
-        blocks_reachability: dependency_reachability(existing_edges, WorkEdgeKind::Blocks),
-        parent_reachability: dependency_reachability(existing_edges, WorkEdgeKind::Parent),
+        blocks_reachability: paths(WorkEdgeKind::Blocks),
+        parent_reachability: paths(WorkEdgeKind::Parent),
         ..Default::default()
     }
 }
 
-fn dependency_reachability(
-    edges: &[WorkEdge],
-    kind: WorkEdgeKind,
-) -> BTreeSet<wg_dsl::WorkDependencyPathKey> {
-    let mut adjacency = BTreeMap::<WorkItemId, BTreeSet<WorkItemId>>::new();
-    for edge in edges.iter().filter(|edge| edge.kind == kind) {
-        adjacency
-            .entry(edge.from_id.clone())
-            .or_default()
-            .insert(edge.to_id.clone());
-    }
-
-    let mut reachability = BTreeSet::new();
-    for start in adjacency.keys() {
-        let mut stack = adjacency
-            .get(start)
-            .into_iter()
-            .flat_map(|targets| targets.iter().cloned())
-            .collect::<Vec<_>>();
-        let mut seen = BTreeSet::new();
-        while let Some(current) = stack.pop() {
-            if !seen.insert(current.clone()) {
-                continue;
-            }
-            reachability.insert(dependency_path_key(kind, start, &current));
-            if let Some(targets) = adjacency.get(&current) {
-                stack.extend(targets.iter().cloned());
-            }
+fn dependency_reachability<'a>(
+    edges: &'a [WorkEdge],
+    start: &WorkItemId,
+) -> BTreeSet<&'a WorkItemId> {
+    let mut adjacency = BTreeMap::<&WorkItemId, Vec<&WorkItemId>>::new();
+    for edge in edges {
+        if matches!(edge.kind, WorkEdgeKind::Blocks | WorkEdgeKind::Parent) {
+            adjacency
+                .entry(&edge.from_id)
+                .or_default()
+                .push(&edge.to_id);
         }
     }
-    reachability
+    let mut seen = BTreeSet::new();
+    let mut stack = adjacency.remove(start).unwrap_or_default();
+    while let Some(current) = stack.pop() {
+        if seen.insert(current)
+            && let Some(targets) = adjacency.remove(current)
+        {
+            stack.extend(targets);
+        }
+    }
+    seen
 }
 
 fn work_item_key(id: &WorkItemId) -> wg_dsl::WorkItemKey {
@@ -2699,6 +2821,53 @@ mod tests {
     }
 
     #[test]
+    fn actual_and_requested_work_ends_have_distinct_witnesses() {
+        let now = Utc::now();
+        for (status, end) in [
+            (WorkStatus::Completed, WorkItemEnd::Completed),
+            (WorkStatus::Cancelled, WorkItemEnd::Cancelled),
+            (WorkStatus::Failed, WorkItemEnd::Failed),
+        ] {
+            let item = create("subject", now);
+            assert_eq!(WorkGraphMachine::terminal_outcome(&item).unwrap(), None);
+            assert_eq!(WorkGraphMachine::close_target(status).unwrap(), Some(end));
+            let close = CloseWorkItemRequest {
+                id: item.id.clone(),
+                realm_id: None,
+                namespace: None,
+                expected_revision: item.revision,
+                status,
+            };
+            let (mut closed, _) = WorkGraphMachine::close_item(item, close, now).unwrap();
+            assert_eq!(
+                WorkGraphMachine::terminal_outcome(&closed).unwrap(),
+                Some(end)
+            );
+            closed.status = WorkStatus::Open;
+            assert!(WorkGraphMachine::terminal_outcome(&closed).is_err());
+            assert!(
+                WorkGraphMachine::child_join_for(
+                    &create("parent", now),
+                    [Some(&closed)].into_iter()
+                )
+                .is_err()
+            );
+        }
+        // A missing child does not count as a completed child.
+        assert!(matches!(
+            WorkGraphMachine::child_join_for(&create("parent", now), [None].into_iter()),
+            Err(WorkGraphError::Store(_))
+        ));
+        for status in [
+            WorkStatus::Open,
+            WorkStatus::Blocked,
+            WorkStatus::InProgress,
+        ] {
+            assert_eq!(WorkGraphMachine::close_target(status).unwrap(), None);
+        }
+    }
+
+    #[test]
     fn terminal_items_cannot_be_claimed() {
         let now = Utc::now();
         let item = create("done", now);
@@ -2734,8 +2903,8 @@ mod tests {
     #[test]
     fn manually_blocked_items_cannot_be_claimed_and_an_update_keeps_them_blocked() {
         // Claim is admitted only from Open (`ClaimOpen`) or from InProgress with an
-        // expired lease (`ClaimExpiredInProgress`). A manually Blocked item has no
-        // transition back to Open: an update keeps it Blocked, and it stays unclaimable.
+        // expired lease (`ClaimExpiredInProgress`). Only an explicit unblock
+        // returns a blocked item to Open. Editing its title cannot lift the hold.
         let now = Utc::now();
         let item = create("parked", now);
         let (item, _) = WorkGraphMachine::block_item(item, 1, now).expect("block");
@@ -2780,8 +2949,17 @@ mod tests {
         .expect("update a blocked item");
         assert_eq!(updated.status, WorkStatus::Blocked);
         assert!(!WorkGraphMachine::is_ready(&updated, now));
-        let error = claim(updated, 3).expect_err("still not claimable after an update");
+        let error = claim(updated.clone(), 3).expect_err("still not claimable after an update");
         assert!(matches!(error, WorkGraphError::InvalidTransition(_)));
+        WorkGraphMachine::unblock_item(updated.clone(), 2, now).expect_err("stale unblock");
+        let (open, event) = WorkGraphMachine::unblock_item(updated, 3, now).expect("unblock");
+        assert_eq!(event.kind, WorkGraphEventKind::Unblocked);
+        assert_eq!(open.status, WorkStatus::Open);
+        assert_eq!(open.revision, 4);
+        assert!(open.claim.is_none());
+        WorkGraphMachine::unblock_item(open.clone(), 4, now).expect_err("already open");
+        let (claimed, _) = claim(open, 4).expect("fresh claim");
+        WorkGraphMachine::unblock_item(claimed, 5, now).expect_err("cannot evict a claim");
     }
 
     #[test]

@@ -14,6 +14,11 @@ import pytest
 
 from meerkat import MeerkatClient, MeerkatError
 from meerkat.errors import meerkat_error_from_jsonrpc_code
+from meerkat.generated.types import (
+    DecisionPresentationRequest,
+    WireCanonicalPart,
+    WirePresentationLink,
+)
 from meerkat.streaming import _StdoutDispatcher
 
 DECISION_ID = "decision:" + "fe421f09" * 8
@@ -143,6 +148,97 @@ async def test_present_decision_sends_the_presentation_unchanged() -> None:
         )
     ]
     assert result == {"decision": presented}
+
+
+@pytest.mark.asyncio
+async def test_present_decision_sends_a_mapping_as_it_is() -> None:
+    # A mapping is the caller's own request object: it is sent itself, not a
+    # copy, and nothing in it is read or left out. A member that is None stays,
+    # where the typed form leaves an option that is None out.
+    with_a_null = dict(PRESENTATION, link=None)
+    client, calls = fake_client({"decision/present": {"decision": DECISION}})
+
+    await client.present_decision(DECISION_ID, PRESENTATION)
+    await client.present_decision(DECISION_ID, with_a_null)
+
+    assert [method for method, _ in calls] == ["decision/present"] * 2
+    assert calls[0][1]["presentation"] is PRESENTATION
+    assert calls[1][1]["presentation"] is with_a_null
+    assert calls[1][1]["presentation"]["link"] is None
+
+
+def typed_presentation(**changes: Any) -> DecisionPresentationRequest:
+    """``PRESENTATION`` as the generated request type."""
+    members: dict[str, Any] = {
+        "audience": {"kind": "approver", "approver_id": "team:owners"},
+        "subject_digest": SUBJECT_DIGEST,
+        "parts_shown": [
+            WireCanonicalPart(index=0, count=1, part_digest=SUBJECT_DIGEST)
+        ],
+        "channel_ref": "chat:owners",
+        "message_ref": "message-1",
+        "at_ms": 2_000,
+    }
+    members.update(changes)
+    return DecisionPresentationRequest(**members)
+
+
+@pytest.mark.asyncio
+async def test_present_decision_sends_a_typed_presentation_as_the_same_request() -> None:
+    presented = dict(DECISION, first_presented_to_approver_at_ms=2_000)
+    client, calls = fake_client({"decision/present": {"decision": presented}})
+    typed = typed_presentation()
+
+    result = await client.present_decision(DECISION_ID, typed)
+
+    # The request is the one the mapping sends, and it is JSON as it stands:
+    # nothing of the typed value is left in it.
+    expected = {"decision_id": DECISION_ID, "presentation": PRESENTATION}
+    assert calls == [("decision/present", expected)]
+    assert json.loads(json.dumps(calls[0][1])) == expected
+    # The two options were not given: they are left out, not sent as null.
+    assert set(calls[0][1]["presentation"]) == set(PRESENTATION)
+    assert result == {"decision": presented}
+    # The caller's value is as it was built.
+    assert typed == typed_presentation()
+
+
+@pytest.mark.asyncio
+async def test_present_decision_sends_the_options_of_a_typed_presentation() -> None:
+    # A summary that showed no part, with the link it carried, for a
+    # reviewer, and the part size the rendering was read with.
+    reviewer = {
+        "kind": "reviewer",
+        "reviewer": 'principal:["personal_agent","example.org","reviewer"]',
+    }
+    link = {
+        "reference": "https://example.org/decisions/1",
+        "served_digest": SUBJECT_DIGEST,
+    }
+    client, calls = fake_client({"decision/present": {"decision": DECISION}})
+
+    await client.present_decision(
+        DECISION_ID,
+        typed_presentation(
+            audience=reviewer,
+            parts_shown=[],
+            link=WirePresentationLink(**link),
+            max_part_bytes=4096,
+        ),
+    )
+
+    expected = {
+        "decision_id": DECISION_ID,
+        "presentation": dict(
+            PRESENTATION,
+            audience=reviewer,
+            parts_shown=[],
+            link=link,
+            max_part_bytes=4096,
+        ),
+    }
+    assert calls == [("decision/present", expected)]
+    assert json.loads(json.dumps(calls[0][1])) == expected
 
 
 @pytest.mark.asyncio

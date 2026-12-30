@@ -183,6 +183,7 @@ fn build_agent_error_to_session_error(
     auth_failure_detail: Option<meerkat_core::AuthFailureDetail>,
 ) -> SessionError {
     match error {
+        BuildAgentError::SessionRestore(record) => SessionError::restore_rejected(record),
         BuildAgentError::RuntimeProfile(refusal) => SessionError::CapabilityUnavailable(refusal),
         #[cfg(feature = "comms")]
         BuildAgentError::SessionIdentityInUse(session_id) => SessionError::Agent(
@@ -578,6 +579,13 @@ impl SessionAgent for FactoryAgent {
             .session_mut()
             .push(Message::tool_results(results));
         Ok(())
+    }
+
+    async fn retire_mcp_server(
+        &mut self,
+        attempt: &meerkat_core::mcp_attachment::McpAttachmentAttempt,
+    ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+        self.agent.retire_mcp_server(attempt).await
     }
 
     async fn attach_mcp_server(
@@ -1263,7 +1271,7 @@ impl SessionAgent for FactoryAgent {
         let outcome = self
             .agent
             .session_mut()
-            .append_realtime_transcript_event(event);
+            .try_append_realtime_transcript_event(event)?;
         self.account_realtime_transcript(&outcome);
         Ok(outcome)
     }
@@ -1276,7 +1284,7 @@ impl SessionAgent for FactoryAgent {
         let outcome = self
             .agent
             .session_mut()
-            .append_realtime_transcript_event_for_channel(event, channel_id);
+            .try_append_realtime_transcript_event_for_channel(event, channel_id)?;
         self.account_realtime_transcript(&outcome);
         Ok(outcome)
     }
@@ -1363,6 +1371,13 @@ impl SessionAgent for FactoryAgent {
         self.agent
             .session()
             .live_assistant_playback_target_for_channel(channel_id)
+    }
+
+    /// Check before retiring another target. Receipts are keyed by provider item.
+    fn has_live_assistant_playback_settlement(&self, item_id: &str) -> bool {
+        self.agent
+            .session()
+            .has_live_assistant_playback_settlement(item_id)
     }
 
     fn live_assistant_playback_settlement(
@@ -2186,7 +2201,7 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
                 return Ok(());
             };
             let Some(realm_id) = session
-                .session_metadata()
+                .restored_metadata()?
                 .and_then(|metadata| metadata.realm_id)
             else {
                 return Ok(());
@@ -2260,7 +2275,7 @@ impl SessionAgentBuilder for FactoryAgentBuilder {
                 return Ok(None);
             };
             let Some(realm_id) = session
-                .session_metadata()
+                .restored_metadata()?
                 .and_then(|metadata| metadata.realm_id)
             else {
                 return Ok(None);
@@ -2298,6 +2313,44 @@ impl FactoryAgentBuilder {
         self.default_detached_job_store.clone()
     }
 
+    /// The pass over the running waits on detached jobs of the session a
+    /// session-owned build is of, as a future that runs it on a task of its
+    /// own. `None` for a build that is not session-owned, or that has no job
+    /// store or no realm.
+    ///
+    /// It runs on a task of its own for the reason the agent's construction
+    /// does: this seam is reached from inside a parent agent's tool-dispatch
+    /// poll as well, and a job store's read must not stack onto that chain.
+    /// Made here, the pass leaves one pointer in the build's poll frame. A
+    /// pass that goes on after its build was dropped tells a wait the end a
+    /// delivery of its job's end tells it, in a registry that is still the
+    /// session's, and nothing in any other.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn recovered_waits_pass(
+        req: &CreateSessionRequest,
+        build_config: &AgentBuildConfig,
+    ) -> Option<meerkat_runtime::stack_relief::OwnFrameFuture<'static, ()>> {
+        let meerkat_core::RuntimeBuildMode::SessionOwned(bindings) =
+            &req.build.as_ref()?.runtime_build_mode
+        else {
+            return None;
+        };
+        let waits = crate::JobAwaitCoordinator::new(
+            build_config.realm_id.as_ref()?.as_str(),
+            meerkat_jobs::DetachedJobService::new(Arc::clone(
+                build_config.detached_job_store_override.as_ref()?,
+            )),
+            Arc::clone(bindings.ops_lifecycle()),
+        );
+        let session_id = bindings.session_id().clone();
+        Some(meerkat_runtime::stack_relief::box_in_own_frame(move || {
+            meerkat_runtime::stack_relief::relieve_caller_stack(move || async move {
+                waits.ask_running_waits(&session_id).await;
+            })
+        }))
+    }
+
     /// Build the agent for `req`, with `external_tools` as the request's
     /// external tool dispatcher.
     ///
@@ -2312,6 +2365,10 @@ impl FactoryAgentBuilder {
     ) -> Result<FactoryAgent, SessionError> {
         let mut build_config = AgentBuildConfig::from_create_session_request(req, event_tx);
         build_config.external_tools = external_tools;
+        // Validate the carrier before selecting a member's blob store or recovering waits.
+        if let Some(session) = build_config.resume_session.as_ref() {
+            session.validate_for_resume()?;
+        }
         // A session seeded from an open run's provisional tail carries the
         // run's cursor, and its first turn re-dispatches the round's staged
         // tool calls: its tool surface is connected first. Committed bodies
@@ -2444,6 +2501,19 @@ impl FactoryAgentBuilder {
                 None => projector,
             };
             build_config.shell_job_delivery_projector_override = Some(Arc::new(projector));
+        }
+        // A session-owned build is of a registration of the session, and
+        // that registration's operations registry may have recovered a wait
+        // on a detached job whose job ended while the session had no
+        // registration: the end was told to no registry, and no delivery
+        // tells it a second time. Every running wait of the session is asked
+        // for its job here, in the job store this build's session records
+        // its jobs in, before the agent exists. A wait the pass cannot
+        // decide is left running with a warning and asked again at the
+        // session's next build; it never fails this one.
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(pass) = Self::recovered_waits_pass(req, &build_config) {
+            pass.await;
         }
         if build_config.image_generation_executor_override.is_none()
             && let Some(executor) = self.default_image_generation_executor.clone()
@@ -2701,6 +2771,24 @@ mod tests {
             panic!("factory lost typed profile refusal");
         };
         assert_eq!(expected, actual);
+    }
+
+    #[test]
+    fn restore_rejected_keeps_core_details_through_the_factory() {
+        let refusal =
+            SessionError::restore_rejected(meerkat_core::service::SessionRestoreRecord::Metadata);
+        let expected = refusal.structured_data();
+        let message = refusal.to_string();
+        let error = build_agent_error_to_session_error(
+            BuildAgentError::SessionRestore(meerkat_core::service::SessionRestoreRecord::Metadata),
+            None,
+            None,
+            None,
+        );
+
+        assert!(error.is_restore_rejected());
+        assert_eq!(error.structured_data(), expected);
+        assert_eq!(error.to_string(), message);
     }
 
     #[test]
@@ -4041,6 +4129,102 @@ mod tests {
             durable
         );
 
+        Ok(())
+    }
+
+    /// WHAT A LATER BUILD OF A STORED SESSION CARRIES. A session keeps the
+    /// peer metadata it was built with: the build that Core's recovery lowers
+    /// from the stored session carries that peer metadata again, labels
+    /// included, and carries no labels of a request. A host's agent builder
+    /// is therefore handed the first build's peer-metadata labels at every
+    /// later build of the session, and its request labels at none. The
+    /// recovered build names no mob member for a session that is no
+    /// member's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn a_recovered_build_carries_the_sessions_peer_metadata_and_no_request_labels()
+    -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|err| format!("tempdir: {err}"))?;
+        let mut builder = FactoryAgentBuilder::new(
+            AgentFactory::new(temp.path().join("sessions")),
+            Config::default(),
+        );
+        builder.default_llm_client = Some(Arc::new(MockLlmClient::default()));
+        let peer_meta = meerkat_core::PeerMeta::default()
+            .with_description("Reports.")
+            .with_label("lang", "rust");
+        let first = CreateSessionRequest {
+            injected_context: Vec::new(),
+            model: "gpt-5.5".to_string(),
+            prompt: String::new().into(),
+            system_prompt: meerkat_core::config::SystemPromptOverride::Inherit,
+            max_tokens: None,
+            event_tx: None,
+            initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+            deferred_prompt_policy: meerkat_core::service::DeferredPromptPolicy::Discard,
+            build: Some(SessionBuildOptions {
+                peer_meta: Some(peer_meta.clone()),
+                ..Default::default()
+            }),
+            labels: Some(std::collections::BTreeMap::from([(
+                "team".to_string(),
+                "infra".to_string(),
+            )])),
+        };
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let built = builder
+            .build_agent(&first, event_tx)
+            .await
+            .map_err(|err| format!("the first build: {err}"))?;
+        let stored = built
+            .session_clone()
+            .map_err(|err| format!("the built session: {err}"))?;
+        let stored_id = stored.id().clone();
+
+        let recovered = meerkat_core::build_recovered_session(
+            stored,
+            &meerkat_core::SurfaceSessionRecoveryOverrides::default(),
+            meerkat_core::SurfaceSessionRecoveryContext::default(),
+        )
+        .map_err(|err| format!("recovery: {err}"))?
+        .into_deferred_create_request();
+
+        assert_eq!(
+            recovered.labels, None,
+            "a recovered build carries no labels of a request"
+        );
+        let recovered_build = recovered
+            .build
+            .as_ref()
+            .ok_or("a recovered request carries its build")?;
+        assert_eq!(
+            recovered_build.peer_meta,
+            Some(peer_meta),
+            "a recovered build carries the peer metadata the session was built with"
+        );
+        assert_eq!(
+            recovered_build.mob_member_binding, None,
+            "a session that is no member's recovers as no member's"
+        );
+        assert_eq!(
+            recovered_build
+                .resume_session
+                .as_ref()
+                .map(|session| session.id()),
+            Some(&stored_id),
+            "a recovered build carries the stored session"
+        );
+        assert_eq!(
+            recovered_build.session_build_intent(),
+            meerkat_core::service::SessionBuildIntent::Resume,
+            "a recovered build resumes its session"
+        );
+
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        builder
+            .build_agent(&recovered, event_tx)
+            .await
+            .map_err(|err| format!("the later build: {err}"))?;
         Ok(())
     }
 

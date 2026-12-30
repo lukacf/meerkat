@@ -29,6 +29,7 @@ from .connect_installer_caller import (
 )
 from .connect_policy_input import application_tool_policy_selection
 from .deployment import read_receipt, verify_destination
+from .deployment_deadlines import selected_startup_timeout
 from . import deployment_updates as updates
 
 
@@ -86,8 +87,10 @@ def selected_inputs(value, *, directory, binding, installation, retain_observati
         raise CustodyError("Replacement observations must remain inside their original project.")
     selection = updates._candidate_source_selection(candidate)
     if selection is not None:
-        from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection, selected_runtime_artifacts
+        from .runtime_selection import MetaRuntimeTarget, MetaToolkitRuntimeTarget, parse_candidate_selection, selected_runtime_artifacts
         target = parse_candidate_selection(selection)
+        if type(target) is MetaRuntimeTarget:
+            raise CustodyError("A Meta-only runtime cannot enter Toolkit replacement startup.")
         if type(target) is MetaToolkitRuntimeTarget:
             descriptor = update.get("runtime_dependency_update") or {}
             if (descriptor.get("kind") != "selected-meta-toolkit-runtime-dependency-update"
@@ -312,7 +315,8 @@ class ReplacementFactory:
                 prior_tool_policy=_artifact_pin(inputs["prior_tool_policy"]),
                 preparation_plan=_artifact_pin(inputs["preparation_plan"]),
                 association_directory=_path(inputs["association_directory"]),
-                expected_revision=inputs["expected_revision"], startup_timeout=240)
+                expected_revision=inputs["expected_revision"],
+                startup_timeout=selected_startup_timeout(os.environ))
             yield self.startup
         finally:
             # The generated host also owns shutdown. A retained runtime here

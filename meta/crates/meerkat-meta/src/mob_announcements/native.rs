@@ -13,8 +13,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use super::handling::InputReading;
 use async_trait::async_trait;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::availability::{
     BlockCause, EvidenceClass, MemberDeparture, NotServedHereCause, SuspendCause,
@@ -26,6 +27,21 @@ use super::types::{
     Batch, Member, MemberIdentity, MemberRouteRecord, MobId, MobIncarnation, SubscriptionEnd,
 };
 pub use crate::runtime::keyed_inject::{AdmittedInput, NativeReceipt, NativeStatus};
+
+/// The boxed `Send` future an `#[async_trait]` method returns, spelled as
+/// the attribute spells it.
+///
+/// The two exported delivery types below write their trait methods out by
+/// hand. They name their return type through this macro and not through a
+/// type alias, so that the signatures rustdoc shows for them stay what they
+/// were under the attribute.
+macro_rules! boxed_send {
+    ($lifetime:lifetime, $output:ty $(,)?) => {
+        ::core::pin::Pin<
+            Box<dyn ::core::future::Future<Output = $output> + ::core::marker::Send + $lifetime>,
+        >
+    };
+}
 
 /// Events read per page when a member's mob is checked for its end.
 const MEMBER_MOB_EVENT_PAGE: usize = 256;
@@ -547,7 +563,7 @@ pub trait NativeDelivery: Send + Sync {
         batch: &Batch,
         session_id: &str,
         input_id: &str,
-    ) -> Result<Option<Value>, NativeUnavailable>;
+    ) -> Result<Option<InputReading>, NativeUnavailable>;
 
     /// The current cursor of the event log of a mob a member created: a
     /// subscription made now is made at it.
@@ -1925,81 +1941,37 @@ impl MobNativeDelivery {
             })
     }
 
-    /// The runtime's own state of an admitted input.
+    /// Body-free projection used by the peer status protocol.
     pub async fn input_state(
         &self,
         session_id: &str,
         input_id: &str,
     ) -> Result<Option<Value>, NativeUnavailable> {
-        use meerkat_runtime::SessionServiceRuntimeExt as _;
+        self.admitted_input(session_id, input_id)
+            .await
+            .map(|reading| reading.map(InputReading::into_frame))
+    }
+
+    async fn admitted_input(
+        &self,
+        session_id: &str,
+        input_id: &str,
+    ) -> Result<Option<InputReading>, NativeUnavailable> {
+        use meerkat_runtime::terminal_status::InteractionSelector;
         let session = meerkat_core::types::SessionId::parse(session_id)
             .map_err(|error| NativeUnavailable::new(error.to_string()))?;
         let input = uuid::Uuid::parse_str(input_id)
             .map(meerkat_core::lifecycle::InputId)
             .map_err(|error| NativeUnavailable::new(error.to_string()))?;
-        let Some(state) = self
+        // A single Core observation binds the input terminal and receipt.
+        // Reading them separately can pair an earlier phase with a later result.
+        let observed = self
             .runtime
-            .input_state(&session, &input)
+            .input_terminal_receipt_observation(&session, InteractionSelector::InputId(input))
             .await
-            .map_err(|error| NativeUnavailable::new(error.to_string()))?
-        else {
-            return Ok(None);
-        };
-        let completion = self
-            .runtime
-            .input_terminal_completion(&session, &input)
-            .await;
-        Ok(Some(input_reading(
-            state.seed.phase,
-            state.seed.terminal_outcome,
-            completion,
-        )))
+            .map_err(|error| NativeUnavailable::new(error.to_string()))?;
+        Ok(observed.map(|read| InputReading::from_runtime(read.report)))
     }
-}
-
-/// An admitted input's reading, `{phase, terminal_outcome, completion}`,
-/// from its stored state and Meerkat's exact completion read of it.
-///
-/// `completion` is a final receipt's completion type. It is null when there
-/// is no receipt to wait for, and the terminal outcome or the phase decides:
-/// the input has not ended yet, or it ended in a way that never carries a
-/// receipt (superseded, coalesced, consumed on accept, or abandoned without
-/// one). An input that has ended but whose receipt is not final yet is read
-/// again, never as one without a receipt: the receipt follows the end of its
-/// run by a moment and says how the turn ended. A failed read is read again
-/// too.
-fn input_reading(
-    phase: meerkat_runtime::InputLifecycleState,
-    terminal_outcome: Option<meerkat_runtime::InputTerminalOutcome>,
-    completion: Result<
-        Option<meerkat_runtime::CompletionOutcome>,
-        meerkat_runtime::RuntimeDriverError,
-    >,
-) -> Value {
-    use meerkat_runtime::InputLifecycleState as Phase;
-    let ended = terminal_outcome.is_some()
-        || matches!(
-            phase,
-            Phase::Consumed | Phase::Superseded | Phase::Coalesced | Phase::Abandoned
-        );
-    let completion = match completion {
-        Ok(Some(outcome)) => serde_json::to_value(outcome)
-            .ok()
-            .and_then(|value| value.get("completion_type").cloned())
-            .unwrap_or(Value::Null),
-        Ok(None) if ended => {
-            json!({ "unavailable": "the input has ended and its receipt is not final yet" })
-        }
-        Ok(None) | Err(meerkat_runtime::RuntimeDriverError::InputTerminalWithoutReceipt { .. }) => {
-            Value::Null
-        }
-        Err(error) => json!({ "unavailable": error.to_string() }),
-    };
-    json!({
-        "phase": serde_json::to_value(phase).unwrap_or(Value::Null),
-        "terminal_outcome": serde_json::to_value(terminal_outcome).unwrap_or(Value::Null),
-        "completion": completion,
-    })
 }
 
 /// Whether an identity of this gateway's mob is registered, and whether this
@@ -2031,59 +2003,71 @@ pub(crate) fn not_served_here_detail(
 /// Members of this gateway's mob, and of mobs its members created, are
 /// delivered to through its own runtime. A member on a peer gateway has no
 /// path from this seam.
-#[async_trait]
 impl NativeDelivery for MobNativeDelivery {
     fn governs_work_authority(&self) -> Result<bool, NativeUnavailable> {
         MobNativeDelivery::governs_work_authority(self)
     }
 
-    async fn member_facts(
-        &self,
-        member: &Member,
-    ) -> Result<Option<MemberFacts>, NativeUnavailable> {
-        MobNativeDelivery::member_facts(self, member).await
+    fn member_facts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        member: &'life1 Member,
+    ) -> boxed_send!('async_trait, Result<Option<MemberFacts>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_facts_boxed(member)
     }
 
-    async fn member_person(&self, member: &Member) -> Result<MemberPerson, NativeUnavailable> {
-        MobNativeDelivery::member_person(self, member)
+    fn member_person<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        member: &'life1 Member,
+    ) -> boxed_send!('async_trait, Result<MemberPerson, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_person_boxed(member)
     }
 
-    async fn members_with_role(
-        &self,
-        mob_id: &MobId,
-        role: &str,
-    ) -> Result<Vec<Member>, NativeUnavailable> {
-        MobNativeDelivery::members_with_role(self, mob_id, role).await
+    fn members_with_role<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 MobId,
+        role: &'life2 str,
+    ) -> boxed_send!('async_trait, Result<Vec<Member>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.members_with_role_boxed(mob_id, role)
     }
 
-    async fn route_for(&self, member: &Member) -> Result<MemberRouteRecord, MemberProblem> {
-        if member.mob_id == self.mob_id {
-            return Ok(MemberRouteRecord {
-                route: MemberRoute::Local,
-                incarnation: None,
-            });
-        }
-        match self
-            .child_incarnation(&member.mob_id)
-            .await
-            .map_err(|error| MemberProblem::Unavailable(error.0))?
-        {
-            Some(incarnation) => Ok(MemberRouteRecord {
-                route: MemberRoute::Child,
-                incarnation: Some(incarnation),
-            }),
-            None => Ok(MemberRouteRecord {
-                route: MemberRoute::Peer,
-                incarnation: None,
-            }),
-        }
+    fn route_for<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        member: &'life1 Member,
+    ) -> boxed_send!('async_trait, Result<MemberRouteRecord, MemberProblem>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.route_for_boxed(member)
     }
 
-    async fn mob_presence(
-        &self,
-        mobs: &BTreeSet<MobId>,
-    ) -> Result<BTreeMap<MobId, MobPresence>, NativeUnavailable> {
-        self.hosted_mobs(mobs).await
+    fn mob_presence<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        mobs: &'life1 BTreeSet<MobId>,
+    ) -> boxed_send!('async_trait, Result<BTreeMap<MobId, MobPresence>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.mob_presence_boxed(mobs)
     }
 
     fn mob_set_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
@@ -2094,110 +2078,331 @@ impl NativeDelivery for MobNativeDelivery {
         Some(self.mob_id.clone())
     }
 
-    async fn hosted_mob_ids(&self) -> Result<BTreeSet<MobId>, NativeUnavailable> {
-        MobNativeDelivery::hosted_mob_ids(self).await
+    fn hosted_mob_ids<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> boxed_send!('async_trait, Result<BTreeSet<MobId>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.hosted_mob_ids_boxed()
     }
 
-    async fn mob_origin(
-        &self,
-        mob_id: &MobId,
-    ) -> Result<Option<MobOriginFacts>, NativeUnavailable> {
-        MobNativeDelivery::mob_origin(self, mob_id).await
+    fn mob_origin<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 MobId,
+    ) -> boxed_send!('async_trait, Result<Option<MobOriginFacts>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.mob_origin_boxed(mob_id)
     }
 
-    async fn check_member(&self, member: &Member, route: MemberRoute) -> Result<(), MemberProblem> {
-        if let Some(refusal) = route_contradiction(Some(&self.mob_id), member, route) {
-            return Err(refusal.member_problem());
-        }
-        match route {
-            MemberRoute::Local => match self.identity_service(&member.identity).await {
-                Ok(IdentityService::Local) => Ok(()),
-                Ok(IdentityService::Unknown) => Err(MemberProblem::Unknown),
-                Ok(IdentityService::Elsewhere(cause)) => Err(MemberProblem::Unusable(
-                    not_served_here_detail(&member.identity, cause),
-                )),
-                Err(error) => Err(MemberProblem::Unavailable(error.0)),
-            },
-            MemberRoute::Child => self.check_child_member(member).await,
-            MemberRoute::Peer => Err(MemberProblem::UnusablePeer(format!(
-                "this gateway has no delivery path to members of {}",
-                member.mob_id
-            ))),
-        }
-    }
-
-    async fn prepare_member(
-        &self,
-        member: &Member,
+    fn check_member<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        member: &'life1 Member,
         route: MemberRoute,
-    ) -> Result<(), PrepareError> {
-        match route {
-            MemberRoute::Local => self.prepare_identity(&member.identity).await,
-            MemberRoute::Child => self.prepare_child_member(member).await,
-            MemberRoute::Peer => Err(PrepareError::Unavailable(
-                "this gateway has no delivery path to peer members".to_string(),
-            )),
-        }
+    ) -> boxed_send!('async_trait, Result<(), MemberProblem>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.check_member_boxed(member, route)
     }
 
-    async fn submit(
-        &self,
-        batch: &Batch,
+    fn prepare_member<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        member: &'life1 Member,
+        route: MemberRoute,
+    ) -> boxed_send!('async_trait, Result<(), PrepareError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.prepare_member_boxed(member, route)
+    }
+
+    fn submit<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        batch: &'life1 Batch,
         committed_at_ms: u64,
-    ) -> Result<NativeReceipt, NativeSubmitError> {
-        let owner = self
-            .owner_for(&batch.member, batch.route)
-            .map_err(|refusal| refusal.submit_error())?;
-        let delivery = continuation_for(batch).map_err(|detail| NativeSubmitError::Blocked {
-            cause: BlockCause::NativeInvalid,
-            detail,
-        })?;
-        let receipt = self
-            .submit_delivery_to(&owner, delivery, committed_at_ms)
-            .await?;
-        super::faults::after_native_commit();
-        Ok(receipt)
+    ) -> boxed_send!('async_trait, Result<NativeReceipt, NativeSubmitError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.submit_boxed(batch, committed_at_ms)
     }
 
     /// No owner path reads a batch whose route contradicts its member: the
     /// owner's one route guard blocks it before any drive step and observes
     /// it without a read. A direct call is refused by the same guard before
     /// anything is read, as blocked.
-    async fn status(&self, batch: &Batch) -> Result<NativeStatus, NativeStatusError> {
-        let owner = self
-            .owner_for(&batch.member, batch.route)
-            .map_err(|refusal| refusal.status_error())?;
-        self.status_at(&owner, batch.id.as_str()).await
+    fn status<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        batch: &'life1 Batch,
+    ) -> boxed_send!('async_trait, Result<NativeStatus, NativeStatusError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.status_boxed(batch)
     }
 
-    async fn input(
-        &self,
-        _batch: &Batch,
-        session_id: &str,
-        input_id: &str,
-    ) -> Result<Option<Value>, NativeUnavailable> {
-        self.input_state(session_id, input_id).await
+    fn input<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        _batch: &'life1 Batch,
+        session_id: &'life2 str,
+        input_id: &'life3 str,
+    ) -> boxed_send!('async_trait, Result<Option<InputReading>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.input_boxed(_batch, session_id, input_id)
     }
 
-    async fn member_mob_cursor(&self, mob_id: &MobId) -> Result<u64, NativeUnavailable> {
-        MobNativeDelivery::member_mob_cursor(self, mob_id).await
+    fn member_mob_cursor<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 MobId,
+    ) -> boxed_send!('async_trait, Result<u64, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_mob_cursor_boxed(mob_id)
     }
 
-    async fn member_mob_gone(
-        &self,
-        mob_id: &MobId,
-        incarnation: Option<&MobIncarnation>,
-    ) -> Result<Option<MemberMobEnd>, NativeUnavailable> {
-        MobNativeDelivery::member_mob_gone(self, mob_id, incarnation).await
+    fn member_mob_gone<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 MobId,
+        incarnation: Option<&'life2 MobIncarnation>,
+    ) -> boxed_send!('async_trait, Result<Option<MemberMobEnd>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_mob_gone_boxed(mob_id, incarnation)
     }
 
-    async fn member_mob_end(
-        &self,
-        mob_id: &MobId,
-        incarnation: Option<&MobIncarnation>,
+    fn member_mob_end<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 MobId,
+        incarnation: Option<&'life2 MobIncarnation>,
         after: u64,
-    ) -> Result<MemberMobScan, NativeUnavailable> {
-        MobNativeDelivery::member_mob_end(self, mob_id, incarnation, after).await
+    ) -> boxed_send!('async_trait, Result<MemberMobScan, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_mob_end_boxed(mob_id, incarnation, after)
+    }
+}
+
+// The bodies of `MobNativeDelivery`'s native delivery methods.
+//
+// The impl above carries no `#[async_trait]`: each of its async methods is
+// the attribute's expansion written out, and hands its body on to the
+// method of the same name here. A body is boxed in a method without
+// lifetime bounds, so the proof that its future is `Send` is made once for
+// the crate; under the bounds of the trait's method the compiler makes it
+// again for every method. A method added to that impl as an `async fn`
+// does not compile: write it in the same two parts.
+impl MobNativeDelivery {
+    fn member_facts_boxed<'a>(
+        &'a self,
+        member: &'a Member,
+    ) -> boxed_send!('a, Result<Option<MemberFacts>, NativeUnavailable>) {
+        Box::pin(async move { MobNativeDelivery::member_facts(self, member).await })
+    }
+
+    fn member_person_boxed<'a>(
+        &'a self,
+        member: &'a Member,
+    ) -> boxed_send!('a, Result<MemberPerson, NativeUnavailable>) {
+        Box::pin(async move { MobNativeDelivery::member_person(self, member) })
+    }
+
+    fn members_with_role_boxed<'a>(
+        &'a self,
+        mob_id: &'a MobId,
+        role: &'a str,
+    ) -> boxed_send!('a, Result<Vec<Member>, NativeUnavailable>) {
+        Box::pin(async move { MobNativeDelivery::members_with_role(self, mob_id, role).await })
+    }
+
+    fn route_for_boxed<'a>(
+        &'a self,
+        member: &'a Member,
+    ) -> boxed_send!('a, Result<MemberRouteRecord, MemberProblem>) {
+        Box::pin(async move {
+            if member.mob_id == self.mob_id {
+                return Ok(MemberRouteRecord {
+                    route: MemberRoute::Local,
+                    incarnation: None,
+                });
+            }
+            match self
+                .child_incarnation(&member.mob_id)
+                .await
+                .map_err(|error| MemberProblem::Unavailable(error.0))?
+            {
+                Some(incarnation) => Ok(MemberRouteRecord {
+                    route: MemberRoute::Child,
+                    incarnation: Some(incarnation),
+                }),
+                None => Ok(MemberRouteRecord {
+                    route: MemberRoute::Peer,
+                    incarnation: None,
+                }),
+            }
+        })
+    }
+
+    fn mob_presence_boxed<'a>(
+        &'a self,
+        mobs: &'a BTreeSet<MobId>,
+    ) -> boxed_send!('a, Result<BTreeMap<MobId, MobPresence>, NativeUnavailable>) {
+        Box::pin(async move { self.hosted_mobs(mobs).await })
+    }
+
+    fn hosted_mob_ids_boxed<'a>(
+        &'a self,
+    ) -> boxed_send!('a, Result<BTreeSet<MobId>, NativeUnavailable>) {
+        Box::pin(async move { MobNativeDelivery::hosted_mob_ids(self).await })
+    }
+
+    fn mob_origin_boxed<'a>(
+        &'a self,
+        mob_id: &'a MobId,
+    ) -> boxed_send!('a, Result<Option<MobOriginFacts>, NativeUnavailable>) {
+        Box::pin(async move { MobNativeDelivery::mob_origin(self, mob_id).await })
+    }
+
+    fn check_member_boxed<'a>(
+        &'a self,
+        member: &'a Member,
+        route: MemberRoute,
+    ) -> boxed_send!('a, Result<(), MemberProblem>) {
+        Box::pin(async move {
+            if let Some(refusal) = route_contradiction(Some(&self.mob_id), member, route) {
+                return Err(refusal.member_problem());
+            }
+            match route {
+                MemberRoute::Local => match self.identity_service(&member.identity).await {
+                    Ok(IdentityService::Local) => Ok(()),
+                    Ok(IdentityService::Unknown) => Err(MemberProblem::Unknown),
+                    Ok(IdentityService::Elsewhere(cause)) => Err(MemberProblem::Unusable(
+                        not_served_here_detail(&member.identity, cause),
+                    )),
+                    Err(error) => Err(MemberProblem::Unavailable(error.0)),
+                },
+                MemberRoute::Child => self.check_child_member(member).await,
+                MemberRoute::Peer => Err(MemberProblem::UnusablePeer(format!(
+                    "this gateway has no delivery path to members of {}",
+                    member.mob_id
+                ))),
+            }
+        })
+    }
+
+    fn prepare_member_boxed<'a>(
+        &'a self,
+        member: &'a Member,
+        route: MemberRoute,
+    ) -> boxed_send!('a, Result<(), PrepareError>) {
+        Box::pin(async move {
+            match route {
+                MemberRoute::Local => self.prepare_identity(&member.identity).await,
+                MemberRoute::Child => self.prepare_child_member(member).await,
+                MemberRoute::Peer => Err(PrepareError::Unavailable(
+                    "this gateway has no delivery path to peer members".to_string(),
+                )),
+            }
+        })
+    }
+
+    fn submit_boxed<'a>(
+        &'a self,
+        batch: &'a Batch,
+        committed_at_ms: u64,
+    ) -> boxed_send!('a, Result<NativeReceipt, NativeSubmitError>) {
+        Box::pin(async move {
+            let owner = self
+                .owner_for(&batch.member, batch.route)
+                .map_err(|refusal| refusal.submit_error())?;
+            let delivery =
+                continuation_for(batch).map_err(|detail| NativeSubmitError::Blocked {
+                    cause: BlockCause::NativeInvalid,
+                    detail,
+                })?;
+            let receipt = self
+                .submit_delivery_to(&owner, delivery, committed_at_ms)
+                .await?;
+            super::faults::after_native_commit();
+            Ok(receipt)
+        })
+    }
+
+    fn status_boxed<'a>(
+        &'a self,
+        batch: &'a Batch,
+    ) -> boxed_send!('a, Result<NativeStatus, NativeStatusError>) {
+        Box::pin(async move {
+            let owner = self
+                .owner_for(&batch.member, batch.route)
+                .map_err(|refusal| refusal.status_error())?;
+            self.status_at(&owner, batch.id.as_str()).await
+        })
+    }
+
+    fn input_boxed<'a>(
+        &'a self,
+        _batch: &'a Batch,
+        session_id: &'a str,
+        input_id: &'a str,
+    ) -> boxed_send!('a, Result<Option<InputReading>, NativeUnavailable>) {
+        Box::pin(async move { self.admitted_input(session_id, input_id).await })
+    }
+
+    fn member_mob_cursor_boxed<'a>(
+        &'a self,
+        mob_id: &'a MobId,
+    ) -> boxed_send!('a, Result<u64, NativeUnavailable>) {
+        Box::pin(async move { MobNativeDelivery::member_mob_cursor(self, mob_id).await })
+    }
+
+    fn member_mob_gone_boxed<'a>(
+        &'a self,
+        mob_id: &'a MobId,
+        incarnation: Option<&'a MobIncarnation>,
+    ) -> boxed_send!('a, Result<Option<MemberMobEnd>, NativeUnavailable>) {
+        Box::pin(async move { MobNativeDelivery::member_mob_gone(self, mob_id, incarnation).await })
+    }
+
+    fn member_mob_end_boxed<'a>(
+        &'a self,
+        mob_id: &'a MobId,
+        incarnation: Option<&'a MobIncarnation>,
+        after: u64,
+    ) -> boxed_send!('a, Result<MemberMobScan, NativeUnavailable>) {
+        Box::pin(async move {
+            MobNativeDelivery::member_mob_end(self, mob_id, incarnation, after).await
+        })
     }
 }
 
@@ -2224,7 +2429,6 @@ impl AnnouncementNativeDelivery {
     }
 }
 
-#[async_trait]
 impl NativeDelivery for AnnouncementNativeDelivery {
     fn governs_work_authority(&self) -> Result<bool, NativeUnavailable> {
         self.local.governs_work_authority()
@@ -2232,51 +2436,71 @@ impl NativeDelivery for AnnouncementNativeDelivery {
 
     /// A member on a peer gateway has no roster here: only a member grant
     /// covers it.
-    async fn member_facts(
-        &self,
-        member: &Member,
-    ) -> Result<Option<MemberFacts>, NativeUnavailable> {
-        self.local.member_facts(member).await
+    fn member_facts<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        member: &'life1 Member,
+    ) -> boxed_send!('async_trait, Result<Option<MemberFacts>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_facts_boxed(member)
     }
 
     /// The record is this gateway's: it holds no member of a peer's mob.
-    async fn member_person(&self, member: &Member) -> Result<MemberPerson, NativeUnavailable> {
-        self.local.member_person(member)
+    fn member_person<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        member: &'life1 Member,
+    ) -> boxed_send!('async_trait, Result<MemberPerson, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_person_boxed(member)
     }
 
     /// A mob on a peer gateway has no roster here: a template of its
     /// members takes none.
-    async fn members_with_role(
-        &self,
-        mob_id: &MobId,
-        role: &str,
-    ) -> Result<Vec<Member>, NativeUnavailable> {
-        self.local.members_with_role(mob_id, role).await
+    fn members_with_role<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 MobId,
+        role: &'life2 str,
+    ) -> boxed_send!('async_trait, Result<Vec<Member>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.members_with_role_boxed(mob_id, role)
     }
 
     /// A mob id hosted here as a mob a member created and also filed in the
     /// contact directory names two mobs: it is refused, never guessed.
-    async fn route_for(&self, member: &Member) -> Result<MemberRouteRecord, MemberProblem> {
-        let route = NativeDelivery::route_for(self.local.as_ref(), member).await?;
-        if route.route == MemberRoute::Child
-            && self
-                .remote
-                .as_deref()
-                .is_some_and(|remote| remote.files(&member.mob_id))
-        {
-            return Err(MemberProblem::Ambiguous(format!(
-                "{} is a mob hosted here and also a peer in the contact directory",
-                member.mob_id
-            )));
-        }
-        Ok(route)
+    fn route_for<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        member: &'life1 Member,
+    ) -> boxed_send!('async_trait, Result<MemberRouteRecord, MemberProblem>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.route_for_boxed(member)
     }
 
-    async fn mob_presence(
-        &self,
-        mobs: &BTreeSet<MobId>,
-    ) -> Result<BTreeMap<MobId, MobPresence>, NativeUnavailable> {
-        self.local.hosted_mobs(mobs).await
+    fn mob_presence<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        mobs: &'life1 BTreeSet<MobId>,
+    ) -> boxed_send!('async_trait, Result<BTreeMap<MobId, MobPresence>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.mob_presence_boxed(mobs)
     }
 
     fn mob_set_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
@@ -2293,210 +2517,333 @@ impl NativeDelivery for AnnouncementNativeDelivery {
             .is_some_and(|remote| remote.files(mob_id))
     }
 
-    async fn hosted_mob_ids(&self) -> Result<BTreeSet<MobId>, NativeUnavailable> {
-        self.local.hosted_mob_ids().await
+    fn hosted_mob_ids<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> boxed_send!('async_trait, Result<BTreeSet<MobId>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.hosted_mob_ids_boxed()
     }
 
-    async fn mob_origin(
-        &self,
-        mob_id: &MobId,
-    ) -> Result<Option<MobOriginFacts>, NativeUnavailable> {
-        self.local.mob_origin(mob_id).await
+    fn mob_origin<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 MobId,
+    ) -> boxed_send!('async_trait, Result<Option<MobOriginFacts>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.mob_origin_boxed(mob_id)
     }
 
-    async fn check_member(&self, member: &Member, route: MemberRoute) -> Result<(), MemberProblem> {
-        match route {
-            MemberRoute::Local | MemberRoute::Child => {
-                NativeDelivery::check_member(self.local.as_ref(), member, route).await
-            }
-            MemberRoute::Peer => self
-                .remote()
-                .map_err(MemberProblem::UnusablePeer)?
-                .check_member(member),
-        }
-    }
-
-    async fn prepare_member(
-        &self,
-        member: &Member,
+    fn check_member<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        member: &'life1 Member,
         route: MemberRoute,
-    ) -> Result<(), PrepareError> {
-        match route {
-            MemberRoute::Local | MemberRoute::Child => {
-                NativeDelivery::prepare_member(self.local.as_ref(), member, route).await
-            }
-            // The peer prepares its own member when the batch reaches it.
-            MemberRoute::Peer => Ok(()),
-        }
+    ) -> boxed_send!('async_trait, Result<(), MemberProblem>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.check_member_boxed(member, route)
     }
 
-    async fn submit(
-        &self,
-        batch: &Batch,
+    fn prepare_member<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        member: &'life1 Member,
+        route: MemberRoute,
+    ) -> boxed_send!('async_trait, Result<(), PrepareError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.prepare_member_boxed(member, route)
+    }
+
+    fn submit<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        batch: &'life1 Batch,
         committed_at_ms: u64,
-    ) -> Result<NativeReceipt, NativeSubmitError> {
-        match batch.route {
-            MemberRoute::Local | MemberRoute::Child => {
-                NativeDelivery::submit(self.local.as_ref(), batch, committed_at_ms).await
-            }
-            // Without a contact directory and key the peer is never asked.
-            MemberRoute::Peer => {
-                self.remote()
-                    .map_err(|_| NativeSubmitError::NotCommitted {
-                        cause: SuspendCause::LocalNotAuthenticatable,
-                        evidence: EvidenceClass::Local,
-                    })?
-                    .submit(batch)
-                    .await
-            }
-        }
+    ) -> boxed_send!('async_trait, Result<NativeReceipt, NativeSubmitError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.submit_boxed(batch, committed_at_ms)
     }
 
-    async fn status(&self, batch: &Batch) -> Result<NativeStatus, NativeStatusError> {
-        match batch.route {
-            MemberRoute::Local | MemberRoute::Child => {
-                NativeDelivery::status(self.local.as_ref(), batch).await
-            }
-            MemberRoute::Peer => {
-                self.remote()
-                    .map_err(|detail| NativeStatusError::Unavailable {
-                        cause: SuspendCause::LocalNotAuthenticatable,
-                        evidence: EvidenceClass::Local,
-                        detail,
-                    })?
-                    .status(batch)
-                    .await
-            }
-        }
+    fn status<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        batch: &'life1 Batch,
+    ) -> boxed_send!('async_trait, Result<NativeStatus, NativeStatusError>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.status_boxed(batch)
     }
 
-    async fn input(
-        &self,
-        batch: &Batch,
-        session_id: &str,
-        input_id: &str,
-    ) -> Result<Option<Value>, NativeUnavailable> {
-        match batch.route {
-            MemberRoute::Local | MemberRoute::Child => {
-                self.local.input_state(session_id, input_id).await
-            }
-            MemberRoute::Peer => {
-                self.remote()
-                    .map_err(NativeUnavailable::new)?
-                    .input(batch)
-                    .await
-            }
-        }
+    fn input<'life0, 'life1, 'life2, 'life3, 'async_trait>(
+        &'life0 self,
+        batch: &'life1 Batch,
+        session_id: &'life2 str,
+        input_id: &'life3 str,
+    ) -> boxed_send!('async_trait, Result<Option<InputReading>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        'life3: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.input_boxed(batch, session_id, input_id)
     }
 
-    async fn member_mob_cursor(&self, mob_id: &MobId) -> Result<u64, NativeUnavailable> {
-        self.local.member_mob_cursor(mob_id).await
+    fn member_mob_cursor<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 MobId,
+    ) -> boxed_send!('async_trait, Result<u64, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_mob_cursor_boxed(mob_id)
     }
 
-    async fn member_mob_gone(
-        &self,
-        mob_id: &MobId,
-        incarnation: Option<&MobIncarnation>,
-    ) -> Result<Option<MemberMobEnd>, NativeUnavailable> {
-        self.local.member_mob_gone(mob_id, incarnation).await
+    fn member_mob_gone<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 MobId,
+        incarnation: Option<&'life2 MobIncarnation>,
+    ) -> boxed_send!('async_trait, Result<Option<MemberMobEnd>, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_mob_gone_boxed(mob_id, incarnation)
     }
 
-    async fn member_mob_end(
-        &self,
-        mob_id: &MobId,
-        incarnation: Option<&MobIncarnation>,
+    fn member_mob_end<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        mob_id: &'life1 MobId,
+        incarnation: Option<&'life2 MobIncarnation>,
         after: u64,
-    ) -> Result<MemberMobScan, NativeUnavailable> {
-        self.local.member_mob_end(mob_id, incarnation, after).await
+    ) -> boxed_send!('async_trait, Result<MemberMobScan, NativeUnavailable>)
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        self.member_mob_end_boxed(mob_id, incarnation, after)
     }
 }
 
-#[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
-#[allow(clippy::unwrap_used)]
-mod reading_tests {
-    use meerkat_core::lifecycle::InputId;
-    use meerkat_runtime::{
-        CompletionOutcome, InputAbandonReason, InputLifecycleState, InputTerminalOutcome,
-        RuntimeDriverError,
-    };
-
-    use super::input_reading;
-    use crate::mob_announcements::handling::{Classified, classify};
-
-    /// An input that has ended is read again until its receipt is final: a
-    /// run's end commits a moment before its receipt does, and a read in
-    /// between is not a turn that ended without a receipt.
-    #[test]
-    fn an_ended_input_is_read_again_until_its_receipt_is_final() {
-        let consumed = Some(InputTerminalOutcome::Consumed);
-        let between = input_reading(InputLifecycleState::Consumed, consumed.clone(), Ok(None));
-        assert_eq!(classify(&between), Classified::Unreadable, "{between}");
-        let receipted = input_reading(
-            InputLifecycleState::Consumed,
-            consumed,
-            Ok(Some(CompletionOutcome::CompletedWithoutResult)),
-        );
-        assert_eq!(classify(&receipted), Classified::Handled, "{receipted}");
-        let running = input_reading(InputLifecycleState::Staged, None, Ok(None));
-        assert_eq!(classify(&running), Classified::Pending, "{running}");
+// The bodies of `AnnouncementNativeDelivery`'s native delivery methods.
+//
+// The impl above carries no `#[async_trait]`: each of its async methods is
+// the attribute's expansion written out, and hands its body on to the
+// method of the same name here. A body is boxed in a method without
+// lifetime bounds, so the proof that its future is `Send` is made once for
+// the crate; under the bounds of the trait's method the compiler makes it
+// again for every method. A method added to that impl as an `async fn`
+// does not compile: write it in the same two parts.
+impl AnnouncementNativeDelivery {
+    fn member_facts_boxed<'a>(
+        &'a self,
+        member: &'a Member,
+    ) -> boxed_send!('a, Result<Option<MemberFacts>, NativeUnavailable>) {
+        Box::pin(async move { self.local.member_facts(member).await })
     }
 
-    /// An end that never carries a receipt is read by its outcome: consumed
-    /// on accept is handled_unverified, a superseded input follows the one
-    /// that absorbed it, and a turn a stop kept past its requeue max age is
-    /// unhandled. Any other failed read is read again.
-    #[test]
-    fn an_end_without_a_receipt_is_read_by_its_outcome() {
-        let read = |phase, terminal: InputTerminalOutcome| {
-            let error = RuntimeDriverError::InputTerminalWithoutReceipt {
-                input_id: InputId(uuid::Uuid::nil()),
-                terminal: terminal.clone(),
-            };
-            classify(&input_reading(phase, Some(terminal), Err(error)))
-        };
-        assert_eq!(
-            read(
-                InputLifecycleState::Consumed,
-                InputTerminalOutcome::Consumed
-            ),
-            Classified::HandledUnverified
-        );
-        let absorber = InputId(uuid::Uuid::from_u128(7));
-        assert_eq!(
-            read(
-                InputLifecycleState::Superseded,
-                InputTerminalOutcome::Superseded {
-                    superseded_by: absorber.clone()
-                }
-            ),
-            Classified::Follow {
-                input_id: serde_json::to_value(&absorber)
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .to_string()
+    fn member_person_boxed<'a>(
+        &'a self,
+        member: &'a Member,
+    ) -> boxed_send!('a, Result<MemberPerson, NativeUnavailable>) {
+        Box::pin(async move { self.local.member_person(member) })
+    }
+
+    fn members_with_role_boxed<'a>(
+        &'a self,
+        mob_id: &'a MobId,
+        role: &'a str,
+    ) -> boxed_send!('a, Result<Vec<Member>, NativeUnavailable>) {
+        Box::pin(async move { self.local.members_with_role(mob_id, role).await })
+    }
+
+    fn route_for_boxed<'a>(
+        &'a self,
+        member: &'a Member,
+    ) -> boxed_send!('a, Result<MemberRouteRecord, MemberProblem>) {
+        Box::pin(async move {
+            let route = NativeDelivery::route_for(self.local.as_ref(), member).await?;
+            if route.route == MemberRoute::Child
+                && self
+                    .remote
+                    .as_deref()
+                    .is_some_and(|remote| remote.files(&member.mob_id))
+            {
+                return Err(MemberProblem::Ambiguous(format!(
+                    "{} is a mob hosted here and also a peer in the contact directory",
+                    member.mob_id
+                )));
             }
-        );
-        assert_eq!(
-            read(
-                InputLifecycleState::Abandoned,
-                InputTerminalOutcome::Abandoned {
-                    reason: InputAbandonReason::RequeueExpired
+            Ok(route)
+        })
+    }
+
+    fn mob_presence_boxed<'a>(
+        &'a self,
+        mobs: &'a BTreeSet<MobId>,
+    ) -> boxed_send!('a, Result<BTreeMap<MobId, MobPresence>, NativeUnavailable>) {
+        Box::pin(async move { self.local.hosted_mobs(mobs).await })
+    }
+
+    fn hosted_mob_ids_boxed<'a>(
+        &'a self,
+    ) -> boxed_send!('a, Result<BTreeSet<MobId>, NativeUnavailable>) {
+        Box::pin(async move { self.local.hosted_mob_ids().await })
+    }
+
+    fn mob_origin_boxed<'a>(
+        &'a self,
+        mob_id: &'a MobId,
+    ) -> boxed_send!('a, Result<Option<MobOriginFacts>, NativeUnavailable>) {
+        Box::pin(async move { self.local.mob_origin(mob_id).await })
+    }
+
+    fn check_member_boxed<'a>(
+        &'a self,
+        member: &'a Member,
+        route: MemberRoute,
+    ) -> boxed_send!('a, Result<(), MemberProblem>) {
+        Box::pin(async move {
+            match route {
+                MemberRoute::Local | MemberRoute::Child => {
+                    NativeDelivery::check_member(self.local.as_ref(), member, route).await
                 }
-            ),
-            Classified::Unhandled {
-                cause: "requeue_expired".into(),
-                held: false
+                MemberRoute::Peer => self
+                    .remote()
+                    .map_err(MemberProblem::UnusablePeer)?
+                    .check_member(member),
             }
-        );
-        let failed = input_reading(
-            InputLifecycleState::Consumed,
-            Some(InputTerminalOutcome::Consumed),
-            Err(RuntimeDriverError::RecoveryBackoff {
-                reason: "the store is busy".into(),
-            }),
-        );
-        assert_eq!(classify(&failed), Classified::Unreadable, "{failed}");
+        })
+    }
+
+    fn prepare_member_boxed<'a>(
+        &'a self,
+        member: &'a Member,
+        route: MemberRoute,
+    ) -> boxed_send!('a, Result<(), PrepareError>) {
+        Box::pin(async move {
+            match route {
+                MemberRoute::Local | MemberRoute::Child => {
+                    NativeDelivery::prepare_member(self.local.as_ref(), member, route).await
+                }
+                // The peer prepares its own member when the batch reaches it.
+                MemberRoute::Peer => Ok(()),
+            }
+        })
+    }
+
+    fn submit_boxed<'a>(
+        &'a self,
+        batch: &'a Batch,
+        committed_at_ms: u64,
+    ) -> boxed_send!('a, Result<NativeReceipt, NativeSubmitError>) {
+        Box::pin(async move {
+            match batch.route {
+                MemberRoute::Local | MemberRoute::Child => {
+                    NativeDelivery::submit(self.local.as_ref(), batch, committed_at_ms).await
+                }
+                // Without a contact directory and key the peer is never asked.
+                MemberRoute::Peer => {
+                    self.remote()
+                        .map_err(|_| NativeSubmitError::NotCommitted {
+                            cause: SuspendCause::LocalNotAuthenticatable,
+                            evidence: EvidenceClass::Local,
+                        })?
+                        .submit(batch)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn status_boxed<'a>(
+        &'a self,
+        batch: &'a Batch,
+    ) -> boxed_send!('a, Result<NativeStatus, NativeStatusError>) {
+        Box::pin(async move {
+            match batch.route {
+                MemberRoute::Local | MemberRoute::Child => {
+                    NativeDelivery::status(self.local.as_ref(), batch).await
+                }
+                MemberRoute::Peer => {
+                    self.remote()
+                        .map_err(|detail| NativeStatusError::Unavailable {
+                            cause: SuspendCause::LocalNotAuthenticatable,
+                            evidence: EvidenceClass::Local,
+                            detail,
+                        })?
+                        .status(batch)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn input_boxed<'a>(
+        &'a self,
+        batch: &'a Batch,
+        session_id: &'a str,
+        input_id: &'a str,
+    ) -> boxed_send!('a, Result<Option<InputReading>, NativeUnavailable>) {
+        Box::pin(async move {
+            match batch.route {
+                MemberRoute::Local | MemberRoute::Child => {
+                    self.local.admitted_input(session_id, input_id).await
+                }
+                MemberRoute::Peer => self
+                    .remote()
+                    .map_err(NativeUnavailable::new)?
+                    .input(batch)
+                    .await
+                    .map(|wire| wire.map(InputReading::from_peer)),
+            }
+        })
+    }
+
+    fn member_mob_cursor_boxed<'a>(
+        &'a self,
+        mob_id: &'a MobId,
+    ) -> boxed_send!('a, Result<u64, NativeUnavailable>) {
+        Box::pin(async move { self.local.member_mob_cursor(mob_id).await })
+    }
+
+    fn member_mob_gone_boxed<'a>(
+        &'a self,
+        mob_id: &'a MobId,
+        incarnation: Option<&'a MobIncarnation>,
+    ) -> boxed_send!('a, Result<Option<MemberMobEnd>, NativeUnavailable>) {
+        Box::pin(async move { self.local.member_mob_gone(mob_id, incarnation).await })
+    }
+
+    fn member_mob_end_boxed<'a>(
+        &'a self,
+        mob_id: &'a MobId,
+        incarnation: Option<&'a MobIncarnation>,
+        after: u64,
+    ) -> boxed_send!('a, Result<MemberMobScan, NativeUnavailable>) {
+        Box::pin(async move { self.local.member_mob_end(mob_id, incarnation, after).await })
     }
 }

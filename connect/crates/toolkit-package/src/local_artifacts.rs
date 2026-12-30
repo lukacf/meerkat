@@ -16,7 +16,23 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+pub mod npm;
 mod zip32;
+
+/// Pack a single-file Node MCPB with fixed entry names and timestamps.
+/// The result is inert. Normal manifest and archive checks apply at staging.
+pub fn pack_node_mcpb(manifest: &[u8], script: &[u8]) -> Result<Vec<u8>> {
+    let mut archive = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .last_modified_time(zip::DateTime::default())
+        .unix_permissions(0o644);
+    for (name, contents) in [("manifest.json", manifest), ("server.mjs", script)] {
+        archive.start_file(name, options)?;
+        archive.write_all(contents)?;
+    }
+    Ok(archive.finish()?.into_inner())
+}
 
 const VERSION: u16 = 1;
 const DIRECTORY_MODE: u32 = 0o500;
@@ -189,6 +205,41 @@ pub fn inspect_zip_selection(
             .collect(),
         files,
     })
+}
+
+/// Materialize a pinned ZIP snapshot in `root/tree` for temporary inspection.
+/// The caller supplies an empty, private 0700 directory, keeps exclusive
+/// custody through use, and owns cleanup, including any partial tree on error.
+/// Sealed directories have mode 0500. This creates no installation receipt
+/// and conveys no permission to launch the software.
+pub fn materialize_inspection_zip(
+    root: cap_std::fs::Dir,
+    raw: &[u8],
+    expected: &ContentDigest,
+    limits: &PreparationLimits,
+) -> Result<()> {
+    limits.validate()?;
+    if raw.len() as u64 > limits.maximum_raw_bytes {
+        return Err(PreparationError::Limit("raw ZIP"));
+    }
+    if &ContentDigest::of_bytes(raw) != expected {
+        return Err(PreparationError::DigestMismatch);
+    }
+    // cap-std can supply an O_PATH handle. Reopen it for enumeration.
+    let root = open_directory(&root.into_std_file(), ".")?;
+    check_directory(&root, 0o700)?;
+    check_names(&root, &[])?;
+    let tree = create_directory(&root, "tree")?;
+    let (inventory, _) = zip32::scan_zip(
+        &mut io::Cursor::new(raw),
+        Some(&tree),
+        limits,
+        &mut BTreeMap::new(),
+        0,
+        0,
+    )?;
+    seal_tree(&tree, &inventory)?;
+    verify_tree(&tree, &inventory, limits)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -234,6 +234,7 @@ def test_current_arbitrary_guide_reaches_original_factory_and_protected_workspac
     assert type(host) is ForgeApplicationHost and host is factory.host
     assert host.guide_id == f.saved["id"]
     acquisition = json.loads(factory.acquisition_selection.read())
+    assert "capability_requirements.py" in {Path(pin["path"]).name for pin in acquisition["source_compiler"]}
     blueprint = ExactFile(Path(acquisition["blueprint"]["path"]), acquisition["blueprint"]["sha256"])
     assert json.loads(blueprint.read()) == f.saved["proposal"]
     viewer = json.loads(factory.viewer_selection.read())

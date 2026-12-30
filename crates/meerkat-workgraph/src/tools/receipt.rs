@@ -120,6 +120,7 @@ pub(crate) enum Change {
     },
     PolicyEscalated,
     Blocked,
+    Unblocked,
     Closed,
     EvidenceAdded {
         evidence_id: String,
@@ -175,7 +176,10 @@ impl Change {
             snoozed_until,
             external_refs,
         } = request;
-        let WorkItemTargetsUpdate { finish_by } = targets;
+        let WorkItemTargetsUpdate {
+            finish_by,
+            wait_note,
+        } = targets;
         let set = [
             ("title", title.is_some()),
             ("description", description.is_some()),
@@ -187,6 +191,7 @@ impl Change {
             ("snoozed_until", snoozed_until.is_some()),
             ("external_refs", !external_refs.is_empty()),
             ("finish_by", finish_by.is_some()),
+            ("wait_note", wait_note.is_some()),
         ];
         Self::Updated {
             fields: set
@@ -218,7 +223,7 @@ struct Receipt<'a> {
     revision: u64,
     status: WorkStatus,
     /// Who holds the item after the write. Absent when nobody does: a
-    /// release, a block and a close leave the item without an owner.
+    /// release, block, unblock or close leaves the item without an owner.
     #[serde(skip_serializing_if = "Option::is_none")]
     owner: Option<OwnerHead>,
     /// When the write happened: the item's `updated_at` after it, and its

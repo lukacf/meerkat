@@ -91,8 +91,8 @@ def model_catalog_context(catalog=None, *, issue=None, native_version=VERSION, c
     """Project the pinned SDK's public catalog, never guessed provider support."""
     product = None
     if runtime_target is not None:
-        from .runtime_selection import MetaToolkitRuntimeTarget, selected_runtime_artifacts
-        if type(runtime_target) is not MetaToolkitRuntimeTarget:
+        from .runtime_selection import MetaRuntimeTarget, PRODUCT_TARGET_TYPES, selected_runtime_artifacts
+        if type(runtime_target) not in PRODUCT_TARGET_TYPES:
             raise ValueError("An explicit native product catalog requires its selected product.")
         product = selected_runtime_artifacts(runtime_target, verified_artifacts=verified_artifacts)
         native_version, core_version = runtime_target.meta.version, None
@@ -114,9 +114,12 @@ def model_catalog_context(catalog=None, *, issue=None, native_version=VERSION, c
     if product is not None and catalog is None:
         value = product.catalog
         result.update(source="selected_native_product_observed_catalog",
-            source_manifest_sha256=product.candidate["source_manifest_sha256"],
-            resources_sha256=product.candidate["resources_sha256"],
             catalog_sha256=runtime_target.model_catalog.sha256)
+        if type(runtime_target) is MetaRuntimeTarget:
+            result["gateway_sha256"] = runtime_target.gateway.sha256
+        else:
+            result.update(source_manifest_sha256=product.candidate["source_manifest_sha256"],
+                resources_sha256=product.candidate["resources_sha256"])
     elif catalog is None:
         result["issue"] = issue or "native_catalog_unavailable"
         return result
@@ -126,7 +129,9 @@ def model_catalog_context(catalog=None, *, issue=None, native_version=VERSION, c
         value = asdict(catalog)
     if not isinstance(value.get("models"), list) or not isinstance(value.get("provider_defaults"), list):
         raise ValueError("The native model catalog has an invalid shape.")
-    if native_version in SUPPORTED_META_VERSIONS:
+    # Product admission has already verified the exact SDK version against
+    # its own supported set. Keep the Guide's catalog projection independent.
+    if product is not None or native_version in SUPPORTED_META_VERSIONS:
         value = _project_meta_catalog(value, raw=product is not None and catalog is None)
         result["capability_projection"] = (
             "Full Meta model image-input and image-tool-result capabilities; "

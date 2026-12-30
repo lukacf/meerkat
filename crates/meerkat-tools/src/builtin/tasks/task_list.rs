@@ -49,6 +49,9 @@ pub struct TaskListTool {
 }
 
 impl TaskListTool {
+    pub(in crate::builtin) const SUMMARY: &'static str =
+        "List tasks in the project, optionally filtered by status or labels";
+
     /// Create a new TaskListTool with the given store
     pub fn new(store: Arc<dyn TaskStore>) -> Self {
         Self { store }
@@ -66,8 +69,7 @@ impl BuiltinTool for TaskListTool {
         ToolDef {
             audience: Default::default(),
             name: "task_list".into(),
-            description: "List tasks in the project, optionally filtered by status or labels"
-                .into(),
+            description: Self::SUMMARY.into(),
             input_schema: crate::schema::schema_for::<TaskListParams>(),
             provenance: Some(ToolProvenance {
                 kind: ToolSourceKind::Builtin,

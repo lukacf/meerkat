@@ -199,6 +199,21 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `InitializeWeighingUnresolvedNotActiveStopped`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`
+- `ReconsiderReleasedDependency`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `RestoreReleasedDependencyActive`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `RestoreReleasedDependencyPaused`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `RestoreReleasedDependencySuperseded`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
+- `RestoreReleasedDependencyStopped`
+  - anchors: `work_attention_weighing`
+  - scenarios: `work_attention_turn_start_decision`
 - `MarkUnweighedClaimed`
   - anchors: `work_attention_weighing`
   - scenarios: `work_attention_turn_start_decision`

@@ -228,6 +228,13 @@ impl MobActor {
     /// answers Ok for it. A refused resolution is what the resume answers
     /// instead (the attempt is then abandoned before the member's work
     /// settles).
+    ///
+    /// A host store that refuses the member's session for a poisoned scope
+    /// is written here as a warning, once for the member's session
+    /// ([`super::member_status_lane::warn_poisoned_scope_retry_once`]): the
+    /// resume answers Ok for the member, and a member that owes no boot work
+    /// gets no owed retry that would write the line. Every other cause keeps
+    /// its INFO line.
     fn resolve_explicit_resume_member_retryable(
         &mut self,
         identity: &mob_dsl::AgentIdentity,
@@ -243,13 +250,24 @@ impl MobActor {
             "resolve_retryable_explicit_resume_member",
         ) {
             Ok(_) => {
-                tracing::info!(
-                    mob_id = %self.definition.id,
-                    agent_identity = %identity.0,
-                    %error,
-                    "an explicitly resumed member's restore waits on work in flight or an unavailable store; its owed retry is armed"
-                );
-                self.schedule_owed_member_wake_retry(&AgentIdentity::from(identity.0.as_str()));
+                let member = AgentIdentity::from(identity.0.as_str());
+                if crate::runtime::builder::restore_error_is_poisoned_scope(&error) {
+                    super::member_status_lane::warn_poisoned_scope_retry_once(
+                        &self.member_status_view_reads,
+                        self.dsl_authority.state(),
+                        &self.definition.id,
+                        &member,
+                        &error,
+                    );
+                } else {
+                    tracing::info!(
+                        mob_id = %self.definition.id,
+                        agent_identity = %identity.0,
+                        %error,
+                        "an explicitly resumed member's restore waits on work in flight or an unavailable store; its owed retry is armed"
+                    );
+                }
+                self.schedule_owed_member_wake_retry(&member);
             }
             Err(refused) => self.retain_explicit_resume_error(refused),
         }
@@ -393,16 +411,31 @@ impl MobActor {
                 // The rebuild request carries the overlay the member is rebuilt
                 // with (see `recustomized_rebuild_overlay`), and the continuity
                 // intent its incarnation was spawned with, read before the
-                // recipe takes its provision owner.
+                // recipe takes its provision owner. The recipe composes the
+                // member's local tool sources under the tool discovery choice
+                // its build carries, resolved here for its role.
                 let recipe = match profile {
-                    Ok(profile) => Box::pin(self.recorded_member_continuity_intent(
-                        &work.rebuild.entry,
-                        &work.rebuild.bridge_session_id,
-                    ))
-                    .await
-                    .and_then(|continuity_intent| {
-                        self.explicit_resume_provision_recipe(&work, *profile, continuity_intent)
-                    }),
+                    Ok(profile) => {
+                        let continuity_intent = Box::pin(self.recorded_member_continuity_intent(
+                            &work.rebuild.entry,
+                            &work.rebuild.bridge_session_id,
+                        ))
+                        .await;
+                        match continuity_intent {
+                            Ok(continuity_intent) => self
+                                .member_tool_discovery(&work.rebuild.entry.role, &profile.profile)
+                                .await
+                                .and_then(|tool_discovery| {
+                                    self.explicit_resume_provision_recipe(
+                                        &work,
+                                        *profile,
+                                        &tool_discovery,
+                                        continuity_intent,
+                                    )
+                                }),
+                            Err(error) => Err(error),
+                        }
+                    }
                     Err(error) => Err(error),
                 };
                 match recipe {
@@ -465,9 +498,14 @@ impl MobActor {
         &mut self,
         work: &ExplicitResumeMemberWork,
         tooling: super::super::identity_change::RebuildToolProfile,
+        tool_discovery: &crate::build::MemberToolDiscovery,
         continuity_intent: crate::runtime::SpawnContinuityIntent,
     ) -> Result<Box<DeferredResumeProvision>, MobError> {
-        let super::super::identity_change::RebuildToolProfile { profile, handoff } = tooling;
+        let super::super::identity_change::RebuildToolProfile {
+            profile,
+            handoff,
+            model_updated,
+        } = tooling;
         let entry = &work.rebuild.entry;
         self.authorize_spawn_profile_material(
             &entry.agent_identity,
@@ -477,6 +515,7 @@ impl MobActor {
         )?;
         let external_tools = self.external_tools_for_profile(
             &profile,
+            tool_discovery,
             work.rebuild.restore_spec.external_tools.clone(),
         )?;
         let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
@@ -521,6 +560,7 @@ impl MobActor {
             agent_identity: entry.agent_identity.clone(),
             profile,
             external_tools,
+            tool_discovery: tool_discovery.clone(),
             bundle_tools,
             compaction_curator_override: work
                 .rebuild
@@ -549,6 +589,8 @@ impl MobActor {
             tool_consequence_policy_registry: self.tool_consequence_policy_registry.clone(),
             system_prompt_override: None,
             resume_from_role: resume_from_role.clone(),
+            model_updated,
+            model_reset: work.model_reset.clone(),
             resume_id: work.rebuild.bridge_session_id.clone(),
             prompt: ContentInput::from(
                 self.fallback_spawn_prompt(&entry.role, &entry.agent_identity),
@@ -621,13 +663,14 @@ impl MobActor {
     pub(super) async fn explicit_resume_member_ready(
         &mut self,
         work: Arc<ExplicitResumeMemberWork>,
+        applied_migration: Option<super::super::fork_build::RetainedOverlayOrigin>,
         recovered_endpoint: Option<TrustedPeerDescriptor>,
         decision_tx: oneshot::Sender<ExplicitResumeMemberDecision>,
     ) {
         let decision = match self.classify_explicit_resume_work(&work) {
             Ok(mob_dsl::ResumeMemberOutcomeDisposition::Current) => {
                 let accepted = self
-                    .accept_explicit_resume_member(&work, recovered_endpoint)
+                    .accept_explicit_resume_member(&work, applied_migration, recovered_endpoint)
                     .await;
                 match accepted {
                     Ok(()) => ExplicitResumeMemberDecision::Accept,
@@ -653,9 +696,31 @@ impl MobActor {
         }
     }
 
+    /// Only this incarnation may publish either its effective overrides
+    /// or, on acceptance of a migration, its retained fork inputs.
+    pub(super) async fn publish_explicit_resume_overrides(&self, entry: &RosterEntry) -> bool {
+        let mut roster = self.roster.write().await;
+        let mut snapshot = roster.snapshot();
+        let Some(current) = snapshot
+            .get_by_identity_mut(&entry.agent_identity)
+            .filter(|current| current.generation == entry.generation)
+        else {
+            return false;
+        };
+        current
+            .effective_profile_override
+            .clone_from(&entry.effective_profile_override);
+        current
+            .effective_model_override
+            .clone_from(&entry.effective_model_override);
+        *roster = super::super::roster_authority::RosterAuthority::from_roster(snapshot);
+        true
+    }
+
     async fn accept_explicit_resume_member(
         &mut self,
         work: &ExplicitResumeMemberWork,
+        applied_migration: Option<super::super::fork_build::RetainedOverlayOrigin>,
         recovered_endpoint: Option<TrustedPeerDescriptor>,
     ) -> Result<(), MobError> {
         let entry = &work.rebuild.entry;
@@ -680,6 +745,17 @@ impl MobActor {
             // acceptance, settles it Live (or Broken).
             self.startup_boot_attempts
                 .insert(entry.agent_identity.clone(), attempt);
+        }
+        if let Some(origin) = applied_migration
+            && self.publish_explicit_resume_overrides(entry).await
+        {
+            let spec = &work.rebuild.restore_spec;
+            let mut retained = self.per_spawn_external_tools.write().await;
+            retained.retain(&entry.agent_identity, spec.external_tools.clone(), origin);
+            retained.retain_dispatch_admission(
+                &entry.agent_identity,
+                spec.tool_dispatch_admission.is_some(),
+            );
         }
         self.restore_diagnostics
             .write()
@@ -1356,11 +1432,20 @@ async fn deliver_explicit_resume_provision(
             custody,
             recovered_endpoint,
         } => {
+            // A ready member may simply have kept its live actor. Only
+            // the actual provision used this request's migration inputs.
+            let applied_migration = match &custody {
+                ExplicitResumeMemberCustody::Existing => None,
+                ExplicitResumeMemberCustody::Provisioned(_) => {
+                    work.model_reset.as_ref().map(|_| work.overlay_origin)
+                }
+            };
             let (decision_tx, decision_rx) = oneshot::channel();
             let sent = command_tx
                 .send(RoutedMobCommand::internal(
                     MobCommand::ResumeLifecycleMemberReady {
                         work: Arc::clone(&work),
+                        applied_migration,
                         recovered_endpoint,
                         decision_tx,
                     },

@@ -203,6 +203,20 @@ Gemini default:
 }
 ```
 
+A Gemini image model by name (here Nano Banana 3, which a request selects only by naming it):
+
+```json
+{
+  "request": {
+    "intent": "generate",
+    "prompt": "a postcard of a lighthouse at dawn",
+    "provider": "gemini",
+    "model": "gemini-nano-banana-3",
+    "size": "1024x1024"
+  }
+}
+```
+
 ## Provider Options
 
 ### OpenAI
@@ -246,10 +260,13 @@ Model behavior:
 
 Supported Gemini image models:
 
-- `gemini-nano-banana-2.1`
+- `gemini-nano-banana-2.1` (default)
+- `gemini-nano-banana-3`: Nano Banana 3, used only when a request names it. Google offers it on the paid tier of the Gemini API only.
 - `gemini-3.1-flash-image-preview` (Google has announced its shutdown)
 - `gemini-3-pro-image-preview`
 - `gemini-2.5-flash-image`
+
+Nano Banana 3 runs on the same `generateContent` image route as the other Gemini image models and takes the same `aspect_ratio` and `image_size` values. Google also documents 8K output and editing additions for it (transparent backgrounds, layers, masks, upscaling); `generate_image` does not offer them.
 
 Gemini `provider_params`:
 

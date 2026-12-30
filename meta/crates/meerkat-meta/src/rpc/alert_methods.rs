@@ -7,9 +7,14 @@
 //! is required as for every `meta/gating/decide` and names who the host
 //! vouches for; the acknowledgement is recorded as the host operator's,
 //! device trusted, on the ingress `host`, and the host is eligible as the
-//! stdio gating decide trusts its host. An alert takes one decision,
-//! `approve` with the presented digest: `reject` and `escalate` are invalid
-//! params and decide nothing, and so is a request that carries `answers`.
+//! stdio gating decide trusts its host. An alert that is no longer open is
+//! answered with the decision's own refusal (`not_open`) before any field
+//! of the request is read. An open alert takes one decision, `approve` with
+//! the presented digest: `reject` and `escalate` decide nothing, and
+//! neither does a request that carries `answers` or lacks its digest or its
+//! approver: each is invalid params that name the field at fault, typed
+//! (`crate::ask_user::decide_field`), and the alert takes the host's
+//! corrected request.
 //! The agent that raised the alert is told that it was acknowledged and
 //! when, and never for whom the host vouched.
 
@@ -18,12 +23,15 @@ use meerkat_core::approval::consent::AuthenticatedApprover;
 use meerkat_core::approval::decision::DecisionReference;
 use meerkat_runtime::decision::{DecisionClock, DecisionRefusal, SystemDecisionClock};
 
-use super::question_set_methods::{HostEligible, answered, invalid, refused, refused_by_decision};
+use super::question_set_methods::{
+    HostEligible, answered, field_invalid, invalid, refused, refused_by_decision, unread_request,
+};
 use super::*;
 use crate::ask_user::alerts::{
     AlertAcknowledge, AlertRefusal, HeldAlert, acknowledge_alert, acknowledgement_request,
-    alerts_result, held_alert, open_alerts,
+    alerts_result, open_alerts,
 };
+use crate::ask_user::decide_field::{DecideField, DecideFieldInvalid, DecideFieldReason};
 use crate::ask_user::{HOST_CHANNEL, QuestionSetEvent};
 use crate::durable_decisions::RuntimeDecisions;
 use crate::runtime::GatingDecision;
@@ -52,66 +60,72 @@ pub(crate) fn gating_alerts_response(
     }
 }
 
-/// The alert the `pending_id` of a decide's `params` names in the durable
-/// decisions `slot` was filled with (the host's: the slot is the process's,
-/// whatever mob a request names), when it names one.
-fn named_alert(
-    slot: &crate::ask_user::AskUserSlot,
-    params: &Value,
-) -> Option<(RuntimeDecisions, HeldAlert)> {
-    let pending_id = params.get("pending_id").and_then(Value::as_str)?.trim();
-    let decisions = slot.decisions()?;
-    let alert = held_alert(&decisions, pending_id)?;
-    Some((decisions, alert))
-}
-
-/// Whether a `meta/gating/decide` with `params` names an alert. Any other
-/// id is not this branch's to answer.
+#[cfg(test)]
 pub(crate) fn gating_decide_names_alert(
     slot: &crate::ask_user::AskUserSlot,
     params: &Value,
 ) -> bool {
-    named_alert(slot, params).is_some()
+    matches!(
+        crate::ask_user::named_approval(slot, params),
+        Some(crate::ask_user::NamedApproval::Alert(..))
+    )
 }
 
-/// `meta/gating/decide` for an alert, as the host: `approve` acknowledges
-/// it; every other decision is invalid params.
+#[cfg(test)]
 pub(crate) fn gating_decide_alert(
     slot: &crate::ask_user::AskUserSlot,
     params: &Value,
     response_id: Value,
 ) -> JsonRpcResponse {
-    let Some((decisions, alert)) = named_alert(slot, params) else {
+    let Some(crate::ask_user::NamedApproval::Alert(decisions, item)) =
+        crate::ask_user::named_approval(slot, params)
+    else {
         return invalid(response_id, "pending_id names no alert");
     };
+    decide_named(decisions, *item, params, response_id)
+}
+
+pub(crate) fn decide_named(
+    decisions: RuntimeDecisions,
+    alert: HeldAlert,
+    params: &Value,
+    response_id: Value,
+) -> JsonRpcResponse {
+    // An alert that is no longer open takes no acknowledgement, so no
+    // correction either: the decision's own refusal, before any field is
+    // read.
+    if let Some(refusal) = alert.not_open() {
+        return refused_by_decision(response_id, alert.decision_id(), refusal);
+    }
     // The request is read as every gating decide is: `approver_id` is
-    // required, and the same refusals answer what it lacks.
+    // required, and what it lacks is the field its refusal names.
     let request = match parse_gating_decide_params(params) {
         Ok(request) => request,
-        Err(err) => {
-            return JsonRpcResponse {
-                jsonrpc: JSONRPC_VERSION.to_string(),
-                id: response_id,
-                result: None,
-                error: Some(gating_decide_rpc_error(err)),
-            };
-        }
+        Err(err) => return unread_request(response_id, params, err),
+    };
+    // An alert takes `approve` and no other decision.
+    let not_taken = |sentence: &str| {
+        DecideFieldInvalid::new(
+            DecideField::Decision,
+            DecideFieldReason::NotAccepted,
+            sentence,
+        )
     };
     match request.decision {
         GatingDecision::Approve => {}
         GatingDecision::Reject => {
-            return invalid(
+            return field_invalid(
                 response_id,
-                "an alert cannot be rejected: it is acknowledged with approve",
+                &not_taken("an alert cannot be rejected: it is acknowledged with approve"),
             );
         }
         GatingDecision::Escalate => {
-            return invalid(response_id, "an alert cannot be escalated");
+            return field_invalid(response_id, &not_taken("an alert cannot be escalated"));
         }
     }
     let presented_digest = match acknowledgement_request(params) {
         Ok(digest) => digest,
-        Err(message) => return invalid(response_id, message),
+        Err(field) => return field_invalid(response_id, &field),
     };
     let operator = decisions
         .realm()

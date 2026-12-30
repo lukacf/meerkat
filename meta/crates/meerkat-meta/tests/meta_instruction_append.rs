@@ -26,6 +26,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use meerkat_client::{LlmError, LlmEvent, LlmRequest};
+use meerkat_contracts::{
+    WireInstructionPendingReason, WireInstructionSlotState, WireMemberInstructionSlot,
+};
 use meerkat_core::Message;
 use meerkat_core::types::StopReason;
 use meerkat_meta::UnifiedRuntimeBuilder;
@@ -44,6 +47,8 @@ use tokio::sync::{mpsc, watch};
 
 #[path = "support/custody_wait.rs"]
 mod custody_wait;
+#[path = "meta_instruction_append/instruction_origin.rs"]
+mod instruction_origin;
 #[path = "support/llm_usage.rs"]
 mod llm_usage;
 
@@ -535,13 +540,25 @@ impl Rig {
             .and_then(|records| records.first().cloned())
     }
 
+    /// The session's view of this agent's own standing instructions.
+    async fn instruction_slot(&self, name: &str) -> WireMemberInstructionSlot {
+        let status = self.status(name).await;
+        let member = &status["members"][0];
+        assert_eq!(member["identity"], name, "{status:#}");
+        assert_eq!(member["effective_read"]["status"], "ok", "{status:#}");
+        let [slot]: [WireMemberInstructionSlot; 1] =
+            serde_json::from_value(member["slots"].clone()).expect("the one requested slot");
+        assert_eq!(slot.namespace.as_str(), NAMESPACE);
+        assert_eq!(slot.key.as_str(), name);
+        slot
+    }
+
     /// Wait until `name`'s session recorded the mob's current snapshot.
     async fn recorded(&self, name: &str) {
         let deadline = tokio::time::Instant::now() + TURN_BOUND;
         loop {
             let status = self.status(name).await;
-            let delivery = status["members"][0]["delivery"].to_string();
-            if delivery.contains("\"current\"") {
+            if status["members"][0]["delivery"]["state"]["state"] == "current" {
                 return;
             }
             assert!(
@@ -592,7 +609,7 @@ impl Rig {
                 .into_iter()
                 .flatten()
                 .filter(|row| row["identity"] == member)
-                .any(|row| row["delivery"].to_string().contains("\"current\""));
+                .any(|row| row["delivery"]["state"]["state"] == "current");
             if current {
                 return;
             }
@@ -1301,6 +1318,36 @@ async fn the_same_change_twice_is_recorded_and_appended_once() {
     rig.shutdown().await;
 }
 
+/// Two store commits can complete before the earlier caller takes the
+/// lifecycle lock for its instruction step. That late step must not replace
+/// the newer charter with the earlier text at a higher slot revision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_instruction_step_cannot_restore_a_superseded_charter() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rig = boot(temp.path(), &fresh_mob_id(), vec![configured_spec(&[])]).await;
+    let alpha = &["Keep ALPHA records."];
+    let beta = &["Keep BETA records."];
+    let gamma = &["Keep GAMMA records."];
+    rig.create(alpha).await;
+    rig.turn(CREATED, "FIRST-TURN").await;
+    rig.update("update-one", alpha, beta).await;
+    rig.update("update-two", beta, gamma).await;
+    assert_eq!(
+        rig.after_update(beta, gamma).await,
+        InstructionOutcome::AppliesAtNextRun
+    );
+    let latest = rig.record(CREATED).await.expect("the newer charter");
+    let late = rig.after_update(alpha, beta).await;
+    assert_eq!(rig.record(CREATED).await, Some(latest));
+    assert_eq!(late, InstructionOutcome::Unchanged);
+    rig.recorded(CREATED).await;
+    rig.turn(CREATED, "NEXT-TURN").await;
+    let appended = entries(&rig.request_messages("NEXT-TURN"));
+    assert_eq!(appended.len(), 1);
+    assert!(carries(&appended[0], gamma));
+    rig.shutdown().await;
+}
+
 /// The first change supersedes nothing; a second change is the record's
 /// next revision, and its entry supersedes the first entry's revision. Both
 /// entry rows stay in the transcript.
@@ -1872,6 +1919,13 @@ async fn a_removal_revokes_the_record_and_an_archive_keeps_it() {
         json!(2),
         "a replay of the removal's step revokes nothing again"
     );
+    assert_eq!(
+        rig.after_update(&["Keep ALPHA records."], &["Keep BETA records."])
+            .await,
+        InstructionOutcome::Unchanged,
+        "a late update cannot offer instructions to a removed agent"
+    );
+    assert_eq!(rig.record(CREATED).await, Some(record));
     rig.shutdown().await;
 }
 
@@ -4677,6 +4731,181 @@ async fn an_update_through_the_identity_methods_says_when_it_applies_and_reaches
     rig.shutdown().await;
 }
 
+/// Exercise the Console's combined, digest-bound change against the real
+/// identity family while a model request is in flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_configuration_change_keeps_the_session_and_the_run_in_flight() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rig = boot_with_identity_methods(temp.path(), &["Keep ALPHA records."]).await;
+    rig.turn(CREATED, "FIRST-TURN").await;
+    let before = rig.transcript(CREATED).await;
+    let session = rig
+        .mob()
+        .resolve_bridge_session_id(&Rig::member(CREATED))
+        .await
+        .unwrap();
+    let held = rig
+        .rpc(
+            "meta/send",
+            json!({"identity": CREATED, "content": format!("{HOLD} the held run")}),
+        )
+        .await;
+    assert!(held["error"].is_null(), "{held:#}");
+    assert!(rig.asked(HOLD).await);
+
+    let read = rig.rpc("meta/identity/get", json!({"name": CREATED})).await;
+    let digest = &read["result"]["spec_digest"];
+    assert!(digest.is_string(), "{read:#}");
+    let set = json!({
+        "presentation_group": "Night shift",
+        "context": {"batch": 7},
+        "instructions": ["Keep BETA records."],
+    });
+    let plan = rig
+        .rpc(
+            "meta/identity/plan",
+            json!({
+                "change": "update", "request_id": "preview-1", "name": CREATED,
+                "expected_spec_digest": digest, "set": set,
+            }),
+        )
+        .await;
+    assert_eq!(plan["result"]["outcome"], "allow", "{plan:#}");
+    let previewed = rig.rpc("meta/identity/get", json!({"name": CREATED})).await;
+    assert_eq!(&previewed["result"]["spec_digest"], digest, "{previewed:#}");
+    assert!(
+        rig.record(CREATED).await.is_none(),
+        "a preview wrote instructions"
+    );
+
+    let applied = rig
+        .rpc(
+            "meta/identity/update",
+            json!({
+                "request_id": "apply-1", "name": CREATED,
+                "expected_spec_digest": digest, "set": set,
+            }),
+        )
+        .await;
+    assert_eq!(applied["result"]["outcome"], "done", "{applied:#}");
+    assert_eq!(
+        applied["result"]["agents"][0]["instructions"]["kind"], "applies_at_next_run",
+        "{applied:#}"
+    );
+    let saved = rig.rpc("meta/identity/get", json!({"name": CREATED})).await;
+    for field in ["presentation_group", "context", "instructions"] {
+        assert_eq!(saved["result"][field], set[field], "{field} in {saved:#}");
+    }
+    let current = &saved["result"]["spec_digest"];
+    assert_ne!(current, digest);
+    assert_eq!(&applied["result"]["agents"][0]["spec_digest"], current);
+
+    let pending = rig.instruction_slot(CREATED).await;
+    assert!(matches!(
+        pending.state,
+        WireInstructionSlotState::Pending { .. }
+    ));
+    assert!(pending.effective.is_none());
+    assert!(!rig.dormant(CREATED));
+
+    let stale = rig
+        .rpc(
+            "meta/identity/update",
+            json!({
+                "request_id": "apply-stale", "name": CREATED,
+                "expected_spec_digest": digest, "set": {"context": {"batch": 8}},
+            }),
+        )
+        .await;
+    assert_eq!(stale["error"]["data"]["kind"], "stale_spec", "{stale:#}");
+    assert_eq!(&stale["error"]["data"]["current_digest"], current);
+    rig.release.send_replace(true);
+    rig.settled(CREATED, HOLD).await;
+    assert!(entries(&rig.request_messages(HOLD)).is_empty());
+    rig.recorded(CREATED).await;
+    rig.turn(CREATED, "NEXT-TURN").await;
+    let appended = entries(&rig.request_messages("NEXT-TURN"));
+    assert_eq!(appended.len(), 1);
+    assert!(carries(&appended[0], &["Keep BETA records."]));
+    assert_eq!(
+        rig.mob()
+            .resolve_bridge_session_id(&Rig::member(CREATED))
+            .await
+            .unwrap(),
+        session
+    );
+    assert_eq!(rig.transcript(CREATED).await[..before.len()], before);
+    let verified = rig.rpc("meta/identity/get", json!({"name": CREATED})).await;
+    assert_eq!(&verified["result"]["spec_digest"], current);
+    let active = rig.instruction_slot(CREATED).await;
+    assert_eq!(active.state, WireInstructionSlotState::Effective);
+    assert_eq!(active.effective.unwrap().revision, pending.desired.revision);
+    rig.shutdown().await;
+}
+
+/// An idle release can precede delivery of a charter edit. The edit and
+/// its status reads must leave the session dormant until actual work arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_members_charter_stays_pending_until_its_next_run() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rig = boot_with_identity_methods(temp.path(), &["Keep ALPHA records."]).await;
+    rig.turn(CREATED, "FIRST-TURN").await;
+    let before = rig.transcript(CREATED).await;
+    let calls = rig.requests.lock().unwrap().len();
+    let mob = rig.mob();
+    let member = Rig::member(CREATED);
+    let session = mob.resolve_bridge_session_id(&member).await.unwrap();
+    tokio::time::timeout(TURN_BOUND, async {
+        loop {
+            match mob.release_member(&member).await {
+                Ok(()) if rig.dormant(CREATED) => break,
+                Ok(()) | Err(meerkat_mob::MobError::LifecycleOperationPending { .. }) => {}
+                Err(error) => panic!("release the idle member: {error}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the member goes dormant");
+
+    let read = rig.rpc("meta/identity/get", json!({"name": CREATED})).await;
+    let updated = rig
+        .rpc(
+            "meta/identity/update",
+            json!({
+                "request_id": "update-resting", "name": CREATED,
+                "expected_spec_digest": read["result"]["spec_digest"],
+                "set": {"instructions": ["Keep BETA records."]},
+            }),
+        )
+        .await;
+    assert_eq!(updated["result"]["outcome"], "done", "{updated:#}");
+    rig.recorded(CREATED).await;
+    let pending = rig.instruction_slot(CREATED).await;
+    assert_eq!(
+        pending.state,
+        WireInstructionSlotState::Pending {
+            reason: WireInstructionPendingReason::AwaitingRunStart
+        }
+    );
+    assert_eq!(pending.recorded, Some(pending.desired));
+    assert!(pending.effective.is_none());
+    assert_eq!(rig.transcript(CREATED).await, before);
+    assert!(rig.dormant(CREATED));
+    assert_eq!(rig.requests.lock().unwrap().len(), calls);
+
+    rig.turn(CREATED, "AFTER-RELEASE").await;
+    let active = rig.instruction_slot(CREATED).await;
+    assert_eq!(active.state, WireInstructionSlotState::Effective);
+    assert_eq!(active.effective.unwrap().revision, pending.desired.revision);
+    assert_eq!(mob.resolve_bridge_session_id(&member).await, Some(session));
+    assert_eq!(rig.transcript(CREATED).await[..before.len()], before);
+    let appended = entries(&rig.request_messages("AFTER-RELEASE"));
+    assert_eq!(appended.len(), 1);
+    assert!(carries(&appended[0], &["Keep BETA records."]));
+    rig.shutdown().await;
+}
+
 /// A removal of an agent through the launch's identity methods revokes the
 /// agent's instruction record, with no step from the host.
 #[tokio::test(flavor = "multi_thread")]
@@ -5032,8 +5261,8 @@ fn one_function_owns_the_instruction_records() {
 /// store's reads.
 mod host_store_start_reads {
     use meerkat_core::host_store::{
-        AcquireMode, CommitBatch, FenceGrant, FenceTiming, FenceToken, HeadPage, HostStore,
-        HostStoreError, Row, RowIndex, ScopeKind, ScopeName, ScopeRef, VersionedHead,
+        AcquireMode, CommitBatch, CommitId, FenceGrant, FenceTiming, FenceToken, HeadPage,
+        HostStore, HostStoreError, Row, RowIndex, ScopeKind, ScopeName, ScopeRef, VersionedHead,
     };
     use meerkat_core::types::SessionId;
     use meerkat_meta::{HostStoreMetaStorageProvider, HostStoreMetaStores};
@@ -5076,12 +5305,55 @@ mod host_store_start_reads {
         }
     }
 
+    #[derive(Default)]
+    enum WriterFault {
+        #[default]
+        Healthy,
+        LoseReply {
+            name: String,
+            apply: bool,
+        },
+        Hidden(ScopeRef, CommitId),
+        Visible(CommitId),
+    }
+
+    impl WriterFault {
+        fn intercept(&mut self, batch: &CommitBatch) -> Result<Option<bool>, HostStoreError> {
+            match self {
+                Self::LoseReply { name, apply } => {
+                    if let Some(update) = batch.updates().iter().find(|update| {
+                        update.scope.kind == ScopeKind::Session
+                            && update.scope.name.as_str() == name.as_str()
+                    }) {
+                        let applied = *apply;
+                        *self = Self::Hidden(update.scope.clone(), batch.commit_id().clone());
+                        return Ok(Some(applied));
+                    }
+                }
+                Self::Hidden(_, id) if batch.commit_id() == &*id => {
+                    return Err(HostStoreError::Unavailable("retry reply lost".into()));
+                }
+                Self::Visible(id) => {
+                    assert_ne!(
+                        batch.commit_id(),
+                        &*id,
+                        "recovery replayed a committed batch"
+                    );
+                }
+                _ => {}
+            }
+            Ok(None)
+        }
+    }
+
     /// One process's handle on the realm's host store: the reference store,
     /// which both starts of a row share, and every read of one scope this
     /// process made of it.
     struct CountingHost {
         store: Arc<InMemoryHostStore>,
         reads: Mutex<Vec<HostRead>>,
+        fault: Mutex<WriterFault>,
+        stop_fence: std::sync::atomic::AtomicBool,
     }
 
     impl CountingHost {
@@ -5089,6 +5361,8 @@ mod host_store_start_reads {
             Arc::new(Self {
                 store: Arc::clone(store),
                 reads: Mutex::new(Vec::new()),
+                fault: Mutex::default(),
+                stop_fence: std::sync::atomic::AtomicBool::new(false),
             })
         }
 
@@ -5105,10 +5379,16 @@ mod host_store_start_reads {
     #[async_trait::async_trait]
     impl HostStore for CountingHost {
         async fn acquire_fence(&self, mode: AcquireMode) -> Result<FenceGrant, HostStoreError> {
+            if self.stop_fence.load(Ordering::SeqCst) {
+                return Err(HostStoreError::Unavailable("acquire paused".into()));
+            }
             self.store.acquire_fence(mode).await
         }
 
         async fn renew_fence(&self, token: FenceToken) -> Result<(), HostStoreError> {
+            if self.stop_fence.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             self.store.renew_fence(token).await
         }
 
@@ -5124,6 +5404,10 @@ mod host_store_start_reads {
                 kind: scope.kind,
                 scope: scope.name.as_str().to_string(),
             });
+            if matches!(&*self.fault.lock().unwrap(), WriterFault::Hidden(hidden, _) if hidden == scope)
+            {
+                return Err(HostStoreError::Unavailable("head reply lost".into()));
+            }
             self.store.load_head(scope).await
         }
 
@@ -5153,6 +5437,13 @@ mod host_store_start_reads {
         }
 
         async fn commit(&self, batch: &CommitBatch) -> Result<(), HostStoreError> {
+            let loss = self.fault.lock().unwrap().intercept(batch)?;
+            if let Some(apply) = loss {
+                if apply {
+                    self.store.commit(batch).await?;
+                }
+                return Err(HostStoreError::Indeterminate("commit reply lost".into()));
+            }
             self.store.commit(batch).await
         }
     }
@@ -5191,11 +5482,21 @@ mod host_store_start_reads {
         mob_id: &str,
         roster: Vec<DurableAgentSpec>,
     ) -> (Rig, Arc<HostStoreMetaStorageProvider>) {
+        boot_with_config(host, cache, mob_id, roster, SpiRealmConfig::default()).await
+    }
+
+    async fn boot_with_config(
+        host: Arc<CountingHost>,
+        cache: &Path,
+        mob_id: &str,
+        roster: Vec<DurableAgentSpec>,
+        config: SpiRealmConfig,
+    ) -> (Rig, Arc<HostStoreMetaStorageProvider>) {
         let provider = Arc::new(
             HostStoreMetaStorageProvider::open(
                 "counting-host",
                 host as Arc<dyn HostStore>,
-                SpiRealmConfig::default(),
+                config,
                 host_stores(),
             )
             .await
@@ -5252,6 +5553,233 @@ mod host_store_start_reads {
                 None => panic!("the host store holds a scope for the runtime {runtime}"),
             }
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Gateway {
+        Stdio,
+        Console,
+    }
+
+    impl Gateway {
+        async fn reload(self, rig: &Rig) -> Value {
+            let params = json!({"member_id": CONFIGURED});
+            match self {
+                Self::Stdio => rig.rpc("meta/reload_member", params).await,
+                Self::Console => {
+                    use axum::body::{Body, to_bytes};
+                    use axum::http::{Request, StatusCode};
+                    use tower::ServiceExt as _;
+
+                    let decisions = meerkat_meta::RuntimeDecisionState::local_console(
+                        meerkat_meta::ConsolePolicy {
+                            require_app_auth: false,
+                            read_only: false,
+                            ..Default::default()
+                        },
+                        None,
+                    );
+                    let app = rig.runtime.build_console_json_router(decisions);
+                    let request = Request::post("/console/rpc")
+                        .header("Content-Type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "jsonrpc": "2.0", "id": 1,
+                                "method": "meta/reload_member", "params": params
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
+                    let response = tokio::time::timeout(TURN_BOUND, app.oneshot(request))
+                        .await
+                        .expect("console reload answered")
+                        .unwrap();
+                    let status = response.status();
+                    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+                    assert_eq!(
+                        status,
+                        StatusCode::OK,
+                        "{}",
+                        String::from_utf8_lossy(&bytes)
+                    );
+                    serde_json::from_slice(&bytes).unwrap()
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stdio_reloads_a_live_member_after_a_lost_commit_reply() {
+        reload_after_lost_reply(Gateway::Stdio, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stdio_reloads_a_live_member_after_a_lost_commit_reply_without_application() {
+        reload_after_lost_reply(Gateway::Stdio, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn console_reloads_a_live_member_after_a_lost_commit_reply() {
+        reload_after_lost_reply(Gateway::Console, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn console_reloads_a_live_member_after_a_lost_commit_reply_without_application() {
+        reload_after_lost_reply(Gateway::Console, false).await;
+    }
+
+    // A higher fence lets a read recover the session. If another call
+    // holds the store gate or is recovering that scope, a committed read
+    // returns the scope's refusal immediately. Wait for the same durable
+    // observation the reload makes before discarding the registration.
+    async fn wait_for_readable_authority(rig: &Rig, session: &SessionId) {
+        use meerkat_core::service::SessionError;
+        use meerkat_runtime::RuntimeStoreError;
+
+        let service = rig.runtime.mob_runtime().session_service().unwrap();
+        tokio::time::timeout(TURN_BOUND, async {
+            loop {
+                match service.observe_session_resume_authority(session).await {
+                    Ok(_) => break,
+                    Err(SessionError::Store(source))
+                        if source
+                            .downcast_ref::<RuntimeStoreError>()
+                            .is_some_and(RuntimeStoreError::is_poisoned_scope_refusal) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(error) => panic!("cannot read resume authority for {session}: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the session scope recovers under the higher fence");
+    }
+
+    // The host may have applied the member's admission before the reply
+    // was lost. Keep the gateway and member alive in either case. A new
+    // process would hide a stale binding.
+    async fn reload_after_lost_reply(gateway: Gateway, apply: bool) {
+        let store = Arc::new(InMemoryHostStore::with_fence_timing(
+            FenceTiming::try_new(Duration::from_secs(1), Duration::from_secs(30)).unwrap(),
+        ));
+        let host = CountingHost::over(&store);
+        let cache = tempfile::tempdir().unwrap();
+        let (mut rig, provider) = boot_with_config(
+            Arc::clone(&host),
+            cache.path(),
+            &fresh_mob_id(),
+            vec![agent(CONFIGURED, &[]), agent("peer", &[])],
+            SpiRealmConfig {
+                renew_timeout: Duration::from_secs(1),
+                commit_retry_budget: Duration::from_millis(500),
+                ..SpiRealmConfig::default()
+            },
+        )
+        .await;
+        rig.turn(CONFIGURED, "BEFORE-INTERRUPTION").await;
+        let member = Rig::member(CONFIGURED);
+        let session = rig.mob().resolve_bridge_session_id(&member).await.unwrap();
+        let initial = gateway.reload(&rig).await;
+        assert_eq!(
+            initial["result"]["disposition"], "not_degraded",
+            "{initial:#?}"
+        );
+        assert!(initial["result"]["generation"].is_number(), "{initial:#?}");
+        let realm = provider.realm();
+        let held = realm.fence();
+        let name = session_scope(&store, &session).await;
+        *host.fault.lock().unwrap() = WriterFault::LoseReply { name, apply };
+        let interrupted = rig
+            .rpc(
+                "meta/send",
+                json!({"identity": CONFIGURED, "content": "LOST-REPLY"}),
+            )
+            .await;
+        assert!(interrupted["error"].is_object(), "{interrupted:#?}");
+        let (scope, id) = {
+            let mut fault = host.fault.lock().unwrap();
+            let WriterFault::Hidden(scope, id) = &*fault else {
+                panic!("the host did not see the member's batch")
+            };
+            let pair = (scope.clone(), id.clone());
+            *fault = WriterFault::Visible(id.clone());
+            pair
+        };
+        assert_eq!(
+            store.load_head(&scope).await.unwrap().unwrap().commit_id == id,
+            apply
+        );
+        assert!(realm.lease_is_live());
+        assert_eq!(realm.fence(), held);
+        let refused = rig
+            .rpc(
+                "meta/send",
+                json!({"identity": CONFIGURED, "content": "WHILE-REFUSED"}),
+            )
+            .await;
+        assert_eq!(
+            refused["error"]["data"]["kind"], "mob_member_reload_refused",
+            "{refused:#?}"
+        );
+        let early = gateway.reload(&rig).await;
+        assert_eq!(
+            early["error"]["data"]["kind"], "mob_member_reload_refused",
+            "{early:#?}"
+        );
+        rig.turn("peer", "UNAFFECTED-PEER").await;
+        assert_eq!(realm.fence(), held);
+
+        host.stop_fence.store(true, Ordering::SeqCst);
+        tokio::time::timeout(TURN_BOUND, async {
+            while realm.lease_is_live() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the unanswered renewal stops the writer");
+        store.lapse_fence_leases();
+        host.stop_fence.store(false, Ordering::SeqCst);
+        tokio::time::timeout(TURN_BOUND, async {
+            while !(realm.lease_is_live() && realm.fence() > held) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the same gateway acquires a higher fence");
+
+        wait_for_readable_authority(&rig, &session).await;
+        let reloaded = gateway.reload(&rig).await;
+        assert_eq!(reloaded["result"]["reloaded"], true, "{reloaded:#?}");
+        assert_eq!(reloaded["result"]["disposition"], "discarded");
+        assert_eq!(reloaded["result"]["session_id"], json!(session));
+        assert_eq!(
+            reloaded["result"]["generation"],
+            initial["result"]["generation"]
+        );
+        assert_eq!(gateway.reload(&rig).await["result"], initial["result"]);
+        rig.turn(CONFIGURED, "AFTER-RECOVERY").await;
+        assert_eq!(
+            rig.mob().resolve_bridge_session_id(&member).await.unwrap(),
+            session
+        );
+        let transcript = rig.transcript(CONFIGURED).await;
+        for (marker, count) in [
+            ("BEFORE-INTERRUPTION", 1),
+            ("LOST-REPLY", usize::from(apply)),
+            ("WHILE-REFUSED", 0),
+            ("AFTER-RECOVERY", 1),
+        ] {
+            assert_eq!(
+                transcript
+                    .iter()
+                    .filter(|row| row["role"] == "user" && row.to_string().contains(marker))
+                    .count(),
+                count,
+                "{marker}"
+            );
+        }
+        rig.shutdown_for_reopen().await;
     }
 
     /// The per-scope reads one start made of one session scope.

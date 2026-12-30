@@ -116,6 +116,15 @@ pub(crate) fn scope_key(tag: &str, key: &str) -> String {
     format!("{tag}:{}", key_part(key))
 }
 
+/// Whether the store name `name` is an incarnation of the scope the realm
+/// classifies under `scope_key` ([`scope_key`]): that key, a `~`, and an
+/// incarnation, which never holds a `~`.
+pub(crate) fn is_incarnation_of(name: &str, scope_key: &str) -> bool {
+    name.strip_prefix(scope_key)
+        .and_then(|rest| rest.strip_prefix('~'))
+        .is_some_and(|incarnation| !incarnation.is_empty() && !incarnation.contains('~'))
+}
+
 /// The key the realm classifies a listed name under: a journaled scope's
 /// name without its incarnation (the text before its last `~`, since an
 /// incarnation never holds one), a chunk's name (a chunk has no logical key

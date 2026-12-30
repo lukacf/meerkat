@@ -271,6 +271,24 @@ def test_channel_handle_matches_shared_fixture(contracts_fixture):
     assert handle.to_dict() == wire
 
 
+def test_open_preserves_superseded_owner_without_accepting_custody(contracts_fixture):
+    for name, parser in (
+        ("channel_handle", LiveChannelHandle.from_dict),
+        ("pending_channel_handle", PendingLiveChannelHandle.from_dict),
+    ):
+        for prior in (
+            {"owner": "console_voice", "identity": "agent", "channel_id": "old"},
+            {"owner": "external_live", "identity": "agent"},
+        ):
+            wire = {**contracts_fixture[name], "superseded": prior}
+            handle = parser(wire)
+            assert handle.superseded.identity == "agent"
+            assert handle.to_dict() == wire
+            for bad in (None, {}, {**prior, "owner": "other"}, {**prior, "pending_receipt": "no"}):
+                with pytest.raises(ValueError, match="superseded"):
+                    parser({**wire, "superseded": bad})
+
+
 def test_handles_carry_open_advisories_and_omit_them_when_empty(contracts_fixture):
     # What a live open went ahead without (a refused staged create-time
     # prompt) rides both handles; an advisory this SDK does not know is kept

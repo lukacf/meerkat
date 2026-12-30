@@ -14,7 +14,7 @@ import type {
   MemoryScopeOverview,
   MemoryTrust,
 } from "../../types";
-import { normalizeDreamRunDetail, scopeGroupKey } from "./model";
+import { normalizeDreamRunDetail, recordUtility, scopeGroupKey } from "./model";
 
 export const HOUR_MS = 60 * 60 * 1000;
 export const DAY_MS = 24 * HOUR_MS;
@@ -290,9 +290,9 @@ export function supersedeLinks(records: ReadonlyArray<MemoryPanelRecord>): Array
 }
 
 /** How often a record was used: given to agents, recalled, judged useful. */
-export function recordUses(record: Pick<MemoryPanelRecord, "usage">): number {
-  const usage = record.usage;
-  return (usage?.injected_count ?? 0) + (usage?.explicit_recall_count ?? 0) + (usage?.judged_useful_count ?? 0);
+export function recordUses(record: Pick<MemoryPanelRecord, "usage">): number | null {
+  const utility = recordUtility(record);
+  return utility.available ? utility.injected + utility.recalled + utility.useful : null;
 }
 
 export interface KindCluster {
@@ -314,14 +314,16 @@ export function kindClusters(records: ReadonlyArray<MemoryPanelRecord>): KindClu
       const level = trustLevel(record.trust);
       if (level >= 1) trust[level - 1] += 1;
     }
-    const top = [...members]
-      .sort((a, b) => recordUses(b) - recordUses(a) || (recordChangedAt(b) ?? 0) - (recordChangedAt(a) ?? 0))
+    const top = members
+      .map((record) => ({ record, uses: recordUses(record) }))
+      .filter((entry): entry is { record: MemoryPanelRecord; uses: number } => entry.uses !== null)
+      .sort((a, b) => b.uses - a.uses || (recordChangedAt(b.record) ?? 0) - (recordChangedAt(a.record) ?? 0))
       .slice(0, 3)
-      .map((record) => ({
+      .map(({ record, uses }) => ({
         id: record.id,
         realm: record.scope.realm,
         title: record.title || "Untitled record",
-        uses: recordUses(record),
+        uses,
       }));
     return {
       kind,
@@ -436,6 +438,41 @@ export interface DreamBar {
   sheet: boolean;
 }
 
+/** Hit areas and labels need room even when a run lasted milliseconds.
+ * The ink stays at its real position, including at the ends of the week. */
+export interface DreamGroup {
+  left: number;
+  right: number;
+  inkLeft: number;
+  inkRight: number;
+  bars: DreamBar[];
+}
+
+export function groupDreamBars(bars: readonly DreamBar[], width: number): DreamGroup[] {
+  const groups: DreamGroup[] = [];
+  const hit = Math.min(54, width);
+  const mark = Math.min(8, width);
+  for (const bar of bars) {
+    const start = Math.min(width - mark, Math.max(0, bar.x0 * width));
+    const end = Math.min(width, Math.max(start + mark, bar.x1 * width));
+    const left = Math.max(0, Math.min(start, (start + end - hit) / 2, width - hit));
+    const right = Math.max(end, left + hit);
+    const previous = groups.at(-1);
+    if (previous && left < previous.right + 4) {
+      previous.right = Math.max(previous.right, right);
+      previous.inkRight = Math.max(previous.inkRight, end);
+      previous.bars.push(bar);
+    } else {
+      groups.push({ left, right, inkLeft: start, inkRight: end, bars: [bar] });
+    }
+  }
+  return groups;
+}
+
+export function dreamKey(realm: string, runId: string): string {
+  return JSON.stringify([realm, runId]);
+}
+
 export interface DreamRow {
   realm: string;
   bars: DreamBar[];
@@ -455,9 +492,10 @@ export function dreamTimeline(
 ): { start: number; end: number; rows: DreamRow[]; older: number } {
   const start = now - days * DAY_MS;
   const span = Math.max(1, now - start);
-  const byRun = new Map<string, { realm: string; partition?: string; start?: number; end?: number; ops: number | null; quarantined: number; sheet: boolean }>();
+  const byRun = new Map<string, { runId: string; realm: string; partition?: string; start?: number; end?: number; ops: number | null; quarantined: number; sheet: boolean }>();
   for (const sheet of sheets) {
-    byRun.set(sheet.run_id, {
+    byRun.set(dreamKey(sheet.realm, sheet.run_id), {
+      runId: sheet.run_id,
       realm: sheet.realm,
       partition: sheet.partition,
       start: sheet.started_at_ms,
@@ -468,7 +506,8 @@ export function dreamTimeline(
     });
   }
   for (const run of runs) {
-    const merged = byRun.get(run.run_id);
+    const key = dreamKey(run.realm, run.run_id);
+    const merged = byRun.get(key);
     const first = run.first_op_at_ms;
     const last = run.last_op_at_ms;
     if (merged) {
@@ -477,7 +516,8 @@ export function dreamTimeline(
       if (merged.ops === null && typeof run.ops === "number") merged.ops = run.ops;
       merged.quarantined = run.quarantined_ops ?? 0;
     } else {
-      byRun.set(run.run_id, {
+      byRun.set(key, {
+        runId: run.run_id,
         realm: run.realm,
         start: first,
         end: last,
@@ -489,7 +529,7 @@ export function dreamTimeline(
   }
   const rows = new Map<string, DreamRow>();
   let older = 0;
-  for (const [runId, run] of byRun) {
+  for (const run of byRun.values()) {
     const runStart = Number.isFinite(run.start ?? NaN) ? (run.start as number) : run.end;
     const runEnd = Number.isFinite(run.end ?? NaN) && (run.end as number) > 0 ? (run.end as number) : runStart;
     if (!runStart || !runEnd) continue;
@@ -503,12 +543,12 @@ export function dreamTimeline(
       rows.set(run.realm, row);
     }
     row.bars.push({
-      runId,
+      runId: run.runId,
       realm: run.realm,
       partition: run.partition,
       start: runStart,
       end: Math.max(runStart, runEnd),
-      x0: Math.max(0, (runStart - start) / span),
+      x0: Math.min(1, Math.max(0, (runStart - start) / span)),
       x1: Math.min(1, (Math.max(runStart, runEnd) - start) / span),
       ops: run.ops,
       quarantined: run.quarantined,

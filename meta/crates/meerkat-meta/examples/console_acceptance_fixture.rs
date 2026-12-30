@@ -46,6 +46,66 @@ const FIXTURE_PERSON_SECRET: &str = "console-acceptance-person-secret";
 const FIXTURE_PERSON_ISSUER: &str = "http://127.0.0.1/console-acceptance";
 const FIXTURE_PERSON_AUDIENCE: &str = "console-acceptance";
 
+/// File the same requests as the member tools. Only the test controls
+/// create them. Reading, presenting and deciding use the actual gateway.
+fn hold_review_prompts(runtime: &UnifiedRuntime) -> Value {
+    use meerkat_core::approval::decision::DecisionPrincipalKey;
+    use meerkat_core::{PrincipalKind, PrincipalRef, RunId, TrustDomainId};
+    use meerkat_runtime::alert_user::{AlertUserHold, hold_alert_user};
+    use meerkat_runtime::ask_user::{AskUserHold, hold_ask_user};
+
+    let asker = "router:main";
+    let domain = TrustDomainId::new(format!(
+        "{}console-acceptance",
+        meerkat_meta::identity_creation::REQUESTER_TRUST_DOMAIN_PREFIX
+    ))
+    .expect("fixture trust domain");
+    let principal =
+        PrincipalRef::in_domain(PrincipalKind::SharedAgent, asker, domain).expect("fixture agent");
+    let requester = DecisionPrincipalKey::of(&principal).expect("requester");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock");
+    let now_ms = u64::try_from(now.as_millis()).expect("fixture time");
+    let timeout = std::time::Duration::from_mins(5);
+    let questions = serde_json::from_value(json!({
+        "title":"Release plan",
+        "questions":[
+            {"id":"day","prompt":"Which day?","choices":[{"id":"mon","label":"Monday"},{"id":"fri","label":"Friday"}]},
+            {"id":"note","prompt":"What should we announce?","allow_free_text":true,
+             "choices":[{"id":"summary","label":"Summary"},{"id":"full","label":"Full report"}]}
+        ]
+    })).expect("fixture questions");
+    let held = hold_ask_user(
+        runtime.decision_owner(),
+        now_ms,
+        AskUserHold {
+            asker: asker.into(),
+            requester: requester.clone(),
+            questions,
+            timeout,
+            run_id: RunId::new(),
+            call_id: "mcp-ask".into(),
+        },
+    )
+    .expect("hold fixture questions");
+    let alert = hold_alert_user(
+        runtime.decision_owner(),
+        now_ms,
+        AlertUserHold {
+            asker: asker.into(),
+            requester,
+            text: "The report is ready.".into(),
+            timeout,
+            run_id: RunId::new(),
+            call_id: "mcp-alert".into(),
+        },
+    )
+    .expect("hold fixture alert");
+    runtime.durable_decisions().notify_work();
+    json!({"question":held.decision_id.as_str(),"alert":alert.decision_id.as_str()})
+}
+
 /// A day-long signed login token of [`FIXTURE_PERSON`].
 fn fixture_person_token() -> Result<String, FixtureError> {
     let now = std::time::SystemTime::now()
@@ -83,6 +143,13 @@ async fn run() -> Result<(), FixtureError> {
         .ok();
     let live_images = std::env::var("META_FIXTURE_LIVE_IMAGES").ok().as_deref() == Some("1");
     let live_model = std::env::var("META_FIXTURE_LIVE_MODEL").ok().as_deref() == Some("1");
+    let console_mcp = std::env::var("META_FIXTURE_CONSOLE_MCP").ok().as_deref() == Some("1");
+    let model = if live_model {
+        std::env::var("META_FIXTURE_MODEL").unwrap_or_else(|_| "gpt-5.5".to_string())
+    } else {
+        "gpt-5.5".to_string()
+    };
+    let model = serde_json::to_string(&model)?;
     let bootstrap_skills = if live_model {
         r#"skills = ["acceptance-bootstrap"]"#
     } else {
@@ -115,12 +182,30 @@ comms = true
     } else {
         ""
     };
+    let choice_mode = std::env::var("META_FIXTURE_IDENTITY_TOOL_CHOICES").ok();
+    let team_choices = choice_mode.as_deref() == Some("team");
+    // A second visible agent supplies built-ins and image generation
+    // that the shared lead profile leaves off. No live provider is used.
+    let team_profile = if team_choices {
+        r#"
+[profiles.artist]
+model = "gpt-5.5"
+external_addressable = true
+image_generation_provider = "openai"
+[profiles.artist.tools]
+comms = true
+builtins = true
+image_generation = true
+"#
+    } else {
+        ""
+    };
     let mut definition = MobDefinition::from_toml(&format!(
         r#"
 [mob]
 id = "console-acceptance"
 [profiles.lead]
-model = "gpt-5.5"
+model = {model}
 external_addressable = true
 image_generation_provider = "openai"
 {bootstrap_skills}
@@ -130,6 +215,7 @@ workgraph = true
 image_generation = {live_images}
 {bootstrap_definition}
 {prepared_definition}
+{team_profile}
 "#
     ))?;
     let plan = Arc::new(Mutex::new(ModelPlan {
@@ -153,11 +239,14 @@ image_generation = {live_images}
     };
     let store = Arc::new(FaultStore::new(inner));
     let access = meerkat_meta::AccessController::disabled();
-    let identity_tool_choices = std::env::var("META_FIXTURE_IDENTITY_TOOL_CHOICES")
-        .ok()
-        .as_deref()
-        == Some("1");
-    if identity_tool_choices {
+    let identity_tool_choices = choice_mode.as_deref() == Some("1");
+    if team_choices || console_mcp {
+        access.replace_config(meerkat_meta::AccessControlConfig {
+            enabled: true,
+            admins: vec![FIXTURE_PERSON.into()],
+            ..Default::default()
+        })?;
+    } else if identity_tool_choices {
         // The signed-in fixture person is not an admin. The wildcard allows
         // the usual Console actions but assigns no tool; only datetime is named.
         access.replace_config(meerkat_meta::AccessControlConfig {
@@ -206,6 +295,7 @@ image_generation = {live_images}
         .definition(definition)
         .access_controller(access.clone())
         .with_console_log_store(store.clone())
+        .console_mcp(console_mcp)
         .mcp_apps(mcp_apps);
     if !live_model {
         builder = builder.default_llm_client(Arc::new(RecordingClient::new(
@@ -251,7 +341,11 @@ image_generation = {live_images}
             .map(|id| {
                 Ok(DurableAgentSpec {
                     identity: AgentIdentity::parse(id)?,
-                    profile: ProfileName::from("lead"),
+                    profile: ProfileName::from(if team_choices && *id == "domain:delivery" {
+                        "artist"
+                    } else {
+                        "lead"
+                    }),
                     addressability: AgentAddressability::Addressable,
                     display_name: Some(DisplayName::parse(id)?),
                     labels: BTreeMap::new(),
@@ -278,7 +372,13 @@ image_generation = {live_images}
             .continuity_store(Arc::new(continuity))
             .lease_provider(Arc::new(LocalLeaseProvider::new()));
     }
-    let runtime = Arc::new(Box::pin(builder.build()).await?);
+    let mut runtime = Box::pin(builder.build()).await?;
+    if console_mcp && let Some(dir) = &storage {
+        runtime.set_console_session_fences(meerkat_meta::ConsoleSessionFences::open_in_state_dir(
+            std::path::Path::new(dir),
+        )?);
+    }
+    let runtime = Arc::new(runtime);
     // The launch's schedules, as the family of changes of its long-term
     // agents is given them: the schedules that target an agent follow its
     // archive, its unarchive and its removal. Nothing drives them here: a
@@ -291,11 +391,12 @@ image_generation = {live_images}
     // `held-two` for a decision of the approver `owner`. With
     // META_FIXTURE_IDENTITY_PREPARATION=1 the host prepares the agents of
     // the profile `prepared`: a new one waits until `/__fixture/settle`.
-    if std::env::var("META_FIXTURE_IDENTITY_POLICY")
-        .ok()
-        .as_deref()
-        == Some("1")
-    {
+    // META_FIXTURE_IDENTITY_POLICY=sdk-host is the same policy with every
+    // rule written for the SDK host alone (the host on the `rpc` surface):
+    // no rule covers a caller of the Console, so the default answers a
+    // create by one, and it denies.
+    let identity_policy = std::env::var("META_FIXTURE_IDENTITY_POLICY").ok();
+    if matches!(identity_policy.as_deref(), Some("1" | "sdk-host")) {
         assert!(
             identity_mode,
             "the identity policy needs the identity-first runtime (META_FIXTURE_MODE=identity)"
@@ -318,14 +419,26 @@ image_generation = {live_images}
                  "outcome": {"kind": "require_approval", "approver": {"id": "owner"}}},
             ]},
         });
+        if identity_policy.as_deref() == Some("sdk-host")
+            && let Some(rules) = policy["approval"]["rules"].as_array_mut()
+        {
+            for rule in rules {
+                rule["requester"] = json!({"kind": "host", "surface": "rpc"});
+            }
+        }
         let options = meerkat_meta::identity_creation::IdentityFamilyOptions::new();
-        let options = if identity_tool_choices {
+        let options = if identity_tool_choices || team_choices {
             policy["approval"]["tools"] = json!({ "rules": [{
                 "requester": {"kind": "human"},
                 "target": {"profile": ["lead"]},
                 "outcome": {"kind": "allow"}
             }] });
-            options.with_tool_choice_gate(meerkat_mob::IdentityToolChoiceGate::single_tools())
+            if team_choices {
+                policy["model_choices"] = json!({"lead": ["gpt-5.4-mini"]});
+                options.with_tool_choice_gate(meerkat_mob::IdentityToolChoiceGate::whole())
+            } else {
+                options.with_tool_choice_gate(meerkat_mob::IdentityToolChoiceGate::single_tools())
+            }
         } else {
             options
         };
@@ -407,26 +520,31 @@ image_generation = {live_images}
     }
     let mut open = RuntimeDecisionState::local_console(
         ConsolePolicy {
-            require_app_auth: false,
+            require_app_auth: console_mcp,
             ..Default::default()
         },
         None,
     );
     open.console.ui.mcp_apps_sandbox_url = std::env::var("META_FIXTURE_APP_SANDBOX").ok();
-    open.trusted_oidc = meerkat_meta::console_auth_config::parse_console_auth_config(&json!({
+    let person = meerkat_meta::console_auth_config::parse_console_auth_config(&json!({
         "provider": "jwt",
         "shared_secret": FIXTURE_PERSON_SECRET,
         "issuer": FIXTURE_PERSON_ISSUER,
         "audience": FIXTURE_PERSON_AUDIENCE,
         "accounts": "personal",
-    }))?
-    .trusted_oidc;
+        "email_allowlist": [FIXTURE_PERSON],
+    }))?;
+    if console_mcp {
+        open.auth = person.auth;
+    }
+    open.trusted_oidc = person.trusted_oidc;
     let authenticated = RuntimeDecisionState::local_console(ConsolePolicy::default(), None);
     let aggregate = console_json_router_with_aggregator(
         open.clone(),
         MetaConsoleAggregator::new(store.clone()),
     );
     let approval_runtime = runtime.clone();
+    let review_runtime = runtime.clone();
     let history_runtime = runtime.clone();
     let settle_runtime = runtime.clone();
     let roster_runtime = runtime.clone();
@@ -610,6 +728,10 @@ image_generation = {live_images}
                 Ok(token) => (axum::http::StatusCode::OK, Json(json!({"token": token, "principal": FIXTURE_PERSON}))),
                 Err(error) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": error.to_string()}))),
             }
+        }))
+        .route("/review-prompts", post(move || {
+            let runtime = review_runtime.clone();
+            async move { Json(hold_review_prompts(&runtime)) }
         }))
         .route("/approval", post(move |Json(value): Json<Value>| {
             let runtime = approval_runtime.clone();

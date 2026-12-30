@@ -281,6 +281,32 @@ impl ToolDeadlineChain {
     }
 }
 
+/// The least time a tool call must have left of a deadline of ten seconds
+/// or more when it would start.
+const TOOL_CALL_START_FLOOR: Duration = Duration::from_secs(1);
+
+/// The share of a shorter deadline that stands in for
+/// [`TOOL_CALL_START_FLOOR`]: a tenth.
+const TOOL_CALL_START_FLOOR_SHARE: u32 = 10;
+
+/// How much of `deadline` a tool call must still have when it would start:
+/// one second, or a tenth of a deadline shorter than ten seconds, so that
+/// the floor stays under a short deadline an operator set.
+///
+/// A call that starts with less cannot be expected to do its work, and what
+/// it starts is cut a moment later: a command is spawned and killed, a host
+/// is asked for a call whose timeout its agent is given in the same moment.
+/// Not starting it gives the agent the same timeout without the side
+/// effect.
+///
+/// The agent loop asks this when a call gets its dispatch slot: a call that
+/// waited for the slot until less than the floor was left is answered with
+/// its timeout and is not started.
+#[must_use]
+pub(crate) fn tool_call_start_floor(deadline: Duration) -> Duration {
+    TOOL_CALL_START_FLOOR.min(deadline / TOOL_CALL_START_FLOOR_SHARE)
+}
+
 /// A bound on a session's tool calls that comes from outside its own tool
 /// deadlines: the session runs for a caller that stops waiting at `ends_at`,
 /// and needs room after its last tool call to report to that caller.

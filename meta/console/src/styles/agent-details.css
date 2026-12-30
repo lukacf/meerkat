@@ -11,6 +11,42 @@
   letter-spacing: -0.01em;
 }
 .agent-details__head .cc-panel-head__lead { align-self: center; }
+/* A host can supply a long chat action. Preserve space for refresh and
+   the menu, with the full name on the button and in its tooltip. */
+.agent-details__head .agent-details__chat {
+  display: block;
+  flex: 0 1 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@container cc-panel (min-width: 300px) {
+  .agent-details__head .cc-panel-head__actions { flex-wrap: nowrap; }
+}
+/* Keep the avatar next to the name when the header actions wrap.
+   A separate avatar line displaces an entire detail row on a phone. */
+@container cc-panel (max-width: 479px) {
+  .agent-details__head.cc-panel-head--v2 {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 5px 9px;
+  }
+  .agent-details__head .cc-panel-head__actions { grid-column: 2; justify-content: flex-start; margin-left: 0; }
+}
+/* A short pane can fit the status, chat, refresh and menu together when
+   the actions use the space beneath the avatar too. */
+@container cc-panel (max-width: 359px) {
+  .agent-details__head .cc-panel-head__actions {
+    grid-column: 1 / -1;
+    gap: 3px;
+  }
+  .agent-details__head .cc-panel-head__tools { margin-inline-start: auto; }
+}
+@container cc-panel (max-width: 299px) {
+  /* Refresh stays available in More actions. */
+  .agent-details__head .cc-panel-head__tools { display: none; }
+  .agent-details__head .cc-panel-head__menu { margin-inline-start: auto; }
+}
 .agent-details__confirm { padding: 12px var(--_cc-panel-pad-x) 0; }
 
 /* ── Micro-label parts inside a section (never headings) ───── */
@@ -42,8 +78,6 @@
   color: var(--_cc-foreground);
 }
 .agent-details__now > .cc-mark { margin-top: 5px; }
-.agent-details__bars { max-width: 100%; }
-.agent-details__bars-box { height: 0; }
 .agent-details__muted { margin: 0; font-size: var(--_cc-panel-fs-meta); color: var(--_cc-foreground-meta); }
 
 /* The ego graph: the agent at the centre of its peers, 240 px tall. */
@@ -53,15 +87,6 @@
   border: 1px solid var(--_cc-border-soft);
   border-radius: var(--_cc-radius-md);
 }
-.agent-details__peers { gap: 6px; margin-top: 8px; }
-.agent-details__peer {
-  display: inline-flex; align-items: center; max-width: 100%;
-  height: 24px; padding: 0 8px 0 3px;
-  border: 1px solid var(--_cc-border-soft); border-radius: var(--_cc-radius-pill);
-  font-size: 12px;
-}
-.agent-details__peer .cc-agent--link { height: 22px; }
-
 /* ── Latest output ─────────────────────────────────────────── */
 .agent-details__preview {
   margin: 0; padding: 10px 12px;
@@ -180,3 +205,78 @@
   color: var(--_cc-foreground-muted);
 }
 .lifecycle-confirm__actions { margin-top: 4px; }
+
+/* A check also opens inside a single member of a team review. Measure
+   the space the check actually gets there, independently of the panel. */
+.agent-readback {
+  container: agent-readback / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  min-width: 0;
+  color: var(--_cc-foreground);
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.agent-readback__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px 10px;
+}
+.agent-readback__head .cc-btn {
+  height: auto;
+  min-height: 28px;
+  padding-block: 5px;
+  max-width: 100%;
+  white-space: normal;
+  line-height: 1.3;
+}
+.agent-readback__head .cc-btn[aria-disabled="true"] { cursor: progress; }
+.agent-readback__setting {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  padding-top: 11px;
+  border-top: 1px solid var(--_cc-border-soft);
+  margin-top: 4px;
+}
+.agent-readback__setting strong { font-weight: 600; }
+.agent-readback .cc-kv { grid-template-columns: minmax(0, 38%) minmax(0, 1fr); column-gap: 10px; }
+.agent-readback .cc-kv dt { white-space: normal; }
+.agent-readback .cc-kv dd { margin: 0; }
+.agent-readback p {
+  margin: 0;
+  color: var(--_cc-foreground-muted);
+  font-size: var(--_cc-panel-fs-meta);
+  line-height: 1.5;
+}
+.agent-readback summary {
+  width: fit-content;
+  max-width: 100%;
+  padding-block: 4px;
+  font-size: var(--_cc-panel-fs-meta);
+  color: var(--_cc-foreground-muted);
+  cursor: pointer;
+}
+.agent-readback summary:hover { color: var(--_cc-foreground); }
+.agent-readback summary:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 2px; }
+.agent-readback details > * + * { margin-top: 5px; }
+.agent-readback__text {
+  white-space: pre-wrap;
+  padding: 8px 10px;
+  background: var(--_cc-surface-soft);
+  border-radius: var(--_cc-radius-sm);
+}
+@container agent-readback (min-width: 380px) {
+  .agent-readback .cc-kv { grid-template-columns: 140px minmax(0, 1fr); }
+}
+@container agent-readback (max-width: 239px) {
+  .agent-readback .cc-kv { grid-template-columns: minmax(0, 1fr); row-gap: 1px; }
+  .agent-readback .cc-kv__row + .cc-kv__row { margin-top: 5px; }
+}
+@media (pointer: coarse) {
+  .agent-readback summary, .agent-readback__head .cc-btn { padding-block: 10px; }
+}

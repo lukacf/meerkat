@@ -92,6 +92,19 @@ async function durableSteer(host, persistedBackgroundJob = false) {
     return response.json();
   }
   const frames = async (target = identity) => (await read(`${fixture.baseUrl}/console/timeline?identity=${encodeURIComponent(target)}&mode=recent&limit=1000`)).frames;
+  // The phases of the member's own kickoff, as the Console's timeline holds
+  // them under the conversation's identity. The Console shows a member's
+  // kickoff from the mob's record of it: one frame of this kind for each
+  // record, and each is a kickoff card in the member's own conversation,
+  // beside the cards of the kickoff notices its peers sent it. Read from the
+  // gateway, not from the page. A phase the Console has no name for is no
+  // card. The fixture seats each member once, so the timeline holds each
+  // phase of its kickoff once; a scenario that spawns a member again would
+  // tell the records apart by the frame's id.
+  const kickoffPhases = ["pending", "starting", "started", "callback_pending", "failed", "cancelled"];
+  const ownKickoffPhases = async () => (await frames())
+    .filter(frame => frame.kind === "member_kickoff_updated" && kickoffPhases.includes(frame.payload?.phase))
+    .map(frame => frame.payload.phase);
   const requests = () => read(`${fixture.backendUrl}/__fixture/requests`);
   const state = () => read(`${fixture.backendUrl}/__fixture/durable-steer?session_id=${encodeURIComponent(result.accepted.session_id)}&input_id=${encodeURIComponent(result.accepted.input_id)}`);
   const history = () => read(`${fixture.backendUrl}/__fixture/session-history?session_id=${encodeURIComponent(result.accepted.session_id)}`);
@@ -192,6 +205,7 @@ async function durableSteer(host, persistedBackgroundJob = false) {
         view.noticeRowIds = [...rows.values()].filter((row) => row.notice).map((row) => row.id);
         view.incomingPeers = [...rows.values()].flatMap((row) => row.peers);
         view.kickoffs = [...rows.values()].flatMap((row) => row.kickoffs).sort();
+        view.ownKickoffs = await ownKickoffPhases();
       }
       result.lastNoticeProbe = { label, view, before };
       const after = requireRunning ? await state() : null;
@@ -203,8 +217,10 @@ async function durableSteer(host, persistedBackgroundJob = false) {
         assert.equal(view.rows.length, 1, "one stable rendered row owns the durable notice");
         if (view.noticeRowIds) assert.deepEqual(view.noticeRowIds, [result.noticeRowId], "no other row in the whole transcript repeats the durable notice");
         if (view.kickoffs) {
-          assert.deepEqual(view.kickoffs, result.expectedPeers.flatMap(peer => peer.kickoffs),
-            "each canonical member-kickoff notice renders as one kickoff card with its phase");
+          assert.equal(new Set(view.ownKickoffs).size, view.ownKickoffs.length,
+            "the timeline holds each phase of the member's own kickoff once");
+          assert.deepEqual(view.kickoffs, [...result.expectedPeers.flatMap(peer => peer.kickoffs), ...view.ownKickoffs].sort(),
+            "each canonical member-kickoff notice and each record of the member's own kickoff renders as one kickoff card with its phase");
         }
         assert.equal(view.rows[0].id, result.noticeRowId, "the rendered row belongs to the exact runtime notice source");
         assert.equal(view.rows[0].workFooters, 0, "the typed System notice has no assistant work-duration footer");

@@ -164,6 +164,7 @@ pub struct UnifiedRuntimeBuilder {
     extension_store: Option<crate::storage_provider::OpenedExtensionState>,
     agent_memory_engines: Option<crate::memory_wiring::MemoryEnginesConfig>,
     steward_write_scopes: crate::memory::StewardWriteScopes,
+    memory_engines_options: crate::memory_wiring::MemoryEnginesOptions,
     identity_bootstrap_mode: IdentityBootstrapMode,
     identity_bootstrap_mode_configured: bool,
     identity_runtime_instance_id: Option<String>,
@@ -201,6 +202,7 @@ pub struct UnifiedRuntimeBuilder {
     /// store: the realm and the per-host cache the build composes over.
     host_store: Option<HostStoreComposition>,
     console_log_store: Option<Arc<dyn ConsoleLogStore>>,
+    console_log_retention: Option<crate::console_aggregator::ConsoleLogRetention>,
 
     // --- Common fields ---
     module_config: Option<MetaConfig>,
@@ -227,6 +229,10 @@ pub struct UnifiedRuntimeBuilder {
     mob_announcements: Option<crate::mob_announcements::AnnouncementConfig>,
     persistent_metadata: Option<Arc<dyn PersistentMetadataStore>>,
     access_controller: Option<crate::access::AccessController>,
+    /// See [`Self::console_allowed_origins`].
+    console_allowed_origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+    /// See [`Self::console_listed_gateways`].
+    console_listed_gateways: crate::console_listed_gateways::ConsoleListedGateways,
     decision_ingresses: Option<crate::durable_decisions::DecisionIngressDeclarations>,
     /// Whether the runtime keeps the gating owner's state in its metadata
     /// store (see [`keep_gating_state`](Self::keep_gating_state)).
@@ -240,6 +246,8 @@ pub struct UnifiedRuntimeBuilder {
     /// See [`Self::mcp_accounts`].
     mcp_accounts: Option<crate::McpAccountsConfig>,
     flow_editor_host_deploy: bool,
+    /// See [`Self::console_mcp`].
+    console_mcp: bool,
     topology_control_policy: crate::topology_control::TopologyControlPolicy,
     live: Option<super::live_compose::LiveOptions>,
     #[cfg(feature = "openai-live")]
@@ -351,7 +359,11 @@ impl UnifiedRuntimeBuilder {
     ///
     /// Composes over [`meerkat_config`](Self::meerkat_config): this
     /// declaration replaces that config's compaction slot and leaves every
-    /// other field alone. Invalid declarations (a zero threshold) surface as
+    /// other field alone. One key of the slot is kept from that config when
+    /// the declaration does not state it: `near_notice`, the switch for the
+    /// notice that a compaction is near (see
+    /// [`crate::compaction_policy::apply_compaction_policy`]). Invalid
+    /// declarations (a zero threshold) surface as
     /// a build-time `ConflictingConfiguration` error, never as a silently
     /// ignored knob.
     pub fn compaction(mut self, policy: meerkat_core::config::CompactionRuntimeConfig) -> Self {
@@ -672,6 +684,10 @@ impl UnifiedRuntimeBuilder {
 
     /// Build an optional tool bundle from the configured provider's durable
     /// document capability. Profiles select its name through rust_bundles.
+    /// A candidate launch (a supplied mob spec that does not speak for its
+    /// composition) builds the bundle over a document store that refuses
+    /// every call, and does not open the document store of its state
+    /// directory for it.
     #[cfg(feature = "extension-state")]
     pub fn register_tool_bundle_factory(
         mut self,
@@ -803,6 +819,20 @@ impl UnifiedRuntimeBuilder {
     #[must_use]
     pub fn steward_write_scopes(mut self, scopes: crate::memory::StewardWriteScopes) -> Self {
         self.steward_write_scopes = scopes;
+        self
+    }
+
+    /// What the memory engines are given beside their configuration, in
+    /// the launch mob and in each hosted mob with its own memory engines:
+    /// each stage's options, such as the deployment's guidance for it
+    /// ([`crate::memory::StageGuidance`]). This does not enable an engine.
+    /// The default is engines without options.
+    #[must_use]
+    pub fn memory_engines_options(
+        mut self,
+        options: crate::memory_wiring::MemoryEnginesOptions,
+    ) -> Self {
+        self.memory_engines_options = options;
         self
     }
 
@@ -1162,6 +1192,26 @@ impl UnifiedRuntimeBuilder {
         self
     }
 
+    /// Declare how long the console log keeps the frames retention removes:
+    /// the builder-path equivalent of the gateway's
+    /// `runtime_options.console_log.retention_ms`. Without it the log keeps
+    /// every frame.
+    ///
+    /// `build()` fails with
+    /// [`UnifiedRuntimeBuilderError::ConflictingConfiguration`] when the
+    /// console log store the runtime is built over cannot remove frames by
+    /// age ([`ConsoleLogStore::supports_removal_by_age`]): a custom store
+    /// that keeps the trait's provided form. See
+    /// [`UnifiedRuntime::set_console_log_retention`] for what a declared
+    /// retention does.
+    pub fn with_console_log_retention(
+        mut self,
+        retention: crate::console_aggregator::ConsoleLogRetention,
+    ) -> Self {
+        self.console_log_retention = Some(retention);
+        self
+    }
+
     /// Register the external live channel (`meta/live/*` over the live
     /// WebSocket router), the builder-path equivalent of the gateway's
     /// `runtime_options.live`.
@@ -1466,6 +1516,35 @@ impl UnifiedRuntimeBuilder {
         self
     }
 
+    /// List the origins of other gateways' Console pages that may read this
+    /// runtime's Console routes: the launch option `console_allowed_origins`
+    /// of the gateways. The console routers the runtime builds answer the
+    /// browser's cross-origin checks for exactly these origins, and refuse a
+    /// request from one while access control is off. With no listed origin,
+    /// the default, every route answers as it did before the list existed.
+    pub fn console_allowed_origins(
+        mut self,
+        origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
+    ) -> Self {
+        self.console_allowed_origins = origins;
+        self
+    }
+
+    /// List the other gateways this runtime's Console page reads: the
+    /// `[[gateways]]` tables of the console configuration file
+    /// ([`crate::console_listed_gateways::ConsoleListedGateways::from_console_config_path`]).
+    /// The console routers the runtime builds serve the list as the
+    /// `gateways` key of the experience document. The list grants nothing:
+    /// each listed gateway decides what it answers. With no listed gateway,
+    /// the default, the document has no such key.
+    pub fn console_listed_gateways(
+        mut self,
+        gateways: crate::console_listed_gateways::ConsoleListedGateways,
+    ) -> Self {
+        self.console_listed_gateways = gateways;
+        self
+    }
+
     /// Declare the decision ingresses of this launch: the host channels
     /// whose attested people decide durable decisions on the stdio host,
     /// as `runtime_options.decisions` declares them on the gateway. The
@@ -1532,6 +1611,15 @@ impl UnifiedRuntimeBuilder {
     /// default; see [`UnifiedRuntime::allow_flow_editor_host_deploy`].
     pub fn allow_flow_editor_host_deploy(mut self, allowed: bool) -> Self {
         self.flow_editor_host_deploy = allowed;
+        self
+    }
+
+    /// Mount the Console's MCP door, `POST /console/mcp`, on the Console
+    /// routers the runtime builds: the Console's own operations as MCP
+    /// tools, for the caller the Console's own routes take the request for.
+    /// Off by default: a request for the path then finds no route.
+    pub fn console_mcp(mut self, enabled: bool) -> Self {
+        self.console_mcp = enabled;
         self
     }
 
@@ -2187,7 +2275,10 @@ impl UnifiedRuntimeBuilder {
                     // lies; fresh deployments get the canonical
                     // `agent-memory/` root.
                     let memory_path = layout.agent_memory_root()?.path;
-                    let store = open_bundled_memory_store(&memory_path)?;
+                    let store = open_bundled_memory_store(
+                        &memory_path,
+                        mob_spec.composition_authority.speaks_for_composition(),
+                    )?;
                     bundled_memory_store = Some(store.clone());
                     Some(Arc::new(store))
                 }
@@ -2373,6 +2464,15 @@ impl UnifiedRuntimeBuilder {
             } else {
                 Arc::new(InMemoryConsoleLogStore::new())
             };
+        // A host does not run with a retention that removes nothing: the
+        // store the runtime is built over must remove frames by age.
+        if self.console_log_retention.is_some() && !console_log_store.supports_removal_by_age() {
+            return Err(UnifiedRuntimeBuilderError::ConflictingConfiguration(
+                "with_console_log_retention(): the console log store does not remove frames by \
+                 age, so a retention cannot be declared over it"
+                    .to_string(),
+            ));
+        }
         // §10.1 dispatch-time taint join: keep the spec's late-bound slot so
         // the full-stack path below can bind the stack's tracker into every
         // member build (including bootstrap members built before the stack
@@ -2414,19 +2514,21 @@ impl UnifiedRuntimeBuilder {
             let launch_mob_id = launch_definition.id.to_string();
             (
                 Some(
-                    provider
-                        .roster(&RosterContext {
+                    crate::identity_first::contracts::taken_roster(
+                        provider.as_ref(),
+                        &RosterContext {
                             mob_definition: Some(launch_definition),
                             previous_identities: Vec::new(),
-                        })
-                        .await
-                        .map_err(|error| {
-                            UnifiedRuntimeBuilderError::Bootstrap(
-                                UnifiedRuntimeBootstrapError::IdentityFirst(format!(
-                                    "roster provider failed before mob preparation: {error}"
-                                )),
-                            )
-                        })?,
+                        },
+                    )
+                    .await
+                    .map_err(|error| {
+                        UnifiedRuntimeBuilderError::Bootstrap(
+                            UnifiedRuntimeBootstrapError::IdentityFirst(format!(
+                                "roster provider failed before mob preparation: {error}"
+                            )),
+                        )
+                    })?,
                 ),
                 Some(launch_mob_id),
             )
@@ -2522,11 +2624,17 @@ impl UnifiedRuntimeBuilder {
         if self.console_audit_limits.is_some() || self.console_tool_call_audit_limits.is_some() {
             let limits = self.console_audit_limits.unwrap_or_default();
             let tool_call_limits = self.console_tool_call_audit_limits.unwrap_or(limits);
+            // A candidate launch prunes no page of the log, whatever the
+            // bounds: the pages are the authoritative launch's.
+            let prunes = runtime.speaks_for_composition();
             runtime.console_audit = crate::console_audit::ConsoleAuditLog::over(
                 Arc::clone(&runtime.persistent_metadata),
                 limits,
             )
-            .map(|log| Arc::new(log.with_tool_call_limits(tool_call_limits)));
+            .map(|log| {
+                let log = log.with_tool_call_limits(tool_call_limits);
+                Arc::new(if prunes { log } else { log.pruning_nothing() })
+            });
         }
         // Restored before anything can evaluate a gating action.
         if self.keep_gating_state {
@@ -2788,7 +2896,10 @@ impl UnifiedRuntimeBuilder {
         let mut runtime = UnifiedRuntime::from_parts_unchecked(
             super::UnifiedRuntimeCore {
                 access_controller: self.access_controller,
+                console_allowed_origins: self.console_allowed_origins,
+                console_listed_gateways: self.console_listed_gateways,
                 flow_editor_host_deploy: self.flow_editor_host_deploy,
+                console_mcp_door: crate::http_console::ConsoleMcpDoor::switched(self.console_mcp),
                 // A host deploy cannot carry the builder's credential store.
                 explicit_provider_credentials: self.provider_auth_persistence.is_some(),
                 post_spawn_hook: self.post_spawn_hook,
@@ -2796,6 +2907,7 @@ impl UnifiedRuntimeBuilder {
                 drain_timeout: self.drain_timeout.unwrap_or(DEFAULT_DRAIN_TIMEOUT),
                 contact_directory: self.contact_directory,
                 console_log_store,
+                console_log_retention: self.console_log_retention,
                 ..core
             },
             public_owner,
@@ -2976,6 +3088,7 @@ impl UnifiedRuntimeBuilder {
                 self.provider_auth_persistence.clone(),
                 crate::memory_wiring::MemoryStackOver {
                     steward_write_scopes: self.steward_write_scopes,
+                    engines_options: self.memory_engines_options.clone(),
                     taint: None,
                     transcripts,
                     #[cfg(test)]
@@ -3095,6 +3208,7 @@ impl UnifiedRuntimeBuilder {
                                     sessions,
                                 )
                                 .with_steward_write_scopes(self.steward_write_scopes)
+                                .with_options(self.memory_engines_options.clone())
                                 .with_provider_auth(self.provider_auth_persistence.clone())
                             });
                         crate::gateway_wiring::HostMobMemory::new(
@@ -3171,17 +3285,29 @@ impl UnifiedRuntimeBuilder {
         if runtime.default_mob().identity_first_context.get().is_none()
             && let Some(ref discovery) = runtime.default_mob().discovery
         {
-            let specs = discovery.discover(pre_spawn_context).await;
-            let spawn_specs: Vec<SpawnMemberSpec> =
-                specs.iter().map(discovery_spec_to_spawn_spec).collect();
-            if let Err(err) = runtime.spawn_many(spawn_specs).await {
-                let build_error =
-                    UnifiedRuntimeBuilderError::Bootstrap(UnifiedRuntimeBootstrapError::Mob(err));
-                // The full memory stack may already own infinite observer and
-                // steward supervisors. Dropping their JoinHandles detaches
-                // them, so failed classic discovery follows normal shutdown.
-                runtime.shutdown().await;
-                return Err(build_error);
+            if runtime.speaks_for_composition() {
+                let specs = discovery.discover(pre_spawn_context).await;
+                let spawn_specs: Vec<SpawnMemberSpec> =
+                    specs.iter().map(discovery_spec_to_spawn_spec).collect();
+                if let Err(err) = runtime.spawn_many(spawn_specs).await {
+                    let build_error = UnifiedRuntimeBuilderError::Bootstrap(
+                        UnifiedRuntimeBootstrapError::Mob(err),
+                    );
+                    // The full memory stack may already own infinite observer and
+                    // steward supervisors. Dropping their JoinHandles detaches
+                    // them, so failed classic discovery follows normal shutdown.
+                    runtime.shutdown().await;
+                    return Err(build_error);
+                }
+            } else {
+                // A candidate launch certifies a composition without acting
+                // for it: it does not ask its discovery, which is the host's
+                // own program, and spawns no member at its start.
+                tracing::warn!(
+                    "candidate launch census: this launch's discovery is not asked at start and \
+                     no member is spawned; the authoritative launch asks it and spawns what it \
+                     names"
+                );
             }
         }
 
@@ -3316,6 +3442,21 @@ impl UnifiedRuntimeBuilder {
     /// Validate retained identity authority before opening optional document
     /// storage or constructing a dispatcher. With no factory, leave every
     /// extension capability inactive.
+    ///
+    /// A candidate launch does not open the document store for its tool
+    /// bundles: none is made in the state directory, none is stepped and no
+    /// holder of a mob id is recorded or replaced. Its bundles are built all
+    /// the same, over a store that refuses every call
+    /// ([`crate::extension_state::CandidateLaunchDocumentStore`]), so it
+    /// lists the tools the authoritative launch lists, and each of its mobs
+    /// binds without extension authority.
+    ///
+    /// This is the one place a candidate could open the store. Only a
+    /// supplied mob spec makes a launch a candidate (the spec the builder
+    /// resolves itself always speaks for its composition), and `build()`
+    /// refuses a supplied spec together with a storage provider, with a host
+    /// store realm and with a document binding: a candidate has tool bundle
+    /// factories only, over the state directory of `persistent_state()`.
     #[cfg(feature = "extension-state")]
     async fn materialize_extension_factories(
         &mut self,
@@ -3337,33 +3478,61 @@ impl UnifiedRuntimeBuilder {
             )
         })?;
         let realm = extension_realm(spec, &state_dir)?;
-        let opened = match self.extension_store.take() {
-            Some(opened) => opened,
-            None => {
-                crate::storage_provider::DiskMetaStorageProvider
-                    .open_extension_state(
-                        &crate::storage_provider::MetaRealmOpenContext::for_state_dir(state_dir),
+        let store: Arc<dyn crate::extension_state::documents::ExtensionDocumentStore> =
+            if spec.composition_authority.speaks_for_composition() {
+                let opened = match self.extension_store.take() {
+                    Some(opened) => opened,
+                    None => {
+                        crate::storage_provider::DiskMetaStorageProvider
+                            .open_extension_state(
+                                &crate::storage_provider::MetaRealmOpenContext::for_state_dir(
+                                    state_dir,
+                                ),
+                            )
+                            .await?
+                    }
+                };
+                if opened.durability.domain != "extension-state"
+                    || opened.durability.class != meerkat_core::DurabilityClass::Durable
+                    || opened.durability.resolution
+                        != meerkat_core::DurabilityResolution::Persistent
+                {
+                    return Err(UnifiedRuntimeBuilderError::ConflictingConfiguration(
+                        "extension provider must declare persistent extension-state storage".into(),
+                    ));
+                }
+                self.provider_slot_census
+                    .push(crate::storage_health::StorageSlotSummary {
+                        durability: crate::storage_health::StorageSlotDurability::Declared(
+                            opened.durability,
+                        ),
+                        backend: "configured extension-state provider".into(),
+                        detail: None,
+                        degraded: false,
+                    });
+                opened.store
+            } else {
+                tracing::warn!(
+                    tool_bundles = self.tool_bundle_factories.len(),
+                    "candidate launch census: the extension document store is not opened for \
+                     this launch's tool bundles; they are built over a store that refuses every \
+                     call, each mob binds without extension authority, and the authoritative \
+                     launch opens the store, making it where the state directory holds none"
+                );
+                self.provider_slot_census.push(
+                    crate::storage_health::StorageSlotSummary::unverified(
+                        "extension-state",
+                        meerkat_core::DurabilityClass::Durable,
+                        crate::extension_state::CANDIDATE_LAUNCH_BACKEND,
                     )
-                    .await?
-            }
-        };
-        if opened.durability.domain != "extension-state"
-            || opened.durability.class != meerkat_core::DurabilityClass::Durable
-            || opened.durability.resolution != meerkat_core::DurabilityResolution::Persistent
-        {
-            return Err(UnifiedRuntimeBuilderError::ConflictingConfiguration(
-                "extension provider must declare persistent extension-state storage".into(),
-            ));
-        }
-        self.provider_slot_census
-            .push(crate::storage_health::StorageSlotSummary {
-                durability: crate::storage_health::StorageSlotDurability::Declared(
-                    opened.durability,
-                ),
-                backend: "configured extension-state provider".into(),
-                detail: None,
-                degraded: false,
-            });
+                    .with_detail(
+                        "a candidate launch does not open the extension document store for its \
+                         tool bundles: they are built over a store that refuses every call, and \
+                         the authoritative launch opens the store",
+                    ),
+                );
+                Arc::new(crate::extension_state::CandidateLaunchDocumentStore)
+            };
         let registry = NativeAuthorityRegistry::new(
             realm.as_str().to_string(),
             spec.definition.id.to_string(),
@@ -3372,7 +3541,7 @@ impl UnifiedRuntimeBuilder {
             // roster (build() refuses one without it).
             self.roster_provider.is_some(),
             self.access_controller.clone(),
-            Arc::clone(&opened.store),
+            store,
         );
         // Every document service writes through the registry's ordering of
         // mob id changes.
@@ -4339,15 +4508,23 @@ fn root_host_store_mob_storage_failure(
     }
 }
 
-/// Open the bundled agent memory store under `memory_path`.
+/// Open the bundled agent memory store under `memory_path`, for a launch
+/// that speaks for its composition (`speaks`) or for a candidate launch,
+/// whose store makes nothing in the directory and writes to no realm file.
 #[allow(
     clippy::result_large_err,
     reason = "UnifiedRuntimeBuilderError is the published builder error; boxing it would change that public type"
 )]
 fn open_bundled_memory_store(
     memory_path: &std::path::Path,
+    speaks: bool,
 ) -> Result<crate::memory::sqlite_store::SqliteAgentMemoryStore, UnifiedRuntimeBuilderError> {
-    crate::memory::sqlite_store::SqliteAgentMemoryStore::open(memory_path).map_err(|e| {
+    let opened = if speaks {
+        crate::memory::sqlite_store::SqliteAgentMemoryStore::open(memory_path)
+    } else {
+        crate::memory::sqlite_store::SqliteAgentMemoryStore::open_for_candidate_launch(memory_path)
+    };
+    opened.map_err(|e| {
         UnifiedRuntimeBuilderError::Io(format!(
             "failed to open agent memory store at {}: {e}",
             memory_path.display()

@@ -1,7 +1,7 @@
 [package]
 name = "meerkat-meta"
 description = "Companion orchestration platform for the Meerkat multi-agent runtime"
-version = "0.9.21"
+version = "0.9.41"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -160,7 +160,8 @@ serde = { version = "1", features = ["derive"] }
 # YAML: pure Rust, no `unsafe`. A caret requirement: Cargo unifies it with
 # Meerkat Core's exact pin, and Cargo.lock holds the version.
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+jsonschema = { workspace = true }
 uuid = { version = "1", features = ["v5"] }
 schemars = "1.2.1"
 toml = "0.8"
@@ -189,6 +190,12 @@ futures = "0.3"
 fs2 = "0.4"
 object_store = { version = "0.13", features = ["fs"] }
 meerkat-core = { workspace = true }
+meerkat-files = { workspace = true }
+# Meta owns external adapter calls, the R3 chain and publication.
+# Generated set operations refer directly to indexmap.
+meerkat-machine-dsl.workspace = true
+meerkat-machine-schema.workspace = true
+indexmap.workspace = true
 meerkat-client = { workspace = true, default-features = true }
 # The raw client wrappers carry the wrapped client's controller surface and
 # prepared (governed) dispatch, whose types meerkat-client does not re-export.
@@ -198,6 +205,10 @@ meerkat-contracts = { workspace = true, default-features = true }
 meerkat-mob = { workspace = true }
 meerkat-mob-mcp = { workspace = true }
 meerkat-mcp = { workspace = true }
+# The Console's MCP door (`POST /console/mcp`, `http_console::mcp_door`):
+# rmcp's streamable HTTP server, mounted in the Console's own router. The
+# workspace's lock already holds rmcp and every package these features need.
+rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
 meerkat-models = { workspace = true }
 # Meerkat split session memory out of `memory-store` (which now only maps
 # to meerkat-store/memory); explicit `memory` enables need `memory-store-session`.
@@ -249,6 +260,9 @@ icu_properties = { version = "2.4", default-features = false, features = ["compi
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Safe nonblocking pipe readiness and non-reaping child-exit observation.
 rustix = { version = "1.1.6", features = ["fs", "event", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
 
 [features]
 extension-state = ["dep:meta-extension-state"]
@@ -313,6 +327,9 @@ unit-split = []
 unit-part-1 = []
 unit-part-2 = []
 unit-part-3 = []
+# Together with unit-split and openai-live, compile only shared tests and
+# the modules needed by the voice lane. The numbered parts still own them.
+unit-voice = []
 # Calibration-harness seam for the memory Distiller (§8.4/§11); same contract
 # as the other calibration bins, fixture in / structured ops out.
 # `scripts/memory-evals --mode live` drives these binaries per fixture. Each is
@@ -346,6 +363,9 @@ name = "access_control_console"
 path = "../../examples/005-access-control-pack/server.rs"
 
 [dev-dependencies]
+# Rendering models is a test dependency only.
+meerkat-machine-codegen.workspace = true
+syn = { version = "2", features = ["full", "visit"] }
 serde_json = "1.0.157"
 # Process CPU-time deltas (never wall clock) for the idle-CPU regression
 # gate (tests/idle_cpu_gate.rs); safe wrapper because unsafe_code is forbidden.

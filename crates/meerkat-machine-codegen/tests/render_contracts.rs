@@ -1329,10 +1329,38 @@ fn meerkat_defer_sweep_staged_rollback_arms_follow_every_published_variant() {
     );
 }
 
-/// MeerkatMachine's replay of a live channel's close appends and moves
-/// nothing published. `AbandonQueuedInput` and `QueuedInputAbandonResolved`,
-/// the last input and effect 0.9.19 published, keep their indexes (427 and
-/// 266), and the replay's two inputs and two effects come after them, next
+// The last effect published in 0.9.19 was at index 266. The 0.9.29
+// compaction change removed CheckCompaction (71) from the effect list.
+// The input and transition lists have no corresponding deletion.
+const QUEUED_INPUT_ABANDON_RESOLVED_INDEX: usize = 266 - 1;
+
+#[test]
+fn meerkat_compaction_removes_one_effect_before_the_published_tail() {
+    let rendered = render_machine_kernel_module(&meerkat_machine());
+    for name in ["Effect", "EffectKind"] {
+        let variants = enum_variant_names(&rendered, name);
+        assert!(!variants.iter().any(|v| v == "CheckCompaction"), "{name}");
+        assert_eq!(
+            &variants[70..=71],
+            ["SilentIntentApplied", "RecordTerminalOutcome"],
+            "{name} at the removed effect"
+        );
+        // The last 0.9.28 effect and the first two additions in 0.9.29.
+        assert_eq!(
+            &variants[279..=281],
+            [
+                "LiveHeldProviderTurnAbandoned",
+                "TurnBoundaryCompletionPlanned",
+                "TurnExtractionEntered",
+            ],
+            "{name} at the 0.9.28 boundary"
+        );
+    }
+}
+
+/// Live close replay follows the last input and effect published in 0.9.19,
+/// accounting for the subsequent removal of CheckCompaction. Its two inputs
+/// and two effects come after AbandonQueuedInput and QueuedInputAbandonResolved, next
 /// to each other and in their declared order, in `Input`, `InputKind`,
 /// `Effect` and `EffectKind` alike. Its fifteen arms are on the late tail:
 /// `RequestUntilChangedSwitchTurnReasoningEffortRefusedRunning`, the last
@@ -1354,7 +1382,7 @@ fn meerkat_live_close_replay_members_follow_every_published_variant() {
     );
     let effect = (
         "QueuedInputAbandonResolved",
-        266,
+        QUEUED_INPUT_ABANDON_RESOLVED_INDEX,
         ["LiveCloseReplayBegun", "LiveCloseReplayEnded"],
     );
     for (name, (published_last, published_index, appended)) in [
@@ -1369,7 +1397,7 @@ fn meerkat_live_close_replay_members_follow_every_published_variant() {
                 .iter()
                 .position(|variant| variant == published_last),
             Some(published_index),
-            "`{name}::{published_last}`, the last variant 0.9.19 published, keeps its index"
+            "`{name}::{published_last}`, the last variant 0.9.19 published, is at its expected index"
         );
         let first = variants
             .iter()
@@ -1455,7 +1483,7 @@ fn assert_behind_the_published_list_in_order<V: AsRef<str>>(
     assert_eq!(
         variants.get(published_index).map(AsRef::as_ref),
         Some(published_last),
-        "the last member 0.9.19 published in `{list}` does not stand at its published index"
+        "the last member 0.9.19 published in `{list}` is at the wrong index"
     );
     let mut behind = published_index;
     for member in appended {
@@ -1474,12 +1502,9 @@ fn assert_behind_the_published_list_in_order<V: AsRef<str>>(
 /// carry, the commit that takes, the outstanding classification and the
 /// empty resume's keep input for a carried end) is appended behind the lists
 /// 0.9.19 published. In `Input`, `InputKind`, `Effect`, `EffectKind` and
-/// `TransitionId` the last member that release published keeps its index,
-/// and this line's members stand behind it in the order they were
-/// declared: five inputs, three effects, and nine arms in five phases
-/// each. By itself the row holds the place of that one published member:
-/// that no published discriminant moved is true together with the check
-/// that compares the whole published lists as an exact prefix. The row
+/// `TransitionId` the last member that release published is at its expected
+/// index after the 0.9.29 effect removal. Five inputs, three effects and nine
+/// arms in five phases each follow in declaration order. The row
 /// does not hold which other appended member stands between or after
 /// this line's.
 #[test]
@@ -1500,12 +1525,17 @@ fn meerkat_completion_carry_members_stand_behind_the_published_lists_in_their_or
     for (list, appended, published_last, published_index) in [
         ("Input", &inputs[..], "AbandonQueuedInput", 427),
         ("InputKind", &inputs[..], "AbandonQueuedInput", 427),
-        ("Effect", &effects[..], "QueuedInputAbandonResolved", 266),
+        (
+            "Effect",
+            &effects[..],
+            "QueuedInputAbandonResolved",
+            QUEUED_INPUT_ABANDON_RESOLVED_INDEX,
+        ),
         (
             "EffectKind",
             &effects[..],
             "QueuedInputAbandonResolved",
-            266,
+            QUEUED_INPUT_ABANDON_RESOLVED_INDEX,
         ),
     ] {
         let variants = enum_variant_names(&rendered, list);
@@ -1598,6 +1628,62 @@ fn meerkat_recovery_discarded_cursor_input_members_follow_every_published_varian
         variants[first..first + arms.len()].to_vec(),
         arms.to_vec(),
         "the record's arms stand next to each other, in declared order"
+    );
+}
+
+/// MeerkatMachine's record of an operation that the reload of its owner's
+/// registration left behind is appended after every published member. Its
+/// input stands after `RecordRecoveryDiscardedCursorInput`, the last input
+/// 0.9.23 published, which keeps index 464 in `Input` and `InputKind`. Its
+/// five arms stand after `ObserveLiveProviderTurnStartedOverHeldTurnRunning`,
+/// the last `TransitionId` variant 0.9.23 published, which keeps index 3275,
+/// next to each other and in declared order. So no published discriminant
+/// moves. The row names no member that is not published: such members may
+/// stand between the published ones and these.
+#[test]
+fn meerkat_operation_left_at_owner_reload_members_follow_every_published_variant() {
+    let rendered = render_machine_kernel_module(&meerkat_machine());
+    for list in ["Input", "InputKind"] {
+        let inputs = enum_variant_names(&rendered, list);
+        // The last input 0.9.23 published.
+        let published_last = inputs
+            .iter()
+            .position(|variant| variant == "RecordRecoveryDiscardedCursorInput")
+            .expect("the last published input is a rendered variant");
+        assert_eq!(
+            published_last, 464,
+            "the last input 0.9.23 published keeps its index in `{list}`"
+        );
+        let record = inputs
+            .iter()
+            .position(|variant| variant == "RecordOperationLeftAtOwnerReload")
+            .expect("the left operation's input is a rendered variant");
+        assert!(
+            record > published_last,
+            "the left operation's input stands after the last input 0.9.23 published in `{list}`"
+        );
+    }
+    let variants = transition_id_variants(&rendered);
+    let index = |name: &str| {
+        variants
+            .iter()
+            .position(|variant| variant == name)
+            .expect("the named variant is a rendered TransitionId variant")
+    };
+    // The last TransitionId variant 0.9.23 published.
+    let published_last = index("ObserveLiveProviderTurnStartedOverHeldTurnRunning");
+    assert_eq!(published_last, 3275);
+    let arms = ["Idle", "Attached", "Running", "Retired", "Stopped"]
+        .map(|phase| format!("RecordOperationLeftAtOwnerReload{phase}"));
+    let first = index(&arms[0]);
+    assert!(
+        first > published_last,
+        "the left operation's arms stand after the last variant 0.9.23 published"
+    );
+    assert_eq!(
+        variants[first..first + arms.len()].to_vec(),
+        arms.to_vec(),
+        "the left operation's arms stand next to each other, in declared order"
     );
 }
 
@@ -3019,8 +3105,8 @@ fn a_retired_transition_variant_is_an_enum_name_and_nothing_else() {
         );
         assert!(
             kernel.contains(&format!(
-                "    /// Retired: never fired. No transition has this id any more; the\n    \
-                 /// variant keeps its place so that no published discriminant moves.\n    \
+                "    /// Retired: no transition has this id any more. The variant keeps\n    \
+                 /// its place so that no published discriminant moves.\n    \
                  {name},"
             )),
             "the kernel documents {name} as retired"
@@ -3087,8 +3173,8 @@ fn session_document_retired_transition_variant_keeps_its_published_index() {
     );
     assert!(
         kernel.contains(&format!(
-            "    /// Retired: never fired. No transition has this id any more; the\n    \
-             /// variant keeps its place so that no published discriminant moves.\n    \
+            "    /// Retired: no transition has this id any more. The variant keeps\n    \
+             /// its place so that no published discriminant moves.\n    \
              {RETIRED},"
         )),
         "the kernel documents {RETIRED} as retired"
@@ -3105,6 +3191,79 @@ fn session_document_retired_transition_variant_keeps_its_published_index() {
             !mentions_identifier(text, RETIRED),
             "the machine's {document} does not name the retired variant {RETIRED}"
         );
+    }
+}
+
+/// MobMachine's retired `TransitionId` variants: the reconcile arms of the
+/// Stopped, Completed and Destroyed phases. A reconcile is admitted only
+/// while the mob runs, so the arms no longer exist; their variants keep the
+/// indexes they were published at, right after the Running arm, so no
+/// published discriminant moves, and each is an enum name and nothing else.
+#[test]
+fn mob_retired_reconcile_variants_keep_their_published_index() {
+    const RETIRED: [(&str, usize); 3] = [
+        ("ReconcileStopped", 434),
+        ("ReconcileCompleted", 435),
+        ("ReconcileDestroyed", 436),
+    ];
+    let schema = mob_machine();
+    let coverage = canonical_machine_coverage_manifests()
+        .into_iter()
+        .find(|coverage| coverage.machine == schema.machine)
+        .expect("mob coverage manifest");
+    let kernel = render_machine_kernel_module(&schema);
+    let variants = transition_id_variants(&kernel);
+    let index = |name: &str| variants.iter().position(|variant| variant == name);
+    assert_eq!(index("ReconcileRunning"), Some(433));
+    for (name, published) in RETIRED {
+        assert_eq!(index(name), Some(published), "{name}");
+    }
+    assert_eq!(index("ObserveRuntimeReady"), Some(437));
+    let unique: BTreeSet<&String> = variants.iter().collect();
+    assert_eq!(
+        unique.len(),
+        variants.len(),
+        "every TransitionId variant is in the enum once"
+    );
+
+    let model = render_machine_semantic_model(&schema).expect("render machine semantic model");
+    let contract = render_machine_contract_markdown(&schema, &coverage);
+    let mapping = render_machine_mapping_coverage(&schema, &coverage);
+    for (name, _) in RETIRED {
+        assert!(
+            schema
+                .transitions
+                .iter()
+                .all(|transition| transition.name.as_ref() != name),
+            "{name} is no transition of the schema"
+        );
+        let mentions: Vec<&str> = kernel
+            .lines()
+            .filter(|line| mentions_identifier(line, name))
+            .collect();
+        assert_eq!(
+            mentions,
+            vec![format!("    {name},").as_str()],
+            "the kernel names {name} once, as an enum member"
+        );
+        assert!(
+            kernel.contains(&format!(
+                "    /// Retired: no transition has this id any more. The variant keeps\n    \
+                 /// its place so that no published discriminant moves.\n    \
+                 {name},"
+            )),
+            "the kernel documents {name} as retired"
+        );
+        for (document, text) in [
+            ("model", &model),
+            ("contract", &contract),
+            ("mapping", &mapping),
+        ] {
+            assert!(
+                !mentions_identifier(text, name),
+                "the machine's {document} does not name the retired variant {name}"
+            );
+        }
     }
 }
 

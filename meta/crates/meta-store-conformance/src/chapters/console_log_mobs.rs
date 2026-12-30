@@ -425,15 +425,11 @@ async fn window_of_the_default_mobs_unsettled_sends(
     Ok(())
 }
 
-/// The six operations on a send that name its mob
-/// (`update_frame_status_of_mob`, `transition_send_frame_of_mob`,
-/// `take_send_frame_hold_of_mob`, `frame_by_dedupe_key_of_mob`,
-/// `send_frame_by_interaction_of_mob`, `unsettled_send_frames_of_mob`)
-/// reach the send of the mob they name and no other. The default mob and
-/// another mob each hold an accepted send with a delivery hold. Named for
-/// the other mob, each operation finds that mob's send; named for a third
-/// mob, or for the default mob (by no mob and by its id), it finds no send
-/// of the other mob and changes nothing of it.
+/// A raw status update can change an ordinary frame of the named mob only.
+/// A send refuses raw status changes even in its own mob. The default mob
+/// and another mob each hold an accepted send with a delivery hold. Only
+/// the owning mob can find the send, take the hold and settle the send
+/// through the send machine.
 ///
 /// It is not asked of a store that says it reads no one mob's frames: a host
 /// registers no other mob's console events over it, so its sends are the
@@ -469,7 +465,7 @@ async fn sends_of_one_mob(
         });
         frame
     };
-    steps.wrap(
+    let default_send = steps.wrap(
         STEP,
         store
             .append_if_absent(held_send(OF_THE_DEFAULT, None, 2_300))
@@ -569,14 +565,58 @@ async fn sends_of_one_mob(
         format!("the mob named lists its own unsettled send and no other mob's: {keys:?}"),
     )?;
 
-    // The changes named for a mob that does not hold the send change nothing.
+    // A send would refuse a raw update regardless of mob. Exercise the
+    // mob filter on a frame for which the update can succeed.
+    let mut probe = fixtures::console_frame("conformance-mob-status", IDENTITY, 2_302);
+    probe.mob_id = other.clone();
+    let probe = steps.wrap(STEP, store.append_if_absent(probe).await)?.frame;
+    for mob in [third.as_ref(), None, default_by_id.as_ref()] {
+        let changed = steps.wrap(
+            STEP,
+            store
+                .update_frame_status_of_mob(mob, &probe.id, ConsoleFrameStatus::Redacted)
+                .await,
+        )?;
+        steps.ensure(
+            STEP,
+            changed.is_none(),
+            "a raw status update must not find another mob's frame",
+        )?;
+    }
+    let found = steps.wrap(
+        STEP,
+        store
+            .frame_by_dedupe_key_of_mob(other.as_ref(), &probe.dedupe_key)
+            .await,
+    )?;
+    steps.ensure(
+        STEP,
+        found.as_ref() == Some(&probe),
+        "a raw update naming another mob must leave the frame unchanged",
+    )?;
+    let changed = steps.wrap(
+        STEP,
+        store
+            .update_frame_status_of_mob(other.as_ref(), &probe.id, ConsoleFrameStatus::Redacted)
+            .await,
+    )?;
+    steps.ensure(
+        STEP,
+        changed.is_some_and(|frame| {
+            frame.id == probe.id && frame.status == ConsoleFrameStatus::Redacted
+        }),
+        "the owning mob can change an ordinary frame's status",
+    )?;
+
+    let can_settle = store.supports_send_transitions();
+    // Raw updates cannot bypass the send machine, even for the owning mob.
     let before = steps.wrap(
         STEP,
         store
             .frame_by_dedupe_key_of_mob(other.as_ref(), OF_THE_OTHER)
             .await,
     )?;
-    for mob in [third.as_ref(), None] {
+    for mob in [third.as_ref(), None, default_by_id.as_ref(), other.as_ref()] {
         let changed = steps.wrap(
             STEP,
             store
@@ -586,9 +626,11 @@ async fn sends_of_one_mob(
         steps.ensure(
             STEP,
             changed.is_none(),
-            "a status change named for a mob that does not hold the send finds no frame",
+            "a send must refuse a raw status update",
         )?;
-        if store.supports_send_transitions() {
+    }
+    if can_settle {
+        for mob in [third.as_ref(), None, default_by_id.as_ref()] {
             let moved = steps.wrap(
                 STEP,
                 store
@@ -622,19 +664,14 @@ async fn sends_of_one_mob(
             .frame_by_dedupe_key_of_mob(other.as_ref(), OF_THE_OTHER)
             .await,
     )?;
-    let state = |frame: &Option<ConsoleFrame>| {
-        frame
-            .as_ref()
-            .map(|frame| (frame.status, frame.frame_version, frame.payload.clone()))
-    };
     steps.ensure(
         STEP,
-        state(&before) == state(&after) && before.is_some(),
-        "the send is as it was after the operations named for mobs that do not hold it",
+        before.is_some() && before == after,
+        "raw updates and operations by other mobs must leave the send unchanged",
     )?;
 
-    // Named for the mob that holds it, each change reaches it.
-    if store.supports_send_transitions() {
+    // Only stores with conditional transitions can settle a send.
+    if can_settle {
         let taken = steps.wrap(
             STEP,
             store
@@ -669,18 +706,25 @@ async fn sends_of_one_mob(
             moved.is_some_and(|frame| frame.status == ConsoleFrameStatus::Dispatching),
             "the state move named for the mob that holds the send moves it",
         )?;
+        let marked = steps.wrap(
+            STEP,
+            store
+                .transition_send_frame_of_mob(
+                    other.as_ref(),
+                    &other_id,
+                    SendTransition::MarkDelivered,
+                    None,
+                )
+                .await,
+        )?;
+        steps.ensure(
+            STEP,
+            marked.is_some_and(|frame| {
+                frame.id == other_id && frame.status == ConsoleFrameStatus::Delivered
+            }),
+            "the owning mob can settle its dispatch through the send machine",
+        )?;
     }
-    let marked = steps.wrap(
-        STEP,
-        store
-            .update_frame_status_of_mob(other.as_ref(), &other_id, ConsoleFrameStatus::Delivered)
-            .await,
-    )?;
-    steps.ensure(
-        STEP,
-        marked.is_some_and(|frame| frame.status == ConsoleFrameStatus::Delivered),
-        "the status change named for the mob that holds the send changes it",
-    )?;
     let still = steps.wrap(
         STEP,
         store
@@ -689,8 +733,17 @@ async fn sends_of_one_mob(
     )?;
     steps.ensure(
         STEP,
-        !still.iter().any(|frame| frame.dedupe_key == OF_THE_OTHER),
-        "a settled send of the mob is no longer listed among its unsettled sends",
+        still.iter().any(|frame| frame.dedupe_key == OF_THE_OTHER) != can_settle,
+        "the send must leave its mob's unsettled list only when settled",
+    )?;
+    let untouched = steps.wrap(
+        STEP,
+        store.frame_by_dedupe_key_of_mob(None, OF_THE_DEFAULT).await,
+    )?;
+    steps.ensure(
+        STEP,
+        untouched == Some(default_send.frame),
+        "operations on another mob's send must leave the default mob's send unchanged",
     )?;
     Ok(())
 }

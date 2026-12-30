@@ -199,6 +199,7 @@ struct CallbackToolRegistryState {
 /// borrowing another connection's channel or id space.
 #[derive(Clone)]
 pub struct CallbackRoute {
+    outbound_admission: RpcOutboundAdmission,
     tx: mpsc::Sender<CallbackRequestEnvelope>,
     id_counter: Arc<AtomicU64>,
     registry: Arc<CallbackToolRegistry>,
@@ -247,7 +248,12 @@ impl CallbackRoute {
             id_counter,
             registry,
             route_id: CallbackRouteId::mint(),
+            outbound_admission: RpcOutboundAdmission::production().for_connection(),
         }
+    }
+
+    pub(crate) fn outbound_admission(&self) -> RpcOutboundAdmission {
+        self.outbound_admission.clone()
     }
 
     pub fn sender(&self) -> mpsc::Sender<CallbackRequestEnvelope> {
@@ -799,7 +805,8 @@ impl CallbackToolDispatcher {
             dedupe_key,
             requester,
         };
-        let (params_raw, outbound_permit) = RpcOutboundAdmission::production()
+        let (params_raw, outbound_permit) = route
+            .outbound_admission
             .admit_json(
                 &params,
                 CALLBACK_REQUEST_MAX_PARAMS_BYTES,
@@ -947,14 +954,11 @@ impl CallbackToolDispatcher {
         };
         let wire_receipt = meerkat::project_job_receipt(receipt.clone());
 
-        let callback_tx = route.sender();
-        let id_counter = route.id_counter();
         let acting_route = route.route_id().clone();
         tokio::spawn(async move {
             if let Err(error) = start_detached_callback_attempt(
                 runtime,
-                callback_tx,
-                id_counter,
+                route,
                 receipt.job_id,
                 ActingRoute {
                     route_id: acting_route,
@@ -1103,8 +1107,7 @@ impl CallbackToolDispatcher {
             };
             self.run_check_send_seam();
             let result: meerkat_contracts::CallbackJobReconcileResult = send_callback_request(
-                route.sender(),
-                route.id_counter(),
+                &route,
                 "callback/job/reconcile",
                 &meerkat_contracts::CallbackJobReconcileParams { attempts },
             )
@@ -1260,21 +1263,13 @@ impl CallbackToolDispatcher {
             if !registry_owns_detached_callback_spec(&route.registry(), &job.spec) {
                 continue;
             }
-            let callback_tx = route.sender();
-            let id_counter = route.id_counter();
             let acting = ActingRoute {
                 route_id: route.route_id().clone(),
                 tool_binding: registered_tool_binding_in(&route.registry(), job.spec.tool.name()),
             };
             tokio::spawn(async move {
-                if let Err(error) = start_detached_callback_attempt(
-                    runtime,
-                    callback_tx,
-                    id_counter,
-                    job.job_id,
-                    acting,
-                )
-                .await
+                if let Err(error) =
+                    start_detached_callback_attempt(runtime, route, job.job_id, acting).await
                 {
                     tracing::warn!(%error, "runnable detached callback start did not complete");
                 }
@@ -1360,8 +1355,7 @@ impl CallbackToolDispatcher {
             .ok_or_else(|| format!("active detached callback {job_id} has no attempt id"))?;
         self.run_check_send_seam();
         let result: meerkat_contracts::CallbackJobCancelResult = send_callback_request(
-            route.sender(),
-            route.id_counter(),
+            &route,
             "callback/job/cancel",
             &meerkat_contracts::CallbackJobCancelParams {
                 authority: meerkat_contracts::JobAttemptAuthority {
@@ -2098,8 +2092,7 @@ fn wire_restart_class(class: meerkat::RestartClass) -> meerkat_contracts::JobRes
 /// may. A job whose specification no longer decodes goes to NeedsAttention.
 async fn start_detached_callback_attempt(
     runtime: DetachedCallbackJobRuntime,
-    callback_tx: mpsc::Sender<CallbackRequestEnvelope>,
-    id_counter: Arc<AtomicU64>,
+    route: CallbackRoute,
     job_id: meerkat::JobId,
     acting: ActingRoute,
 ) -> Result<(), String> {
@@ -2220,7 +2213,7 @@ async fn start_detached_callback_attempt(
         requester: stored.spec.requester.clone(),
     };
     let result: meerkat_contracts::CallbackJobStartResult =
-        match send_callback_request(callback_tx, id_counter, "callback/job/start", &params).await {
+        match send_callback_request(&route, "callback/job/start", &params).await {
             Ok(result) => result,
             Err(error) => {
                 // A lost start response is ambiguous: the host may have
@@ -2249,8 +2242,7 @@ async fn start_detached_callback_attempt(
 }
 
 async fn send_callback_request<P, R>(
-    callback_tx: mpsc::Sender<CallbackRequestEnvelope>,
-    id_counter: Arc<AtomicU64>,
+    route: &CallbackRoute,
     method: &str,
     params: &P,
 ) -> Result<R, String>
@@ -2263,9 +2255,10 @@ where
         .map_err(|error| error.to_string())?;
     let request_id = RpcId::Str(format!(
         "srv-{}",
-        id_counter.fetch_add(1, Ordering::Relaxed)
+        route.id_counter.fetch_add(1, Ordering::Relaxed)
     ));
-    let (params_raw, outbound_permit) = RpcOutboundAdmission::production()
+    let (params_raw, outbound_permit) = route
+        .outbound_admission
         .admit_json(
             params,
             CALLBACK_REQUEST_MAX_PARAMS_BYTES,
@@ -2279,7 +2272,8 @@ where
         params: Some(params_raw),
     };
     let (response_tx, response_rx) = oneshot::channel();
-    callback_tx
+    route
+        .tx
         .send(CallbackRequestEnvelope::new(
             request,
             response_tx,
@@ -2361,6 +2355,44 @@ mod tests {
             Some(policy),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn outbound_connection_embedded_sink_reserves_the_callback_slot() {
+        let pool = RpcOutboundAdmission::new(8 * 1024 * 1024, 2);
+        let (tx, _rx) = mpsc::channel(1);
+        let mut route = CallbackRoute::new(tx);
+        route.outbound_admission = pool.for_connection();
+        let (notifications, mut deliveries) = mpsc::channel(1);
+        let sink = crate::router::NotificationSink::for_callback_route(notifications, &route);
+        assert!(sink.emit_notification("test/event", &true));
+        assert!(route.outbound_admission().try_admit(1).is_err());
+        assert!(pool.for_connection().try_admit(1).is_ok());
+        drop(deliveries.try_recv().unwrap());
+        let held = route.outbound_admission().try_admit(1).unwrap();
+        assert!(!sink.emit_notification("test/event", &true));
+        drop(held);
+        assert!(sink.emit_notification("test/event", &true));
+    }
+
+    #[tokio::test]
+    async fn outbound_connection_detached_callback_uses_its_destination_budget() {
+        let pool = RpcOutboundAdmission::new(8 * 1024 * 1024, 2);
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx); // An unbudgeted send would report a closed channel.
+        let mut route = CallbackRoute::new(tx);
+        route.outbound_admission = pool.for_connection();
+        let _held = route.outbound_admission().try_admit(1).unwrap();
+        let caller = pool.for_connection();
+        let result: Result<serde_json::Value, String> = caller
+            .scope_responses(send_callback_request(&route, "callback/job/cancel", &()))
+            .await;
+        assert!(
+            result
+                .unwrap_err()
+                .contains("outbound RPC admission is saturated")
+        );
+        assert!(caller.try_admit(1).is_ok());
     }
 
     #[tokio::test]
@@ -4126,7 +4158,10 @@ mod tests {
     /// declares what the active job recorded and is checked; before the send,
     /// its connection closes and a connection declaring another tool claims
     /// the slot. That new holder, never checked, is offered nothing, and the
-    /// job keeps running.
+    /// job keeps running. The row waits for the reconcile's answer and fails
+    /// at once if the new holder is offered a request first; it reads the
+    /// new holder's channel again after the answer, since the reconcile
+    /// answers only after its send attempt.
     #[tokio::test]
     async fn a_reconcile_sends_only_to_the_route_it_checked() {
         let root = tempfile::tempdir().unwrap();
@@ -4144,23 +4179,59 @@ mod tests {
             second,
         );
         let reconcile = tokio::spawn(async move { dispatcher.reconcile_detached_jobs().await });
+        let (reconciled, offered) = answered_unless_offered(reconcile, &mut second_rx).await;
         assert_eq!(
-            offered_method(&mut second_rx).await,
-            None,
+            offered, None,
             "the job is offered to a route that was never checked"
         );
+        let reconciled = reconciled.expect("the reconcile answers within a minute");
         assert!(
             handed_over.load(Ordering::SeqCst),
             "the slot changed hands between the check and the send"
         );
         assert!(
-            reconcile.await.unwrap().is_err(),
+            nothing_offered(&mut second_rx),
+            "the job is offered to a route that was never checked"
+        );
+        assert!(
+            reconciled.is_err(),
             "the checked route closed before the send"
         );
         assert_eq!(
             job_phase(&job_store, &job).await,
             meerkat::JobPhase::Running
         );
+    }
+
+    /// What a spawned dispatcher call did, read for at most a minute: its
+    /// answer, or the method of a request the call offered on `callback_rx`
+    /// first (a route the call must not send to), whichever comes first.
+    /// Neither is set when the minute passes.
+    async fn answered_unless_offered<T>(
+        mut task: tokio::task::JoinHandle<T>,
+        callback_rx: &mut mpsc::Receiver<CallbackRequestEnvelope>,
+    ) -> (Option<T>, Option<String>) {
+        let deadline = tokio::time::sleep(std::time::Duration::from_mins(1));
+        tokio::pin!(deadline);
+        let mut open = true;
+        loop {
+            tokio::select! {
+                answer = &mut task => {
+                    return (Some(answer.expect("the dispatcher call does not panic")), None);
+                }
+                offered = callback_rx.recv(), if open => match offered {
+                    Some(envelope) => return (None, Some(envelope.into_parts().0.method)),
+                    None => open = false,
+                },
+                () = &mut deadline => return (None, None),
+            }
+        }
+    }
+
+    /// Whether `callback_rx` holds no request: called after the call that
+    /// could have sent one has answered, so nothing is still on its way.
+    fn nothing_offered(callback_rx: &mut mpsc::Receiver<CallbackRequestEnvelope>) -> bool {
+        callback_rx.try_recv().is_err()
     }
 
     /// A cancel sends to the route it checked, as a reconcile does.
@@ -4186,17 +4257,22 @@ mod tests {
         );
         let cancelled = job.clone();
         let cancel = tokio::spawn(async move { dispatcher.cancel_detached_job(&cancelled).await });
+        let (cancel_answer, offered) = answered_unless_offered(cancel, &mut second_rx).await;
         assert_eq!(
-            offered_method(&mut second_rx).await,
-            None,
+            offered, None,
             "the cancel goes to a route that was never checked"
         );
+        let cancel_answer = cancel_answer.expect("the cancel answers within a minute");
         assert!(
             handed_over.load(Ordering::SeqCst),
             "the slot changed hands between the check and the send"
         );
         assert!(
-            cancel.await.unwrap().is_err(),
+            nothing_offered(&mut second_rx),
+            "the cancel goes to a route that was never checked"
+        );
+        assert!(
+            cancel_answer.is_err(),
             "the checked route closed before the send"
         );
         assert_eq!(
@@ -5098,8 +5174,7 @@ mod tests {
 
         let start = tokio::spawn(start_detached_callback_attempt(
             runtime,
-            route.sender(),
-            route.id_counter(),
+            route.clone(),
             job_id.clone(),
             acting,
         ));

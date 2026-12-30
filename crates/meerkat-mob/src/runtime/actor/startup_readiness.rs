@@ -23,6 +23,16 @@
 //! member failure records that member Broken. The mob keeps serving every
 //! other member. An explicit resume's post-commit readiness pass resolves
 //! its members' failures the same way, and the resume does not answer them.
+//!
+//! One readiness outcome is no failure of the member: a bounded step that
+//! outlasted its bound (`readiness_step_outlasted_its_bound`), which on a
+//! slow host says nothing about the member. A boot member's attempt then
+//! ends retryable: the member is Dormant with its session kept, and its next
+//! wake binds that session. Where it owes its boot work (a member a boot
+//! plan selected) the mob retries that wake itself; a member an explicit
+//! resume rebuilt while it was live owes none and waits for its next
+//! delivery. A Live member is woken again through the drift arm, on its
+//! live session.
 
 use super::*;
 
@@ -59,7 +69,8 @@ impl MobActor {
         let outcomes =
             collect_member_readiness_outcomes(readiness, expected, &self.definition.id).await;
         // A boot member's failure is its own (it is Broken); the start goes on.
-        let (outcomes, _) = self.settle_held_member_readiness(outcomes).await;
+        let held = std::mem::take(&mut self.startup_boot_attempts);
+        let (outcomes, _) = self.settle_held_readiness(held, outcomes, true).await;
         let mut settled = Vec::with_capacity(outcomes.len());
         for outcome in outcomes {
             if let Err(error) = &outcome.result {
@@ -102,9 +113,11 @@ impl MobActor {
     }
 
     /// Settle every member held Waking for this readiness pass from its
-    /// outcome: Live once its readiness succeeded (Live means ready), Broken
-    /// with the readiness failure otherwise (member-scoped; the pass goes
-    /// on). A held member the pass recorded Broken before its readiness (its
+    /// outcome: Live once its readiness succeeded (Live means ready), Dormant
+    /// again with any wake it owes retried when its step outlasted its bound
+    /// ([`Self::leave_held_member_wakeable`]), Broken with the readiness
+    /// failure otherwise (member-scoped; the pass goes on). A held member
+    /// the pass recorded Broken before its readiness (its
     /// runtime ended outside the mob) has its attempt closed with that
     /// failure. A held member the pass ran no readiness for (none runs while
     /// a lifecycle cleanup owns the mob, the pass was not dispatched, or the
@@ -113,13 +126,13 @@ impl MobActor {
     /// the start took over: it goes back to Dormant, and its recovery wakes
     /// it. Returns the outcomes left to apply (every other member's, and each
     /// held member's success) and the first held member's readiness failure,
-    /// which a caller may report.
+    /// which a caller may report; a step that outlasted its bound is none.
     pub(super) async fn settle_held_member_readiness(
         &mut self,
         outcomes: Vec<MemberReadinessOutcome>,
     ) -> (Vec<MemberReadinessOutcome>, Option<MobError>) {
         let held = std::mem::take(&mut self.startup_boot_attempts);
-        self.settle_held_readiness(held, outcomes).await
+        self.settle_held_readiness(held, outcomes, false).await
     }
 
     /// [`Self::settle_held_member_readiness`] for one held member alone: an
@@ -136,13 +149,19 @@ impl MobActor {
             .map(|attempt| (identity.clone(), attempt))
             .into_iter()
             .collect();
-        self.settle_held_readiness(held, outcomes).await
+        self.settle_held_readiness(held, outcomes, false).await
     }
 
+    /// `at_start` is the Running start's own readiness pass: there a held
+    /// member whose readiness failed because a host stopped its runtime
+    /// after the start restored it is taken over, as a member stopped before
+    /// its restore is, and left to the recovery the start dispatches right
+    /// after it. Any other pass has no such recovery to hand it to.
     async fn settle_held_readiness(
         &mut self,
         mut held: BTreeMap<AgentIdentity, u64>,
         outcomes: Vec<MemberReadinessOutcome>,
+        at_start: bool,
     ) -> (Vec<MemberReadinessOutcome>, Option<MobError>) {
         let mut rest = Vec::with_capacity(outcomes.len());
         let mut first_failure = None;
@@ -156,10 +175,22 @@ impl MobActor {
                         ..outcome
                     });
                 }
-                (Some(attempt), Err(error)) => {
-                    self.abandon_startup_boot_member(&outcome.entry, attempt, &error)
+                (Some(attempt), Err(error)) if readiness_step_outlasted_its_bound(&error) => {
+                    self.leave_held_member_wakeable(&outcome.entry, outcome.stage, attempt)
                         .await;
-                    first_failure.get_or_insert(error);
+                }
+                (Some(attempt), Err(error)) => {
+                    if at_start
+                        && self
+                            .take_over_boot_member_stopped_during_the_start(&outcome.entry)
+                            .await
+                    {
+                        self.return_taken_over_boot_member_to_dormant(&outcome.entry, attempt);
+                    } else {
+                        self.abandon_startup_boot_member(&outcome.entry, attempt, &error)
+                            .await;
+                        first_failure.get_or_insert(error);
+                    }
                 }
                 (None, result) => rest.push(MemberReadinessOutcome { result, ..outcome }),
             }
@@ -189,6 +220,55 @@ impl MobActor {
             }
         }
         (rest, first_failure)
+    }
+
+    /// A boot member whose readiness failed at the start: when a host
+    /// stopped its runtime after the start restored it, the start takes that
+    /// stopped registration over, as it takes over one stopped before the
+    /// restore, and records the member for the recovery dispatched right
+    /// after the start. `false` when there is nothing to take over; nothing
+    /// changed then, and the readiness failure stands.
+    async fn take_over_boot_member_stopped_during_the_start(
+        &mut self,
+        entry: &RosterEntry,
+    ) -> bool {
+        #[cfg(feature = "runtime-adapter")]
+        {
+            let Some(session_id) = entry.bridge_session_id().cloned() else {
+                return false;
+            };
+            let Some(io) = self.resume_operation_binding_io() else {
+                return false;
+            };
+            match Self::take_over_stopped_member_registration(
+                &io,
+                &entry.agent_identity,
+                &session_id,
+            )
+            .await
+            {
+                Ok(Some(recovery)) => {
+                    self.startup_member_recoveries
+                        .insert(entry.agent_identity.clone(), recovery);
+                    true
+                }
+                Ok(None) => false,
+                Err(error) => {
+                    tracing::warn!(
+                        mob_id = %self.definition.id,
+                        agent_identity = %entry.agent_identity,
+                        %error,
+                        "the start could not take over a boot member's registration after its readiness failed; the readiness failure stands"
+                    );
+                    false
+                }
+            }
+        }
+        #[cfg(not(feature = "runtime-adapter"))]
+        {
+            let _ = entry;
+            false
+        }
     }
 
     /// Whether this start took over `agent_identity`'s stopped runtime
@@ -247,23 +327,30 @@ impl MobActor {
     /// member's attempt closed meanwhile) is the machine's no-op.
     async fn settle_startup_boot_member_live(&mut self, entry: &RosterEntry, attempt: u64) {
         let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
-        match self.apply_dsl_signal_collect_transition(
-            mob_dsl::MobMachineSignal::ResolveMemberRevivalSucceeded {
-                agent_identity: identity.clone(),
-                attempt,
-            },
-            "startup_boot_member_ready",
-        ) {
-            Ok(transition)
-                if super::super::boot_plan::wake_feedback_applied(
+        let applied = self
+            .apply_dsl_signal_collect_transition(
+                mob_dsl::MobMachineSignal::ResolveMemberRevivalSucceeded {
+                    agent_identity: identity.clone(),
+                    attempt,
+                },
+                "startup_boot_member_ready",
+            )
+            .map(|transition| {
+                super::super::boot_plan::wake_feedback_applied(
                     transition.effects(),
                     &identity,
                     attempt,
-                ) =>
-            {
+                )
+            });
+        match applied {
+            Ok(true) => {
+                // A member an earlier readiness bound left Dormant with its
+                // session live, held again and ready now, serves on that
+                // session: its inproc route, closed then, is opened again.
+                self.reopen_member_peer_route(&entry.agent_identity).await;
                 self.report_startup_boot_member_built(entry);
             }
-            Ok(_) => {
+            Ok(false) => {
                 tracing::info!(
                     mob_id = %self.definition.id,
                     agent_identity = %entry.agent_identity,
@@ -315,6 +402,53 @@ impl MobActor {
         }
         #[cfg(not(feature = "runtime-adapter"))]
         let _ = entry;
+    }
+
+    /// A held member's readiness step outlasted its bound
+    /// ([`readiness_step_outlasted_its_bound`]), which is not the member's
+    /// failure. Its attempt ends retryable, as a wake that outlasts the wake
+    /// bound ends: MobMachine holds the member Dormant with whatever boot
+    /// work it owed still owed, and the retry of owed work is armed (a
+    /// member that owes none, one an explicit resume rebuilt while it was
+    /// live, waits for its next delivery). Nothing built for the member is
+    /// released: its session stays live with everything its registration
+    /// recovered, and the member's next wake binds that session and builds
+    /// nothing. A stale attempt (the member's attempt closed meanwhile) is
+    /// the machine's no-op.
+    async fn leave_held_member_wakeable(
+        &mut self,
+        entry: &RosterEntry,
+        stage: crate::runtime::state::LifecycleProgressStage,
+        attempt: u64,
+    ) {
+        let verdict = self
+            .resolve_member_wake_retryable(
+                &entry.agent_identity,
+                attempt,
+                mob_dsl::MemberWakeRetryableKind::WakeTimedOut,
+                crate::MemberWakeRefusal::WakeTimedOut,
+                "held_member_readiness_outlasted_its_bound",
+            )
+            .await;
+        if verdict != mob_dsl::MemberWakeFeedbackVerdict::Applied {
+            tracing::info!(
+                mob_id = %self.definition.id,
+                agent_identity = %entry.agent_identity,
+                attempt,
+                "a held member's attempt closed before its readiness bound settled it"
+            );
+            return;
+        }
+        tracing::warn!(
+            mob_id = %self.definition.id,
+            agent_identity = %entry.agent_identity,
+            stage = stage.as_str(),
+            attempt,
+            bound_ms = RESUME_MEMBER_READINESS_BOUND.as_millis() as u64,
+            "member readiness outlasted its bound; the member is not broken: it is dormant with its session kept, and its next wake binds that session"
+        );
+        #[cfg(test)]
+        record_readiness_bound_wakeable_for_test(&self.definition.id, &entry.agent_identity);
     }
 
     /// A boot member's readiness failed: its attempt is abandoned with the
@@ -445,14 +579,23 @@ impl MobActor {
     /// A Live member's readiness failed, observed by the readiness pass
     /// `pass` names (its diagnostic says where). A member whose comms runtime
     /// is gone is not materialized any more: the drift arm makes it Waking and
-    /// the wake path materializes it again. Any other failure records the
-    /// member Broken. Neither stops the mob.
+    /// the wake path materializes it again. A member whose readiness step
+    /// outlasted its bound ([`readiness_step_outlasted_its_bound`]) is woken
+    /// again through the same arm, on its live session. Any other failure
+    /// records the member Broken, and so does a step that outlasted its
+    /// bound when MobMachine authorizes no revival for it. None of them
+    /// stops the mob.
     async fn resolve_live_member_readiness_failure(
         &mut self,
         entry: &RosterEntry,
         error: &MobError,
         pass: &'static str,
     ) {
+        if readiness_step_outlasted_its_bound(error)
+            && self.wake_live_member_again_after_readiness_bound(entry, error, pass)
+        {
+            return;
+        }
         let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
         let lost_materialization = matches!(
             error,
@@ -470,54 +613,15 @@ impl MobActor {
             "member readiness failed; the outcome is the member's, the mob keeps running"
         );
         if lost_materialization {
-            let transition = match self.apply_dsl_signal_collect_transition(
-                mob_dsl::MobMachineSignal::ClassifyMemberLiveMaterialization {
-                    agent_identity: identity.clone(),
-                    observation:
-                        mob_dsl::MemberLiveMaterializationObservationKind::DurableSnapshotPresent,
-                    reason: format!("the member's comms runtime is missing {pass}: {error}"),
-                },
-                "startup_member_materialization_lost",
-            ) {
-                Ok(transition) => transition,
-                Err(classify_error) => {
-                    tracing::error!(
-                        mob_id = %self.definition.id,
-                        agent_identity = %entry.agent_identity,
-                        error = %classify_error,
-                        "MobMachine refused the startup drift observation of a member"
-                    );
-                    return;
-                }
-            };
             // The drift arm opens a wake attempt and hands nothing off
-            // itself: the member's materialization is queued here, as the
-            // wake path queues its own drift, so the member does not stay
-            // Waking under an attempt nothing realizes.
-            let authorized = transition.effects().iter().find_map(|effect| match effect {
-                mob_dsl::MobMachineEffect::MemberLiveMaterializationClassified {
-                    agent_identity,
-                    verdict: mob_dsl::MemberRevivalVerdictKind::ReviveAuthorized,
-                    attempt: Some(attempt),
-                    ..
-                } if agent_identity == &identity => Some(*attempt),
-                _ => None,
-            });
-            if let Some(attempt) = authorized
-                && !self
-                    .member_wakes
-                    .pending
-                    .iter()
-                    .any(|pending| pending.attempt == attempt)
-            {
-                self.member_wakes.pending.push_back(
-                    super::member_wake::PendingMemberMaterialization {
-                        identity: entry.agent_identity.clone(),
-                        cause: mob_dsl::MemberWakeCause::Boot,
-                        attempt,
-                    },
-                );
-            }
+            // itself: the member's materialization is queued, as the wake
+            // path queues its own drift, so the member does not stay Waking
+            // under an attempt nothing realizes.
+            let _ = self.wake_live_member_again(
+                entry,
+                format!("the member's comms runtime is missing {pass}: {error}"),
+                "startup_member_materialization_lost",
+            );
             return;
         }
         let reason = format!(
@@ -540,6 +644,98 @@ impl MobActor {
             return;
         }
         self.record_startup_member_broken(entry, reason).await;
+    }
+
+    /// A Live member's readiness step outlasted its bound
+    /// ([`readiness_step_outlasted_its_bound`]), observed where `pass` names:
+    /// the member is woken again through the drift arm, as a Live member
+    /// whose comms runtime is gone is. Its session is live, so the wake finds
+    /// it, binds it and builds nothing. `false` when MobMachine authorized no
+    /// revival: the caller records the failure as any other.
+    pub(super) fn wake_live_member_again_after_readiness_bound(
+        &mut self,
+        entry: &RosterEntry,
+        error: &MobError,
+        pass: &'static str,
+    ) -> bool {
+        let Some(attempt) = self.wake_live_member_again(
+            entry,
+            format!("the member's readiness outlasted its bound {pass}: {error}"),
+            "member_readiness_outlasted_its_bound",
+        ) else {
+            return false;
+        };
+        tracing::warn!(
+            mob_id = %self.definition.id,
+            agent_identity = %entry.agent_identity,
+            attempt,
+            pass,
+            bound_ms = RESUME_MEMBER_READINESS_BOUND.as_millis() as u64,
+            "member readiness outlasted its bound; the member is not broken: it is woken again on its live session"
+        );
+        #[cfg(test)]
+        record_readiness_bound_wakeable_for_test(&self.definition.id, &entry.agent_identity);
+        true
+    }
+
+    /// Ask MobMachine's drift arm to wake a Live member again, and queue the
+    /// materialization its verdict authorizes: the arm opens a wake attempt
+    /// and hands nothing off itself. `None` when the machine refused the
+    /// observation or authorized no revival.
+    fn wake_live_member_again(
+        &mut self,
+        entry: &RosterEntry,
+        reason: String,
+        context: &'static str,
+    ) -> Option<u64> {
+        let identity = mob_dsl::AgentIdentity::from_domain(&entry.agent_identity);
+        let transition = match self.apply_dsl_signal_collect_transition(
+            mob_dsl::MobMachineSignal::ClassifyMemberLiveMaterialization {
+                agent_identity: identity.clone(),
+                observation:
+                    mob_dsl::MemberLiveMaterializationObservationKind::DurableSnapshotPresent,
+                reason,
+            },
+            context,
+        ) {
+            Ok(transition) => transition,
+            Err(classify_error) => {
+                tracing::error!(
+                    mob_id = %self.definition.id,
+                    agent_identity = %entry.agent_identity,
+                    error = %classify_error,
+                    "MobMachine refused the startup drift observation of a member"
+                );
+                return None;
+            }
+        };
+        let attempt = transition
+            .effects()
+            .iter()
+            .find_map(|effect| match effect {
+                mob_dsl::MobMachineEffect::MemberLiveMaterializationClassified {
+                    agent_identity,
+                    verdict: mob_dsl::MemberRevivalVerdictKind::ReviveAuthorized,
+                    attempt: Some(attempt),
+                    ..
+                } if agent_identity == &identity => Some(*attempt),
+                _ => None,
+            })?;
+        if !self
+            .member_wakes
+            .pending
+            .iter()
+            .any(|pending| pending.attempt == attempt)
+        {
+            self.member_wakes
+                .pending
+                .push_back(super::member_wake::PendingMemberMaterialization {
+                    identity: entry.agent_identity.clone(),
+                    cause: mob_dsl::MemberWakeCause::Boot,
+                    attempt,
+                });
+        }
+        Some(attempt)
     }
 
     /// The handle diagnostic of a member the startup readiness recorded

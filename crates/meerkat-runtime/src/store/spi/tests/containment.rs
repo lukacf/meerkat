@@ -956,6 +956,42 @@ async fn a_quarantined_tool_grant_scope_refuses_its_load_and_is_left_out_of_ever
     );
 }
 
+/// An SPI writer's local locks cannot exclude another writer after lease
+/// takeover. Even a live lease and an empty grant list cannot prove absence
+/// through retirement. Normal grant issuance and admission remain available.
+#[tokio::test]
+async fn spi_refuses_retirement_even_with_a_live_writer_and_no_grants() {
+    use meerkat_core::mcp_attachment::McpAttachmentRefusal;
+    use meerkat_core::tool_grant::ToolGrantSubject;
+    use meerkat_core::types::SessionId;
+
+    let host = Arc::new(TestHost::new());
+    let (realm, store) = open(&host).await;
+    assert!(realm.lease_is_live());
+    let subject = ToolGrantSubject::session(SessionId::new());
+    let key = subject.key();
+    assert!(matches!(
+        store.fence_tool_grants(&[key.as_str().to_owned()]).await,
+        Err(RuntimeStoreError::Unsupported(method)) if method == "fence_tool_grants"
+    ));
+    let service = crate::tool_grant::ToolGrantService::new(Arc::new(store));
+    let subjects = [key];
+    assert!(matches!(
+        service
+            .hold_ungranted_mcp_server(&subjects, "tools", &Default::default())
+            .await,
+        Err(McpAttachmentRefusal::Unavailable)
+    ));
+    service
+        .grant(grant_of(&subject, "lookup"))
+        .await
+        .expect("ordinary grant");
+    service
+        .admit_call(&subjects, call_of("lookup"))
+        .await
+        .expect("ordinary call");
+}
+
 /// A grant of the session's `tool`, for an hour.
 fn grant_of(
     subject: &meerkat_core::tool_grant::ToolGrantSubject,
@@ -1156,10 +1192,11 @@ async fn a_poisoned_scope_listed_conflicted_at_a_reacquire_loses_the_realm() {
 }
 
 // A quarantined scope's refusal reads as a quarantine: it names the conflict
-// and the repair, and never tells the caller that a reopen alone lifts it
-// (a reopen without the repair quarantines the scope again). A poisoned
-// scope's refusal still reads as one a reopen lifts, word for word as
-// before. A refusal naming both says what lifts each.
+// and the repair, and never tells the caller that a recovery or a reopen
+// alone lifts it (a reopen without the repair quarantines the scope again).
+// A poisoned scope's refusal names both things that lift it: the scope's
+// recovery and the reopen. A refusal naming both scopes says what lifts
+// each.
 #[test]
 fn a_quarantined_scope_refusal_reads_as_a_quarantine_not_a_poison() {
     let cause = "rt:rx~w.1 is conflicted in the store at version 2 (the store names no commit \
@@ -1176,8 +1213,9 @@ fn a_quarantined_scope_refusal_reads_as_a_quarantine_not_a_poison() {
     );
     assert!(
         !text.contains("poisoned")
+            && !text.contains("recovered")
             && !text.contains("refused until the host store realm is reopened"),
-        "a quarantine is not a poison a reopen lifts: {text}"
+        "a quarantine is not a poison a recovery or a reopen lifts: {text}"
     );
 
     let poisoned = SpiError::ScopePoisoned {
@@ -1187,8 +1225,8 @@ fn a_quarantined_scope_refusal_reads_as_a_quarantine_not_a_poison() {
     .into_read();
     assert_eq!(
         poisoned.to_string(),
-        "Store refused until the host store realm is reopened: host store scope rt:y is \
-         poisoned: batch refused"
+        "Store refused until the scope is recovered or the host store realm is reopened: host \
+         store scope rt:y is poisoned: batch refused"
     );
 
     let both = SpiError::ScopesQuarantined {
@@ -1207,6 +1245,7 @@ fn a_quarantined_scope_refusal_reads_as_a_quarantine_not_a_poison() {
     assert!(
         text.contains(&format!("rt:x is quarantined: {cause}"))
             && text.contains("rt:y is poisoned: batch refused")
+            && !text.contains("refused until the scope is recovered")
             && !text.contains("refused until the host store realm is reopened"),
         "{text}"
     );

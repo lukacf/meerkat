@@ -25,13 +25,12 @@ mkdir -p "$FRESH_DIR"
 
 echo "Re-emitting schemas to temp directory..."
 
-# Seed the temp artifacts dir with the committed files so the emitter overwrites
-# them in place (matching its real-run behavior) without touching the workspace.
-cp "$COMMITTED"/*.json "$FRESH_DIR"/ 2>/dev/null || true
-
 # `--manifest-path` keeps the build pointed at the real workspace and the
 # argument after `--` binds the emitter's output location explicitly.
 "$CARGO" run -p meerkat-contracts --features schema --bin emit-schemas \
+    --manifest-path "$ROOT/Cargo.toml" -- "$FRESH_DIR" 2>&1 | tail -1
+
+"$CARGO" run -p meerkat-files --example emit-file-schemas \
     --manifest-path "$ROOT/Cargo.toml" -- "$FRESH_DIR" 2>&1 | tail -1
 
 # Compare committed (workspace) vs freshly emitted (temp dir). The workspace
@@ -39,6 +38,14 @@ cp "$COMMITTED"/*.json "$FRESH_DIR"/ 2>/dev/null || true
 FAIL=0
 echo ""
 echo "Comparing committed schemas against freshly emitted:"
+
+for fresh in "$FRESH_DIR"/*.json; do
+    fname=$(basename "$fresh")
+    if [ ! -f "$COMMITTED/$fname" ]; then
+        red "  MISSING: $fname (emitted but not committed)"
+        FAIL=1
+    fi
+done
 
 for f in "$COMMITTED"/*.json; do
     fname=$(basename "$f")
@@ -70,8 +77,7 @@ if [ $FAIL -ne 0 ]; then
         red "Fresh schemas preserved at: $MEERKAT_SCHEMA_DIAGNOSTIC_DIR"
     fi
     red "Schema freshness check FAILED"
-    red "Run: ./scripts/repo-cargo run -p meerkat-contracts --features schema --bin emit-schemas"
-    red "Then: python3 tools/sdk-codegen/generate.py"
+    red "Run: make regen-schemas"
     red "Then commit the updated artifacts."
     exit 1
 else

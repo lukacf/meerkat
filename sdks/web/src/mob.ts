@@ -1,5 +1,10 @@
 import { EventSubscription } from './events.js';
-import { MeerkatError, parseRunStopReceipt, serializePromptContentInput } from './session.js';
+import {
+  MeerkatError,
+  parseRunStopReceipt,
+  refusedEventError,
+  serializePromptContentInput,
+} from './session.js';
 import { parseMobDestroyReport } from './mob-destroy-report.js';
 import { parseMemberInbox } from './member-inbox.js';
 import type { MobMemberInboxResult } from './generated/mob.js';
@@ -127,6 +132,7 @@ function spawnSpecPayload(spec: SpawnSpec): Record<string, unknown> {
     context: spec.context,
     additional_instructions: spec.additional_instructions,
     model_override: spec.model_override,
+    kickoff_notices: spec.kickoff_notices,
   };
 }
 
@@ -662,10 +668,11 @@ function parseEventPayload(raw: unknown, context: string): EventEnvelope['payloa
   // against the generated `AgentEvent` inventory via `isKnownEvent` instead
   // of blindly casting an arbitrary record. An unknown discriminant is a
   // malformed/forward-incompatible wire shape — mirroring session.ts and the
-  // TS SDK's parseCoreEvent policy.
+  // TS SDK's parseCoreEvent policy, with the same code for a type outside
+  // the inventory (`UNKNOWN_EVENT_TYPE`).
   const event = foldUnknownSkillResolutionReason(payload as { type: string });
   if (!isKnownEvent(event)) {
-    throw new Error(`${context}: unknown event type "${type}"`);
+    throw refusedEventError(type, `${context}: unknown event type "${type}"`);
   }
   return event as EventEnvelope['payload'];
 }

@@ -1,5 +1,5 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { buildConversationMarkdownBlocks, conversationRichBlockCopyText, conversationEntryText } from "@console-core";
@@ -45,6 +45,25 @@ describe("Markdown document renderer", () => {
       expect(container.querySelector(fixture.selector)).not.toBeNull();
     });
   }
+
+  it("copies only the code, preserving its whitespace without adding controls to the quoted text", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    try {
+      const code = "  list()  \n  print('hello')\n";
+      const { container, rerender } = render(<ConversationMarkdown block={doc("```py\n" + code + "\n```")} />);
+      expect(container.querySelector("[data-language]")).toHaveAttribute("data-language", "py");
+      expect(container.textContent).toBe(code + "\n");
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Copy code" })));
+      expect(writeText).toHaveBeenLastCalledWith(code);
+      const json = '{ "items": [1, 2] }\n';
+      rerender(<ConversationMarkdown block={doc(json)} />);
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Copy code" })));
+      expect(writeText).toHaveBeenLastCalledWith(json);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("keeps root, descendants and visible selection on completion of unchanged source", () => {
     const source = "Selected **text** stays\n\n[link](https://example.test)";

@@ -37,7 +37,7 @@ impl MeerkatMachine {
             std::sync::Mutex<crate::meerkat_machine::dsl::MeerkatMachineAuthority>,
         >,
         attachment_id: Option<crate::meerkat_machine::RuntimeLoopAttachmentId>,
-        provisional_claim_id: Option<uuid::Uuid>,
+        provisional_claim_id: Option<crate::ActorClaimId>,
         interrupt_handle: &Arc<dyn CoreExecutorInterruptHandle>,
         result_tx: &crate::tokio::sync::watch::Sender<Option<Result<bool, RuntimeDriverError>>>,
         expected_member: Option<

@@ -344,6 +344,35 @@ describe("clusters layout", () => {
     }
   });
 
+  it("lays out dense clusters without measuring every invisible member label", () => {
+    const nodes: VizNode[] = Array.from({ length: 520 }, (_, i) => ({
+      id: "n" + i, label: "Regional QA reviewer " + i, lane: "Team " + i % 20, kind: "agent",
+    }));
+    const layout = computeGraphLayout({
+      layout: "force", nodes, edges: [], ...options,
+      measure: () => { throw new Error("Measured an invisible label"); },
+    });
+    expect(layout.kind).toBe("clusters");
+    expect(layout.nodes.size).toBe(520);
+  });
+
+  it("keeps dense links in bounds and separates colliding group ids", () => {
+    const ids = ["a:b", "c", "a", "b:c", ...Array.from({ length: 96 }, (_, i) => "g" + i)];
+    const nodes = ids.map((lane, i) => mark("n" + i, { lane }));
+    const edges: LayoutEdge[] = nodes.flatMap((node, i) => nodes.slice(i + 1, i + 17).map(peer => ({
+      id: node.id + "-" + peer.id, from: node.id, to: peer.id, relation: "wired" as const,
+    })));
+    const input = { ...options, width: 970, height: 420 };
+    const layout = layoutClusters(nodes, edges, [], input);
+    expect(layout.bounds).toEqual(layoutClusters(nodes, [], [], input).bounds);
+    expect(layout.bundles).toHaveLength(edges.length);
+    expect(new Set(layout.bundles.map(b => b.id)).size).toBe(edges.length);
+    const { x, y, w, h } = layout.bounds;
+    // A quadratic stays in the convex hull of its three control points.
+    expect(layout.bundles.every(({ route: r }) => [r.x0, r.cx, r.x1].every(p => x <= p && p <= x + w)
+      && [r.y0, r.cy, r.y1].every(p => y <= p && p <= y + h))).toBe(true);
+  });
+
   it("packs 300 nodes in 8 groups without overlap between clusters", () => {
     const nodes = Array.from({ length: 300 }, (_, i) => mark(`n${i}`, { lane: `g${i % 8}`, kind: i % 5 === 0 ? "helper" : "agent" }));
     const layout = layoutClusters(nodes, [], Array.from({ length: 8 }, (_, i) => ({ id: `g${i}`, label: `Group ${i}` })), { ...options, width: 1100 });

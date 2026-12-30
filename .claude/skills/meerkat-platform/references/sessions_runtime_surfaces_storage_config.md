@@ -130,7 +130,19 @@ Contract, obligations and conformance: `docs/reference/host-store-spi.mdx`.
   error, never truncated or partly committed. An unknown commit outcome is
   settled before the
   scope's next version. A refused batch, or one still unknown after the retry
-  budget, poisons the scopes it touched until the realm is reopened.
+  budget, poisons the scopes it touched: they refuse, typed, until they are
+  recovered or the realm is reopened.
+- Recovery without a reopen: a poisoned session scope is served again in the
+  same process, at the next call through the store that needs it, once the
+  writer has stopped and re-acquired the fence since the poison (the store
+  then refuses the batch in doubt, obligation 5). Handles taken before are
+  refused from then on. Not recovered: a scope poisoned under a writer that
+  never stopped, a quarantined scope, and a scope that is not a session's
+  (a mob's, a document's, a continuation key's binding). A session-owned
+  session whose registration degraded while its scope was refused still
+  needs a fresh process: the JSON-RPC server refuses its next turn in the
+  same process and the facade refuses to materialize it (the REST and MCP
+  servers build a session on the same path).
 - The runtime store is WholeBlob, with the cost above; the run's next round
   commit after a compaction re-bases the run rather than stopping its
   commits. An interactive OAuth login in

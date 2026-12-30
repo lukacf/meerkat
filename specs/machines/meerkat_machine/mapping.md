@@ -13,8 +13,13 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `meerkat_public_surface` (machine `MeerkatMachine`): `crates/meerkat/src/meerkat_machine.rs` — MeerkatMachine snapshot/diagnostic facade
 - `meerkat_untold_end_snapshot_retention` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` — the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration
 - `recovery_discarded_cursor_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/driver/ephemeral.rs` — the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)
+- `meerkat_operation_left_at_owner_reload_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the record, on the operations registry of a registration its session's reload replaces, of each operation that has not ended there and that the registry of the registration in its place does not hold, taken where the reload's worker publishes that registration (RuntimeOpsLifecycleRegistry::record_operations_left_at_owner_reload)
+- `meerkat_turn_compaction_grant` (machine `MeerkatMachine`): `crates/meerkat-core/src/agent/compaction_check.rs` — Handoff::issued accepts the check emitted for this run. Handoff::take_for moves it once into the request that supplies the measurements.
+- `meerkat_build_release_ingress` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/dispatch_ingress.rs` — SessionMutationGate::build_release_requires_replay applies ClassifyBuildReleaseIngress before admission with or without wake on the registration awaiting release. For fresh work both drivers must prove a prior admission under the input's key.
+- `meerkat_turn_boundary_cancellation` (machine `MeerkatMachine`): `crates/meerkat-core/src/agent/state.rs` — observe_cancel_after_boundary_request delivers queued commands. complete_terminal_boundary takes the hook plan from the machine and consumes BoundaryComplete's final effects before publishing success.
 - `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
 - `meerkat_live_context_append_ambiguous_after_close` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the resolution of a context append whose delivery was ambiguous on a Live channel whose close custody is already revoked: resolve_live_context_append fires ResolveLiveContextAppend with the Ambiguous observation through the generated authority, and the machine spends the append without advancing the cursor, retrying it or authorizing a replacement channel
+- `meerkat_live_turn_start_over_a_held_turn` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the start of a user turn on a Live channel that still records an earlier turn as open: observe_live_provider_turn_started fires ObserveLiveProviderTurnStarted through the generated authority, the machine abandons the held turn's interaction and records the new turn in one transition, and the authority the call returns reads that transition's LiveHeldProviderTurnAbandoned effect
 
 ### Scenarios
 - `bind-run-boundary-terminal` — runtime binds, runs work, applies a boundary, and reports a terminal outcome
@@ -26,7 +31,8 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `ops_completion_and_waiters` — abort, wait, abort all, peer ready operation, request cancellation at boundary, completion produced/resolved, wait all satisfied, collect completed result, recover op record, classify operation terminality, classify recovered operation record, recover ops completion cursor, recover/advance completion consumer cursors, evict completed op, collect completed op, submit op event, resolve op lifecycle transition rejected feedback, notify op watcher, reject surface call, retain discard or evict completed terminal records
 - `realtime_connection_projection` — MCP server connection outcomes and reload, session context advancement, and interaction stream reservation, attachment, completion, expiry, and early closure in the Attached runtime phase
 - `product_turn_streaming` — runtime Reset from Initializing, Idle, Attached, or Retired returns to Idle and emits the Reset runtime notice
-- `recycle_and_compaction` — recycle from idle or retired, initiate recycle, check compaction, and re-enter ready runtime ownership without preserving stale completed records
+- `compaction_at_model_request` — enter a model call from the primitive, recovery, tool resolution, boundary continuation, extraction or extraction retry. Each issues one check for its run. A cancelled boundary issues none.
+- `retire_and_recycle` — retire a runtime, finish any bound run and recycle from idle, attached or retired without preserving stale completed records
 - `model_routing_and_image_operation` — set model routing baseline, request finite switch turn, request until changed switch turn, admit model routing assistant turn, begin image operation, activate image operation override, complete image operation, restore image operation override, project model routing status changed, switch turn denied, switch turn persistent reconfigure requested, switch turn finite override activated/restored, image operation phase changed/denied, and model routing approval terminalized
 - `live_topology_and_supervision` — supervisor trust-edge publication and revocation through PublishSupervisorTrustEdge and RevokeSupervisorTrustEdge
 
@@ -1975,6 +1981,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `Destroy`
   - anchors: `meerkat_machine`
   - scenarios: `retire-reset-destroy`, `session_registration_and_binding`
+- `DestroyUnbound`
+  - anchors: `meerkat_machine`
+  - scenarios: `retire-reset-destroy`, `session_registration_and_binding`
 - `RecoverInitializing`
   - anchors: `meerkat_machine`
   - scenarios: `session_registration_and_binding`
@@ -2626,6 +2635,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `AuthorizeStoredInputStateSeedIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `ClassifyBuildReleaseIngressIdle`
+  - anchors: `meerkat_build_release_ingress`
+  - scenarios: (unclaimed)
 - `ClassifyRuntimeLifecycleInitializingIdle`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -3230,8 +3242,8 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `PrimitiveAppliedConversation`
-  - anchors: `meerkat_machine`
-  - scenarios: `input_admission_and_queueing`
+  - anchors: `meerkat_machine`, `meerkat_turn_compaction_grant`
+  - scenarios: `input_admission_and_queueing`, `compaction_at_model_request`
 - `PrimitiveAppliedImmediateCompleted`
   - anchors: `meerkat_machine`
   - scenarios: (unclaimed)
@@ -3254,8 +3266,8 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `meerkat_machine`
   - scenarios: (unclaimed)
 - `ToolCallsResolvedToCalling`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
+  - anchors: `meerkat_turn_compaction_grant`
+  - scenarios: `compaction_at_model_request`
 - `ToolCallsResolvedToBoundary`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -3263,8 +3275,8 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `BoundaryContinueToCalling`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
+  - anchors: `meerkat_turn_compaction_grant`
+  - scenarios: `compaction_at_model_request`
 - `BoundaryContinueToCancelled`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -3278,14 +3290,14 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `meerkat_machine`
   - scenarios: `input_admission_and_queueing`
 - `ExtractionStart`
-  - anchors: `meerkat_machine`
-  - scenarios: (unclaimed)
+  - anchors: `meerkat_machine`, `meerkat_turn_compaction_grant`
+  - scenarios: `compaction_at_model_request`
 - `ExtractionValidationPassed`
   - anchors: `meerkat_machine`
   - scenarios: `input_admission_and_queueing`
 - `ExtractionValidationFailedRetry`
-  - anchors: `meerkat_machine`
-  - scenarios: (unclaimed)
+  - anchors: `meerkat_machine`, `meerkat_turn_compaction_grant`
+  - scenarios: `compaction_at_model_request`
 - `ExtractionValidationFailedExhausted`
   - anchors: `meerkat_machine`
   - scenarios: (unclaimed)
@@ -3299,8 +3311,8 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: `meerkat_machine`
   - scenarios: `input_admission_and_queueing`
 - `RetryRequested`
-  - anchors: `meerkat_machine`
-  - scenarios: (unclaimed)
+  - anchors: `meerkat_machine`, `meerkat_turn_compaction_grant`
+  - scenarios: `compaction_at_model_request`
 - `CancelNow`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -3327,7 +3339,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `RunCompleted`
   - anchors: `meerkat_machine`
-  - scenarios: `recycle_and_compaction`
+  - scenarios: `retire_and_recycle`
 - `CloseStandaloneTurn`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -5172,6 +5184,15 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `ObserveLiveProviderTurnStartedRunning`
   - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `ObserveLiveProviderTurnStartedOverHeldTurnIdle`
+  - anchors: `meerkat_live_turn_start_over_a_held_turn`
+  - scenarios: (unclaimed)
+- `ObserveLiveProviderTurnStartedOverHeldTurnAttached`
+  - anchors: `meerkat_live_turn_start_over_a_held_turn`
+  - scenarios: (unclaimed)
+- `ObserveLiveProviderTurnStartedOverHeldTurnRunning`
+  - anchors: `meerkat_live_turn_start_over_a_held_turn`
   - scenarios: (unclaimed)
 - `ObserveLiveAssistantTurnStartedIdle`
   - anchors: (unclaimed)
@@ -9838,6 +9859,48 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `RecordRecoveryDiscardedCursorInputAttached`
   - anchors: `recovery_discarded_cursor_record`
   - scenarios: (unclaimed)
+- `RecordOperationLeftAtOwnerReloadIdle`
+  - anchors: `meerkat_operation_left_at_owner_reload_record`
+  - scenarios: (unclaimed)
+- `RecordOperationLeftAtOwnerReloadAttached`
+  - anchors: `meerkat_operation_left_at_owner_reload_record`
+  - scenarios: (unclaimed)
+- `RecordOperationLeftAtOwnerReloadRunning`
+  - anchors: `meerkat_operation_left_at_owner_reload_record`
+  - scenarios: (unclaimed)
+- `RecordOperationLeftAtOwnerReloadRetired`
+  - anchors: `meerkat_operation_left_at_owner_reload_record`
+  - scenarios: (unclaimed)
+- `RecordOperationLeftAtOwnerReloadStopped`
+  - anchors: `meerkat_operation_left_at_owner_reload_record`
+  - scenarios: (unclaimed)
+- `ObserveBoundaryCancellation`
+  - anchors: `meerkat_turn_boundary_cancellation`
+  - scenarios: (unclaimed)
+- `ObserveBoundaryCancellationInertInitializing`
+  - anchors: `meerkat_turn_boundary_cancellation`
+  - scenarios: (unclaimed)
+- `ObserveBoundaryCancellationInertIdle`
+  - anchors: `meerkat_turn_boundary_cancellation`
+  - scenarios: (unclaimed)
+- `ObserveBoundaryCancellationInertAttached`
+  - anchors: `meerkat_turn_boundary_cancellation`
+  - scenarios: (unclaimed)
+- `ObserveBoundaryCancellationInertRetired`
+  - anchors: `meerkat_turn_boundary_cancellation`
+  - scenarios: (unclaimed)
+- `ObserveBoundaryCancellationInertStopped`
+  - anchors: `meerkat_turn_boundary_cancellation`
+  - scenarios: (unclaimed)
+- `ObserveBoundaryCancellationInertDestroyed`
+  - anchors: `meerkat_turn_boundary_cancellation`
+  - scenarios: (unclaimed)
+- `PlanBoundaryCompletion`
+  - anchors: `meerkat_turn_boundary_cancellation`
+  - scenarios: (unclaimed)
+- `EnterExtractionCancelled`
+  - anchors: `meerkat_turn_boundary_cancellation`
+  - scenarios: (unclaimed)
 
 ### Effects
 - `RuntimeBound`
@@ -9845,7 +9908,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: `bind-run-boundary-terminal`, `session_registration_and_binding`
 - `RuntimeRetired`
   - anchors: `meerkat_machine`
-  - scenarios: `session_registration_and_binding`, `recycle_and_compaction`
+  - scenarios: `session_registration_and_binding`, `retire_and_recycle`
 - `RuntimeDestroyed`
   - anchors: `meerkat_machine`
   - scenarios: `session_registration_and_binding`
@@ -9880,8 +9943,8 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `TurnCheckCompaction`
-  - anchors: (unclaimed)
-  - scenarios: (unclaimed)
+  - anchors: `meerkat_turn_compaction_grant`
+  - scenarios: `compaction_at_model_request`
 - `RequestCancellationAtBoundary`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -9971,7 +10034,7 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - scenarios: (unclaimed)
 - `InitiateRecycle`
   - anchors: (unclaimed)
-  - scenarios: `recycle_and_compaction`
+  - scenarios: `retire_and_recycle`
 - `IngressAccepted`
   - anchors: `meerkat_machine`
   - scenarios: `input_admission_and_queueing`
@@ -10053,9 +10116,6 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `SilentIntentApplied`
   - anchors: `meerkat_machine`
   - scenarios: (unclaimed)
-- `CheckCompaction`
-  - anchors: (unclaimed)
-  - scenarios: `recycle_and_compaction`
 - `RecordTerminalOutcome`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -10680,6 +10740,18 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `CompletionNoticeOwedClassified`
   - anchors: `meerkat_untold_end_snapshot_retention`
   - scenarios: (unclaimed)
+- `LiveHeldProviderTurnAbandoned`
+  - anchors: `meerkat_live_turn_start_over_a_held_turn`
+  - scenarios: (unclaimed)
+- `TurnBoundaryCompletionPlanned`
+  - anchors: `meerkat_turn_boundary_cancellation`
+  - scenarios: (unclaimed)
+- `TurnExtractionEntered`
+  - anchors: `meerkat_turn_boundary_cancellation`
+  - scenarios: (unclaimed)
+- `BuildReleaseIngressClassified`
+  - anchors: `meerkat_build_release_ingress`
+  - scenarios: (unclaimed)
 
 ### Invariants
 - `live_delegation_steer_records_are_authorized_and_single`
@@ -10754,6 +10826,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
 - `live_channel_state_requires_registered_session`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
+- `live_closed_channels_are_revoked_and_unbound`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
 - `live_close_settlement_deferral_is_for_closed_channels`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
@@ -10821,6 +10896,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `runtime_binding_identity_is_typed`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `finite_pending_switch_excludes_active_turn`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `running_has_current_run`
@@ -10917,6 +10995,9 @@ This section is generated from the Rust machine catalog. Do not edit it by hand.
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `supervisor_rotation_terminal_receipts_closed_shape`
+  - anchors: (unclaimed)
+  - scenarios: (unclaimed)
+- `supervisor_rotation_pending_excludes_terminal_receipt`
   - anchors: (unclaimed)
   - scenarios: (unclaimed)
 - `supervisor_rotation_phase_shape`

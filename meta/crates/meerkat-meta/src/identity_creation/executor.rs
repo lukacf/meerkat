@@ -1086,6 +1086,30 @@ pub(super) fn gate_for_created<'a>(
     widest
 }
 
+/// A trusted Console selection for one request only. The writer and the
+/// original never enter the serialized request, approval or public outcome.
+#[async_trait]
+pub(super) trait InstructionCapture: Send + Sync {
+    fn admits(
+        &self,
+        mob: &MobHandle,
+        requester: &ChangeRequester,
+        call: &super::IdentityChangeCall,
+    ) -> bool;
+
+    async fn reserve(&self, update: &StoreOwnedIdentityUpdate) -> bool;
+
+    async fn refused(&self);
+
+    async fn committed(&self, receipt: &IdentityChangeReceipt) -> bool;
+}
+
+pub(super) fn capture_unavailable() -> IdentityRefusal {
+    IdentityRefusal::new(IdentityRefusalKind::ValidationRefused {
+        reason: "The original message cannot be verified for this instruction edit.".to_owned(),
+    })
+}
+
 /// The executor over Core's change path: each change is one call of the
 /// mob's handle (`create_store_owned_identities`,
 /// `update_store_owned_identity`, `archive_identity`, `unarchive_identity`,
@@ -1093,6 +1117,7 @@ pub(super) fn gate_for_created<'a>(
 /// their seats and the receipt in one store transaction.
 #[derive(Clone, Default)]
 pub struct CoreChangeExecutor {
+    pub(super) capture: Option<Arc<dyn InstructionCapture>>,
     instructions: Option<Arc<dyn InstructionStep>>,
     specs: Option<Arc<dyn AgentSpecs>>,
     owned_mobs: Option<Arc<dyn OwnedMobs>>,
@@ -1421,7 +1446,15 @@ async fn commit_update(
         {
             return refused(move_into_prepared_profile());
         }
+        // A choice was authorized for the original profile alone. A role
+        // migration takes the new profile's model, never the old choice.
+        if profile.to != current.profile {
+            spec.clear_model_override();
+        }
         spec.profile = profile.to.clone();
+    }
+    if let Some(change) = &update.model {
+        spec = change.apply(spec);
     }
     if let Some(addressability) = update.addressability {
         spec.addressability = match addressability {
@@ -1431,6 +1464,11 @@ async fn commit_update(
     }
     if let Some(runtime_mode) = update.runtime_mode_override {
         spec.runtime_mode_override = Some(runtime_mode);
+    }
+    if update.clear_presentation_group {
+        spec.presentation_group = None;
+    } else if let Some(group) = &update.presentation_group {
+        spec.presentation_group = Some(group.clone());
     }
     if let Some(display_name) = &update.display_name {
         spec.display_name = Some(display_name.as_str().to_owned());
@@ -1514,6 +1552,9 @@ async fn commit_update(
         Some(&current.tool_overrides),
         &spec.tool_overrides,
     );
+    let build_changed = current.profile == spec.profile
+        && (current.model_override() != spec.model_override()
+            || current.tool_overrides != spec.tool_overrides);
     let mut change = StoreOwnedIdentityUpdate::new(
         operation,
         requester,
@@ -1523,21 +1564,51 @@ async fn commit_update(
     change.peers_add = peers_add;
     change.peers_remove = peers_remove;
     change.tool_choice_gate = tool_choice_gate;
-    let mut committed = match commit
+    // Require a durable reservation for this exact native write. It adds
+    // no authority: the same requester and consent still go to Core.
+    if let Some(capture) = executor.capture.as_deref()
+        && !capture.reserve(&change).await
+    {
+        // A post-reservation check may have failed before submission.
+        capture.refused().await;
+        return refused(capture_unavailable());
+    }
+    let (mut committed, capture_receipt) = match commit
         .mob
         .update_store_owned_identity(change, commit.consent)
         .await
     {
-        Ok(updated) => core_commit::committed(commit, &updated.change)?,
+        Ok(updated) => {
+            let mut answer = core_commit::committed(commit, &updated.change)?;
+            if build_changed && !answer.replayed {
+                answer
+                    .outcome
+                    .record_build_release(&update.identity, updated.applied.as_ref());
+            }
+            // Neither a replay nor a receipt recovered below can
+            // establish which request won the commit.
+            let fresh = match (executor.capture.as_deref(), updated.change) {
+                (Some(capture), IdentityChangeOutcome::Committed { receipt }) => {
+                    Some((capture, Box::new(receipt)))
+                }
+                _ => None,
+            };
+            (answer, fresh)
+        }
         // Core's receipt is read first: an update Core committed although
         // its call erred is answered as committed, and it has changed the
         // agent's instructions all the same, so the step runs for it too.
         Err(error) => {
             let answered = executor.after_core_error(commit, error).await?;
             if answered.outcome.refusal().is_some() {
+                // Release this request's private copy only on a definite
+                // refusal. A lost reply or a recovered commit is not one.
+                if let Some(capture) = executor.capture.as_deref() {
+                    capture.refused().await;
+                }
                 return Ok(answered);
             }
-            answered
+            (answered, None)
         }
     };
     // An update that names no instructions says nothing of them, and
@@ -1556,6 +1627,14 @@ async fn commit_update(
         committed.outcome = committed
             .outcome
             .with_instruction_outcome(&update.identity, instructions);
+    }
+    // A private read may complete the link after application. Keep the
+    // archive await after the normal instruction step so an interruption
+    // cannot prevent delivery. Losing this evidence cannot undo the edit.
+    if let Some((capture, receipt)) = capture_receipt
+        && !capture.committed(&receipt).await
+    {
+        tracing::warn!("The instruction was saved without a verifiable source");
     }
     Ok(committed)
 }

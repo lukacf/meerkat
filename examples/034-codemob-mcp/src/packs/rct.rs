@@ -53,21 +53,21 @@ impl Pack for RctPack {
                 "orchestrator",
                 "rct-orchestrator-skill",
                 "RCT pipeline orchestrator",
-                "claude-opus-5-5",
+                "claude-opus-5-6",
                 tools_with_shell.clone(),
             ),
             (
                 "implementer",
                 "rct-implementer-skill",
                 "Implementation agent",
-                "gpt-6.2-astra",
+                "gpt-6.3-astra",
                 tools_with_shell.clone(),
             ),
             (
                 "rct_guardian",
                 "rct-guardian-skill",
                 "RCT Guardian reviewer",
-                "gemini-4-argon",
+                "gemini-4-carbon",
                 tools_with_shell.clone(),
             ),
             (
@@ -88,7 +88,7 @@ impl Pack for RctPack {
                 "aggregator",
                 "rct-aggregator-skill",
                 "Gate verdict aggregator",
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 tools_comms_only,
             ),
         ];

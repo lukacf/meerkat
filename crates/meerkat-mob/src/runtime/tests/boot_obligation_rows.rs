@@ -693,6 +693,89 @@ async fn owed_work_whose_host_asks_to_retry_its_build_arms_no_owed_retry() {
     );
 }
 
+/// A member that still owes work across a restart, whose stored session is
+/// written after each of the next six resume verdicts (a store-only write,
+/// as the record of an operator instruction is), is not broken by it. Six
+/// are more than one restore takes: the start's wake ends for a retry with
+/// the member Dormant and its boot obligation owed, the owed retry wakes it
+/// again, and the seventh verdict, the first the session rests under, is
+/// provisioned: the woken runtime delivers the completion as a turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owed_work_whose_session_is_written_during_its_resume_runs_after_the_retry() {
+    let mob = CrashedStoreMob::new("boot-rows-session-written-during-resume", 2).await;
+    let (owed_member, owed) = mob.sessions[1].clone();
+    mob.store
+        .persist_ops_lifecycle(
+            &LogicalRuntimeId::for_session(&owed),
+            &undelivered_completion(&owed),
+        )
+        .await
+        .expect("the completion is durable");
+    mob.service.write_after_next_resume_verdicts_of(&owed, 6);
+    // A host that prepares every build: only the wake retry backoff is set.
+    let preparer = Arc::new(RetriesFirstPreparations {
+        refusals: 0,
+        asked: AtomicUsize::new(0),
+    });
+
+    let handle = mob
+        .resume_with_preparer(preparer, Duration::from_millis(50))
+        .await;
+    assert_eq!(
+        handle.status().await.expect("the mob's phase"),
+        MobState::Running
+    );
+
+    let delivered = tokio::time::timeout(ROW_STEP, async {
+        loop {
+            if mob.service.has_started_turn_for(&owed).await {
+                return true;
+            }
+            let status = handle
+                .member_status(&owed_member)
+                .await
+                .expect("the member's status");
+            if status.status == crate::runtime::handle::MobMemberStatus::Broken {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the owed completion is delivered, or its member reads broken");
+    let status = handle
+        .member_status(&owed_member)
+        .await
+        .expect("the member's status");
+    assert!(
+        delivered,
+        "a session written while its member is resumed never breaks the member: {status:?}"
+    );
+    assert!(
+        status.error.is_none(),
+        "the member carries no restore failure: {status:?}"
+    );
+    assert_eq!(
+        mob.service.resume_prepare_calls.load(Ordering::Relaxed),
+        7,
+        "each write cost one verdict, and the seventh was provisioned"
+    );
+    let owed_key = dsl::AgentIdentity::from_domain(&owed_member);
+    let mut published = handle.machine_state_watch_rx.clone();
+    let _ = tokio::time::timeout(
+        ROW_STEP,
+        published.wait_for(|state| {
+            state.member_materialization.get(&owed_key)
+                == Some(&dsl::MemberMaterializationPhase::Live)
+        }),
+    )
+    .await;
+    assert_eq!(
+        phase_of(&handle, &owed_member),
+        Some(dsl::MemberMaterializationPhase::Live)
+    );
+}
+
 /// A host whose first build preparation waits until the row releases it and
 /// then asks to retry; every later one is prepared. It counts every
 /// preparation asked.

@@ -37,10 +37,12 @@ use long_run_support::{
     ChildRace, DeployConfig, DeployRestart, FollowUp, HarnessGate, HostRace, Incarnation,
     KillSwitch, KilledState, OpenOptions, ROOT_ENV, RaceHook, Restarted, SHUTDOWN_BUDGET, STEP,
     Store, WHOLE_BLOB, WORKER, await_supervisor_route_release, discard_provisional_tail,
-    fail_model_call, fresh_root, kill_orphaned_process, other_writer, read_killed,
-    read_killed_member, read_plan, restart, restart_deploy, restart_workers,
-    run_resumed_until_killed, run_until_killed, settled_run_report, wait_converged, write_plan,
+    fail_model_call, fail_model_call_without_a_terminal, fresh_root, kill_orphaned_process,
+    other_writer, read_killed, read_killed_member, read_plan, restart, restart_deploy,
+    restart_workers, run_resumed_until_killed, run_until_killed, settled_run_report,
+    wait_converged, write_plan,
 };
+use meerkat_core::host_store::SessionDocumentLayout;
 use meerkat_core::types::SessionId;
 use meerkat_store_conformance::{
     BeforeResume, ConformanceFailure, DurableWorkerHarness, KillPoint, KilledRun, KilledWorker,
@@ -82,6 +84,8 @@ enum Backend {
 /// The Core harness of both chapters over one backend.
 struct Harness {
     backend: Backend,
+    /// What a host store row's store declares for Core's session documents.
+    documents: SessionDocumentLayout,
     base: tempfile::TempDir,
     rows: AtomicU32,
     /// The row between its kill and its restart.
@@ -107,6 +111,7 @@ impl Harness {
     fn new(backend: Backend) -> Self {
         Self {
             backend,
+            documents: SessionDocumentLayout::Whole,
             base: tempfile::Builder::new()
                 .prefix("meerkat-long-run-")
                 .tempdir()
@@ -114,6 +119,20 @@ impl Harness {
             rows: AtomicU32::new(0),
             current: Mutex::new(None),
         }
+    }
+
+    /// The reference host store, declaring segmented session documents.
+    fn segmented_host() -> Self {
+        Self {
+            documents: SessionDocumentLayout::Segmented,
+            ..Self::new(Backend::Host)
+        }
+    }
+
+    /// A fresh reference host store for a row, declaring this harness's
+    /// session document layout.
+    fn fresh_host(&self, root: PathBuf) -> Store {
+        Store::fresh_host_declaring(root, self.documents)
     }
 
     /// Run a fresh row's first incarnation until its kill point, kill it,
@@ -127,7 +146,7 @@ impl Harness {
                 store
             }
             Backend::Host => {
-                let store = Store::fresh_host(root.clone());
+                let store = self.fresh_host(root.clone());
                 Self::kill_in_process(&store, plan).await?;
                 store
             }
@@ -313,7 +332,7 @@ impl Harness {
         deploy.write(&root);
         let store = match self.backend {
             Backend::Sqlite => Store::Sqlite { root: root.clone() },
-            Backend::Host => Store::fresh_host(root.clone()),
+            Backend::Host => self.fresh_host(root.clone()),
         };
         match self.backend {
             Backend::Sqlite => Self::kill_child(&store, plan).await?,
@@ -450,6 +469,122 @@ async fn compacted_long_run_over_the_reference_host_store() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn durable_worker_over_the_reference_host_store() {
     pass(chapters::durable_worker(&Harness::new(Backend::Host)).await);
+}
+
+// The same three chapters over the reference host store when it declares
+// segmented session documents: every kill point, resume, compaction and
+// durable worker row then runs with the session's documents kept as
+// segments and manifests in the session's own scope.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn long_run_over_the_reference_host_store_with_segmented_documents() {
+    pass(chapters::long_run(&Harness::segmented_host()).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compacted_long_run_over_the_reference_host_store_with_segmented_documents() {
+    pass(chapters::compacted_long_run(&Harness::segmented_host()).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_worker_over_the_reference_host_store_with_segmented_documents() {
+    pass(chapters::durable_worker(&Harness::segmented_host()).await);
+}
+
+/// Whether a session scope of `host` holds a segment of a segmented session
+/// document: a row that names an entry `sg/` followed by a SHA-256 in hex.
+/// A row writes an entry's key with the key's length before it, so the
+/// entry's name cannot be met inside a document's own text.
+async fn holds_a_document_segment(host: &meerkat_store_conformance::InMemoryHostStore) -> bool {
+    use meerkat_core::host_store::{HostStore, RowIndex, ScopeKind, ScopeRef};
+
+    const DIGEST: usize = 64;
+    const KEY: &[u8] = b"sg/";
+    let length = ((KEY.len() + DIGEST) as u32).to_le_bytes();
+    let page = host
+        .list_heads(ScopeKind::Session, None, 1024)
+        .await
+        .expect("the session scopes list");
+    for head in page.heads {
+        let scope = ScopeRef::new(ScopeKind::Session, head.name);
+        // A scope whose first rows were dropped answers nothing here: these
+        // rows are far too short for that.
+        let rows = host
+            .read_rows(&scope, RowIndex::new(0), 1024)
+            .await
+            .unwrap_or_default();
+        for row in rows {
+            let names_a_segment = row
+                .as_bytes()
+                .windows(length.len() + KEY.len() + DIGEST)
+                .any(|window| {
+                    let (prefix, key) = window.split_at(length.len());
+                    prefix == length
+                        && key.starts_with(KEY)
+                        && key[KEY.len()..]
+                            .iter()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+                });
+            if names_a_segment {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The declaration reaches the store through the host store provider, and a
+/// run killed over it resumes from its segmented candidate. The process is
+/// killed during the tools of a round after two committed rounds, so the
+/// session's scope holds the committed document and the run's candidate:
+/// over a store that declares segments its rows name segment entries, over
+/// one that declares nothing they name none. The restart then resumes the
+/// same run and settles its input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_killed_run_resumes_from_its_segmented_documents_over_the_reference_host_store() {
+    let plan = DISCARDED_TAIL_PLAN;
+    for (harness, segmented) in [
+        (Harness::new(Backend::Host), false),
+        (Harness::segmented_host(), true),
+    ] {
+        let killed = harness
+            .kill_row(&plan)
+            .await
+            .unwrap_or_else(|failure| panic!("{failure}"));
+        let (store, _) = harness
+            .current
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the killed row");
+        let Store::Host { host, .. } = &store else {
+            unreachable!("a host store row");
+        };
+        assert_eq!(
+            holds_a_document_segment(host).await,
+            segmented,
+            "the killed incarnation's session is on the host in the form the store declares"
+        );
+        let gate = HarnessGate::new(ResumeGate::Continue, true);
+        let restarted = restart(&store, plan, Some(gate), &killed, true)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            restarted
+                .report
+                .resumed
+                .as_ref()
+                .map(|resumed| resumed.run_id.clone()),
+            Some(killed.run.run_id.clone()),
+            "the killed run resumes"
+        );
+        assert!(restarted.report.inputs_settled, "its input is settled");
+        assert_eq!(
+            holds_a_document_segment(host).await,
+            segmented,
+            "the finished run's session is on the host in the form the store declares"
+        );
+    }
 }
 
 /// Bound within which a restart takes a killed process's identity lease:
@@ -1332,10 +1467,10 @@ async fn a_resumed_runs_stop_marks_do_not_expire_it_later_over_the_reference_hos
 /// consumes the input in its machine-terminal branch, before it checks the
 /// run's re-base: this row pins the outcome, and it holds whether or not the
 /// resumed run kept its re-base. A failure that ends without a terminal (a
-/// resumed dispatch the session refuses before it runs, for one) takes the
-/// re-based run's own route instead. No step of this harness causes one, so
-/// meerkat-session's unit rows pin that route and the re-base a seeded run
-/// keeps.
+/// model call whose authorization cannot be obtained, for one) takes another
+/// route, on which the input ends with the run and is not consumed: the rows
+/// after this one pin it, and meerkat-session's unit rows pin the re-base a
+/// seeded run keeps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_resumed_rebased_runs_failure_consumes_its_input_over_the_reference_host_store() {
     let harness = Harness::new(Backend::Host);
@@ -1439,6 +1574,211 @@ async fn a_resumed_rebased_runs_failure_consumes_its_input_over_the_reference_ho
     assert!(
         restarted.follow_up_consumed,
         "the session runs its next input after the failure"
+    );
+}
+
+/// What a resumed run leaves that fails, after its restart, with a failure
+/// that is no terminal of its turn (a model call whose authorization cannot
+/// be obtained): the process that resumed it ends it. The killed run resumes
+/// at its stop round, and its next model call, the one that fails, is the
+/// only one after the restart: no other run takes the input. The restarted
+/// process dispatches the stop round's calls once and no other call of the
+/// run. The input ends with the run, under the reason that says neither that
+/// it ran nor that it did not, and its prompt is in the committed transcript
+/// once. The run's failure is on its session's stream once, with its cause.
+/// The run's tail is closed, never discarded: the committed transcript holds
+/// `kept_rounds` and each of their calls' results once, no call is answered
+/// as interrupted, and one notice closes the run. The mob is still running,
+/// the worker is woken, and its session runs its next input.
+fn check_ended_with_the_run(
+    plan: &LongRunPlan,
+    killed: &KilledState,
+    restarted: &DeployRestart,
+    kept_rounds: &[u64],
+) {
+    let report = &restarted.report;
+    let failing_round = plan.kill_round + 1;
+    assert_eq!(
+        (
+            report.resumed.clone(),
+            report.runs.clone(),
+            report.model_call_rounds.clone(),
+        ),
+        (
+            Some(ResumedRun {
+                run_id: killed.run.run_id.clone(),
+                round: plan.kill_round,
+                resume_point: ResumePointKind::ToolsPending,
+            }),
+            vec![killed.run.run_id.clone()],
+            vec![failing_round],
+        ),
+        "the killed run resumes at its stop round, fails at its next model call, and no other \
+         run takes its input"
+    );
+    let mut dispatched: Vec<(u64, String)> = report
+        .dispatched
+        .iter()
+        .map(|key| (key.round, key.call_id.clone()))
+        .collect();
+    dispatched.sort();
+    let mut stop_round_calls: Vec<(u64, String)> = calls_of(plan, plan.kill_round)
+        .into_iter()
+        .map(|call| (plan.kill_round, call))
+        .collect();
+    stop_round_calls.sort();
+    assert_eq!(
+        dispatched, stop_round_calls,
+        "the restarted process dispatches the stop round's calls once and no other call of the \
+         run"
+    );
+    assert_eq!(
+        (
+            restarted.terminal.clone(),
+            report.inputs_settled,
+            report.inputs_consumed,
+            restarted.prompts,
+        ),
+        (
+            Some(meerkat_runtime::InputTerminalOutcome::Abandoned {
+                reason: meerkat_runtime::InputAbandonReason::ResumedRunFailed,
+            }),
+            true,
+            false,
+            1,
+        ),
+        "the failed run's input ends with the run, and its prompt is in the committed transcript \
+         once"
+    );
+    assert!(
+        matches!(
+            restarted.killed_run_failures.as_slice(),
+            [failure] if failure.message.contains("operation authorization unavailable")
+        ),
+        "the run's failure is on its session's stream once, with its cause: {:?}",
+        restarted.killed_run_failures
+    );
+    let mut results = report.transcript_results.clone();
+    results.sort();
+    let mut expected: Vec<String> = kept_rounds
+        .iter()
+        .flat_map(|round| calls_of(plan, *round))
+        .collect();
+    expected.sort();
+    assert_eq!(
+        (report.transcript_rounds.clone(), results),
+        (kept_rounds.to_vec(), expected),
+        "the committed transcript holds the run's rounds and each of their calls' results once"
+    );
+    assert_eq!(
+        (report.interrupted.clone(), restarted.notices),
+        (Vec::<String>::new(), 1),
+        "no call is answered as interrupted, and one notice closes the run"
+    );
+    assert_eq!(
+        (restarted.mob_state, restarted.follow_up_consumed),
+        (Some(meerkat_mob::MobState::Running), true),
+        "the mob is still running, and the session runs its next input after the failure"
+    );
+}
+
+/// A durable worker killed in round 2's tools resumes there after the
+/// restart, and the resumed run's next model call fails with no terminal of
+/// its turn. The process that resumed the run ends it
+/// ([`check_ended_with_the_run`]): the run's rounds 0 to 2 stay in the
+/// committed transcript, and nothing of them runs again.
+async fn a_resumed_run_that_fails_without_a_terminal_ends_with_the_run(backend: Backend) {
+    let harness = Harness::new(backend);
+    let plan = deploy_plan(2, KillPoint::DuringTools);
+    let killed = harness
+        .kill_row(&plan)
+        .await
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    let (store, _) = harness
+        .current
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the killed row");
+    fail_model_call_without_a_terminal(store.root(), plan.kill_round + 1);
+    let restarted = restart_workers(
+        &store,
+        plan,
+        &[(WORKER, killed.clone())],
+        backend == Backend::Host,
+        None,
+        FollowUp::Queued,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+    let kept_rounds: Vec<u64> = (0..=plan.kill_round).collect();
+    check_ended_with_the_run(&plan, &killed, &restarted[0], &kept_rounds);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_run_that_fails_without_a_terminal_ends_with_the_run_over_the_sqlite_realm() {
+    a_resumed_run_that_fails_without_a_terminal_ends_with_the_run(Backend::Sqlite).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_run_that_fails_without_a_terminal_ends_with_the_run_over_the_reference_host_store()
+ {
+    a_resumed_run_that_fails_without_a_terminal_ends_with_the_run(Backend::Host).await;
+}
+
+/// The row above for a run that re-based before it was killed: the run
+/// compacts before round 3, so round 3's first commit re-bases it and its
+/// input is in the session's committed history from then on. The process is
+/// killed in round 3's tools, the restart resumes the run there, and the
+/// run's next model call fails with no terminal of its turn. The process
+/// that resumed the run ends it ([`check_ended_with_the_run`]): the committed
+/// transcript holds the compaction's one summary, the round it kept and the
+/// resumed round. Only over the reference host store: the built-in SQLite
+/// realm is HeadCanonical, and a HeadCanonical run never re-bases.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_rebased_run_that_fails_without_a_terminal_ends_with_the_run_over_the_reference_host_store()
+ {
+    let harness = Harness::new(Backend::Host);
+    let plan = LongRunPlan {
+        rounds: 6,
+        calls_per_round: 2,
+        kill_round: 3,
+        kill_point: KillPoint::DuringTools,
+        compactions: RoundSet::EMPTY.with(3),
+        image_rounds: RoundSet::EMPTY,
+        before_resume: BeforeResume::Nothing,
+    };
+    let killed = harness
+        .kill_row(&plan)
+        .await
+        .unwrap_or_else(|failure| panic!("{failure}"));
+    let (store, _) = harness
+        .current
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the killed row");
+    fail_model_call_without_a_terminal(store.root(), plan.kill_round + 1);
+    let restarted = restart_workers(
+        &store,
+        plan,
+        &[(WORKER, killed.clone())],
+        true,
+        None,
+        FollowUp::Queued,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{error}"));
+    let restarted = &restarted[0];
+    check_ended_with_the_run(
+        &plan,
+        &killed,
+        restarted,
+        &[plan.kill_round - 1, plan.kill_round],
+    );
+    assert_eq!(
+        restarted.summaries, 1,
+        "the committed transcript holds the compaction's one summary"
     );
 }
 

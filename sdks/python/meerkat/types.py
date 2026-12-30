@@ -17,6 +17,7 @@ if sys.version_info >= (3, 11):
 else:
     from typing_extensions import NotRequired, TypedDict
 
+from .generated import types as _wire_types
 from .generated.types import CONTRACT_VERSION as CONTRACT_VERSION  # re-export
 from .reasoning_effort import ReasoningEffortReport
 from .generated.types import (
@@ -329,6 +330,7 @@ from .generated.types import (
     WireMemberProgressSnapshot as WireMemberProgressSnapshot,
     WireMemberRef as WireMemberRef,
     WireMobBackendKind as WireMobBackendKind,
+    WireMobKickoffNotices as WireMobKickoffNotices,
     WireMobMemberStatus as WireMobMemberStatus,
     WireMobProfile as WireMobProfile,
     WireMobRuntimeMode as WireMobRuntimeMode,
@@ -372,6 +374,7 @@ from .events import (  # noqa: F401
     Event,
     ProviderTokenAccounting as ProviderTokenAccounting,
     RealtimeMessageOrigin,
+    SkillResolutionFailureReason,
     Usage as Usage,
 )
 
@@ -550,6 +553,17 @@ class SkillRuntimeDiagnostics:
 
 
 @dataclass(frozen=True, slots=True)
+class SkillResolutionFailure:
+    """A skill that a session's build asked for and left out: the skill and why.
+
+    These are the two members of the ``skill_resolution_failed`` event.
+    """
+
+    skill_key: SkillKey | None = None
+    reason: SkillResolutionFailureReason | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class RunResult:
     """Result of an agent session creation or turn.
 
@@ -577,6 +591,10 @@ class RunResult:
     #: level requested and each distinct resolution sent. ``None`` when
     #: the session has no level.
     reasoning_effort: ReasoningEffortReport | None = None
+    #: The skills the session's build asked for and left out. The run went
+    #: on without them. ``None`` when nothing was reported; a server before
+    #: 0.9.23 never reports on a call that does not stream.
+    skill_resolution_failures: list[SkillResolutionFailure] | None = None
 
 
 HelpExecutionMode = Literal["explain_only", "plan_execution"]
@@ -821,8 +839,8 @@ from .generated.types import WorkOrdersResult as WorkOrdersResult  # noqa: E402
 from .generated.types import WorkOrderStanding as WorkOrderStanding  # noqa: E402
 from .generated.types import WorkOrderState as WorkOrderState  # noqa: E402
 
-# Generated wire types for the responsibility register's read
-# (`workgraph/register/read`). The hand-written readers that check them are
+# Generated register wire types for keyed input, history and citation.
+# The hand-written readers that check them are
 # in `meerkat.work_register`.
 from .generated.types import WireWorkRegisterRefusal as WireWorkRegisterRefusal  # noqa: E402
 from .generated.types import WorkActorRecord as WorkActorRecord  # noqa: E402
@@ -848,6 +866,27 @@ from .generated.types import WorkRulingException as WorkRulingException  # noqa:
 from .generated.types import WorkRulingRead as WorkRulingRead  # noqa: E402
 from .generated.types import WorkRulingState as WorkRulingState  # noqa: E402
 from .generated.types import WorkVerdict as WorkVerdict  # noqa: E402
+
+WorkDecisionCertainty = _wire_types.WorkDecisionCertainty
+WorkDecisionDuration = _wire_types.WorkDecisionDuration
+WorkDecisionInterpretation = _wire_types.WorkDecisionInterpretation
+WorkDecisionStrength = _wire_types.WorkDecisionStrength
+WorkRegisterCitation = _wire_types.WorkRegisterCitation
+WorkRegisterCiteParams = _wire_types.WorkRegisterCiteParams
+WorkAdmission = _wire_types.WorkAdmission
+WorkAdmissionKey = _wire_types.WorkAdmissionKey
+WorkDecisionAuthority = _wire_types.WorkDecisionAuthority
+WorkDecisionIdentity = _wire_types.WorkDecisionIdentity
+WorkDecisionSubject = _wire_types.WorkDecisionSubject
+WorkDecisionSubjectId = _wire_types.WorkDecisionSubjectId
+WorkDecisionTerms = _wire_types.WorkDecisionTerms
+WorkRegisterInput = _wire_types.WorkRegisterInput
+WorkRegisterInputParams = _wire_types.WorkRegisterInputParams
+WorkRegisterOutcome = _wire_types.WorkRegisterOutcome
+WorkRegisterReceipt = _wire_types.WorkRegisterReceipt
+WorkRegisterStep = _wire_types.WorkRegisterStep
+WorkRulingRevocation = _wire_types.WorkRulingRevocation
+WorkRulingSpend = _wire_types.WorkRulingSpend
 
 
 class MobEventCursorEntry(TypedDict, total=False):
@@ -891,6 +930,9 @@ class MobProfileTools(TypedDict, total=False):
     mob: bool
     schedule: bool
     mcp: list[str]
+    # Gives the profile's members that a mob places on another host the four
+    # work order tools of a placed member. Left out, the profile gives none.
+    placed_work_orders: bool
 
 
 class MobProfile(TypedDict, total=False):

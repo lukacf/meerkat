@@ -34,6 +34,7 @@ describe("the one working rule", () => {
       expect(isAgentWorking(agent({ state, response_phase: "generating" }))).toBe(false);
     }
     expect(isAgentWorking(agent({ state: "broken", response_phase: "generating" }))).toBe(false);
+    expect(isAgentWorking(agent({ state: "needs_repair", response_phase: "generating", progress: progress("run_open") }))).toBe(false);
     // A wedged agent still has its run open; it is stuck, not working.
     expect(isAgentWorking(agent({ progress: progress("run_open", "wedged") }))).toBe(false);
     // Degraded is a warning, not stuck.
@@ -71,6 +72,7 @@ describe("the one health rule", () => {
     expect(health({ labels: { console_degraded: "true" } })).toBe("degraded/warn/Degraded/true");
     expect(health({ state: "degraded" })).toBe("degraded/warn/Degraded/true");
     expect(health({ state: "needs_repair" })).toBe("needs_repair/warn/Needs repair/true");
+    expect(health({ state: "needs_repair", progress: progress("run_open", "wedged") })).toBe("needs_repair/warn/Needs repair/true");
     expect(health({ progress: progress("run_open", "wedged") })).toBe("stalled/crit/Stalled/true");
     expect(health({ state: "broken", progress: progress("idle", "degraded") })).toBe("broken/crit/Broken/true");
     expect(health({ state: "retiring", progress: progress("run_open", "wedged") })).toBe("retiring/neutral/Retiring/false");

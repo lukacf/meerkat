@@ -36,16 +36,19 @@ use crate::identity_first::{
     IdentityRuntimeConfig, LocalContinuityStore, LocalLeaseProvider, RosterContext, RosterError,
     RosterProvider,
 };
+use crate::memory::StageGuidance;
 use crate::memory::capabilities::{MemoryPanelStore, PersistedDreamRun, StewardStore};
 use crate::memory::coordinator::{MobScopeResolver, StaticMobBinding};
 use crate::memory::distiller::{DistillerClientHandle, DistillerError, TranscriptSource};
 use crate::memory::records::{ManifestTier, MemoryScope};
 use crate::memory::sqlite_store::{HOSTED_MOBS_DIR, SqliteAgentMemoryStore};
 use crate::memory::steward::{
-    DreamOutcome, StewardClientHandle, StewardConfig, StewardEngine, StewardError,
+    DreamOutcome, StewardClientHandle, StewardConfig, StewardEngine, StewardError, StewardOptions,
+    StewardProfile,
 };
 use crate::memory_wiring::{
-    EngineClientsInTests, HostedMobDream, MemoryEnginesConfig, MemoryStackOver, MemoryStackSeams,
+    EngineClientsInTests, HostedMobDream, MemoryEnginesConfig, MemoryEnginesOptions,
+    MemoryStackOver, MemoryStackSeams,
 };
 use crate::mob_handle_runtime::MobBootstrapSpec;
 
@@ -1342,13 +1345,21 @@ impl StoredEngines {
     /// with both engines, and the composer is handed over with the memory
     /// and what the other mobs' engines are built with.
     pub(super) async fn launch(&self) -> Launched {
-        self.launch_with_write_scopes(crate::memory::StewardWriteScopes::All)
-            .await
+        self.launch_with(
+            crate::memory::StewardWriteScopes::All,
+            MemoryEnginesOptions::default(),
+        )
+        .await
     }
 
-    async fn launch_with_write_scopes(
+    /// [`Self::launch`] under the steward write limit `write_scopes` and
+    /// with the engine options `options`, each given to the launch mob's
+    /// engines and handed over for the engines of the mobs the launch
+    /// hosts.
+    async fn launch_with(
         &self,
         write_scopes: crate::memory::StewardWriteScopes,
+        options: MemoryEnginesOptions,
     ) -> Launched {
         let mut host = self
             .stored
@@ -1377,6 +1388,7 @@ impl StoredEngines {
                 None,
                 MemoryStackOver {
                     steward_write_scopes: write_scopes,
+                    engines_options: options.clone(),
                     clients: Some(self.scripted.clients()),
                     ..Default::default()
                 },
@@ -1407,6 +1419,7 @@ impl StoredEngines {
                         Arc::clone(&self.sessions) as Arc<dyn meerkat::SessionStore>,
                     )
                     .with_steward_write_scopes(write_scopes)
+                    .with_options(options)
                     .with_clients_in_tests(self.scripted.clients()),
                 )),
             ))
@@ -1737,18 +1750,89 @@ const NOTED_BEFORE_THE_UNLOAD: &str = "The second desk keeps the spare keys";
 /// memory and settles the interview.
 #[tokio::test]
 async fn a_harvest_recorded_before_an_unload_is_done_after_the_load() {
-    harvest_after_reload(crate::memory::StewardWriteScopes::All).await;
+    harvest_after_reload(
+        crate::memory::StewardWriteScopes::All,
+        MemoryEnginesOptions::default(),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn a_reloaded_steward_keeps_the_hosts_identity_write_limit() {
-    harvest_after_reload(crate::memory::StewardWriteScopes::Identity).await;
+    harvest_after_reload(
+        crate::memory::StewardWriteScopes::Identity,
+        MemoryEnginesOptions::default(),
+    )
+    .await;
 }
 
-async fn harvest_after_reload(write_scopes: crate::memory::StewardWriteScopes) {
+/// The prompts among `asked` that are of the steward's phase `phase`: they
+/// open as the phase's template does.
+fn prompts_of_phase<'a>(asked: &'a [String], phase: &str) -> Vec<&'a String> {
+    let template = StewardProfile::embedded_default()
+        .phase_template(phase)
+        .expect("phase");
+    let opening = template.split("{{").next().unwrap_or_default();
+    assert!(!opening.is_empty(), "the {phase} phase opens with text");
+    asked
+        .iter()
+        .filter(|prompt| prompt.starts_with(opening))
+        .collect()
+}
+
+/// The engines of a mob a launch hosts beside its launch mob are built
+/// with the launch's engine options, at every load of that mob. Under a
+/// launch whose steward was given guidance, the exit interview the second
+/// mob's own steward runs after the mob's reload ends with that guidance's
+/// section, and so does every consolidation of the launch; a request for
+/// evidence holds none.
+#[tokio::test]
+async fn a_reloaded_steward_runs_under_the_hosts_guidance() {
+    const GUIDANCE: &str = "Supplier contacts belong in memory. Meeting notes belong in the wiki.";
+    let asked = harvest_after_reload(
+        crate::memory::StewardWriteScopes::All,
+        MemoryEnginesOptions::default().with_steward(
+            StewardOptions::default()
+                .with_guidance(StageGuidance::new(GUIDANCE).expect("guidance")),
+        ),
+    )
+    .await;
+
+    let section = crate::memory::guidance::section_in_tests(GUIDANCE);
+    let interviews = prompts_of_phase(&asked, "harvest");
+    assert!(
+        interviews
+            .iter()
+            .any(|prompt| prompt.contains(NOTED_BEFORE_THE_UNLOAD)),
+        "the second mob's steward ran the exit interview: {asked:?}"
+    );
+    let consolidations = prompts_of_phase(&asked, "consolidate");
+    assert!(!consolidations.is_empty(), "{asked:?}");
+    for prompt in interviews.iter().chain(&consolidations) {
+        assert!(prompt.ends_with(&section), "{prompt}");
+        assert_eq!(prompt.matches(GUIDANCE).count(), 1, "{prompt}");
+    }
+    let requests = prompts_of_phase(&asked, "gather");
+    assert!(!requests.is_empty(), "{asked:?}");
+    for prompt in requests {
+        assert!(!prompt.contains("deployment_guidance"), "{prompt}");
+    }
+}
+
+/// A launch under `write_scopes` and `options`, a second mob whose agent
+/// has a note and retires, the mob's unload and its load; the prompts the
+/// launch's engines asked their model.
+async fn harvest_after_reload(
+    write_scopes: crate::memory::StewardWriteScopes,
+    options: MemoryEnginesOptions,
+) -> Vec<String> {
     let stored = StoredEngines::new();
-    let launched = stored.launch_with_write_scopes(write_scopes).await;
+    let launched = stored.launch_with(write_scopes, options.clone()).await;
     assert_eq!(launched.steward.write_scopes_in_tests(), write_scopes);
+    assert_eq!(
+        launched.steward.guidance(),
+        options.steward.guidance.as_ref()
+    );
     let second = launched.hosted("second").await;
     let of_the_second = launched.store_of(&second);
     let realm = realm_of(&second);
@@ -1819,6 +1903,7 @@ async fn harvest_after_reload(write_scopes: crate::memory::StewardWriteScopes) {
         assert_eq!(original, [NOTED_BEFORE_THE_UNLOAD]);
     }
     shut_down(&launched.host, &[&second]).await;
+    stored.scripted.asked()
 }
 
 /// What was made below the launch's memory root for the mobs the launch

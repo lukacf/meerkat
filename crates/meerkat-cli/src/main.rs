@@ -52,12 +52,11 @@ use chrono::Utc;
 #[cfg(not(feature = "mob"))]
 use meerkat::surface::NoopScheduleMobHost;
 use meerkat::surface::{
-    ScheduledEventDispatch, ScheduledPromptDispatch, SharedScheduleTargetAdapter,
-    SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
-    accept_schedule_runtime_input_with_reconciliation,
-    recover_mob_member_identity_from_session_target, schedule_host_supported,
-    schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
-    spawn_schedule_host,
+    ScheduleAdmissionFence, ScheduledEventDispatch, ScheduledPromptDispatch,
+    SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
+    accept_scheduled_runtime_input, recover_mob_member_identity_from_session_target,
+    schedule_host_supported, schedule_runtime_correlation_id,
+    schedule_runtime_delivery_idempotency_key, spawn_schedule_host,
 };
 use meerkat::{
     AgentFactory, EphemeralSessionService, FactoryAgentBuilder, PersistenceBundle,
@@ -334,6 +333,54 @@ enum CliRuntimeTurnResult {
     CallbackPending(CliCallbackPending),
 }
 
+/// What a `run` or `resume` turn ended with and, beside it, the preloaded
+/// skills the session's build left out when the turn was the first one
+/// after that build. The run goes on without such a skill and exits 0; this
+/// is how the command says which one it was.
+#[derive(Debug, Clone)]
+struct CliTurnAnswer {
+    result: CliRuntimeTurnResult,
+    skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
+}
+
+/// The skills the session's build left out, for the turn that applied the
+/// input `outcome` names. Read while the session is live, before the
+/// command shuts its service down.
+#[cfg(feature = "session-store")]
+async fn cli_build_skill_resolution_failures(
+    service: &meerkat::PersistentSessionService<FactoryAgentBuilder>,
+    session_id: &SessionId,
+    outcome: &meerkat_runtime::AcceptOutcome,
+) -> Vec<meerkat_core::SkillResolutionFailure> {
+    let input_id = match outcome {
+        meerkat_runtime::AcceptOutcome::Accepted { input_id, .. } => input_id,
+        meerkat_runtime::AcceptOutcome::Deduplicated { existing_id, .. } => existing_id,
+        _ => return Vec::new(),
+    };
+    service
+        .build_skill_resolution_failures_for_input(session_id, input_id)
+        .await
+}
+
+/// One stderr line for each preloaded skill a session's build left out, for
+/// the text and HTML outputs of a run that did not stream. A streamed run
+/// showed each as the stream's own line, and the JSON output carries them
+/// in its answer.
+fn print_cli_skills_left_out(skill_resolution_failures: &[meerkat_core::SkillResolutionFailure]) {
+    for failure in skill_resolution_failures {
+        match &failure.skill_key {
+            Some(key) => eprintln!(
+                "Warning: preloaded skill {key} was left out, the run went on without it: {}",
+                failure.reason
+            ),
+            None => eprintln!(
+                "Warning: a preloaded skill was left out, the run went on without it: {}",
+                failure.reason
+            ),
+        }
+    }
+}
+
 fn completion_outcome_to_cli_runtime_turn_result(
     outcome: meerkat_runtime::completion::CompletionOutcome,
     session_id: &SessionId,
@@ -577,6 +624,7 @@ fn open_html_artifact_in_browser(
 
 async fn print_completed_run_result(
     result: meerkat_core::types::RunResult,
+    skill_resolution_failures: Vec<meerkat_core::SkillResolutionFailure>,
     output: &CliOutputSelection,
     stream: bool,
     scope: &RuntimeScope,
@@ -588,7 +636,16 @@ async fn print_completed_run_result(
             let session_id = result.session_id.clone();
             let mut wire: meerkat_contracts::WireRunResult = result.into();
             wire.session_ref = Some(format_session_ref(&scope.locator.realm, &session_id));
-            println!("{}", serde_json::to_string_pretty(&wire)?);
+            // The answer names the skills the build left out beside the run
+            // result. With none it is the run result's own JSON.
+            let answer = meerkat_contracts::WireRunAnswer::new(
+                wire,
+                skill_resolution_failures
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            );
+            println!("{}", serde_json::to_string_pretty(&answer)?);
         }
         CliOutputFormat::Html => {
             let path = write_html_output_artifact(scope, &result).await?;
@@ -600,6 +657,9 @@ async fn print_completed_run_result(
                     "Warning: failed to open HTML artifact in browser: {error}. Open {} manually.",
                     path.display()
                 );
+            }
+            if !stream {
+                print_cli_skills_left_out(&skill_resolution_failures);
             }
             if include_ref_in_summary {
                 eprintln!(
@@ -625,6 +685,7 @@ async fn print_completed_run_result(
         CliOutputFormat::Text => {
             if !stream {
                 println!("{}", result.text);
+                print_cli_skills_left_out(&skill_resolution_failures);
             }
             if include_ref_in_summary {
                 eprintln!(
@@ -2097,6 +2158,8 @@ enum Commands {
         block_tools: Vec<String>,
 
         /// Session label (key=value, repeatable). Attached at creation for filtering.
+        /// With `--resume`, the labels named replace the session's stored labels (the
+        /// whole set, not a merge); a resume without `--label` keeps them.
         #[arg(long = "label", value_name = "KEY=VALUE", value_parser = parse_label, hide_short_help = true, help_heading = "Advanced options")]
         labels: Vec<(String, String)>,
 
@@ -3030,6 +3093,12 @@ enum ConfigCommands {
         with_generation: bool,
     },
     /// Replace the config with the provided content
+    ///
+    /// The write is refused, and nothing is written, while the config it
+    /// would store holds a skill resource declaration (`skills.resources`)
+    /// that is wrong without a look at the file system, whether or not this
+    /// write states it. The refusal prints the declaration's key and a
+    /// reason code; take the declaration out, with a write or by hand.
     Set {
         /// Path to a TOML or JSON config file
         #[arg(
@@ -3049,6 +3118,12 @@ enum ConfigCommands {
         expected_generation: Option<u64>,
     },
     /// Apply a JSON merge patch to the config
+    ///
+    /// The write is refused, and nothing is written, while the config it
+    /// would store holds a skill resource declaration (`skills.resources`)
+    /// that is wrong without a look at the file system, whether or not the
+    /// patch states it. The refusal prints the declaration's key and a
+    /// reason code; take the declaration out, with a patch or by hand.
     Patch {
         /// Path to a JSON patch file
         #[arg(value_name = "FILE", required_unless_present = "json")]
@@ -4376,6 +4451,10 @@ enum MobCommands {
         /// Allow non-loopback TCP binds (transport exposure opt-in, not auth).
         #[arg(long)]
         allow_remote: bool,
+        /// Declare that members placed on this host may act on work orders
+        /// offered to them (off unless given).
+        #[arg(long)]
+        member_work_orders: bool,
         /// Runtime-only pairing secret enabling the acceptor pairing branch.
         #[arg(
             long,
@@ -5301,7 +5380,8 @@ async fn handle_run_command(
 
     let model_was_explicit = model.is_some();
     let provider_was_explicit = provider.is_some();
-    let resolution = resolve_cli_create_session_model(&config, model, provider, auth_binding)?;
+    let resolution =
+        resolve_fresh_run_model(&config, model, provider, auth_binding, &storage_scope)?;
     let model = resolution.model;
     let resolved_provider = Provider::from_core(resolution.provider).ok_or_else(|| {
         anyhow::anyhow!(
@@ -5437,7 +5517,9 @@ fn parse_cli_control_scope(
     let wire: meerkat_contracts::WireControlScope =
         serde_json::from_value(serde_json::Value::String(raw.to_string())).map_err(|_| {
             anyhow::anyhow!(
-                "invalid scope '{raw}' (expected one of: list, read_history,                  subscribe_events, send_command, cancel, retire, wire_topology,                  live, admin_host, admin_grants)"
+                "invalid scope '{raw}' (expected one of: list, read_history, \
+                 subscribe_events, send_command, cancel, retire, wire_topology, \
+                 live, admin_host, admin_grants)"
             )
         })?;
     Ok(meerkat_mob::machines::mob_machine::ControlScope::from(wire))
@@ -6834,21 +6916,44 @@ async fn load_config_with_warnings(
     Ok((config, paths.root, warnings))
 }
 
+/// Resolve a fresh run's model for a session of `realm`: the realm whose
+/// chain the build walks for the run's auth binding when no flag names one
+/// (`None` reads the reserved `global` realm).
 fn resolve_cli_create_session_model(
     config: &Config,
     explicit_model: Option<String>,
     explicit_provider: Option<Provider>,
     auth_binding: Option<AuthBindingRef>,
+    realm: Option<&meerkat_core::RealmId>,
 ) -> anyhow::Result<meerkat::CreateSessionModelResolution> {
-    meerkat::resolve_create_session_model(
+    meerkat::resolve_create_session_model_in_realm(
         config,
         meerkat::CreateSessionModelResolutionRequest {
             model: explicit_model,
             provider: explicit_provider.map(Provider::as_core),
             auth_binding,
         },
+        realm,
     )
     .map_err(anyhow::Error::new)
+}
+
+/// Resolve a fresh run's model in the realm the run's session is stored and
+/// built in.
+fn resolve_fresh_run_model(
+    config: &Config,
+    explicit_model: Option<String>,
+    explicit_provider: Option<Provider>,
+    auth_binding: Option<AuthBindingRef>,
+    storage_scope: &RuntimeScope,
+) -> anyhow::Result<meerkat::CreateSessionModelResolution> {
+    resolve_cli_create_session_model(
+        config,
+        explicit_model,
+        explicit_provider,
+        auth_binding,
+        Some(&storage_scope.locator.realm),
+    )
 }
 
 async fn handle_config_get(
@@ -6982,6 +7087,12 @@ async fn handle_config_set(
         }
     };
 
+    // A skill resource declaration that is wrong without a look at the file
+    // system is refused here; the failure names its configuration key and
+    // the reason code, and nothing is written.
+    meerkat::validate_skill_resource_declarations(&config)
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to persist config: {e}")))?;
+
     let (store, base_dir) = resolve_config_store(scope).await?;
     let runtime =
         meerkat_core::ConfigRuntime::new(Arc::clone(&store), base_dir.join("config_state.json"));
@@ -7084,6 +7195,16 @@ async fn handle_config_patch(
     let (store, base_dir) = resolve_config_store(scope).await?;
     let runtime =
         meerkat_core::ConfigRuntime::new(Arc::clone(&store), base_dir.join("config_state.json"));
+    // The document the patch would commit. A skill resource declaration in
+    // it that is wrong without a look at the file system is refused here;
+    // the failure names its configuration key and the reason code, and
+    // nothing is written.
+    let preview = runtime
+        .patch_preview(&ConfigDelta(patch_value.clone()))
+        .await
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to patch config: {e}")))?;
+    meerkat::validate_skill_resource_declarations(&preview)
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to patch config: {e}")))?;
     let snapshot = runtime
         .patch(ConfigDelta(patch_value), expected_generation)
         .await
@@ -8050,12 +8171,23 @@ impl LoginProvider {
 
     /// Default model written into a freshly synthesized OAuth binding.
     ///
-    /// Routes follow the catalog default for their provider, except the
-    /// Google login: it is the Code Assist route, which keeps its own
+    /// Each login writes the default of its own route. A login whose backend
+    /// is an OpenAI route (the ChatGPT sign-in, the Copilot device sign-in)
+    /// writes what the model catalog states for that backend kind
+    /// ([`meerkat_models::openai_route_default_model`]): those routes serve
+    /// the models of a subscription or of an account, so they keep a default
+    /// of their own whatever the catalog default of the public API is. The
+    /// Google login is the Code Assist route, which keeps its own
     /// [`GOOGLE_CODE_ASSIST_SAMPLE_MODEL`] because the catalog's Gemini
     /// default is chosen for the API-key route and is not verified on Code
-    /// Assist (notably its free tier).
+    /// Assist (notably its free tier). The Anthropic login follows the
+    /// catalog default of its provider.
     fn sample_model(self) -> &'static str {
+        if let meerkat_providers::NormalizedBackendKind::OpenAi(backend) =
+            self.normalized_backend_kind()
+        {
+            return meerkat_models::openai_route_default_model(backend);
+        }
         match self {
             Self::Google => GOOGLE_CODE_ASSIST_SAMPLE_MODEL,
             Self::Anthropic | Self::OpenAi | Self::Copilot => {
@@ -8071,8 +8203,8 @@ impl LoginProvider {
     /// This is intentionally NOT a mirror of the live model catalog. It exists
     /// only to detect a stale `default_model` that an *older* CLI build wrote
     /// into a synthesized OAuth binding and heal it by redirecting to the
-    /// current route default (`sample_model`: `catalog::default_model`, or
-    /// the Code Assist route default for Google; see
+    /// current route default (`sample_model`: the route's own default where
+    /// the login's route states one, else `catalog::default_model`; see
     /// `ensure_cli_interactive_oauth_config`).
     /// Because it must match what prior builds persisted, it deliberately
     /// retains retired model IDs (e.g. `claude-opus-4-6`) that no longer exist
@@ -8716,7 +8848,9 @@ fn ensure_cli_copilot_token_config(
         if !section.binding.contains_key(route_id) {
             // Copilot serves an account-specific model list; the Gemini route
             // keeps a model it is known to serve (see
-            // COPILOT_GEMINI_SAMPLE_MODEL). The others follow the catalog.
+            // COPILOT_GEMINI_SAMPLE_MODEL). The others store none: a session
+            // that names no model on them takes the route's default when its
+            // model is resolved.
             let default_model = match route {
                 meerkat_copilot::CopilotProviderRoute::Gemini => {
                     Some(COPILOT_GEMINI_SAMPLE_MODEL.to_string())
@@ -12601,6 +12735,7 @@ fn work_event_kind_label(kind: meerkat::WorkGraphEventKind) -> &'static str {
         meerkat::WorkGraphEventKind::Claimed => "claimed",
         meerkat::WorkGraphEventKind::Released => "released",
         meerkat::WorkGraphEventKind::Blocked => "blocked",
+        meerkat::WorkGraphEventKind::Unblocked => "unblocked",
         meerkat::WorkGraphEventKind::Closed => "closed",
         meerkat::WorkGraphEventKind::Linked => "linked",
         meerkat::WorkGraphEventKind::EvidenceAdded => "evidence_added",
@@ -12745,6 +12880,19 @@ fn realm_removal_fence(
     )?])
 }
 
+/// Test record of every realms root synced after a realm's removal.
+#[cfg(all(test, unix))]
+static REALMS_ROOT_SYNCS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Remove a realm's directory and make the removal durable.
+///
+/// The removal takes an entry out of the realms root, and it reaches the
+/// disk only behind a sync of that directory. Nothing else is certain to
+/// make one: a realm's stores sync the realm's own directories, and the
+/// approval store of a sibling realm syncs the realms root only when it is
+/// created or holds a record. So the remover syncs the realms root itself:
+/// after a removal that succeeded, and where the directory was already gone
+/// (an earlier removal may have ended before its sync).
 async fn remove_realm_root_with_retries(
     paths: &meerkat_store::RealmPaths,
     force: bool,
@@ -12755,8 +12903,10 @@ async fn remove_realm_root_with_retries(
 
     for attempt in 1..=max_attempts {
         match tokio::fs::remove_dir_all(&paths.root).await {
-            Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(()) => return sync_realms_root_after_removal(&paths.root).await,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return sync_realms_root_after_removal(&paths.root).await;
+            }
             Err(err) => {
                 if !force || attempt >= max_attempts {
                     return Err(err.into());
@@ -12769,6 +12919,43 @@ async fn remove_realm_root_with_retries(
     }
 
     unreachable!("retry loop exhausted without returning");
+}
+
+/// Sync the directory that held `realm_root`'s entry, so that the entry's
+/// removal survives a crash. A realms root that is gone itself holds no
+/// entry to make durable. A sync that fails is the removal's failure: the
+/// directory is gone, and the caller is told that this is not yet durable.
+#[cfg(unix)]
+async fn sync_realms_root_after_removal(realm_root: &std::path::Path) -> anyhow::Result<()> {
+    let realms_root = match realm_root.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        Some(_) => PathBuf::from("."),
+        None => return Ok(()),
+    };
+    let synced = match tokio::fs::File::open(&realms_root).await {
+        Ok(directory) => directory.sync_all().await,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => Err(error),
+    };
+    synced.map_err(|error| {
+        anyhow::anyhow!(
+            "realm directory {} is removed, but the removal is not durable yet: sync of {}: {error}",
+            realm_root.display(),
+            realms_root.display()
+        )
+    })?;
+    #[cfg(test)]
+    if let Ok(mut syncs) = REALMS_ROOT_SYNCS.lock() {
+        syncs.push(realms_root);
+    }
+    Ok(())
+}
+
+/// Without a directory barrier the removal is as durable as the platform
+/// makes it, as before.
+#[cfg(not(unix))]
+async fn sync_realms_root_after_removal(_realm_root: &std::path::Path) -> anyhow::Result<()> {
+    Ok(())
 }
 
 async fn prune_realms(
@@ -15040,6 +15227,13 @@ impl SessionService for RunMobSessionService {
         self.inner.read_no_action_record(id).await
     }
 
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError> {
+        self.inner.read_mob_member_binding(id).await
+    }
+
     async fn read_tool_application_observations(
         &self,
         id: &meerkat_core::SessionId,
@@ -17138,6 +17332,8 @@ async fn run_agent_with_llm_override(
             model_fallback: None,
             tool_access_policy: help_tool_access_policy,
             declared_tool_restriction: None,
+            // No tool discovery choice: the build does what it did before.
+            tool_discovery: Default::default(),
             tool_dispatch_admission: None,
             application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
             tool_consequence_policy_registry: None,
@@ -17396,7 +17592,7 @@ async fn run_agent_with_llm_override(
             let (input, custody, route_hint) =
                 bind_stock_prompt(&persistence, &service, &runtime_adapter, &session_id, input)
                     .await?;
-            let (_outcome, handle) = runtime_adapter
+            let (outcome, handle) = runtime_adapter
                 .accept_input_with_completion(&session_id, input)
                 .await
                 .map_err(|err| runtime_accept_failure(err, &route_hint))?;
@@ -17425,7 +17621,7 @@ async fn run_agent_with_llm_override(
                     })?;
             }
 
-            match handle {
+            let result = match handle {
                 Some(handle) => {
                     let completion = handle.wait().await.map_err(|err| {
                         anyhow::anyhow!("runtime completion waiter failed: {err}")
@@ -17435,13 +17631,21 @@ async fn run_agent_with_llm_override(
                         &session_id,
                         &storage_scope.locator.realm,
                         true,
-                    )
+                    )?
                 }
                 None => {
                     eprintln!("Warning: duplicate input — already processed");
-                    Ok(CliRuntimeTurnResult::Completed(Box::new(create_result)))
+                    CliRuntimeTurnResult::Completed(Box::new(create_result))
                 }
-            }
+            };
+            // The session is live here; the command shuts its service down
+            // before it prints.
+            let skill_resolution_failures =
+                cli_build_skill_resolution_failures(&service, &session_id, &outcome).await;
+            anyhow::Ok(CliTurnAnswer {
+                result,
+                skill_resolution_failures,
+            })
         }
         .await;
 
@@ -17449,7 +17653,15 @@ async fn run_agent_with_llm_override(
         // The runtime adapter, comms drain, and detached wake will inject new turns
         // automatically. Without this, the process exits after the first turn.
         let mut keep_alive_wait = Ok(());
-        if keep_alive && matches!(&turn_result, Ok(CliRuntimeTurnResult::Completed(_))) {
+        if keep_alive
+            && matches!(
+                &turn_result,
+                Ok(CliTurnAnswer {
+                    result: CliRuntimeTurnResult::Completed(_),
+                    ..
+                })
+            )
+        {
             eprintln!(
                 "Keep-alive: initial turn complete, waiting for events (Ctrl+C or SIGTERM to exit)..."
             );
@@ -17461,7 +17673,7 @@ async fn run_agent_with_llm_override(
             eprintln!("\nShutting down...");
         }
 
-        let result = Box::pin(finalize_cli_runtime_backed_turn(
+        let answer = Box::pin(finalize_cli_runtime_backed_turn(
             output_pipeline,
             turn_result,
             async {
@@ -17503,7 +17715,7 @@ async fn run_agent_with_llm_override(
             eprintln!("Warning: failed to persist ATIF trajectory: {error}");
         }
         // Output the result
-        match result {
+        match answer.result {
             CliRuntimeTurnResult::Completed(result) => {
                 if (stream || verbose) && !keep_alive {
                     print_cli_run_total(&result);
@@ -17511,6 +17723,7 @@ async fn run_agent_with_llm_override(
                 let storage_fell_back = storage_scope.locator.realm != scope.locator.realm;
                 print_completed_run_result(
                     *result,
+                    answer.skill_resolution_failures,
                     &output,
                     stream,
                     storage_scope,
@@ -17761,6 +17974,8 @@ async fn resume_session_with_llm_override(
             .await
             .map_err(|refusal| refusal.into_command_error(&session_id))?;
         let CliResumedSessionParts {
+            #[cfg(feature = "comms")]
+            had_plain_comms,
             service,
             resume_adapter,
             mcp_adapter,
@@ -17852,6 +18067,22 @@ async fn resume_session_with_llm_override(
             )
             .await?;
 
+            // Resume has succeeded. Report before prompt admission can fail:
+            // another resume will reuse the newly installed identity.
+            #[cfg(feature = "comms")]
+            {
+                let installed = had_plain_comms
+                    && service
+                        .comms_runtime(&create_result.session_id)
+                        .await
+                        .is_some_and(|runtime| runtime.installed_session_identity());
+                report_resumed_comms_identity(
+                    &mut std::io::stderr().lock(),
+                    had_plain_comms,
+                    installed,
+                );
+            }
+
             let additional_instructions = if instructions.is_empty() {
                 None
             } else {
@@ -17910,7 +18141,7 @@ async fn resume_session_with_llm_override(
             let (input, custody, route_hint) =
                 bind_stock_prompt(&persistence, &service, &resume_adapter, &session_id, input)
                     .await?;
-            let (_outcome, handle) = resume_adapter
+            let (outcome, handle) = resume_adapter
                 .accept_input_with_completion(&session_id, input)
                 .await
                 .map_err(|err| runtime_accept_failure(err, &route_hint))?;
@@ -17939,7 +18170,7 @@ async fn resume_session_with_llm_override(
                     })?;
             }
 
-            match handle {
+            let result = match handle {
                 Some(handle) => {
                     let completion = handle.wait().await.map_err(|err| {
                         anyhow::anyhow!("runtime completion waiter failed: {err}")
@@ -17949,18 +18180,35 @@ async fn resume_session_with_llm_override(
                         &session_id,
                         &scope.locator.realm,
                         false,
-                    )
+                    )?
                 }
                 None => {
                     eprintln!("Warning: duplicate input — already processed");
-                    Ok(CliRuntimeTurnResult::Completed(Box::new(create_result)))
+                    CliRuntimeTurnResult::Completed(Box::new(create_result))
                 }
-            }
+            };
+            // A resume rebuilds the session, and its build leaves out a
+            // stored skill this surface can no longer load. The session is
+            // live here; the command shuts its service down before it prints.
+            let skill_resolution_failures =
+                cli_build_skill_resolution_failures(&service, &session_id, &outcome).await;
+            anyhow::Ok(CliTurnAnswer {
+                result,
+                skill_resolution_failures,
+            })
         }
         .await;
 
         let mut keep_alive_wait = Ok(());
-        if keep_alive && matches!(&turn_result, Ok(CliRuntimeTurnResult::Completed(_))) {
+        if keep_alive
+            && matches!(
+                &turn_result,
+                Ok(CliTurnAnswer {
+                    result: CliRuntimeTurnResult::Completed(_),
+                    ..
+                })
+            )
+        {
             eprintln!(
                 "Keep-alive: resume turn complete, waiting for events (Ctrl+C or SIGTERM to exit)..."
             );
@@ -17969,7 +18217,7 @@ async fn resume_session_with_llm_override(
             eprintln!("\nShutting down...");
         }
 
-        let result = Box::pin(finalize_cli_runtime_backed_turn(
+        let answer = Box::pin(finalize_cli_runtime_backed_turn(
             output_pipeline,
             turn_result,
             async {
@@ -18014,13 +18262,14 @@ async fn resume_session_with_llm_override(
         }
         // Output the result
         log_stage("print_result");
-        match result {
+        match answer.result {
             CliRuntimeTurnResult::Completed(result) => {
                 if (stream || verbose) && !keep_alive {
                     print_cli_run_total(&result);
                 }
                 print_completed_run_result(
                     *result,
+                    answer.skill_resolution_failures,
                     &output,
                     stream,
                     scope,
@@ -18145,11 +18394,30 @@ struct CliResumeOverrides {
     llm_override: Option<Arc<dyn meerkat_client::LlmClient>>,
 }
 
+/// Report once on the interactive resume path. A newly enabled comms
+/// runtime has no prior identity to warn about. As with the other CLI
+/// diagnostics, a closed stderr must not change the session outcome.
+#[cfg(all(feature = "session-store", feature = "comms"))]
+fn report_resumed_comms_identity(
+    stderr: &mut impl std::io::Write,
+    had_plain_comms: bool,
+    installed: bool,
+) {
+    if had_plain_comms && installed {
+        let _ = writeln!(
+            stderr,
+            "Warning: This session resumed with a new comms identity. Peers that trusted its previous identity may need to trust it again."
+        );
+    }
+}
+
 /// A stored session composed for a resume, up to its create: the session
 /// service and runtime it will live in, what must stay alive beside it,
 /// and the request its create takes.
 #[cfg(feature = "session-store")]
 struct CliResumedSessionParts {
+    #[cfg(feature = "comms")]
+    had_plain_comms: bool,
     service: Arc<CliPersistentService>,
     resume_adapter: Arc<meerkat_runtime::MeerkatMachine>,
     mcp_adapter: Option<Arc<McpRouterAdapter>>,
@@ -18225,6 +18493,10 @@ async fn compose_cli_resumed_session(
     let stored_metadata = session
         .session_metadata()
         .ok_or_else(|| anyhow::anyhow!("persisted session {session_id} is missing metadata"))?;
+    // Use the stored facts before the command can enable comms for the first time.
+    #[cfg(feature = "comms")]
+    let had_plain_comms =
+        stored_metadata.comms_name.is_some() && stored_metadata.mob_member_binding.is_none();
     let build_state = session.build_state().unwrap_or_default();
     let mut tooling = stored_metadata.tooling.clone();
     let explicit_tooling = if yolo || tools.is_some() {
@@ -18551,6 +18823,8 @@ async fn compose_cli_resumed_session(
     );
 
     Ok(CliResumedSessionParts {
+        #[cfg(feature = "comms")]
+        had_plain_comms,
         service,
         resume_adapter,
         mcp_adapter,
@@ -19750,6 +20024,8 @@ async fn resume_stored_cli_session(
     CommsOverrides::default().apply_to(&mut config);
 
     let CliResumedSessionParts {
+        #[cfg(feature = "comms")]
+            had_plain_comms: _,
         service,
         resume_adapter,
         mcp_adapter,
@@ -20067,7 +20343,7 @@ fn cli_scheduled_session_build(
 #[async_trait::async_trait]
 impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
     /// Its prompt and event deliveries admit through
-    /// `accept_schedule_runtime_input_with_reconciliation` on the calling task.
+    /// `accept_scheduled_runtime_input` on the calling task.
     fn decides_existing_admission(&self) -> bool {
         true
     }
@@ -20273,13 +20549,14 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         ));
         prompt_input.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
 
-        accept_schedule_runtime_input_with_reconciliation(
+        accept_scheduled_runtime_input(
             runtime_adapter.as_ref(),
             session_id,
             occurrence,
             identity,
             Input::Prompt(prompt_input),
             dispatch.materialized_session_id,
+            ScheduleAdmissionFence::Unfenced,
             |input| runtime_adapter.accept_input_with_completion(session_id, input),
         )
         .await
@@ -20331,13 +20608,14 @@ impl SurfaceScheduleSessionHost for CliScheduleSessionHost {
         });
         // The wake's typed facts, as a scheduled prompt's turn gets them.
         let turn_context = meerkat::surface::scheduled_turn_context(occurrence)?;
-        accept_schedule_runtime_input_with_reconciliation(
+        accept_scheduled_runtime_input(
             runtime_adapter.as_ref(),
             session_id,
             occurrence,
             identity,
             input,
             dispatch.materialized_session_id,
+            ScheduleAdmissionFence::Unfenced,
             |input| {
                 runtime_adapter.accept_queued_external_event_with_turn_context(
                     session_id,
@@ -20506,6 +20784,19 @@ impl MobCliSessionService {
     fn new(inner: Arc<meerkat::PersistentSessionService<FactoryAgentBuilder>>) -> Self {
         Self { inner }
     }
+
+    /// The sessions of the inner list that this wrapper's list names: none.
+    /// Mob reconciliation requires live comms runtimes in-process; persisted
+    /// snapshots alone are not wire-ready. The listing kept the sessions the
+    /// inner list reported as active, and that list reported none, so it has
+    /// named no session. It names none still: the inner list's flag, which
+    /// now says that a session runs a turn, does not answer which sessions a
+    /// mob's reconciliation should be shown.
+    fn named_to_mobs(
+        _listed: Vec<meerkat_core::service::SessionSummary>,
+    ) -> Vec<meerkat_core::service::SessionSummary> {
+        Vec::new()
+    }
 }
 
 #[async_trait::async_trait]
@@ -20516,6 +20807,13 @@ impl SessionService for MobCliSessionService {
         id: &meerkat_core::SessionId,
     ) -> Result<Option<meerkat_core::NoActionRecord>, meerkat_core::service::SessionError> {
         self.inner.read_no_action_record(id).await
+    }
+
+    async fn read_mob_member_binding(
+        &self,
+        id: &meerkat_core::SessionId,
+    ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError> {
+        self.inner.read_mob_member_binding(id).await
     }
 
     async fn read_tool_application_observations(
@@ -20602,10 +20900,7 @@ impl SessionService for MobCliSessionService {
         query: SessionQuery,
     ) -> Result<Vec<meerkat_core::service::SessionSummary>, meerkat_core::service::SessionError>
     {
-        // Mob reconciliation requires live comms runtimes in-process; persisted
-        // snapshots alone are not wire-ready.
-        let mut summaries = self.inner.list(SessionQuery::default()).await?;
-        summaries.retain(|summary| summary.is_active);
+        let mut summaries = Self::named_to_mobs(self.inner.list(SessionQuery::default()).await?);
 
         if let Some(offset) = query.offset {
             if offset < summaries.len() {
@@ -22037,6 +22332,34 @@ impl meerkat_mob::MobSessionService for MobCliSessionService {
     }
 }
 
+/// The sessions `rkat session list` lists: the realm's sessions under the
+/// command's limit, offset and label filter.
+#[cfg(feature = "session-store")]
+async fn sessions_listed(
+    limit: usize,
+    offset: Option<usize>,
+    labels: Vec<(String, String)>,
+    scope: &RuntimeScope,
+) -> anyhow::Result<Vec<meerkat_core::service::SessionSummary>> {
+    let (config, _) = load_config(scope).await?;
+    let (service, _runtime_adapter) = build_cli_persistent_service(scope, config).await?;
+    let query = SessionQuery {
+        limit: Some(limit),
+        offset,
+        labels: if labels.is_empty() {
+            None
+        } else {
+            Some(std::collections::BTreeMap::from_iter(labels))
+        },
+    };
+
+    let sessions = service
+        .list(query)
+        .await
+        .map_err(|e| exit_status::typed_failure(e, |e| format!("Failed to list sessions: {e}")))?;
+    Ok(sessions)
+}
+
 /// List sessions from the realm-scoped persistent backend.
 async fn list_sessions(
     limit: usize,
@@ -22051,21 +22374,7 @@ async fn list_sessions(
     }
     #[cfg(feature = "session-store")]
     {
-        let (config, _) = load_config(scope).await?;
-        let (service, _runtime_adapter) = build_cli_persistent_service(scope, config).await?;
-        let query = SessionQuery {
-            limit: Some(limit),
-            offset,
-            labels: if labels.is_empty() {
-                None
-            } else {
-                Some(std::collections::BTreeMap::from_iter(labels))
-            },
-        };
-
-        let sessions = service.list(query).await.map_err(|e| {
-            exit_status::typed_failure(e, |e| format!("Failed to list sessions: {e}"))
-        })?;
+        let sessions = sessions_listed(limit, offset, labels, scope).await?;
 
         if sessions.is_empty() {
             println!("No sessions found.");
@@ -24756,26 +25065,42 @@ async fn handle_mob_live_command(
     }
 }
 
-#[cfg(all(test, feature = "mob"))]
-#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
-mod mob_typed_exit_tests {
-    use super::*;
+#[cfg(test)]
+mod cli_log_capture {
+    use std::sync::{Arc, Mutex};
 
-    #[derive(Clone)]
-    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+    #[derive(Clone, Default)]
+    pub(super) struct Buffer(pub(super) Arc<Mutex<Vec<u8>>>);
 
-    impl std::io::Write for CaptureWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if let Ok(mut sink) = self.0.lock() {
-                sink.extend_from_slice(buf);
-            }
-            Ok(buf.len())
+    impl std::io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
+
+    // One factory keeps the capture and its anchor the same concrete
+    // subscriber type, including the writer closure.
+    pub(super) fn subscriber(buffer: Buffer) -> impl tracing::Subscriber + Send + Sync {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || buffer.clone())
+            .finish()
+    }
+}
+
+#[cfg(all(test, feature = "mob"))]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod mob_typed_exit_tests {
+    use super::*;
 
     /// T-B10 (DEC-P7B-13): `rkat mob live open` prints the verbatim
     /// `LiveOpenResult` JSON on stdout only; the single-use token appears
@@ -24804,12 +25129,12 @@ mod mob_typed_exit_tests {
             advisories: Vec::new(),
         };
 
-        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let writer = CaptureWriter(Arc::clone(&captured));
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::level_filters::LevelFilter::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
+        let captured = cli_log_capture::Buffer::default();
+        // Ask every registered dispatch when an unsubscribed thread reaches
+        // a callsite first, rather than caching that thread's empty interest.
+        let _interest_anchor =
+            tracing::Dispatch::new(cli_log_capture::subscriber(Default::default()));
+        let subscriber = cli_log_capture::subscriber(captured.clone());
 
         let (stdout_doc, stderr_note) = tracing::subscriber::with_default(subscriber, || {
             // Probe event proves the capture pipeline works — the token
@@ -24830,7 +25155,7 @@ mod mob_typed_exit_tests {
 
         // tracing: probe present, token absent.
         let logs =
-            String::from_utf8_lossy(captured.lock().expect("capture lock poisoned").as_slice())
+            String::from_utf8_lossy(captured.0.lock().expect("capture lock poisoned").as_slice())
                 .to_string();
         assert!(
             logs.contains("live-open-capture-probe"),
@@ -25465,6 +25790,7 @@ async fn handle_mob_command(command: MobCommands, scope: &RuntimeScope) -> anyho
         identity_dir,
         descriptor_out,
         allow_remote,
+        member_work_orders,
         pairing_password,
         pairing_password_env,
         pairing_password_file,
@@ -25479,6 +25805,7 @@ async fn handle_mob_command(command: MobCommands, scope: &RuntimeScope) -> anyho
                 identity_dir: identity_dir.clone(),
                 descriptor_out: descriptor_out.clone(),
                 allow_remote: *allow_remote,
+                member_work_orders: *member_work_orders,
                 pairing_password: pairing_password.clone(),
                 pairing_password_env: pairing_password_env.clone(),
                 pairing_password_file: pairing_password_file.clone(),
@@ -27667,7 +27994,7 @@ where
     let runtime = Arc::new(runtime);
 
     // Pre-initialize the callback channel so the ExternalToolsProvider closure
-    // can read callback_request_tx() during mob creation and resume.
+    // can reuse the connection route during mob creation and resume.
     let callback_rx = runtime.init_callback_channel();
     if let Some(warning) = mobpack_rpc_realm_mcp_warning(&config.tools.mcp_servers) {
         eprintln!("warning: {warning}");
@@ -27687,15 +28014,12 @@ where
         let runtime = runtime.clone();
         let mcp_external_tools = mcp_external_tools.clone();
         move || {
-            let tx = runtime.callback_request_tx()?;
-            // This CLI deployment is an RPC host: callback delivery and the
-            // live registration generation both come from the same runtime
-            // authority used by tools/register.
+            // Preserve this connection's admission budget as well as its
+            // callback channel, id space and live registration generation.
+            let route = runtime.default_callback_route()?;
             let callback_tools: Arc<dyn meerkat_core::AgentToolDispatcher> = Arc::new(
-                meerkat_rpc::callback_dispatcher::CallbackToolDispatcher::from_registry(
-                    runtime.callback_tool_registry(),
-                    tx,
-                    runtime.callback_id_counter(),
+                meerkat_rpc::callback_dispatcher::CallbackToolDispatcher::from_route(
+                    &route,
                     vec![],
                 ),
             );
@@ -27902,6 +28226,8 @@ mod tests {
     #[cfg(feature = "session-store")]
     mod schedule_into_unbuilt_session_rows;
     mod secret_slot_subject_tests;
+    #[cfg(feature = "session-store")]
+    mod session_label_rows;
     #[cfg(feature = "mob")]
     mod workgraph_pursuit_host_start_tests;
     #[cfg(feature = "session-store")]
@@ -29525,7 +29851,10 @@ mod tests {
                 .binding
                 .get("openai_oauth")
                 .and_then(|binding| binding.default_model.as_deref()),
-            meerkat_models::default_model(meerkat_core::Provider::OpenAI)
+            Some(meerkat_models::openai_route_default_model(
+                meerkat_core::provider_matrix::OpenAiBackendKind::ChatGptBackend
+            )),
+            "the ChatGPT sign-in binds the ChatGPT route's default, not the API-key catalog default"
         );
     }
 
@@ -29652,6 +29981,431 @@ mod tests {
             .expect_err("reserved Copilot route conflict must fail closed");
 
         assert!(error.to_string().contains("copilot_anthropic"));
+    }
+
+    /// The device sign-in writes the Copilot OpenAI route's own default into
+    /// `copilot_openai`: what the model catalog states for the Copilot
+    /// backend, which need not be the catalog default of the public API.
+    #[cfg(all(
+        feature = "anthropic",
+        feature = "openai",
+        feature = "gemini",
+        feature = "copilot"
+    ))]
+    #[test]
+    fn test_cli_copilot_openai_route_keeps_its_route_default() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let route_default = meerkat_models::openai_route_default_model(OpenAiBackendKind::Copilot);
+        assert_eq!(
+            meerkat_models::infer_provider(route_default),
+            Some(meerkat_core::Provider::OpenAI),
+            "the Copilot OpenAI route default must stay a catalog OpenAI model"
+        );
+
+        let mut config = Config::default();
+        assert!(ensure_cli_interactive_oauth_config(LoginProvider::Copilot, &mut config).unwrap());
+        let realm = config.realm.get("global").expect("global realm");
+        assert_eq!(
+            realm
+                .binding
+                .get("copilot_openai")
+                .and_then(|binding| binding.default_model.as_deref()),
+            Some(route_default),
+            "the Copilot OpenAI route binds its route default, not the API-key catalog default"
+        );
+    }
+
+    /// No login's current route default is in its frozen list of healed
+    /// values, and a second login changes nothing: a binding that stores the
+    /// route default is left as it is.
+    #[cfg(all(feature = "anthropic", feature = "openai", feature = "gemini"))]
+    #[test]
+    fn test_cli_login_never_heals_its_current_route_default() {
+        for provider in ALL_LOGIN_PROVIDERS {
+            assert!(
+                !provider
+                    .legacy_sample_models()
+                    .contains(&provider.sample_model()),
+                "{}",
+                provider.binding_id()
+            );
+            let mut config = Config::default();
+            assert!(
+                ensure_cli_interactive_oauth_config(*provider, &mut config).unwrap(),
+                "{}",
+                provider.binding_id()
+            );
+            let written = config
+                .realm
+                .get("global")
+                .and_then(|realm| realm.binding.get(provider.binding_id()))
+                .and_then(|binding| binding.default_model.clone());
+            assert_eq!(
+                written.as_deref(),
+                Some(provider.sample_model()),
+                "{}",
+                provider.binding_id()
+            );
+            assert!(
+                !ensure_cli_interactive_oauth_config(*provider, &mut config).unwrap(),
+                "{}: a second login changes nothing",
+                provider.binding_id()
+            );
+        }
+    }
+
+    /// A run on the operator-token Copilot OpenAI route that names no model
+    /// takes the Copilot route's default, whether it names the route or
+    /// reaches it as the realm's only OpenAI binding. The route itself
+    /// stores no default model.
+    #[cfg(feature = "copilot")]
+    #[test]
+    fn test_cli_copilot_token_route_resolves_its_route_default() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let mut config = Config::default();
+        assert!(
+            ensure_cli_copilot_token_config(&mut config, CopilotTokenSource::Environment).unwrap()
+        );
+        assert_eq!(
+            config.realm["global"].binding["copilot_openai"].default_model,
+            None
+        );
+        let route_default = meerkat_models::openai_route_default_model(OpenAiBackendKind::Copilot);
+        let named = meerkat_core::AuthBindingRef {
+            realm: meerkat_core::RealmId::global(),
+            binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+            profile: None,
+            origin: meerkat_core::BindingOrigin::Configured,
+        };
+        for auth_binding in [Some(named), None] {
+            let resolved =
+                resolve_cli_create_session_model(&config, None, None, auth_binding.clone(), None)
+                    .expect("the token route resolves");
+            assert_eq!(resolved.model, route_default, "{auth_binding:?}");
+            assert_eq!(resolved.provider, meerkat_core::Provider::OpenAI);
+        }
+    }
+
+    /// A fresh run resolves its model in the realm its session is stored and
+    /// built in. Here that realm holds the operator-token Copilot routes, so
+    /// its only OpenAI binding is a Copilot route, and the reserved `global`
+    /// realm holds no route: a run that names no model takes the Copilot
+    /// route's default, the model a run that names that route takes.
+    #[cfg(feature = "copilot")]
+    #[test]
+    fn test_fresh_run_model_is_resolved_in_the_run_realm() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let cli = Cli::try_parse_from([
+            "rkat",
+            "--realm",
+            "team",
+            "--context-root",
+            "/tmp/example-project",
+            "--state-root",
+            "/tmp/custom-realms",
+            "run",
+            "hello",
+        ])
+        .expect("cli should parse");
+        let scope =
+            resolve_runtime_scope_with_realm(&cli, cli.realm.clone()).expect("scope resolves");
+        assert_eq!(scope.locator.realm.as_str(), "team");
+
+        let mut written = Config::default();
+        assert!(
+            ensure_cli_copilot_token_config(&mut written, CopilotTokenSource::Environment).unwrap()
+        );
+        let routes = written
+            .realm
+            .remove("global")
+            .expect("the token routes are written to the global realm");
+        let mut config = Config::default();
+        config.realm.insert("team".to_string(), routes);
+
+        let unnamed = resolve_fresh_run_model(&config, None, None, None, &scope)
+            .expect("a run that names nothing resolves");
+        let named = resolve_fresh_run_model(
+            &config,
+            None,
+            None,
+            Some(meerkat_core::AuthBindingRef {
+                realm: scope.locator.realm.clone(),
+                binding: meerkat_core::BindingId::parse("copilot_openai").unwrap(),
+                profile: None,
+                origin: meerkat_core::BindingOrigin::Configured,
+            }),
+            &scope,
+        )
+        .expect("a run that names the route resolves");
+        assert_eq!(unnamed.model, named.model);
+        assert_eq!(
+            unnamed.model,
+            meerkat_models::openai_route_default_model(OpenAiBackendKind::Copilot)
+        );
+        assert_eq!(unnamed.provider, meerkat_core::Provider::OpenAI);
+        assert_eq!(unnamed.auth_binding, None);
+    }
+
+    /// The run command resolves a fresh run's model in the realm its session
+    /// is stored and built in. Here the run's realm holds only a GitHub
+    /// Copilot OpenAI route, the reserved `global` realm holds no route, and
+    /// the run names no model, provider or auth binding: the model the run
+    /// command announces before it builds the session is the Copilot
+    /// route's default. The run is refused on its app context, which is not
+    /// JSON, before the command creates a session or builds a provider
+    /// client, so the row needs no credential; the route's token source
+    /// names a variable that no host sets.
+    #[cfg(all(feature = "copilot", feature = "session-store"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_fresh_run_command_resolves_its_model_in_the_run_realm() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut scope = test_scope(temp.path().join("state"), "team");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(&project).expect("the project directory");
+        scope.context_root = Some(project);
+        // The realm's own configuration, where the run command loads it from.
+        let paths =
+            meerkat_store::realm_paths_in(&scope.locator.state_root, scope.locator.realm.as_str());
+        std::fs::create_dir_all(&paths.root).expect("the realm's directory");
+        std::fs::write(
+            &paths.config_path,
+            r#"
+[realm.team.backend.copilot_openai]
+provider = "openai"
+backend_kind = "copilot"
+[realm.team.auth.copilot_openai]
+provider = "openai"
+auth_method = "github_copilot_token"
+source = { kind = "env", env = "MEERKAT_ROW_ABSENT_COPILOT_TOKEN" }
+[realm.team.binding.copilot_openai]
+backend_profile = "copilot_openai"
+auth_profile = "copilot_openai"
+credential_account = "github_copilot"
+"#,
+        )
+        .expect("the realm's configuration");
+
+        let logs = cli_log_capture::Buffer::default();
+        // Keep a second dispatch registered while another test thread may
+        // reach the same callsite without a subscriber.
+        let _interest_anchor =
+            tracing::Dispatch::new(cli_log_capture::subscriber(Default::default()));
+        let _capture = cli_log_capture::subscriber(logs.clone()).set_default();
+
+        // The command's credential-read bootstrap reads this empty store, not
+        // the host's.
+        let credentials = meerkat_providers::auth_store::ProviderAuthPersistence::new(
+            Arc::new(meerkat_providers::auth_store::EphemeralTokenStore::new()),
+            Arc::new(meerkat_providers::auth_store::InMemoryCoordinator::new()),
+        );
+        let run = Box::pin(handle_run_command(
+            "hello".to_string(),
+            // A fresh run that names no model and no provider.
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            CliOutputFormat::Text,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+            true,
+            false,
+            false,
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            // The app context the run is refused on: it is not JSON.
+            Some("not json".to_string()),
+            // No tool family.
+            Some(ToolPreset::None),
+            false,
+            false,
+            CliMcpAuthMode::Stored,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            // No comms.
+            true,
+            None,
+            Vec::new(),
+            StdinMode::Off,
+            LineFormat::Text,
+            // No auth binding.
+            None,
+            None,
+            &scope,
+            None,
+        ));
+        let run = TEST_CREDENTIAL_READ_PERSISTENCE.scope(credentials, run);
+        let refused = tokio::time::timeout(std::time::Duration::from_mins(1), run)
+            .await
+            .expect("the command returns")
+            .expect_err("a run whose app context is not JSON is refused")
+            .to_string();
+        assert!(
+            refused.starts_with("Invalid --app-context JSON"),
+            "the run is refused on its app context: {refused}"
+        );
+
+        let announced = format!(
+            "Using provider: {:?}, model: {}",
+            Provider::Openai,
+            meerkat_models::openai_route_default_model(OpenAiBackendKind::Copilot)
+        );
+        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            captured
+                .lines()
+                .any(|line| line.ends_with(announced.as_str())),
+            "the run command announces the model of its realm's route, `{announced}`: {captured}"
+        );
+    }
+
+    /// No production source of this crate resolves a session model outside
+    /// the realm a fresh run builds in. None calls the facade's realm-less
+    /// resolver, which reads the routes of the reserved `global` realm. The
+    /// realm-taking resolver is called in one place, the wrapper
+    /// `resolve_cli_create_session_model`. The wrapper is called in one
+    /// place, `resolve_fresh_run_model`, which hands it the realm of the
+    /// run's storage scope, and that helper is called in one place, by the
+    /// run command. A file's production text is its text outside every
+    /// inline test module, which starts at a column 0 line that opens a
+    /// module below a test-only `cfg` attribute (`cfg(test)` or
+    /// `cfg(all(test, ...))`) and ends at the next line that is exactly a
+    /// closing brace. Test files (`tests.rs`, `*_tests.rs`) and test
+    /// directories (`tests`, `*_tests`) are not read.
+    ///
+    /// The helper below writes the attribute in two pieces and both braces
+    /// as escapes, so that a check which follows this file's test module
+    /// by its lines keeps reading it whole: the schema literal gate in
+    /// `meerkat-tools` is one.
+    #[test]
+    fn no_production_source_resolves_a_session_model_outside_the_run_realm() {
+        // The text of a file outside its inline test modules.
+        fn production_text(text: &str) -> String {
+            let mut production = String::new();
+            let mut test_gated = false;
+            let mut in_test_module = false;
+            for line in text.lines() {
+                if in_test_module {
+                    in_test_module = line != "\u{7d}";
+                    continue;
+                }
+                let declares_module =
+                    line.starts_with("mod ") || (line.starts_with("pub") && line.contains(" mod "));
+                if test_gated && declares_module && line.ends_with('\u{7b}') {
+                    test_gated = false;
+                    in_test_module = true;
+                    continue;
+                }
+                if line == concat!("#[cfg(", "test)]") || line.starts_with("#[cfg(all(test,") {
+                    test_gated = true;
+                } else if !line.starts_with("#[") && !line.starts_with("//") {
+                    test_gated = false;
+                }
+                production.push_str(line);
+                production.push('\n');
+            }
+            production
+        }
+        // For each file under `directory` whose production text calls a
+        // resolver, its calls of the facade's realm-less resolver, of the
+        // facade's realm-taking resolver, of the wrapper and of the helper.
+        fn visit(
+            directory: &std::path::Path,
+            needles: &[String; 6],
+            found: &mut Vec<(String, [usize; 4])>,
+        ) {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                if path.is_dir() {
+                    if name != "tests" && !name.ends_with("_tests") {
+                        visit(&path, needles, found);
+                    }
+                    continue;
+                }
+                if !name.ends_with(".rs") || name == "tests.rs" || name.ends_with("_tests.rs") {
+                    continue;
+                }
+                let text = production_text(&std::fs::read_to_string(&path).unwrap());
+                let occurrences = |index: usize| text.matches(needles[index].as_str()).count();
+                // A definition holds the text of a call once and is no call.
+                let calls = [
+                    occurrences(0),
+                    occurrences(1),
+                    occurrences(2) - occurrences(3),
+                    occurrences(4) - occurrences(5),
+                ];
+                if calls != [0; 4] {
+                    found.push((path.display().to_string(), calls));
+                }
+            }
+        }
+        // Each name is spelled in parts so that the text of this row holds
+        // none of the calls it counts.
+        let wrapper = ["resolve_cli_create_session", "_model"].concat();
+        let helper = ["resolve_fresh_run", "_model"].concat();
+        let needles = [
+            ["resolve_create_session_model", "("].concat(),
+            ["resolve_create_session_model", "_in_realm", "("].concat(),
+            format!("{wrapper}("),
+            format!("fn {wrapper}("),
+            format!("{helper}("),
+            format!("fn {helper}("),
+        ];
+        // Read when the test runs: cargo and nextest (also from an archive)
+        // set CARGO_MANIFEST_DIR for the test process, so an archived test
+        // binary never carries the builder's path.
+        let source = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR")
+                .expect("CARGO_MANIFEST_DIR is set for test processes"),
+        )
+        .join("src");
+        let mut found = Vec::new();
+        visit(&source, &needles, &mut found);
+        found.sort();
+        let mut total = [0usize; 4];
+        for (_, calls) in &found {
+            for (sum, count) in total.iter_mut().zip(calls) {
+                *sum += count;
+            }
+        }
+        assert_eq!(
+            total,
+            [0, 1, 1, 1],
+            "calls that resolve a session model in the production text of this crate, as \
+             [realm-less facade calls, realm-taking facade calls, wrapper calls, helper calls] \
+             by file: {found:?}. A fresh run's model is resolved through `{helper}`, which hands \
+             the facade the realm the run's session is built in. A new call site goes through \
+             that helper, and then the expected count in this row moves."
+        );
     }
 
     /// The routes `rkat auth login copilot --non-interactive --from-env`
@@ -30050,7 +30804,10 @@ source = { kind = "env", env = "COPILOT_GITHUB_TOKEN" }
                 .binding
                 .get("openai_oauth")
                 .and_then(|binding| binding.default_model.as_deref()),
-            meerkat_models::default_model(meerkat_core::Provider::OpenAI)
+            Some(meerkat_models::openai_route_default_model(
+                meerkat_core::provider_matrix::OpenAiBackendKind::ChatGptBackend
+            )),
+            "the ChatGPT sign-in binds the ChatGPT route's default, not the API-key catalog default"
         );
     }
 
@@ -32573,6 +33330,27 @@ default_model = "gemma"
             Err(meerkat_llm_core::LlmError::InvalidRequest {
                 message: "fake image generation executor should not be called".to_string(),
             })
+        }
+    }
+
+    #[cfg(all(feature = "session-store", feature = "comms"))]
+    #[test]
+    fn resumed_comms_identity_warns_once_for_a_replacement() {
+        let mut stderr = Vec::new();
+        report_resumed_comms_identity(&mut stderr, true, true);
+        assert_eq!(
+            String::from_utf8(stderr).unwrap(),
+            "Warning: This session resumed with a new comms identity. Peers that trusted its previous identity may need to trust it again.\n"
+        );
+    }
+
+    #[cfg(all(feature = "session-store", feature = "comms"))]
+    #[test]
+    fn resumed_comms_identity_is_quiet_on_reuse_or_first_enablement() {
+        for (prior, installed) in [(true, false), (false, true), (false, false)] {
+            let mut stderr = Vec::new();
+            report_resumed_comms_identity(&mut stderr, prior, installed);
+            assert!(stderr.is_empty());
         }
     }
 
@@ -36341,6 +37119,54 @@ default_model = "gemma"
         }
     }
 
+    /// `--label` on `run`, with and without `--resume`: each occurrence is
+    /// one `key=value` pair, split at its first `=`, and a value without
+    /// `=` is refused by the parser.
+    #[test]
+    fn test_run_parses_its_label_flags() {
+        let parsed = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args.iter().copied()).expect("run should parse");
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::Run { resume, labels, .. } => (resume, labels),
+                _ => unreachable!("expected run command"),
+            }
+        };
+        let pair = |key: &str, value: &str| (key.to_string(), value.to_string());
+
+        assert_eq!(
+            parsed(&[
+                "rkat",
+                "run",
+                "Reply briefly.",
+                "--label",
+                "env=dev",
+                "--label",
+                "expr=a=b",
+            ]),
+            (None, vec![pair("env", "dev"), pair("expr", "a=b")])
+        );
+        assert_eq!(
+            parsed(&[
+                "rkat",
+                "run",
+                "Reply briefly.",
+                "--resume",
+                "last",
+                "--label",
+                "tier=gold",
+            ]),
+            (Some("last".to_string()), vec![pair("tier", "gold")])
+        );
+        assert_eq!(
+            parsed(&["rkat", "run", "Reply briefly.", "--resume", "last"]),
+            (Some("last".to_string()), Vec::new())
+        );
+        assert!(
+            Cli::try_parse_from(["rkat", "run", "Reply briefly.", "--label", "env"]).is_err(),
+            "a label without `=` is refused"
+        );
+    }
+
     #[test]
     fn test_canonical_commands_parse() {
         let session_cli =
@@ -37391,20 +38217,6 @@ default_model = "gemma"
         );
     }
 
-    #[derive(Clone, Default)]
-    struct CanaryLogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CanaryLogBuffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     /// CLI entry point of the MCP OAuth canary (ADR-001 secret-canary requirement):
     /// the CLI host login (loopback, advisory launch, completion), a launch
     /// that reports failure but navigated, a refused exchange, and the
@@ -37418,14 +38230,12 @@ default_model = "gemma"
         };
         use tracing_subscriber::util::SubscriberInitExt;
 
-        let logs = CanaryLogBuffer::default();
-        let writer = logs.clone();
-        let _capture = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish()
-            .set_default();
+        let logs = cli_log_capture::Buffer::default();
+        // Keep a second dispatch registered while another test thread may
+        // reach the same callsite without a subscriber.
+        let _interest_anchor =
+            tracing::Dispatch::new(cli_log_capture::subscriber(Default::default()));
+        let _capture = cli_log_capture::subscriber(logs.clone()).set_default();
 
         let fixture = McpOAuthFixture::spawn().await.unwrap();
         let runtime = meerkat_runtime::MeerkatMachine::ephemeral();
@@ -37533,21 +38343,33 @@ default_model = "gemma"
         let authorize_url = format!(
             "https://auth.example.test/authorize?client_id=c&state={STATE}&code_challenge={CHALLENGE}&code_challenge_method=S256"
         );
-        let logs = CanaryLogBuffer::default();
-        let writer = logs.clone();
-        let _capture = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish()
-            .set_default();
+        let logs = cli_log_capture::Buffer::default();
+        // Keep a second dispatch registered while another test thread may
+        // reach the same callsite without a subscriber.
+        let _interest_anchor =
+            tracing::Dispatch::new(cli_log_capture::subscriber(Default::default()));
+        let _capture = cli_log_capture::subscriber(logs.clone()).set_default();
         let captured = || String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
 
-        // Positive control: an opener that logs what it spawns is caught.
-        assert!(launch_provider_authorize_url(&authorize_url, |url| {
+        fn logging_opener(url: &str) -> std::io::Result<()> {
             tracing::debug!("background spawn: {url}");
             Ok(())
-        }));
+        }
+
+        // Register this exact logging callsite first on a thread with no
+        // subscriber. In a fresh process, one capture alone can then miss
+        // the logging opener below even though its subscriber enables DEBUG.
+        std::thread::spawn(|| {
+            logging_opener("unsubscribed opener").expect("the first opener succeeds");
+        })
+        .join()
+        .expect("the unsubscribed opener finished");
+
+        // Positive control: an opener that logs what it spawns is caught.
+        assert!(launch_provider_authorize_url(
+            &authorize_url,
+            logging_opener
+        ));
         assert!(
             captured().contains(STATE),
             "positive control: a logging opener's record is captured"
@@ -39119,6 +39941,38 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         }
     }
 
+    /// A member host declares member work orders only when its operator
+    /// gave the flag: off without it, and it takes no value.
+    #[cfg(all(
+        feature = "mob",
+        feature = "comms",
+        feature = "schedule",
+        feature = "rpc-surface"
+    ))]
+    #[test]
+    fn test_cli_mob_host_member_work_orders_is_off_unless_given() {
+        for (argv, declared) in [
+            (vec!["rkat", "mob", "host"], false),
+            (vec!["rkat", "mob", "host", "--member-work-orders"], true),
+        ] {
+            let cli = Cli::try_parse_from(argv.clone())
+                .unwrap_or_else(|error| panic!("{argv:?} should parse: {error}"));
+            match cli.command.expect("test invocation parses a subcommand") {
+                Commands::Mob {
+                    command:
+                        MobCommands::Host {
+                            member_work_orders, ..
+                        },
+                } => assert_eq!(member_work_orders, declared, "{argv:?}"),
+                _ => unreachable!("expected mob host command"),
+            }
+        }
+        assert!(
+            Cli::try_parse_from(["rkat", "mob", "host", "--member-work-orders", "true"]).is_err(),
+            "the flag takes no value"
+        );
+    }
+
     #[cfg(feature = "mob")]
     #[test]
     fn test_cli_mob_deploy_override_flags_parse() {
@@ -40561,6 +41415,113 @@ auth_profile = "inline"
         assert!(
             output.contains(&format!("deployed\tmob={mob_id}\tsurface=cli")),
             "deploy should use packed definition id and complete CLI deploy path: {output}"
+        );
+    }
+
+    /// A mobpack's `definition.json` may give a profile's placed members the
+    /// work order tools (`tools.placed_work_orders`). The definition a
+    /// verified pack hands to the mob that is built from it states the key
+    /// for the profile that set it and for no other, and the mob that
+    /// `rkat mob run` creates from the pack in the realm's mob state holds
+    /// each profile so.
+    #[cfg(feature = "mob")]
+    #[tokio::test]
+    async fn test_mobpack_keeps_a_profiles_placed_work_orders_key() {
+        fn stated<D: serde::Serialize>(definition: &D, profile: &str) -> Option<bool> {
+            let definition = serde_json::to_value(definition).expect("the definition serializes");
+            definition["profiles"][profile]["tools"]
+                .get("placed_work_orders")
+                .and_then(serde_json::Value::as_bool)
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut scope = test_scope_with_context(temp.path().to_path_buf());
+        scope.user_config_root = Some(temp.path().to_path_buf());
+        let mob_id = unique_test_mob_id("placed-work-orders");
+        let profile = |tools: serde_json::Value| {
+            serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "skills": [],
+                "tools": tools,
+                "peer_description": "Member",
+                "external_addressable": true
+            })
+        };
+        let mob_dir = write_mobpack_fixture_dir(
+            temp.path(),
+            "placed-work-orders-mob",
+            &serde_json::json!({
+                "id": mob_id,
+                "orchestrator": {"profile": "lead"},
+                "profiles": {
+                    "lead": profile(serde_json::json!({"comms": true})),
+                    "keeper": profile(
+                        serde_json::json!({"comms": true, "placed_work_orders": true})
+                    )
+                },
+                "skills": {}
+            }),
+            false,
+        );
+        let pack_out = temp.path().join("placed-work-orders.mobpack");
+        execute_mob_pack(&mob_dir, &pack_out, None)
+            .await
+            .expect("pack should succeed");
+
+        // `rkat mob deploy` and `rkat mob run` build their mob from the
+        // definition the verified pack parsed.
+        let VerifiedMobpack {
+            archive,
+            digest,
+            trust_warnings,
+            ..
+        } = load_verified_mobpack(
+            &scope,
+            &pack_out,
+            Some(TrustPolicyArg::Permissive),
+            "mob run failed",
+        )
+        .await
+        .expect("the pack verifies");
+        assert_eq!(
+            stated(&archive.definition, "keeper"),
+            Some(true),
+            "the pack's definition states the key where the pack set it"
+        );
+        assert_eq!(
+            stated(&archive.definition, "lead"),
+            None,
+            "and no key where it did not"
+        );
+
+        // `rkat mob run` creates the pack's mob in the realm's mob state with
+        // that definition; the mob it serves holds the key.
+        let state = load_cli_mob_state(&scope).await.expect("the mob state");
+        let created = state
+            .mob_create_from_mobpack(
+                archive.definition.clone(),
+                archive.skills.clone(),
+                meerkat_mob::MobDefinitionSourceIdentity::mobpack(
+                    digest.to_string(),
+                    trust_warnings,
+                ),
+            )
+            .await
+            .expect("the pack's mob is created");
+        assert_eq!(created.as_str(), mob_id.as_str());
+        let handle = state
+            .handle_for(&created)
+            .await
+            .expect("the created mob is served");
+        assert_eq!(
+            stated(&handle.definition(), "keeper"),
+            Some(true),
+            "the mob holds the key the pack stated"
+        );
+        assert_eq!(
+            stated(&handle.definition(), "lead"),
+            None,
+            "a profile that does not state the key holds none"
         );
     }
 
@@ -42114,6 +43075,90 @@ default_model = "gpt-5.4"
         assert_boundary_discard_wrapper_publication(&wrapper, witness).await;
     }
 
+    /// The CLI's persistent mob session wrapper lists no session, whatever its
+    /// inner service lists: a session the inner list names is not in the
+    /// wrapper's list.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[tokio::test]
+    async fn mob_cli_session_service_lists_no_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = sqlite_session_store(&temp);
+        let persistence = PersistenceBundle::new(
+            Arc::clone(&store),
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new()),
+            Arc::new(meerkat_store::MemoryBlobStore::default()),
+        )
+        .expect("construct runtime authority");
+        let factory = AgentFactory::new(temp.path().join("sessions"))
+            .session_store(store)
+            .builtins(false)
+            .shell(false);
+        let (inner, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            persistence,
+            temp.path().join("config_state.json"),
+            None,
+            None,
+            None,
+        )
+        .expect("compose the CLI runtime-backed service");
+        let wrapper = MobCliSessionService::new(Arc::clone(&inner));
+        let session = Session::new();
+        let bindings = runtime_adapter
+            .prepare_bindings(session.id().clone())
+            .await
+            .unwrap();
+        let mut request = boundary_discard_wrapper_request();
+        let build = request.build.as_mut().unwrap();
+        build.resume_session = Some(session);
+        build.runtime_build_mode = meerkat_core::RuntimeBuildMode::SessionOwned(bindings);
+        let created = wrapper.create_session(request).await.unwrap();
+
+        let inner_list = inner
+            .list(SessionQuery::default())
+            .await
+            .expect("the inner service's list");
+        assert!(
+            inner_list
+                .iter()
+                .any(|summary| summary.session_id == created.session_id),
+            "the inner service lists the session: {inner_list:?}"
+        );
+        let listed = wrapper
+            .list(SessionQuery::default())
+            .await
+            .expect("the wrapper's list");
+        assert!(
+            listed.is_empty(),
+            "the wrapper's list names no session: {listed:?}"
+        );
+    }
+
+    /// The wrapper's list names no session of the inner list, whether the
+    /// inner list says that the session runs a turn or not.
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[test]
+    fn mob_cli_session_service_names_no_listed_session_running_or_not() {
+        let listed = [false, true]
+            .into_iter()
+            .map(|is_active| meerkat_core::service::SessionSummary {
+                session_id: SessionId::new(),
+                created_at: std::time::SystemTime::UNIX_EPOCH,
+                updated_at: std::time::SystemTime::UNIX_EPOCH,
+                message_count: 1,
+                total_tokens: 0,
+                is_active,
+                labels: std::collections::BTreeMap::new(),
+            })
+            .collect::<Vec<_>>();
+        let named = MobCliSessionService::named_to_mobs(listed);
+        assert!(
+            named.is_empty(),
+            "an inner list of a session at rest and a session in a turn names none: {named:?}"
+        );
+    }
+
     /// The CLI's persistent mob session wrapper forwards the cold predecessor
     /// settlement to its inner service: the settlement's own checks answer (a
     /// claim of another session refused `ClaimNotOwned`, nothing touched),
@@ -42402,6 +43447,17 @@ default_model = "gpt-5.4"
     #[cfg(all(feature = "mob", feature = "session-store"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_repair_blocked_mob_member_retires_on_the_cli_mob_host() {
+        retire_repair_blocked_mob_worker(false).await;
+    }
+
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_repair_blocked_mob_member_retires_with_a_newer_durable_transcript() {
+        retire_repair_blocked_mob_worker(true).await;
+    }
+
+    #[cfg(all(feature = "mob", feature = "session-store"))]
+    async fn retire_repair_blocked_mob_worker(newer_transcript: bool) {
         let temp = tempfile::tempdir().expect("tempdir must be created");
         let session_store = sqlite_session_store(&temp);
         let runtime_store: Arc<dyn meerkat_runtime::RuntimeStore> =
@@ -42491,6 +43547,34 @@ default_model = "gpt-5.4"
         .await
         .expect("the degraded runtime loop exits");
 
+        // A late commit can advance the stored transcript after the live
+        // actor has lost its runtime registration. Place the two sides
+        // of that boundary explicitly so this test needs no timing race.
+        let stored_revision = if newer_transcript {
+            let before = runtime_store
+                .load_session_snapshot(&runtime_id)
+                .await
+                .expect("load the worker snapshot")
+                .expect("the worker has a durable body");
+            let mut successor =
+                Session::from_persisted_bytes(&before).expect("decode the worker snapshot");
+            successor.push(meerkat_core::types::Message::User(
+                meerkat_core::types::UserMessage::text("late committed input"),
+            ));
+            runtime_store
+                .commit_session_snapshot(
+                    &runtime_id,
+                    meerkat_runtime::SerializedSessionSnapshot {
+                        session_snapshot: serde_json::to_vec(&successor).unwrap().into(),
+                    },
+                )
+                .await
+                .expect("advance the stored transcript");
+            Some(successor.messages().len())
+        } else {
+            None
+        };
+
         let retired = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 match handle.retire(identity.clone()).await {
@@ -42536,6 +43620,20 @@ default_model = "gpt-5.4"
             Some(meerkat_runtime::RuntimeState::Retired),
             "the worker's runtime is durably Retired"
         );
+        if let Some(expected) = stored_revision {
+            let after = runtime_store
+                .load_session_snapshot(&runtime_id)
+                .await
+                .expect("load the retired body")
+                .expect("retirement preserves the body");
+            let saved = Session::from_persisted_bytes(&after).expect("decode the retired body");
+            assert_eq!(saved.messages().len(), expected);
+            assert!(
+                matches!(saved.messages().last(), Some(meerkat_core::types::Message::User(m))
+                    if m.text_content() == "late committed input"),
+                "the committed input survived retirement",
+            );
+        }
     }
 
     /// A member retired on a mob state over rkat's persistent surface has a
@@ -43329,6 +44427,101 @@ default_model = "gpt-5.4"
         ) -> Result<(), meerkat::ScheduleDomainError> {
             self.host.make_wake_target_live(session_id).await
         }
+    }
+
+    /// The session a scheduled fire creates stands in the schedule's own
+    /// realm. On this host that is the realm the persistence was opened
+    /// for: the schedule service the host takes from it states that realm,
+    /// and a session the host's schedule session host builds from a create
+    /// spec that names no realm stands in it.
+    #[cfg(feature = "session-store")]
+    #[tokio::test]
+    async fn test_cli_schedule_service_stands_in_the_realm_its_scheduled_sessions_are_built_in() {
+        let temp = tempfile::tempdir().expect("tempdir must be created");
+        let scope = test_scope(temp.path().to_path_buf(), "schedule-home");
+        let (_, persistence) = create_persistence_bundle(&scope)
+            .await
+            .expect("the realm opens");
+        let own = meerkat_core::RealmId::parse("schedule-home").expect("realm id");
+        assert_eq!(
+            persistence.schedule_service().realm(),
+            Some(own.clone()),
+            "the schedule service states the realm the persistence was opened for"
+        );
+
+        let factory = AgentFactory::new(temp.path().join("sessions"))
+            .session_store(persistence.session_store())
+            .builtins(false)
+            .shell(false);
+        let (service, runtime_adapter) = build_cli_runtime_backed_service_with_defaults(
+            factory,
+            Config::default(),
+            persistence,
+            temp.path().join("config_state.json"),
+            None,
+            None,
+            None,
+        )
+        .expect("compose the CLI runtime-backed service");
+
+        // What the CLI's schedule session host builds from a create spec
+        // that names no realm.
+        let session_id = SessionId::new();
+        let bindings = runtime_adapter
+            .prepare_bindings(session_id.clone())
+            .await
+            .expect("runtime bindings should be prepared");
+        let create = meerkat::SessionMaterializationSpec {
+            model: "gpt-5.4".to_string(),
+            system_prompt: None,
+            max_tokens: Some(32),
+            provider: None,
+            output_schema: None,
+            structured_output_retries: None,
+            provider_params: None,
+            comms_name: None,
+            peer_meta: None,
+            labels: Default::default(),
+            preload_skills: Vec::new(),
+            additional_instructions: Vec::new(),
+            realm_id: None,
+            instance_id: None,
+            backend: None,
+            config_generation: None,
+            keep_alive: false,
+            app_context: None,
+        };
+        let mut build = cli_scheduled_session_build(&create, session_id.clone(), None, bindings);
+        let llm_override: Arc<dyn LlmClient> = Arc::new(meerkat_client::TestClient::default());
+        build.llm_client_override = Some(meerkat::encode_llm_client_override_for_service(
+            llm_override,
+        ));
+        service
+            .create_session(CreateSessionRequest {
+                injected_context: Vec::new(),
+                model: create.model.clone(),
+                prompt: String::new().into(),
+                system_prompt: meerkat::SystemPromptOverride::Inherit,
+                max_tokens: create.max_tokens,
+                event_tx: None,
+                initial_turn: meerkat_core::service::InitialTurnPolicy::Defer,
+                deferred_prompt_policy: DeferredPromptPolicy::Discard,
+                build: Some(build),
+                labels: None,
+            })
+            .await
+            .expect("the scheduled session is built");
+        let session = service
+            .export_live_session(&session_id)
+            .await
+            .expect("the built session exports");
+        assert_eq!(
+            session
+                .session_metadata()
+                .and_then(|metadata| metadata.realm_id),
+            Some(own),
+            "a create spec that names no realm is built in the schedule's own realm"
+        );
     }
 
     /// The CLI's schedule host reads the work item a wake refers to as the
@@ -45374,7 +46567,7 @@ auth_profile = "openai_key"
         let mut config = Config::default();
         config.agent.model = "claude-opus-4-7".to_string();
         config.models.anthropic = "custom-anthropic".to_string();
-        let resolved = resolve_cli_create_session_model(&config, None, None, None)
+        let resolved = resolve_cli_create_session_model(&config, None, None, None, None)
             .expect("CLI lowers through shared resolver");
         assert_eq!(resolved.model, "claude-opus-4-7");
         assert_eq!(resolved.provider, meerkat_core::Provider::Anthropic);
@@ -45386,7 +46579,7 @@ auth_profile = "openai_key"
         config.agent.model = "gpt-5.5".to_string();
         config.models.anthropic = "claude-sonnet-4-6".to_string();
         let resolved =
-            resolve_cli_create_session_model(&config, None, Some(Provider::Anthropic), None)
+            resolve_cli_create_session_model(&config, None, Some(Provider::Anthropic), None, None)
                 .expect("CLI provider constraint resolves");
         assert_eq!(resolved.model, "claude-sonnet-4-6");
         assert_eq!(resolved.provider, meerkat_core::Provider::Anthropic);
@@ -45494,9 +46687,14 @@ supports_reasoning = true
             )
             .expect("valid self-hosted config");
 
-        let resolved =
-            resolve_cli_create_session_model(&config, Some("gemma-4-e2b".to_string()), None, None)
-                .expect("self-hosted alias resolves");
+        let resolved = resolve_cli_create_session_model(
+            &config,
+            Some("gemma-4-e2b".to_string()),
+            None,
+            None,
+            None,
+        )
+        .expect("self-hosted alias resolves");
         assert_eq!(resolved.provider, meerkat_core::Provider::SelfHosted);
     }
 
@@ -45504,7 +46702,7 @@ supports_reasoning = true
     fn test_resolve_cli_create_session_model_rejects_uncatalogued_model_without_provider() {
         let config = Config::default();
         let error =
-            resolve_cli_create_session_model(&config, Some("gpt-4".to_string()), None, None)
+            resolve_cli_create_session_model(&config, Some("gpt-4".to_string()), None, None, None)
                 .expect_err("uncatalogued model must not silently choose a provider");
         assert!(error.to_string().contains("cannot infer provider"));
     }
@@ -45517,6 +46715,7 @@ supports_reasoning = true
             &config,
             Some("gpt-5.4".to_string()),
             Some(Provider::Anthropic),
+            None,
             None,
         )
         .expect_err("explicit provider must match catalog ownership");
@@ -45580,8 +46779,9 @@ supports_reasoning = true
             profile: None,
             origin: meerkat_core::connection::BindingOrigin::Configured,
         };
-        let resolved = resolve_cli_create_session_model(&config, None, None, Some(auth_binding))
-            .expect("inherited auth binding resolves");
+        let resolved =
+            resolve_cli_create_session_model(&config, None, None, Some(auth_binding), None)
+                .expect("inherited auth binding resolves");
 
         assert_eq!(resolved.provider, meerkat_core::Provider::Gemini);
         assert_eq!(resolved.model, "gemini-3.1-flash-lite-preview");
@@ -45637,6 +46837,7 @@ supports_reasoning = true
             Some("gpt-5.5".to_string()),
             None,
             Some(auth_binding),
+            None,
         )
         .expect_err("explicit model/provider must match auth binding provider");
 
@@ -46018,6 +47219,138 @@ supports_reasoning = true
         assert!(!tokio::fs::try_exists(&paths.root).await.unwrap());
     }
 
+    /// The realms roots under `state_root` that were synced after a removal.
+    #[cfg(unix)]
+    fn realms_root_syncs_under(state_root: &std::path::Path) -> Vec<PathBuf> {
+        REALMS_ROOT_SYNCS
+            .lock()
+            .expect("realms root syncs")
+            .iter()
+            .filter(|path| path.starts_with(state_root))
+            .cloned()
+            .collect()
+    }
+
+    #[cfg(unix)]
+    async fn generated_realm(state_root: &std::path::Path, realm_id: &str) {
+        let _manifest = meerkat_store::ensure_realm_manifest_in(
+            state_root,
+            realm_id,
+            Some(meerkat_store::RealmBackend::Sqlite),
+            Some(meerkat_store::RealmOrigin::Generated),
+        )
+        .await
+        .expect("create manifest");
+    }
+
+    /// `rkat realm delete` makes the removal durable itself: one sync of
+    /// the realms root once the realm's directory is gone. Nothing else is
+    /// certain to sync that directory afterwards.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn realm_delete_syncs_the_realms_root_after_the_removal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_root = temp.path().join("realms");
+        let realm_id = "removed-for-good";
+        generated_realm(&state_root, realm_id).await;
+        let paths = meerkat_store::realm_paths_in(&state_root, realm_id);
+        assert_eq!(paths.root.parent(), Some(state_root.as_path()));
+
+        delete_realm(&state_root, realm_id, false)
+            .await
+            .expect("delete");
+        assert!(
+            !tokio::fs::try_exists(&paths.root)
+                .await
+                .expect("look for the realm directory")
+        );
+        assert_eq!(
+            realms_root_syncs_under(&state_root),
+            [state_root.as_path()],
+            "one sync of the realms root after the removal"
+        );
+
+        // A directory that is already gone answers Ok, and its removal is
+        // made durable all the same: an earlier removal may have ended
+        // before its sync.
+        remove_realm_root_with_retries(&paths, false)
+            .await
+            .expect("already gone");
+        assert_eq!(
+            realms_root_syncs_under(&state_root),
+            [state_root.as_path(), state_root.as_path()],
+            "a second sync where the directory was already gone"
+        );
+
+        // So the command run again is the way to make a removal durable
+        // whose sync failed.
+        delete_realm(&state_root, realm_id, false)
+            .await
+            .expect("delete again");
+        assert_eq!(realms_root_syncs_under(&state_root).len(), 3);
+    }
+
+    /// The same for prune: one sync of the realms root after each realm it
+    /// removes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn realm_prune_syncs_the_realms_root_after_each_removal() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_root = temp.path().join("realms");
+        generated_realm(&state_root, "pruned-one").await;
+        generated_realm(&state_root, "pruned-two").await;
+
+        let outcome = prune_realms_inner(&state_root, true, 0, false)
+            .await
+            .expect("prune outcome");
+        assert_eq!(outcome.removed, 2);
+        assert!(outcome.leftovers.is_empty());
+        assert_eq!(
+            realms_root_syncs_under(&state_root),
+            [state_root.as_path(), state_root.as_path()],
+            "one sync of the realms root after each removal"
+        );
+    }
+
+    /// A realms root that cannot be synced fails the removal it follows:
+    /// the realm's directory is gone, and the caller is told that this is
+    /// not yet durable.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn realm_removal_reports_a_realms_root_that_cannot_be_synced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_root = temp.path().join("realms");
+        let realm_id = "removed-without-a-sync";
+        generated_realm(&state_root, realm_id).await;
+        let paths = meerkat_store::realm_paths_in(&state_root, realm_id);
+        // Writable and searchable, not readable: the realm's directory can
+        // be removed from it, and it cannot be opened for the sync.
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o300))
+            .expect("make the realms root unopenable");
+        if std::fs::File::open(&state_root).is_ok() {
+            // This user is not bound by the mode (a privileged run): the
+            // case cannot be made here.
+            std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o755))
+                .expect("restore the realms root");
+            return;
+        }
+        let removed = remove_realm_root_with_retries(&paths, false).await;
+        std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o755))
+            .expect("restore the realms root");
+        let error = removed.expect_err("a removal whose sync failed is a failed removal");
+        assert!(
+            error.to_string().contains("is not durable yet"),
+            "the failure names the missing sync: {error}"
+        );
+        assert!(
+            !paths.root.exists(),
+            "the realm's directory was removed before the sync was tried"
+        );
+        assert!(realms_root_syncs_under(&state_root).is_empty());
+    }
+
     #[test]
     fn test_resolve_scoped_session_id_accepts_session_ref_in_active_realm() {
         let sid = SessionId::new();
@@ -46306,7 +47639,7 @@ supports_reasoning = true
 
         let (config, _) = load_config(&scope).await.expect("reload config");
         assert_eq!(config.agent.model, "muse-glimmer-30b");
-        let resolved = resolve_cli_create_session_model(&config, None, None, None)
+        let resolved = resolve_cli_create_session_model(&config, None, None, None, None)
             .expect("omitted run model resolves through the configured agent default");
         assert_eq!(resolved.model, "muse-glimmer-30b");
         assert_eq!(resolved.provider, meerkat_core::Provider::SelfHosted);

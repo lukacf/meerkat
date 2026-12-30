@@ -29,9 +29,10 @@ import {
 } from "./models.js";
 import type { MetaRuntime } from "./runtime.js";
 import type { DecisionIngressDeclaration } from "./decisions.js";
-import type { ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig } from "./live.js";
+import type { ConsoleVoiceGatewayConfig, ExperimentalLiveGatewayConfig, OpenAiLiveStdioConfig } from "./live.js";
 import type { JobCredentialResolver } from "./jobs.js";
-import type { GatewayTransportFactory } from "./transport.js";
+import { checkedInitProgressHandler } from "./transport.js";
+import type { GatewayTransportFactory, InitProgressHandler } from "./transport.js";
 import type {
   RosterProvider,
   AgentCustomizer,
@@ -42,6 +43,9 @@ import type {
 // Mirror the gateway's supported-field lists (rpc_gateway.rs); the runtime
 // checks exist so plain-JS callers fail loud on typos the way TS callers do
 // at compile time.
+
+/** The shortest console log retention a gateway takes: one hour. */
+const CONSOLE_LOG_MIN_RETENTION_MS = 60 * 60 * 1_000;
 
 const AGENT_MEMORY_KEYS = new Set([
   "enabled",
@@ -73,14 +77,18 @@ const CONTENT_TRUST_KEYS = new Set([
 
 const DISTILLER_KEYS = new Set([
   "enabled",
+  "guidance",
   "runsPerHour",
   "minInteractions",
+  "maxOutputTokens",
+  "max_output_tokens",
   "model",
 ]);
 
 const STEWARD_KEYS = new Set([
   "enabled",
   "cadence",
+  "guidance",
   "model",
   "perMob",
   "runsPerDay",
@@ -88,6 +96,12 @@ const STEWARD_KEYS = new Set([
   "maxOutputTokens",
   "max_output_tokens",
   "writeScopes",
+  "promotionGate",
+]);
+
+const PROMOTION_GATE_KEYS = new Set([
+  "requestedApprover",
+  "approvalTimeoutMs",
 ]);
 
 const HYGIENIST_KEYS = new Set([
@@ -109,6 +123,27 @@ function rejectUnknownKeys(
       `${context} got unsupported option(s): ${unknown.join(", ")}`,
     );
   }
+}
+
+/**
+ * The output-token ceiling of one agent memory stage, under either spelling
+ * its options take: `maxOutputTokens`, or the gateway's own key
+ * `max_output_tokens`. Both spellings with different values are refused:
+ * neither is the caller's word more than the other.
+ */
+function stageMaxOutputTokens(stage: object, context: string): unknown {
+  const options = stage as {
+    maxOutputTokens?: unknown;
+    max_output_tokens?: unknown;
+  };
+  const camel = options.maxOutputTokens;
+  const snake = options.max_output_tokens;
+  if (camel !== undefined && snake !== undefined && camel !== snake) {
+    throw new Error(
+      `${context} got maxOutputTokens and max_output_tokens with different values; give one of them`,
+    );
+  }
+  return camel !== undefined ? camel : snake;
 }
 
 // -- Builder config -------------------------------------------------------
@@ -144,6 +179,8 @@ export interface MetaBuilderConfig {
   meerkatConfigPath: string | null;
   /** `runtime_options.provider_credentials_root`; absent or `null` sends nothing. */
   providerCredentialsRoot?: string | null;
+  /** `runtime_options.session_identity_config_root`; absent or `null` sends nothing. */
+  sessionIdentityConfigRoot?: string | null;
   /** `runtime_options.native_realm`; absent or `null` sends nothing. */
   nativeRealm?: NativeRealm | null;
   /** `runtime_options.member_auth_binding`; absent or `null` sends nothing. */
@@ -153,8 +190,14 @@ export interface MetaBuilderConfig {
   allowRemote: boolean | null;
   consoleRequireAppAuth: boolean | null;
   consoleReadOnly: boolean | null;
+  /** `runtime_options.console_allowed_origins`; absent, `null` or empty sends nothing. */
+  consoleAllowedOrigins?: readonly string[] | null;
   /** `runtime_options.console_list_nested_mobs`; `null` sends nothing. */
   consoleListNestedMobs: boolean | null;
+  /** `runtime_options.console_mcp`; absent or `null` sends nothing. */
+  consoleMcp?: boolean | null;
+  /** `runtime_options.console_log.retention_ms`; `null` sends nothing. */
+  consoleLogRetentionMs: number | null;
   consoleFetchTimeoutMs: number | null;
   demoLlm: boolean;
   memberCommsAddress: string | null;
@@ -192,6 +235,12 @@ export interface MetaBuilderConfig {
    * fails. Running out throws `InitOutcomeUnknownError`.
    */
   initDeadlineMs: number | null;
+  /**
+   * Observer of the gateway's startup phases (`onInitProgress()`): called
+   * with one `InitProgress` per `meta/init_progress` line. `null` or absent
+   * observes nothing.
+   */
+  initProgressHandler?: InitProgressHandler | null;
   /** The `meta/init` parameter `shutdown_in_flight_drain_ms`; `null` sends nothing. */
   shutdownInFlightDrainMs: number | null;
   modules: unknown[];
@@ -201,8 +250,8 @@ export interface MetaBuilderConfig {
   topologyProvider: TopologyProvider | null;
   jobCredentialResolver: JobCredentialResolver | null;
   experimentalLiveConfig: ExperimentalLiveGatewayConfig | null;
-  openaiLiveConfig: OpenAiLiveGatewayConfig | null;
-  consoleVoiceConfig?: OpenAiLiveGatewayConfig | null;
+  openaiLiveConfig: OpenAiLiveStdioConfig | null;
+  consoleVoiceConfig?: ConsoleVoiceGatewayConfig | null;
 }
 
 function defaultConfig(): MetaBuilderConfig {
@@ -218,6 +267,7 @@ function defaultConfig(): MetaBuilderConfig {
     accessConfigPath: null,
     meerkatConfigPath: null,
     providerCredentialsRoot: null,
+    sessionIdentityConfigRoot: null,
     nativeRealm: null,
     memberAuthBinding: null,
     httpListen: null,
@@ -225,7 +275,10 @@ function defaultConfig(): MetaBuilderConfig {
     allowRemote: null,
     consoleRequireAppAuth: null,
     consoleReadOnly: null,
+    consoleAllowedOrigins: null,
     consoleListNestedMobs: null,
+    consoleMcp: null,
+    consoleLogRetentionMs: null,
     consoleFetchTimeoutMs: null,
     demoLlm: false,
     memberCommsAddress: null,
@@ -243,6 +296,7 @@ function defaultConfig(): MetaBuilderConfig {
     gatewayTimeoutMs: null,
     gatewayBin: null,
     initDeadlineMs: null,
+    initProgressHandler: null,
     shutdownInFlightDrainMs: null,
     modules: [],
     persistentState: null,
@@ -354,6 +408,7 @@ export class MetaBuilder {
    * ```ts
    * import { eventLog } from "@rkat/meta-sdk";
    * Meta.builder().eventLog(eventLog.memory({ batchSize: 64 }));
+   * Meta.builder().eventLog(eventLog.memory({ maxEvents: 20_000 }));
    * Meta.builder().eventLog(eventLog.nullStore());
    * ```
    *
@@ -362,6 +417,14 @@ export class MetaBuilder {
    * dropped) and rejects anything else at startup. Without this call no
    * events are ingested at all. The legacy raw form
    * `eventLog({ storage: ..., batch_size: ... })` keeps working.
+   *
+   * The memory store keeps its newest events within `maxEvents` events and
+   * `maxBytes` bytes; a limit that is not named has the gateway's default,
+   * and `unbounded: true` keeps every event. A launch that names one of the
+   * three (in the raw form: `max_events`, `max_bytes`, `unbounded`) is
+   * refused with `CapabilityUnavailableError`, once `meta/init` has settled,
+   * by a gateway without the `event_log_retention` feature capability: such
+   * a gateway would ignore the key and keep every event.
    */
   eventLog(
     options: { toDict(): Record<string, unknown> } | { storage: unknown; [key: string]: unknown },
@@ -479,6 +542,48 @@ export class MetaBuilder {
   }
 
   /**
+   * Keep the members' comms key pairs under `rootPath`.
+   *
+   * Emitted as `runtime_options.session_identity_config_root`. A member on
+   * in-process comms has a key pair of its own, one directory per session.
+   * With this root the gateway keeps them under
+   * `<rootPath>/.rkat/session_comms_identity` and looks nowhere else. Without
+   * it they are under the per-user default of the account that runs the
+   * gateway: `$XDG_STATE_HOME/meerkat/session_comms_identity` (else
+   * `~/.local/state/meerkat/session_comms_identity`) on Linux,
+   * `~/Library/Application Support/meerkat/session_comms_identity` on macOS.
+   *
+   * A restored member's comms endpoint must match the one its state recorded,
+   * so a start that does not find the key pairs brings every restored member
+   * up broken. Keep the root on storage that survives a restart and moves
+   * with the state directory, and pass the same root on every reopen: a start
+   * on another host with that state and that root then recovers as a restart
+   * on the same host does. Turning the root on, or changing it, for members
+   * whose key pairs are elsewhere marks each of them broken at the next
+   * start: copy their per-session directories into
+   * `<rootPath>/.rkat/session_comms_identity` first.
+   *
+   * The same root is the user-global convention root of the agents the
+   * gateway builds, which Meerkat consults when it resolves skill
+   * repositories. Pass an absolute path: the gateway takes the path as it is
+   * given and does not check that the directory exists. A relative path is
+   * not refused: it resolves against the working directory of the gateway
+   * process, which is this host's own when the SDK starts the gateway, so a
+   * host started from another directory looks for the key pairs in another
+   * place. Opt-in: without this call the gateway keeps the per-user default
+   * as before. Mirrors the Python builder's
+   * `session_identity_config_root(path)` and the Rust builder's
+   * `session_identity_config_root`.
+   */
+  sessionIdentityConfigRoot(rootPath: string): this {
+    if (!rootPath.trim()) {
+      throw new Error("sessionIdentityConfigRoot path must not be empty");
+    }
+    this._config.sessionIdentityConfigRoot = rootPath;
+    return this;
+  }
+
+  /**
    * Build every agent from a native realm's effective configuration.
    *
    * Emitted as `runtime_options.native_realm`. `realm.realmId` names a realm
@@ -535,13 +640,13 @@ export class MetaBuilder {
   }
 
   /**
-   * Install the public OpenAI Live (`gpt-live-1.1`) stdio registration
+   * Install the public OpenAI Live stdio registration
    * (`runtime_options.openai_live`).
    *
    * The gateway remains disabled when omitted. The selected binary must be
    * compiled with `openai-live`. Mutually exclusive with `experimentalLive`.
    */
-  openaiLive(config: OpenAiLiveGatewayConfig): this {
+  openaiLive(config: OpenAiLiveStdioConfig): this {
     this._config.openaiLiveConfig = config;
     return this;
   }
@@ -550,8 +655,10 @@ export class MetaBuilder {
    * Register authenticated console voice (`runtime_options.console_voice`).
    * Requires persistent sessions, console auth, and an `openai-live` gateway.
    * The principal must match the authenticated console subject.
+   * Set `instantConnect` to `true` for signed webhook startup or
+   * `"automatic"` for webhook-free startup. The default is off.
    */
-  consoleVoice(config: OpenAiLiveGatewayConfig): this {
+  consoleVoice(config: ConsoleVoiceGatewayConfig): this {
     this._config.consoleVoiceConfig = config;
     return this;
   }
@@ -579,6 +686,39 @@ export class MetaBuilder {
   }
 
   /**
+   * List the origins whose pages this gateway's console answers.
+   *
+   * Emitted as `runtime_options.console_allowed_origins`. A browser page of
+   * a listed origin (another gateway's console that lists this gateway, for
+   * one) may ask this console's routes with the credentials the browser
+   * holds for this gateway. Listing an origin lets that origin's pages act
+   * at this gateway as whoever is signed in here, within its rules: the
+   * caller is whoever those credentials name here, and this gateway's
+   * access rules decide every read and every write. The answer is given
+   * only while access control is on; while it is off a request from a
+   * listed origin is refused (403 `remote_reach_refused`, reason
+   * `access_control_off`).
+   *
+   * Each origin is an `http` or `https` origin (scheme, host, optional
+   * port) with no path, at most 32 of them. The gateway is the one parser:
+   * this setter passes the strings on as they are, and the gateway refuses
+   * the launch for a value outside the form. Without this call, or with an
+   * empty list, nothing is sent and no origin is listed. A gateway older
+   * than the option refuses the launch as an unsupported runtime option.
+   * Mirrors the Python builder's `console_allowed_origins`.
+   */
+  consoleAllowedOrigins(origins: readonly string[]): this {
+    if (!Array.isArray(origins)) {
+      throw new Error("consoleAllowedOrigins must be a list of origin strings");
+    }
+    if (origins.some((origin) => typeof origin !== "string" || !origin)) {
+      throw new Error("consoleAllowedOrigins must hold non-empty origin strings");
+    }
+    this._config.consoleAllowedOrigins = [...origins];
+    return this;
+  }
+
+  /**
    * Set whether the console lists the mobs nested under the gateway's mob.
    *
    * Emitted as `runtime_options.console_list_nested_mobs`. The gateway
@@ -589,6 +729,55 @@ export class MetaBuilder {
    */
   consoleListNestedMobs(listed: boolean): this {
     this._config.consoleListNestedMobs = listed;
+    return this;
+  }
+
+  /**
+   * Serve the Console's MCP door, `POST /console/mcp`.
+   *
+   * Emitted as `runtime_options.console_mcp`. The gateway default serves no
+   * such path. With the option on, the gateway checks the caller's
+   * Console access and the credential's permissions. Since Meta 0.9.26,
+   * a named personal token with the Decide approvals permission can let
+   * a client decide approvals as the signed-in user. Existing credentials
+   * keep their original tools.
+   *
+   * The gateway then names
+   * `"console_mcp"` among its feature capabilities (`supportsConsoleMcp`),
+   * and `MetaRuntime.consoleMcpUrl` is the door's address. A gateway older
+   * than the option refuses the launch as an unsupported runtime option.
+   */
+  consoleMcp(enabled = true): this {
+    this._config.consoleMcp = enabled;
+    return this;
+  }
+
+  /**
+   * Declare how long the console log keeps the frames retention removes.
+   *
+   * Emitted as `runtime_options.console_log = { retention_ms }`, a whole
+   * number of milliseconds, at least 3600000 (one hour). The gateway then
+   * removes, at its start and every hour, the console log's frames older
+   * than that from the old end of the log, and keeps the frames a person
+   * looks back for however old they are: send records, private replies,
+   * agent lifecycle records, app locators and the record of each removal.
+   * Without this call nothing is sent and the console log keeps every
+   * frame. A gateway older than the option refuses the launch as an
+   * unsupported runtime option.
+   */
+  consoleLog(options: { retentionMs: number }): this {
+    const retentionMs = options?.retentionMs;
+    if (typeof retentionMs !== "number" || !Number.isSafeInteger(retentionMs)) {
+      throw new Error(
+        "consoleLog retentionMs must be a whole number of milliseconds",
+      );
+    }
+    if (retentionMs < CONSOLE_LOG_MIN_RETENTION_MS) {
+      throw new Error(
+        `consoleLog retentionMs must be at least ${CONSOLE_LOG_MIN_RETENTION_MS} (one hour)`,
+      );
+    }
+    this._config.consoleLogRetentionMs = retentionMs;
     return this;
   }
 
@@ -860,6 +1049,10 @@ export class MetaBuilder {
    * });
    * ```
    *
+   * The optional `model_choices` policy member maps profile names to arrays
+   * of explicit model IDs. An absent or empty map permits only inheritance.
+   * Listing IDs does not grant permission to create agents.
+   *
    * The outcomes of this release are `allow`, `require_approval` (with an
    * `approver`) and `deny`; a policy that names `notify` or `review` is
    * refused at init. The policy needs a persistent launch
@@ -963,13 +1156,30 @@ export class MetaBuilder {
       ownMemoryOnlyProfiles?: string[];
       distiller?: boolean | {
         enabled?: boolean;
+        /**
+         * What belongs in agent memory in this deployment and what belongs
+         * in another system the deployment has (an order system, a wiki, a
+         * ticket tracker): the last section of the stage's prompt. At most
+         * 4096 bytes of UTF-8; the gateway refuses a longer one whole at
+         * init, and an empty one. A stage without it sends the prompt it
+         * always sent. A run under guidance names it by a `sha256:` version
+         * of the text.
+         */
+        guidance?: string;
         runsPerHour?: number;
         minInteractions?: number;
+        /** Output-token ceiling for the distill call. Unset keeps the profile default. */
+        maxOutputTokens?: number;
         model?: string;
       };
       steward?: boolean | {
         enabled?: boolean;
         cadence?: string;
+        /**
+         * As the distiller's `guidance`: the last section of the two prompts
+         * of a dream that decide what memory keeps.
+         */
+        guidance?: string;
         model?: string;
         perMob?: boolean;
         runsPerDay?: number;
@@ -985,6 +1195,19 @@ export class MetaBuilder {
          * records of every identity it covers.
          */
         writeScopes?: "all" | "identity" | "own_identity";
+        /**
+         * Who decides the steward's promotion gates and how long one stays
+         * open. `requestedApprover` is the approver id the gate names: only
+         * a decision made as that approver is accepted. `approvalTimeoutMs`
+         * is the gate's window, from 1000 to 604800000 (seven days); a gate
+         * nobody decides in time expires and commits nothing. Each is
+         * optional: without one the gate names no approver, or stays open
+         * for the gating default of sixty seconds, as before.
+         */
+        promotionGate?: {
+          requestedApprover?: string;
+          approvalTimeoutMs?: number;
+        };
       };
       /**
        * PARKED. Only disabled compatibility forms are accepted. The internal
@@ -1085,11 +1308,22 @@ export class MetaBuilder {
         if (config.distiller.enabled !== undefined) {
           distiller.enabled = config.distiller.enabled;
         }
+        if (config.distiller.guidance !== undefined) {
+          // Forwarded as given: the gateway validates it.
+          distiller.guidance = config.distiller.guidance;
+        }
         if (config.distiller.runsPerHour !== undefined) {
           distiller.runs_per_hour = config.distiller.runsPerHour;
         }
         if (config.distiller.minInteractions !== undefined) {
           distiller.min_interactions = config.distiller.minInteractions;
+        }
+        const distillerCeiling = stageMaxOutputTokens(
+          config.distiller,
+          "agentMemory distiller",
+        );
+        if (distillerCeiling !== undefined) {
+          distiller.max_output_tokens = distillerCeiling;
         }
         if (config.distiller.model !== undefined) {
           distiller.model = config.distiller.model;
@@ -1109,14 +1343,23 @@ export class MetaBuilder {
         if (config.steward.cadence !== undefined) {
           steward.cadence = config.steward.cadence;
         }
+        if (config.steward.guidance !== undefined) {
+          steward.guidance = config.steward.guidance;
+        }
         if (config.steward.model !== undefined) {
           steward.model = config.steward.model;
         }
         if (config.steward.perMob !== undefined) {
           steward.per_mob = config.steward.perMob;
         }
-        if (config.steward.maxOutputTokens !== undefined) {
-          steward.max_output_tokens = config.steward.maxOutputTokens;
+        // Either spelling is forwarded: a spelling that passes the check
+        // above and is then left out would be dropped without a word.
+        const stewardCeiling = stageMaxOutputTokens(
+          config.steward,
+          "agentMemory steward",
+        );
+        if (stewardCeiling !== undefined) {
+          steward.max_output_tokens = stewardCeiling;
         }
         if (config.steward.runsPerDay !== undefined) {
           steward.runs_per_day = config.steward.runsPerDay;
@@ -1126,6 +1369,33 @@ export class MetaBuilder {
         }
         if (config.steward.writeScopes !== undefined) {
           steward.write_scopes = config.steward.writeScopes;
+        }
+        if (config.steward.promotionGate !== undefined) {
+          const gate: unknown = config.steward.promotionGate;
+          if (gate === null || typeof gate !== "object" || Array.isArray(gate)) {
+            // A gate that is no object is sent as given: the gateway
+            // refuses it at init, as it refuses every value of this option
+            // it cannot honour.
+            steward.promotion_gate = gate;
+          } else {
+            rejectUnknownKeys(
+              gate,
+              PROMOTION_GATE_KEYS,
+              "agentMemory steward promotionGate",
+            );
+            const given = gate as {
+              requestedApprover?: unknown;
+              approvalTimeoutMs?: unknown;
+            };
+            const promotionGate: Record<string, unknown> = {};
+            if (given.requestedApprover !== undefined) {
+              promotionGate.requested_approver = given.requestedApprover;
+            }
+            if (given.approvalTimeoutMs !== undefined) {
+              promotionGate.approval_timeout_ms = given.approvalTimeoutMs;
+            }
+            steward.promotion_gate = promotionGate;
+          }
         }
         wire.steward = steward;
       }
@@ -1158,8 +1428,12 @@ export class MetaBuilder {
         if (config.hygienist.model !== undefined) {
           hygienist.model = config.hygienist.model;
         }
-        if (config.hygienist.maxOutputTokens !== undefined) {
-          hygienist.max_output_tokens = config.hygienist.maxOutputTokens;
+        const hygienistCeiling = stageMaxOutputTokens(
+          config.hygienist,
+          "agentMemory hygienist",
+        );
+        if (hygienistCeiling !== undefined) {
+          hygienist.max_output_tokens = hygienistCeiling;
         }
         wire.hygienist = hygienist;
       }
@@ -1255,13 +1529,55 @@ export class MetaBuilder {
    * reader failing. Set a deadline only when the host has its own startup
    * budget: running out throws `InitOutcomeUnknownError`, because the gateway
    * may already have changed native state, and the gateway is asked to shut
-   * down.
+   * down. The deadline is noticed on this process's event loop: if the loop
+   * is busy when it passes, an init that has settled by the time the loop is
+   * free again is reported as it settled.
    */
   initDeadline(ms: number | null): this {
     if (ms !== null && (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0)) {
       throw new TypeError("initDeadline must be a positive finite number of milliseconds or null");
     }
     this._config.initDeadlineMs = ms;
+    return this;
+  }
+
+  /**
+   * Observe the gateway's startup phases while `connect()` waits.
+   *
+   * A gateway that accepted `meta/init` names each startup phase as it enters
+   * it (`storage` ... `restore` ... `serve`, and `cleanup` before a failed
+   * settlement). `handler` is called once per phase with an `InitProgress`
+   * (`initId` and `phase`, as the gateway sent them), in the gateway's order.
+   * Every call happens before `connect()` resolves or rejects, and none after
+   * it:
+   *
+   * ```ts
+   * const rt = await Meta.builder()
+   *   .mob("mob.toml")
+   *   .onInitProgress((progress) => console.log(`gateway: ${progress.phase}`))
+   *   .build();
+   * ```
+   *
+   * If the wait ends with `InitOutcomeUnknownError`, the error's `lastPhase`
+   * is the last phase the handler was given.
+   *
+   * The handler only observes. Its return value is ignored; what it throws,
+   * or a promise it returns that rejects, is reported with `console.warn` and
+   * dropped, and the init goes on. `null` removes it. An older gateway that
+   * answers `meta/init` with one final response sends no phases, so the
+   * handler is never called.
+   *
+   * Keep it short. The gateway asks for no answer to a progress line, so it
+   * never waits for the handler itself. A handler that blocks does hold up
+   * this process's event loop, which also runs the provider callbacks the
+   * gateway makes during startup (one that arrives meanwhile starts only
+   * when the handler returns, while the gateway's bound on it keeps running)
+   * and notices `initDeadline` (a deadline that passes meanwhile is noticed
+   * when the handler returns, and an init that has settled by then is
+   * reported as it settled).
+   */
+  onInitProgress(handler: InitProgressHandler | null): this {
+    this._config.initProgressHandler = checkedInitProgressHandler(handler);
     return this;
   }
 

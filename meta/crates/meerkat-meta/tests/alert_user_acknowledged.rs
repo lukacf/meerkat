@@ -909,6 +909,17 @@ fn an_agents_alert_is_acknowledged_by_a_person_who_sees_it_and_the_agent_is_told
         json!(-32602),
         "an alert takes no reject: {rejected}"
     );
+    // The refusal names the field at fault, and the alert takes the
+    // corrected request below.
+    assert_eq!(
+        rejected["error"]["data"],
+        json!({
+            "kind": "decision_field_invalid",
+            "field": { "name": "decision" },
+            "reason": "not_accepted",
+        }),
+        "the refusal names the decision as the field at fault: {rejected}"
+    );
     let acknowledged = gateway.console_rpc(
         &viewer,
         DECIDE,
@@ -1154,6 +1165,15 @@ fn the_embedding_host_reads_and_acknowledges_an_alert_over_stdio_and_the_agent_i
         unnamed["error"].is_object(),
         "a stdio decide names its approver: {unnamed}"
     );
+    assert_eq!(
+        unnamed["error"]["data"],
+        json!({
+            "kind": "decision_field_invalid",
+            "field": { "name": "approver_id" },
+            "reason": "required",
+        }),
+        "the refusal names the approver as the field the request lacks: {unnamed}"
+    );
     let mut reject = acknowledge(&alert_id, &shown["subject_digest"]);
     reject["approver_id"] = json!(HOST_APPROVER);
     reject["decision"] = json!("reject");
@@ -1163,6 +1183,15 @@ fn the_embedding_host_reads_and_acknowledges_an_alert_over_stdio_and_the_agent_i
         rejected["error"]["code"],
         json!(-32602),
         "an alert takes no reject over stdio: {rejected}"
+    );
+    assert_eq!(
+        rejected["error"]["data"],
+        json!({
+            "kind": "decision_field_invalid",
+            "field": { "name": "decision" },
+            "reason": "not_accepted",
+        }),
+        "the refusal names the decision as the field at fault: {rejected}"
     );
     let still = gateway.request(ALERTS_READ, json!({}), SETTLE_TIMEOUT);
     assert_eq!(

@@ -15539,6 +15539,7 @@ pub struct State {
     pub peer_send_last_states_b: std::collections::BTreeMap<PeerCorrelationId, PeerSendState>,
     pub peer_sends_recording_b: bool,
     pub recovery_discarded_cursor_inputs: std::collections::BTreeSet<String>,
+    pub op_left_at_owner_reload: std::collections::BTreeSet<String>,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -17227,6 +17228,7 @@ impl std::fmt::Debug for State {
                 "recovery_discarded_cursor_inputs",
                 &self.recovery_discarded_cursor_inputs,
             )
+            .field("op_left_at_owner_reload", &self.op_left_at_owner_reload)
             .finish()
     }
 }
@@ -20339,6 +20341,25 @@ pub mod inputs {
         pub run_id: RunId,
         pub input_id: String,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordOperationLeftAtOwnerReload {
+        pub operation_id: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ObserveBoundaryCancellation {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct PlanBoundaryCompletion {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct ClassifyBuildReleaseIngress {
+        pub input_kind: AdmissionInputKind,
+        pub input_origin: AdmissionInputOriginKind,
+        pub has_correlation: bool,
+        pub continuation_kind: AdmissionContinuationKind,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20822,6 +20843,10 @@ pub enum Input {
     PeerSendRecorded(inputs::PeerSendRecorded),
     PeerSendStateObserved(inputs::PeerSendStateObserved),
     RecordRecoveryDiscardedCursorInput(inputs::RecordRecoveryDiscardedCursorInput),
+    RecordOperationLeftAtOwnerReload(inputs::RecordOperationLeftAtOwnerReload),
+    ObserveBoundaryCancellation(inputs::ObserveBoundaryCancellation),
+    PlanBoundaryCompletion(inputs::PlanBoundaryCompletion),
+    ClassifyBuildReleaseIngress(inputs::ClassifyBuildReleaseIngress),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -21485,6 +21510,12 @@ impl Input {
             Self::RecordRecoveryDiscardedCursorInput(_) => {
                 InputKind::RecordRecoveryDiscardedCursorInput
             }
+            Self::RecordOperationLeftAtOwnerReload(_) => {
+                InputKind::RecordOperationLeftAtOwnerReload
+            }
+            Self::ObserveBoundaryCancellation(_) => InputKind::ObserveBoundaryCancellation,
+            Self::PlanBoundaryCompletion(_) => InputKind::PlanBoundaryCompletion,
+            Self::ClassifyBuildReleaseIngress(_) => InputKind::ClassifyBuildReleaseIngress,
         }
     }
 }
@@ -21955,6 +21986,10 @@ pub enum InputKind {
     PeerSendRecorded,
     PeerSendStateObserved,
     RecordRecoveryDiscardedCursorInput,
+    RecordOperationLeftAtOwnerReload,
+    ObserveBoundaryCancellation,
+    PlanBoundaryCompletion,
+    ClassifyBuildReleaseIngress,
 }
 
 pub mod signals {
@@ -22129,7 +22164,9 @@ pub mod effects {
         pub reason: TurnCancellationReason,
     }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct TurnCheckCompaction {}
+    pub struct TurnCheckCompaction {
+        pub run_id: RunId,
+    }
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RequestCancellationAtBoundary {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -22412,8 +22449,6 @@ pub mod effects {
     pub struct IngressNotice {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct SilentIntentApplied {}
-    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-    pub struct CheckCompaction {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
     pub struct RecordTerminalOutcome {}
     #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23830,6 +23865,25 @@ pub mod effects {
     pub struct CompletionNoticeOwedClassified {
         pub owed: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct LiveHeldProviderTurnAbandoned {
+        pub channel_id: String,
+        pub superseding_interaction_id: String,
+        pub superseding_provider_turn_ref: String,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct TurnBoundaryCompletionPlanned {
+        pub run_id: RunId,
+        pub run_hooks: bool,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct TurnExtractionEntered {
+        pub run_id: RunId,
+    }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct BuildReleaseIngressClassified {
+        pub existing_only: bool,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -23905,7 +23959,6 @@ pub enum Effect {
     CompletionResolved(effects::CompletionResolved),
     IngressNotice(effects::IngressNotice),
     SilentIntentApplied(effects::SilentIntentApplied),
-    CheckCompaction(effects::CheckCompaction),
     RecordTerminalOutcome(effects::RecordTerminalOutcome),
     RecordRunAssociation(effects::RecordRunAssociation),
     RecordBoundarySequence(effects::RecordBoundarySequence),
@@ -24126,6 +24179,10 @@ pub enum Effect {
     AgentCompletionCarryOutstandingClassified(effects::AgentCompletionCarryOutstandingClassified),
     InputAcknowledgeResolved(effects::InputAcknowledgeResolved),
     CompletionNoticeOwedClassified(effects::CompletionNoticeOwedClassified),
+    LiveHeldProviderTurnAbandoned(effects::LiveHeldProviderTurnAbandoned),
+    TurnBoundaryCompletionPlanned(effects::TurnBoundaryCompletionPlanned),
+    TurnExtractionEntered(effects::TurnExtractionEntered),
+    BuildReleaseIngressClassified(effects::BuildReleaseIngressClassified),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectKind {
@@ -24200,7 +24257,6 @@ pub enum EffectKind {
     CompletionResolved,
     IngressNotice,
     SilentIntentApplied,
-    CheckCompaction,
     RecordTerminalOutcome,
     RecordRunAssociation,
     RecordBoundarySequence,
@@ -24409,6 +24465,10 @@ pub enum EffectKind {
     AgentCompletionCarryOutstandingClassified,
     InputAcknowledgeResolved,
     CompletionNoticeOwedClassified,
+    LiveHeldProviderTurnAbandoned,
+    TurnBoundaryCompletionPlanned,
+    TurnExtractionEntered,
+    BuildReleaseIngressClassified,
 }
 
 pub mod command_capabilities {
@@ -25374,14 +25434,14 @@ pub enum TransitionId {
     ResolveRuntimeCompletionCleanupArchivedRetired,
     ResolveRuntimeCompletionCleanupArchivedStopped,
     ResolveRuntimeCompletionCleanupRuntimeTerminatedInitializing,
-    /// Retired: never fired. No transition has this id any more; the
-    /// variant keeps its place so that no published discriminant moves.
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ResolveRuntimeCompletionCleanupRuntimeTerminatedIdle,
-    /// Retired: never fired. No transition has this id any more; the
-    /// variant keeps its place so that no published discriminant moves.
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ResolveRuntimeCompletionCleanupRuntimeTerminatedAttached,
-    /// Retired: never fired. No transition has this id any more; the
-    /// variant keeps its place so that no published discriminant moves.
+    /// Retired: no transition has this id any more. The variant keeps
+    /// its place so that no published discriminant moves.
     ResolveRuntimeCompletionCleanupRuntimeTerminatedRunning,
     ResolveRuntimeCompletionCleanupRuntimeTerminatedRetired,
     ResolveRuntimeCompletionCleanupRuntimeTerminatedStopped,
@@ -28153,6 +28213,25 @@ pub enum TransitionId {
     ResolveLiveContextAppendAmbiguousRevokedIdle,
     ResolveLiveContextAppendAmbiguousRevokedAttached,
     ResolveLiveContextAppendAmbiguousRevokedRunning,
+    DestroyUnbound,
+    ObserveLiveProviderTurnStartedOverHeldTurnIdle,
+    ObserveLiveProviderTurnStartedOverHeldTurnAttached,
+    ObserveLiveProviderTurnStartedOverHeldTurnRunning,
+    RecordOperationLeftAtOwnerReloadIdle,
+    RecordOperationLeftAtOwnerReloadAttached,
+    RecordOperationLeftAtOwnerReloadRunning,
+    RecordOperationLeftAtOwnerReloadRetired,
+    RecordOperationLeftAtOwnerReloadStopped,
+    ObserveBoundaryCancellation,
+    ObserveBoundaryCancellationInertInitializing,
+    ObserveBoundaryCancellationInertIdle,
+    ObserveBoundaryCancellationInertAttached,
+    ObserveBoundaryCancellationInertRetired,
+    ObserveBoundaryCancellationInertStopped,
+    ObserveBoundaryCancellationInertDestroyed,
+    PlanBoundaryCompletion,
+    EnterExtractionCancelled,
+    ClassifyBuildReleaseIngressIdle,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -28745,5 +28824,6 @@ pub fn initial_state() -> State {
         peer_send_last_states_b: Default::default(),
         peer_sends_recording_b: false,
         recovery_discarded_cursor_inputs: Default::default(),
+        op_left_at_owner_reload: Default::default(),
     }
 }

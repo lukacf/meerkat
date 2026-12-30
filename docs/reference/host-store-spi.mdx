@@ -44,6 +44,9 @@ pub trait HostStore: Send + Sync {
     fn fence_timing(&self) -> FenceTiming {
         FenceTiming::default()
     }
+    fn session_document_layout(&self) -> SessionDocumentLayout {
+        SessionDocumentLayout::Whole
+    }
     async fn load_head(&self, scope: &ScopeRef) -> Result<Option<VersionedHead>, HostStoreError>;
     async fn list_heads(
         &self,
@@ -66,6 +69,7 @@ pub trait HostStore: Send + Sync {
 | `acquire_fence(mode)` | Answers a token higher than any acquired before in the realm, in either mode and to any caller (a takeover of the caller's own recorded lease included), durably, and records the new holder's lease. With `AcquireMode::Exclusive`, a live holder makes it answer `Held`. With `AcquireMode::Takeover`, it supersedes any holder and reports what remained of that holder's lease in `FenceGrant::superseded_lease` (zero when no holder was live). An exclusive grant carries zero there, with two exceptions, each for a lease that nobody holds: where the highest granted token's own lease has lapsed and your store still counts a lease for a token below it (a renew it wrote before it refused it), the grant may carry what remains of that lease; and where the acquire voids a grant that an earlier call on the same handle was not returned (see [Fence Leases](#fence-leases)), it may carry what remains of the voided grant's lease. Core waits it out at an open |
 | `renew_fence(token)` | Confirms that no token higher than `token` was granted, and records a new lease for its holder from now, also when that holder's last lease has lapsed. Answers `FencedOut` when a higher token was granted |
 | `fence_timing()` | The renew interval and the lease this store records (see [Fence Leases](#fence-leases)). Defaults to `FenceTiming::default()` |
+| `session_document_layout()` | How Core keeps session documents in this store (see [Session Documents](#session-documents)). Defaults to `SessionDocumentLayout::Whole`. A declaration, not an obligation: the store keeps the same opaque heads and rows either way |
 | `load_head(scope)` | The scope's visible head as a `VersionedHead { version, commit_id, head }`, or `None` when the scope was never created or was deleted |
 | `list_heads(kind, after, limit)` | Visible scopes of `kind` whose names sort after `after` (from the first when `None`), in name order by the bytes of their names, at most `limit` across the page's two lists: each scope with its visible head in `HeadPage::heads`, or, when its load answers a typed conflict (obligation 4 met at load), in `HeadPage::conflicts`, never both and never by failing the page. `HeadPage::next` names where to read on, and is `None` when the listing has ended. It serves listings and Core's bulk load at open |
 | `read_rows(scope, from, limit)` | The scope's visible rows from index `from`, in index order, at most `limit`, ending early at the scope's end. A `from` below the first visible row is `Invalid`. A scope that does not exist has no rows |
@@ -133,6 +137,197 @@ change that cannot be written this way, or that your store refuses for size
 with `Invalid`, fails as a whole with a typed size error: Core never
 truncates a value and never commits part of a change.
 
+## Session Documents
+
+A session's document is everything Core keeps of the session: its messages
+and its metadata. A running session has two: the committed one, and the
+candidate its run writes at every round commit. How Core keeps them in your
+store is yours to declare:
+
+```rust
+fn session_document_layout(&self) -> SessionDocumentLayout {
+    SessionDocumentLayout::Segmented
+}
+```
+
+| Layout | What a save writes | Releases that read it |
+|--------|--------------------|-----------------------|
+| `Whole` (the default) | The document as one value: inline up to 256 KiB, as chunks above (see [Limits](#limits)), all of it at every save | Every release with a host store |
+| `Segmented` (from 0.9.22) | The segments the session's scope does not hold yet, and a manifest that names the document's segments in order, in the one batch of the call | 0.9.22 and later |
+
+With whole documents, a run of N rounds on a document of S bytes writes about
+N x S bytes, and each round's chunk batches come before its commit batch: a
+16 MiB session takes three chunk batches of up to 7 MiB before the commit of
+every round.
+
+With segmented documents, Core cuts a document into segments of about 24 KiB
+(at most 60 KiB) at points the document's own content decides, so text is cut
+the same way wherever it sits. Each segment is a row entry of the session's
+scope under its SHA-256, written once however many documents name it and
+removed in the batch after which none does. A round that appended a message
+writes the segments around it, the manifest (36 bytes per segment, about
+25 KiB for a 16 MiB document) and the round's other entries, as one batch
+with no chunk batch before it. The candidate and the committed document
+share their segments, so the boundary that makes the candidate the committed
+document writes a manifest and no segment. The first save of a document in
+this form writes all of it.
+
+The declaration decides only what a save writes:
+
+- Core reads both forms whatever you declare, and an open or a read rewrites
+  nothing.
+- Each document takes the declared form at its own next save: the candidate
+  at the run's next round commit, the committed document at the run's
+  boundary. A re-base of the session's scope (see [Retention](#retention))
+  writes every entry, so it writes both in the declared form too. A session
+  nobody runs keeps the form it has, until the call that saves every
+  document whole (see
+  [Going Back To A Release Without Segments](#going-back-to-a-release-without-segments)).
+- The store's obligations do not change, and no conformance row depends on
+  the layout. Core's large-document check
+  (`meerkat_runtime::store::spi::chapter::large_documents`, built with that
+  crate's `test-support` feature) runs under the layout your store declares,
+  and the reference store of `meerkat-store-conformance` declares one with
+  `InMemoryHostStore::with_session_document_layout`.
+
+**Declare it knowing the way back.** A release that does not know the
+segmented form (0.9.21 and earlier) cannot read a session saved in it, and
+withdrawing the declaration does not by itself bring back the sessions that
+no turn saves again. Before you go back to such a release, save every
+document whole first: see
+[Going Back To A Release Without Segments](#going-back-to-a-release-without-segments).
+
+What the segmented form costs:
+
+- Segments are row entries like any other (see [Retention](#retention)): a
+  superseded segment stays visible until its scope's next re-base. A load of
+  a long session therefore reads between one and about five times its
+  document, the more the longer ago the scope was re-based, and the re-base
+  itself is one save that writes every live segment again.
+- A load checks every segment against its digest and its length before it
+  hands the document on. A manifest that names a segment the scope does not
+  hold, a segment that differs from its digest, a manifest whose length does
+  not match its segments, and a manifest of a form the release does not know
+  each refuse the session as corrupt, typed, with nothing put together. The
+  session's scope is not poisoned by it, as it is not by a damaged chunk of a
+  whole document: a later read of the session fails the same way, and the
+  answers for the realm as a whole (the session listing, the delivery
+  authority listing, the controller custody) hold. When recovery must act on
+  such a session at open, the open of the realm fails.
+
+Measured on Core's in-memory test store, with rounds that each append about
+1 KiB to the session. Bytes are the heads and rows of the batches a save
+sends, and the rows a restart reads with a run in flight:
+
+| Document | A round, whole | A round, segmented | A boundary, segmented | Rounds between re-bases | A restart reads, whole | A restart reads, segmented |
+|----------|----------------|--------------------|-----------------------|-------------------------|------------------------|----------------------------|
+| 4 MiB | 4.2 MB in 2 batches | 21 to 24 KB in 1 batch | 7 KB | about 630 | 8.4 MB | 4.3 MB after its first rounds, 5.0 MB right after a re-base, 19.8 MB right before the next |
+| 8 MiB | 8.4 MB in 3 batches | 36 to 40 KB in 1 batch | 14 KB | about 1,200 | 16.8 MB | 8.6 MB, 9.8 MB, 47.8 MB |
+| 16 MiB | 16.8 MB in 4 batches | 48 to 51 KB in 1 batch | 25 KB | about 1,700 | 33.6 MB | 17.1 MB, 18.8 MB, 92.0 MB |
+
+About half of a segmented round's bytes at 16 MiB is the manifest. The save
+that re-bases the scope sends the live document once: 5.0, 9.8 and 18.8 MB
+in these three runs, in 1, 3 and 4 batches.
+
+What it does not change: a save holds its session's scope until its batch
+settled, and a call that names the session waits for that scope. The reads
+of the session's committed state do not wait for it (see
+[Reads While A Save Is In Flight](#reads-while-a-save-is-in-flight)). With
+segmented documents that save is one small batch, where a whole document
+takes its chunk batches and then the commit batch.
+
+### Going Back To A Release Without Segments
+
+A release that does not know the segmented form (0.9.21 and earlier) cannot
+read a session saved in it. For a realm in which sessions still hold
+segments, going back to such a release costs this:
+
+- **The realm may not open.** When recovery must act on such a session at
+  open (a run was in flight, or inputs were queued; see
+  [What Core Reads](#what-core-reads)), its body is read at open, the
+  importer refuses the entry group `sg`, and the open of the realm fails.
+- **One read takes the realm's listings down.** Where the realm opens, the
+  first read of such a session fails as stored data that does not import,
+  and that failure poisons the session's scope. From then on the session
+  refuses every call, and so do the reads that answer for every session of
+  the realm: the session listing, the delivery authority listing and the
+  controller custody. They refuse for the whole realm until the process
+  restarts, and the next read of such a session does it again.
+- **Nothing is destroyed.** The older release writes nothing to a session it
+  cannot read. A release that reads segments opens the realm again and reads
+  every session.
+
+A turn saves only the session it runs in: the candidate goes back to the
+whole form at the turn's first round commit after the withdrawal, the
+committed document at its boundary. No turn saves an archived session, or
+the session of a retired or destroyed member, again. Without the steps below
+the declaration is one way for those sessions: they keep their segments for
+good, and nothing a release without segments does brings them back.
+
+Before you go back, save every document whole with the release that reads
+segments:
+
+1. Withdraw the declaration (answer `Whole` again) and restart on the release
+   that reads segments. The save is refused while the store declares
+   `Segmented`, since the next save would cut the documents again.
+2. Call `SpiRuntimeStore::save_session_documents_whole()` in the process that
+   holds the realm; with Meta it is
+   `HostStoreMetaStorageProvider::save_session_documents_whole()`, also on
+   its `HostStoreRealm`. Nothing calls it at an open. It examines every
+   session of the realm, archived ones and the sessions of retired or
+   destroyed members included, and saves each one that holds segments whole
+   in one batch (after the chunk batches of a document above 256 KiB). That
+   batch re-bases the session's scope (see
+   [Retention](#retention)): the manifests, the segments and every row that
+   carried one leave the store with it, so the store holds a session in one
+   form or the other, never between. A session in the middle of a run is
+   saved like any other.
+3. Read the answer. `saved` names the sessions it saved, and `not_saved`
+   names each session it could not examine or save, with the cause: a scope
+   the store refuses (poisoned or quarantined), a document that does not hold
+   together, a batch that did not land. A session whose batch did not land
+   refuses every call until its scope is recovered or the realm is reopened,
+   as after any batch that did not land
+   ([Recovering a poisoned scope](#recovering-a-poisoned-scope)), and while a
+   session's scope refuses that way the session
+   listing, the delivery authority listing and the controller custody refuse
+   for the whole realm. So make the call when the process can be restarted:
+   after such a failure, restart and call again. The call can be made as
+   often as needed, and after an interruption it saves what is left.
+4. Go back once `is_clear()` answers true. `sessions_holding_segments()`
+   answers the same question without writing anything, at any time, also
+   while the store still declares `Segmented`: it lists the sessions that
+   hold segments and the ones it could not examine. A session that can never
+   be saved (its document does not hold together, or its scope stays
+   quarantined) stays in `not_saved`, and the answer never turns clear.
+   Going back with it costs, for that one session, what is described above:
+   the older release does not open the realm if recovery must act on it, and
+   otherwise loses its three realm-wide answers at each read of it until a
+   restart. Repair it in the store first, or go back knowing that.
+
+What the two calls need of the store: for a session that is not in memory,
+one read of its rows, with the chunks its rows refer to, and of no chunk a
+live entry refers to, so a whole document above 256 KiB, which is such an
+entry, is not read; for each session that holds segments, one load of its
+body and one save that writes its documents whole. The first call after a
+restart therefore reads the rows of every session at rest, since Core keeps
+no list of the sessions that hold segments. The rows of a session that
+holds segments carry the segments themselves, so examining it reads about
+what a load of it reads (see the table above): the save goes on from the
+rows it read, and the listing reads them again at every call until the
+session is saved whole. The calls work through the sessions up to 16 at
+once, each under its own scope as any call on it, and they remember a
+session they found whole until its body is loaded, so a second call does
+not read it again.
+
+After the save, memory holds the documents of every session it saved that
+is not archived (an idle session's, a retired or destroyed member's), as
+after any call on them, until the restart. An archived session's body leaves
+memory again once its batch landed, and a session found whole is not loaded
+at all. A process that is ended for lack of memory during the call loses
+nothing: each session is saved in one batch, and the next call saves what is
+left.
+
 ## Errors
 
 | `HostStoreError` | Meaning | Applied |
@@ -140,7 +335,7 @@ truncates a value and never commits part of a change.
 | `Conflict { scope, current }` | The store refused the batch at commit: `scope` is at version `current` (`None`: it does not exist), not at the update's `previous`. Only a store that meets obligation 4 at commit answers it. A store that meets obligation 4 by failing the load answers it to a load: `current` is then the version that holds the two batches, the one its listing reports (see [A Conflicted Scope](#a-conflicted-scope)) | Nothing |
 | `FencedOut { current }` | A token higher than the caller's was granted. The answer is final for the caller's token: your store never again applies a batch under it or gives its holder a lease. `current` names the highest token whose grant stands when the answer is made, never one that an unfinished acquire has yet to be given and never one your store voided. It does not say that anyone holds that token. Answered by `renew_fence`, and by `commit` (obligation 5) | Nothing |
 | `Indeterminate(detail)` | The outcome is unknown: the batch may or may not have landed | Unknown |
-| `Invalid(detail)` | The request breaks a limit or is malformed. Also the answer of a store that binds a token to its handle, for a token presented on a handle that was not returned it (see [Fence Leases](#fence-leases)) | Nothing |
+| `Invalid(detail)` | The request breaks a limit or is malformed. Also the answer of a store that binds a token to its handle, for a renew of the current token, or a commit under any token, presented on a handle that was not returned it (see [Fence Leases](#fence-leases)) | Nothing |
 | `Unavailable(detail)` | The store cannot be reached or cannot serve now | Nothing of a batch; an acquire holds no token (a grant its call had written is voided, see [Fence Leases](#fence-leases)); a renew gives its caller no lease |
 | `Held { holder, remaining }` | An exclusive acquire found a live holder, the highest token whose grant stands when the answer is made, whose recorded lease lasts `remaining` longer. Answer it exactly, never rounded down and never beyond the lease you declared: Core waits a holder out for it | Nothing acquired |
 
@@ -155,9 +350,12 @@ then settles it by retrying the same batch or by loading the head.
 
 ### How Core Settles A Commit
 
-After `Indeterminate`, Core first loads the head of the batch's first scope:
-when the head names the batch's commit id (for a deleting update, when the
-scope is gone), the batch landed. Otherwise, and after `Unavailable`, Core
+After `Indeterminate`, Core loads the head of the first scope the batch
+writes. A matching version and commit id establish that the whole batch
+landed, including any scopes it deleted. For a batch of deletions alone,
+Core accepts the first scope's absence only while the same writer still
+holds its fence within the self-fence window. Otherwise, and after
+`Unavailable`, Core
 sends the same batch again, with the same commit id (obligation 3), after a
 pause that starts at 100 ms and doubles up to 3.2 s, until the batch lands
 or its retry budget runs out (`SpiRealmConfig::commit_retry_budget`, 30 s by
@@ -198,11 +396,12 @@ error. Either way every scope the batch
 would have changed is poisoned; `FencedOut` poisons the whole realm. A
 poisoned scope refuses every later call on it, reads included, with a typed
 refusal (`RuntimeStoreError::ScopeRefused`, naming the scope and its cause;
-`RealmRefused` for a poisoned realm) that answers the same until the realm is
-opened again, so a caller never retries it as an outage. Calls on other
-scopes keep serving. Only opening the realm again lifts the poison: the next
-open loads what your store holds, so a batch that did land after all is part
-of the realm, and one that did not is not.
+`RealmRefused` for a poisoned realm), so a caller never retries it as an
+outage. Calls on other scopes keep serving. Opening the realm again lifts
+every poison: the next open loads what your store holds, so a batch that did
+land after all is part of the realm, and one that did not is not. A
+session's scope can also be served again without a reopen: see
+[Recovering a poisoned scope](#recovering-a-poisoned-scope).
 
 A call that reads across scopes, such as a listing, depends only on the
 scope families it reads: a poisoned scope of another family (a mob's event
@@ -216,6 +415,64 @@ delivery owner drains every other runtime. The reads that cannot answer for
 a poisoned runtime refuse typed while one exists: the session catalog listing
 (`sessions/list`), the controller custody of governed administration, and the
 delivery backlog total.
+
+### Recovering A Poisoned Scope
+
+A poisoned session scope is served again in the same process once what your
+store holds for it is final. That is so when the realm's writer has stopped
+and acquired its fence again since the scope was poisoned (a failed renew or
+a closed self-fence window stops it, and it acquires again by itself): it
+then holds a token above the one the batch in doubt carried, and by
+obligation 5 your store refuses that batch from then on.
+
+The next call through the store that needs the scope then recovers it: a
+write, a read of the session's committed state, a listing across the
+sessions, or the opening of a writer generation before a registration is
+built. The adapter drops what the process holds for the session's runtime,
+loads what your store holds, and advances the scope's writer generation.
+If you open several `SpiRuntimeStore` adapters on the same `SpiRealm`, they
+share the imported state, the lock for cross-session calls and the execution
+claims. A recovery through any of them updates the image they all use.
+
+Every store handle stamped with an earlier generation is refused from then
+on, typed (`RuntimeStoreError::ScopeRefused`, "Store refused through a
+handle of an earlier writer generation", naming the handle's generation and
+the scope's): a registration built before the recovery cannot write through
+its handle, and a whole-document save that read the store before the
+recovery is refused and repeated. A live session the session service still
+holds from before the recovery is brought to what the store holds, or
+dropped, before a system context append, an operator instruction write, an
+instruction activation or staged tool results are applied to it. Until the
+recovery the scope's refusal reads "Store refused until the scope is recovered or the
+host store realm is reopened". A read of the session that arrives while the
+recovery reads your store answers that refusal at once and does not wait.
+
+What is not recovered, and stays refused until the realm is opened again:
+
+- A scope poisoned under a writer that never stopped. The writer still
+  holds the token the batch in doubt carried, and that batch may still land.
+- A scope whose loaded body did not import, a scope a call changed outside
+  the scopes it locked, and a scope an adapter reported a broken rule for.
+- A quarantined scope (see [A conflicted scope](#a-conflicted-scope)), and
+  every scope of a realm that lost its fence.
+- A scope that is not a session's: a mob's scopes, a Meta document's, and
+  the record scopes of the runtime store itself. A delivery made under a
+  continuation key writes the session's scope and the key's binding in one
+  batch: when that batch is left in doubt the session is recovered and the
+  binding's scope (`ck:`) is not, so a retry under the same key is refused
+  until the realm is opened again.
+
+A recovery that cannot read your store, or cannot import what it read,
+recovers nothing and remembers nothing: the scope stays refused for its
+first cause, and the next call that needs it reads your store again.
+
+Recovering the scope gives back the store's side. A session's registration
+that degraded while the scope was refused is a second fact, and the
+[durable runs guide](/guides/durable-runs#failures) says what reloads it.
+
+Core relies on obligation 5 for a writer that supersedes its own token: the
+conformance row "A writer supersedes its own token" checks it (see
+[Conformance](#conformance)).
 
 ## Obligations
 
@@ -415,10 +672,13 @@ that those writes do not back off.
 
 The wait covers the whole commit of the call that holds the identity scope:
 the chunk batches of that call's large values (see [Limits](#limits)), the
-batch that refers to them, and Core's retries of an unknown or unavailable
-answer ([How Core Settles A Commit](#how-core-settles-a-commit)). Size the
+batch that refers to them, Core's retries of an unknown or unavailable
+answer ([How Core Settles A Commit](#how-core-settles-a-commit)), and that
+commit's own wait for a stopped holder before its first batch (Core's
+Writer Rules, Renewing). Size the
 bound for the chunk batches and the batch at their slowest; while your
-store is in trouble the retries outlast it, and those writes back off. A
+store is in trouble the retries, or that wait, outlast it, and those writes
+back off. A
 session document's chunk batches are not part of the wait: they belong to
 the commit of the session write itself, which Core sends after the identity
 check has released the identity scope. When no value written with the
@@ -434,7 +694,9 @@ commit outcome deadline (`RuntimeStore::commit_outcome_deadline` is `None`).
 
 Core also uses the longest commit to tell a slow commit: one that met an
 unknown or unavailable answer, or whose first call has run longer than the
-longest commit, until it settles. Any commit on the realm counts, including
+longest commit, until it settles. A commit that waits for a stopped holder
+before its first batch (Core's Writer Rules, Renewing) is slow in the same
+sense while it waits. Any commit on the realm counts, including
 the mob store's and those of other layers that share the realm. A read of
 the runtime store across sessions (a listing, the delivery total) waits
 until no commit it could see is in flight, so it never reads a batch that
@@ -452,7 +714,7 @@ gateway, `HostStoreMetaStorageProvider::open`):
 |---------|---------|--------------|
 | `acquire` | `AcquireMode::Exclusive` | How the open acquires the fence |
 | `renew_timeout` | 5 s | How long a renew may take before it counts as failed, held to at most the renew interval; the two acquires of a re-acquire use it as configured |
-| `commit_retry_budget` | 30 s | How long an unknown or unavailable commit is retried, never past its token's self-fence deadline ([How Core Settles A Commit](#how-core-settles-a-commit)) |
+| `commit_retry_budget` | 30 s | How long an unknown or unavailable commit is retried, never past its token's self-fence deadline ([How Core Settles A Commit](#how-core-settles-a-commit)), and how long a commit that has sent nothing waits for a stopped holder to resume (Core's Writer Rules, Renewing) |
 
 A renew that does not answer within the shorter of `renew_timeout` and the
 renew interval stops the writer: it acquires again by itself at the next
@@ -607,13 +869,24 @@ The store relies on Core keeping these rules:
   acquires and its renew, 35 s at the default timing), trying again once
   per renew interval while it fails, and goes on once it resumed the
   holder. A round commit refused while the holder is stopped waits the same
-  way and is written again, once, when the acquire succeeds. A commit whose
-  batch is not settled, or not yet sent, at its token's self-fence deadline
-  is not refused but stopped: its scopes are poisoned (see
+  way and is written again, once, when the acquire succeeds. A store call
+  is refused that way, with nothing changed, at the checks it makes before
+  it changes memory. Its commit checks once more before its first batch,
+  and a holder that stopped in between is waited for there: the commit
+  goes on, under the new token, as soon as a fresh acquire resumed the
+  holder, and checks again once per renew interval until then, for at most
+  `commit_retry_budget`. A holder still stopped when that time ends fails
+  the commit and poisons its scopes although nothing of its batch was
+  sent, since memory then holds a change your store never got. A commit
+  whose batch is not settled, or, having passed that check, not yet sent,
+  at its token's self-fence deadline is not refused but stopped: its scopes
+  are poisoned (see
   [How Core Settles A Commit](#how-core-settles-a-commit)), so writing them
-  again is refused until the realm is opened again. When no
-  acquire succeeds in that time and no other process shows up (a fence
-  gap), the runtime suspends the run with its inputs bound to it and
+  again is refused until they are recovered or the realm is opened again:
+  the holder's next acquire is what lets a session's scope be recovered
+  ([Recovering a poisoned scope](#recovering-a-poisoned-scope)). When no
+  acquire succeeds within a run's wait and no other process shows up (a
+  fence gap), the runtime suspends the run with its inputs bound to it and
   resumes it once the fence is back; the gap may last as long as the store
   does not answer. Only another process ends the run and the session's live
   state here: one an acquire finds, or one a renew or a commit answered
@@ -637,7 +910,14 @@ The store relies on Core keeping these rules:
 - **Commit ids.** Core never reuses a commit id for different content, and
   never commits a scope's next version while an earlier commit touching that
   scope has an unknown outcome. It settles the unknown first, by retrying the
-  same batch or by loading the head.
+  same batch or by loading the head. On re-acquire, if the listing shows
+  the next version an unacknowledged batch would have written, Core also
+  checks the head's `commit_id` against that batch. Another writer can start
+  from the same previous version. A different commit id at the expected
+  version keeps the stopped writer from resuming. The listing must also
+  show a consistent outcome for the entire batch. If a batch deletes a
+  binding and records a receipt, the binding's absence alone cannot
+  account for the change. The matching receipt must be present too.
 
 ## How Core Lays Out A Realm
 
@@ -656,6 +936,9 @@ depend on it.
   are the audit rows; it is read on its first use in a process, never at open.
   A grant's lifecycle change and its audit row commit in one batch.
 - Chunks of large values are scopes of their own.
+- The segments and manifests of segmented session documents (see
+  [Session Documents](#session-documents)) are row entries of the session's
+  own scope: they add no scope.
 - Durable decisions are not kept in the host store: a host that supplies its
   own stores keeps them in `approval_decisions.sqlite3` under its store path,
   as it keeps `approvals.json`.
@@ -772,6 +1055,87 @@ each, takes at open one `acquire_fence`, three `list_heads` calls for the
 sessions and one for each other kind, and the `read_rows` calls of that one
 session.
 
+## Reads While A Save Is In Flight
+
+This section is informative. It says what a reader of a session is told
+while your store has not yet answered a save of that session, and what Core
+keeps in memory to answer. Nothing in it changes what your store is asked:
+Core makes no read it did not make before.
+
+A save changes Core's memory of the session first and holds the session's
+scope until its batch settled, so that no reader is told a state your store
+may not hold. For the reads a read of one session makes, Core keeps their
+answers as they stood when the session's last batch landed, and answers
+from there without waiting for the scope:
+
+- **The session's status**: its catalog entry (what the session list
+  answers for it), its machine lifecycle record and the observation of it.
+  Core's memory holds these for every session of the realm from the open
+  on, whether or not the session's rows were read. The answers are set
+  aside for a session the first time a read or a call names it; your store
+  is not asked for them.
+- **What needs the session's rows**: its stored authority, its boundary
+  authority, its resume observation, and its committed document as bytes and
+  decoded. Core holds these once the session's rows are in memory (see
+  [What Core Reads](#what-core-reads)).
+
+While a save is with your store these reads answer the state before it,
+whether or not your store has applied the batch already. From the moment
+your store has answered the batch they answer the save's state, and not
+before. What they answer is what your store holds or held: a process that
+opens over the store right after such a read reads the same state or a
+later one, never an older one.
+
+A session whose rows were not read yet is loaded by the first call that
+needs them, and a save is such a call: it reads the session's rows from your
+store and then sends its batch. The status answers at once during both. A
+read of the document waits for the rows to arrive and answers then, with
+the batch still at your store; it does not wait for the batch.
+
+A save whose batch did not land, or whose outcome Core does not know,
+poisons the session's scope (see [Errors](#errors)). From then on these reads
+answer the scope's refusal, as every call on the session does, and a read
+that was waiting for the session at that moment answers it too. They do not
+answer the state from before the save, because the batch may have landed.
+A read of another session still answers. Once the scope can be recovered,
+the first of these reads that can take the scope without waiting recovers
+it and answers what your store holds; reads that arrive meanwhile answer the
+refusal and do not wait
+([Recovering a poisoned scope](#recovering-a-poisoned-scope)).
+
+Still waiting for a save in flight:
+
+- **A read that answers for every session**: the session listing
+  (`SessionService::list`, `session/list`) and the delivery authority
+  listing. They run only while no save of the realm is between its change
+  of memory and your store's answer, so that they never read a batch whose
+  outcome is unknown, and they refuse while any session's scope is poisoned.
+  The controller custody needs the same moment, and is refused, not kept
+  waiting, while a save is in flight.
+- **A read with an argument of its own**: one input's state, one boundary
+  receipt.
+- **The run's candidate document**, the session's input states as a whole,
+  and the lifecycle of its background operations.
+- **Every call that changes the session.**
+
+What this costs in memory, measured on Core's in-memory test store in an
+unoptimised build:
+
+- About 1.3 KB for the status of each session that a read or a call has
+  named since the open, and nothing for a session nothing has asked about.
+  Taking it costs about 28 microseconds at that first read or call. An id
+  that names no session is kept the same way once a read or a call names
+  it: about 0.8 KB, which say that there is no such session. Core keeps
+  these until the realm is closed.
+- About 4 KB in its place for a session whose rows are in memory, whatever
+  the length of its document: the document itself is not copied. Taking it
+  costs about 55 microseconds at each save.
+- While a save of a new document is with your store, the previous document
+  stays in memory beside the new one until the batch settled. A whole
+  document of 64 KiB or more was kept for that time already, by Core's
+  record of what your store holds. A whole document under 64 KiB, and a
+  segmented document of any length, is kept for that time by this alone.
+
 ## Retention
 
 When Core changes a row entry, it appends the entry again, whole, in a new
@@ -785,6 +1149,17 @@ larger. The re-base is one batch: a reset row, every live entry, and
 the new one. A scope's visible rows therefore stay within that bound plus its
 last commit's rows, and re-bases add at most about a third to the row bytes
 Core writes.
+
+The segments of a segmented session document (see
+[Session Documents](#session-documents)) are live entries of the session's
+scope, so they count in that bound: before a re-base the scope's visible rows
+can reach about four times the document, most of it superseded segments, and
+the re-base writes the document's segments again, through chunk batches when
+they do not fit one batch. A load reads such a chunk beside the scope's rows
+until the next re-base replaces it. One re-base does not wait for that bound:
+the call that saves segmented documents whole re-bases each session it saves,
+so that no row that carried a segment stays in the store (see
+[Going Back To A Release Without Segments](#going-back-to-a-release-without-segments)).
 
 Core re-bases only a scope it has opened. A dormant member's scope keeps its
 rows until the member is woken and commits again; Core does not read them
@@ -889,7 +1264,7 @@ realm, which starts empty:
 A process that stopped also acquires the fence again on its own handle, as
 Core's writer does after a failed renew: a handle keeps nothing it listed
 under one grant for the next. The chapter kills a process by dropping its
-handle, with any commit it has in flight. On main after 0.9.21 the chapter
+handle, with any commit it has in flight. In 0.9.22 the chapter
 also polls one exclusive acquire once. If it is pending, the chapter drops it
 and later acquires again on the same handle, as Core does after a timeout.
 It does the same once more at each further point your factory names
@@ -910,6 +1285,7 @@ Its rows run in order:
 | Token order | Every grant answers a token above every earlier grant: two takeovers of the holder's own lease through the handle that holds it, then a takeover by a new process |
 | Kill | A writer dies before, during or after a batch over two scopes; the next writer sees it in both or neither, and settles an unknown batch the way Core does |
 | Stale fence | The current holder's first renew succeeds, even if its lease lapsed during the rows before; a superseded writer can neither keep the fence nor make a batch visible; an exclusive acquire waits out a live holder's lease and no longer |
+| A writer supersedes its own token | A writer that acquires again on its own handle holds a higher token: a batch it built under its earlier token and sends afterwards is refused or stays invisible, what it committed before stays, and its earlier token renews as fenced out. Core relies on this when it recovers a poisoned scope after its writer acquired again ([Recovering a poisoned scope](#recovering-a-poisoned-scope)) |
 | Takeover with a commit in flight | The old writer's in-flight commit shows wholly or never, the same to every load |
 | An acquire decides the cut | What a new writer lists and loads right after its acquire returned is what every later load shows once the old writer's commit in flight settled: a batch ordered before the acquire shows from that first listing on, one ordered after it never does. Against a remote store a pass is necessary, not proof: the row cannot make a backend apply a request it accepted late, so the store's acquire must meet the rule of `HostStore::acquire_fence` (see the append-only recipe's fence line) by its own argument |
 | Same version twice | Every load resolves two batches for one version the same way, and the loser is invisible in all its scopes |
@@ -917,7 +1293,7 @@ Its rows run in order:
 | Retry | A commit id sent again acts once, from the same handle or a new one |
 | Rows, removal and listing | Rows keep stable indices through truncation and drops, removal takes effect with its batch, listings page every visible scope once in name order, and a batch at the size limits lands byte-exact |
 | Relisting after a re-acquire | A process that acquires again on its own handle lists every batch another process committed meanwhile (creates, updates and deletes over several kinds, a kind of several pages, the four kinds listed at once), and its next listing shows its own next commit |
-| An acquire dropped part way | Once every lease lapsed, the holder's exclusive acquire on its own handle is dropped part way, as Core drops an acquire of its re-acquire at its timeout: at its first wait, and in one more pass of the row at each further point your factory names (`further_acquire_drops`). The store then says what the dropped call left by how it answers a commit and a renew of the holder's own token: it serves them (no higher token is granted, and the renew makes the holder's lease live), or answers `Unavailable` (nothing of the batch was applied and the renew gave its caller no lease), or answers `FencedOut` naming a token above the holder's. A token that was answered `FencedOut` is never accepted again: a renew after a commit that answered it does not succeed, and the same commit sent again does not land. The row was not returned the token such an answer names, so it never presents that token for a renew and rests no step on it, and the commit and the renew may name different tokens. After a renew that did not succeed a new process acquires exclusively, and the unfinished acquire does not stand in its way: it is granted, or it is held by a token above the holder's, the dropped call's grant, and then takes the fence over, so that the lease of a token a call was returned is live in every case; where the refused renew left a lease that other processes count, the new process is first held by the holder's own token, and acquires again once every lease lapsed again. The handle's next exclusive acquire then answers `Held` naming that live holder or a later one, never a grant: not the grant the dropped call was given, and not one decided on what the dropped call read. The takeover after it answers a token above every token the store named or returned, with the live holder's remaining lease, and a commit that carries a token the store named and no call was returned does not land after it. A commit acknowledged while no higher token was granted stays visible to the end, and a refused one shows nowhere. An acquire that answers before its drop point is not dropped, and that pass checks nothing more. The leases a pass lets lapse may let through an acquire that an earlier pass dropped: the pass's acquire is then held by that grant before its drop point, the holder takes the fence over, every lease lapses again, and the pass starts again at the same point. The row takes that answer for a late grant only once it has dropped an acquire, and at most four times in one pass, a bound of its own. Before it has dropped one, no call of the row is unanswered, and an acquire held by a higher token fails, as it does wherever the chapter acquires once every lease lapsed. The row does not count the tokens your store names. A pass is necessary, not proof: Core's timeout can drop an acquire at any of its waits, and each pass sees what a handle keeps only as far as the acquire got by its drop point. Dropped at its first wait, an acquire that first waits before it has read or written anything shows nothing of it, so name the points where your acquire stands between its store calls, and hold your acquire to the rule of `HostStore::acquire_fence` at every wait by its own argument. The row tells your factory each answer it took (`row_note`) |
+| An acquire dropped part way | Once every lease lapsed, the holder's exclusive acquire on its own handle is dropped part way, as Core drops an acquire of its re-acquire at its timeout: at its first wait, and in one more pass of the row at each further point your factory names (`further_acquire_drops`). The store then says what the dropped call left by how it answers a commit and a renew of the holder's own token: it serves them (no higher token is granted, and the renew makes the holder's lease live), or answers `Unavailable` (nothing of the batch was applied and the renew gave its caller no lease), or answers `FencedOut` naming a token above the holder's. A token that was answered `FencedOut` is never accepted again: a renew after a commit that answered it does not succeed, and the same commit sent again does not land. The row was not returned the token such an answer names, so it never presents that token for a renew and rests no step on it, and the commit and the renew may name different tokens. After a renew that did not succeed a new process acquires exclusively, and the unfinished acquire does not stand in its way: it is granted, or it is held by a token above the holder's, the dropped call's grant, and then takes the fence over, so that the lease of a token a call was returned is live in every case; where the refused renew left a lease that other processes count, the new process is first held by the holder's own token, and acquires again once every lease lapsed again. The handle's next exclusive acquire then answers `Held` naming that live holder or a later one, never a grant: not the grant the dropped call was given, and not one decided on what the dropped call read. The takeover after it answers a token above every token the store named or returned, with the live holder's remaining lease, and a commit that carries a token the store named and no call was returned does not land after it. A commit acknowledged while no higher token was granted stays visible to the end, and a refused one shows nowhere. An acquire that answers before its drop point is not dropped, and that pass checks nothing more. The leases a pass lets lapse may let through an acquire that an earlier pass dropped: the pass's acquire is then held by that grant before its drop point, the holder takes the fence over, every lease lapses again, and the pass starts again at the same point. Your store may answer that state itself: its acquire voids the grant the earlier call on that handle was not returned and grants above it, carrying what remained of the voided grant's lease, never more than the lease your store declared; the token the holder held then renews `FencedOut` naming that grant, the holder goes on under it, every lease lapses again, and the pass starts again at the same point. The row cannot tell that answer from a grant that carries a lease no grant left, and takes both as long as the lease carried is no longer than the lease your store declared. It takes either answer for a late grant only once it has dropped an acquire, and at most four times in one pass, both counted together, a bound of its own. Before it has dropped one, no call of the row is unanswered, and an acquire held by a higher token fails, and so does a grant that carries a lease, as it does wherever the chapter acquires once every lease lapsed. The row does not count the tokens your store names. A pass is necessary, not proof: Core's timeout can drop an acquire at any of its waits, and each pass sees what a handle keeps only as far as the acquire got by its drop point. Dropped at its first wait, an acquire that first waits before it has read or written anything shows nothing of it, so name the points where your acquire stands between its store calls, and hold your acquire to the rule of `HostStore::acquire_fence` at every wait by its own argument. The row tells your factory each answer it took (`row_note`) |
 | Independence | Over 200 scopes commit concurrently without a stall |
 | Stalled commit | A commit held in flight on one scope does not hold up a commit on another |
 | Superseded token refused at commit | A commit under a superseded token answers `FencedOut` naming the current token, every time, never `Ok`, and shows nowhere |

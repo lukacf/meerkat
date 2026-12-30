@@ -37,6 +37,7 @@
   color: var(--_cc-foreground);
 }
 .cc-lanes__label--problems,
+.cc-lanes__label--messages,
 .cc-lanes__label--folded {
   font-family: var(--_cc-font-display);
   font-size: var(--_cc-fs-lane, 10px);
@@ -77,7 +78,26 @@
   outline-offset: 2px;
   border-radius: var(--_cc-radius-xs);
 }
-.cc-lanes__live { flex: none; }
+.cc-lanes__label.is-highlighted {
+  color: var(--_cc-foreground);
+  background: var(--_cc-surface-hover);
+}
+.cc-lanes__label-btn { height: 100%; }
+.cc-lanes__label.is-located {
+  background: var(--_cc-surface-soft);
+  box-shadow: inset 2px 0 var(--_cc-member-accent);
+}
+.cc-lanes__label > .cc-lanes__live.cc-mark[data-tone] {
+  position: absolute;
+  left: max(6px, calc(var(--_cc-panel-pad-x, 20px) - 11px));
+  transform: translateX(-50%);
+}
+.cc-lanes .cc-chart-tip {
+  line-height: 1.45;
+  padding: 5px 8px;
+  max-height: 7em;
+  overflow: hidden;
+}
 .cc-lanes__svg {
   position: absolute;
   top: 0;
@@ -103,18 +123,25 @@
 .cc-lanes__item[data-state="live"] .cc-lanes__span { fill: var(--_cc-viz-live); }
 .cc-lanes__item[data-state="failed"] .cc-lanes__span { fill: var(--_cc-negative); }
 .cc-lanes__item[data-state="cancelled"] .cc-lanes__span { fill: var(--_cc-viz-edge); }
-.cc-lanes__tick { stroke: var(--_cc-viz-plate); stroke-width: 1; }
+.cc-lanes__tick { stroke: var(--_cc-viz-plate); stroke-width: 1; stroke-opacity: 0.72; }
+.cc-lanes__item[data-state="done"][data-volume="0"] .cc-lanes__span {
+  fill: color-mix(in oklch, var(--_cc-viz-ink) 56%, var(--_cc-viz-plate));
+}
+.cc-lanes__item[data-state="done"][data-volume="1"] .cc-lanes__span {
+  fill: color-mix(in oklch, var(--_cc-viz-ink) 78%, var(--_cc-viz-plate));
+}
+.cc-lanes__failure { fill: var(--_cc-negative); pointer-events: none; }
+.cc-lanes__volume { fill: var(--_cc-viz-edge-strong); }
+.cc-lanes__trace .cc-lanes__link, .cc-lanes__trace .cc-lanes__chevron {
+  stroke: var(--_cc-viz-live);
+  stroke-width: 1.75;
+}
+.cc-lanes__trace .cc-lanes__link-end, .cc-lanes__item.is-selected .cc-lanes__volume { fill: var(--_cc-viz-live); }
+.cc-lanes__item.is-active .cc-lanes__volume { fill: var(--_cc-viz-ink); stroke: var(--_cc-focus-ring); }
 .cc-lanes__live-end {
   fill: var(--_cc-viz-live);
   stroke: var(--_cc-viz-plate);
   stroke-width: 1.5;
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: cc-lanes-pulse var(--_cc-dur-pulse, 1600ms) ease-in-out infinite;
-}
-@keyframes cc-lanes-pulse {
-  0%, 100% { stroke-width: 1.5; }
-  50% { stroke-width: 4; stroke: var(--_cc-viz-live-soft); }
 }
 .cc-lanes__fold-tick { fill: var(--_cc-viz-mid); stroke: none; }
 .cc-lanes__fold-tick[data-state="live"] { fill: var(--_cc-viz-live); }

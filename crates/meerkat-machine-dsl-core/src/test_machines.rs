@@ -657,6 +657,70 @@ machine StrictReadProbe {
     }
 
     #[test]
+    fn schema_shares_only_the_body_of_adjacent_equivalent_transitions() {
+        use crate::ast::{ExprDef, GuardDef, TriggerKindDef, UpdateDef};
+        let mut def = parse(TRAFFIC_LIGHT);
+        let render = |def: &crate::ast::MachineDef| crate::gen_schema::generate(def).to_string();
+        let shared = render(&def);
+        // Adding rows and a shared body must not add wildcard import scopes.
+        let (helpers, _) = shared.split_once("fn schema_uncached").unwrap();
+        assert_eq!(helpers.matches(":: identity :: *").count(), 1);
+        assert_eq!(helpers.matches(":: *").count(), 2);
+        let owner = helpers
+            .find("type __SchemaOwner = TrafficLightState")
+            .unwrap();
+        assert!(owner < helpers.find("use ").unwrap());
+        assert!(helpers.contains("impl __SchemaOwner"));
+        assert_eq!(shared.matches("fn __schema_transition_body_").count(), 1);
+        assert_eq!(
+            shared.matches("Self :: __schema_transition_body_").count(),
+            2
+        );
+        // Each row still derives its own source phase and target, in DSL order.
+        let first = shared.split("fn __schema_transition_0 ").nth(1).unwrap();
+        let (green, rest) = first.split_once("fn __schema_transition_1 ").unwrap();
+        let (red, _) = rest.split_once("fn __schema_transition_body_").unwrap();
+        for (row, name, from, to) in [
+            (green, "ToggleGreen", "Green", "Red"),
+            (red, "ToggleRed", "Red", "Green"),
+        ] {
+            assert!(row.contains(name));
+            let (_, after_from) = row
+                .split_once(&format!("PhaseId :: parse (\"{from}\")"))
+                .unwrap();
+            assert!(after_from.contains(&format!("PhaseId :: parse (\"{to}\")")));
+        }
+
+        let separate = |def: &crate::ast::MachineDef| {
+            assert!(!render(def).contains("__schema_transition_body_"));
+        };
+        def.transitions[1].trigger.kind = TriggerKindDef::Signal;
+        separate(&def);
+        def.transitions[1].trigger.kind = TriggerKindDef::Input;
+        def.transitions[1].updates.push(UpdateDef::Assign {
+            field: def.state_fields[0].name.clone(),
+            value: ExprDef::Bool(true),
+        });
+        separate(&def);
+        def.transitions[1].updates.clear();
+        for t in &mut def.transitions {
+            t.guards.push(GuardDef {
+                name: "gate".into(),
+                expr: ExprDef::Bool(true),
+            });
+        }
+        assert!(render(&def).contains("__schema_transition_body_"));
+        def.transitions[1].guards[1].name = "other".into();
+        separate(&def);
+        def.transitions[1].guards[1].name = "gate".into();
+        def.transitions[1].guards[1].expr = ExprDef::Bool(false);
+        separate(&def);
+        def.transitions[1].guards[1].expr = ExprDef::Bool(true);
+        def.transitions[1].effects.clear();
+        separate(&def);
+    }
+
+    #[test]
     fn parse_traffic_light() {
         let def = parse(TRAFFIC_LIGHT);
         assert_eq!(def.name, "TrafficLight");

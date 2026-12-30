@@ -22,7 +22,10 @@ import {
   subscribeTimelineEvents as sharedSubscribe,
 } from "../../../packages/console-core/src/network";
 import { conversationEntryText } from "../../../packages/console-core/src/conversation";
-import { reconcileRuntimeAppendFrames } from "../../../packages/console-core/src/runtime-append-projection";
+import {
+  SYSTEM_NOTICE_KINDS,
+  reconcileRuntimeAppendFrames,
+} from "../../../packages/console-core/src/runtime-append-projection";
 import type { ConsoleFrame } from "../../../packages/console-core/src/runtime-types";
 
 // JSON fixtures exercise existing public APIs before the new upstream types ship.
@@ -1011,9 +1014,9 @@ for (const [surface, map, merge, parse, query, subscribe] of [
       { type: "unknown", summary: "preserved future data", payload: { any: true } },
       { type: "future_block_kind", anything: [1, 2] },
     ];
-    const kinds = ["generic", "comms", "external_event", "mcp_pending", "mcp", "background_job",
-      "tool_scope", "tool_scope_warning", "auth_reauth_required"];
-    for (const kind of kinds) for (const block of valid) {
+    // Every kind the projection accepts; that list is guarded against the Core
+    // wire schema in runtime-append-projection.vitest.test.ts.
+    for (const kind of SYSTEM_NOTICE_KINDS) for (const block of valid) {
       const image = snapshot("valid-typed-image", [{ offset: 3, message: { ...notice(), kind, blocks: [block] } }]);
       const frames = reconcileRuntimeAppendFrames(parse(sse([image])));
       assert.equal(frames.length, 1, `${kind}: ${JSON.stringify(block)}`);

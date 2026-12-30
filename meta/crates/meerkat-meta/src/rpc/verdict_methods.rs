@@ -142,7 +142,6 @@ fn required_text(object: &Map<String, Value>, member: &str) -> Option<String> {
 /// and each open verdict with the steward's rationale.
 fn record_under_verdict_answer(under: &RecordUnderVerdict) -> Value {
     let record = &under.record;
-    let usage = &record.usage;
     let verdicts: Vec<Value> = under
         .verdicts
         .iter()
@@ -166,15 +165,7 @@ fn record_under_verdict_answer(under: &RecordUnderVerdict) -> Value {
         "trust": record.trust.as_str(),
         "created_at_ms": under.first_written_at_ms,
         "updated_at_ms": record.updated_at_ms,
-        "usage": {
-            "injected_count": usage.injected_count,
-            "turn_injections": under.turn_injections,
-            "last_injected_at_ms": usage.last_injected_at_ms,
-            "explicit_recall_count": usage.explicit_recall_count,
-            "last_recalled_at_ms": usage.last_recalled_at_ms,
-            "judged_useful_count": usage.judged_useful_count,
-            "last_useful_at_ms": usage.last_useful_at_ms,
-        },
+        "usage": under.usage_report(),
         "verdicts": verdicts,
     })
 }

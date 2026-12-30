@@ -1,3 +1,4 @@
+import { compareDisplayNames } from "./display-order";
 import { agentDisplayTitle, identityDisplayTitle } from "./agent-title";
 import { memberNameInMob, nestedMobIdsOfMembers } from "./member-ref";
 import { operationFeedbackFromFrame } from "./operation-feedback";
@@ -11,7 +12,7 @@ import { loadedTimelineStartMs, reconcileAssistantHistoryPositions, reconcileRun
 import { settledToolCompletion, toolCompletionFromFrame, unknownToolCompletion, type ToolCompletionEvidence } from "./tool-completion";
 import { parseConsoleContextMessage } from "./context-record";
 import { PRIVATE_REPLY_FRAME_EVENT, privateReplyText } from "./console-attention";
-import { memberKickoffNotice, memberKickoffPhaseLabel } from "./member-kickoff";
+import { MEMBER_KICKOFF_FRAME_KIND, memberKickoffNotice, memberKickoffPhaseLabel, memberKickoffRecord } from "./member-kickoff";
 import {
   decodeMemberAlias,
   entryOriginFromFrameData,
@@ -282,13 +283,13 @@ export function buildSidebarViewState(args: {
     const bPinned = isAgentPinned(b, pinnedAgentIds) ? 0 : 1;
     if (aPinned !== bPinned) return aPinned - bPinned;
 
-    if (sortMode === "alpha") return a.label.localeCompare(b.label);
+    if (sortMode === "alpha") return compareDisplayNames(a.label, b.label);
     if (sortMode === "status") {
       const stateOrder = (s: string | undefined) => s === "running" ? 0 : s === "active" ? 1 : 2;
       const diff = stateOrder(a.state) - stateOrder(b.state);
       if (diff !== 0) return diff;
     }
-    return a.label.localeCompare(b.label);
+    return compareDisplayNames(a.label, b.label);
   });
 
   const grouped = new Map<string, ConsoleAgent[]>();
@@ -1894,12 +1895,27 @@ function hasDeliveryRecord(frame: ConsoleFrame, field: string): boolean {
 /// answered unresolved records `delivery_unresolved` on its
 /// still-submitted input frame: its input may have run, and the runtime's
 /// evidence settles it. Neither is a reason to send it again unchecked.
-function renderUserDeliveryFailureEntry(frame: ConsoleFrame, entryId: string): ConversationTimelineEntry | null {
+export function userDeliveryStatusEntry(frame: ConsoleFrame, entryId: string): ConversationTimelineEntry | null {
   if (frame.event !== "user_input") return null;
-  const failed = frame.status === "delivery_failed";
-  const held = frame.status === "accepted" && hasDeliveryRecord(frame, "delivery_hold");
-  const unresolved = frame.status === "submitted" && hasDeliveryRecord(frame, "delivery_unresolved");
-  if (!failed && !held && !unresolved) return null;
+  let text: string;
+  switch (frame.status) {
+    case "delivery_failed":
+      text = "Message delivery failed.";
+      break;
+    case "unrecognized":
+      text = "The gateway can’t read this message’s delivery status. Check the runtime before sending it again.";
+      break;
+    case "submitted":
+      if (!hasDeliveryRecord(frame, "delivery_unresolved")) return null;
+      text = "Message may have run. Check before sending it again.";
+      break;
+    case "accepted":
+      if (!hasDeliveryRecord(frame, "delivery_hold")) return null;
+      text = "Message held: nothing was delivered yet. Check before sending it again.";
+      break;
+    default:
+      return null;
+  }
   return {
     kind: "message",
     id: `${entryId}:delivery-status`,
@@ -1907,11 +1923,7 @@ function renderUserDeliveryFailureEntry(frame: ConsoleFrame, entryId: string): C
     variant: "meta",
     createdAt: isoFromTimestampMs(frame.timestampMs),
     ...(frame.interactionId ? { interactionId: frame.interactionId } : {}),
-    text: failed
-      ? "Message delivery failed."
-      : unresolved
-        ? "Message may have run. Check before sending it again."
-        : "Message held: nothing was delivered yet. Check before sending it again.",
+    text,
     runtimeEvent: runtimeEventFromFrame(frame.event, {
       status: frame.status,
       input_frame_id: frame.id,
@@ -4114,7 +4126,7 @@ export function mapFramesToTimelineEntries(
           entries.push(userEntry);
         }
       }
-      const failureEntry = renderUserDeliveryFailureEntry(frame, entryId);
+      const failureEntry = userDeliveryStatusEntry(frame, entryId);
       if (failureEntry) entries.push(failureEntry);
       continue;
     }
@@ -4314,6 +4326,29 @@ export function mapFramesToTimelineEntries(
             ? (frame.data as Record<string, unknown>)
             : {},
         ),
+      });
+      continue;
+    }
+
+    // A member's own kickoff record renders as the kickoff's typed status,
+    // as a peer's notice of it does. A record of a phase this console does
+    // not name is a runtime event like any other.
+    const kickoffRecord = frame.event === MEMBER_KICKOFF_FRAME_KIND ? memberKickoffRecord(frame.data) : null;
+    if (kickoffRecord) {
+      const member = decodeMemberAlias(peerLastSegment(frame.identity?.trim() || agent?.agent_id || "member"));
+      entries.push({
+        kind: "message",
+        id: entryId,
+        identity: COMMS_IDENTITY,
+        variant: "rich",
+        createdAt: isoFromTimestampMs(frame.timestampMs),
+        blocks: [{
+          type: "member-kickoff",
+          phase: kickoffRecord.phase,
+          member,
+          ...(kickoffRecord.role ? { role: kickoffRecord.role } : {}),
+          copyText: `Kickoff ${memberKickoffPhaseLabel(kickoffRecord.phase).toLowerCase()}: ${member}`,
+        }],
       });
       continue;
     }

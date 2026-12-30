@@ -15,6 +15,7 @@ use meerkat_core::model_profile::catalog::{
     CatalogEntry, ImageGenerationModelProfile, ImageGenerationModelRoute,
     ImageGenerationProviderDefaults, ImageGenerationSizeParameter, ModelTier, ProviderDefaults,
 };
+use meerkat_core::provider_matrix::OpenAiBackendKind;
 use std::sync::OnceLock;
 
 // ---------------------------------------------------------------------------
@@ -31,9 +32,18 @@ const PROVIDER_NAMES: &[&str] = &["anthropic", "gemini", "openai"];
 
 /// Explicit default model ID per provider. This product policy is independent
 /// of [`ModelTier`].
-const DEFAULT_ANTHROPIC: &str = "claude-opus-5-5";
-const DEFAULT_OPENAI: &str = "gpt-6-astra";
+const DEFAULT_ANTHROPIC: &str = "claude-opus-5-6";
+const DEFAULT_OPENAI: &str = "gpt-6.3-astra";
 const DEFAULT_GEMINI: &str = "gemini-4-neon";
+
+/// Default model ID of each OpenAI route that is not the public API. A
+/// session that names no model on such a route runs this model, not
+/// [`DEFAULT_OPENAI`]: the catalog default is chosen for the public API, and
+/// what these routes serve is decided by a deployment, a subscription or an
+/// account. Each must stay a catalog OpenAI model (pinned by a test).
+const DEFAULT_OPENAI_AZURE: &str = "gpt-6-astra";
+const DEFAULT_OPENAI_CHATGPT_BACKEND: &str = "gpt-6-astra";
+const DEFAULT_OPENAI_COPILOT: &str = "gpt-6-astra";
 
 /// Default model table consumed by [`ModelCatalog::default_model`].
 const DEFAULT_MODELS: &[(Provider, &str)] = &[
@@ -115,6 +125,22 @@ const IMAGE_GENERATION_MODELS: &[ImageGenerationModelProfile] = &[
         model_id: IMAGE_DEFAULT_GEMINI,
         display_name: "Gemini Nano Banana 2.1",
         tier: ModelTier::Recommended,
+        route: ImageGenerationModelRoute::GeminiNativeModel {
+            image_size_parameter: ImageGenerationSizeParameter::Supported,
+        },
+    },
+    // Gemini Nano Banana 3 (GA 2026-12-08) is offered beside the default and
+    // selected by model only. Google serves it on the paid tier alone, on
+    // generateContent and on the Interactions API; 1K (default), 2K and 4K
+    // output are asked for as with Nano Banana 2.1. Its 8K output and its
+    // editing additions are not offered here.
+    // Sources: https://aistudio.google.com/docs/changelog (2026-12-08)
+    // https://aistudio.google.com/docs/models/gemini-nano-banana-3
+    ImageGenerationModelProfile {
+        provider: Provider::Gemini,
+        model_id: "gemini-nano-banana-3",
+        display_name: "Gemini Nano Banana 3",
+        tier: ModelTier::Supported,
         route: ImageGenerationModelRoute::GeminiNativeModel {
             image_size_parameter: ImageGenerationSizeParameter::Supported,
         },
@@ -215,6 +241,39 @@ pub fn provider_names() -> &'static [&'static str] {
 /// provider has no catalog defaults.
 pub fn default_model(provider: Provider) -> Option<&'static str> {
     canonical().default_model(provider)
+}
+
+/// Return the default model ID of an OpenAI route: the model a session on
+/// that backend runs when no request, binding or configured default names
+/// one.
+///
+/// The public API follows the provider's catalog default ([`default_model`]).
+/// Azure OpenAI, the ChatGPT backend and GitHub Copilot each state their own:
+/// an Azure deployment name is the host's own word, a ChatGPT subscription
+/// serves the models of its plan and a Copilot account serves the models of
+/// its own list, so the catalog default does not establish that such a route
+/// serves it. A new backend kind must decide: the match has no wildcard arm.
+pub fn openai_route_default_model(backend: OpenAiBackendKind) -> &'static str {
+    match backend {
+        OpenAiBackendKind::OpenAiApi => DEFAULT_OPENAI,
+        OpenAiBackendKind::AzureOpenAi => DEFAULT_OPENAI_AZURE,
+        OpenAiBackendKind::ChatGptBackend => DEFAULT_OPENAI_CHATGPT_BACKEND,
+        OpenAiBackendKind::Copilot => DEFAULT_OPENAI_COPILOT,
+    }
+}
+
+/// Return the default model ID of the route of `provider` whose backend
+/// profile states `backend_kind`, where that route states one
+/// ([`openai_route_default_model`]).
+///
+/// `None` for a provider whose routes all follow its catalog default, and
+/// for a backend kind the provider's backend matrix does not know: the
+/// caller then uses the provider's catalog default.
+pub fn route_default_model(provider: Provider, backend_kind: &str) -> Option<&'static str> {
+    match provider {
+        Provider::OpenAI => OpenAiBackendKind::parse(backend_kind).map(openai_route_default_model),
+        Provider::Anthropic | Provider::Gemini | Provider::SelfHosted | Provider::Other => None,
+    }
 }
 
 /// Return the default image-generation model profile for a typed provider.

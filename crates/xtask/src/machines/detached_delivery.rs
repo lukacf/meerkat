@@ -2,9 +2,8 @@
 //! select the literal "terminal" delivery ID used by terminal-delivery arms.
 
 use super::{
-    Context, Duration, MachineSchema, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget,
-    VerifyProfile, bail, fs, machine_exclusivity_transition_names, run_tlc_capture,
-    verification_metadir,
+    Context, Duration, Path, Result, TlcCapture, TlcCoverageSummary, TlcRunBudget, VerifyProfile,
+    bail, fs, machine_exclusivity_transition_names, run_tlc_capture, verification_metadir,
 };
 
 const DELIVERY_ACTIONS: &[&str] = &[
@@ -41,7 +40,10 @@ fn profile(config: &str) -> Result<String> {
     Ok(config.replacen(ORIGINAL, "  StringValues = {\"terminal\"}\n", 1))
 }
 
-fn ensure_coverage(schema: &MachineSchema, coverage: &TlcCoverageSummary) -> Result<()> {
+fn ensure_coverage(
+    schema: &impl super::ExclusivityProjection,
+    coverage: &TlcCoverageSummary,
+) -> Result<()> {
     let wrappers = machine_exclusivity_transition_names(schema)?;
     for action in DELIVERY_ACTIONS {
         let wrapper = wrappers
@@ -58,7 +60,11 @@ fn ensure_coverage(schema: &MachineSchema, coverage: &TlcCoverageSummary) -> Res
     Ok(())
 }
 
-pub(super) fn run(machine_dir: &Path, schema: &MachineSchema, budget: TlcRunBudget) -> TlcCapture {
+pub(super) fn run(
+    machine_dir: &Path,
+    schema: &impl super::ExclusivityProjection,
+    budget: TlcRunBudget,
+) -> TlcCapture {
     let dir = match verification_metadir("detached-delivery-witness-inputs", VerifyProfile::Ci) {
         Ok(dir) => dir,
         Err(error) => {
@@ -113,6 +119,7 @@ pub(super) fn run(machine_dir: &Path, schema: &MachineSchema, budget: TlcRunBudg
 mod tests {
     #![allow(clippy::expect_used, clippy::panic)]
     use super::*;
+    use meerkat_machine_schema::MachineSchema;
     use std::collections::BTreeSet;
     use tempfile::tempdir;
 

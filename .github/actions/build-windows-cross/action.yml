@@ -108,9 +108,13 @@ runs:
       env:
         CARGO_TARGET_DIR: target
         CARGO_INCREMENTAL: "0"
+        # cargo-xwin otherwise downloads both x64 and ARM64 SDK and CRT
+        # libraries even with the explicit x86_64 Rust target below.
+        XWIN_ARCH: x86_64
         XWIN_CACHE_DIR: ${{ runner.temp }}/xwin-cache
         # The workflow-ref checkout this action is loaded from.
         MEMORY_LIMITED: ${{ github.action_path }}/../../../scripts/run-memory-limited
+        WINDOWS_JOBS: ${{ github.action_path }}/../../../scripts/windows-cross-jobs.py
       run: |
         set -euo pipefail
         # One Cargo job per 7 GiB of the machine's memory, at most one per
@@ -136,16 +140,18 @@ runs:
           jobs="${cpus}"
         fi
         echo "Windows cross-build: --jobs ${jobs} (nproc ${cpus}, MemTotal ${mem_kib} kB)"
-        # One command for the four packages. Beyond the catalog,
-        # meerkat-runtime and meerkat-mob nothing in this build is large:
-        # the other libraries and rkat's own rustc held 5 GiB or less, the
-        # three smaller binaries and their linker under 3 GiB each (readings
-        # of 2026-12-08), so building the binaries apart from each other, in
-        # one job or in four, would not change what the build needs.
-        # Package names (for cargo build -p); binary names differ via [[bin]].
+        # Keep the conservative job count until all three large libraries
+        # finish. On 161165513032 the last 23 minutes after meerkat-mob
+        # peaked at 4.6 GiB at two jobs. Let the same Cargo graph use all
+        # four CPUs then, under the same memory limit. Smaller machines
+        # keep their original bound, larger ones never lose capacity.
+        late_jobs="${jobs}"
+        if (( jobs >= 2 && jobs < 4 )); then
+          late_jobs=$(( cpus < 4 ? cpus : 4 ))
+        fi
         bash "${MEMORY_LIMITED}" "Windows cross-build" \
+          python3 "${WINDOWS_JOBS}" "${jobs}" "${late_jobs}" \
           cargo xwin build --locked --release --target x86_64-pc-windows-msvc \
-            --jobs "${jobs}" \
             -p rkat -p meerkat-rpc -p meerkat-rest -p meerkat-mcp-server
 
     - name: Save Windows SDK cache
@@ -163,13 +169,17 @@ runs:
         TARGET: x86_64-pc-windows-msvc
         # The workflow-ref checkout this action is loaded from.
         MARKER_GUARD: ${{ github.action_path }}/../../../scripts/check-release-binary-markers
+        SHAPE_CHECK: ${{ github.action_path }}/../../../scripts/check-release-archive-shape
       run: |
         set -euo pipefail
         BINARIES=("rkat" "rkat-rpc" "rkat-rest" "rkat-mcp")
         mkdir -p dist
         VERSION="${VERSION#v}"
         VERSION="${VERSION//\//-}"
-        for bin in "${BINARIES[@]}"; do
+        # Each worker owns one archive. Wait for every check before
+        # advertising dist to the stamping and attestation steps.
+        package_one() {
+          local bin="$1" src artifact_name
           src="target/${TARGET}/release/${bin}.exe"
           artifact_name="${bin}-${VERSION}-${TARGET}.zip"
           if [[ ! -f "$src" ]]; then
@@ -184,6 +194,22 @@ runs:
           "${MARKER_GUARD}" "$src"
           # The exe sits at the archive root, matching the previous 7z layout.
           zip -j -q "dist/${artifact_name}" "$src"
+          # Read back with the SDKs' own reader before the caller stamps,
+          # attests or uploads it: the one exe and nothing else, since a
+          # published archive is never replaced and the SDKs pin its digest.
+          python3 "${SHAPE_CHECK}" "dist/${artifact_name}"
           echo "packaged=${bin} -> dist/${artifact_name}"
+        }
+        workers=()
+        for bin in "${BINARIES[@]}"; do
+          package_one "$bin" &
+          workers+=("$!")
         done
+        failed=0
+        for pid in "${workers[@]}"; do
+          wait "$pid" || failed=1
+        done
+        if (( failed )); then
+          exit 1
+        fi
         echo "dist_dir=dist" >> "${GITHUB_OUTPUT}"

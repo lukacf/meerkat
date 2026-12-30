@@ -109,8 +109,6 @@ const NATIVE_MACHINE_HELPERS: &[&str] = &[
     "mob_machine_fresh_rotation_sessions",
     "mob_machine_placed_cleanup_absent_for_identity",
     "mob_machine_placed_cleanup_obligation",
-    "mob_machine_placed_carrier_binding_active",
-    "mob_machine_placed_carrier_binding_confirmed_revoked",
     "mob_machine_host_binding_generation_tombstone",
     // MobHostBindingAuthority natives (mob-scoped row clears + generation-scoped
     // turn-outcome retention). Non-canonical scoped authority: Rust bodies live
@@ -416,6 +414,8 @@ pub fn validate(def: &MachineDef) -> Result<(), Error> {
     if errors.is_empty() {
         for t in &def.transitions {
             if let Err(msg) = crate::gen_schema::derive_from_phases(def, t) {
+                errors.push(Error::new(t.span, msg));
+            } else if let Err(msg) = crate::phase_guard_fidelity::validate_transition(def, t) {
                 errors.push(Error::new(t.span, msg));
             }
         }

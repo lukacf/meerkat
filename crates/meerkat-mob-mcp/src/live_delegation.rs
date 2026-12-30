@@ -111,7 +111,8 @@ const AWAITING_PEER_HISTORY_PAGE: usize = 200;
 
 use schedule::{
     LIVE_DELEGATION_CHANNEL_WORKER_CAP, VoiceWorkGraph, VoiceWorkItem, WorkItemCloseOutcome,
-    WorkItemClosePhase, WorkItemDisposition, delegation_title_transcript, fork_work_instructions,
+    WorkItemClosePhase, WorkItemDisposition, delegation_title_transcript,
+    ended_without_answer_narration_text, fork_work_instructions, host_sentence_for_missing_answer,
     narration_text, narration_title, post_close_merge_text, post_close_request,
     task_after_failed_blockers, task_with_waited_results,
 };
@@ -461,6 +462,20 @@ impl ChannelSchedule {
             completed_results: std::collections::HashMap::new(),
             closed: false,
         }
+    }
+
+    /// Whether `pending` waited on the work item of a delegation that is
+    /// still running on this channel. The result it waited for is recorded
+    /// when that delegation's terminal is realized, which can be after its
+    /// item was closed as completed.
+    fn waits_on_a_running_delegation(&self, pending: &PendingDelegation) -> bool {
+        !pending.waited_on.is_empty()
+            && self.running.iter().any(|running| {
+                self.pending
+                    .get(running)
+                    .and_then(|entry| entry.work.as_ref())
+                    .is_some_and(|work| pending.waited_on.contains(&work.id))
+            })
     }
 }
 
@@ -947,13 +962,15 @@ impl From<meerkat_core::service::SessionControlError> for LiveResponsesOutcomeAp
 /// runtime or session is momentarily busy, unavailable or held for recovery.
 /// Every other error (a deleted destination, a refused recovery, an
 /// unsupported or disabled capability, a fence conflict, a store that refuses
-/// the session until its realm is reopened) settles once.
+/// the session) settles once.
 fn session_error_is_transient(error: &meerkat_core::service::SessionError) -> bool {
     use meerkat_core::service::SessionError;
     match error {
         SessionError::WithSettlementFailures { error, .. } => session_error_is_transient(error),
-        // A host store that refuses the session's scope until the realm is
-        // reopened answers every attempt the same: retrying cannot clear it.
+        // A host store that refuses the session's scope answers an attempt
+        // made again in place the same: resending cannot clear it. The store
+        // serves a poisoned scope again only once its writer holds the fence
+        // again, and a quarantined scope or a lost realm only after a reopen.
         SessionError::Store(source)
             if source
                 .downcast_ref::<meerkat_runtime::store::RuntimeStoreError>()
@@ -1491,10 +1508,15 @@ impl RetainedDelegation {
     }
 }
 
-/// One ownership-preserving handoff of an exact bounded executor result to
-/// the exact provider delegation that requested it. The carrier deliberately
-/// performs no normalization or interpretation: machine authorization binds
-/// the result before this mechanical dispatch seam.
+/// One ownership-preserving handoff of an exact bounded result to the exact
+/// provider delegation that requested it. The result is the executor's own
+/// bounded answer. In one case it is not the executor's text: a worker that
+/// closed its work item as completed and ended its turn without an answer
+/// gave none, and the host sentence that stands in for it is the result
+/// ([`WorkerTurnWithoutAnswer::HostSentenceStandsIn`]). The carrier
+/// deliberately performs no normalization or interpretation of either:
+/// machine authorization binds the result before this mechanical dispatch
+/// seam.
 struct ExactDelegationResultProjection<Authority> {
     authority: Authority,
     delegation: LiveSidebandDelegationRef,
@@ -1550,6 +1572,9 @@ struct RetainedDelegationResult {
     /// the result is released.
     unconfirmed_continuations: usize,
     reconciliation: Option<LiveHandoffReconciliationReceipt>,
+    /// The result to release: the worker's bounded answer, or the host
+    /// sentence that stands in for an answer the worker did not give
+    /// ([`WorkerTurnWithoutAnswer::HostSentenceStandsIn`]).
     result_text: Option<String>,
     /// The session the worker's completed turn ran in (see
     /// [`RealizedDelegationTerminal::worker_session`]).
@@ -4497,6 +4522,19 @@ impl ExperimentalLiveDelegationCoordinator {
             authority.binding().channel_id().clone(),
         );
         let mut turns = self.active_user_turns.lock().await;
+        if authority.superseded_held_turn() {
+            // The machine took this start in place of a turn it still held
+            // open (the held turn's end never reached it) and abandoned that
+            // turn. The record kept here for the held turn goes with it: left
+            // in place it would refuse this start after the machine recorded
+            // it, and then refuse the delegation joined to this turn.
+            tracing::warn!(
+                channel_id = %authority.binding().channel_id(),
+                superseding_interaction_id = %authority.interaction_id(),
+                "a user turn started on a voice channel whose earlier turn never ended; the earlier turn is abandoned"
+            );
+            turns.remove(&key);
+        }
         if turns.contains_key(&key) {
             return Err(
                 "provider turn start duplicated an active local turn projection".to_string(),
@@ -4572,58 +4610,23 @@ impl ExperimentalLiveDelegationCoordinator {
                 "client delegation final does not match the exact started turn".to_string(),
             );
         }
-        let provider_correlation =
-            OpaqueProviderCorrelation::new(delegation.adapter_key(), turn.adapter_key())
-                .map_err(|error| error.to_string())?;
-        let correlation = LiveUserTurnCorrelation::new(
-            provider_binding.channel_id().clone(),
-            started.interaction_id(),
-            provider_correlation,
-        )
-        .map_err(|error| error.to_string())?;
-        let runtime_binding = self
-            .runtime
-            .live_delegation_runtime_binding(
-                provider_binding.session_id(),
-                correlation.channel_id(),
-            )
+        // The joined delegation is the provider's terminal observation for
+        // the channel's open user turn whether or not the delegation itself
+        // can be admitted. A delegation that is refused (it carries no
+        // request, or the machine refuses its admission) fails closed on its
+        // own; the turn it ended is still over, so the channel admits the
+        // turns that follow it.
+        let (operation, provisional, runtime_binding) = match self
+            .admit_joined_delegation(&started, turn, delegation, final_transcript)
             .await
-            .map_err(|error| error.to_string())?;
-        if runtime_binding.fence_token() != provider_binding.runtime_fence().get()
-            || runtime_binding.generation() != provider_binding.runtime_generation().get()
         {
-            return Err("delegation observation has a stale runtime binding".to_string());
-        }
-        let operation = ExactOperationIdentity::for_domain(OperationId::new(), correlation);
-        let provisional = ProvisionalLiveHandoff::new(
-            operation.domain_correlation().clone(),
-            final_transcript,
-            LiveHandoffInputProvenance::ProvisionalTranscriptSnapshot,
-        )
-        .map_err(|error| error.to_string())?;
-        // The provider can start its assistant acknowledgement immediately
-        // after the joined delegation turn. Admit the exact provisional join
-        // while the generated interaction is still active, then close the
-        // conversational turn. Earlier delegations on this channel keep
-        // running: arrival never cancels or supersedes them. Canonical
-        // transcript reconciliation and all executor authority remain
-        // control-owned below.
-        #[cfg(test)]
-        {
-            let gate = self
-                .delegation_admission_gate_for_test
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some((entered, resume)) = gate {
-                let _ = entered.send(());
-                let _ = resume.await;
+            Ok(admitted) => admitted,
+            Err(refusal) => {
+                self.end_user_turn_of_refused_delegation(observation, &channel_key)
+                    .await;
+                return Err(refusal);
             }
-        }
-        self.runtime
-            .admit_live_delegation(&runtime_binding, &operation, &provisional)
-            .await
-            .map_err(|error| error.to_string())?;
+        };
         let finished = self
             .runtime
             .observe_live_provider_turn_finished(observation)
@@ -4707,6 +4710,108 @@ impl ExperimentalLiveDelegationCoordinator {
         }
         self.runtime.wake_live_context_outbox(finished.binding());
         Ok(())
+    }
+
+    /// Admit the client delegation the provider joined to the channel's open
+    /// user turn `started`: build its exact provisional handoff from the
+    /// turn's final transcript and admit it while the turn's interaction is
+    /// still active. A refusal (a transcript without words is no request; the
+    /// machine refuses the admission) admits nothing.
+    async fn admit_joined_delegation(
+        &self,
+        started: &meerkat_runtime::meerkat_machine::LiveProviderTurnStartedAuthority,
+        turn: &LiveSidebandTurnRef,
+        delegation: &LiveSidebandDelegationRef,
+        final_transcript: &str,
+    ) -> Result<
+        (
+            ExactOperationIdentity<LiveUserTurnCorrelation>,
+            ProvisionalLiveHandoff,
+            meerkat_runtime::live_execution::LiveDelegationRuntimeBinding,
+        ),
+        String,
+    > {
+        let provider_correlation =
+            OpaqueProviderCorrelation::new(delegation.adapter_key(), turn.adapter_key())
+                .map_err(|error| error.to_string())?;
+        let correlation = LiveUserTurnCorrelation::new(
+            started.binding().channel_id().clone(),
+            started.interaction_id(),
+            provider_correlation,
+        )
+        .map_err(|error| error.to_string())?;
+        let runtime_binding = self
+            .runtime
+            .live_delegation_runtime_binding(
+                started.binding().session_id(),
+                correlation.channel_id(),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        if runtime_binding.fence_token() != started.binding().fence_token()
+            || runtime_binding.generation() != started.binding().generation()
+        {
+            return Err("delegation observation has a stale runtime binding".to_string());
+        }
+        let operation = ExactOperationIdentity::for_domain(OperationId::new(), correlation);
+        let provisional = ProvisionalLiveHandoff::new(
+            operation.domain_correlation().clone(),
+            final_transcript,
+            LiveHandoffInputProvenance::ProvisionalTranscriptSnapshot,
+        )
+        .map_err(|error| error.to_string())?;
+        // The provider can start its assistant acknowledgement immediately
+        // after the joined delegation turn. Admit the exact provisional join
+        // while the generated interaction is still active; the caller then
+        // closes the conversational turn. Earlier delegations on this channel
+        // keep running: arrival never cancels or supersedes them. Canonical
+        // transcript reconciliation and all executor authority remain
+        // control-owned.
+        #[cfg(test)]
+        {
+            let gate = self
+                .delegation_admission_gate_for_test
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some((entered, resume)) = gate {
+                let _ = entered.send(());
+                let _ = resume.await;
+            }
+        }
+        self.runtime
+            .admit_live_delegation(&runtime_binding, &operation, &provisional)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok((operation, provisional, runtime_binding))
+    }
+
+    /// End the provider user turn a refused client delegation was joined to.
+    /// The machine completes the exact turn, as it does for a turn a speaker
+    /// change finished, and the local started-turn projection goes with it.
+    /// A turn the machine does not complete (its channel unbound under the
+    /// observation) keeps its projection: the channel's close settles both.
+    async fn end_user_turn_of_refused_delegation(
+        &self,
+        observation: &LiveSidebandObservation,
+        channel_key: &ActiveChannelKey,
+    ) {
+        match self
+            .runtime
+            .observe_live_provider_turn_finished(observation)
+            .await
+        {
+            Ok(finished) => {
+                self.active_user_turns.lock().await.remove(channel_key);
+                self.runtime.wake_live_context_outbox(finished.binding());
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "the user turn a refused live delegation was joined to could not be ended"
+                );
+            }
+        }
     }
 
     /// Client-context capability only. The provider-final transcript remains
@@ -4934,10 +5039,13 @@ impl ExperimentalLiveDelegationCoordinator {
     /// Start queued delegations while a worker slot is free. An item with a
     /// WorkGraph binding starts when the WorkGraph reports it ready, or when
     /// every item it waited on ended without completing; an item without one
-    /// (degraded mode) starts only when nothing else runs. Items deferred
-    /// after a busy source or a transient WorkGraph refusal are skipped until
-    /// their retry wakes the schedule again. When nothing can start, the
-    /// items still waiting are narrated as queued, once each.
+    /// (degraded mode) starts only when nothing else runs. An item that
+    /// waited on the item of a delegation still running on the channel is
+    /// held until that delegation has ended, so it starts with that
+    /// delegation's result. Items deferred after a busy source or a transient
+    /// WorkGraph refusal are skipped until their retry wakes the schedule
+    /// again. When nothing can start, the items still waiting are narrated as
+    /// queued, once each.
     ///
     /// Boxed because a worker's terminal realization pumps the schedule that
     /// starts the next worker: the future type would otherwise be recursive.
@@ -5001,6 +5109,17 @@ impl ExperimentalLiveDelegationCoordinator {
                             return false;
                         };
                         if pending.deferred {
+                            return false;
+                        }
+                        // A request that waited on another restarts with that
+                        // request's result, which is recorded when its
+                        // worker's terminal is realized. A worker closes its
+                        // own item before its last answer, so the item this
+                        // one waited on can be completed, and this one ready,
+                        // while that worker still runs. It is held until the
+                        // worker has ended: that realization runs the
+                        // schedule again.
+                        if schedule.waits_on_a_running_delegation(pending) {
                             return false;
                         }
                         match (&pending.work, &readiness) {
@@ -5537,10 +5656,6 @@ impl ExperimentalLiveDelegationCoordinator {
             .await;
     }
 
-    /// [`Self::narrate`] for a caller that already holds the channel's
-    /// delegation append lane. The machine refuses kinds that do not match
-    /// the item's schedule state and repeats of the last released kind; a
-    /// refusal is not an error here.
     /// Route one utterance continuation to its delegation's worker: steer a
     /// started worker now, hold it for a delegation still queued for a
     /// worker, and leave it an ordinary turn when the delegation has no live
@@ -6082,6 +6197,10 @@ impl ExperimentalLiveDelegationCoordinator {
         }
     }
 
+    /// [`Self::narrate`] for a caller that already holds the channel's
+    /// delegation append lane. The machine refuses kinds that do not match
+    /// the item's schedule state and repeats of the last released kind; a
+    /// refusal is not an error here.
     async fn narrate_on_held_lane(
         &self,
         subject: &NarrationSubject,
@@ -6089,6 +6208,39 @@ impl ExperimentalLiveDelegationCoordinator {
         running_ahead: usize,
         blockers: Vec<String>,
         explicit_block: bool,
+    ) {
+        let text = narration_text(
+            kind,
+            &subject.title,
+            running_ahead,
+            &blockers,
+            explicit_block,
+        );
+        self.release_narration_on_held_lane(subject, kind, text)
+            .await;
+    }
+
+    /// The Failed narration of a worker whose turn completed without an
+    /// answer while its work item was not closed as completed. It is released
+    /// under the same Failed authority as any failed request, with the
+    /// sentence that holds whether or not the worker acted before it ended.
+    async fn narrate_ended_without_answer(&self, subject: NarrationSubject) {
+        let lane = Arc::clone(&subject.lane);
+        let _lane = lane.lock().await;
+        let text = ended_without_answer_narration_text(&subject.title);
+        self.release_narration_on_held_lane(&subject, LiveDelegationNarrationKind::Failed, text)
+            .await;
+    }
+
+    /// Release `text` as the narration of `kind` under generated authority,
+    /// for a caller that holds the channel's delegation append lane. The
+    /// machine authorizes the kind against the item's schedule state; the
+    /// sentence is the host's.
+    async fn release_narration_on_held_lane(
+        &self,
+        subject: &NarrationSubject,
+        kind: LiveDelegationNarrationKind,
+        text: String,
     ) {
         // Lifecycle facts first: a stopped session or a channel that is no
         // longer this worker's active binding cannot grant narration
@@ -6113,13 +6265,6 @@ impl ExperimentalLiveDelegationCoordinator {
                 return;
             }
         };
-        let text = narration_text(
-            kind,
-            &subject.title,
-            running_ahead,
-            &blockers,
-            explicit_block,
-        );
         match subject
             .control
             .narrate_delegation(authority, subject.delegation.clone(), text)
@@ -6998,14 +7143,19 @@ impl ExperimentalLiveDelegationCoordinator {
                 self.schedule_result_delivery(Arc::clone(retained)).await;
             }
             LiveDelegationWorkerTerminalKind::Failed if !terminal.channel_closed => {
-                self.narrate(
-                    NarrationSubject::from_retained(retained),
-                    LiveDelegationNarrationKind::Failed,
-                    0,
-                    Vec::new(),
-                    false,
-                )
-                .await;
+                let subject = NarrationSubject::from_retained(retained);
+                if terminal.ended_without_answer {
+                    self.narrate_ended_without_answer(subject).await;
+                } else {
+                    self.narrate(
+                        subject,
+                        LiveDelegationNarrationKind::Failed,
+                        0,
+                        Vec::new(),
+                        false,
+                    )
+                    .await;
+                }
                 self.remove_retained_delegation(retained).await;
             }
             _ => {
@@ -8287,9 +8437,19 @@ async fn cleanup_started_execution_after_publication_failure(
 }
 
 struct RealizedDelegationTerminal {
+    /// The result of a completed terminal that may still be released: the
+    /// worker's bounded answer, or the host sentence that stands in for an
+    /// answer the worker did not give
+    /// ([`WorkerTurnWithoutAnswer::HostSentenceStandsIn`]).
     result_text: Option<String>,
     terminal_ineligible: bool,
     terminal: LiveDelegationWorkerTerminalKind,
+    /// The terminal is Failed because the worker's turn completed without an
+    /// answer while its work item was not closed as completed
+    /// ([`WorkerTurnWithoutAnswer::EndsFailed`]). Its Failed narration says
+    /// that the request ended without an answer, not that it could not be
+    /// completed.
+    ended_without_answer: bool,
     blockers: Vec<(meerkat::WorkItemId, String)>,
     explicit_block: bool,
     /// The provider channel unbound before the terminal could be recorded
@@ -8448,29 +8608,51 @@ where
     None
 }
 
+/// A worker's Mob bounded-turn terminal read against the WorkGraph item it
+/// worked on.
+struct ClassifiedWorkerTerminal {
+    terminal: LiveDelegationWorkerTerminalKind,
+    blockers: Vec<(meerkat::WorkItemId, String)>,
+    explicit_block: bool,
+    deferred_close: Option<DeferredWorkItemClose>,
+    /// The item was closed as completed when the worker's turn ended. False
+    /// for an item left open or closed otherwise, and when the delegation has
+    /// no item or the item's state could not be read.
+    item_completed: bool,
+}
+
+impl ClassifiedWorkerTerminal {
+    /// No WorkGraph fact is available: the Mob terminal stands alone.
+    fn mob_terminal_alone(terminal: LiveDelegationWorkerTerminalKind) -> Self {
+        Self {
+            terminal,
+            blockers: Vec::new(),
+            explicit_block: false,
+            deferred_close: None,
+            item_completed: false,
+        }
+    }
+}
+
 /// Combine the Mob bounded-turn terminal with the exact WorkGraph facts the
 /// worker left behind. Only statuses, edges, and readiness are read.
 async fn classify_worker_terminal(
     retained: &RetainedDelegation,
     mob_terminal: LiveDelegationWorkerTerminalKind,
     result_text: Option<&str>,
-) -> (
-    LiveDelegationWorkerTerminalKind,
-    Vec<(meerkat::WorkItemId, String)>,
-    bool,
-    Option<DeferredWorkItemClose>,
-) {
+) -> ClassifiedWorkerTerminal {
     let (Some(workgraph), Some(work)) = (retained.workgraph.as_ref(), retained.work.as_ref())
     else {
-        return (mob_terminal, Vec::new(), false, None);
+        return ClassifiedWorkerTerminal::mob_terminal_alone(mob_terminal);
     };
     let disposition = match workgraph.disposition_after_worker_turn(&work.id).await {
         Ok(disposition) => disposition,
         Err(error) => {
             tracing::warn!(%error, "voice work item state unavailable; using the Mob terminal alone");
-            return (mob_terminal, Vec::new(), false, None);
+            return ClassifiedWorkerTerminal::mob_terminal_alone(mob_terminal);
         }
     };
+    let item_completed = disposition == WorkItemDisposition::Completed;
     let close = |status: meerkat::WorkStatus, summary: Option<&str>| {
         Some(DeferredWorkItemClose {
             workgraph: workgraph.clone(),
@@ -8479,7 +8661,7 @@ async fn classify_worker_terminal(
             summary: summary.map(str::to_string),
         })
     };
-    match (mob_terminal, disposition) {
+    let (terminal, blockers, explicit_block, deferred_close) = match (mob_terminal, disposition) {
         (LiveDelegationWorkerTerminalKind::Completed, WorkItemDisposition::Completed) => (
             LiveDelegationWorkerTerminalKind::Completed,
             Vec::new(),
@@ -8532,6 +8714,13 @@ async fn classify_worker_terminal(
             };
             (terminal, Vec::new(), false, deferred)
         }
+    };
+    ClassifiedWorkerTerminal {
+        terminal,
+        blockers,
+        explicit_block,
+        deferred_close,
+        item_completed,
     }
 }
 
@@ -8565,8 +8754,45 @@ async fn realize_terminal(
         DelegationTurnTerminal::Completed(turn) => Some(turn.result().session_id().clone()),
         _ => None,
     };
-    let (terminal_kind, blockers, explicit_block, deferred_close) =
-        classify_worker_terminal(retained, mob_terminal, mob_result_text.as_deref()).await;
+    let ClassifiedWorkerTerminal {
+        terminal: classified,
+        blockers,
+        explicit_block,
+        deferred_close,
+        item_completed,
+    } = classify_worker_terminal(retained, mob_terminal, mob_result_text.as_deref()).await;
+    let without_answer =
+        worker_turn_without_answer(classified, mob_result_text.as_deref(), item_completed);
+    let (terminal_kind, mob_result_text, deferred_close) = match without_answer {
+        None => (classified, mob_result_text, deferred_close),
+        Some(WorkerTurnWithoutAnswer::HostSentenceStandsIn) => {
+            tracing::warn!(
+                operation_id = %admission.operation().operation_id(),
+                "live delegation worker closed its work item as completed and ended without an answer; a host sentence stands in as its result"
+            );
+            (
+                classified,
+                Some(host_sentence_for_missing_answer(&retained.title)),
+                deferred_close,
+            )
+        }
+        Some(WorkerTurnWithoutAnswer::EndsFailed) => {
+            tracing::warn!(
+                operation_id = %admission.operation().operation_id(),
+                "live delegation worker completed its turn without an answer; the delegation ends failed"
+            );
+            (
+                LiveDelegationWorkerTerminalKind::Failed,
+                None,
+                deferred_close.map(|close| DeferredWorkItemClose {
+                    status: meerkat::WorkStatus::Failed,
+                    summary: None,
+                    ..close
+                }),
+            )
+        }
+    };
+    let ended_without_answer = without_answer == Some(WorkerTurnWithoutAnswer::EndsFailed);
     tracing::info!(
         operation_id = %admission.operation().operation_id(),
         elapsed_since_terminal_ms = retained.elapsed_since_terminal_ms(),
@@ -8625,6 +8851,7 @@ async fn realize_terminal(
                 terminal_ineligible: result_text.is_none(),
                 result_text,
                 terminal: terminal_kind,
+                ended_without_answer,
                 blockers,
                 explicit_block,
                 channel_closed: false,
@@ -8633,16 +8860,19 @@ async fn realize_terminal(
             };
         }
     }
-    realize_terminal_after_channel_close(
-        coordinator,
-        retained,
-        terminal_kind,
-        blockers,
-        explicit_block,
-        mob_result_text,
-        deferred_close,
-    )
-    .await
+    RealizedDelegationTerminal {
+        ended_without_answer,
+        ..realize_terminal_after_channel_close(
+            coordinator,
+            retained,
+            terminal_kind,
+            blockers,
+            explicit_block,
+            mob_result_text,
+            deferred_close,
+        )
+        .await
+    }
 }
 
 /// The provider channel is gone. Release executor custody the way restart
@@ -8707,12 +8937,58 @@ async fn realize_terminal_after_channel_close(
         result_text,
         terminal_ineligible: true,
         terminal: terminal_kind,
+        // Set by `realize_terminal`, which ruled on the worker's turn.
+        ended_without_answer: false,
         blockers,
         explicit_block,
         channel_closed: true,
         worker_session: None,
         deferred_close,
     }
+}
+
+/// How a worker turn that completed without an answer ends its delegation.
+///
+/// The agent loop accepts an empty last reply once a tool call of the run
+/// succeeded, so a completed turn can carry no answer text. Recorded
+/// Completed with that blank text, the machine would hold a result as
+/// eligible that can never be released, and the delegation would end without
+/// a word to the voice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerTurnWithoutAnswer {
+    /// The work item was closed as completed: the work was done. The
+    /// delegation stays Completed, and one host-authored sentence stands in
+    /// for the answer the worker did not give
+    /// ([`host_sentence_for_missing_answer`]). It is the delegation's result
+    /// wherever a result goes: released to the voice, handed to the requests
+    /// that waited on it, merged into the source member after a close.
+    HostSentenceStandsIn,
+    /// The work item was not closed as completed: it was left open, or the
+    /// delegation has no item, or the item's state could not be read. The
+    /// delegation ends Failed, so the machine authorizes the Failed
+    /// narration, and an item left open closes Failed with it. Whether the
+    /// worker acted before it ended is not known, and the narration says so.
+    EndsFailed,
+}
+
+/// Only a Completed terminal whose answer holds no text is such a turn. Every
+/// other terminal, a blocked hand-back among them, is classified before this
+/// rule and is unchanged by it.
+fn worker_turn_without_answer(
+    terminal: LiveDelegationWorkerTerminalKind,
+    result_text: Option<&str>,
+    item_completed: bool,
+) -> Option<WorkerTurnWithoutAnswer> {
+    if terminal != LiveDelegationWorkerTerminalKind::Completed
+        || result_text.is_some_and(|text| !text.trim().is_empty())
+    {
+        return None;
+    }
+    Some(if item_completed {
+        WorkerTurnWithoutAnswer::HostSentenceStandsIn
+    } else {
+        WorkerTurnWithoutAnswer::EndsFailed
+    })
 }
 
 fn retain_terminal_result(
@@ -10608,6 +10884,43 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// Only a completed worker turn without answer text is ruled on, and by
+    /// its work item alone: closed as completed, the delegation stays
+    /// completed and a host sentence stands in for the answer; otherwise it
+    /// ends failed. A completed turn that carries an answer and every other
+    /// terminal, a blocked hand-back among them, keep their class whatever
+    /// their text and whatever the item.
+    #[test]
+    fn worker_terminal_without_answer_follows_its_work_item() {
+        use LiveDelegationWorkerTerminalKind as Kind;
+        use WorkerTurnWithoutAnswer::{EndsFailed, HostSentenceStandsIn};
+        for (terminal, text, item_completed, expected) in [
+            (Kind::Completed, Some(""), false, Some(EndsFailed)),
+            (Kind::Completed, Some(" \n"), false, Some(EndsFailed)),
+            (Kind::Completed, None, false, Some(EndsFailed)),
+            (Kind::Completed, Some(""), true, Some(HostSentenceStandsIn)),
+            (
+                Kind::Completed,
+                Some(" \n"),
+                true,
+                Some(HostSentenceStandsIn),
+            ),
+            (Kind::Completed, None, true, Some(HostSentenceStandsIn)),
+            (Kind::Completed, Some("the answer"), false, None),
+            (Kind::Completed, Some("the answer"), true, None),
+            (Kind::Blocked, Some(""), false, None),
+            (Kind::Cancelled, Some(""), false, None),
+            (Kind::Failed, None, false, None),
+            (Kind::Failed, None, true, None),
+        ] {
+            assert_eq!(
+                worker_turn_without_answer(terminal, text, item_completed),
+                expected,
+                "{terminal:?} with {text:?}, item completed: {item_completed}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -12723,9 +13036,9 @@ mod tests {
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    /// A session whose host store scope refuses until the realm is reopened
-    /// settles an outcome append once: every retry would meet the same
-    /// refusal. A store that could not serve now stays transient.
+    /// A session whose host store scope the store refuses settles an outcome
+    /// append once: a resend made in place would meet the same refusal. A
+    /// store that could not serve now stays transient.
     #[test]
     fn a_store_refusal_until_reopen_settles_the_append_once() {
         use meerkat_core::service::SessionError;

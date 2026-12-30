@@ -603,7 +603,7 @@ if (args[0] === "api") {
   };
   const gate = (change) => spawnSync("bash", ["-c", gateCheck], { env: { ...process.env, ...waveEnv({ ...gateEnv, ...change }) }, encoding: "utf8" });
   assert.equal(gate({}).status, 0, `the gate accepts a release-projection main push: ${gate({}).stdout}`);
-  assert.equal(gate({ IS_MAIN_PUSH: "false", IS_PULL_REQUEST: "true" }).status, 0, "and a release-projection pull request");
+  assert.equal(gate({ IS_MAIN_PUSH: "false", IS_PULL_REQUEST: "true", STAGGER_RESULT: "skipped" }).status, 0, "and a release-projection pull request");
   assert.equal(
     gate({ CLOSURE_TEST_COUNT: "13", CLOSURE_TESTS_RESULT: "success", INTEGRATION_COUNT: "1", INTEGRATION_RESULT: "success" }).status,
     0,
@@ -616,6 +616,10 @@ if (args[0] === "api") {
     ["a failed TLC lane selftest", { TLC_LANE_SELFTEST_RESULT: "failure" }],
     ["a TLC lane selftest that did not run", { TLC_LANE_SELFTEST_RESULT: "skipped" }],
     ["a failed stagger job", { STAGGER_RESULT: "failure" }],
+    ["a skipped push stagger", { STAGGER_RESULT: "skipped" }],
+    ["a skipped dispatch stagger", { IS_MAIN_PUSH: "false", STAGGER_RESULT: "skipped" }],
+    ["a failed PR stagger", { IS_MAIN_PUSH: "false", IS_PULL_REQUEST: "true", STAGGER_RESULT: "failure" }],
+    ["a cancelled PR stagger", { IS_MAIN_PUSH: "false", IS_PULL_REQUEST: "true", STAGGER_RESULT: "cancelled" }],
     ["a failed governance gate", { GOVERNANCE_GATES_RESULT: "failure" }],
     ["a governance change whose gates did not run", { GOVERNANCE_GATES: "true" }],
     ["a failed Bazel graph check", { BAZEL_GRAPH_RESULT: "failure" }],
@@ -650,7 +654,7 @@ if (args[0] === "api") {
     CORE_CHANGED: "true",
   };
   const pullRequestGate = {
-    ...rustGate, IS_MAIN_PUSH: "false", IS_PULL_REQUEST: "true", PLAN_EVENT: "pull_request",
+    ...rustGate, IS_MAIN_PUSH: "false", IS_PULL_REQUEST: "true", PLAN_EVENT: "pull_request", STAGGER_RESULT: "skipped",
     DEFERRED_TO_PUSH: "17 closure-tests rows; the closure check; governed JSONL; MCP confinement positive; the workspace rustdoc",
   };
   const pushGate = {
@@ -855,7 +859,17 @@ process.stdout.write(JSON.stringify(fixture[path]));
     );
     return { ...result, outputs };
   };
-  // A pull request on a busy account: the stagger job waited 700 s for a
+  // A skipped stagger contributes no runtime or queue to a PR. Keep
+  // classification and the short job's own runner wait in the path.
+  const direct = runBudget([0], [
+    job(budgetEnv.CLASSIFICATION_JOB_NAME, 0, 5, 35),
+    { ...job(budgetEnv.STAGGER_JOB_NAME, 35, 35, 35), conclusion: "skipped" },
+    job("Generation ratchets", 36, 46, 98),
+  ]);
+  assert.equal(direct.status, 0, direct.stdout + direct.stderr);
+  assert.match(direct.stdout, /^\| Generation ratchets \| 1 \| 10 \| 52 \| 82 \| 98 \| 83 \| success \|$/m);
+  assert.equal(direct.outputs.queue_seconds, "15");
+  // A historical pull request on a busy account: the stagger job waited 700 s for a
   // runner, the long first-wave row ran 900 s, the rest-wave row 470 s.
   const stagger = job(budgetEnv.STAGGER_JOB_NAME, 36, 736, 740);
   const busy = [
@@ -1186,17 +1200,40 @@ process.stdout.write(JSON.stringify(fixture[path]));
     "${{ needs.changes.outputs.guard_lane_reasons }}",
     "the budget reads them from the plan",
   );
+  const confinementJobs = ["native", "hooks"].map((group) =>
+    jobName("mcp-confinement-positive").replace("${{ matrix.group }}", group),
+  );
   const guardJobs = Object.fromEntries(budgetEnv.GUARD_LANE_JOBS.split(",").map((entry) => entry.split("=")));
   assert.deepEqual(
     guardJobs,
-    { governed_jsonl: jobName("governed-jsonl"), mcp_confinement_positive: jobName("mcp-confinement-positive") },
+    { governed_jsonl: jobName("governed-jsonl"), mcp_confinement_positive: confinementJobs.join("|") },
     "the budget names each exact-profile lane's job exactly as ci.yml does",
   );
   const realRun = JSON.parse(readFileSync(resolve(root, "scripts/tests/fixtures/ci-budget/run-39919235188.json"), "utf8"));
   const realStarts = realRun.attempts.map((entry) => entry.run_started_at);
-  const confinement = guardJobs.mcp_confinement_positive;
-  const ranFor = (reasons) => ({ GUARD_LANE_REASONS: JSON.stringify({ mcp_confinement_positive: reasons }) });
+  const confinement = "MCP confinement positive (Linux)";
   const both = ["definition_changed", "inputs_changed"];
+  const matrixJobs = realRun.jobs.flatMap((entry) =>
+    entry.name === confinement ? confinementJobs.map((name) => ({ ...entry, name })) : [entry],
+  );
+  const matrixEnv = { GUARD_LANE_REASONS: JSON.stringify({ mcp_confinement_positive: both }) };
+  budget = runBudgetAt(realStarts, matrixJobs, matrixEnv);
+  assert.equal(budget.status, 0, budget.stdout + budget.stderr);
+  assert.deepEqual(JSON.parse(budget.outputs.guard_lanes_outside_budget).map((row) => row.job).sort(), [...confinementJobs].sort());
+  for (const name of confinementJobs) {
+    budget = runBudgetAt(realStarts, matrixJobs.filter((job) => job.name !== name), matrixEnv);
+    assert.equal(budget.status, 1, `missing ${name} must fail`);
+    assert.match(budget.stdout, /no completed job of that name/);
+    const failed = matrixJobs.map((job) => (job.name === name ? { ...job, conclusion: "failure" } : job));
+    budget = runBudgetAt(realStarts, failed, matrixEnv);
+    assert.equal(budget.status, 1, `failed ${name} must remain in the budget`);
+    assert.ok(!JSON.parse(budget.outputs.guard_lanes_outside_budget).some((row) => row.job === name));
+  }
+  // Replay the original single-job workflow with its original job names.
+  const ranFor = (reasons) => ({
+    GUARD_LANE_JOBS: `governed_jsonl=Governed JSONL,mcp_confinement_positive=${confinement}`,
+    GUARD_LANE_REASONS: JSON.stringify({ mcp_confinement_positive: reasons }),
+  });
   // Run 39919235188: the confinement lane ran 1760 s, so the pull request
   // failed both budgets with every lane green.
   budget = runBudgetAt(realStarts, realRun.jobs);

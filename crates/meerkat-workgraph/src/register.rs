@@ -22,7 +22,8 @@
 //!   decider, the grant it rests on and that grant's source, its scope, the
 //!   work it affects, its exceptions, and the ruling it supersedes. A
 //!   superseded ruling stays in the register as it was ruled, marked with
-//!   the ruling that replaced it.
+//!   the ruling that replaced it. Revocation and one-time spend keep the
+//!   original verdict together with the actor and grant of the final step.
 //!
 //! Decided once (the simplest sound choices):
 //!
@@ -39,9 +40,9 @@
 //!   answers that the party holds a decision grant for that scope, and a
 //!   ruling commits only while the host still gives that answer. A request
 //!   names parties by designation; the commit pins them.
-//! - **Nothing is read from text.** A question, an answer, a statement and
-//!   an exception carry text for a reader; no rule here looks inside it. The
-//!   verdict, the scope, the affected work and the supersession are typed.
+//! - **Participants interpret the words.** The register checks a quotation
+//!   against the proposal and records the participant's reading. It infers
+//!   no meaning or authority from prose. Only the decider rules.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -55,10 +56,10 @@ use crate::WorkGraphError;
 use crate::order::{WorkActorRecord, WorkOrderDesignation, WorkOrderParty};
 use crate::types::{WorkAdmission, WorkAdmissionKey, WorkItemId, WorkNamespace, WorkOwnerKey};
 
-/// Largest question of a proposal and statement of a ruling, in bytes.
+/// Largest proposal question, interpretation quote or ruling statement, in bytes.
 pub const WORK_REGISTER_STATEMENT_MAX_BYTES: usize = 16 * 1024;
 
-/// Largest answer to a proposal and largest exception of a ruling, in bytes.
+/// Largest answer, interpretation context, ruling reason or exception, in bytes.
 pub const WORK_REGISTER_NOTE_MAX_BYTES: usize = 4096;
 
 /// Largest id, grant reference and scope topic, in bytes.
@@ -79,7 +80,11 @@ fn invalid(what: impl Into<String>) -> WorkGraphError {
 
 /// Canonical text: not empty, no surrounding whitespace, no control
 /// character, within `max_bytes`. It is refused, never trimmed.
-fn canonical_text(label: &str, value: String, max_bytes: usize) -> Result<String, WorkGraphError> {
+pub(crate) fn canonical_text(
+    label: &str,
+    value: String,
+    max_bytes: usize,
+) -> Result<String, WorkGraphError> {
     if value.is_empty() {
         return Err(invalid(format!("{label} must not be empty")));
     }
@@ -168,6 +173,13 @@ impl WorkResponsibilityId {
         Self(format!("resp_{}", Uuid::now_v7()))
     }
 }
+
+register_text_newtype!(
+    /// An opaque selector issued by a host for an instruction nomination.
+    /// Possession of a handle conveys no right to read or publish anything.
+    WorkInstructionSourceHandle,
+    "instruction source handle"
+);
 
 register_text_newtype!(
     /// Identity of one proposal within its realm and namespace. Minted by
@@ -265,6 +277,12 @@ impl From<WorkDecisionScope> for Vec<WorkDecisionTopic> {
     }
 }
 
+register_text_newtype!(
+    /// A lasting host identity within the register's realm and namespace.
+    WorkDecisionSubjectId,
+    "decision subject id"
+);
+
 /// Where a decision grant comes from, as the host states it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -283,6 +301,23 @@ pub enum WorkGrantSource {
     Principal {
         /// The principal's owner key.
         key: WorkOwnerKey,
+    },
+    /// A host declaration carrying mandatory decision terms. A distinct
+    /// tag prevents older readers from silently discarding the limits.
+    #[non_exhaustive]
+    HostDeclarationWithTerms {
+        /// The host's opaque reference.
+        reference: String,
+        /// Terms for the party, work and scope of this grant.
+        terms: Box<crate::WorkDecisionTerms>,
+    },
+    /// A principal's grant carrying mandatory decision terms.
+    #[non_exhaustive]
+    PrincipalWithTerms {
+        /// The grant issuer, independent of the decider.
+        key: WorkOwnerKey,
+        /// Terms for the party, work and scope of this grant.
+        terms: Box<crate::WorkDecisionTerms>,
     },
 }
 
@@ -656,6 +691,109 @@ impl WorkProposalState {
     }
 }
 
+/// How the participant understands the force of the quoted words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkDecisionStrength {
+    /// The speaker favors an outcome.
+    Preference,
+    /// The speaker asks for an action.
+    Request,
+    /// The speaker says an action is required.
+    Requirement,
+    /// The speaker says an action is forbidden.
+    Prohibition,
+    /// The speaker allows an action. This reading grants no authority.
+    Permission,
+    /// The force of the words is unclear.
+    Uncertain,
+}
+
+impl WorkDecisionStrength {
+    /// The stable wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preference => "preference",
+            Self::Request => "request",
+            Self::Requirement => "requirement",
+            Self::Prohibition => "prohibition",
+            Self::Permission => "permission",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+/// The participant's confidence in this interpretation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkDecisionCertainty {
+    /// The participant is confident in this reading.
+    High,
+    /// The participant sees plausible alternatives.
+    Medium,
+    /// The participant has little confidence in this reading.
+    Low,
+}
+
+impl WorkDecisionCertainty {
+    /// The stable wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+/// How long a decision applies. On an interpretation this is the
+/// participant's reading only. A host grant must specify once or standing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkDecisionDuration {
+    /// For this occasion only.
+    Once,
+    /// For this and future occasions.
+    Standing,
+    /// The duration is unclear or unstated.
+    Unspecified,
+}
+
+impl WorkDecisionDuration {
+    /// The stable wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Standing => "standing",
+            Self::Unspecified => "unspecified",
+        }
+    }
+}
+
+/// A participant's reading of a proposal. The answer records who supplied
+/// this interpretation. It confers no authority and decides nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct WorkDecisionInterpretation {
+    /// The exact words quoted from the proposal's question.
+    pub quote: String,
+    /// How the participant understands those words.
+    pub strength: WorkDecisionStrength,
+    /// How confident the participant is in that reading.
+    pub certainty: WorkDecisionCertainty,
+    /// When the participant thinks the words apply.
+    pub duration: WorkDecisionDuration,
+    /// The circumstances that informed the participant's reading.
+    pub context: String,
+}
+
 /// What a participant said about a proposal. It tells; it decides nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -667,6 +805,9 @@ pub struct WorkProposalAnswer {
     pub role: WorkRegisterRole,
     /// What it said, for a reader.
     pub text: String,
+    /// The participant's interpretation, when supplied with the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpretation: Option<WorkDecisionInterpretation>,
     /// When.
     pub at: DateTime<Utc>,
 }
@@ -766,6 +907,12 @@ pub enum WorkRulingState {
     Operative,
     /// A later ruling replaced it. It is kept as it was ruled.
     Superseded,
+    /// Its original decider revoked it.
+    Revoked,
+    /// The host recorded the one use of this approval.
+    Spent,
+    /// Soft-deleted. The audit record and earlier history are retained.
+    Deleted,
 }
 
 impl WorkRulingState {
@@ -774,8 +921,48 @@ impl WorkRulingState {
         match self {
             Self::Operative => "operative",
             Self::Superseded => "superseded",
+            Self::Revoked => "revoked",
+            Self::Spent => "spent",
+            Self::Deleted => "deleted",
         }
     }
+}
+
+/// Revocation of a ruling, separate from the original decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WorkRulingRevocation {
+    /// The original decider, bound again by the host.
+    pub actor: WorkActorRecord,
+    /// The grant the host held across this commit.
+    pub grant: WorkDecisionGrant,
+    /// The decider’s reason for withdrawing this ruling.
+    pub reason: String,
+    /// Time of the commit.
+    pub at: DateTime<Utc>,
+    /// Responsibility version after this step.
+    pub responsibility_version: u64,
+}
+
+/// A soft deletion has the same audit fields as a revocation.
+pub type WorkRulingDeletion = WorkRulingRevocation;
+
+/// The single recorded use of a one-time approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WorkRulingSpend {
+    /// The original decider, bound again by the host.
+    pub actor: WorkActorRecord,
+    /// The grant the host held across this commit.
+    pub grant: WorkDecisionGrant,
+    /// The host’s identifier for the action that used the approval.
+    pub action_id: String,
+    /// Time of the commit.
+    pub at: DateTime<Utc>,
+    /// Responsibility version after this step.
+    pub responsibility_version: u64,
 }
 
 /// The decider's verdict on one proposal.
@@ -802,6 +989,9 @@ pub struct WorkRuling {
     pub verdict: WorkVerdict,
     /// The ruling's statement, for a reader.
     pub statement: String,
+    /// Why the decider reached this verdict, in the decider's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// What the ruling does not cover.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exceptions: Vec<WorkRulingException>,
@@ -815,20 +1005,32 @@ pub struct WorkRuling {
     pub state: WorkRulingState,
     /// When it was ruled.
     pub ruled_at: DateTime<Utc>,
+    /// Original revocation, retained after soft deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation: Option<WorkRulingRevocation>,
+    /// Original spend, retained after soft deletion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend: Option<WorkRulingSpend>,
+    /// Present exactly when the ruling has been soft-deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion: Option<WorkRulingDeletion>,
 }
 
 /// One input to the register.
 ///
-/// Every input but [`Self::Open`] names the responsibility and the version
+/// Every input but `open` names the responsibility or its work and the version
 /// it was made on. A request names parties by designation; the commit pins
 /// them from the host's answers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "step", rename_all = "snake_case", deny_unknown_fields)]
 #[non_exhaustive]
 pub enum WorkRegisterInput {
     /// Open the responsibility for a piece of work the caller holds.
     #[non_exhaustive]
     Open {
         /// The piece of work: an item the caller holds.
+        #[serde(rename = "work_id")]
         work: WorkItemId,
     },
     /// Record that the responsible party delegated a child piece of work.
@@ -837,10 +1039,12 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     Delegate {
         /// The parent responsibility.
+        #[serde(rename = "responsibility_id")]
         responsibility: WorkResponsibilityId,
         /// The version the input was made on.
         expected_version: u64,
         /// The child piece of work.
+        #[serde(rename = "child_work_id")]
         child_work: WorkItemId,
         /// Who it was delegated to.
         to: WorkOrderDesignation,
@@ -849,6 +1053,7 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     Name {
         /// The responsibility.
+        #[serde(rename = "responsibility_id")]
         responsibility: WorkResponsibilityId,
         /// The version the input was made on.
         expected_version: u64,
@@ -862,6 +1067,7 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     BindDecider {
         /// The responsibility.
+        #[serde(rename = "responsibility_id")]
         responsibility: WorkResponsibilityId,
         /// The version the input was made on.
         expected_version: u64,
@@ -874,6 +1080,7 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     Propose {
         /// The responsibility.
+        #[serde(rename = "responsibility_id")]
         responsibility: WorkResponsibilityId,
         /// The version the input was made on.
         expected_version: u64,
@@ -881,6 +1088,7 @@ pub enum WorkRegisterInput {
         scope: WorkDecisionScope,
         /// The work a ruling on it affects; empty for the responsibility's
         /// own work.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         affects: Vec<WorkItemId>,
         /// The question, for a reader.
         question: String,
@@ -889,32 +1097,44 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     Answer {
         /// The responsibility.
+        #[serde(rename = "responsibility_id")]
         responsibility: WorkResponsibilityId,
         /// The version the input was made on.
         expected_version: u64,
         /// The proposal.
+        #[serde(rename = "proposal_id")]
         proposal: WorkProposalId,
         /// The answer, for a reader.
         text: String,
+        /// The answering participant's reading of the proposal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interpretation: Option<WorkDecisionInterpretation>,
     },
     /// Rule on an open proposal. Only the decider the host bound may, and
     /// only within its scope.
     #[non_exhaustive]
     Rule {
         /// The responsibility.
+        #[serde(rename = "responsibility_id")]
         responsibility: WorkResponsibilityId,
         /// The version the input was made on.
         expected_version: u64,
         /// The proposal.
+        #[serde(rename = "proposal_id")]
         proposal: WorkProposalId,
         /// The verdict.
         verdict: WorkVerdict,
         /// The ruling's statement, for a reader.
         statement: String,
+        /// Why the decider reached this verdict.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         /// What the ruling does not cover.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         exceptions: Vec<WorkRulingException>,
         /// An operative ruling of this responsibility that this one
         /// replaces.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         supersedes: Option<WorkRulingId>,
     },
     /// Take over the responsibility for a piece of work as the member the
@@ -922,9 +1142,52 @@ pub enum WorkRegisterInput {
     #[non_exhaustive]
     TakeOver {
         /// The piece of work.
+        #[serde(rename = "work_id")]
         work: WorkItemId,
         /// The version of its responsibility the input was made on.
         expected_version: u64,
+    },
+    /// Revoke an operative ruling without replacing it.
+    #[non_exhaustive]
+    Revoke {
+        /// The ruling's responsibility.
+        #[serde(rename = "responsibility_id")]
+        responsibility: WorkResponsibilityId,
+        /// The version the input was made on.
+        expected_version: u64,
+        /// The ruling to revoke.
+        #[serde(rename = "ruling_id")]
+        ruling: WorkRulingId,
+        /// Why the decider withdrew the ruling.
+        reason: String,
+    },
+    /// Soft-delete a ruling, retaining its entire audit history.
+    #[non_exhaustive]
+    Delete {
+        /// The ruling's responsibility.
+        #[serde(rename = "responsibility_id")]
+        responsibility: WorkResponsibilityId,
+        /// The version the input was made on.
+        expected_version: u64,
+        /// The ruling to delete.
+        #[serde(rename = "ruling_id")]
+        ruling: WorkRulingId,
+        /// Why the decider deleted the ruling.
+        reason: String,
+    },
+    /// Record the single use of an operative one-time approval.
+    #[non_exhaustive]
+    Spend {
+        /// The ruling's responsibility.
+        #[serde(rename = "responsibility_id")]
+        responsibility: WorkResponsibilityId,
+        /// The version the input was made on.
+        expected_version: u64,
+        /// The ruling to spend.
+        #[serde(rename = "ruling_id")]
+        ruling: WorkRulingId,
+        /// Canonical identifier of the action using this approval.
+        action_id: String,
     },
 }
 
@@ -1018,7 +1281,21 @@ impl WorkRegisterInput {
             expected_version,
             proposal,
             text: text.into(),
+            interpretation: None,
         }
+    }
+
+    /// Attach the participant's reading of the proposal to this answer.
+    #[must_use]
+    pub fn with_interpretation(mut self, interpretation: WorkDecisionInterpretation) -> Self {
+        if let Self::Answer {
+            interpretation: reading,
+            ..
+        } = &mut self
+        {
+            *reading = Some(interpretation);
+        }
+        self
     }
 
     /// Rule `verdict` on `proposal` with `statement`.
@@ -1035,9 +1312,23 @@ impl WorkRegisterInput {
             proposal,
             verdict,
             statement: statement.into(),
+            reason: None,
             exceptions: Vec::new(),
             supersedes: None,
         }
+    }
+
+    /// Attach the decider's reason to this ruling.
+    #[must_use]
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        if let Self::Rule {
+            reason: explanation,
+            ..
+        } = &mut self
+        {
+            *explanation = Some(reason.into());
+        }
+        self
     }
 
     /// The same ruling, with `exception`.
@@ -1058,6 +1349,51 @@ impl WorkRegisterInput {
         self
     }
 
+    /// Revoke an operative ruling without replacing it.
+    pub fn revoke(
+        responsibility: WorkResponsibilityId,
+        expected_version: u64,
+        ruling: WorkRulingId,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::Revoke {
+            responsibility,
+            expected_version,
+            ruling,
+            reason: reason.into(),
+        }
+    }
+
+    /// Soft-delete a ruling, retaining its entire audit history.
+    pub fn delete(
+        responsibility: WorkResponsibilityId,
+        expected_version: u64,
+        ruling: WorkRulingId,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::Delete {
+            responsibility,
+            expected_version,
+            ruling,
+            reason: reason.into(),
+        }
+    }
+
+    /// Record the single use of an operative one-time approval.
+    pub fn spend(
+        responsibility: WorkResponsibilityId,
+        expected_version: u64,
+        ruling: WorkRulingId,
+        action_id: impl Into<String>,
+    ) -> Self {
+        Self::Spend {
+            responsibility,
+            expected_version,
+            ruling,
+            action_id: action_id.into(),
+        }
+    }
+
     /// Take over the responsibility for `work`.
     pub const fn take_over(work: WorkItemId, expected_version: u64) -> Self {
         Self::TakeOver {
@@ -1076,6 +1412,9 @@ impl WorkRegisterInput {
             Self::Propose { .. } => WorkRegisterStep::Propose,
             Self::Answer { .. } => WorkRegisterStep::Answer,
             Self::Rule { .. } => WorkRegisterStep::Rule,
+            Self::Revoke { .. } => WorkRegisterStep::Revoke,
+            Self::Delete { .. } => WorkRegisterStep::Delete,
+            Self::Spend { .. } => WorkRegisterStep::Spend,
             Self::TakeOver { .. } => WorkRegisterStep::TakeOver,
         }
     }
@@ -1089,6 +1428,20 @@ impl WorkRegisterInput {
             | Self::Name { .. }
             | Self::BindDecider { .. }
             | Self::TakeOver { .. } => Ok(()),
+            Self::Delete { reason, .. } => {
+                reader_text("a deletion's reason", reason, WORK_REGISTER_NOTE_MAX_BYTES)
+            }
+            Self::Revoke { reason, .. } => reader_text(
+                "a revocation's reason",
+                reason,
+                WORK_REGISTER_NOTE_MAX_BYTES,
+            ),
+            Self::Spend { action_id, .. } => canonical_text(
+                "a spend's action id",
+                action_id.clone(),
+                WORK_REGISTER_REF_MAX_BYTES,
+            )
+            .map(drop),
             Self::Propose {
                 affects, question, ..
             } => {
@@ -1108,11 +1461,29 @@ impl WorkRegisterInput {
                 }
                 Ok(())
             }
-            Self::Answer { text, .. } => {
-                reader_text("an answer", text, WORK_REGISTER_NOTE_MAX_BYTES)
+            Self::Answer {
+                text,
+                interpretation,
+                ..
+            } => {
+                reader_text("an answer", text, WORK_REGISTER_NOTE_MAX_BYTES)?;
+                if let Some(reading) = interpretation {
+                    reader_text(
+                        "an interpretation's quote",
+                        &reading.quote,
+                        WORK_REGISTER_STATEMENT_MAX_BYTES,
+                    )?;
+                    reader_text(
+                        "an interpretation's context",
+                        &reading.context,
+                        WORK_REGISTER_NOTE_MAX_BYTES,
+                    )?;
+                }
+                Ok(())
             }
             Self::Rule {
                 statement,
+                reason,
                 exceptions,
                 ..
             } => {
@@ -1121,6 +1492,9 @@ impl WorkRegisterInput {
                     statement,
                     WORK_REGISTER_STATEMENT_MAX_BYTES,
                 )?;
+                if let Some(reason) = reason {
+                    reader_text("a ruling's reason", reason, WORK_REGISTER_NOTE_MAX_BYTES)?;
+                }
                 if exceptions.len() > WORK_REGISTER_LIST_MAX {
                     return Err(invalid(format!(
                         "a ruling has at most {WORK_REGISTER_LIST_MAX} exceptions"
@@ -1201,11 +1575,19 @@ impl WorkRegisterInput {
                 expected_version,
                 proposal,
                 text,
+                interpretation,
             } => {
                 parts.push(("responsibility", responsibility.to_string()));
                 parts.push(("version", expected_version.to_string()));
                 parts.push(("proposal", proposal.to_string()));
                 parts.push(("text", text.clone()));
+                if let Some(reading) = interpretation {
+                    parts.push(("quote", reading.quote.clone()));
+                    parts.push(("strength", reading.strength.as_str().to_string()));
+                    parts.push(("certainty", reading.certainty.as_str().to_string()));
+                    parts.push(("duration", reading.duration.as_str().to_string()));
+                    parts.push(("context", reading.context.clone()));
+                }
             }
             Self::Rule {
                 responsibility,
@@ -1213,6 +1595,7 @@ impl WorkRegisterInput {
                 proposal,
                 verdict,
                 statement,
+                reason,
                 exceptions,
                 supersedes,
             } => {
@@ -1221,6 +1604,9 @@ impl WorkRegisterInput {
                 parts.push(("proposal", proposal.to_string()));
                 parts.push(("verdict", verdict.as_str().to_string()));
                 parts.push(("statement", statement.clone()));
+                if let Some(reason) = reason {
+                    parts.push(("reason", reason.clone()));
+                }
                 for exception in exceptions {
                     parts.push((
                         "exception_work",
@@ -1235,6 +1621,39 @@ impl WorkRegisterInput {
                 if let Some(ruling) = supersedes {
                     parts.push(("supersedes", ruling.to_string()));
                 }
+            }
+            Self::Revoke {
+                responsibility,
+                expected_version,
+                ruling,
+                reason,
+            } => {
+                parts.push(("responsibility", responsibility.to_string()));
+                parts.push(("version", expected_version.to_string()));
+                parts.push(("ruling", ruling.to_string()));
+                parts.push(("reason", reason.clone()));
+            }
+            Self::Delete {
+                responsibility,
+                expected_version,
+                ruling,
+                reason,
+            } => {
+                parts.push(("responsibility", responsibility.to_string()));
+                parts.push(("version", expected_version.to_string()));
+                parts.push(("ruling", ruling.to_string()));
+                parts.push(("reason", reason.clone()));
+            }
+            Self::Spend {
+                responsibility,
+                expected_version,
+                ruling,
+                action_id,
+            } => {
+                parts.push(("responsibility", responsibility.to_string()));
+                parts.push(("version", expected_version.to_string()));
+                parts.push(("ruling", ruling.to_string()));
+                parts.push(("action_id", action_id.clone()));
             }
             Self::TakeOver {
                 work,
@@ -1256,6 +1675,24 @@ impl WorkRegisterInput {
         namespace: &WorkNamespace,
         caller: &WorkOrderParty,
     ) -> String {
+        self.scoped_digest(realm_id, namespace, caller, None)
+    }
+
+    /// Only a host-attested proposal supplies a source. A plain proposal of
+    /// the very same words is a different input, including on a key replay.
+    /// A recorded message origin has its own domain so an earlier proposal
+    /// cannot acquire a speaker on replay.
+    pub(crate) fn scoped_digest(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        caller: &WorkOrderParty,
+        source: Option<(
+            &meerkat_core::SessionId,
+            &meerkat_core::InstructionActiveRef,
+            Option<&crate::WorkInstructionOrigin>,
+        )>,
+    ) -> String {
         let mut hasher = Sha256::new();
         let mut put = |label: &str, value: &str| {
             hasher.update((label.len() as u64).to_le_bytes());
@@ -1263,7 +1700,36 @@ impl WorkRegisterInput {
             hasher.update((value.len() as u64).to_le_bytes());
             hasher.update(value.as_bytes());
         };
-        put("domain", WORK_REGISTER_INPUT_DIGEST_DOMAIN);
+        if let Some((session, instruction, origin)) = source {
+            put(
+                "domain",
+                if origin.is_some() {
+                    "meerkat-workgraph.register-operator-instruction-origin.v1"
+                } else {
+                    "meerkat-workgraph.register-operator-instruction.v1"
+                },
+            );
+            put("session", &session.to_string());
+            put("instruction_namespace", instruction.namespace.as_str());
+            put("instruction_key", instruction.key.as_str());
+            put("revision", &instruction.revision.get().to_string());
+            put("content_sha256", instruction.content_sha256.as_str());
+            put("body_bytes", &instruction.body_bytes.to_string());
+            if let Some(origin) = origin {
+                put("speaker", &origin.speaker.canonical());
+                put("channel", &origin.channel);
+                put("message_id", &origin.message_id);
+                put("message_revision", &origin.message_revision);
+                put(
+                    "authored_at",
+                    &origin
+                        .authored_at
+                        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                );
+            }
+        } else {
+            put("domain", WORK_REGISTER_INPUT_DIGEST_DOMAIN);
+        }
         put("realm", realm_id);
         put("namespace", namespace.as_str());
         put("caller", &caller.canonical());
@@ -1314,6 +1780,12 @@ pub enum WorkRegisterStep {
     Rule,
     /// The responsibility was taken over.
     TakeOver,
+    /// Revoke an operative ruling without replacing it.
+    Revoke,
+    /// Soft-delete a ruling, retaining its entire audit history.
+    Delete,
+    /// Record the single use of an operative one-time approval.
+    Spend,
 }
 
 impl WorkRegisterStep {
@@ -1327,6 +1799,9 @@ impl WorkRegisterStep {
             Self::Propose => "propose",
             Self::Answer => "answer",
             Self::Rule => "rule",
+            Self::Revoke => "revoke",
+            Self::Delete => "delete",
+            Self::Spend => "spend",
             Self::TakeOver => "take_over",
         }
     }
@@ -1350,7 +1825,7 @@ pub struct WorkRegisterReceipt {
     /// For a proposal, an answer and a ruling: the proposal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_id: Option<WorkProposalId>,
-    /// For a ruling: the ruling.
+    /// The ruling made, revoked, deleted or spent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ruling_id: Option<WorkRulingId>,
     /// For a ruling that replaced an earlier one: that ruling.
@@ -1424,7 +1899,7 @@ pub struct WorkRegisterEvent {
     /// The proposal it concerns, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal_id: Option<WorkProposalId>,
-    /// The ruling it made, if any.
+    /// The ruling made, revoked, deleted or spent, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ruling_id: Option<WorkRulingId>,
     /// When.
@@ -1502,9 +1977,8 @@ pub enum WorkRegisterRefusal {
     /// delegated under it.
     #[error("the work is not under this responsibility")]
     WorkNotUnderResponsibility,
-    /// The ruling to replace is not an operative ruling of this
-    /// responsibility.
-    #[error("the ruling to replace is not operative on this responsibility")]
+    /// The named ruling is unavailable for this step on this responsibility.
+    #[error("the ruling is not operative for this step on this responsibility")]
     RulingNotOperative,
     /// The responsibility moved since the version the input was made on.
     #[error("the responsibility is at version {current}, the input was made on {expected}")]
@@ -1589,6 +2063,23 @@ pub struct WorkRulingRead {
     pub inherited_from: Option<WorkResponsibilityId>,
 }
 
+/// One decision and the proposal it answers, as visible to this reader.
+/// The grant records the source of the decider's authority at commit.
+/// A participant's interpretation stays on its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct WorkDecisionTrace<'a> {
+    /// The exact ruling requested, including its inheritance and recorded state.
+    pub decision: &'a WorkRulingRead,
+    /// True where the recorded ruling has lapsed at the time of this read.
+    /// A lapsed ruling retains its original state for audit.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lapsed: bool,
+    /// Only a uniquely linked proposal of this responsibility. Inherited
+    /// rulings do not expose the parent responsibility's deliberations.
+    pub proposal: Option<&'a WorkProposal>,
+}
+
 /// A piece of work delegated under a responsibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1641,12 +2132,90 @@ pub struct WorkRegisterReadback {
     /// ruled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub superseded: Vec<WorkRulingRead>,
+    /// Decisions past a host deadline at the time of this read. Their
+    /// original records remain intact for historical citation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lapsed: Vec<WorkRulingRead>,
+    /// Decisions the decider withdrew.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked: Vec<WorkRulingRead>,
+    /// One-time decisions already used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spent: Vec<WorkRulingRead>,
+    /// Decisions removed from active use but retained for audit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted: Vec<WorkRulingRead>,
     /// The proposals, oldest first, with their answers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proposals: Vec<WorkProposal>,
 }
 
 impl WorkRegisterReadback {
+    /// The exact ruling visible in this snapshot, including inherited,
+    /// rejected and superseded rulings. Returns `None` if the id is missing
+    /// or appears more than once across the lists.
+    ///
+    /// This never follows a replacement. The recorded decider and grant
+    /// describe the commit and confer no permission to act.
+    pub fn ruling_by_id(&self, id: &WorkRulingId) -> Option<&WorkRulingRead> {
+        let mut matches = self
+            .operative
+            .iter()
+            .chain(&self.superseded)
+            .chain(&self.lapsed)
+            .chain(&self.revoked)
+            .chain(&self.spent)
+            .chain(&self.deleted)
+            .filter(|row| &row.ruling.id == id);
+        let ruling = matches.next()?;
+        matches.next().is_none().then_some(ruling)
+    }
+
+    /// Trace the exact ruling and its local proposal in this snapshot.
+    /// Missing or ambiguous rulings have no trace. An absent or inconsistent
+    /// proposal leaves the recorded decision intact. This never follows a
+    /// replacement, resolves another responsibility or grants authority.
+    pub fn decision_trace_by_id(&self, id: &WorkRulingId) -> Option<WorkDecisionTrace<'_>> {
+        let decision = self.ruling_by_id(id)?;
+        let ruling = &decision.ruling;
+        let mut candidates = self.proposals.iter().filter(|p| p.id == ruling.proposal);
+        let proposal = candidates.next().filter(|p| {
+            decision.inherited_from.is_none()
+                && ruling.responsibility == self.responsibility.id
+                && p.responsibility == ruling.responsibility
+                && p.state == WorkProposalState::Ruled
+                && p.ruling.as_ref() == Some(id)
+                && candidates.next().is_none()
+        });
+        Some(WorkDecisionTrace {
+            decision,
+            lapsed: self.lapsed.iter().any(|row| &row.ruling.id == id),
+            proposal,
+        })
+    }
+
+    /// The operative rulings that explicitly affect `work` and name `topic`,
+    /// in readback order. Each row keeps its exceptions and inheritance.
+    /// A ruling can reject the action. An empty result grants no permission.
+    ///
+    /// This filters a snapshot. Read again through the authorized
+    /// [register service](crate::WorkRegisterService::readback_for_work)
+    /// before relying on it.
+    pub fn operative_for_action(
+        &self,
+        work: &WorkItemId,
+        topic: &WorkDecisionTopic,
+    ) -> impl Iterator<Item = &WorkRulingRead> {
+        self.operative.iter().filter(move |row| {
+            row.ruling.affects.contains(work)
+                && row
+                    .ruling
+                    .scope
+                    .topics()
+                    .any(|candidate| candidate == topic)
+        })
+    }
+
     /// The exceptions of the rulings that stand, each with its ruling.
     pub fn operative_exceptions(
         &self,
@@ -1658,4 +2227,126 @@ impl WorkRegisterReadback {
                 .map(move |exception| (&read.ruling.id, exception))
         })
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn answer_and_ruling_digests_keep_v1_bytes_and_bind_optional_fields() {
+    let id = WorkResponsibilityId::new("resp_1").unwrap();
+    let proposal = WorkProposalId::new("proposal_1").unwrap();
+    let caller = WorkOrderParty::local(WorkOwnerKey::principal("proposer").unwrap()).unwrap();
+    let digest =
+        |input: &WorkRegisterInput| input.digest("realm-a", &WorkNamespace::default(), &caller);
+    let answer = WorkRegisterInput::answer(id.clone(), 3, proposal.clone(), "I agree.");
+    let rule = WorkRegisterInput::rule(id, 4, proposal, WorkVerdict::Approved, "Check labels.");
+    assert_eq!(
+        digest(&answer),
+        "v1:sha256:456f7c14adfb8022837b94f39f637060316f8b082d9cf546d997fa6a804b7b7f"
+    );
+    assert_eq!(
+        digest(&rule),
+        "v1:sha256:14f40dcd861747ac1612123ad0293a9e9c43c0fcb99958172826ecf9c3d7845a"
+    );
+
+    let mut fields = serde_json::json!({
+        "quote": "Check café labels.",
+        "strength": "request",
+        "certainty": "medium",
+        "duration": "once",
+        "context": "For the Friday release."
+    });
+    let reading = serde_json::from_value::<WorkDecisionInterpretation>(fields.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&reading).unwrap(), fields);
+    fields["verdict"] = "approved".into();
+    assert!(serde_json::from_value::<WorkDecisionInterpretation>(fields).is_err());
+    assert_eq!(
+        digest(&answer.with_interpretation(reading)),
+        "v1:sha256:3b0dd32d4dfe275c9f6ea1af549be592d2fffad3aaee8dd1a2720e367ca45a4d"
+    );
+    assert_eq!(
+        digest(&rule.with_reason("Labels changed.")),
+        "v1:sha256:106807d111592eefc77413d118f1d3072f60237a9a222b7690de3e71c2f461d4"
+    );
+}
+
+#[test]
+fn interpretation_and_reason_require_nonblank_text_within_byte_limits() {
+    let id = WorkResponsibilityId::generated();
+    let proposal = WorkProposalId::generated();
+    let answer = WorkRegisterInput::answer(id.clone(), 3, proposal.clone(), "I agree.");
+    let rule = WorkRegisterInput::rule(id, 4, proposal, WorkVerdict::Approved, "Check labels.");
+    let reading = WorkDecisionInterpretation {
+        quote: "é".repeat(WORK_REGISTER_STATEMENT_MAX_BYTES / 2),
+        strength: WorkDecisionStrength::Uncertain,
+        certainty: WorkDecisionCertainty::Low,
+        duration: WorkDecisionDuration::Unspecified,
+        context: "é".repeat(WORK_REGISTER_NOTE_MAX_BYTES / 2),
+    };
+    let check = |value| answer.clone().with_interpretation(value).validate();
+    assert!(check(reading.clone()).is_ok());
+    assert!(
+        rule.clone()
+            .with_reason(&reading.context)
+            .validate()
+            .is_ok()
+    );
+    for quote in [" \n".to_owned(), format!("{}x", reading.quote)] {
+        assert!(
+            check(WorkDecisionInterpretation {
+                quote,
+                ..reading.clone()
+            })
+            .is_err()
+        );
+    }
+    for context in [" \n".to_owned(), format!("{}x", reading.context)] {
+        assert!(rule.clone().with_reason(&context).validate().is_err());
+        assert!(
+            check(WorkDecisionInterpretation {
+                context,
+                ..reading.clone()
+            })
+            .is_err()
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn proposal_digests_without_a_message_origin_keep_their_v1_bytes() {
+    use meerkat_core::{
+        InstructionActiveRef, InstructionContentDigest, InstructionKey, InstructionNamespace,
+        InstructionRevision, SessionId,
+    };
+
+    let words = "Check café labels.";
+    let proposal = WorkRegisterInput::propose(
+        WorkResponsibilityId::new("resp_1").unwrap(),
+        2,
+        WorkDecisionScope::new([WorkDecisionTopic::new("release").unwrap()]).unwrap(),
+        words,
+    );
+    let caller = WorkOrderParty::local(WorkOwnerKey::principal("proposer").unwrap()).unwrap();
+    let namespace = WorkNamespace::default();
+    let session = SessionId::from_uuid(Uuid::nil());
+    let instruction = InstructionActiveRef {
+        namespace: InstructionNamespace::new("app.example").unwrap(),
+        key: InstructionKey::new("labels").unwrap(),
+        revision: InstructionRevision::new(3).unwrap(),
+        content_sha256: InstructionContentDigest::for_body(words),
+        body_bytes: words.len() as u64,
+    };
+    assert_eq!(
+        proposal.digest("realm-a", &namespace, &caller),
+        "v1:sha256:9118257affa2cd4b377e50f945819c8510357bde9acfdf1ec2ad24609177800d"
+    );
+    assert_eq!(
+        proposal.scoped_digest(
+            "realm-a",
+            &namespace,
+            &caller,
+            Some((&session, &instruction, None))
+        ),
+        "v1:sha256:70591b0b2bc2a5695e6c2a495912a038f4d30f2b966c0db1c2182c1be1e64be2"
+    );
 }

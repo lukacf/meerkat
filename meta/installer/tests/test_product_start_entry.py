@@ -46,6 +46,11 @@ elif args[:2] == ["-m", "uvicorn"]:
     sys.exit(0)
 elif args[:2] == ["-B", "-c"] and args[2] == "from launchkit.packaged_runtime import open_selection; open_selection()":
     sys.exit(33 if failure == "product" else 0)
+elif args == ["-B", "-m", "launchkit.pairing", "--environment", "."]:
+    if failure == "environment":
+        sys.stderr.write("This Forge 0.3.1 runs its guide on Meta 0.9.22; its Python environment has meerkat-meta 0.9.21.\\n")
+        sys.exit(35)
+    sys.exit(0)
 elif args[:1] == ["-c"] and args[1].startswith("from meerkat_meta import Meta;"):
     sys.exit(34 if failure == "sdk" else 0)
 elif args[:1] == ["-c"] and args[1].startswith("import sys; sys.exit(0 if sys.version_info >= (3, 11)"):
@@ -90,7 +95,7 @@ def test_product_entry_keeps_both_sdks_and_uses_the_selected_runtime(product_ent
         "--factory", "--host", "127.0.0.1", "--port", "8791", "--timeout-graceful-shutdown", "20"]])
 
 
-@pytest.mark.parametrize("failure", ["verification", "dependencies", "sdk", "product"])
+@pytest.mark.parametrize("failure", ["verification", "dependencies", "environment", "sdk", "product"])
 def test_product_preparation_failure_cannot_fall_back_to_the_legacy_runtime(product_entry, failure):
     result, calls = product_entry(failure=failure)
     assert result.returncode != 0
@@ -99,6 +104,28 @@ def test_product_preparation_failure_cannot_fall_back_to_the_legacy_runtime(prod
         assert not any(args[:2] == ["-m", "pip"] for args in calls)
     elif failure in {"dependencies", "product"}:
         assert "Forge dependency preparation did not finish" in result.stderr
+    elif failure == "environment":
+        # The check's own sentence is the whole answer: nothing is added to
+        # it, the SDK is not imported after it and the package is not opened.
+        assert result.stderr == ("This Forge 0.3.1 runs its guide on Meta 0.9.22; its Python environment has "
+            "meerkat-meta 0.9.21.\n")
+        assert not any(args[:1] == ["-c"] and args[1].startswith("from meerkat_meta import Meta;") for args in calls)
+        assert not any(args[:2] == ["-B", "-c"] for args in calls)
+
+
+def test_the_environment_is_checked_after_the_sdks_are_installed_and_before_they_are_used(product_entry):
+    result, calls = product_entry()
+    assert result.returncode == 0, result.stderr
+    order = [calls.index(args) for args in (
+        ["-m", "pip", "install", "--quiet", "--force-reinstall", "--no-deps",
+            "vendor/guide/Meta client.whl", "vendor/product/Toolkit runtime.whl"],
+        ["-m", "pip", "check"],
+        ["-B", "-m", "launchkit.pairing", "--environment", "."],
+        ["-B", "-c", "from launchkit.packaged_runtime import open_selection; open_selection()"])]
+    assert order == sorted(order)
+    probe = next(index for index, args in enumerate(calls)
+        if args[:1] == ["-c"] and args[1].startswith("from meerkat_meta import Meta;"))
+    assert order[2] < probe < order[3]
 
 
 def test_product_bundle_refuses_an_unrelated_gateway_before_dependency_preparation(product_entry):

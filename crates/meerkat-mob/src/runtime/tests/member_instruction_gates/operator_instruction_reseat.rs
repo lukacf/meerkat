@@ -972,3 +972,188 @@ async fn a_release_between_the_preparation_and_the_write_writes_nothing() {
     );
     fixture.finish().await;
 }
+
+/// Whether a delivery reads owed with a last failure that says the record
+/// waits for the member's wake.
+fn waits_for_the_wake(state: &MemberInstructionDeliveryState) -> bool {
+    matches!(
+        state,
+        MemberInstructionDeliveryState::Owed {
+            last_failure: Some(failure),
+            ..
+        } if failure.contains("waits for the member's wake")
+    )
+}
+
+/// A Live member whose session answers `session not found` has no record
+/// that waits for a wake: the mob goes on trying it on its back-off, the
+/// status read shows the bare failure, and the retry lands when the session
+/// answers. Without the test for a Live member the record would be kept as a
+/// wait, dropped at the next scan because the member is Live, and asked
+/// again at once: a loop of some fifty records a second.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_live_member_whose_session_is_not_found_is_retried_on_the_back_off() {
+    let (fixture, session_id) = Fixture::unseated(ServiceDouble::RecordsNeedALiveActor, None).await;
+    fixture.seat_dormant_under_the_record(&session_id).await;
+    fixture
+        .wait_for_delivery(
+            "the first attempt left the record waiting",
+            WAIT,
+            waits_for_the_wake,
+        )
+        .await;
+    let asked = fixture.records.calls();
+    assert_eq!(asked, 1, "the sleeping member's session was asked once");
+
+    // The session answers `session not found` although it is live: the
+    // wake's write fails, and the member goes Live and stays owed.
+    fixture.records.set_live(LiveRecord::SessionGone);
+    let request = fixture
+        .first_request_of_a_turn("the first task after the seat")
+        .await;
+    assert_eq!(entries_with(&request, STANDING), 0);
+    // The wake's own write, then the mob's attempts for a Live member: at
+    // once when the member is Live, then about 0.2, 0.6, 1.4 and 3.0 s
+    // later, six records in all. The lower bound leaves room for a host
+    // that runs late; a loop writes some two hundred in this time.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let while_live = fixture.records.calls() - asked;
+    assert!(
+        (4..=12).contains(&while_live),
+        "a Live member's absent session is retried on the back-off, neither waited for nor \
+         asked in a loop: {while_live} records since the wake"
+    );
+    let live = fixture.delivery_of(&fixture.identity).await;
+    assert!(
+        matches!(
+            &live,
+            Some(MemberInstructionDeliveryState::Owed {
+                last_failure: Some(failure),
+                ..
+            }) if failure.contains("session not found")
+                && !failure.contains("waits for the member's wake")
+        ),
+        "a Live member's failure is shown as a failure, not as a wait: {live:?}"
+    );
+
+    fixture.records.set_live(LiveRecord::Forward);
+    fixture
+        .wait_for_delivery(
+            "the mob's retry lands once the session answers",
+            Duration::from_secs(40),
+            |state| matches!(state, MemberInstructionDeliveryState::Current),
+        )
+        .await;
+    let request = fixture.first_request_of_a_turn("the next task").await;
+    assert_eq!(entries_with(&request, STANDING), 1);
+    fixture.finish().await;
+}
+
+/// A member whose record failed while it was Live is released. The retry
+/// that was on its clock asks the released member's session once more, and
+/// from that answer on the record waits for the member's wake: nothing asks
+/// again on a timer, and the next wake records it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_released_while_its_retry_backs_off_waits_for_its_wake() {
+    let (fixture, session_id) = Fixture::unseated(ServiceDouble::RecordsNeedALiveActor, None).await;
+    fixture.seat_dormant_under_the_record(&session_id).await;
+    fixture.records.set_live(LiveRecord::SessionGone);
+    let request = fixture
+        .first_request_of_a_turn("the first task after the seat")
+        .await;
+    assert_eq!(entries_with(&request, STANDING), 0);
+    tokio::time::timeout(WAIT, async {
+        while fixture
+            .handle
+            .release_member(&fixture.identity)
+            .await
+            .is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the idle member is released");
+
+    fixture
+        .wait_for_delivery(
+            "the released member's record waits for its wake",
+            WAIT,
+            waits_for_the_wake,
+        )
+        .await;
+    let asked = fixture.records.calls();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        fixture.records.calls(),
+        asked,
+        "a released member's session is not asked again on a timer"
+    );
+
+    fixture.records.set_live(LiveRecord::Forward);
+    let request = fixture.first_request_of_a_turn("the next task").await;
+    assert_eq!(
+        entries_with(&request, STANDING),
+        1,
+        "the member's next wake recorded what it was owed"
+    );
+    fixture
+        .wait_for_delivery("the record landed at the wake", WAIT, |state| {
+            matches!(state, MemberInstructionDeliveryState::Current)
+        })
+        .await;
+    fixture.finish().await;
+}
+
+/// The mob is restarted while a sleeping member's record waits for its wake.
+/// The restarted mob asks the member's session once, keeps the answer as a
+/// wait, and asks no more; the member's wake records what it is owed before
+/// its first run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_asks_a_sleeping_members_session_once_more_and_its_wake_records() {
+    let (fixture, session_id) = Fixture::unseated(ServiceDouble::RecordsNeedALiveActor, None).await;
+    fixture.seat_dormant_under_the_record(&session_id).await;
+    fixture
+        .wait_for_delivery(
+            "the first attempt left the record waiting",
+            WAIT,
+            waits_for_the_wake,
+        )
+        .await;
+    let asked = fixture.records.calls();
+
+    let fixture = fixture.crash_and_resume().await;
+    fixture
+        .wait_for_delivery(
+            "the restarted mob asked the sleeping member's session",
+            WAIT,
+            waits_for_the_wake,
+        )
+        .await;
+    assert_eq!(
+        fixture.records.calls(),
+        asked + 1,
+        "a restarted mob asks a sleeping member's session once"
+    );
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(
+        fixture.records.calls(),
+        asked + 1,
+        "and does not ask it again on a timer"
+    );
+
+    let request = fixture
+        .first_request_of_a_turn("the first task after the restart")
+        .await;
+    assert_eq!(
+        entries_with(&request, STANDING),
+        1,
+        "the wake recorded what the member was owed before its first run"
+    );
+    fixture
+        .wait_for_delivery("the record landed at the wake", WAIT, |state| {
+            matches!(state, MemberInstructionDeliveryState::Current)
+        })
+        .await;
+    fixture.finish().await;
+}

@@ -34,7 +34,7 @@ pub use catalog::{
     allowed_models, approximate_request_byte_cap, canonical, catalog, catalog_providers,
     default_image_generation_model, default_model, entry_for, global_default_model,
     image_generation_model, image_generation_provider_defaults,
-    image_generation_provider_for_model, infer_provider, provider_defaults, provider_names,
-    provider_priority,
+    image_generation_provider_for_model, infer_provider, openai_route_default_model,
+    provider_defaults, provider_names, provider_priority, route_default_model,
 };
 pub use profile::{inline_video_support_for, profile_for};

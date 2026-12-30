@@ -240,12 +240,12 @@ AuditJobSource ==
      realm_id |-> Some("realm_1"), job_id |-> Some(AuditJob)]
 AuditSourceOf(kind) == IF kind = "DetachedJobWait" THEN Some(AuditJobSource) ELSE None
 
-AuditCompleted == [tag |-> "Completed", result |-> "operationresult_1"]
-AuditFailed == [tag |-> "Failed", error |-> "alpha"]
-AuditCancelled == [tag |-> "Cancelled", reason |-> None]
-AuditAborted == [tag |-> "Aborted", reason |-> None]
-AuditRetired == [tag |-> "Retired"]
-AuditTerminated == [tag |-> "Terminated", reason |-> "alpha"]
+AuditCompleted == [__meerkat_enum_variant_436f6d706c65746564 |-> TRUE, tag |-> "Completed", result |-> "operationresult_1"]
+AuditFailed == [__meerkat_enum_variant_4661696c6564 |-> TRUE, tag |-> "Failed", error |-> "alpha"]
+AuditCancelled == [__meerkat_enum_variant_43616e63656c6c6564 |-> TRUE, tag |-> "Cancelled", reason |-> None]
+AuditAborted == [__meerkat_enum_variant_41626f72746564 |-> TRUE, tag |-> "Aborted", reason |-> None]
+AuditRetired == [__meerkat_enum_variant_52657469726564 |-> TRUE, tag |-> "Retired"]
+AuditTerminated == [__meerkat_enum_variant_5465726d696e61746564 |-> TRUE, tag |-> "Terminated", reason |-> "alpha"]
 
 \* An operation the instance holds that has not ended.
 AuditNotEnded(op) ==

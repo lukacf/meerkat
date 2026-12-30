@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { callConsoleRpc as sharedRpc, subscribeTimelineEvents as sharedSubscribe, sendConsole as sharedSend, sendConsoleMultipart as sharedMultipart } from "./network";
-import { callConsoleRpc as stockRpc, subscribeTimelineEvents as stockSubscribe, sendConsole as stockSend, sendConsoleMultipart as stockMultipart } from "../../../console/src/lib/network";
+import { callConsoleRpc as sharedRpc, fetchJson as sharedFetchJson, readConsoleBlob as sharedReadBlob, subscribeTimelineEvents as sharedSubscribe, sendConsole as sharedSend, sendConsoleMultipart as sharedMultipart } from "./network";
+import { callConsoleRpc as stockRpc, fetchJson as stockFetchJson, readConsoleBlob as stockReadBlob, subscribeTimelineEvents as stockSubscribe, sendConsole as stockSend, sendConsoleMultipart as stockMultipart } from "../../../console/src/lib/network";
+import { CONSOLE_CROSS_ORIGIN_REQUEST_HEADERS, CONSOLE_REMOTE_REACH_REFUSAL } from "./contract";
+import { noteListedGateways } from "./listed-gateways";
 import type { ConsoleTransportState } from "./timeline-subscription";
 import type { ConsoleFrame } from "./runtime-types";
 
@@ -294,6 +296,119 @@ for (const [name, rpc] of [["shared", sharedRpc], ["stock", stockRpc]] as const)
           assert.deepEqual((thrown as { rpcError?: unknown }).rpcError, error);
           return true;
         });
+      }
+    } finally { globalThis.fetch = original; }
+  });
+}
+
+// A gateway the host lists (contract v0.6.0, #/listed_gateways). These tests
+// run outside a page, so no origin is the page's own.
+const LISTED = "https://east.example.test";
+const UNLISTED = "https://elsewhere.example.test";
+const LISTED_GATEWAY = { id: "east", name: "East operations", baseUrl: LISTED };
+const ACCEPTED = { interaction_id: "owner-interaction", identity: "reviewer", input_frame_id: "owner-frame" };
+
+for (const [name, fetchJson, rpc, multipart, readBlob, subscribe] of [
+  ["shared", sharedFetchJson, sharedRpc, sharedMultipart, sharedReadBlob, sharedSubscribe],
+  ["stock", stockFetchJson, stockRpc, stockMultipart, stockReadBlob, stockSubscribe],
+] as const) {
+  test(`${name}: every request to a gateway the host lists carries the browser's credentials, and no other request does`, async () => {
+    const original = globalThis.fetch;
+    const seen: Array<{ url: string; credentials: unknown; headers: string[] }> = [];
+    globalThis.fetch = (async (url, init) => {
+      seen.push({
+        url: String(url),
+        credentials: init?.credentials,
+        headers: Object.keys((init?.headers ?? {}) as Record<string, string>).map((header) => header.toLowerCase()),
+      });
+      const target = String(url);
+      if (target.includes("/blobs/")) return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "content-type": "image/png" } });
+      if (target.includes("/console/timeline/stream")) return new Response("", { status: 200, headers: { "content-type": "text/event-stream" } });
+      if (target.endsWith("/console/experience")) return Response.json({ contract_version: "0.6.0" });
+      return Response.json({ jsonrpc: "2.0", id: "1", result: ACCEPTED });
+    }) as typeof fetch;
+    // Each door of the transport once, for one gateway.
+    const everyDoor = async (baseUrl: string) => {
+      const before = seen.length;
+      await fetchJson(baseUrl, "/console/experience");
+      await rpc(baseUrl, "meta/console/whoami", {});
+      await multipart(baseUrl, "reviewer", "Review this", [], "console:test", "stable-key");
+      await readBlob(baseUrl, "b1");
+      // The stream resumes from a cursor, so that it sends its resume header.
+      const stop = subscribe(baseUrl, { after: "console:1" }, () => undefined);
+      try {
+        for (let waited = 0; seen.length < before + 5 && waited < 200; waited += 1) await tick();
+      } finally { stop(); }
+      return seen.slice(before, before + 5);
+    };
+    try {
+      noteListedGateways([LISTED_GATEWAY]);
+      const listed = await everyDoor(LISTED);
+      assert.deepEqual(listed.map((request) => request.url.replace(/\?.*$/, "")), [
+        `${LISTED}/console/experience`, `${LISTED}/console/rpc`, `${LISTED}/console/rpc/multipart`, `${LISTED}/blobs/b1`, `${LISTED}/console/timeline/stream`,
+      ]);
+      assert.deepEqual(listed.map((request) => request.credentials), ["include", "include", "include", "include", "include"]);
+      // The request headers the transport sets itself are exactly the ones
+      // a gateway's cross-origin answer allows: none more, and none of the
+      // allowed ones unused.
+      assert.deepEqual(
+        [...new Set(listed.flatMap((request) => request.headers))].sort(),
+        [...CONSOLE_CROSS_ORIGIN_REQUEST_HEADERS].sort(),
+      );
+      // A gateway the host did not list is asked as before: the blob read
+      // with what its caller set, every other request with nothing set.
+      const unlisted = await everyDoor(UNLISTED);
+      assert.deepEqual(unlisted.map((request) => request.credentials), [undefined, undefined, undefined, "same-origin", undefined]);
+      // Once the list is empty the gateway that was listed is asked as before too.
+      noteListedGateways([]);
+      const afterwards = await everyDoor(LISTED);
+      assert.deepEqual(afterwards.map((request) => request.credentials), [undefined, undefined, undefined, "same-origin", undefined]);
+    } finally { noteListedGateways([]); globalThis.fetch = original; }
+  });
+
+  test(`${name}: a listed gateway's refusal while its access control is off is typed on every door, and no other 403 is`, async () => {
+    const original = globalThis.fetch;
+    const refusal = { error: CONSOLE_REMOTE_REACH_REFUSAL.error, reason: CONSOLE_REMOTE_REACH_REFUSAL.reason, message: "words for a person" };
+    const marked = (thrown: unknown) => {
+      const failure = thrown as { httpStatus?: number; remoteReachRefused?: boolean };
+      assert.equal(failure.httpStatus, 403);
+      assert.equal(failure.remoteReachRefused, true);
+      return true;
+    };
+    const unmarked = (thrown: unknown) => {
+      const failure = thrown as { httpStatus?: number; remoteReachRefused?: boolean };
+      assert.equal(failure.httpStatus, 403);
+      assert.equal(failure.remoteReachRefused, undefined);
+      return true;
+    };
+    const streamFailure = async (): Promise<{ phase?: string; error?: unknown }> => {
+      const states: ConsoleTransportState[] = [];
+      const stop = subscribe(LISTED, {}, () => assert.fail("unexpected frame"), { onTransportState: (state) => states.push(state) });
+      try {
+        for (let waited = 0; !states.some((state) => state.error) && waited < 200; waited += 1) await tick();
+      } finally { stop(); }
+      return states.find((state) => state.error) ?? {};
+    };
+    try {
+      globalThis.fetch = (async () => new Response(JSON.stringify(refusal), { status: 403, headers: { "content-type": "application/json" } })) as typeof fetch;
+      await assert.rejects(fetchJson(LISTED, "/console/experience"), marked);
+      await assert.rejects(rpc(LISTED, "meta/console/whoami", {}), marked);
+      await assert.rejects(multipart(LISTED, "reviewer", "Review this", [], "console:test", "stable-key"), marked);
+      const refusedStream = await streamFailure();
+      assert.equal(refusedStream.phase, "forbidden");
+      assert.equal((refusedStream.error as { remoteReachRefused?: boolean }).remoteReachRefused, true);
+
+      // Another 403, the same words in a message included, is not the refusal.
+      for (const other of [
+        { error: "access_denied", message: "remote_reach_refused access_control_off" },
+        { error: CONSOLE_REMOTE_REACH_REFUSAL.error, reason: "another_reason" },
+      ]) {
+        globalThis.fetch = (async () => new Response(JSON.stringify(other), { status: 403, headers: { "content-type": "application/json" } })) as typeof fetch;
+        await assert.rejects(fetchJson(LISTED, "/console/experience"), unmarked);
+        await assert.rejects(rpc(LISTED, "meta/console/whoami", {}), unmarked);
+        const otherStream = await streamFailure();
+        assert.equal(otherStream.phase, "forbidden");
+        assert.equal((otherStream.error as { remoteReachRefused?: boolean }).remoteReachRefused, undefined);
       }
     } finally { globalThis.fetch = original; }
   });

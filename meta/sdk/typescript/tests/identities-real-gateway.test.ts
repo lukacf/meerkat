@@ -23,9 +23,12 @@ import {
   INSTRUCTION_OUTCOME_KINDS,
   IdentityRefusedError,
   Meta,
+  RpcError,
   parseIdentityStatus,
 } from "../src/index.js";
-import type { IdentitiesHandle } from "../src/index.js";
+import type { IdentitiesHandle, IdentityDone, MetaRuntime, MobHandle } from "../src/index.js";
+
+import { enterOwnHomes } from "./own-homes.js";
 
 const gatewayBin = process.env.META_RPC_GATEWAY_BIN;
 const skip = !gatewayBin && "META_RPC_GATEWAY_BIN is not set";
@@ -137,28 +140,69 @@ const roster = {
   },
 };
 
-async function withGateway(
-  run: (identities: IdentitiesHandle, rpc: (m: string, p: unknown) => Promise<unknown>) => Promise<void>,
+async function withGateway<T>(
+  run: (
+    identities: IdentitiesHandle,
+    rpc: (m: string, p: unknown) => Promise<unknown>,
+    mob: MobHandle,
+    runtime: MetaRuntime,
+  ) => Promise<T>,
   policy: Record<string, unknown> | null = HOST_MAY_CHANGE_AGENTS,
-): Promise<void> {
+  // Whether the gateway's Console answers a caller that is not signed in.
+  // It refuses one unless the host opens it.
+  openConsole = false,
+  stateDir?: string,
+): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), "meta-identities-"));
-  const mobToml = join(dir, "mob.toml");
-  writeFileSync(mobToml, MOB_TOML);
-  let builder = Meta.builder()
-    .gateway(gatewayBin as string)
-    .mob(mobToml)
-    .persistentState(join(dir, "state"))
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    .rosterProvider(roster as any);
-  if (policy !== null) builder = builder.identityCreation(policy);
-  const runtime = await builder.build();
+  // The gateway takes this process's environment when the runtime is built.
+  // It gets homes under the row's directory, so that it writes nothing under
+  // the caller's home.
+  const leaveOwnHomes = enterOwnHomes(dir);
   try {
-    await run(runtime.identities, (method, params) =>
-      runtime._rpc(method, params as Record<string, unknown>),
-    );
+    const mobToml = join(dir, "mob.toml");
+    writeFileSync(mobToml, MOB_TOML);
+    let builder = Meta.builder()
+      .gateway(gatewayBin as string)
+      .mob(mobToml)
+      .persistentState(stateDir ?? join(dir, "state"))
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      .rosterProvider(roster as any);
+    if (policy !== null) builder = builder.identityCreation(policy);
+    if (openConsole) builder = builder.consoleAuthRequired(false);
+    const runtime = await builder.build();
+    try {
+      return await run(
+        runtime.identities,
+        (method, params) => runtime._rpc(method, params as Record<string, unknown>),
+        runtime.mobHandle(),
+        runtime,
+      );
+    } finally {
+      await runtime.shutdown();
+    }
   } finally {
-    await runtime.shutdown();
+    leaveOwnHomes();
     rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Restart the gateway on the same state, with a fresh policy on each launch. */
+async function withModelGateways(
+  run: (launch: <T>(
+    choices: string[],
+    read: (identities: IdentitiesHandle) => Promise<T>,
+  ) => Promise<T>) => Promise<void>,
+): Promise<void> {
+  const state = mkdtempSync(join(tmpdir(), "meta-identity-models-"));
+  try {
+    await run((choices, read) => withGateway(
+      read,
+      { ...HOST_MAY_CHANGE_AGENTS, model_choices: { writer: choices } },
+      false,
+      state,
+    ));
+  } finally {
+    rmSync(state, { recursive: true, force: true });
   }
 }
 
@@ -172,6 +216,16 @@ async function refusedBy(promise: Promise<unknown>): Promise<IdentityRefusedErro
   throw new Error("expected a refusal");
 }
 
+/** What `read` answers once `settled` holds of it, read again for at most ten seconds. */
+async function eventually<T>(read: () => Promise<T>, settled: (value: T) => boolean): Promise<T> {
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const value = await read();
+    if (settled(value) || Date.now() >= deadline) return value;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
 /** Create `name` and return its spec digest. */
 async function created(identities: IdentitiesHandle, name = "editor"): Promise<string> {
   const outcome = await identities.create(
@@ -183,6 +237,137 @@ async function created(identities: IdentitiesHandle, name = "editor"): Promise<s
   const digest = outcome.agents[0].specDigest;
   assert.ok(digest !== null && digest.startsWith("sha256:"));
   return digest;
+}
+
+/**
+ * Run `run` on a gateway over `dir`'s state whose configuration declares
+ * `scout` with the labels `configuration` holds whenever the roster is
+ * read: a row changes them to stand for an edit of a running host's
+ * configuration. Its console takes this process's reads, so a row reads
+ * what a console is sent.
+ */
+async function declaring<T>(
+  dir: string,
+  configuration: { labels: Record<string, string> },
+  run: (runtime: MetaRuntime) => Promise<T>,
+): Promise<T> {
+  const mobToml = join(dir, "mob.toml");
+  writeFileSync(mobToml, MOB_TOML);
+  const provider = {
+    async roster() {
+      return [
+        {
+          identity: "scout",
+          profile: "researcher",
+          addressability: "addressable",
+          displayName: "Scout",
+          labels: { ...configuration.labels },
+          context: null,
+          additionalInstructions: [],
+          runtimeModeOverride: "turn_driven",
+        },
+      ];
+    },
+  };
+  const runtime = await Meta.builder()
+    .gateway(gatewayBin as string)
+    .mob(mobToml)
+    .persistentState(join(dir, "state"))
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    .rosterProvider(provider as any)
+    .identityCreation(HOST_MAY_CHANGE_AGENTS)
+    .consoleAuthRequired(false)
+    .build();
+  try {
+    return await run(runtime);
+  } finally {
+    await runtime.shutdown();
+  }
+}
+
+/** `labels` under `keys`; a key the labels do not hold reads `null`. */
+function labelsUnder(
+  labels: Readonly<Record<string, unknown>> | null | undefined,
+  keys: readonly string[],
+): Record<string, string | null> {
+  return Object.fromEntries(
+    keys.map((key) => {
+      const value = labels?.[key];
+      return [key, typeof value === "string" ? value : null];
+    }),
+  );
+}
+
+/**
+ * `name`'s labels under the keys of `declared` as each stock read answers
+ * them: its record, the mob's member and the row a console's sidebar is
+ * sent, and with them the group that row files the agent under. A member
+ * also carries labels the gateway sets itself (its profile's name, for
+ * one), so only the declared keys are read. A read that does not list the
+ * agent answers `null`.
+ */
+async function labelsByRead(
+  runtime: MetaRuntime,
+  name: string,
+  declared: Record<string, string>,
+): Promise<Record<string, Record<string, string | null> | null>> {
+  const keys = Object.keys(declared);
+  const record = await runtime.identities.get(name);
+  const member = (await runtime.mobHandle().listMembers()).find(
+    (entry) => entry.agentIdentity === name,
+  );
+  const response = await fetch(`${runtime.rustHttpBaseUrl}/console/experience`);
+  assert.equal(response.status, 200, "the console's first snapshot is served");
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const experience = (await response.json()) as any;
+  const rows: Array<Record<string, unknown>> = experience.agent_sidebar.live_snapshot.agents;
+  const row = rows.find((entry) => entry.identity === name);
+  return {
+    record: labelsUnder(record.labels, keys),
+    member: member ? labelsUnder(member.labels, keys) : null,
+    "sidebar row": row
+      ? labelsUnder(row.labels as Record<string, unknown>, keys)
+      : null,
+    "sidebar group": row ? { group: typeof row.group === "string" ? row.group : null } : null,
+  };
+}
+
+/** What {@link labelsByRead} answers of an agent every read knows under
+ * the labels `declared`. */
+function everyRead(
+  declared: Record<string, string>,
+): Record<string, Record<string, string | null>> {
+  return {
+    record: { ...declared },
+    member: { ...declared },
+    "sidebar row": { ...declared },
+    "sidebar group": { group: declared.group },
+  };
+}
+
+/**
+ * What each read answers of `name` once all of them answer `declared`, or
+ * what they answer when `withinMs` have passed: a console's rows follow the
+ * mob's members a moment behind.
+ */
+async function settled(
+  runtime: MetaRuntime,
+  name: string,
+  declared: Record<string, string>,
+  withinMs = 20_000,
+): Promise<Record<string, Record<string, string | null> | null>> {
+  const deadline = Date.now() + withinMs;
+  for (;;) {
+    const reads = await labelsByRead(runtime, name, declared);
+    try {
+      assert.deepEqual(reads, everyRead(declared));
+      return reads;
+    } catch (error) {
+      if (!(error instanceof assert.AssertionError)) throw error;
+      if (Date.now() >= deadline) return reads;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
 }
 
 describe("identity family on a real gateway", () => {
@@ -390,6 +575,201 @@ describe("identity family on a real gateway", () => {
     });
   });
 
+  // Read the independent presentation group and legacy label after each change.
+  it("a display group is the label group wherever the agent is read", { skip }, async () => {
+    await withGateway(async (identities, _rpc, mob, runtime) => {
+      const read = async () => {
+        const record = await identities.get("editor");
+        const summary = (await identities.list()).agents.find((agent) => agent.name === "editor");
+        assert.ok(summary);
+        assert.equal(summary.presentationGroup, record.presentationGroup);
+        const member = (await mob.listMembers()).find((one) => one.agentIdentity === "editor");
+        assert.ok(member !== undefined, "the agent has a member in the mob");
+        // The roster can briefly predate the last update.
+        const listed = await eventually(
+          async () => (await runtime.listIdentities()).find((one) => one.identity === "editor"),
+          (one) =>
+            one !== undefined &&
+            one.presentationGroup === record.presentationGroup &&
+            one.labels.group === record.labels.group &&
+            one.labels.area === record.labels.area,
+        );
+        assert.ok(listed, "the Console lists the editor");
+        return {
+          consolePresentationGroup: listed.presentationGroup,
+          console: listed.labels.group,
+          displayGroup: record.displayGroup,
+          presentationGroup: record.presentationGroup,
+          record: record.labels.group,
+          member: member.labels.group,
+          area: [record.labels.area, member.labels.area, listed.labels.area],
+        };
+      };
+      const everywhere = (group: string | undefined, presentationGroup?: string) => ({
+        presentationGroup,
+        consolePresentationGroup: presentationGroup,
+        console: group,
+        displayGroup: group,
+        record: group,
+        member: group,
+        // The agent's other label is kept through every change.
+        area: ["features", "features", "features"],
+      });
+      const digestOf = (outcome: { agents: readonly { specDigest: string | null }[] }): string => {
+        const digest = outcome.agents[0].specDigest;
+        assert.ok(digest !== null);
+        return digest;
+      };
+
+      const createdAgent = await identities.create(
+        [{
+          name: "editor",
+          profile: "writer",
+          labels: { area: "features" },
+          displayGroup: " Review ",
+          presentationGroup: " Editorial ",
+        }],
+        { requestId: "create-editor" },
+      );
+      assert.ok(createdAgent.outcome === "done", JSON.stringify(createdAgent));
+      assert.deepEqual(await read(), everywhere("Review", "Editorial"));
+
+      const updated = await identities.update("editor", {
+        expectedSpecDigest: digestOf(createdAgent),
+        requestId: "group-set",
+        set: { displayGroup: "Desk" },
+      });
+      assert.ok(updated.outcome === "done", JSON.stringify(updated));
+      assert.deepEqual(await read(), everywhere("Desk", "Editorial"));
+
+      const regrouped = await identities.update("editor", {
+        expectedSpecDigest: digestOf(updated),
+        requestId: "presentation-set",
+        set: { presentationGroup: " News " },
+      });
+      assert.ok(regrouped.outcome === "done", JSON.stringify(regrouped));
+      assert.deepEqual(await read(), everywhere("Desk", "News"));
+
+      const reset = await identities.update("editor", {
+        expectedSpecDigest: digestOf(regrouped),
+        requestId: "presentation-cleared",
+        set: { clearPresentationGroup: true },
+      });
+      assert.ok(reset.outcome === "done", JSON.stringify(reset));
+      assert.deepEqual(await read(), everywhere("Desk"));
+
+      const cleared = await identities.update("editor", {
+        expectedSpecDigest: digestOf(reset),
+        requestId: "group-cleared",
+        set: { clearDisplayGroup: true },
+      });
+      assert.ok(cleared.outcome === "done", JSON.stringify(cleared));
+      assert.deepEqual(await read(), everywhere(undefined));
+
+      // Written as a label, the group goes as it is given: the gateway takes
+      // an empty value, which the record reads as no display group.
+      const raw = await identities.update("editor", {
+        expectedSpecDigest: digestOf(cleared),
+        requestId: "group-raw-empty",
+        set: { labels: { group: "" } },
+      });
+      assert.ok(raw.outcome === "done", JSON.stringify(raw));
+      assert.deepEqual(await read(), { ...everywhere(""), displayGroup: undefined });
+    }, HOST_MAY_CHANGE_AGENTS, true);
+  });
+
+  // `listIdentities` reads the roster over the gateway's Console route. Each
+  // agent, declared or created, has one record there, and the record says of
+  // it what its status and its member in the mob say.
+  it("the Console's listing names every agent as its status does", { skip }, async () => {
+    await withGateway(
+      async (identities, _rpc, mob, runtime) => {
+        const outcome = await identities.create(
+          [
+            {
+              name: "editor",
+              profile: "writer",
+              displayName: "Editor",
+              labels: { area: "features" },
+              displayGroup: "Review",
+              peers: ["scout"],
+            },
+          ],
+          { requestId: "create-editor" },
+        );
+        assert.ok(outcome.outcome === "done", JSON.stringify(outcome));
+
+        // The listing is a read model of the Console. For a moment after a
+        // create an answer can predate the agent, or hold its member's
+        // record alone: its name for a display name, and no member id. So
+        // the listing is read again, for ten seconds at most, until it
+        // names both agents with their member ids and their peers.
+        const listing = await eventually(
+          () => runtime.listIdentities(),
+          (records) =>
+            records.length === 2 &&
+            records.every((one) => one.memberId !== null && one.topologyPeers.length > 0),
+        );
+        const listed = new Map(listing.map((one) => [one.identity, one]));
+        assert.deepEqual([...listed.keys()].sort(), ["editor", "scout"]);
+        const members = new Map((await mob.listMembers()).map((one) => [one.agentIdentity, one]));
+        for (const name of ["editor", "scout"]) {
+          const record = listed.get(name);
+          const member = members.get(name);
+          assert.ok(record !== undefined && member !== undefined, name);
+          const status = await runtime.status(name);
+          assert.ok(status.sessionId !== null && status.agentRuntimeId !== null, name);
+          assert.ok(typeof status.memberId === "string", name);
+          // The identity to session map: the session, the member and the
+          // runtime id are the ones the agent's status names.
+          assert.deepEqual(
+            {
+              sessionId: record.sessionId,
+              memberId: record.memberId,
+              runtimeMemberId: record.runtimeMemberId,
+              displayName: record.displayName,
+            },
+            {
+              sessionId: status.sessionId,
+              memberId: status.memberId,
+              runtimeMemberId: status.agentRuntimeId,
+              displayName: status.displayName,
+            },
+            name,
+          );
+          assert.deepEqual([...record.topologyPeers], [...member.wiredTo], name);
+          assert.deepEqual(
+            [record.addressable, record.visibility, record.health, record.runtimeKey],
+            [true, "addressable", "ready", "default"],
+            name,
+          );
+        }
+        const editor = listed.get("editor");
+        assert.equal(editor?.sessionId, outcome.agents[0].sessionId);
+        assert.deepEqual(editor?.topologyPeers, ["scout"]);
+        // The labels of the agent's record, its display group among them, and
+        // under `role` its role in its mob: the name of its profile.
+        assert.deepEqual(editor?.labels, { area: "features", group: "Review", role: "writer" });
+        assert.equal(listed.get("scout")?.labels.role, "researcher");
+      },
+      HOST_MAY_CHANGE_AGENTS,
+      true,
+    );
+
+    // The Console admits a signed-in caller only, unless the host opens it,
+    // and this call carries no token. The gateway's refusal is the SDK's
+    // typed error, with the gateway's code and kind.
+    await withGateway(async (_identities, _rpc, _mob, runtime) => {
+      await assert.rejects(runtime.listIdentities(), (error: unknown) => {
+        assert.ok(error instanceof RpcError, String(error));
+        assert.equal(error.code, -32600);
+        assert.equal(error.method, "meta/console/list_identities");
+        assert.deepEqual(error.data, { kind: "unauthenticated", http_status: 401 });
+        return true;
+      });
+    });
+  });
+
   it("archive and unarchive keep the agent", { skip }, async () => {
     await withGateway(async (identities) => {
       const digest = await created(identities);
@@ -561,8 +941,7 @@ describe("identity family on a real gateway", () => {
     },
   );
 
-  // No schedule targets the agent here, so each first answer says that none
-  // was followed; a replay states nothing of them.
+  // No schedule targets this agent. Each attempt reports zero.
   it(
     "a change that stops or restores an agent says what became of its schedules",
     { skip },
@@ -591,7 +970,7 @@ describe("identity family on a real gateway", () => {
           assert.ok(replay.outcome === "done", JSON.stringify(replay));
           assert.equal(replay.operationId, first.operationId);
           assert.deepEqual(replay.agents.map((agent) => agent.name), ["editor"]);
-          assert.equal(replay.agents[0].schedules, null, change);
+          assert.deepEqual(replay.agents[0].schedules, noneFollowed, change);
           const read = await identities.operation({ requestId: `${change}-editor` });
           assert.ok(read.outcome === "done", JSON.stringify(read));
           assert.equal(read.agents[0].schedules, null, change);
@@ -820,6 +1199,60 @@ describe("identity family on a real gateway", () => {
     },
   );
 
+  // The host's configuration declares `scout` under one group. The gateway
+  // stops, the configuration moves the agent to another group, and the
+  // gateway starts again over the same state. The agent's record, the mob's
+  // member and what a console is sent then name one group, the one the
+  // configuration declares now, and the member is still on the session and
+  // at the generation it had: nothing is seated again for a label. Every
+  // read names that group at the first read after the start. A roster
+  // refresh of the running gateway follows a further edit the same way; a
+  // console's snapshot carries it from its second load, so the reads after
+  // the refresh are repeated until they agree.
+  it(
+    "a declared agent's changed labels are read the same everywhere after a restart",
+    { skip },
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "meta-identities-declared-"));
+      // The gateway takes this process's environment when the runtime is
+      // built: it gets homes under the row's directory.
+      const leaveOwnHomes = enterOwnHomes(dir);
+      try {
+        const before = { group: "Research", team: "Research" };
+        const after = { group: "Field", team: "Field" };
+        const later = { group: "Review", team: "Review" };
+        const seat = async (runtime: MetaRuntime) => {
+          const status = parseIdentityStatus(
+            await runtime._rpc("meta/status_identity", { identity: "scout" }),
+          );
+          return [status.sessionId, status.generation];
+        };
+        const seated = await declaring(dir, { labels: before }, async (runtime) => {
+          assert.deepEqual(await settled(runtime, "scout", before), everyRead(before));
+          return seat(runtime);
+        });
+        assert.ok(seated[0] !== null, "the declared agent is bound to a session");
+        const configuration = { labels: after };
+        await declaring(dir, configuration, async (runtime) => {
+          const first = await labelsByRead(runtime, "scout", after);
+          assert.deepEqual(
+            first,
+            everyRead(after),
+            "every read names the declared labels at the first read after the start",
+          );
+          assert.deepEqual(await seat(runtime), seated);
+          configuration.labels = later;
+          await runtime.reconcileIdentity();
+          assert.deepEqual(await settled(runtime, "scout", later), everyRead(later));
+          assert.deepEqual(await seat(runtime), seated);
+        });
+      } finally {
+        leaveOwnHomes();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("directory lists what a change may name", { skip }, async () => {
     await withGateway(async (identities) => {
       const directory = await identities.directory();
@@ -832,6 +1265,157 @@ describe("identity family on a real gateway", () => {
       const narrowed = await identities.directory({ query: "writ" });
       assert.deepEqual(narrowed.profiles.map((entry) => entry.profile), ["writer"]);
     });
+  });
+
+  it("a model choice stays with one sibling across restart", { skip }, async () => {
+    const requestId = "model-pair";
+    // Reverse name order: an index in a sorted batch identifies the wrong agent.
+    const agents = [
+      { name: "proofreader", profile: "writer", model: "gpt-5.4-mini" },
+      { name: "editor", profile: "writer" },
+    ];
+    const checkRecords = async (identities: IdentitiesHandle, saved: IdentityDone) => {
+      const digests = new Map(saved.agents.map((agent) => [agent.name, agent.specDigest]));
+      assert.equal(saved.agents.length, 2);
+      assert.deepEqual([...digests.keys()].sort(), ["editor", "proofreader"]);
+      const selected = await identities.get("proofreader");
+      const inherited = await identities.get("editor");
+      assert.equal(selected.profile, "writer");
+      assert.equal(inherited.profile, "writer");
+      assert.equal(selected.model, "gpt-5.4-mini");
+      assert.equal(selected.modelOverride, "gpt-5.4-mini");
+      assert.equal(inherited.model, "gpt-5.5");
+      assert.ok(!("modelOverride" in inherited));
+      assert.equal(selected.specDigest, digests.get("proofreader"));
+      assert.equal(inherited.specDigest, digests.get("editor"));
+    };
+
+    await withModelGateways(async (launch) => {
+      const saved = await launch(["gpt-5.4-mini"], async (identities) => {
+        const { profiles } = await identities.directory();
+        const writer = profiles.find((p) => p.profile === "writer");
+        assert.equal(writer?.verdict, "allowed");
+        assert.equal(writer.model, "gpt-5.5");
+        assert.deepEqual(writer.modelChoices, ["gpt-5.4-mini"]);
+        assert.deepEqual(profiles.find((p) => p.profile === "researcher")?.modelChoices, []);
+        const plain = agents.map(({ name, profile }) => ({ name, profile }));
+        const inherited = await identities.plan("create", { agents: plain, requestId });
+        const plan = await identities.plan("create", { agents, requestId });
+        assert.equal(inherited.outcome, "allow");
+        assert.equal(plan.outcome, "allow");
+        assert.ok(plan.rendering.includes("gpt-5.4-mini"));
+        assert.notEqual(plan.requestDigest, inherited.requestDigest);
+        assert.notEqual(plan.subjectDigest, inherited.subjectDigest);
+        assert.equal((await identities.operation({ requestId })).outcome, "unknown");
+        const made = await identities.create(agents, { requestId });
+        assert.ok(made.outcome === "done");
+        await checkRecords(identities, made);
+        return made;
+      });
+      await launch(["gpt-5.4-mini"], (reopened) => checkRecords(reopened, saved));
+    });
+  });
+
+  it("a withdrawn model choice refuses plan and create before either agent", { skip }, async () => {
+    const requestId = "stale-model";
+    await withModelGateways(async (launch) => {
+      // Keep create permission, but withdraw an option a client legitimately read.
+      const agents = await launch(["gpt-5.4-mini"], async (identities) => {
+        const { profiles } = await identities.directory();
+        const writer = profiles.find((p) => p.profile === "writer");
+        assert.deepEqual(writer?.modelChoices, ["gpt-5.4-mini"]);
+        const pair = [
+          { name: "proofreader", profile: "writer" },
+          { name: "editor", profile: "writer", model: writer.modelChoices[0] },
+        ];
+        assert.equal((await identities.plan("create", { agents: pair, requestId })).outcome, "allow");
+        return pair;
+      });
+      await launch([], async (identities) => {
+        const { profiles } = await identities.directory();
+        const writer = profiles.find((p) => p.profile === "writer");
+        assert.equal(writer?.verdict, "allowed");
+        assert.deepEqual(writer.modelChoices, []);
+        for (const call of [
+          () => identities.plan("create", { agents, requestId }),
+          () => identities.create(agents, { requestId }),
+        ]) {
+          const refused = await refusedBy(call());
+          assert.equal(refused.code, -32058);
+          assert.equal(refused.kind, "change_denied");
+          assert.equal(refused.field, "agents[1].model");
+          assert.equal((await identities.operation({ requestId })).outcome, "unknown");
+          for (const agent of agents) {
+            assert.equal((await refusedBy(identities.get(agent.name))).kind, "identity_unknown");
+          }
+        }
+
+        // Neither name nor the request ID was consumed. Only the choice changes.
+        const corrected = agents.map(({ name, profile }) => ({ name, profile }));
+        const saved = await identities.create(corrected, { requestId });
+        assert.ok(saved.outcome === "done");
+        assert.deepEqual(saved.agents.map((a) => a.name).sort(), ["editor", "proofreader"]);
+        for (const agent of agents) {
+          const record = await identities.get(agent.name);
+          assert.equal(record.model, "gpt-5.5");
+          assert.ok(!("modelOverride" in record));
+        }
+      });
+    });
+  });
+
+  it("the directory says why a profile is refused and who asks", { skip }, async () => {
+    // The directory names the caller as the host's rules read it, and a
+    // profile they refuse the caller says why. Under the rule that lets the
+    // host on the stdio surface create, both profiles are allowed and carry
+    // no cause; under a policy whose one rule is for an adoption, no rule
+    // covers a create (`no_rule`); a launch without a policy says that of
+    // every profile (`no_policy`). Under a rule that allows a create of one
+    // named agent alone, the list answers the most generous answer an agent
+    // the rules name would get: `allowed`, with no cause.
+    const adoptOnly = {
+      enabled: true,
+      approval: {
+        rules: [
+          {
+            change: ["adopt"],
+            requester: { kind: "host", surface: "rpc" },
+            outcome: { kind: "allow" },
+          },
+        ],
+      },
+    };
+    const oneNamedAgent = {
+      enabled: true,
+      approval: {
+        rules: [
+          {
+            change: ["create"],
+            requester: { kind: "host", surface: "rpc" },
+            target: { identity: ["named-one"] },
+            outcome: { kind: "allow" },
+          },
+        ],
+      },
+    };
+    const launches: Array<[Record<string, unknown> | null, Record<string, unknown>]> = [
+      [HOST_MAY_CHANGE_AGENTS, { verdict: "allowed" }],
+      [adoptOnly, { verdict: "not_allowed", cause: "no_rule" }],
+      [null, { verdict: "not_allowed", cause: "no_policy" }],
+      [oneNamedAgent, { verdict: "allowed" }],
+    ];
+    for (const [policy, told] of launches) {
+      await withGateway(async (identities) => {
+        const directory: Record<string, unknown> = { ...(await identities.directory()) };
+        assert.deepEqual(directory.requester, { kind: "host", surface: "rpc" }, JSON.stringify(told));
+        assert.deepEqual(
+          [...(directory.profiles as Array<Record<string, unknown>>)].sort((a, b) =>
+            String(a.profile).localeCompare(String(b.profile)),
+          ),
+          ["researcher", "writer"].map((profile) => ({ profile, lines: [], reason: null, model: "gpt-5.5", modelChoices: [], ...told })),
+        );
+      }, policy);
+    }
   });
 
   it("plan answers the outcome and writes nothing", { skip }, async () => {

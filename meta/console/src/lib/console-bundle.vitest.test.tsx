@@ -18,9 +18,8 @@ const namespace = "runtime/realm/stale-bundle";
 const identity = "identity:stale-bundle-agent";
 const RUNNING = "9a34aa516728";
 const NEWER = "0f1e2d3c4b5a";
-const PAGE_WORDS = "This page is of another Console build than its gateway's. Reload the page to use the gateway's version.";
-const LIBRARY_WORDS = "This Console is of another build than its gateway's. Reload the page; "
-  + "if this notice stays, the application needs the Console of its gateway's release.";
+const PAGE_WORDS = "Reload to match the gateway’s Console version.";
+const LIBRARY_WORDS = "The Console and gateway versions differ. Reload the page. If this message stays, update the app to use the gateway’s Console version.";
 
 interface Gateway {
   transport: MetaConsoleTransport;

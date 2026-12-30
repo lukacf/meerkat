@@ -1,15 +1,15 @@
 //! Rows for the SessionDocumentMachine product-guidance region.
 //!
 //! Product guidance is a text of the product's own that a session is given
-//! when its build's composed tools include the tools the text is for. The
-//! machine holds, per session and per guidance, the version and the digest
-//! of the text the session's status speaks of, and that status. The shell
-//! recovers them, tells the machine what a build observed, tells it at a
-//! run start that the run's input carries the text, and tells it when a
-//! compaction folded the text away. The machine decides where the session
-//! stands: given, deferred or unavailable with the reason, or not
-//! applicable. A session that exists is given a text only at a fresh run
-//! start, and once.
+//! when its build matched the text (the rule of the match is the product's,
+//! and the shell states its answer). The machine holds, per session and per
+//! guidance, the version and the digest of the text the session's status
+//! speaks of, and that status. The shell recovers them, tells the machine
+//! what a build observed, tells it at a run start that the run's input
+//! carries the text, and tells it when a compaction folded the text away.
+//! The machine decides where the session stands: given, deferred or
+//! unavailable with the reason, or not applicable. A session that exists is
+//! given a text only at a fresh run start, and once.
 #![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
@@ -149,14 +149,14 @@ fn observe(
     }
 }
 
-/// A build that continues the session, with the tools the guidance is for.
+/// A build that continues the session and matched the guidance.
 fn continued(version: u64, digest: &str, road: GuidanceBuildRoad) -> Input {
     observe(version, digest, true, false, road)
 }
 
-/// A build that creates the session, with the tools the guidance is for,
-/// and whose first prompt does not hold the text (a prompt built from a
-/// member's portable spec alone).
+/// A build that creates the session and matched the guidance, and whose
+/// first prompt does not hold the text (a prompt built from a member's
+/// portable spec alone).
 fn created_without_the_text(version: u64, digest: &str, road: GuidanceBuildRoad) -> Input {
     Input::ObserveGuidanceAtBuild {
         session_id: session(),
@@ -532,9 +532,9 @@ fn a_build_moves_a_text_that_was_not_given_to_what_its_road_says() {
     }
 }
 
-/// A build whose tools include no tool the guidance is for: a session that
-/// was owed the text or could not be given it reads not applicable; one
-/// that was given it stays given; one with no record gets none.
+/// A build that did not match the guidance: a session that was owed the
+/// text or could not be given it reads not applicable; one that was given
+/// it stays given; one with no record gets none.
 #[test]
 fn a_build_without_the_tools_owes_nothing_and_takes_nothing_back() {
     for status in EVERY_STATUS {

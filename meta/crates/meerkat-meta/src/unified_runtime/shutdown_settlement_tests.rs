@@ -482,3 +482,113 @@ async fn shutdown_waits_for_the_root_actor_so_a_successor_composes_at_once() {
         panic!("the successor on the same state directory is refused: {error}");
     }
 }
+
+/// A runtime that owns a child root, whose mob's Stop gets no answer inside
+/// its bound: the shutdown skips the stand-down of its child mobs and reports
+/// it (`SkippedMobStopFailed`, where a runtime without a child root reports
+/// `NotConfigured`), the child root stays claimed, and the one warning of the
+/// skipped teardown names that outcome in its field `child_mob_stand_down`,
+/// beside its sentence about child mobs.
+#[tokio::test]
+async fn a_stop_that_does_not_complete_skips_the_stand_down_of_an_owned_child_root() {
+    use super::lifecycle::stop_degrade_tests::{CapturedLog, TEARDOWN_SKIPPED, field};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (runtime, _adapter) = persistent_runtime(dir.path(), true).await;
+    assert!(
+        runtime.default_mob().mob_runtime.owns_child_mob_root(),
+        "the runtime owns a child root"
+    );
+    super::mob_stop::unanswered_stop_for_test::arm(runtime.mob_handle().mob_id().as_str());
+
+    let log = CapturedLog::default();
+    let logged = log.begin();
+    let report = runtime.shutdown().await;
+    drop(logged);
+
+    assert!(report.mob_stop.is_err(), "{:?}", report.mob_stop);
+    assert!(
+        matches!(
+            report.mob_terminal_shutdown,
+            MobTerminalShutdownOutcome::SkippedMobStopFailed
+        ),
+        "{:?}",
+        report.mob_terminal_shutdown
+    );
+    assert!(
+        matches!(
+            report.child_mob_stand_down,
+            ChildMobStandDownOutcome::SkippedMobStopFailed
+        ),
+        "{:?}",
+        report.child_mob_stand_down
+    );
+    assert!(!report.cleanup_completed());
+    assert!(!report.cleanup_retained_until_process_exit());
+    assert!(
+        runtime.default_mob().mob_runtime.owns_child_mob_root(),
+        "a skipped stand-down leaves the child root claimed"
+    );
+
+    let lines = log.lines_with(TEARDOWN_SKIPPED);
+    assert_eq!(lines.len(), 1, "one warning: {lines:?}");
+    let line = lines[0].as_str();
+    assert_eq!(
+        field(line, "child_mob_stand_down"),
+        Some("SkippedMobStopFailed"),
+        "{line}"
+    );
+    assert_eq!(
+        field(line, "mob_terminal_shutdown"),
+        Some("skipped_mob_stop_failed"),
+        "{line}"
+    );
+    assert!(
+        line.contains(
+            "and so is the stand-down of child mobs where this runtime owns a child root"
+        ),
+        "{line}"
+    );
+}
+
+/// The word the two shutdown warnings print for what became of the mob's
+/// terminal teardown, one for each kind of outcome: a fixed word that holds
+/// no member and none of an error's text.
+#[test]
+fn the_terminal_teardown_outcome_is_said_in_one_fixed_word_for_each_kind() {
+    let clean = meerkat_mob::MobShutdownReport::default();
+    let mut unsettled = meerkat_mob::MobShutdownReport::default();
+    unsettled.members.insert(
+        AgentIdentity::from("coordinator"),
+        meerkat_mob::MemberShutdownOutcome::EffectCustodyRetained {
+            context: "a stand-in for a member that did not settle",
+        },
+    );
+    assert!(clean.is_clean());
+    assert!(!unsettled.is_clean());
+
+    let said = [
+        (
+            MobTerminalShutdownOutcome::SkippedMobStopFailed,
+            "skipped_mob_stop_failed",
+        ),
+        (MobTerminalShutdownOutcome::Completed(clean), "completed"),
+        (
+            MobTerminalShutdownOutcome::Completed(unsettled),
+            "completed_with_unsettled_members",
+        ),
+        (
+            MobTerminalShutdownOutcome::AlreadyShutDown,
+            "already_shut_down",
+        ),
+        (
+            MobTerminalShutdownOutcome::Refused {
+                error: "the mob actor's own words".to_string(),
+            },
+            "refused",
+        ),
+    ];
+    for (outcome, word) in said {
+        assert_eq!(outcome.diagnostic_label(), word, "{outcome:?}");
+    }
+}

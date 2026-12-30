@@ -739,6 +739,116 @@ async fn a_first_wake_whose_credential_needs_a_new_sign_in_breaks_the_member() {
     );
 }
 
+/// A first wake whose create is refused because the session service's
+/// session limit is reached leaves the seat Dormant with its session
+/// unborn: the caller gets the retryable `ResumeGateUnavailable`, nothing
+/// was delivered, and the member is not Broken. Once a place is free the
+/// next wake creates the session once, under the seat's id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_wake_refused_for_the_session_limit_leaves_the_seat_dormant() {
+    let mob = SeatedMob::new("unborn-session-limit").await;
+    mob.service
+        .set_create_session_failure_error(&mob.session, session_limit_refusal)
+        .await;
+
+    let refused = mob
+        .handle
+        .ensure_member_live(&mob.identity)
+        .await
+        .expect_err("the first wake meets the session limit");
+    let status = mob
+        .handle
+        .member_status(&mob.identity)
+        .await
+        .expect("read the member's status");
+    assert!(
+        matches!(
+            &refused,
+            MobError::MemberWakeRefused {
+                refusal: crate::MemberWakeRefusal::ResumeGateUnavailable,
+                ..
+            }
+        ) && status.status != crate::runtime::handle::MobMemberStatus::Broken
+            && status.error.is_none(),
+        "a wake refused for the session limit is retried, and its member is not broken: the \
+         wake answered {refused:?} (the retryable ResumeGateUnavailable expected) and left the \
+         member {status:?} (not Broken, with no error, expected)"
+    );
+    mob.wait_phase(dsl::MemberMaterializationPhase::Dormant)
+        .await;
+    assert!(mob.unborn(), "the session was never created");
+
+    mob.service.clear_create_session_failure(&mob.session).await;
+    mob.handle
+        .ensure_member_live(&mob.identity)
+        .await
+        .expect("the wake after a place is free creates the session");
+    assert_eq!(
+        mob.phase(),
+        Some(dsl::MemberMaterializationPhase::Live),
+        "the member is live"
+    );
+    assert!(!mob.unborn(), "the created session is born");
+    assert_eq!(
+        mob.creates_of_the_session().await,
+        1,
+        "the session is created once, under the seat's id"
+    );
+}
+
+/// An eager start whose create of a seat's session is refused for the
+/// session limit records that member broken, with the limit in its reason,
+/// and the start completes. A member built and not yet run holds its place
+/// under the limit, so a start that builds more members than the limit
+/// admits could not build the rest by trying again: the broken member is
+/// how a limit that is too small for an eager start shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eager_start_refused_for_the_session_limit_records_the_member_broken() {
+    let mob = SeatedMob::new("unborn-eager-session-limit").await;
+    crash_stop_and_release_routes(mob.handle.clone()).await;
+    let restarted = Arc::new(mob.service.cold_restart_preserving_durable_state().await);
+    let _ = restarted.enable_runtime_adapter();
+    restarted
+        .set_create_session_failure_error(&mob.session, session_limit_refusal)
+        .await;
+
+    let handle = tokio::time::timeout(
+        STEP,
+        Box::pin(
+            MobBuilder::for_resume(MobStorage::with_events_and_runtime_metadata(
+                mob.events.clone(),
+                mob.runtime_metadata.clone(),
+            ))
+            .with_session_service(restarted.clone())
+            .with_member_comms_identity_root(mob.keys.path())
+            .with_member_restore_policy(MemberRestorePolicy::Eager)
+            .notify_orchestrator_on_resume(false)
+            .resume(),
+        ),
+    )
+    .await
+    .expect("the start answers")
+    .expect("one refused create does not fail the start");
+
+    assert_eq!(handle.status().await.unwrap(), MobState::Running);
+    let status = handle
+        .member_status(&mob.identity)
+        .await
+        .expect("read the member's status");
+    assert_eq!(
+        status.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "an eager start records a member refused for the session limit broken: {status:?}"
+    );
+    assert!(
+        status
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Max sessions reached (1/1)")),
+        "the member's reason names the limit: {status:?}"
+    );
+}
+
 /// The member binding history reads MobMachine's unborn-seat fact from the
 /// journal rows the machine's own replay restores it from, folded the same
 /// way. For every session a seat, a first wake, a rotation, a retirement

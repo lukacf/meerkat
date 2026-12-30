@@ -783,6 +783,168 @@ async fn records_are_read_oldest_first_and_keep_their_place(kind: StoreKind) {
     );
 }
 
+/// A grant may lapse while a pending step waits to commit. Nothing from
+/// that step, including its deduplication key, survives the refusal.
+async fn decision_review_due_during_a_hold_writes_nothing(kind: StoreKind) {
+    use crate::{
+        WorkDecisionAuthority, WorkDecisionDuration, WorkDecisionSubject, WorkDecisionSubjectId,
+        WorkDecisionTerms,
+    };
+    let seated = Seated::on(kind).await;
+    let rig = &seated.rig;
+    let stands = seated.stored().await;
+    let before = events(rig).await;
+    let mut update = next_version(&stands);
+    let at = now(rig).await;
+    let until = at + chrono::Duration::milliseconds(100);
+    let binding = update.decider.as_mut().unwrap();
+    binding.grant = binding.grant.clone().with_terms(WorkDecisionTerms {
+        authority: WorkDecisionAuthority::AgentConvention,
+        subject: WorkDecisionSubject::Agent(WorkDecisionSubjectId::new("alpha/chair").unwrap()),
+        duration: WorkDecisionDuration::Standing,
+        expires_at: None,
+        review_at: Some(until),
+    });
+    let key = rig.key();
+    let mut commit = step(
+        &actor("liaison", 3),
+        key.clone(),
+        update,
+        Some(stands.version),
+    );
+    commit.receipt.step = WorkRegisterStep::BindDecider;
+    commit.event.step = WorkRegisterStep::BindDecider;
+    assert!(commit.within_decision_term(at));
+    assert!(!commit.within_decision_term(until));
+    let hold = std::sync::Arc::new(WaitingHold { until });
+    assert_eq!(
+        rig.register
+            .commit_step_held(commit, Some(hold))
+            .await
+            .unwrap(),
+        WorkRegisterHeldStepOutcome::NotCurrent
+    );
+    assert_eq!(events(rig).await, before);
+    assert_eq!(seated.stored().await, stands);
+    assert_eq!(
+        rig.register
+            .register_input(REALM, &namespace(), &stands.responsible, &key)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// The indexes keep their own order and may have gaps. A responsibility
+/// written twice appears once, but its two events remain distinct.
+async fn register_pages_are_scoped_bounded_and_exclusive(kind: StoreKind) {
+    let opened = Opened::on(kind).await;
+    let rig = &opened.rig;
+    let store = &rig.register;
+    let space = namespace();
+    let mut ids = vec![opened.first.responsibility.id.clone()];
+    for (realm, ns, name) in [
+        ("elsewhere", space.clone(), "a"),
+        (REALM, space.clone(), "z"),
+        (REALM, WorkNamespace::new("other").unwrap(), "b"),
+        (REALM, space.clone(), "c"),
+    ] {
+        let mut record = fresh(
+            &WorkItemId::new(name).unwrap(),
+            &opened.liaison,
+            now(rig).await,
+        );
+        record.id = WorkResponsibilityId::new(name).unwrap();
+        record.realm_id = realm.into();
+        record.namespace = ns.clone();
+        if realm == REALM && ns == space {
+            ids.push(record.id.clone());
+        }
+        assert_eq!(
+            store
+                .commit_step(step(&opened.liaison, rig.key(), record, None), None)
+                .await
+                .unwrap(),
+            committed_step()
+        );
+    }
+    let update = step(
+        &opened.liaison,
+        rig.key(),
+        next_version(&opened.first.responsibility),
+        Some(1),
+    );
+    assert_eq!(
+        store.commit_step_held(update, None).await.unwrap(),
+        committed_step()
+    );
+    ids.sort();
+    let first = store
+        .responsibility_page(REALM, &space, None, 2)
+        .await
+        .unwrap();
+    assert_eq!(first, ids[..2]);
+    assert_eq!(
+        store
+            .responsibility_page(REALM, &space, first.last(), 256)
+            .await
+            .unwrap(),
+        ids[2..]
+    );
+    assert!(
+        store
+            .responsibility_page(REALM, &space, ids.last(), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let all = events(rig).await;
+    assert_eq!(all.len(), 4);
+    assert!(all[1].seq > all[0].seq + 1);
+    let page = store
+        .register_events_page(REALM, &space, 0, 2)
+        .await
+        .unwrap();
+    assert_eq!(page, all[..2]);
+    assert_eq!(
+        store
+            .register_events_page(REALM, &space, page[1].seq, 256)
+            .await
+            .unwrap(),
+        all[2..]
+    );
+    assert!(
+        store
+            .register_events_page(REALM, &space, u64::MAX, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut malformed = step(
+        &opened.liaison,
+        rig.key(),
+        next_version(&opened.first.responsibility),
+        Some(2),
+    );
+    malformed.event.realm_id = "another".into();
+    assert!(matches!(
+        store.commit_step(malformed, None).await,
+        Err(crate::WorkGraphError::InvalidInput(_))
+    ));
+    assert_eq!(events(rig).await, all);
+    for limit in [0, 257, usize::MAX] {
+        assert!(matches!(
+            store.responsibility_page(REALM, &space, None, limit).await,
+            Err(crate::WorkGraphError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.register_events_page(REALM, &space, 0, limit).await,
+            Err(crate::WorkGraphError::InvalidInput(_))
+        ));
+    }
+}
+
 /// A read is of one realm and one namespace: the same ids read in another
 /// realm, or in another namespace, find nothing.
 async fn a_read_is_scoped_to_its_realm_and_namespace(kind: StoreKind) {
@@ -854,6 +1016,8 @@ register_store_rows!(
     a_held_step_runs_inside_its_hold_and_only_there,
     records_are_read_oldest_first_and_keep_their_place,
     a_read_is_scoped_to_its_realm_and_namespace,
+    register_pages_are_scoped_bounded_and_exclusive,
+    decision_review_due_during_a_hold_writes_nothing,
 );
 /// Rows of the SQLite store alone: the register's schema domain beside the
 /// released one.
@@ -873,6 +1037,334 @@ mod sqlite_domain {
         "workgraph_register_responsibilities",
         "workgraph_register_rulings",
     ];
+
+    #[tokio::test]
+    async fn protected_one_time_ruling_cannot_be_spent_on_a_copy_or_after_restore() {
+        use crate::register_rows::{chair_grant, committed, party};
+        use crate::{
+            WorkDecisionAuthority, WorkDecisionDuration, WorkDecisionSubject, WorkDecisionTerms,
+            WorkDecisionTopic, WorkRulingState,
+        };
+        use std::sync::Arc;
+        let mut row = Seated::on(StoreKind::Sqlite).await;
+        let database = row.rig.sqlite_path().unwrap();
+        let independent = tempfile::tempdir().unwrap();
+        let witness = independent.path().join("register.witness");
+        let writer = Arc::new(SqliteWorkGraphStore::open(&database).unwrap());
+        writer.claim_register_writer(&witness).unwrap();
+        row.rig.register = writer;
+        let end = Utc::now() + chrono::Duration::days(1);
+        let once = chair_grant().with_terms(WorkDecisionTerms {
+            authority: WorkDecisionAuthority::DelegatedAgent { grant_ends_at: end },
+            subject: WorkDecisionSubject::Topic(WorkDecisionTopic::new("release.cut").unwrap()),
+            duration: WorkDecisionDuration::Once,
+            expires_at: None,
+            review_at: None,
+        });
+        row.rig.host.revoke_grants();
+        row.rig.host.grant_as(
+            party("chair", 5),
+            &row.plan.id,
+            scope(&["release.cut", "release.scope"]),
+            once,
+        );
+        let proposal = row
+            .liaison(|id, v| WorkRegisterInput::propose(id, v, scope(&["release.cut"]), "Proceed?"))
+            .await
+            .proposal_id
+            .unwrap();
+        let ruling = row
+            .by("chair", 5, |id, v| {
+                WorkRegisterInput::rule(id, v, proposal, WorkVerdict::Approved, "Go once.")
+            })
+            .await
+            .ruling_id
+            .unwrap();
+
+        let twin = SqliteWorkGraphStore::open(&database).unwrap();
+        assert!(twin.claim_register_writer(&witness).is_err());
+        assert!(twin.ruling(REALM, &namespace(), &ruling).await.is_err());
+        let stale = database.with_extension("backup");
+        std::fs::copy(&database, &stale).unwrap();
+        let spend = |action| {
+            WorkRegisterInput::spend(
+                row.responsibility.clone(),
+                row.version,
+                ruling.clone(),
+                action,
+            )
+        };
+        let attempted = row.rig.request(spend("copy"));
+        let first = row.rig.request(spend("original"));
+        committed(row.rig.as_actor("chair", 5).input(first).await);
+        let committed_bytes = std::fs::read(&witness).unwrap();
+        let history = events(&row.rig).await;
+        assert_eq!(history.last().unwrap().step, WorkRegisterStep::Spend);
+        assert_eq!(std::fs::read(&witness).unwrap(), committed_bytes);
+        row.rig.reopen(); // drop the original writer
+        let copy = Arc::new(SqliteWorkGraphStore::open(&stale).unwrap());
+        assert!(copy.claim_register_writer(&witness).is_err());
+        let other = independent.path().join("other.witness");
+        assert!(copy.claim_register_writer(&other).is_err());
+        assert!(!other.exists());
+        row.rig.register = copy.clone();
+        row.rig.graph = copy;
+        assert!(
+            row.rig
+                .as_actor("chair", 5)
+                .readback(&row.responsibility)
+                .await
+                .is_err()
+        );
+        assert!(
+            row.rig
+                .as_actor("chair", 5)
+                .input(attempted.clone())
+                .await
+                .is_err()
+        );
+
+        let resumed = Arc::new(SqliteWorkGraphStore::open(&database).unwrap());
+        resumed.claim_register_writer(&witness).unwrap();
+        row.rig.register = resumed;
+        assert_eq!(events(&row.rig).await, history);
+        let actual = row
+            .rig
+            .register
+            .ruling(REALM, &namespace(), &ruling)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual.state, WorkRulingState::Spent);
+        assert_eq!(actual.spend.unwrap().action_id, "original");
+        row.rig.reopen();
+        std::fs::copy(&stale, &database).unwrap();
+        let restored = Arc::new(SqliteWorkGraphStore::open(&database).unwrap());
+        assert!(restored.claim_register_writer(&witness).is_err());
+        row.rig.register = restored;
+        assert!(row.rig.as_actor("chair", 5).input(attempted).await.is_err());
+        assert_eq!(std::fs::read(&witness).unwrap(), committed_bytes);
+        // No hidden writes to the restored copy, and the graph itself is still usable.
+        let count: usize = rusqlite::Connection::open(&database)
+            .unwrap()
+            .query_row("SELECT count(*) FROM workgraph_register_events", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(count + 1, history.len());
+        row.rig.open_item("independent item").await;
+    }
+
+    #[tokio::test]
+    async fn unclaimed_writer_cannot_provision_a_protected_register() {
+        let rig = Rig::on(StoreKind::Sqlite);
+        let database = rig.sqlite_path().unwrap();
+        let store = SqliteWorkGraphStore::open(&database).unwrap();
+        let independent = tempfile::tempdir().unwrap();
+        let witness = independent.path().join("host.witness");
+        store.claim_register_writer(&witness).unwrap();
+        let caller = actor("liaison", 3);
+        let item = rig.held_item(&member("liaison"), "work").await;
+        let input = step(
+            &caller,
+            rig.key(),
+            fresh(&item.id, &caller, now(&rig).await),
+            None,
+        );
+        assert!(rig.register.commit_step(input.clone(), None).await.is_err());
+        std::fs::remove_file(&witness).unwrap();
+        assert!(store.commit_step(input, None).await.is_err());
+        let conn = rusqlite::Connection::open(&database).unwrap();
+        assert_eq!(
+            meerkat_sqlite::preflight_domain_version(&conn, &WORKGRAPH_REGISTER_DOMAIN).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cancelled_register_write_keeps_its_owned_hold_and_commits_once() {
+        use crate::store_worker_rows::{Through, cut_while_its_write_waits};
+        use std::sync::Arc;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let opened = runtime.block_on(Opened::on(StoreKind::Sqlite));
+        let path = opened.rig.sqlite_path().unwrap();
+        let update = step(
+            &opened.liaison,
+            opened.rig.key(),
+            next_version(&opened.first.responsibility),
+            Some(1),
+        );
+        let hold = Arc::new(RowHold::new(true, WorkOrderHoldAnswer::Held));
+        let worker_hold = hold.clone();
+        let register = opened.rig.register.clone();
+        cut_while_its_write_waits(&runtime, &path, Through::TheStore, async move {
+            register.commit_step_held(update, Some(worker_hold)).await
+        });
+        assert_eq!(hold.asked.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.block_on(events(&opened.rig)).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn future_fields_survive_answer_ruling_and_replacement_across_reopen() {
+        let mut seated = Seated::on(StoreKind::Sqlite).await;
+        let path = seated.rig.sqlite_path().unwrap();
+        let first = seated
+            .liaison(|id, version| {
+                WorkRegisterInput::propose(id, version, scope(&["release.cut"]), "Cut?")
+            })
+            .await
+            .proposal_id
+            .unwrap();
+        seated
+            .by("reviewer", 1, |id, version| {
+                WorkRegisterInput::answer(id, version, first.clone(), "One")
+            })
+            .await;
+        rusqlite::Connection::open(&path).unwrap().execute_batch(
+            "UPDATE workgraph_register_responsibilities SET responsibility_json =
+             json_set(responsibility_json, '$.future', 'scope', '$.decider.extra', 'legacy') WHERE version > 1;
+             UPDATE workgraph_register_proposals SET proposal_json =
+             json_set(proposal_json, '$.future', 'question', '$.answers[0].extra', 'meaning');"
+        ).unwrap();
+        seated
+            .by("reviewer", 1, |id, version| {
+                WorkRegisterInput::answer(id, version, first.clone(), "Two")
+            })
+            .await;
+        let old = seated
+            .by("chair", 5, |id, version| {
+                WorkRegisterInput::rule(id, version, first.clone(), WorkVerdict::Approved, "Ship.")
+            })
+            .await
+            .ruling_id
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE workgraph_register_rulings SET ruling_json =
+             json_set(ruling_json, '$.future', 'why', '$.grant.extra', 'terms');",
+            )
+            .unwrap();
+        let second = seated
+            .liaison(|id, version| {
+                WorkRegisterInput::propose(id, version, scope(&["release.cut"]), "Hold?")
+            })
+            .await
+            .proposal_id
+            .unwrap();
+        seated
+            .by("chair", 5, |id, version| {
+                WorkRegisterInput::rule(id, version, second, WorkVerdict::Rejected, "Hold.")
+                    .superseding(old.clone())
+            })
+            .await;
+        seated.rig.reopen();
+        let db = read_only(&path);
+        let load = |sql: &str, key: &str| -> serde_json::Value {
+            let text: String = db.query_row(sql, [key], |row| row.get(0)).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        let record = load(
+            "SELECT responsibility_json FROM workgraph_register_responsibilities WHERE responsibility_id = ?1",
+            seated.responsibility.as_str(),
+        );
+        assert_eq!(record["future"], "scope");
+        assert_eq!(record["decider"]["extra"], "legacy");
+        assert_eq!(record["version"], seated.version);
+        let proposal = load(
+            "SELECT proposal_json FROM workgraph_register_proposals WHERE proposal_id = ?1",
+            first.as_str(),
+        );
+        assert_eq!(proposal["future"], "question");
+        assert_eq!(proposal["answers"][0]["extra"], "meaning");
+        assert_eq!(proposal["answers"][1]["text"], "Two");
+        assert!(proposal["answers"][1].get("extra").is_none());
+        assert_eq!(proposal["ruling"], old.as_str());
+        let ruling = load(
+            "SELECT ruling_json FROM workgraph_register_rulings WHERE ruling_id = ?1",
+            old.as_str(),
+        );
+        assert_eq!(ruling["future"], "why");
+        assert_eq!(ruling["grant"]["extra"], "terms");
+        assert_eq!(ruling["state"], "superseded");
+
+        // A replacement binding must not inherit the old binding's
+        // unrecognized fields. Refuse that write without losing its audit.
+        let before = events(&seated.rig).await;
+        let rebind = seated.rig.request(WorkRegisterInput::bind_decider(
+            seated.responsibility.clone(),
+            seated.version,
+            to("chair"),
+            scope(&["release.cut"]),
+        ));
+        let result = seated.rig.as_actor("liaison", 3).input(rebind).await;
+        assert!(matches!(
+            result,
+            Err(WorkRegisterError::Graph(WorkGraphError::Store(_)))
+        ));
+        assert_eq!(before, events(&seated.rig).await);
+        assert_eq!(seated.stored().await.version, seated.version);
+    }
+
+    /// A future lifecycle state must not be read as active. Another
+    /// responsibility can still be written without rewriting that row.
+    #[tokio::test]
+    async fn an_unknown_ruling_state_fails_only_its_dependent_reads() {
+        let mut seated = Seated::on(StoreKind::Sqlite).await;
+        let path = seated.rig.sqlite_path().unwrap();
+        let proposal = seated
+            .liaison(|id, version| {
+                WorkRegisterInput::propose(id, version, scope(&["release.cut"]), "Proceed?")
+            })
+            .await
+            .proposal_id
+            .unwrap();
+        let ruling = seated
+            .by("chair", 5, |id, version| {
+                WorkRegisterInput::rule(id, version, proposal, WorkVerdict::Approved, "Yes.")
+            })
+            .await
+            .ruling_id
+            .unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE workgraph_register_rulings SET state = 'future_end',
+                    ruling_json = json_set(ruling_json, '$.state', 'future_end',
+                    '$.new_receipt', 'retained') WHERE ruling_id = ?1",
+            [ruling.as_str()],
+        )
+        .unwrap();
+        let raw = || {
+            db.query_row(
+                "SELECT ruling_json FROM workgraph_register_rulings WHERE ruling_id = ?1",
+                [ruling.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        let before = raw();
+        seated.rig.reopen();
+        let service = seated.rig.as_actor("liaison", 3);
+        assert!(service.readback(&seated.responsibility).await.is_err());
+        let unrelated = seated
+            .rig
+            .held_item(&member("liaison"), "independent task")
+            .await;
+        let opened = crate::register_rows::committed(
+            service
+                .input(seated.rig.request(WorkRegisterInput::open(unrelated.id)))
+                .await,
+        );
+        seated.rig.reopen();
+        let reader = seated.rig.as_actor("liaison", 3);
+        assert!(reader.readback(&opened.responsibility_id).await.is_ok());
+        assert!(reader.readback(&seated.responsibility).await.is_err());
+        assert_eq!(before, raw());
+    }
 
     fn read_only(path: &Path) -> rusqlite::Connection {
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

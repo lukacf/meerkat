@@ -7,6 +7,7 @@
  * experience read's `identity_changes` section and each agent's two
  * affordances.
  */
+import { submitAgentEdit } from "../../fixtures/submit-agent-edit";
 import React from "react";
 import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -32,7 +33,7 @@ interface Harness extends MetaConsoleTransport {
  * is what the gateway answers the details read of an agent. */
 function transport(
   family: Family,
-  { serveFamily = true, readOnly = false, inspect }: { serveFamily?: boolean; readOnly?: boolean; inspect?: () => Record<string, unknown> } = {},
+  { serveFamily = true, readOnly = false, inspect }: { serveFamily?: boolean; readOnly?: boolean; inspect?: () => Record<string, unknown> | Promise<Record<string, unknown>> } = {},
 ): Harness {
   const harness: Harness = {
     commands: [],
@@ -67,7 +68,7 @@ function transport(
       }
       // The details of an agent: its status, as the gateway answers it.
       if (method === CONSOLE_RPC_METHODS.inspectIdentity && inspect) {
-        return { command: input.command, accepted: true, result: inspect() } as never;
+        return { command: input.command, accepted: true, result: await inspect() } as never;
       }
       const answer = family.handle(method, params);
       if (!answer) return { command: input.command, accepted: true, result: {} } as never;
@@ -178,6 +179,314 @@ describe("long-term agents in the console", () => {
     window.localStorage.clear();
   });
 
+  it("previews and creates the same agent with an explicit model from its profile only", async () => {
+    const family = createScriptedIdentityFamily({
+      profiles: [
+        { profile: "worker", verdict: "allowed", model: "team/default", model_choices: ["team/fast", "team/deep"] },
+        { profile: "operator", verdict: "not_allowed", model_choices: ["other/private"] },
+      ],
+    });
+    const { view } = await openRoster(family);
+    const form = await openNewAgent(view);
+    const fields = within(form);
+    expect(fields.queryByRole("combobox", { name: "Model" })).toBeNull();
+    expect((fields.getByTestId("identity-profile:operator") as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(fields.getByTestId("identity-profile:worker"));
+    const model = fields.getByRole("combobox", { name: "Model" }) as HTMLSelectElement;
+    expect(model.value).toBe("");
+    expect(Array.from(model.options, (option) => option.value)).toEqual(["", "team/fast", "team/deep"]);
+    expect(model.options[0].textContent).toContain("team/default");
+    expect(form.textContent).not.toContain("other/private");
+    fireEvent.change(model, { target: { value: "team/deep" } });
+    const preview = fields.getByRole("button", { name: "Preview" }) as HTMLButtonElement;
+    expect(preview.disabled).toBe(true);
+    fireEvent.submit(form);
+    expect(calls(family, "meta/identity/create")).toEqual([]);
+    setField(form, "identity-field:name", "scout");
+    setField(form, "identity-field:display_name", "Scout");
+    fireEvent.click(fields.getByTestId("identity-peer:warden"));
+    fireEvent.click(preview);
+    const plan = await find(view, "identity-create-plan");
+    expect(plan.textContent).toContain("Allowed");
+    expect(calls(family, "meta/identity/create")).toEqual([]);
+    const agents = [{ name: "scout", profile: "worker", display_name: "Scout", peers: ["warden"], model: "team/deep" }];
+    expect(calls(family, "meta/identity/plan")).toEqual([{ change: "create", request_id: expect.any(String), agents }]);
+    fireEvent.submit(form);
+    await find(view, "identity-notice");
+    expect(calls(family, "meta/identity/create")).toEqual([{ request_id: expect.any(String), agents }]);
+    expect(calls(family, "meta/identity/create")[0].request_id).not.toBe(calls(family, "meta/identity/plan")[0].request_id);
+    expect(calls(family, "meta/identity/tools")).toEqual([]);
+    view.unmount();
+  }, 60_000);
+
+  it("resets the model on profile changes and omits it from both requests when inheriting", async () => {
+    const family = createScriptedIdentityFamily({
+      profiles: [
+        { profile: "worker", verdict: "allowed", model_choices: ["team/shared", "team/fast"] },
+        { profile: "analyst", verdict: "needs_decision", lines: ["A person decides."], model: "team/base", model_choices: ["team/shared"] },
+      ],
+    });
+    const { view } = await openRoster(family);
+    const form = await openNewAgent(view);
+    const fields = within(form);
+    setField(form, "identity-field:name", "analyst-one");
+    fireEvent.click(fields.getByTestId("identity-profile:worker"));
+    setField(form, "identity-field:model", "team/shared");
+    fireEvent.click(fields.getByRole("button", { name: "Preview" }));
+    await find(view, "identity-create-plan");
+    fireEvent.click(fields.getByTestId("identity-profile:analyst"));
+    expect(fields.queryByTestId("identity-create-plan")).toBeNull();
+    const model = fields.getByRole("combobox", { name: "Model" }) as HTMLSelectElement;
+    expect(model.value).toBe("");
+    expect(Array.from(model.options, (option) => option.value)).toEqual(["", "team/shared"]);
+    expect(model.options[0].textContent).toContain("team/base");
+    fireEvent.change(model, { target: { value: "team/shared" } });
+    fireEvent.change(model, { target: { value: "" } });
+    // Options supplied by another profile are not choices on this one.
+    model.add(new Option("team/fast", "team/fast"));
+    fireEvent.change(model, { target: { value: "team/fast" } });
+    expect(model.value).toBe("");
+    fireEvent.click(fields.getByRole("button", { name: "Preview" }));
+    expect((await find(view, "identity-create-plan")).textContent).toContain("Needs approval");
+    expect(family.agents.has("analyst-one")).toBe(false);
+    fireEvent.submit(form);
+    expect(noticeWords(await find(view, "identity-notice"))).toContain("waiting for approval");
+    const agents = [{ name: "analyst-one", profile: "analyst" }];
+    expect(calls(family, "meta/identity/plan").at(-1)?.agents).toStrictEqual(agents);
+    expect(calls(family, "meta/identity/create")[0].agents).toStrictEqual(agents);
+    expect(family.agents.has("analyst-one")).toBe(false);
+    view.unmount();
+  }, 60_000);
+
+  it("offers no manual model without choices and never carries another profile's selection", async () => {
+    const family = createScriptedIdentityFamily({
+      profiles: [
+        { profile: "worker", verdict: "allowed", model_choices: ["team/special"] },
+        { profile: "legacy", verdict: "allowed" },
+        { profile: "fixed", verdict: "allowed", model: "team/fixed", model_choices: [] },
+      ],
+    });
+    const { view } = await openRoster(family);
+    const form = await openNewAgent(view);
+    const fields = within(form);
+    fireEvent.click(fields.getByTestId("identity-profile:worker"));
+    setField(form, "identity-field:model", "team/special");
+    for (const profile of ["legacy", "fixed"]) {
+      fireEvent.click(fields.getByTestId(`identity-profile:${profile}`));
+      expect(fields.queryByRole("combobox", { name: "Model" })).toBeNull();
+      expect(fields.queryByRole("textbox", { name: "Model" })).toBeNull();
+      expect(form.textContent).not.toContain("team/special");
+    }
+    expect(form.textContent).toContain("team/fixed");
+    setField(form, "identity-field:name", "keeper");
+    fireEvent.submit(form);
+    await find(view, "identity-notice");
+    expect(calls(family, "meta/identity/create")[0].agents).toStrictEqual([{ name: "keeper", profile: "fixed" }]);
+    view.unmount();
+  }, 60_000);
+
+  const MODEL_PROFILES = [
+    { profile: "worker", verdict: "allowed", model_choices: ["team/fast", "team/base"] },
+    { profile: "analyst", verdict: "needs_decision", model_choices: ["team/base"] },
+  ];
+
+  it.each(["success", "refusal"])("keeps Create feedback on the submitted name and model during a delayed %s", async (outcome) => {
+    const family = createScriptedIdentityFamily({ profiles: MODEL_PROFILES });
+    const method = "meta/identity/create";
+    if (outcome === "refusal") family.scriptNext(method, { refuse: { kind: "change_denied", field: "agents[0].model" } });
+    seedDock(ROSTER);
+    const harness = transport(family);
+    const execute = harness.executeCommand!;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    harness.executeCommand = async (input) => {
+      if (consoleCommandMethod(input.command) === method) await held;
+      return execute(input);
+    };
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    const form = await openNewAgent(view);
+    const fields = within(form);
+    fireEvent.click(fields.getByTestId("identity-profile:worker"));
+    setField(form, "identity-field:name", "scout");
+    setField(form, "identity-field:model", "team/fast");
+    fields.getByTestId("identity-submit").focus();
+    fireEvent.submit(form);
+    await fields.findByText("Creating");
+    const frozen = Array.from(form.querySelectorAll("input, textarea, select")).every((field) => field.matches(":disabled"));
+    expect(fields.getByTestId("identity-cancel").matches(":disabled")).toBe(false);
+    // Synthetic changes can reach React even if a disabled fieldset prevents keyboard edits.
+    setField(form, "identity-field:name", "other");
+    fireEvent.click(fields.getByTestId("identity-profile:analyst"));
+    setField(form, "identity-field:model", "team/base");
+    fireEvent.submit(form);
+    await act(async () => { release(); });
+    if (outcome === "success") {
+      expect(noticeWords(await find(view, "identity-notice"))).toContain("scout is created");
+      expect(family.agents.has("other")).toBe(false);
+    } else {
+      await find(view, "identity-field-error:model");
+      const model = fields.getByTestId("identity-field:model") as HTMLSelectElement;
+      expect(model.value).toBe("team/fast");
+      expect(model.matches(":disabled")).toBe(false);
+      expect(document.activeElement).toBe(model);
+      expect((fields.getByTestId("identity-profile:worker") as HTMLInputElement).checked).toBe(true);
+      expect((fields.getByTestId("identity-field:name") as HTMLInputElement).value).toBe("scout");
+      setField(form, "identity-field:model", "team/base");
+      expect(fields.queryByTestId("identity-field-error:model")).toBeNull();
+    }
+    expect(frozen).toBe(true);
+    expect(calls(family, method)).toEqual([{ request_id: expect.any(String), agents: [{ name: "scout", profile: "worker", model: "team/fast" }] }]);
+    view.unmount();
+  }, 60_000);
+
+  it.each(["name", "model", "profile"])("keeps a lost Create warning but removes the retry after editing the %s", async (field) => {
+    const family = createScriptedIdentityFamily({ profiles: MODEL_PROFILES });
+    const { view } = await openRoster(family);
+    const form = await openNewAgent(view);
+    const fields = within(form);
+    fireEvent.click(fields.getByTestId("identity-profile:worker"));
+    setField(form, "identity-field:name", "scout");
+    setField(form, "identity-field:model", "team/fast");
+    family.scriptNext("meta/identity/create", { fail: "after" });
+    fireEvent.submit(form);
+    await find(view, "identity-retry");
+    if (field === "profile") fireEvent.click(fields.getByTestId("identity-profile:analyst"));
+    else setField(form, `identity-field:${field}`, field === "name" ? "second" : "team/base");
+    const notice = fields.getByTestId("identity-notice");
+    expect(noticeWords(notice)).toContain("may or may not have been made");
+    expect(noticeWords(notice)).not.toContain("sends the same request");
+    expect(fields.queryByTestId("identity-retry")).toBeNull();
+    const [original] = calls(family, "meta/identity/create");
+    expect(original.agents).toStrictEqual([{ name: "scout", profile: "worker", model: "team/fast" }]);
+    expect(calls(family, "meta/identity/create")).toHaveLength(1);
+    if (field === "name") {
+      fireEvent.click(fields.getByTestId("identity-submit"));
+      await waitFor(() => expect(noticeWords(fields.getByTestId("identity-notice"))).toContain("second is created"));
+      const [, second] = calls(family, "meta/identity/create");
+      expect(second.request_id).not.toBe(original.request_id);
+      expect(second.agents).toStrictEqual([{ name: "second", profile: "worker", model: "team/fast" }]);
+    }
+    view.unmount();
+  }, 60_000);
+
+  it("retries an unchanged explicit model with one request ID and commits it only on approval", async () => {
+    const family = createScriptedIdentityFamily({ profiles: MODEL_PROFILES });
+    const { view } = await openRoster(family);
+    const form = await openNewAgent(view);
+    const fields = within(form);
+    fireEvent.click(fields.getByTestId("identity-profile:analyst"));
+    setField(form, "identity-field:name", "auditor");
+    setField(form, "identity-field:model", "team/base");
+    fireEvent.click(fields.getByTestId("identity-preview"));
+    await waitFor(() => expect(fields.getByTestId("identity-create-plan").textContent).toContain("Needs approval"));
+    const agents = [{ name: "auditor", profile: "analyst", model: "team/base" }];
+    expect(calls(family, "meta/identity/plan")[0].agents).toStrictEqual(agents);
+    expect(family.decisionStatuses()).toHaveLength(0);
+    family.scriptNext("meta/identity/create", { fail: "after" });
+    fireEvent.submit(form);
+    const retry = await find(view, "identity-retry");
+    const [held] = family.decisionStatuses();
+    fireEvent.click(retry);
+    await waitFor(() => expect(noticeWords(fields.getByTestId("identity-notice"))).toContain("waiting for approval"));
+    const creates = calls(family, "meta/identity/create");
+    expect(creates).toHaveLength(2);
+    expect(creates[0]).toStrictEqual({ request_id: expect.any(String), agents });
+    expect(creates[1]).toStrictEqual(creates[0]);
+    expect(family.decisionStatuses()).toEqual([held]);
+    expect(family.agents.has("auditor")).toBe(false);
+    expect(family.decide(held.decision_id, true)).toBe(true);
+    expect(family.handle("meta/identity/get", { name: "auditor" }).result).toMatchObject({ model: "team/base", model_override: "team/base" });
+    view.unmount();
+  }, 60_000);
+
+  it("ignores a late preview and distinguishes an explicit default ID from inheritance", async () => {
+    const family = createScriptedIdentityFamily({ profiles: [
+      { profile: "worker", verdict: "allowed", model: "team/base", model_choices: ["team/base", "team/fast"] },
+    ] });
+    seedDock(ROSTER);
+    const harness = transport(family);
+    const execute = harness.executeCommand!;
+    let release = () => {};
+    const first = new Promise<void>((resolve) => { release = resolve; });
+    harness.executeCommand = async (input) => {
+      const answer = await execute(input);
+      if (consoleCommandMethod(input.command) === "meta/identity/plan" && calls(family, "meta/identity/plan").length === 1) await first;
+      return answer;
+    };
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    const form = await openNewAgent(view);
+    const fields = within(form);
+    fireEvent.click(fields.getByTestId("identity-profile:worker"));
+    setField(form, "identity-field:name", "scout");
+    const preview = fields.getByRole("button", { name: "Preview" });
+    fireEvent.click(preview);
+    await waitFor(() => expect(calls(family, "meta/identity/plan")).toHaveLength(1));
+    expect(calls(family, "meta/identity/plan")[0].agents).toStrictEqual([{ profile: "worker", name: "scout" }]);
+    setField(form, "identity-field:model", "team/base");
+    await act(async () => { release(); });
+    expect(fields.queryByTestId("identity-create-plan")).toBeNull();
+    fireEvent.click(preview);
+    await waitFor(() => expect(fields.getByTestId("identity-create-plan").textContent).toContain("Allowed"));
+    fireEvent.submit(form);
+    await find(view, "identity-notice");
+    const agents = [{ profile: "worker", name: "scout", model: "team/base" }];
+    expect(calls(family, "meta/identity/plan")[1].agents).toStrictEqual(agents);
+    expect(calls(family, "meta/identity/create")[0].agents).toStrictEqual(agents);
+    view.unmount();
+  }, 60_000);
+
+  it.each([
+    ["create", "change_denied"], ["plan", "change_denied"],
+    ["create", "invalid_request"], ["plan", "invalid_request"],
+  ])("focuses a refused model on %s (%s) without changing the profile verdict", async (action, kind) => {
+    const family = createScriptedIdentityFamily({ profiles: [
+      { profile: "worker", verdict: "allowed", model_choices: ["team/fast"] },
+      { profile: "analyst", verdict: "allowed", model_choices: ["team/base"] },
+    ] });
+    const { view } = await openRoster(family);
+    const form = await openNewAgent(view);
+    const fields = within(form);
+    fireEvent.click(fields.getByTestId("identity-profile:worker"));
+    setField(form, "identity-field:name", "scout");
+    setField(form, "identity-field:model", "team/fast");
+    const method = `meta/identity/${action}`;
+    family.scriptNext(method, { refuse: { kind, field: "agents[0].model", detail: "Choose another model." } });
+    const button = fields.getByTestId(action === "plan" ? "identity-preview" : "identity-submit");
+    button.focus();
+    fireEvent.click(button);
+    const refusal = await fields.findByTestId("identity-field-error:model");
+    expect(calls(family, method)[0].agents).toStrictEqual([{ name: "scout", profile: "worker", model: "team/fast" }]);
+    expect(calls(family, "meta/identity/create")).toHaveLength(action === "plan" ? 0 : 1);
+    expect(refusal.textContent).toContain(kind === "change_denied" ? "do not allow" : "not valid");
+    const worker = fields.getByTestId("identity-profile:worker") as HTMLInputElement;
+    expect(worker.disabled).toBe(false);
+    expect(worker.checked).toBe(true);
+    expect(worker.closest("label")?.textContent).toContain("Allowed");
+    const model = fields.getByTestId("identity-field:model");
+    expect(document.activeElement).toBe(model);
+    expect(model.getAttribute("aria-invalid")).toBe("true");
+    expect(model.getAttribute("aria-describedby")?.split(" ")).toContain(refusal.id);
+    expect(family.agents.has("scout")).toBe(false);
+    fireEvent.click(fields.getByTestId("identity-profile:analyst"));
+    expect(fields.queryByTestId("identity-field-error:model")).toBeNull();
+    expect((fields.getByTestId("identity-field:model") as HTMLSelectElement).value).toBe("");
+    view.unmount();
+  }, 60_000);
+
+  it.each([false, true])("shows the configured model from the record, with explicit override: %s", async (explicit) => {
+    const family = createScriptedIdentityFamily({ profiles: [{ profile: "worker", verdict: "allowed", model: "team/profile" }] });
+    family.seed({ name: "keeper", profile: "worker", ...(explicit ? { model_override: "team/explicit" } : {}) });
+    seedDock({ id: "inspect:keeper", kind: "identity-inspect", title: "Keeper details", identity: "keeper", memberId: "keeper" });
+    const view = render(<ConsoleApp baseUrl="" transport={transport(family)} />);
+    const record = await find(view, "inspect-record:keeper");
+    expect(record.textContent).toContain("Configured model");
+    expect(record.textContent).toContain(explicit ? "team/explicit" : "team/profile");
+    expect(record.textContent).toContain(explicit ? "Agent override" : "Profile default");
+    expect(record.textContent).not.toMatch(/running model|currently using/i);
+    expect(calls(family, "meta/identity/directory")).toHaveLength(0);
+    view.unmount();
+  }, 60_000);
+
   it("a_person_creates_edits_archives_and_removes_an_agent_in_the_console", async () => {
     const family = createScriptedIdentityFamily();
     const { view } = await openRoster(family);
@@ -219,10 +528,11 @@ describe("long-term agents in the console", () => {
     const digest = family.handle("meta/identity/get", { name: "scout" }).result.spec_digest;
     setField(edit, "identity-field:display_name", "Chief scout");
     setField(edit, "identity-field:instructions:0", "Scout the vault.");
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     notice = await find(view, "identity-notice");
     expect(noticeWords(notice)).toContain("is updated");
     expect(noticeWords(notice)).toContain("reach the agent at its next run");
+    expect(within(edit).getByTestId("identity-open-details")).toBeTruthy();
     expect(calls(family, "meta/identity/update")).toEqual([{
       request_id: expect.stringMatching(/\S/),
       name: "scout",
@@ -531,6 +841,7 @@ describe("long-term agents in the console", () => {
     // A name that is taken: the console's sentence, at the name, and the
     // gateway's own behind Details.
     setField(form, "identity-field:name", "warden");
+    within(form).getByTestId("identity-submit").focus();
     fireEvent.submit(form);
     const atName = await find(view, "identity-field-error:name");
     expect(atName.textContent).toBe("This name is taken. Choose another; a removed agent's name is never free again.");
@@ -538,6 +849,9 @@ describe("long-term agents in the console", () => {
       .toBe("The name is taken: choose another. A removed agent's name is never available again.");
     expect(form.querySelector("[data-field='name']")?.getAttribute("data-invalid")).toBe("true");
     expect(within(form).getByTestId("identity-field:name").getAttribute("aria-invalid")).toBe("true");
+    const rejected = within(form).getByTestId("identity-field:name");
+    expect(document.activeElement).toBe(rejected);
+    expect(rejected.getAttribute("aria-describedby")?.split(" ")).toContain(atName.id);
     expect(form.textContent).not.toContain("name_taken");
     expect(present(view, "identity-notice")).toBe(false);
     // Changing the field takes its refusal away.
@@ -598,7 +912,7 @@ describe("long-term agents in the console", () => {
     const edit = await find(view, "identity-edit:helper");
     await within(edit).findByTestId("identity-field:display_name", undefined, { timeout: 5_000 });
     setField(edit, "identity-field:display_name", "Chief helper");
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     const refused = await find(view, "identity-notice");
     expect(refused.querySelector("[data-outcome='refused']")?.textContent)
       .toBe("This agent is set up in the host's configuration and cannot be changed here. Change it in the configuration.");
@@ -614,7 +928,7 @@ describe("long-term agents in the console", () => {
     await within(wardenEdit).findByTestId("identity-field:display_name", undefined, { timeout: 5_000 });
     family.scriptNext("meta/identity/update", { refuse: { kind: "profile_unknown", field: "set.profile", profile: "reviewer" } });
     fireEvent.click(within(wardenEdit).getByTestId("identity-profile:reviewer"));
-    fireEvent.submit(wardenEdit);
+    submitAgentEdit(wardenEdit);
     expect((await find(view, "identity-field-error:profile")).textContent)
       .toBe("This team has no such profile. Pick one of the team's profiles.");
     expect(detailsOf(wardenEdit.querySelector("[data-field='profile']")))
@@ -658,7 +972,7 @@ describe("long-term agents in the console", () => {
     expect(profiles.textContent).not.toContain("Not allowed");
     expect(profiles.textContent).not.toContain("Needs approval");
     expect(profiles.textContent).not.toContain("A person decides each new reviewer.");
-    expect(profiles.textContent).not.toContain("keep operators to its configuration");
+    expect(within(edit).queryByTestId("identity-no-profile")).toBeNull();
     // The profile the agent has asks nothing.
     expect(present(view, "identity-profile-plan")).toBe(false);
     expect(calls(family, "meta/identity/plan")).toEqual([]);
@@ -708,7 +1022,7 @@ describe("long-term agents in the console", () => {
     await waitFor(() => expect(view.getByTestId("identity-profile-plan").getAttribute("data-plan")).toBe("require_approval"), { timeout: 5_000 });
     expect(family.agents.get("warden").profile).toBe("worker");
     expect(family.decisionStatuses()).toEqual([]);
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     const notice = await find(view, "identity-notice");
     expect(notice.querySelector("[data-outcome='pending_decision']")).not.toBeNull();
     const updates = calls(family, "meta/identity/update");
@@ -719,6 +1033,84 @@ describe("long-term agents in the console", () => {
       set: { profile: "reviewer" },
     }]);
     expect(calls(family, "meta/identity/plan").map((params) => params.request_id)).not.toContain(updates[0].request_id);
+    view.unmount();
+  }, 60_000);
+
+  // The default denies a create with an unlisted name and no authority
+  // labels. A rule may still cover other names for this caller.
+  const DEFAULT_DENIES_UNLISTED = [
+    { profile: "worker", verdict: "not_allowed", cause: "no_rule" },
+    { profile: "reviewer", verdict: "not_allowed", cause: "no_rule" },
+  ];
+
+  it("new_agent_says_why_no_profile_can_be_picked_and_where_to_check", async () => {
+    // The notice reports the caller as the host on the `console` surface.
+    // Each profile still reads Not allowed with nothing under it.
+    const family = createScriptedIdentityFamily({ requester: { kind: "host", id: "console" }, profiles: DEFAULT_DENIES_UNLISTED });
+    const { view } = await openRoster(family);
+    const form = await openNewAgent(view);
+    const notice = within(form).getByTestId("identity-no-profile");
+    expect(notice.getAttribute("role")).toBe("status");
+    expect(noticeWords(notice)).toBe([
+      "None of these profiles can be picked.",
+      "For an unlisted name without authority labels, the host denies the request by default.",
+      "Check how the host's identity policy (\"identity_creation\") covers this caller and these profiles. Reported requester: {\"kind\": \"host\", \"surface\": \"console\"}.",
+    ].join(" "));
+    // The notice stands over the profiles.
+    const picker = within(form).getByTestId("identity-field:profile");
+    expect(notice.compareDocumentPosition(picker) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(0);
+    for (const profile of ["worker", "reviewer"]) {
+      const option = within(form).getByTestId(`identity-profile:${profile}`) as HTMLInputElement;
+      expect(option.disabled).toBe(true);
+      expect(option.closest("label")?.textContent).toContain("Not allowed");
+    }
+    expect(picker.querySelector(".identity-form__verdict-detail")).toBeNull();
+    // Nothing can be sent: the form holds no profile.
+    expect((within(form).getByTestId("identity-submit") as HTMLButtonElement).disabled).toBe(true);
+    expect(calls(family, "meta/identity/create")).toEqual([]);
+    view.unmount();
+  }, 60_000);
+
+  it("new_agent_reports_the_signed_in_requester_without_prescribing_a_rule", async () => {
+    // The scripted family's caller is a signed-in person by default.
+    const family = createScriptedIdentityFamily({ profiles: DEFAULT_DENIES_UNLISTED });
+    const { view } = await openRoster(family);
+    const form = await openNewAgent(view);
+    expect(noticeWords(within(form).getByTestId("identity-no-profile"))).toBe([
+      "None of these profiles can be picked.",
+      "For an unlisted name without authority labels, the host denies the request by default.",
+      "Check how the host's identity policy (\"identity_creation\") covers this caller and these profiles. Reported requester: {\"kind\": \"human\"}.",
+    ].join(" "));
+    view.unmount();
+  }, 60_000);
+
+  it("an_edit_says_nothing_over_the_profiles_a_create_is_refused", async () => {
+    // The directory's verdicts are a create's. A change of an existing
+    // agent's profile is another change under its own rules: the Edit form
+    // shows none of them, says nothing over its profiles, and every profile
+    // can be picked there.
+    const family = createScriptedIdentityFamily({ profiles: DEFAULT_DENIES_UNLISTED });
+    const { view } = await openRoster(family);
+    await selectAgent(view, "warden");
+    fireEvent.click(view.getByTestId("roster-action:warden:edit"));
+    const edit = await find(view, "identity-edit:warden");
+    const profiles = await within(edit).findByTestId("identity-field:profile", undefined, { timeout: 5_000 });
+    expect(within(edit).queryByTestId("identity-no-profile")).toBeNull();
+    expect(profiles.textContent).not.toContain("Not allowed");
+    for (const profile of ["worker", "reviewer"]) {
+      expect((within(edit).getByTestId(`identity-profile:${profile}`) as HTMLInputElement).disabled).toBe(false);
+    }
+    view.unmount();
+  }, 60_000);
+
+  it("a_team_that_lists_no_profile_keeps_its_own_hint", async () => {
+    // No profile at all is another matter than profiles that are refused:
+    // the form says that the team lists none, and nothing over it.
+    const family = createScriptedIdentityFamily({ profiles: [] });
+    const { view } = await openRoster(family);
+    const form = await openNewAgent(view);
+    expect(within(form).getByTestId("identity-field:profile").textContent).toBe("This team lists no profile.");
+    expect(within(form).queryByTestId("identity-no-profile")).toBeNull();
     view.unmount();
   }, 60_000);
 
@@ -738,7 +1130,7 @@ describe("long-term agents in the console", () => {
     const moved = digestNow();
     expect(moved).not.toBe(opened);
     setField(edit, "identity-field:display_name", "Chief warden");
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     let notice = await find(view, "identity-notice");
     // The refusal is shown with Read it again, and nothing else: no Try
     // again, and no second request with the digest the refusal names.
@@ -763,7 +1155,7 @@ describe("long-term agents in the console", () => {
     expect(calls(family, "meta/identity/update")).toHaveLength(1);
     // The next Save is another request: the record's digest, a new id.
     setField(edit, "identity-field:display_name", "Chief warden");
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("is updated"), { timeout: 5_000 });
     updates = calls(family, "meta/identity/update");
     expect(updates).toHaveLength(2);
@@ -799,6 +1191,9 @@ describe("long-term agents in the console", () => {
     const readsBefore = reads();
     fireEvent.click(within(notice).getByTestId("identity-reload"));
     await gone(view, "identity-notice");
+    // Reload clears the refusal before the fresh schedule preview enables Confirm.
+    await waitFor(() => expect(within(confirm).getByTestId("identity-confirm-yes")).toBeEnabled(), { timeout: 5_000 });
+    expect(reads()).toBe(readsBefore + 1);
     expect(confirm.textContent).toContain("Archive Chief warden?");
     expect(calls(family, "meta/identity/archive")).toHaveLength(1);
     fireEvent.click(within(confirm).getByTestId("identity-confirm-yes"));
@@ -843,7 +1238,7 @@ describe("long-term agents in the console", () => {
     fireEvent.click(helper);
     expect(helper.checked).toBe(false);
     expect(helper.disabled).toBe(true);
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("is updated"), { timeout: 5_000 });
     expect(calls(family, "meta/identity/update")).toEqual([{
       request_id: expect.stringMatching(/\S/),
@@ -878,7 +1273,7 @@ describe("long-term agents in the console", () => {
     setField(edit, "identity-label-key:1", "floor");
     setField(edit, "identity-label-value:1", "2");
     fireEvent.click(within(edit).getByTestId("identity-peer:helper"));
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     const notice = await find(view, "identity-notice");
     expect(noticeWords(notice)).toContain("at its next new conversation: the team holds as many instruction records as it can.");
     expect(noticeWords(notice)).not.toContain("slot_limit_exceeded");
@@ -1200,9 +1595,14 @@ describe("long-term agents in the console", () => {
     // The directory says a reviewer needs a decision, with the decision's line.
     expect(within(form).getByTestId("identity-field:profile").textContent).toContain("Needs approval");
     expect(within(form).getByTestId("identity-field:profile").textContent).toContain("A person decides each new reviewer.");
-    // A profile the host's rules do not allow is shown with its reason and cannot be picked.
-    expect((within(form).getByTestId("identity-profile:operator") as HTMLInputElement).disabled).toBe(true);
-    expect(within(form).getByTestId("identity-field:profile").textContent).toContain("The host's rules keep operators to its configuration.");
+    // A profile the host's rules do not allow reads so and cannot be picked.
+    // Nothing is said under it (a gateway gives a profile's entry no reason),
+    // and nothing over the profiles while another one can be picked.
+    const operator = within(form).getByTestId("identity-profile:operator") as HTMLInputElement;
+    expect(operator.disabled).toBe(true);
+    expect(operator.closest("label")?.textContent).toContain("Not allowed");
+    expect(operator.closest("label")?.querySelector(".identity-form__verdict-detail")).toBeNull();
+    expect(within(form).queryByTestId("identity-no-profile")).toBeNull();
     fireEvent.click(within(form).getByTestId("identity-profile:reviewer"));
     setField(form, "identity-field:name", "auditor");
     setField(form, "identity-field:display_name", "The auditor");
@@ -1381,7 +1781,10 @@ describe("long-term agents in the console", () => {
     fireEvent.click(within(again).getByTestId("identity-profile:worker"));
     setField(again, "identity-field:name", "warden");
     fireEvent.submit(again);
+    const other = view.getByTestId("wstab-add");
+    other.focus();
     await find(view, "identity-field-error:name");
+    expect(document.activeElement).toBe(other);
     setField(again, "identity-field:name", "sentry");
     fireEvent.submit(again);
     await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("sentry is created"), { timeout: 5_000 });
@@ -1467,7 +1870,7 @@ describe("long-term agents in the console", () => {
     // that choice is not offered for an agent whose record names a way.
     expect(within(edit).queryByTestId("identity-runtime-mode:profile") === null).toBe(true);
     fireEvent.click(within(edit).getByTestId("identity-runtime-mode:autonomous_host"));
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     expect(noticeWords(await find(view, "identity-notice"))).toContain("is updated");
     expect(calls(family, "meta/identity/update")).toEqual([{
       request_id: expect.stringMatching(/\S/),
@@ -1483,7 +1886,7 @@ describe("long-term agents in the console", () => {
     expect(picked(edit, "runtime_mode")).toEqual(["autonomous_host"]);
     fireEvent.click(within(edit).getByTestId("identity-addressability:addressable"));
     family.scriptNext("meta/identity/update", { refuse: { kind: "change_denied", field: "set.addressability" } });
-    fireEvent.submit(edit);
+    submitAgentEdit(edit);
     const error = await find(view, "identity-field-error:addressability");
     expect(error.textContent).toBe("The host's rules do not allow you this change. It was not made, and asking again changes nothing.");
     expect(error.closest("[data-field]")?.getAttribute("data-field")).toBe("addressability");
@@ -1519,6 +1922,52 @@ describe("long-term agents in the console", () => {
     expect(clerk).not.toMatch(/autonomous|_/);
     expect(await record("warden")).toContain("As its profile says");
   }, 60_000);
+
+  it.each(["completed", "superseded"])("keeps the schedule retry across a receipt until the archive is %s", async (next) => {
+    const family = createScriptedIdentityFamily();
+    family.seed({ name: "scout", display_name: "Scout", profile: "worker" });
+    family.setSchedules("scout", [
+      { schedule_id: "sched-01", name: "Morning report" },
+      { schedule_id: "sched-02", name: "Weekly digest" },
+    ]);
+    const { view } = await openRoster(family);
+    await selectAgent(view, "scout");
+    fireEvent.click(view.getByTestId("roster-action:scout:archive"));
+    const confirm = await find(view, "identity-confirm:scout:archive");
+    family.failSchedulesAfter("scout", 1);
+    fireEvent.click(within(confirm).getByTestId("identity-confirm-yes"));
+    const words = () => noticeWords(view.getByTestId("identity-notice"));
+    const retry = await find(view, "identity-retry");
+    expect(words()).toContain("Morning report");
+    expect(words()).toContain("Not every schedule could be changed.");
+
+    family.scriptNext("meta/identity/archive", { refuse: { kind: "changes_held" } });
+    fireEvent.click(retry);
+    await waitFor(() => expect(words()).toContain("The retry was refused. Try again to finish changing its schedules."));
+    const [first] = calls(family, "meta/identity/archive");
+    expect(calls(family, "meta/identity/operation")).toEqual([{ request_id: first!.request_id }]);
+    expect(words()).toContain("Scout is archived");
+    expect(words()).not.toContain("Morning report");
+    expect(family.schedulesOf("scout")[1].state).toBe("active");
+
+    if (next === "superseded") {
+      const digest = family.handle("meta/identity/get", { name: "scout" }).result.spec_digest;
+      expect(family.handle("meta/identity/unarchive", {
+        request_id: "another-change", name: "scout", expected_spec_digest: digest,
+      }).result.outcome).toBe("done");
+    }
+    fireEvent.click(view.getByTestId("identity-retry"));
+    await gone(view, "identity-retry");
+    expect(calls(family, "meta/identity/archive")).toEqual([first, first, first]);
+    expect(words()).not.toContain("The retry was refused.");
+    if (next === "superseded") {
+      expect(words()).not.toContain("schedule");
+      expect(family.schedulesOf("scout")[0].state).toBe("active");
+    } else {
+      expect(words()).toContain("Morning report, Weekly digest");
+      expect(family.schedulesOf("scout")[1].state).toBe("paused_for_target");
+    }
+  });
 
   it("an_archive_an_unarchive_and_a_removal_say_what_became_of_the_agents_schedules", async () => {
     const family = createScriptedIdentityFamily();
@@ -1568,9 +2017,7 @@ describe("long-term agents in the console", () => {
     await find(view, "roster-row:scout");
     fireEvent.click(view.getByTestId("identity-confirm-cancel"));
 
-    // An archive whose answer is lost: trying again is answered with the
-    // agent's state and nothing of its schedules, which only a first answer
-    // states. The console says what it was told and no more.
+    // A retry after a lost response still gets the current schedule report.
     await selectAgent(view, "scout");
     fireEvent.click(view.getByTestId("roster-action:scout:archive"));
     confirm = await find(view, "identity-confirm:scout:archive");
@@ -1580,7 +2027,7 @@ describe("long-term agents in the console", () => {
     expect(notice.querySelector("[data-outcome='failed']") === null).toBe(false);
     fireEvent.click(within(notice).getByTestId("identity-retry"));
     await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("Scout is archived"), { timeout: 5_000 });
-    expect(noticeWords(view.getByTestId("identity-notice"))).not.toMatch(/schedule/i);
+    expect(noticeWords(view.getByTestId("identity-notice"))).toContain("Its 3 schedules are paused until it is unarchived");
     expect(states()).toEqual(["paused_for_target", "paused_for_target", "paused_for_target"]);
     fireEvent.click(view.getByTestId("identity-confirm-cancel"));
 
@@ -1601,21 +2048,67 @@ describe("long-term agents in the console", () => {
     expect(noticeWords(notice)).toContain("Its 2 schedules are ended: Morning report, Weekly digest.");
     expect(noticeWords(notice)).toContain("Not every schedule could be changed. Try again to follow the rest.");
     expect(states()).toHaveLength(1);
-    // Trying again sends the same request. Its answer states nothing of the
-    // schedules: what the first answer said stays, and the console says
-    // that the team was asked again.
+    // A second partial attempt keeps the retry available, with fresh counts.
+    family.failSchedulesAfter("scout", 0);
     fireEvent.click(within(notice).getByTestId("identity-retry"));
-    await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("The team was asked again to follow the rest."), { timeout: 5_000 });
+    await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("Its schedules could not be changed."), { timeout: 5_000 });
+    notice = view.getByTestId("identity-notice");
+    expect(noticeWords(notice)).not.toContain("Morning report");
+    expect(states()).toHaveLength(1);
+    const retry = within(notice).getByTestId("identity-retry");
+    retry.focus();
+    expect(retry.ownerDocument.activeElement).toBe(retry);
+    fireEvent.click(retry);
+    await waitFor(() => expect(noticeWords(view.getByTestId("identity-notice"))).toContain("Its schedule is ended."), { timeout: 5_000 });
     notice = view.getByTestId("identity-notice");
     expect(noticeWords(notice)).toContain("Scout is removed");
-    expect(noticeWords(notice)).toContain("Its 2 schedules are ended: Morning report, Weekly digest.");
-    expect(noticeWords(notice)).not.toContain("Try again to follow the rest");
-    expect(within(notice).queryByTestId("identity-retry") === null).toBe(true);
+    expect(within(notice).queryByTestId("identity-retry")).toBeNull();
+    expect(notice.ownerDocument.activeElement).toBe(within(confirm).getByTestId("identity-confirm-cancel"));
     const removed = calls(family, "meta/identity/remove");
-    expect(removed).toHaveLength(2);
+    expect(removed).toHaveLength(3);
     expect(removed[1]).toEqual(removed[0]);
+    expect(removed[2]).toEqual(removed[0]);
     expect(states()).toEqual([]);
     view.unmount();
+  }, 60_000);
+
+  it("waits for schedule consequences before accepting permanent removal", async () => {
+    const family = createScriptedIdentityFamily();
+    family.seed({ name: "scout", display_name: "Scout", profile: "worker" });
+    family.setSchedules("scout", [{ schedule_id: "sched-0001", name: "Morning report" }]);
+    seedDock(ROSTER);
+    const harness = transport(family);
+    const execute = harness.executeCommand!;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    harness.executeCommand = async (input) => {
+      const answer = await execute(input);
+      if (consoleCommandMethod(input.command) === "meta/identity/plan") await held;
+      return answer;
+    };
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    try {
+      await selectAgent(view, "scout");
+      fireEvent.click(view.getByTestId("roster-action:scout:remove"));
+      const dialog = within(await find(view, "identity-confirm:scout:remove"));
+      await waitFor(() => expect(calls(family, "meta/identity/plan")).toHaveLength(1));
+      const yes = dialog.getByTestId("identity-confirm-yes") as HTMLButtonElement;
+      expect((dialog.getByTestId("identity-confirm-cancel") as HTMLButtonElement).disabled).toBe(false);
+      await act(async () => { fireEvent.click(yes); });
+      expect(calls(family, "meta/identity/remove")).toHaveLength(0);
+      expect(yes.disabled).toBe(true);
+      await act(async () => { release(); });
+      expect((await dialog.findByTestId("identity-confirm-schedules")).textContent)
+        .toBe("Its schedule Morning report will be ended.");
+      expect(calls(family, "meta/identity/remove")).toHaveLength(0);
+      expect(yes.disabled).toBe(false);
+      fireEvent.click(yes);
+      await find(view, "identity-notice");
+      expect(calls(family, "meta/identity/remove")).toHaveLength(1);
+    } finally {
+      release();
+      view.unmount();
+    }
   }, 60_000);
 
   it("the_question_of_an_archive_an_unarchive_and_a_removal_says_what_it_will_do_to_the_agents_schedules", async () => {
@@ -2004,6 +2497,108 @@ describe("long-term agents in the console", () => {
     view.unmount();
   }, 60_000);
 
+  it("reads Details once when opened from chat and retries a refused first read", async () => {
+    seedDock({ id: "chat:warden", kind: "agent-chat", title: "The warden", identity: "warden", memberId: "warden" });
+    let reads = 0;
+    let failed = true;
+    const harness = transport(createScriptedIdentityFamily(), {
+      inspect: () => {
+        reads++;
+        if (failed) throw new Error("temporarily unavailable");
+        return { identity: { identity: "warden", health: "ready", addressable: true } };
+      },
+    });
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    fireEvent.click(await find(view, "conv-action:details"));
+    await find(view, "inspect-panel:warden");
+    await settle(100);
+    expect(reads).toBe(1);
+    const retry = await view.findByRole("button", { name: "Retry" });
+    failed = false;
+    fireEvent.click(retry);
+    await find(view, "inspect-state:warden");
+    expect(reads).toBe(2);
+  });
+
+  it.each([false, true])("drops a closed Details pane’s record even if it is still arriving (%s)", async delayed => {
+    seedDock({ id: "chat:warden", kind: "agent-chat", title: "The warden", identity: "warden", memberId: "warden" });
+    let count = 0;
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const first = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const second = new Promise<void>(resolve => { releaseSecond = resolve; });
+    const harness = transport(createScriptedIdentityFamily(), {
+      inspect: async () => {
+        const old = ++count === 1;
+        if (old && delayed) await first;
+        if (!old) await second;
+        return { identity: { identity: "warden", health: old ? "needs_repair" : "ready", addressable: true } };
+      },
+    });
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    try {
+      fireEvent.click(await find(view, "conv-action:details"));
+      await waitFor(() => expect(count).toBe(1));
+      if (!delayed) expect((await find(view, "inspect-state:warden")).textContent).toBe("Needs repair");
+      fireEvent.click(await find(view, "sidebar-agent:warden"));
+      await gone(view, "inspect-panel:warden");
+      fireEvent.click(await find(view, "conv-action:details"));
+      await find(view, "inspect-panel:warden");
+      await waitFor(() => expect(count).toBe(2));
+      releaseFirst();
+      await settle(60);
+      expect(present(view, "inspect-state:warden")).toBe(false);
+      releaseSecond();
+      expect((await find(view, "inspect-state:warden")).textContent).toBe("Active");
+    } finally {
+      releaseFirst();
+      releaseSecond();
+    }
+  });
+
+  it("refreshes the roster behind a member's health together with Details", async () => {
+    seedDock({ id: "inspect:warden", kind: "identity-inspect", title: "The warden details", identity: "warden", memberId: "warden" });
+    let state = "broken";
+    const harness = transport(createScriptedIdentityFamily(), {
+      inspect: () => ({ identity: { identity: "warden", health: "ready", addressable: true } }),
+    });
+    const load = harness.loadExperience;
+    harness.loadExperience = async () => ({
+      ...await load(), identity_status: { rows: [
+        { identity: "warden", state, display_name: "The warden", addressability: "addressable", labels: {} },
+      ] },
+    } as never);
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    expect((await find(view, "inspect-state:warden")).textContent).toBe("Broken");
+    state = "active";
+    fireEvent.click(view.getByTestId("inspect-menu:warden"));
+    fireEvent.click(await find(view, "inspect-menu:refresh"));
+    await waitFor(() => expect(view.getByTestId("inspect-state:warden").textContent).toBe("Active"));
+  });
+
+  it("reads a nested inspection record’s member state and offers only supplied repair instructions", async () => {
+    const family = createScriptedIdentityFamily();
+    const hold = { session_id: "s1", hold: "repair", diagnose_command: "diagnose s1", apply_command: "repair s1" };
+    for (const [health, label, session_repair] of [
+      ["broken", "Broken"], ["needs_repair", "Needs repair"], ["retired", "Retired"], ["dormant", "Dormant"],
+      ["needs_repair", "Needs repair", { hold: "repair" }], ["dormant", "Needs repair", hold],
+    ] as const) {
+      window.localStorage.clear();
+      seedDock({ id: "inspect:warden", kind: "identity-inspect", title: "The warden details", identity: "warden", memberId: "warden" });
+      const inspect = () => ({ identity: { identity: "warden", display_name: "The warden", health, session_repair, addressable: true }, peers: [] });
+      const view = render(<ConsoleApp baseUrl="" transport={transport(family, { inspect })} />);
+      expect((await find(view, "inspect-state:warden")).textContent).toBe(label);
+      expect(view.getByTestId("inspect-status:warden").textContent).toBe(label);
+      expect(present(view, "inspect-session-repair:warden")).toBe(session_repair === hold);
+      if (session_repair === hold) {
+        expect(view.getByTestId("inspect-session-repair-diagnose").textContent).toContain(hold.diagnose_command);
+        expect(view.getByTestId("inspect-session-repair-apply").textContent).toContain(hold.apply_command);
+      }
+      view.unmount();
+      cleanup();
+    }
+  }, 60_000);
+
   it("an_agent_its_hosts_configuration_also_lists_says_so_at_its_status", async () => {
     const family = createScriptedIdentityFamily();
     const status = (extra: Record<string, unknown> = {}) => ({
@@ -2232,5 +2827,84 @@ describe("long-term agents in the console", () => {
     const row = await find(second.view, "roster-waiting:porter");
     expect(row.querySelectorAll("button").length).toBe(0);
     second.view.unmount();
+  }, 60_000);
+
+  it("a_person_chooses_an_agents_display_group_in_the_new_agent_and_edit_forms", async () => {
+    const family = createScriptedIdentityFamily();
+    const { view } = await openRoster(family);
+
+    // New agent: the Group field offers the sections and takes any name; it
+    // is sent as a separate display field, trimmed.
+    const form = await openNewAgent(view);
+    const field = within(form).getByTestId("identity-field:group") as HTMLInputElement;
+    const offered = Array.from(document.getElementById(field.getAttribute("list") || "")?.querySelectorAll("option") || [])
+      .map((option) => option.getAttribute("value"));
+    expect(offered).toEqual(["Personal", "Coordinators", "Domains", "Internal", "Other"]);
+    fireEvent.click(within(form).getByTestId("identity-profile:worker"));
+    setField(form, "identity-field:name", "scout");
+    setField(form, "identity-field:group", "  Ops  ");
+    fireEvent.submit(form);
+    await find(view, "identity-notice");
+    expect(calls(family, "meta/identity/create")).toEqual([{
+      request_id: expect.stringMatching(/\S/),
+      agents: [{ name: "scout", profile: "worker", presentation_group: "Ops" }],
+    }]);
+    fireEvent.click(view.getByTestId("identity-cancel"));
+    await gone(view, "identity-new-agent");
+
+    // A legacy label and the display group can coexist and differ.
+    const read = () => family.handle("meta/identity/get", { name: "scout" }).result;
+    expect(read()).toMatchObject({ presentation_group: "Ops", labels: {} });
+    const labels = { group: "Legacy", team: "records" };
+    family.agents.get("scout").labels = { ...labels };
+    await selectAgent(view, "scout");
+    fireEvent.click(view.getByTestId("roster-action:scout:edit"));
+    let edit = await find(view, "identity-edit:scout");
+    const group = await within(edit).findByTestId("identity-field:group", undefined, { timeout: 5_000 }) as HTMLInputElement;
+    expect(group.value).toBe("Ops");
+    expect(within(edit).getByDisplayValue("group")).toBeTruthy();
+    expect(within(edit).getByDisplayValue("Legacy")).toBeTruthy();
+    let digest = family.handle("meta/identity/get", { name: "scout" }).result.spec_digest;
+    setField(edit, "identity-field:group", "Coordinators");
+    submitAgentEdit(edit);
+    await find(view, "identity-notice");
+    expect(calls(family, "meta/identity/update")).toEqual([{
+      request_id: expect.stringMatching(/\S/),
+      name: "scout",
+      expected_spec_digest: digest,
+      set: { presentation_group: "Coordinators" },
+    }]);
+    fireEvent.click(view.getByTestId("identity-cancel"));
+
+    expect(read()).toMatchObject({ presentation_group: "Coordinators", labels });
+    // Emptying the field restores the legacy fallback and preserves labels.
+    await selectAgent(view, "scout");
+    fireEvent.click(view.getByTestId("roster-action:scout:edit"));
+    edit = await find(view, "identity-edit:scout");
+    await within(edit).findByTestId("identity-field:group", undefined, { timeout: 5_000 });
+    digest = family.handle("meta/identity/get", { name: "scout" }).result.spec_digest;
+    setField(edit, "identity-field:group", "   ");
+    submitAgentEdit(edit);
+    await find(view, "identity-notice");
+    expect(calls(family, "meta/identity/update")[1]).toEqual({
+      request_id: expect.stringMatching(/\S/),
+      name: "scout",
+      expected_spec_digest: digest,
+      set: { clear_presentation_group: true },
+    });
+    fireEvent.click(view.getByTestId("identity-cancel"));
+
+    expect(read()).not.toHaveProperty("presentation_group");
+    expect(read().labels).toEqual(labels);
+    // A host declaration appears as a hint and cannot be edited.
+    family.agents.get("scout").labels = { console_group: "Front desk", group: "Ops" };
+    await selectAgent(view, "scout");
+    fireEvent.click(view.getByTestId("roster-action:scout:edit"));
+    edit = await find(view, "identity-edit:scout");
+    await within(edit).findByTestId("identity-field:group", undefined, { timeout: 5_000 });
+    expect((within(edit).getByTestId("identity-field:group") as HTMLInputElement).value).toBe("");
+    expect(within(edit).getByText(/The host's console_group label \("Front desk"\) takes precedence/)).toBeTruthy();
+    expect(within(edit).queryByDisplayValue("console_group")).toBeNull();
+    expect(within(edit).getByDisplayValue("Ops")).toBeTruthy();
   }, 60_000);
 });

@@ -2128,6 +2128,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         futures::pin_mut!(stream);
 
@@ -2162,6 +2163,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         futures::pin_mut!(stream);
         assert!(
@@ -2172,6 +2174,214 @@ mod tests {
             stream.next().await.is_none(),
             "failed mandatory lag resync must close before the retained fact",
         );
+    }
+
+    /// A membership source that puts nobody in any audience.
+    struct NobodyIsAMember;
+
+    #[async_trait::async_trait]
+    impl meerkat::WorkGraphAudienceMembership for NobodyIsAMember {
+        async fn grant_for(
+            &self,
+            _caller: &meerkat::WorkOwnerKey,
+        ) -> Result<meerkat::WorkGraphAudienceGrant, meerkat::WorkGraphError> {
+            Ok(meerkat::WorkGraphAudienceGrant::outside_every_audience())
+        }
+    }
+
+    /// A store whose host opted it into named audiences.
+    async fn store_that_keeps_audiences()
+    -> Result<std::sync::Arc<dyn meerkat::WorkGraphStore>, String> {
+        let store = meerkat::MemoryWorkGraphStore::new();
+        meerkat::WorkGraphStore::opt_into_named_audiences(&store)
+            .await
+            .map_err(|error| format!("the host's opt-in: {error:?}"))?;
+        Ok(std::sync::Arc::new(store))
+    }
+
+    /// A WorkGraph value over `store` that states nothing of audiences.
+    fn in_the_rows_realm(
+        store: &std::sync::Arc<dyn meerkat::WorkGraphStore>,
+    ) -> meerkat::WorkGraphService {
+        meerkat::WorkGraphService::with_scope(
+            std::sync::Arc::clone(store),
+            "fact-stream-rows",
+            meerkat::WorkNamespace::default(),
+        )
+    }
+
+    /// A stream answers its caller as that caller only where all of this
+    /// holds: its mob has a WorkGraph value, a token identified the caller,
+    /// the value has its host's membership source, and the store is a
+    /// built-in one that keeps named audiences. Without any one of them
+    /// the stream reads the hub.
+    #[tokio::test]
+    async fn a_stream_reads_the_hub_unless_its_caller_can_be_answered_as_itself()
+    -> Result<(), String> {
+        let hub = WorkGraphFactHub::new();
+        let keeps = store_that_keeps_audiences().await?;
+        let keeps_none: std::sync::Arc<dyn meerkat::WorkGraphStore> =
+            std::sync::Arc::new(meerkat::MemoryWorkGraphStore::new());
+        let sourced = |store: &std::sync::Arc<dyn meerkat::WorkGraphStore>| {
+            in_the_rows_realm(store).with_audience_membership(std::sync::Arc::new(NobodyIsAMember))
+        };
+        let person = Some("alice@example.test");
+
+        assert!(
+            callers_own_facts(&hub, Some(&sourced(&keeps)), person)
+                .await
+                .is_some(),
+            "the row's premise: where every condition holds, the stream answers its caller as \
+             that caller"
+        );
+        for (why, service, principal) in [
+            ("the mob has no WorkGraph value", None, person),
+            (
+                "no token identified the caller",
+                Some(sourced(&keeps)),
+                None,
+            ),
+            (
+                "the caller's principal is blank",
+                Some(sourced(&keeps)),
+                Some("   "),
+            ),
+            (
+                "the value states nothing of audiences",
+                Some(in_the_rows_realm(&keeps)),
+                person,
+            ),
+            (
+                "the value holds a reach set by hand and no membership source",
+                Some(
+                    in_the_rows_realm(&keeps)
+                        .with_audience_grant(meerkat::WorkGraphAudienceGrant::host()),
+                ),
+                person,
+            ),
+            (
+                "the store keeps no named audiences",
+                Some(sourced(&keeps_none)),
+                person,
+            ),
+        ] {
+            assert!(
+                callers_own_facts(&hub, service.as_ref(), principal)
+                    .await
+                    .is_none(),
+                "{why}: the stream reads the hub"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_between_two_facts_stops_the_rest_of_a_callers_page() -> Result<(), String> {
+        let store = store_that_keeps_audiences().await?;
+        let service = in_the_rows_realm(&store).with_audience_membership(Arc::new(NobodyIsAMember));
+        let hub = WorkGraphFactHub::new();
+        let tail = crate::workgraph_events::spawn_workgraph_fact_tail(
+            service.clone(),
+            hub.clone(),
+            crate::workgraph_events::WorkGraphFactTailOptions::default(),
+        );
+        let own = callers_own_facts(&hub, Some(&service), Some("bob@example.test"))
+            .await
+            .ok_or_else(|| "expected the caller's own stream".to_string())?;
+        hub.wait_for_tail_ready().await;
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let stream = workgraph_facts_event_stream(
+            WorkGraphFactSource::CallersOwn(Box::new(own)),
+            serialize_workgraph_event,
+            None,
+            None,
+            None,
+            None,
+            Some(StreamShutdown::new(stopping)),
+        );
+        futures::pin_mut!(stream);
+        assert!(stream.next().await.is_some(), "initial sync");
+        for title in ["first", "second"] {
+            service
+                .create(meerkat::CreateWorkItemRequest {
+                    title: title.to_string(),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        assert!(stream.next().await.is_some(), "first fact");
+        stop.send(true).map_err(|error| error.to_string())?;
+        assert!(stream.next().await.is_none(), "no second fact during drain");
+        tail.abort();
+        Ok(())
+    }
+
+    /// A caller's own read moves the caller's place past the events the
+    /// caller is not given, as the tail's cursor moves past what it does
+    /// not send: the place is the ledger's newest sequence as it was read
+    /// before the page. A place that stayed behind such an event would have
+    /// the stream read that event again each time it is asked.
+    #[tokio::test(start_paused = true)]
+    async fn a_callers_own_read_moves_its_place_past_what_the_caller_is_not_given()
+    -> Result<(), String> {
+        let store = store_that_keeps_audiences().await?;
+        let finance = meerkat::WorkAudience::new("finance")
+            .map_err(|error| format!("an audience name: {error:?}"))?;
+        let host = in_the_rows_realm(&store).with_audience_grant(
+            meerkat::WorkGraphAudienceGrant::host().assigning([finance.clone()]),
+        );
+        let service = in_the_rows_realm(&store)
+            .with_audience_membership(std::sync::Arc::new(NobodyIsAMember));
+        let hub = WorkGraphFactHub::new();
+        let tail = crate::workgraph_events::spawn_workgraph_fact_tail(
+            service.clone(),
+            hub.clone(),
+            crate::workgraph_events::WorkGraphFactTailOptions::default(),
+        );
+        let Some(mut own) = callers_own_facts(&hub, Some(&service), Some("bob@example.test")).await
+        else {
+            return Err("the stream does not answer its caller as that caller".to_string());
+        };
+        hub.wait_for_tail_ready().await;
+
+        host.create_with_audience(
+            meerkat::CreateWorkItemRequest {
+                title: "confidential to finance".to_string(),
+                ..Default::default()
+            },
+            finance,
+        )
+        .await
+        .map_err(|error| format!("an item the caller is not given: {error:?}"))?;
+        let newest = crate::workgraph_events::latest_workgraph_fact_seq(&service)
+            .await
+            .map_err(|error| format!("the ledger's newest sequence: {error:?}"))?;
+        assert!(newest.is_some(), "the row's premise: the ledger moved");
+
+        let WorkGraphFactsNext::Read(handed) = own.next().await else {
+            return Err("the caller's read does not answer a page".to_string());
+        };
+        assert!(
+            handed.is_empty(),
+            "the caller is handed no fact of an item it is not given"
+        );
+        assert_eq!(
+            own.cursor, newest,
+            "the caller's place is past the event the caller is not given"
+        );
+        // The ledger has not moved beyond that place: the next read waits.
+        assert!(
+            tokio::time::timeout(
+                crate::workgraph_events::DEFAULT_FACT_POLL_INTERVAL * 10,
+                own.next()
+            )
+            .await
+            .is_err(),
+            "the stream read again though the ledger did not move beyond its caller's place"
+        );
+        tail.abort();
+        Ok(())
     }
 }
 
@@ -2351,19 +2561,228 @@ fn workgraph_module_sse_event(
     }
 }
 
-/// The WorkGraph fact stream of the hub `receiver` subscribes to.
-/// `other_mob` is the stream's mob when it is not the launch mob: the
-/// stream ends once its caller may no longer address it
+/// What a WorkGraph fact stream reads its facts from.
+enum WorkGraphFactSource {
+    /// The hub: every fact it holds, as it publishes them. It holds no
+    /// fact of an item that is confidential to a named audience.
+    Hub(broadcast::Receiver<crate::types::UnifiedEvent>),
+    /// The caller's own read of the ledger ([`callers_own_facts`]).
+    CallersOwn(Box<CallersOwnFacts>),
+}
+
+impl From<broadcast::Receiver<crate::types::UnifiedEvent>> for WorkGraphFactSource {
+    fn from(receiver: broadcast::Receiver<crate::types::UnifiedEvent>) -> Self {
+        Self::Hub(receiver)
+    }
+}
+
+/// What a fact stream's source produced.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "one value for each wake of a stream, moved once; a box would add an allocation \
+              to every event the hub publishes"
+)]
+enum WorkGraphFactsNext {
+    /// One event the hub published.
+    Published(crate::types::UnifiedEvent),
+    /// The facts of one page the caller read as itself, in the ledger's
+    /// order; none where the caller is given nothing of what was written.
+    Read(Vec<crate::workgraph_events::WorkGraphFactEnvelope>),
+    /// The stream fell behind its hub by this many events.
+    Lagged(u64),
+    /// The source is gone.
+    Closed,
+}
+
+impl WorkGraphFactSource {
+    /// The source's next item. Cancellation-safe: a hub's receiver keeps
+    /// the event it did not hand over, and a caller that reads its own
+    /// facts moves its place in the ledger only with the page it hands
+    /// over.
+    async fn next(&mut self) -> WorkGraphFactsNext {
+        match self {
+            Self::Hub(receiver) => match receiver.recv().await {
+                Ok(event) => WorkGraphFactsNext::Published(event),
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    WorkGraphFactsNext::Lagged(skipped)
+                }
+                Err(broadcast::error::RecvError::Closed) => WorkGraphFactsNext::Closed,
+            },
+            Self::CallersOwn(own) => own.next().await,
+        }
+    }
+}
+
+/// A stream's caller reading its own facts: the facts of the items the
+/// host's membership source gives the caller, and of the items that have no
+/// audience, as the caller's own pull of `meta/workgraph/facts` reads them.
+///
+/// The hub hands every subscriber what it holds and can judge nobody, so
+/// it holds no fact of an item with an audience. A caller that is in an
+/// audience is therefore handed nothing by the hub: it takes from the hub
+/// only the word that the ledger moved (a sequence number), and reads what
+/// it is given itself, bound as itself again for each read. What the
+/// host's source says of the caller when the ledger moves decides, and not
+/// what it said when the stream opened.
+struct CallersOwnFacts {
+    subscription: crate::workgraph_events::JudgedFactSubscription,
+    /// The WorkGraph value of the stream's mob, as the launch was handed it.
+    service: meerkat::WorkGraphService,
+    /// The caller's principal key: the key the Console's pull methods bind
+    /// the same caller under.
+    caller: meerkat::WorkOwnerKey,
+    /// The caller's own place in the ledger. It is never sent: the
+    /// sequences a caller sees are those of the facts it is sent.
+    cursor: Option<i64>,
+}
+
+impl CallersOwnFacts {
+    /// The facts of the caller's next page, once the ledger moved beyond
+    /// the caller's place. A read that fails hands over nothing, leaves the
+    /// place where it was and is made again after one poll interval. So
+    /// does a read made while the host's membership source cannot be read
+    /// for the caller: what the caller is given is not known then.
+    async fn next(&mut self) -> WorkGraphFactsNext {
+        let Some(newest_before) = self.subscription.moved_beyond(self.cursor).await else {
+            return WorkGraphFactsNext::Closed;
+        };
+        let page = match self.read_page().await {
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "a workgraph fact stream could not read its caller's facts; \
+                     retrying after the poll interval",
+                );
+                tokio::time::sleep(crate::workgraph_events::DEFAULT_FACT_POLL_INTERVAL).await;
+                return WorkGraphFactsNext::Read(Vec::new());
+            }
+        };
+        // The newest sequence was read before this page, so the place
+        // moves past what the caller is not given and past nothing else
+        // ([`crate::workgraph_events::cursor_after_poll`]).
+        self.cursor = crate::workgraph_events::cursor_after_poll(&page, Some(newest_before));
+        WorkGraphFactsNext::Read(page.facts)
+    }
+
+    async fn read_page(
+        &self,
+    ) -> Result<crate::workgraph_events::WorkGraphFactPage, CallersOwnReadFailed> {
+        let as_the_caller = self.service.for_caller(self.caller.clone()).await?;
+        // The host's membership source could not be read for the caller.
+        // The value bound to such a caller reads as a caller of no
+        // audience. A page read through it would hand the caller the facts
+        // of the items that have no audience and move the caller's place
+        // past every fact of an item the caller is in fact given: those
+        // would be passed over for good. The page is not read.
+        if as_the_caller.audience_membership_unreadable() {
+            return Err(CallersOwnReadFailed::MembershipUnreadable);
+        }
+        Ok(crate::workgraph_events::poll_workgraph_facts(
+            &as_the_caller,
+            self.cursor,
+            crate::workgraph_events::DEFAULT_FACT_POLL_LIMIT,
+        )
+        .await?)
+    }
+}
+
+/// Why a caller's own read of its facts handed over nothing.
+#[derive(Debug)]
+enum CallersOwnReadFailed {
+    /// The WorkGraph refused the read or could not make it.
+    WorkGraph(meerkat::WorkGraphError),
+    /// The host's membership source could not be read for the caller.
+    MembershipUnreadable,
+}
+
+impl From<meerkat::WorkGraphError> for CallersOwnReadFailed {
+    fn from(error: meerkat::WorkGraphError) -> Self {
+        Self::WorkGraph(error)
+    }
+}
+
+impl std::fmt::Display for CallersOwnReadFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WorkGraph(error) => write!(f, "{error}"),
+            Self::MembershipUnreadable => {
+                f.write_str("the caller's audience membership could not be read")
+            }
+        }
+    }
+}
+
+/// The caller's own read of the facts, where the stream answers its caller
+/// as that caller: a token identified the caller, the mob's WorkGraph value
+/// has its host's membership source, and the store is a built-in one that
+/// keeps named audiences or could not say whether it does. Every other
+/// stream reads the hub: a caller no token identified, a value with no
+/// membership source (a reach set on it by hand gives a bound caller
+/// nothing), a host's own store, a store that keeps no audiences, and a
+/// router a host built over a hub, which holds no WorkGraph value.
+///
+/// The caller's place in the ledger is taken here, before the stream sends
+/// its `initial_sync`: what is committed after it is read, and nothing
+/// before it. Where the place cannot be read, the stream reads the hub.
+async fn callers_own_facts(
+    hub: &WorkGraphFactHub,
+    service: Option<&meerkat::WorkGraphService>,
+    principal: Option<&str>,
+) -> Option<CallersOwnFacts> {
+    let service = service?;
+    let caller = crate::rpc::workgraph_methods::console_trusted_principal(principal)?;
+    if !service.audience_membership_installed() {
+        return None;
+    }
+    let store = service.store();
+    if !matches!(
+        store.kind(),
+        meerkat::WorkGraphStoreKind::Memory | meerkat::WorkGraphStoreKind::Sqlite
+    ) || matches!(
+        store.audience_keeping(),
+        meerkat::WorkGraphAudienceKeeping::NotKept
+    ) {
+        return None;
+    }
+    let cursor = match crate::workgraph_events::latest_workgraph_fact_seq(service).await {
+        Ok(cursor) => cursor,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "a workgraph fact stream could not take its caller's place in the ledger; \
+                 it reads the hub",
+            );
+            return None;
+        }
+    };
+    Some(CallersOwnFacts {
+        subscription: hub.subscribe_judged(),
+        service: service.clone(),
+        caller,
+        cursor,
+    })
+}
+
+/// The WorkGraph fact stream of `source`: the hub a receiver subscribes to,
+/// or the caller's own read. `other_mob` is the stream's mob when it is not
+/// the launch mob: the stream ends once its caller may no longer address it
 /// ([`stream_mob_still_addressed`]).
 fn workgraph_facts_event_stream(
-    mut receiver: broadcast::Receiver<crate::types::UnifiedEvent>,
+    source: impl Into<WorkGraphFactSource>,
     serializer: WorkGraphEventSerializer,
     mut live_view: Option<LiveAccessView>,
+    runtime: Option<MobRuntime>,
     other_mob: Option<meerkat_mob::MobId>,
     mut authentication: Option<StreamAuthentication>,
     mut shutdown: Option<StreamShutdown>,
 ) -> impl futures::Stream<Item = Result<Event, Infallible>> {
+    let mut source = source.into();
+    let mut page = Vec::new().into_iter();
     stream! {
+        let allowed = |view: &AccessView| {
+            workgraph_stream_allowed(view) && stream_mob_still_addressed(view, other_mob.as_ref())
+        };
         // Subscription is a state-machine transition, not a claim that this
         // lossy transport has synchronized anything. Failure to serialize
         // this mandatory transition closes the stream instead of inventing
@@ -2380,7 +2799,16 @@ fn workgraph_facts_event_stream(
             let (policy_changed, received) = match wake_or_policy_change(
                 live_view.as_mut(),
                 authentication.as_mut(),
-                until_stream_shutdown(shutdown.as_mut(), receiver.recv()),
+                // Take only one fact per wake. A page can outlive the policy,
+                // authentication or server that admitted its first fact.
+                until_stream_shutdown(shutdown.as_mut(), async {
+                    match page.next() {
+                        Some(fact) => WorkGraphFactsNext::Published(
+                            crate::workgraph_events::workgraph_fact_event(&fact),
+                        ),
+                        None => source.next().await,
+                    }
+                }),
             )
             .await
             {
@@ -2394,8 +2822,7 @@ fn workgraph_facts_event_stream(
             // and so does a mob the caller may no longer address.
             if let Some(live) = live_view.as_mut()
                 && (live.refresh() || policy_changed)
-                && !(workgraph_stream_allowed(live.view())
-                    && stream_mob_still_addressed(live.view(), other_mob.as_ref()))
+                && !allowed(live.view())
             {
                 return;
             }
@@ -2406,12 +2833,46 @@ fn workgraph_facts_event_stream(
                 continue;
             };
             match received {
-                Ok(event) => {
+                WorkGraphFactsNext::Read(facts) => page = facts.into_iter(),
+                WorkGraphFactsNext::Published(event) => {
+                    // Priming the roster and resolving sessions can both await
+                    // the mob. Keep this fact and judge it again if policy changes.
+                    if let (Some(live), Some(runtime), crate::types::UnifiedEvent::Module(module)) =
+                        (live_view.as_mut(), runtime.as_ref(), &event)
+                    {
+                        let visible = loop {
+                            let view = live.view().clone();
+                            let audience = crate::rpc::workgraph_methods::WorkgraphReadAudience {
+                                view: &view,
+                                namespace: "",
+                            };
+                            let decision = wake_or_policy_change(
+                                Some(live),
+                                authentication.as_mut(),
+                                until_stream_shutdown(
+                                    shutdown.as_mut(),
+                                    audience.reads_fact(runtime, other_mob.as_ref(), module),
+                                ),
+                            ).await;
+                            match decision {
+                                StreamWake::AuthenticationLapsed | StreamWake::Item(None | Some(Err(_))) => return,
+                                StreamWake::Item(Some(Ok(visible))) if !live.refresh() => break visible,
+                                _ if !allowed(live.view()) => return,
+                                _ => continue,
+                            }
+                        };
+                        if !still_authenticated(authentication.as_mut()) {
+                            return;
+                        }
+                        if !visible {
+                            continue;
+                        }
+                    }
                     if let Some(event) = workgraph_module_sse_event(&event, serializer) {
                         yield Ok(event);
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                WorkGraphFactsNext::Lagged(skipped) => {
                     let resync = workgraph_resync_required_event("lagged", Some(skipped));
                     let Some(event) = workgraph_module_sse_event(&resync, serializer) else {
                         tracing::error!(
@@ -2421,7 +2882,7 @@ fn workgraph_facts_event_stream(
                     };
                     yield Ok(event);
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
+                WorkGraphFactsNext::Closed => break,
             }
         }
     }
@@ -2450,10 +2911,12 @@ async fn workgraph_facts_sse_handler(
     // request names. The runtime's router reads the hub of the mob the
     // request names; `owner` is the stream's lease on a mob other than the
     // launch mob, kept until the stream ends.
-    let (hub, owner, other_mob, caller) = match state.source {
+    let (hub, service, runtime, owner, other_mob, caller) = match state.source {
         WorkGraphFactsSource::Own(hub) => {
             let caller = refuse_stream_of_another_mob(&uri, resolver, None, caller).await?;
-            (Some(hub), None, None, caller)
+            // A router a host built over a hub holds no WorkGraph value:
+            // its callers read the hub.
+            (Some(hub), None, None, None, None, caller)
         }
         WorkGraphFactsSource::Resolved => {
             let resolver = resolver.ok_or_else(stream_route_without_resolver)?;
@@ -2461,6 +2924,10 @@ async fn workgraph_facts_sse_handler(
             let other_mob = mob.other_mob().cloned();
             (
                 mob.resolved.workgraph_fact_hub(),
+                mob.resolved.workgraph_service(),
+                // Priming the roster must not keep the launch mob alive.
+                // Only a stream of another mob takes the explicit lease.
+                Some(mob.mob_runtime().observer()),
                 mob.take_owner(),
                 other_mob,
                 caller,
@@ -2468,19 +2935,16 @@ async fn workgraph_facts_sse_handler(
         }
     };
     let SseCaller {
-        access_view,
+        audience,
+        principal,
         authentication,
         ..
     } = caller;
-    // The stream decides under the policy committed before each fact, not
-    // the one the request read; the gate below reads the same view.
-    let live_view = access_view.map(LiveAccessView::new);
-    // The mob's address by the live view, ahead of the stream's own grant.
-    stream_mob_addressed_at_its_opening(live_view.as_ref(), other_mob.as_ref())?;
-    if live_view
-        .as_ref()
-        .is_some_and(|live| !workgraph_stream_allowed(live.view()))
-    {
+    // The Console uses the caller's agent audience even without enforced
+    // access: a reference can name a member private to another person.
+    let live_view = LiveAccessView::new(audience);
+    stream_mob_addressed_at_its_opening(Some(&live_view), other_mob.as_ref())?;
+    if !workgraph_stream_allowed(live_view.view()) {
         return Err(sse_access_denied(ACTION_WORKGRAPH_VIEW));
     }
     // A mob that has no WorkGraph view has no facts to stream: a caller
@@ -2492,11 +2956,17 @@ async fn workgraph_facts_sse_handler(
         ));
     };
 
-    let receiver = hub.subscribe();
+    // A caller the stream answers as itself reads its own facts
+    // ([`callers_own_facts`]); every other caller reads the hub.
+    let source = match callers_own_facts(&hub, service.as_ref(), principal.as_deref()).await {
+        Some(own) => WorkGraphFactSource::CallersOwn(Box::new(own)),
+        None => WorkGraphFactSource::Hub(hub.subscribe()),
+    };
     let facts = workgraph_facts_event_stream(
-        receiver,
+        source,
         serialize_workgraph_event,
-        live_view,
+        Some(live_view),
+        runtime,
         other_mob,
         authentication,
         shutdown.map(|axum::Extension(shutdown)| shutdown),
@@ -2680,6 +3150,7 @@ pub(crate) fn sse_access_context(
         return Ok(SseCaller {
             access_view: access.map(|_| audience.clone()),
             audience,
+            principal: None,
             authentication: None,
         });
     };
@@ -2728,6 +3199,7 @@ pub(crate) fn sse_access_context(
     Ok(SseCaller {
         access_view: access.map(|_| audience.clone()),
         audience,
+        principal: caller.as_ref().map(|caller| caller.auth.email.clone()),
         authentication: caller.map(|caller| StreamAuthentication::new(caller.verification)),
     })
 }
@@ -2757,6 +3229,11 @@ pub(crate) struct SseCaller {
     /// Every per-agent decision of a stream reads it: it hides the agents
     /// private to another person, enforced access or not.
     pub(crate) audience: AccessView,
+    /// The principal a token identified the caller as: the principal the
+    /// Console authenticates for the same token. `None` for a caller no
+    /// token identified. A stream that answers its caller as that caller
+    /// binds it by this, and by nothing a request carries.
+    pub(crate) principal: Option<String>,
     /// The caller's authentication when a token identified the caller: a
     /// stream ends once the verifier no longer accepts that token.
     pub(crate) authentication: Option<StreamAuthentication>,
@@ -2771,6 +3248,7 @@ impl crate::rpc::mob_addressing::DoorCaller for SseCaller {
         Self {
             access_view: self.access_view.map(|view| view.in_mob(mob_id)),
             audience: self.audience.in_mob(mob_id),
+            principal: self.principal,
             authentication: self.authentication,
         }
     }

@@ -1346,6 +1346,9 @@ impl From<WireProviderTag> for meerkat_core::lifecycle::run_primitive::ProviderT
                 google_search: google_search.map(|v| OpaqueProviderBody::from_value(&v)),
                 candidate_count,
                 cached_content_name,
+                // Request-local and never on a wire: a tag read from a wire
+                // form never carries it.
+                resolved_thinking_level: None,
             }),
             WireProviderTag::Unknown { bag } => Self::Unknown { bag },
         }

@@ -12,6 +12,15 @@ if TYPE_CHECKING:
 # is past the current ledger frontier.
 MOB_EVENTS_STALE_CURSOR_CODE: int = -32010
 CAPABILITY_UNAVAILABLE_CODE: int = -32004
+# `meta/query_events` refuses a cursor its event log cannot serve, instead of
+# answering it short. ``data.kind`` says which way: rows the query could have
+# selected were dropped after its ``after_seq``, or (with
+# ``require_complete`` and no cursor) before the first row kept
+# (``event_log_history_trimmed``); or ``after_seq`` is past the newest row,
+# so the cursor is not of this log (``event_log_cursor_ahead``).
+EVENT_LOG_CURSOR_REFUSED_CODE: int = -32063
+EVENT_LOG_HISTORY_TRIMMED_KIND: str = "event_log_history_trimmed"
+EVENT_LOG_CURSOR_AHEAD_KIND: str = "event_log_cursor_ahead"
 # A send named the registered row its input was authored from
 # (``expected_spec_digest``) and the identity's registered row is no longer
 # that row. Checked before delivery: nothing was submitted.
@@ -92,6 +101,42 @@ TOOL_GRANT_REQUEST_REFUSAL_KINDS: frozenset[str] = frozenset(
         "invalid_page_limit",
     }
 )
+# ``meta/gating/decide`` refused a request for an open question set or alert
+# that is at fault in one field (JSON-RPC invalid params, ``-32602``);
+# nothing was decided or recorded, and the same ``pending_id`` takes the
+# corrected request. The error data is
+# ``{"kind": DECISION_FIELD_INVALID_KIND, "field": {"name", ...}, "reason"}``.
+DECISION_FIELD_INVALID_KIND: str = "decision_field_invalid"
+# The fields such a refusal names, a closed vocabulary: a new field is a
+# breaking change. ``answer`` is one entry of ``answers`` and carries the
+# ``question_id`` it answers.
+DECISION_FIELD_NAMES: frozenset[str] = frozenset(
+    {
+        "decision",
+        "presented_digest",
+        "answers",
+        "answer",
+        "approver_id",
+        "reason",
+    }
+)
+# The rules a named field breaks, a closed vocabulary: a new rule is a
+# breaking change.
+DECISION_FIELD_REASONS: frozenset[str] = frozenset(
+    {
+        "required",
+        "malformed",
+        "not_accepted",
+        "no_answers",
+        "unknown_question",
+        "repeated_question",
+        "unanswered_given",
+        "unknown_choice",
+        "free_text_not_allowed",
+        "empty_free_text",
+        "free_text_too_long",
+    }
+)
 # ``meta/realm_mcp/*`` refused a request (JSON-RPC invalid params,
 # ``-32602``); nothing was written. The error data is
 # ``{"kind": REALM_MCP_REFUSED_KIND, "realm_mcp_refusal": {"kind", ...}}``.
@@ -116,6 +161,9 @@ REALM_MCP_REFUSAL_KINDS: frozenset[str] = frozenset(
 REALM_MCP_UNAVAILABLE_KIND: str = "realm_mcp_unavailable"
 # A realm MCP write began and its result is not known (``-32603``).
 REALM_MCP_OUTCOME_UNKNOWN_KIND: str = "realm_mcp_outcome_unknown"
+# A command for a member host was sent and what the host did with it is not
+# known; the mob's actor has stopped (``-32602``).
+MOB_HOST_OUTCOME_UNCERTAIN_KIND: str = "mob_host_command_outcome_uncertain"
 # The refusal kinds, a closed vocabulary: a new kind is a breaking change.
 FLOW_ROLE_TARGET_REFUSAL_KINDS: frozenset[str] = frozenset(
     {
@@ -621,6 +669,114 @@ class MobEventsStaleError(RpcError):
         )
 
 
+class EventLogCursorRefusedError(RpcError):
+    """Raised by ``query_events`` when the event log refuses the query's
+    cursor instead of answering it short (``-32063``).
+
+    One of its two subclasses is raised:
+    :class:`EventLogHistoryTrimmedError` when rows are missing, and
+    :class:`EventLogCursorAheadError` when the cursor is not of this log.
+    Catch this class to handle both the same way: pass
+    ``resume_after_seq`` as the next query's ``after_seq``.
+
+    ``after_seq`` is the query's cursor (0 for a query that had none),
+    ``earliest_retained_seq`` and ``latest_seq`` are the oldest and the
+    newest row the log holds (0 when it holds none), and
+    ``resume_after_seq`` is the cursor the gateway names to read on with:
+    one below the oldest row the log holds, so the next query starts at
+    that row, or ``None`` when the log holds no row, which means: send no
+    ``after_seq``. A query with it is not refused again unless further rows
+    were dropped meanwhile.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        after_seq: int,
+        earliest_retained_seq: int,
+        latest_seq: int,
+        request_id: str = "",
+        method: str = "",
+        data: Any | None = None,
+    ):
+        super().__init__(
+            EVENT_LOG_CURSOR_REFUSED_CODE,
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+        self.after_seq = after_seq
+        self.earliest_retained_seq = earliest_retained_seq
+        self.latest_seq = latest_seq
+        # What the gateway names in ``data.resume_after_seq``; without the
+        # key, what it would name.
+        self.resume_after_seq: int | None = (
+            earliest_retained_seq - 1 if earliest_retained_seq > 0 else None
+        )
+
+    @classmethod
+    def from_rpc_error(cls, err: RpcError) -> EventLogCursorRefusedError | None:
+        """Reify a ``-32063`` :class:`RpcError` into the typed form its
+        ``data.kind`` names. A kind this SDK does not list returns ``None``:
+        the error stays the plain :class:`RpcError`.
+        """
+        payload = err.data if isinstance(err.data, dict) else {}
+        kinds: dict[Any, type[EventLogCursorRefusedError]] = {
+            EVENT_LOG_HISTORY_TRIMMED_KIND: EventLogHistoryTrimmedError,
+            EVENT_LOG_CURSOR_AHEAD_KIND: EventLogCursorAheadError,
+        }
+        typed = kinds.get(payload.get("kind"))
+        if typed is None:
+            return None
+
+        def is_seq(value: Any) -> bool:
+            return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+        def seq(key: str) -> int:
+            value = payload.get(key, 0)
+            return value if is_seq(value) else 0
+
+        refused = typed(
+            str(err),
+            after_seq=seq("after_seq"),
+            earliest_retained_seq=seq("earliest_retained_seq"),
+            latest_seq=seq("latest_seq"),
+            request_id=err.request_id,
+            method=err.method,
+            data=err.data,
+        )
+        if "resume_after_seq" in payload:
+            named = payload["resume_after_seq"]
+            if named is None or is_seq(named):
+                refused.resume_after_seq = named
+        return refused
+
+
+class EventLogHistoryTrimmedError(EventLogCursorRefusedError):
+    """Rows the query could have selected are no longer kept.
+
+    The event log keeps its newest rows within its limits. A reader whose
+    ``after_seq`` lies before a dropped row of its selection has lost rows,
+    and is told so here. So is a query sent with ``require_complete=True``
+    and no cursor when rows of its selection were dropped (``after_seq`` is
+    then 0). ``resume_after_seq`` is one below the oldest row kept: a query
+    with it reads on from that row.
+    """
+
+
+class EventLogCursorAheadError(EventLogCursorRefusedError):
+    """The query's ``after_seq`` is past the newest row of the event log.
+
+    The cursor is not of this log: it was kept from a gateway process that
+    has since stopped, for one, and the rows that process logged after it
+    are gone. ``resume_after_seq`` reads every row this log holds: one
+    below its oldest row, or ``None`` (send no ``after_seq``) while it
+    holds no row.
+    """
+
+
 class CapabilityUnavailableError(RpcError):
     """Raised when a requested capability is not available on the runtime."""
 
@@ -1064,6 +1220,90 @@ class ToolGrantRequestRefusedError(RpcError):
         self.refusal: dict[str, Any] = dict(refusal) if isinstance(refusal, dict) else {}
         kind = self.refusal.get("kind")
         self.refusal_kind: str | None = kind if isinstance(kind, str) else None
+
+
+class DecisionFieldInvalidError(RpcError):
+    """Raised when ``meta/gating/decide`` refused a request for an open
+    question set or alert that is at fault in one field.
+
+    Nothing was decided or recorded: the decision is as it was held, and the
+    same ``pending_id`` takes the corrected request.
+
+    The gateway answers invalid params (``-32602``) with data ``kind``
+    ``"decision_field_invalid"``, the field (``field``, an object tagged by
+    ``name``) and the rule the field breaks (``reason``). ``field`` is the
+    name of the field at fault, one of :data:`DECISION_FIELD_NAMES`; for
+    ``answer``, one entry of ``answers``, ``question_id`` is the question
+    that entry answers, and it is ``None`` for every other field. ``reason``
+    is the rule, one of :data:`DECISION_FIELD_REASONS`.
+
+    Both vocabularies are closed, and this error is raised only for a field
+    and a rule of them. An answer that names a field or a rule this SDK does
+    not list, as a later gateway may, stays a plain :class:`RpcError` with
+    the gateway's ``data`` kept, as does any other ``-32602`` answer.
+
+    A decision that is no longer open, and a caller who may not decide, are
+    refused in their own ways and name no field: this error says the decision
+    was open when the gateway read the request.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        field: str,
+        reason: str,
+        question_id: str | None = None,
+        request_id: str = "",
+        method: str = "",
+        data: Any | None = None,
+    ):
+        super().__init__(
+            -32602,
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+        self.field: str = field
+        self.question_id: str | None = question_id
+        self.reason: str = reason
+
+    @classmethod
+    def from_rpc_error(cls, err: RpcError) -> DecisionFieldInvalidError | None:
+        """The typed form of ``err``; ``None`` unless it is an invalid params
+        answer (``-32602``) whose data is of kind ``decision_field_invalid``
+        and names a field and a rule of this SDK's vocabularies (an
+        ``answer`` with the question it answers)."""
+        data = err.data
+        if err.code != -32602 or not isinstance(data, dict):
+            return None
+        if data.get("kind") != DECISION_FIELD_INVALID_KIND:
+            return None
+        named = data.get("field")
+        reason = data.get("reason")
+        if not isinstance(named, dict):
+            return None
+        name = named.get("name")
+        if not isinstance(name, str) or name not in DECISION_FIELD_NAMES:
+            return None
+        if not isinstance(reason, str) or reason not in DECISION_FIELD_REASONS:
+            return None
+        question_id: str | None = None
+        if name == "answer":
+            answered = named.get("question_id")
+            if not isinstance(answered, str):
+                return None
+            question_id = answered
+        return cls(
+            str(err),
+            field=name,
+            reason=reason,
+            question_id=question_id,
+            request_id=err.request_id,
+            method=err.method,
+            data=data,
+        )
 
 
 # The members of a refusal that are not the kind's own details.
@@ -1680,6 +1920,48 @@ class RealmMcpOutcomeUnknownError(RpcError):
             method=method,
             data=data,
         )
+
+
+class MobHostOutcomeUncertainError(RpcError):
+    """Raised when a bind or a revoke of a member host was sent and what the
+    host did with it is not known.
+
+    The host took the request and no answer the mob can settle on came back:
+    none within the wait, or one that does not settle it. It is not a
+    refusal: the host may have carried the command out. Meerkat does not
+    guess, so the mob's actor has stopped and the mob takes no further
+    change until the gateway is started again. ``-32602`` with data ``kind``
+    ``"mob_host_command_outcome_uncertain"``; both must match, and any other
+    ``-32602`` answer stays a plain :class:`RpcError`.
+
+    ``command`` is the command whose outcome is not known (``"bind_host"``,
+    ``"revoke_host"`` or ``"rebind_host"``; a word this SDK does not know is
+    kept as it came) and ``host_id`` the host it was for, each ``None`` when
+    the gateway sent none. ``actor_stopped`` is true when the gateway said
+    that the mob's actor stopped.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        request_id: str = "",
+        method: str = "",
+        data: Any | None = None,
+    ):
+        super().__init__(
+            -32602,
+            message,
+            request_id=request_id,
+            method=method,
+            data=data,
+        )
+        payload = data if isinstance(data, dict) else {}
+        command = payload.get("command")
+        self.command: str | None = command if isinstance(command, str) else None
+        host_id = payload.get("host_id")
+        self.host_id: str | None = host_id if isinstance(host_id, str) else None
+        self.actor_stopped: bool = payload.get("actor_stopped") is True
 
 
 class FlowRunIdempotencyConflictError(RpcError):

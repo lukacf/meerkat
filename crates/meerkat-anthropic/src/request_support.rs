@@ -110,6 +110,9 @@ mod tests {
 
     #[test]
     fn mid_conversation_system_messages_use_catalog_rows() {
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            assert!(supports_mid_conversation_system_messages(model), "{model}");
+        }
         assert!(supports_mid_conversation_system_messages(
             "claude-fable-5-2"
         ));
@@ -424,15 +427,23 @@ mod sonnet_5_5_request_shaping {
         assert!(message.contains("top_k"), "{message}");
     }
 
-    /// Claude Fable 5.2 follows its catalog row: thinking omitted names the
-    /// always-on adaptive default beside the binding control, a generic
-    /// temperature is omitted, each of the five effort levels lowers to
-    /// `output_config.effort`, and a thinking budget, `enabled`, `disabled`,
-    /// `between_tools` and `top_k` are refused locally.
     #[test]
     fn fable_5_2_request_shaping_follows_its_catalog_row() {
-        let model = "claude-fable-5-2";
+        assert_always_adaptive_request("claude-fable-5-2");
+    }
+
+    /// Both 5.6 models require adaptive thinking. In particular, Sonnet
+    /// 5.5's `between_tools` setting must fail before a 5.6 request is sent.
+    #[test]
+    fn opus_and_sonnet_5_6_require_adaptive_thinking() {
+        for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+            assert_always_adaptive_request(model);
+        }
+    }
+
+    fn assert_always_adaptive_request(model: &str) {
         let default = body(model, Some(0.7), None).unwrap();
+        assert_eq!(default["model"], model);
         assert_clean(&default);
         assert_eq!(
             default["thinking"],

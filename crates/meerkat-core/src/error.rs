@@ -793,6 +793,12 @@ pub enum AgentError {
     /// machine-owned terminal class (Phase 1.5-rev), distinct from
     /// [`AgentError::InternalError`] which is for genuinely
     /// unexpected failures.
+    ///
+    /// The agent loop reports that case another way: a turn whose provider
+    /// request fails on a refused credential while the lease requires a new
+    /// sign-in ends as a terminal LLM failure, and its turn error carries
+    /// the reason [`crate::event::AgentErrorReason::AuthReauthRequired`]
+    /// for the session's own binding (`<realm>/<binding>`).
     #[error("Connection `{binding_key}` requires re-authentication: {message}")]
     AuthReauthRequired {
         binding_key: String,

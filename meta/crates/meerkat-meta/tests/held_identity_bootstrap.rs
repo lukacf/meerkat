@@ -1742,3 +1742,62 @@ async fn an_external_publication_before_a_late_ok_is_kept_and_not_replayed() {
     );
     assert!(runtime.mob_handle().list_members().await.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_invocation_releases_the_held_pass_and_its_members_for_retry() {
+    use meerkat_meta::identity_first::{
+        HeldBootstrapRefusal, HeldBootstrapStart, HeldCompletionOutcome, IdentityRuntimeError,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let identity = AgentIdentity::parse("held-interrupted").unwrap();
+    let roster = vec![member(&identity)];
+    let mut runtime = installed_runtime(
+        &dir,
+        &mob_id("held-interrupted"),
+        &roster,
+        Arc::new(SelectingHook::default()),
+    )
+    .await;
+
+    let start = runtime.bootstrap_installed_identity_first_context_held_until(
+        &roster,
+        tokio::time::Instant::now() + Duration::from_mins(2),
+        Box::new(|_, _| {
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                panic!("test host interrupted")
+            })
+        }),
+    );
+    let HeldBootstrapStart::Unsettled(pending) =
+        tokio::time::timeout(Duration::from_mins(1), start)
+            .await
+            .expect("an unwind aborts promptly, before the deadline")
+            .expect("held setup was installed")
+    else {
+        panic!("an interrupted callback cannot publish the roster");
+    };
+    let result = tokio::time::timeout(Duration::from_mins(1), pending.settled())
+        .await
+        .expect("the tracked pass joins the aborted members");
+    assert!(matches!(
+        result,
+        Err(IdentityRuntimeError::HeldBootstrapAborted {
+            refusal: HeldBootstrapRefusal::HostInterrupted,
+            completion: HeldCompletionOutcome::Interrupted,
+        })
+    ));
+    assert!(runtime.mob_handle().list_members().await.is_empty());
+    assert!(!core_binds_live(&runtime, &identity).await);
+
+    runtime
+        .bootstrap_installed_identity_first_context_held(
+            &roster,
+            tokio::time::Instant::now() + Duration::from_mins(1),
+            Box::new(|_, _| Box::pin(async { Ok(()) })),
+        )
+        .await
+        .expect("the aborted pass released the slot on the same runtime");
+    assert!(core_binds_live(&runtime, &identity).await);
+    let _ = runtime.shutdown().await;
+}

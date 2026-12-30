@@ -212,6 +212,13 @@ impl BlockAssembler {
     /// # Errors
     /// - `UnknownToolFinalize` if no buffer exists for this ID (protocol error)
     /// - `InvalidArgsJson` if the buffered JSON is malformed
+    ///
+    /// The text is carried as it was buffered. Arguments in which an object
+    /// uses a key the JSON layer reserves for itself are refused by the
+    /// agent loop where the block enters the session
+    /// (`meerkat_core::ToolArgumentsRefusal`). Text in which the first key
+    /// of an object is the layer's own token is `InvalidArgsJson` here: the
+    /// layer refuses to carry it.
     pub fn finalize_tool_args(&self, id: &str) -> Result<Box<RawValue>, StreamAssemblyError> {
         let buf = self
             .tool_buffers
@@ -657,6 +664,46 @@ mod tests {
         assert!(matches!(
             result,
             Err(StreamAssemblyError::InvalidArgsJson { id, .. }) if id == "tc_bad"
+        ));
+    }
+
+    /// Where finalized arguments go: the text is carried as buffered, with a
+    /// key the JSON layer reserves for itself in it, and the agent loop's
+    /// check refuses that text. Text in which the layer's own token is the
+    /// first key of an object is not carried at all.
+    #[test]
+    fn finalized_arguments_carry_a_reserved_key_to_the_loops_check_or_are_invalid() {
+        let mut assembler = BlockAssembler::new();
+
+        assembler
+            .on_tool_call_start("tc_reserved".to_string())
+            .unwrap();
+        assembler
+            .on_tool_call_delta(
+                "tc_reserved",
+                Some("probe"),
+                r#"{"path":"notes.txt","$serde_json::private::RawValue":"{}"}"#,
+            )
+            .unwrap();
+        let args = assembler.finalize_tool_args("tc_reserved").unwrap();
+        assert_eq!(
+            meerkat_core::ToolArgumentsRefusal::of_raw_json(&args),
+            Some(meerkat_core::ToolArgumentsRefusal::ReservedKey)
+        );
+
+        assembler
+            .on_tool_call_start("tc_token".to_string())
+            .unwrap();
+        assembler
+            .on_tool_call_delta(
+                "tc_token",
+                Some("probe"),
+                r#"{"$serde_json::private::RawValue":"{}"}"#,
+            )
+            .unwrap();
+        assert!(matches!(
+            assembler.finalize_tool_args("tc_token"),
+            Err(StreamAssemblyError::InvalidArgsJson { id, .. }) if id == "tc_token"
         ));
     }
 

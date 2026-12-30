@@ -1,4 +1,5 @@
 import * as React from "react";
+import { usePendingPages, useReceiptFocus } from "./pending-pages";
 import {
   ALERT_REFUSAL_WORDS,
   alertEntries,
@@ -9,6 +10,8 @@ import type {
   AlertDecisionState,
   AlertNoticeKind,
   AlertSnapshot,
+  AlertEntry,
+  ClosedAlert,
 } from "../../../console-core/src/pending-alerts";
 import {
   AgentAvatar,
@@ -20,6 +23,7 @@ import {
   agentDisplayName,
   agentOpenable,
   formatAbsoluteTime,
+  formatClockTime,
   formatDuration,
   useAgentDirectory,
   useConsoleNavigation,
@@ -182,8 +186,11 @@ export function AlertCard({ alert, resourceStatus, readFailed = false, decision,
   const open = state !== "acknowledged";
   // A person acknowledges while the alert waits, after an uncertain send,
   // and after a refusal the alert outlives, unless the cards are read-only
-  // or the alert is not shown whole.
-  const actionable = open && !readOnly && !partial && (state === "pending" || state === "failed" || state === "refused");
+  // or the alert is not shown whole. And only on a list that was read:
+  // nothing is sent on a list that is out of date, so a card that says "Not
+  // confirmed" on such a list (the read after the lost answer failed too)
+  // offers no button that would do nothing.
+  const actionable = open && !readOnly && !partial && resourceStatus === "ready" && (state === "pending" || state === "failed" || state === "refused");
   const title = `Alert from ${agentName}`;
   const waiting = open && alert.createdAtMs !== undefined ? formatDuration(Math.max(0, now - alert.createdAtMs)) : "";
   const openChat = navigation?.openAgent && agentOpenable(identity, directory) ? () => navigation.openAgent?.(identity, "chat") : null;
@@ -209,7 +216,7 @@ export function AlertCard({ alert, resourceStatus, readFailed = false, decision,
     if (card && place !== undefined && tell && typeof document !== "undefined" && card.contains(document.activeElement)) tell(place);
   }, []);
   return (
-    <article ref={cardRef} className="cc-approval cc-question-set cc-alert" data-state={state} data-testid={`alert:${alert.pendingId}`}>
+    <article ref={cardRef} data-inbox-card={alert.pendingId} className="cc-approval cc-question-set cc-alert" data-state={state} data-testid={`alert:${alert.pendingId}`}>
       <header className="cc-approval__header">
         <div className="cc-approval__heading">
           <strong className="cc-approval__title">{title}</strong>
@@ -286,15 +293,27 @@ export function AlertCard({ alert, resourceStatus, readFailed = false, decision,
   );
 }
 
+const alertOf = (entry: AlertEntry) => entry.alert;
+const describeAlert = (alert: Alert) => alert.text;
+
 /** The cards of a snapshot, for the inbox (every agent) or one agent. A
  * gateway without alerts, a denied read and a read that has not answered
  * yet show nothing. A card whose alert the gateway no longer lists is gone,
  * and where this list showed it one neutral line stays for a while: the
  * newest, when several cards left. */
-export function AlertList({ view, identity, readOnly = false, className, testId, onContent }: {
+export function AlertList(props: AlertListProps): React.JSX.Element | null {
+  // A different viewer or agent starts with a fresh list, including
+  // its visited cards, search and any unsubmitted input.
+  const scope = JSON.stringify([props.view?.snapshot.scopeKey, props.identity]);
+  return <ScopedAlertList key={scope} {...props} />;
+}
+
+type AlertListProps = {
   view?: AlertsView;
   /** Only the alerts this agent raised. */
   identity?: string;
+  /** Chat places confirmed acknowledgements among the messages. */
+  open?: boolean;
   /** The host's own read-only mode, on top of the snapshot's. */
   readOnly?: boolean;
   className?: string;
@@ -303,20 +322,17 @@ export function AlertList({ view, identity, readOnly = false, className, testId,
    *  failed first read), whenever that changes: a host lays out what is
    *  beside the list by what the list shows, not by what the snapshot holds. */
   onContent?(shows: boolean): void;
-}): React.JSX.Element | null {
-  // The places of the cards this list has shown: numbers the console
-  // counts, so the list can tell which lines are for cards it showed
-  // without keeping anything of an alert.
-  const shown = React.useRef(new Set<number>());
-  const entries = view ? alertEntries(view.snapshot, identity) : [];
-  const notices = view?.snapshot.notices;
-  React.useEffect(() => {
-    const places = new Set<number>();
-    for (const entry of entries) if (entry.slot !== undefined) places.add(entry.slot);
-    for (const line of notices ?? []) if (shown.current.has(line.slot)) places.add(line.slot);
-    shown.current = places;
+};
+
+function ScopedAlertList({ view, identity, open = false, readOnly = false, className, testId, onContent }: AlertListProps): React.JSX.Element | null {
+  const snapshot = view?.snapshot;
+  const entries = React.useMemo(() => snapshot
+    ? alertEntries(snapshot, identity).filter(entry => !open || !entry.closed)
+    : [], [snapshot, identity, open]);
+  const page = usePendingPages(entries, snapshot?.notices, alertOf, describeAlert, {
+    size: 6, label: "alerts", testId: "alert-search",
   });
-  const notice = view?.snapshot.notices.find((line) => shown.current.has(line.slot));
+  const notice = view?.snapshot.notices.find((line) => page.shown.current.has(line.slot));
   // The first read failed: nothing was ever listed. The inbox's list says so
   // once, with a way to try again.
   const unread = view !== undefined && identity === undefined && view.snapshot.status === "unavailable" && view.snapshot.error !== undefined;
@@ -333,7 +349,7 @@ export function AlertList({ view, identity, readOnly = false, className, testId,
   // shows, or to the list itself where the host gave it an element; never
   // to the page.
   const lineRef = React.useRef<HTMLDivElement | null>(null);
-  const listRef = React.useRef<HTMLDivElement | null>(null);
+  const listRef = page.section;
   const leftFocused = React.useRef(false);
   React.useEffect(() => {
     const left = leftFocused.current;
@@ -341,9 +357,8 @@ export function AlertList({ view, identity, readOnly = false, className, testId,
     const active = typeof document === "undefined" ? null : document.activeElement;
     if (left && (active === null || active === document.body)) (lineRef.current ?? listRef.current)?.focus();
   });
-  if (!view || !shows) return null;
-  const { snapshot } = view;
-  const cards = entries.map((entry) => (
+  if (!view || !snapshot || !shows) return null;
+  const cards = page.visible.map((entry) => (
     <AlertCard
       key={entry.alert.pendingId}
       alert={entry.alert}
@@ -371,19 +386,41 @@ export function AlertList({ view, identity, readOnly = false, className, testId,
       The alerts agents raised could not be loaded. The Console keeps trying; you can also try now.
     </Notice>
   ) : null;
-  return className || testId ? <div ref={listRef} tabIndex={-1} className={className} data-testid={testId}>{failed}{line}{cards}</div> : <>{failed}{line}{cards}</>;
+  return (
+    <div {...page.container} tabIndex={-1} data-testid={testId} data-search-scope={identity ? "" : undefined} role="region" aria-label="Alerts"
+      className={[(className || "cc-pending-pages"), page.filters && "record-pages"].filter(Boolean).join(" ")}>
+      {failed}{line}
+      {page.filters}
+      {page.visible.length === 0 && entries.length > 0 ? (
+        <p className="cc-question-set__hint">No alerts match this search.</p>
+      ) : cards}
+    </div>
+  );
 }
 
-/** The alerts the conversation's agent raised, from the provider: placed
- * where the conversation shows its agent's question sets, above them, with
- * the card the inbox shows. The open ones come first, then the ones this
- * console acknowledged, which stay as their own cards: an alert has no
- * answers to keep, so it leaves no receipt among the turns. */
+/** Only open alerts belong with the outstanding questions below the chat. */
 export function ConversationAlerts({ identity }: {
   /** Canonical host-authorized target, never a label or actor ID. */
   identity?: string;
 }): React.JSX.Element | null {
   const view = useAlertsView();
   if (!view || !identity) return null;
-  return <AlertList view={view} identity={identity} />;
+  return <AlertList view={view} identity={identity} open />;
+}
+
+/** Read-only chat entry for a confirmed acknowledgement. */
+export function AlertReceipt({ alert, closedAtMs, decidedAtMs }: ClosedAlert & { decidedAtMs?: number }) {
+  const agent = agentDisplayName(alert.origin.identity, useAgentDirectory()) || "an agent";
+  const line = useReceiptFocus(closedAtMs);
+  const time = decidedAtMs ?? closedAtMs;
+  return (
+    <details className="cc-question-set__receipt" data-outcome="acknowledged" data-testid={`alert-receipt:${alert.pendingId}`}>
+      <summary ref={line} className="cc-question-set__receipt-line" title={formatAbsoluteTime(time)}>
+        <span className="cc-question-set__receipt-state">Acknowledged</span>
+        <span className="cc-question-set__receipt-title">Alert from {agent}</span>
+        <time dateTime={new Date(time).toISOString()} aria-label={formatAbsoluteTime(time)}>{formatClockTime(time)}</time>
+      </summary>
+      <p className="cc-alert__text">{alert.text}</p>
+    </details>
+  );
 }

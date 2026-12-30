@@ -38,13 +38,13 @@ impl Pack for ReviewPack {
                 "reviewer",
                 "reviewer-skill",
                 "General code reviewer",
-                "gemini-4-argon",
+                "gemini-4-carbon",
             ),
             (
                 "security",
                 "security-skill",
                 "Security-focused reviewer",
-                "gpt-6.2-astra",
+                "gpt-6.3-astra",
             ),
             (
                 "perf",
@@ -56,7 +56,7 @@ impl Pack for ReviewPack {
                 "synthesizer",
                 "synthesizer-skill",
                 "Review synthesizer",
-                "claude-opus-5-5",
+                "claude-opus-5-6",
             ),
         ];
 

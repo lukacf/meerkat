@@ -12,6 +12,12 @@ release is in
 
 ## How to upgrade
 
+These notes follow `main`. A section can appear before its downloads are
+ready. Check the [release list](https://github.com/lukacf/meerkat/releases)
+for the matching `vX.Y.Z` and `meta-vX.Y.Z` assets for your platform.
+Keep your current installation until the SDKs and crates you use are
+also available at that version.
+
 Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 
 - **Keep everything on the same patch version.** The SDK handshake accepts
@@ -27,17 +33,25 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 ### Steps
 
 1. Stop every process that shares the state root: the CLI, `rkat-rpc`,
-   `rkat-rest`, `rkat-mcp` and SDK applications.
-2. Back up the realm state root. Without a backup, a release that migrates
-   durable state cannot be rolled back.
-3. Run `rkat storage doctor` (read-only) and keep its report.
+   `rkat-rest`, `rkat-mcp`, SDK applications and any gateway using that state.
+2. Record the versions and absolute paths in use. Back up the complete
+   realm state root and matching configuration with all writers stopped.
+   For Meta, include the [whole gateway state directory and external stores](/meta/guides/deployment#back-up-or-move-a-gateway-state-directory).
+   Keep the attention ledger and responsibility register witnesses
+   outside the backup. Verify the copy before opening the state with a
+   new version.
+3. Run `rkat storage doctor` (read-only) and keep its report. If it finds
+   a realm in a parent project, [name that root explicitly](/guides/storage-operations#select-roots-and-realms)
+   for migration and pruning. Neither command searches parent directories
+   by default.
 4. Upgrade the binaries and SDKs (table below).
 5. Start the new version. It migrates durable state on first open. To
    migrate offline instead, run `rkat storage migrate` as a dry run, then
    with `--apply` (see [Storage Operations](/guides/storage-operations)).
 6. Run `rkat storage doctor` again and compare.
-7. Once the rollback window has passed, remove migration backups with
-   `rkat storage prune`.
+7. After verification and the rollback window, preview eligible maintenance
+   files with `rkat storage prune`. It lists files without deleting them.
+   Only use `--apply` after reviewing the list and the retention period.
 
 | Install path | Upgrade command |
 |---|---|
@@ -51,19 +65,1171 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 ### Verify
 
 - `rkat --version` and `rkat-rpc --version` print the new version.
-- `rkat doctor` passes.
+- Run `rkat doctor` and review its findings. Check the provider and tools
+  you use; a warning for an unused provider does not mean the upgrade failed.
 - `rkat storage doctor` reports no new problems.
-- An SDK `connect()` succeeds.
+- Check [which RPC executable the SDK starts](/quickstart#check-the-rpc-version).
+  A successful `connect()` alone does not confirm the patch version.
+- Open a known session and check its history without resending a prompt.
+  For Meta, also check a known memory record if you use agent memory.
 
-## Realtime stores written by unreleased builds
+### If you need to roll back
 
-On main after 0.9.21, a replayed assistant transcript delta for a discarded
+Do not point an older executable at state the new version has opened.
+Stop all writers, set the changed state aside for review, and keep the
+verified pre-upgrade backup intact. Restore a copy of that backup and its
+matching configuration to the original paths. Do not mix individual
+files from the two versions. Follow the release-specific instructions
+below, including the [ledger recovery steps](#roll-back-a-core-realm-or-meta-gateway-with-a-ledger)
+if you use an attention ledger witness. For an enrolled responsibility
+register, follow [register recovery](#register-storage-and-recovery).
+Never replace a current witness with a backup.
+
+Before resuming work, compare activity since the backup with provider
+receipts and external changes. Restoring local state does not undo an
+email, payment or other action. Resolve uncertain outcomes before retrying.
+Use the matching older binaries and SDKs to check the restored session
+history before allowing new work.
+
+## Upgrading to 0.9.41
+
+[Check availability](#how-to-upgrade) and [upgrade Core and Meta together](#steps).
+Pin the Rust crates to `=0.9.41` and install the matching SDKs and binaries.
+Upgrading from 0.9.40 requires no storage migration.
+
+Upgrading Core and Meta leaves an installed Forge package unchanged.
+The Guide in this source tree requires 0.9.41. The recorded Forge inputs
+select 0.9.40. To package the new Guide, record matching 0.9.41 inputs
+after publication. [Check the installed runtime versions](/meta/forge/reference#version-and-runtimes)
+before deploying.
+
+To roll back, restore your pre-upgrade backup with the 0.9.40 binaries and SDKs.
+
+## Upgrading to 0.9.40
+
+[Check availability](#how-to-upgrade) and [upgrade Core and Meta together](#steps).
+Pin the Rust crates to `=0.9.40` and install the matching SDKs and binaries.
+Upgrading from 0.9.39 requires no storage migration.
+
+Forge ships separately. Upgrading Core and Meta leaves an installed Forge
+package unchanged. The Guide in this source tree requires 0.9.40, while
+the recorded Forge release inputs still select 0.9.39. To build a new Forge
+package, first record the matching 0.9.40 inputs after publication.
+[Check the installed runtime versions](/meta/forge/reference#version-and-runtimes)
+before deploying.
+
+To roll back, restore your pre-upgrade backup with the 0.9.39 binaries and SDKs.
+
+## Upgrading to 0.9.39
+
+[Check availability](#how-to-upgrade) and [upgrade Core and Meta together](#steps).
+Pin the Rust crates to `=0.9.39` and install the matching SDKs and binaries.
+Upgrading from 0.9.38 requires no storage migration.
+
+The Forge Guide built from this source uses Core and Meta 0.9.39.
+The installer uses published 0.9.38 components for the Guide and agent teams.
+[Check the installed runtime versions](/meta/forge/reference#version-and-runtimes)
+before deploying.
+
+To roll back, restore your pre-upgrade backup with the 0.9.38 binaries and SDKs.
+
+## Upgrading to 0.9.38
+
+[Check availability](#how-to-upgrade) and [upgrade Core and Meta together](#steps).
+Pin the Rust crates to `=0.9.38` and install the matching SDKs and binaries.
+Upgrading from 0.9.37 requires no storage migration.
+
+The Forge Guide built from this source uses Core and Meta 0.9.38.
+The installer uses published 0.9.37 components for the Guide and agent teams.
+[Check the installed runtime versions](/meta/forge/reference#version-and-runtimes)
+before deploying.
+
+To roll back, restore your pre-upgrade backup with the 0.9.37 binaries and SDKs.
+
+## Upgrading to 0.9.37
+
+[Check availability](#how-to-upgrade), then follow the [upgrade steps](#steps)
+for Core and Meta together. Set exact Rust pins to `=0.9.37` and install the
+matching SDKs and binaries. No storage migration is required from 0.9.36.
+
+If a migration dry run lists no realms, compare its `swept_roots` with the
+inventory from `storage doctor`. The [storage guide](/guides/storage-operations)
+shows how to select the directory containing the realm.
+
+The Forge Guide built from this source uses Core and Meta 0.9.37. The
+installer inputs for the Guide and agent teams reference published
+0.9.36 components. Check the [installed runtime versions](/meta/forge/reference#version-and-runtimes)
+separately.
+
+To roll back, restore your pre-upgrade backup with the matching 0.9.36
+binaries and SDKs.
+
+## Upgrading to 0.9.36
+
+Before moving from 0.9.35, [check availability](#how-to-upgrade) and
+follow the [upgrade steps](#steps) for Core and Meta together. Update
+exact Rust pins to `=0.9.36` and use the matching SDKs and binaries.
+This update does not require a storage migration from 0.9.35.
+
+The Forge Guide built from this source uses Core and Meta 0.9.36. The
+installer inputs for the Guide and agent teams reference published
+0.9.35 components. Check the [runtime versions in your Forge installation](/meta/forge/reference#version-and-runtimes)
+separately. A Core release does not upgrade a downloaded Forge package.
+
+If a GPT Live playback command loses its receipt, the owner of the
+original channel handles cleanup without resending the command. A late
+close for that channel leaves its replacement open. A missing receipt
+does not establish whether anyone heard the audio. Check the session
+history before repeating an action.
+
+To roll back, restore your pre-upgrade backup with the matching 0.9.35
+binaries and SDKs.
+
+## Upgrading to 0.9.35
+
+Check the [release downloads](https://github.com/lukacf/meerkat/releases)
+for both Core (`v0.9.35`) and Meta (`meta-v0.9.35`). Confirm both
+are available for your platform and that your package registries list the
+matching crates or SDKs. If any are missing, stay on 0.9.34. For Rust,
+keep every Meerkat crate pinned to `=0.9.34` until the full set resolves.
+
+Follow the [standard steps](#steps). Upgrade Core and Meta
+as a pair, including SDKs and the executables they start. Pin Rust crates
+together at `=0.9.35`. This update adds no Core or Meta storage migration
+or new Rust match arms relative to 0.9.34. If you are skipping 0.9.34,
+review its [Rust changes](#update-rust-hosts) and
+[register writer requirements](#register-storage-and-recovery) first.
+
+### Check the selected model
+
+When you choose Anthropic without specifying a model, Core selects
+`claude-opus-5-6` instead of `claude-opus-5-5`. The global default and
+explicit choices do not change. To stay on Opus 5.5, specify
+`--model claude-opus-5-5` or set that model in your configuration.
+Check availability and pricing with your provider before sending work.
+
+### Check Forge separately
+
+Installing Core and Meta does not upgrade Forge. In the 0.9.35 source
+tree a new Forge setup using Anthropic defaults to `claude-opus-5-6`
+instead of `claude-sonnet-4-6`. Saved model choices remain in effect.
+
+The source Guide selects matching Core and Meta 0.9.35 components. The
+public installer inputs for the Guide and agent teams still reference
+0.9.34. Neither tells you which components a downloaded package contains.
+Check the [Forge version and runtimes](/meta/forge/reference#version-and-runtimes)
+for your installation. Compare `guide_runtime` with `agent_team_runtime`
+and `ordinary_runtime` rather than assuming they match. Keep each SDK
+with its matching gateway.
+
+### Resume GPT Live after an interrupted close
+
+Reopen voice on the same session after upgrading. If an interrupted
+close left playback without a channel, the new open records that playback
+as unmeasured. It does not mark the speech as heard. You do not need to
+reset the session or discard its history.
+
+### If a session will not reopen
+
+As in 0.9.34, a `session_restore_rejected` response is not a missing
+session. [Record the rejected category](#check-sdk-startup-and-session-recovery)
+and preserve the store. Do not retry unchanged, replace settings with
+defaults or resend the prompt. If you need 0.9.34 again, follow the
+[rollback steps](#if-you-need-to-roll-back) with a verified pre-upgrade
+copy, not the state opened by 0.9.35. Keep current witnesses separate;
+if the register database does not match its writer witness, keep the
+register offline until you can recover a matching database.
+
+## Upgrading to 0.9.34
+
+Upgrade Core and Meta together using the [usual steps](#steps). Pin the
+Rust crates to `=0.9.34` and pair each SDK with its matching executable.
+The responsibility register can add storage domains and enroll a writer
+on first use. Review [register recovery](#register-storage-and-recovery)
+before starting a gateway that uses it.
+
+### Check SDK startup and session recovery
+
+For the Core Python and TypeScript SDKs, check that `MEERKAT_BIN_PATH`
+and any explicit client path point to `rkat-rpc` if set. The SDKs no
+longer fall back to the CLI on `PATH`. With no local RPC executable or
+override, they try to obtain a verified copy. On an offline host, install
+`rkat-rpc` first.
+
+If `session/read` or `turn/start` returns JSON-RPC error `-32603`, check
+`error.data.kind`. For `session_restore_rejected`, record the session ID
+and `error.data.record` (`metadata`, `build_state`, `deferred_turn` or
+`lifecycle_terminal`). Stop automatic retries. Preserve the stored session
+and resolve the rejected settings before starting a turn. Do not replace
+them with defaults.
+
+### Update Rust hosts
+
+- Handle `SurfaceSessionRecoveryError::RestoreRejected(record)` and
+  `BuildAgentError::SessionRestore(record)`. Return
+  `SessionError::restore_rejected(record)` to preserve the category.
+- In `WorkGraphRestRoute`, authorize `RegisterInput` separately for
+  each request. In `WorkRegisterToolContract`, handle `Revoke`, `Spend`
+  and `Delete`. Review the new `Withdraw` input and the `Revoked`,
+  `Spent` and `Deleted` phases in the ruling lifecycle. Rebuild tables
+  indexed by `TransitionId` because the numeric values have changed.
+- If you drive supervisor rotation directly, retry the previous
+  supervisor's removal with `ResumeSupervisorRotation` and confirm it
+  with `SupervisorRotationPreviousRevoked`, both using the rotation ID.
+
+### Verify new standing instructions in Meta
+
+Ordinary edits need no migration. Existing instructions remain
+unattributed. A trusted Python or TypeScript stdio host can supply a
+private archive callback to verify a new instruction. Reserve submits
+the edit. If the response is lost or the pending link is missing, check
+the operation by request ID and the host archive before saving again.
+
+The authenticated Console has a separate, optional archive. To enable
+it, set both `--instruction-archive-dir` and
+`--instruction-archive-ttl-seconds` on `rpc_gateway --persistent`.
+Use a private directory outside the member file root. Withdrawing the
+original ends private reads and leaves the instruction in effect.
+
+### Prepare the responsibility register
+
+If you use the [responsibility register](/reference/workgraph-reference#responsibility-register),
+stop every writer before upgrading. Back up the complete realm, including
+the WorkGraph database and any external stores. Verify which copy contains
+the latest decisions, withdrawals and uses of one-time approvals before
+enabling the new writer. Keep an independent witness outside every set
+of files you might restore together.
+
+### Register storage and recovery
+
+The five original tables remain in `workgraph-register` version 1.
+Two additional SQLite domains can appear in `workgraph.sqlite3` without
+changing the base `workgraph` version. The current `rkat storage doctor`
+recognizes both.
+
+| Domain | When it appears |
+| --- | --- |
+| `workgraph-register-writer` v1 | Writer enrollment creates `workgraph_register_writer`, even before the first register step. |
+| `workgraph-register-bindings` v1 | Recording a citation for an exact revision provisions `workgraph_register_bindings`. The first binding of that revision is permanent. It conveys no right to read the source or perform an action. |
+
+An authoritative Meta gateway enrolls a durable writer when it enables
+the register for member tools or Console grants. Its independent witness
+defaults to `work-register-witnesses` under the gateway home. Set
+`META_WORK_REGISTER_WITNESS_DIR` to an absolute directory outside the
+gateway state and WorkGraph directories to override this location. A Rust
+host using SQLite directly opts in separately with
+`SqliteWorkGraphStore::claim_register_writer` and an independent witness
+file. Unenrolled embedded stores keep their earlier behavior.
+
+Enrollment binds the canonical database and witness paths and takes an
+exclusive lock. A legacy database can enroll on first use. Once enrolled,
+register reads and writes require the current writer and an exact match
+to the latest witness. A second writer, a missing witness, an old copy,
+or a crash after the witness advanced but before the database committed
+can leave the register unavailable while ordinary work items remain readable.
+
+**On mismatch**, stop writers and preserve the database and witness
+separately. Use independent history to recover the database matching the
+latest witness at the original path. Keep the register offline if you
+cannot establish that match. Never delete, copy, rewind or restore the
+witness alongside the database to make an older snapshot authoritative.
+Attention ledger restore commands cannot repair the register.
+
+**On downgrade**, disable register operations on older binaries. They
+cannot enforce the writer check and may reject newer grant terms or
+ruling states. Even where ordinary work items remain readable, keep the
+current database and witness for recovery with a compatible writer.
+
+### Check register access after upgrading
+
+Hosts that enable the [member tools](/reference/workgraph-reference#register-tools)
+now offer three more names in the deferred catalog. Review allow and deny
+lists before rebuilding agents. An old deny list won't name these writes.
+Remove unsupported names before downgrading to a release that rejects
+unknown tool names.
+
+| Tool | What it records |
+| --- | --- |
+| `workgraph_register_revoke` | Withdraw an operative ruling and record the reason. |
+| `workgraph_register_spend` | Record use of a current one-time approval without exceptions against an action ID. This does not run the action. |
+| `workgraph_register_delete` | Soft-delete a ruling with a reason and preserve its audit history. |
+
+Each requires the original decider's current binding and grant. Supply
+`responsibility_id`, `expected_version`, `ruling_id` and `input_key`, plus
+`reason` for revocation or deletion, or `action_id` for a spend.
+`workgraph_register_propose` can also accept a host-issued `source_handle`
+for an exact source the host has authorized for all register readers.
+Omit both `question` and `affects` when using that handle. Use
+`workgraph_register_read` for a fresh participant view.
+
+The separate `workgraph/register/input` RPC requires an authorized
+connection. `POST /workgraph/register/input` requires authorization for
+each request. A client upgrade alone enables neither.
+
+Upgrade every Meta gateway reading a shared declaration record before
+adding decision terms to a member grant. Older gateways reject an object
+for `scope` and can reject the entire stored declaration record if it
+contains terms. Existing arrays of topics remain valid. Never add `terms`
+alongside an array at the top level. An older gateway can ignore that
+field and accept the topics without the intended limits.
+
+For the Meta Console, check the selected team's capabilities, open a known
+ruling and verify its state and any recorded use. In **New decision**,
+select **Authorized work and scope** and review the current subject,
+duration and deadlines before confirming. A Console grant does not
+enable member tools.
+
+## Upgrading to 0.9.33
+
+Upgrade Core and Meta together. Keep Rust crates pinned to the same
+version and pair each Meta SDK with its 0.9.33 gateway.
+
+Rust hosts that need to verify the source of a standing instruction
+can opt into `meerkat_meta::identity_first::runtime::instruction_origin`.
+Reserve the source link before submitting the edit and complete it
+after the new instruction takes effect. The writing host keeps its
+own archive and checks permission on each private read.
+
+An existing saved instruction continues to work without a source link.
+A matching transcript cannot establish authorship. A verified source
+does not by itself authorize a ruling, a disclosure or an action.
+
+## Upgrading to 0.9.32
+
+From 0.9.31, follow the [usual steps](#steps). Upgrade the gateway and
+SDKs together. This patch adds no storage migration.
+
+### Rust hosts that register idempotency keys directly
+
+When replaying `MeerkatMachineInput::RegisterAcceptedIdempotency`,
+reuse the original `input_id` and `idempotency_key`. A different key
+for the same retained input now fails and leaves the original mapping
+intact. Even a consumed input keeps its key until you archive it with
+`ArchiveTerminalInput`. Include the original key when archiving.
+
+If recovery fails, check the saved registrations for multiple keys
+assigned to one input. The upgrade does not repair inconsistent snapshots.
+
+### Meta gateways and Console clients
+
+If the memory steward is disabled, the active gateway pauses its saved
+dream timers on startup. To resume them, enable the steward and restart
+the gateway. It keeps one timer at the configured interval.
+
+If you call `meta/retire` through the Console, check `error.data.kind`
+on a `-32000` response. For `mob_retirement_admission_pending`, acceptance
+is unconfirmed. For `mob_retirement_in_progress`, the gateway accepted
+the request. Check the agent’s status before retrying. Investigate
+`mob_retirement_stuck` before taking further action. A successful
+reply with `cleanup_warning` means retirement succeeded and cleanup
+needs attention.
+
+## Upgrading to 0.9.31
+
+From 0.9.30, follow the [usual steps](#steps) and upgrade the gateway
+and SDKs together. This patch adds no storage migration. If you are
+skipping 0.9.30, first review its [paid pursuit and rollback
+guidance](#upgrading-to-0-9-30).
+
+### Rust hosts that replay supervisor recovery inputs directly
+
+Restore at most one current supervisor record per session. A pending
+revocation, a revoked receipt or a rotation already counts, even when
+the supervisor is unbound. You can restore independent rotation history
+before or after the current record.
+
+If the current rotation also appears in history, check the outcome,
+rejection reason and both supervisors’ names, peer IDs, addresses,
+public keys and epochs. A completed or rejected rotation must match
+its receipt exactly. On `MeerkatMachineTransitionError::GuardRejected`,
+check the source snapshot for conflicting records. The rejected input
+leaves the existing record and history intact.
+
+## Upgrading to 0.9.30
+
+### Check paid pursuit before starting a host
+
+WorkGraph can now record `item_ready` on the event that closed the last
+blocker of a dependent. The dependent keeps its revision. Event consumers
+should track the event sequence and affected item ID. A readiness fact
+alone grants no permission and starts no turn.
+
+**If your host already enables the attention ledger, this upgrade can
+start additional paid model turns.** Review active `pursue` bindings,
+provider budgets and tool grants before upgrading. Pause pursuits that
+should wait. Stop writers and save a consistent pre-upgrade copy of the
+state directory. Keep the continuity witness outside that backup.
+
+Leave `workgraph_attention_ledger_enabled` off (the default) on a new
+installation unless you want automatic attention turns. To opt in on a
+stock Core host with a SQLite WorkGraph store, create a separate, absolute
+witness directory and set both keys before starting the host.
+
+```toml
+[tools]
+workgraph_attention_ledger_enabled = true
+workgraph_attention_continuity_witness_dir = "/var/lib/meerkat-witness"
+```
+
+One process holds the realm's witness. The first opt-in leaves earlier
+goals unresolved until an operator reconciles them. A stock Core host
+starts attention turns for members of the mobs it runs. Standalone
+sessions, a memory-only launch and `rkat mob deploy` do not run them.
+
+For example, if a reviewer closes the last blocker of a tester's goal,
+the tester can resume once the host verifies readiness, the claim and
+the ledger. This requires an identifiable different member or an
+authenticated operator. The tester's own close, a writer of unknown
+identity or ambiguous session ownership cannot trigger this path.
+A paused binding or a new blocker defers the start. The host checks
+pending work at startup and after commit. Repeated notifications for one
+close cannot start extra turns. Several newer closes during a turn prompt
+one recheck when it ends. The existing four-link limit applies to chains
+of pursuers answering one another's writes. Independent work can still
+incur charges beyond that limit.
+
+### Roll back a Core realm or Meta gateway with a ledger
+
+0.9.30 reads older ledger rows. Once a qualifying close records
+`dependency` on a binding, 0.9.29 rejects that row even after a completed
+turn. Disabling automatic starts cannot convert those records.
+
+1. Stop the host and all writers. Preserve the newer state for review.
+   Restore the matching pre-upgrade state with the older binaries. Keep
+   the current witness in place. Never edit out `dependency` or restore
+   an old copy of the witness.
+2. Compare work since the backup with provider receipts and external
+   effects. Resolve uncertain attempts before allowing more paid work.
+   A restored snapshot cannot recover those later events.
+3. For a restored Core ledger, preview `rkat workgraph attention-declare-restore`
+   with the affected `--realm` and `--witness-dir`, then apply the reviewed
+   declaration with `--apply`. Preview `rkat workgraph attention-reconcile`
+   for each affected `--binding` and mob. Supply the observed start count,
+   binding and item revisions, principal and reason when applying.
+   Reconciliation sets a baseline at the restored revision. Review missing
+   work separately before restarting. See the
+   [ledger recovery procedure](/reference/workgraph-reference#attention-ledger-opt-in)
+   for the commands.
+4. For a Meta gateway state directory, use `meta_gateway storage-declare-restore`
+   and `meta_gateway storage-reconcile-attention` instead. Keep the gateway
+   stopped through reconciliation. This includes gateways that opted
+   in through the runtime builder.
+
+### Trace decisions in the Core SDKs
+
+Existing unfiltered reads still work. On 0.9.30, give
+`workgraph_register_read` either `work_id` or `responsibility_id`.
+Add `ruling_id` for an exact decision, or `topic` for all operative
+rulings on that work and topic. Older hosts reject the new filters.
+
+With an existing register snapshot, use
+`snapshot.decision_trace_by_id(&ruling_id)` in Rust,
+`meerkat.decision_trace_by_id(snapshot, ruling_id)` in Python or
+`decisionTraceById(snapshot, rulingId)` in TypeScript. A missing or
+ambiguous ID yields no trace. An inherited decision or an inconsistent
+proposal link can yield a decision without a proposal. The trace keeps
+the participant's interpretation separate from the decider's ruling.
+It stops at the requested ID. Recheck current rulings, inherited
+rejections and exceptions before acting. An empty list grants nothing.
+
+For a short Rust reference, use `snapshot.decision_digest_for_action(&work, &topic)?`.
+Check the audience before sharing this metadata. Review the full
+record when the digest reports omitted decisions.
+
+A Rust host with an authorized instruction reader can call
+`cite_current_operator_instruction_for_action_with_origin` with session,
+slot, work and topic. It requires one applicable local approval without
+exceptions. Only the verified original identifies the speaker. A proposal
+made without an original returns `None` for the origin. If the committed
+source is missing or access has ended, the read fails. After a restore,
+check current host authority and source records independently. Keep
+original messages with authorized operators. Use
+`current_operator_instruction_context_for_action` for the model.
+
+### Read workflow steps in a local session
+
+If your host or test double reads the latest user message to find a
+workflow step, look for a `Message::SystemNotice` containing a
+`SystemNoticeBlock::RuntimeNotice` with category `flow_step`. Read
+`detail` for text and `content` for blocks, including images. A block
+notice can have no `detail`. Directed deliveries keep their previous
+text projection so existing run records can replay.
+
+### Retire a live MCP connection
+
+In a persistent Rust host, reserve the reviewed name in
+`tools.grant_gated.mcp_servers`. For a live-only add, use `persist: None`
+and retain the original session ID and `receipt.attempt` in memory.
+`staged` confirms staging. Wait for `Usable` for the required operation.
+On `Pending`, check the same attempt again. Readiness doesn't grant access.
+
+In a governed Meta host, use the same operation through
+`ControllerPinSource::try_retire_live_mcp_server`.
+
+Between turns, have the authorized owner revoke matching grants or wait
+for them to expire. Check both member and session grants, including
+server subsets, run-scoped grants and tool or family grants covering
+exposed names and aliases. Call
+`owner.try_retire_live_mcp_server(&session, receipt.attempt.clone()).await?`.
+
+- `Busy` queues nothing. Retry at a later turn boundary.
+- `Refused(Denied)` means a grant still applies. On `Refused(NotCurrent)`,
+  resolve the current connection afresh. Never redirect a stale attempt.
+- The in-memory and SQLite grant stores can exclude writers during
+  retirement. SQLite needs an existing grant store. SPI stores cannot
+  provide that guarantee. An unsupported owner or unavailable grant state
+  can return `Unsupported` or `Refused(Unavailable)`.
+
+Success means removal was accepted. Calls can still drain and the server
+process can still be running. Saved configuration and grants remain in
+place. Review grants again before adding a replacement that reuses a tool
+name. See [native authorization](/rust/native-authorization#retire-a-reviewed-mcp-connection-on-a-live-member).
+
+### Rust machine consumers
+
+Pin the Meerkat crate family together at `=0.9.30`. If you match the
+generated work attention lifecycle directly, handle
+`ObserveDependencyReady`, `RestoreUnadmittedDependency` and the five new
+transitions listed in the changelog. Regenerate any numeric dispatch tables
+and migrate persisted indices using their original schema.
+
+### Meta Console
+
+Open **Work orders → Diagnostics** after upgrading the gateway. Choose
+**Check handoffs** for current dependencies if you have WorkGraph access.
+A member can be active on other work. Check the order’s own acceptance
+and execution evidence before reporting that it has started.
+
+In a conversation, **Copy ruling reference** gives you the IDs for a
+fresh `workgraph_register_read` in the same team. Check any replacement
+and exceptions before acting. The recorded decider can differ from the
+person who issued the grant. Console cannot verify the original speaker
+from this result.
+
+If another operator changed an agent while you were editing, copy any
+draft text you want to keep before choosing **Read it again**. That
+action replaces the draft. After changing a profile, choose the agent’s
+model again if the gateway offers a choice. The profile change clears
+the previous override. **Recorded only** describes an earlier tool list.
+Check current access before relying on a tool.
+
+**Back up agent state before upgrading.** A model edit on the same
+profile leaves a `model_updated` marker, including after a reset to the
+profile default. A pending switch can also record `build_release_owed`
+and `build_release_registration`. A 0.9.29 host refuses the affected
+identity while these fields are present. For rollback, stop writers,
+restore a consistent pre-upgrade backup and review later work and
+external effects. Keep sealed records intact.
+
+For an existing agent, use the choices from `meta/identity/get`. A person
+or host can request `set.model` or `set.clear_model: true` under the
+`capability` policy. Keep the same provider, server and authentication
+settings. Save any profile change separately.
+
+A model or tool change can require a durable local session that the
+runtime can release safely. Check for live MCP attachments, pinned or
+placed members and dependent work. A saved edit leaves existing work
+and grants in place. A receipt can show `build_release` as `deferred` or
+`blocked`. Check the agent again after the next delivery. Compare the
+effective model and each tool’s live availability with the saved settings.
+
+### Hosted GPT Live calls
+
+Checking readiness leaves a dormant member asleep. Opening a call can wake
+it through the team that owns the original session. If that session is
+gone, the host refuses the open rather than creating a replacement.
+
+When you supply an execution identity, Python’s `live_open_typed` and
+TypeScript’s `liveOpenTyped` now select WebRTC if you omit the transport.
+They reject other transports before sending the request. For a raw
+`meta/live/open` request with an execution identity, include
+`"transport": "webrtc"` explicitly. An invalid profile transport leaves
+an existing Console call in place. Without an execution identity, the
+typed methods still use the gateway default when you omit the transport.
+
+### Local colonies and portable teams
+
+When using the Connect and Forge source workflow, check the controls
+offered for the **running deployment**. Restarting an older deployment
+keeps its original options. If the host asks for a stop, review the
+new setup and any schedules tied to the previous revision before
+resuming. Once a newer setup is saved, Forge cannot restart the older revision.
+
+- Where supported, live additions survive restart and preserve existing
+  schedules. Each member has 16 additions in total, including retired
+  ones. Verify the member, operation, resource and inputs. Sign in for
+  account reads, then grant the member access separately. Check whether
+  an idle member needs a rebuild. Confirm the next read succeeds.
+- To retire a public or package read added while running, first end all
+  grants covering it. Live retirement leaves installed software and past
+  results in place. It excludes account reads and sources configured at
+  startup. Revoking access and signing out remain separate steps.
+- A portable team export carries a design with fixed workflow handoffs.
+  Configure model access and review sources and grants at the destination.
+  Use the destination's review and restart flow when required.
+- For Slack history, allow up to 100 requests, 1,000 messages and
+  512 KiB per review. Deleted or inaccessible messages may be absent.
+  Check **Original messages** before downloading the workbook.
+- For npm setup on a running colony, use a public Node.js package with
+  one JavaScript entry point and no credentials or extra arguments.
+  Downloading contacts the npm registry for dependencies. Verify the
+  publisher and code independently before approving the archive and
+  launching it. Initial setup and restart review still use MCPB.
+  Use a trusted Node.js 22.2 or later compatible with the
+  package. Packages requiring install scripts or native builds are
+  unsupported. **Launch once to list tools** runs software with your
+  file and network access. Add the installed read within five minutes
+  of installation. Cancelling the read leaves the software on disk.
+- If the plan lists **Service write requests**, inspect and save the
+  destination first. Saving sends no write. Under **Manage colony** →
+  **Service writes**, review the originating run, account, endpoint and
+  recipients before approving a single call. Cancelling keeps it pending.
+  Keep the deployment’s private state directory across restarts. Its
+  write ledger prevents a second dispatch for the same workflow step.
+  Verify an **Acknowledged** change at the service. For **Uncertain**,
+  check the destination before proposing anything else. A fresh run can
+  duplicate a change that already succeeded.
+- Start the private player with **This computer only**. Private network
+  access uses unencrypted HTTP. Review studio access and approve each
+  daily schedule separately. Studio approval can also cover future
+  eligible schedules. Stopping the studio leaves the schedules active.
+  Remove them separately to prevent future model charges.
+  Anyone who can reach the link can play and affect the counts. The
+  host can promote a revision automatically after both samples fill
+  and the two-minute replay windows close, if the gain meets your
+  threshold. Each launch counts separately, even for a repeat visitor.
+  Renew studio approval after a stop, restart or expiry.
+
+Check [Releases](https://github.com/lukacf/meerkat/releases) separately
+for a compatible Connect and Forge companion or standalone Forge installer.
+Upgrading the Meta gateway does not update those downloads.
+
+## Upgrading to 0.9.29
+
+### Core SDKs and Live calls
+
+Existing voice applications can keep `answerLiveWebrtcOffer`. A custom
+bridge must return a nonempty `answer_sdp`. The TypeScript SDK now rejects
+a blank answer before handing it to the browser.
+
+To add video, import `answerGptLiveVideoOffer` from
+`@rkat/sdk/live-webrtc`. The host must select `gpt-live-1.2`. Register the
+readiness listener before creating the offer, then supply a fresh peer with
+the microphone and event channel attached. Let `waitUntilReady` resolve only
+when that channel has started. Enable sharing only if the returned
+controller reports `available`. An existing audio-only call needs a new
+offer on a fresh peer to add video.
+
+Use a dedicated track or clone with `startVideo`. The controller stops the
+track when sharing ends. Release any upstream subscription when the
+callback's signal aborts. On hangup, abort the call signal and close the
+microphone, channel and peer. The `video_in` flag covers frames submitted
+through `live/send_input`. WebRTC video works independently of that flag.
+
+**Instant Connect is optional.** Keep the single-use ticket bound to the
+caller, original offer and target session. For automatic startup, generate
+a fresh random reference for each preparation. The browser supplies a
+session ID so the host can connect to OpenAI. Only the provider's matching
+startup event can verify the session. For server-controlled startup,
+verify the webhook signature before calling `parse_connected_webhook`
+and check the reference against the ticket. In either mode, check expiry
+and caller access again before consuming the ticket. Use a fresh peer
+after expiry or a failed verification.
+
+### Rust hosts and storage tools
+
+Set `ModelCapabilities::google_backend_scope` to `None` in existing
+literals to preserve the previous Google route policy. Update custom
+turn drivers for the run ID on `TurnExecutionEffect::CheckCompaction`
+and the new boundary and extraction events. Rebuild any numeric effect
+tables from the new declarations. If you store effect numbers outside
+Meerkat, decode existing records with their original schema before migrating
+them. The same number can now refer to a [different effect](https://github.com/lukacf/meerkat/blob/v0.9.29/CHANGELOG.md#L78-L87).
+
+If you implement a schedule store, verify that a refill and its replacement
+occurrence cannot both disappear from the same wake calculation. Return
+filtered history in due-time, revision and ordinal order before applying
+the page limit.
+
+Storage inventory helpers now return errors for incomplete scans.
+Propagate the error and inspect the reported paths. For migration or
+pruning, verify that each selected manifest matches the intended realm,
+correct any reported fault and rerun the dry run before applying changes.
+
+### Meta memory and retries
+
+Upgrade the Meta gateway and SDKs together. The 0.9.28 Python and TypeScript
+SDKs reject records with either of the new usage statuses. If the gateway cannot measure
+or read a memory revision's lifetime counts, `usage` now contains only
+`status` and `turn_injections`. Check for `unmeasured` or `unreadable`
+before ranking records. Python returns `None` and TypeScript returns
+`null` for the missing counts. Keep measured zeroes in your totals.
+
+Rust providers overriding `AgentMemoryProvider::mark_usage` must accept
+`realm: &str` after `&self`. Apply each mark in the realm that returned
+the revision. A failed batch can contain committed marks. Check what
+succeeded before retrying. When constructing a `MemoryRecord`, convert
+measured `UsageStats` to `RecordUsage` with `.into()`. For reads,
+`record.usage.counts()` returns `None` when measurements are unavailable.
+
+If you retry an identity archive, unarchive or removal, compare the
+operation ID and agent state. The `schedules` report describes the
+latest applicable attempt. A removal retry can report zero after the
+first attempt ended all schedules. An operation lookup runs no attempt.
+
+### Meta voice and video
+
+Existing JSON registrations keep GPT Live 1.1 voice and leave Instant
+Connect off. Rust hosts constructing `PublicLiveRegistration` must set
+both `webrtc_camera: false` and `instant_connect: InstantConnectMode::Disabled` to preserve
+those defaults. Use `PublicLiveRegistration::parse_console` for Console
+registrations. Remove new configuration keys before running an older
+gateway.
+
+To enable Console voice, use a gateway built with `openai-live` and a
+configured OpenAI API key binding. In `meta_gateway`, supply top-level
+`console_voice`, `auth_config` and `persistent_sessions: true`. In
+`rpc_gateway`, configure persistent state and put `console_voice` and
+`auth_config` under `runtime_options`. Match the registered principal
+to the signed-in Console user. The user needs both `agent.view` and
+`agent.send` for the selected agent.
+
+- **Video.** Set `webrtc_camera` to `true` inside `console_voice` to select
+  GPT Live 1.2. Start a call and choose **Camera** or **Screen**. Confirm
+  the browser prompt and check the preview. Muting audio leaves video
+  on. Choose **Stop** to end sharing. Grant access again on a new call.
+- **Instant Connect without a webhook.** Set `instant_connect` to
+  `"automatic"` inside `console_voice`. The gateway needs outbound HTTPS
+  and WebSocket access to OpenAI. The focused chat can prepare a short-lived
+  connection while devices stay closed. At Start, the gateway checks the
+  provider's startup event against the original preparation before sending
+  private instructions or history. If the gateway cannot verify the event
+  promptly, end the call and start a fresh one.
+- **Server-controlled startup.** Set `instant_connect` to `true` only for
+  a signed callback deployment. Use a project key with Live write access.
+  Subscribe that OpenAI project to `live.transport.connected` at
+  `POST /console/voice/transport-connected` over HTTPS. Route callbacks to
+  the same gateway process as the call, preserving the raw body and webhook
+  headers. Set `MEERKAT_LIVE_WEBHOOK_SECRET` to the endpoint's signing secret
+  on the gateway only. This setting never switches to automatic startup.
+
+Video works with either mode and with Instant Connect off.
+
+For a standalone application, put `webrtc_camera` on
+`runtime_options.openai_live` and control capture in your own WebRTC
+peer. To share Console's registration instead, supply trusted, nonempty
+`runtime_options.console_voice.external_live.session_instructions`.
+The gateway rejects simultaneous `openai_live` and `console_voice`
+registrations. Only Console accepts `instant_connect`.
+
+### Announcement delivery in Rust
+
+Change `NativeDelivery::input` to return an optional `InputReading` in
+the existing result. Use `InputReading::from_runtime` with the report
+from `input_terminal_receipt_observation`, or `InputReading::from_peer`
+with the peer frame. Send a tagged object for `terminal_outcome`. A
+phase alone cannot certify that an input ended without a receipt.
+Readers accept both older callback tags. New senders use
+`callback_pending` for one or more pending callbacks.
+
+### Announcement stores in Rust
+
+The built-in SQLite store handles role registrations automatically.
+If your store supports role children, implement
+`AnnouncementStore::role_child_registrations`. Read links and installed
+states in one snapshot, sorted by template and member. Return each link
+with `None` when its proposed ID is vacant or an independent subscription
+holds it. For an installed child, return its current state. Test a
+pending link that names an occupied ID before enabling reconciliation.
+
+If your store lets another subscription reuse an ID after pruning,
+implement `subscription_for_declaration`, `put_declared_subscription`
+and `cancel_declared_subscription` together. Record whether a declaration
+installed the subscription. Check that origin in the write transaction,
+including during replay. The default methods assume an old declaration
+mark cannot refer to a replacement. Older SQLite records retain the
+evidence available at the time. An upgrade cannot reconstruct an
+installation history that was never recorded.
+
+### Held startup in Rust
+
+Handle `HeldBootstrapRefusal::HostInterrupted` when the host callback
+ends without returning a result. If the caller already left or the
+deadline won, the original refusal stays in effect. Handle
+`HeldCompletionOutcome::Interrupted` separately when observing settlement.
+Wait for `settled()` before retrying. A successful callback after an
+abort settles the callback only. It cannot activate the roster.
+
+### Module supervision in Rust
+
+Handle `RuntimeMutationError::Stopped` when spawning or reconciling
+modules after shutdown. Start a new runtime to install more modules.
+For `ProcessBoundaryError::CleanupUnconfirmed`, callers that own a
+`MetaRuntimeHandle` should call `progress_module_cleanup()` until the
+previous child's exit is confirmed. The unified gateway takes one
+nonblocking cleanup step for that module on each explicit retry.
+
+### Forge and Connect
+
+Keep the existing Forge home and use the same operating-system account.
+Before starting a saved team, check the Guide model, the service accounts
+and the operations the team may use. A tool recommendation still needs
+review. When a source is missing, finish setup in Forge and check the
+original run before scheduling another one.
+
+The paired gateways and SDKs have their own downloads. Check each Forge
+or Connect download for its supported platforms and matching version.
+
+## Upgrading to 0.9.28
+
+### WorkGraph shared stores
+
+**Stop all writers and back up the store, files and configuration together.**
+Use a consistent backup of the entire database. Upgrade every reader and
+writer of the shared store together before resuming work.
+
+A 0.9.27 reader can show an old order as current after the same worker
+reclaims the item on 0.9.28. Even adding evidence with a 0.9.27 writer can
+erase the new claim revision. The old order can then appear current in
+0.9.28 too. This can happen before anyone unblocks an item.
+
+For an item already reclaimed by the same worker on 0.9.27, check claim
+and order history before relying on any accepted order. The upgrade cannot
+reconstruct which older claim the order belonged to.
+
+To roll back, stop writers and restore the matching pre-upgrade backup.
+Reconcile any later changes and external effects before resuming work.
+
+**Upgrade every reader of the shared store before the first unblock.**
+Older readers cannot decode the new `unblocked` event. Existing claims need
+no migration. Upgrading alone does not lift a manual block.
+
+1. **Check access.** Unblocking requires the same management access as
+   blocking. If you use an explicit tool allowlist, grant `workgraph_unblock`
+   separately to the callers who need it. The Console MCP tool is
+   `meta_unblock_work`.
+2. **Check what already happened.** Read the original item and its evidence
+   with `workgraph_get`. Verify external results, such as whether a deployment
+   succeeded, before repeating any action. Once the reason for the block has
+   cleared, use [workgraph_unblock](/reference/workgraph-reference#unblocking-an-item)
+   with the item’s ID and current revision as `expected_revision`. In the
+   Console choose **Unblock**. The Meta RPC method is `meta/workgraph/unblock`.
+3. **Check readiness, then claim separately.** The item returns to `open`
+   without an owner. Dependencies, child outcomes and time limits still apply.
+   If the turn was bound to the item through an attention projection, start a
+   fresh turn. Check `workgraph_ready` and claim only if the item appears,
+   using its latest revision. If another write wins, reload the item.
+
+A new claim does not revive an accepted order whose original claim ended,
+even for the same worker. Check the order’s standing and obtain a new order
+if the work requires one.
+
+**Rust hosts:** Update `WorkClaim` literals and exhaustive patterns for
+`claim_revision: Option<u64>`, the item revision when the claim began.
+Handle `WorkGraphEventKind::Unblocked` and `WorkGraphHostedToolContract::Unblock`
+in exhaustive matches. If you match the generated lifecycle variants, add
+`WorkGraphLifecycleInputVariant::Unblock` and
+`WorkGraphLifecycleEffectVariant::Unblocked`. Match by name and rebuild
+numeric lookup tables. Inserting the new variants shifts some discriminants
+by one. See the [affected enums and ranges](https://github.com/lukacf/meerkat/blob/v0.9.28/CHANGELOG.md#L76-L97).
+
+### Local Forge and portable teams
+
+Keep the entire private Forge home, including hidden directories. New local
+Guides store member signing identities there. Restart an older Guide under
+its original operating-system account with its original state directory.
+On Linux, preserve `XDG_STATE_HOME` or the default state directory under
+`HOME`. Setting `--home` alone cannot recover missing identities.
+
+If you built `meerkat-colony` from an earlier development checkout, rebuild
+from the [0.9.28 source](https://github.com/lukacf/meerkat/blob/v0.9.28/meta/installer/COLONY.md).
+Earlier builds could stop after accepting a workflow. Check the run status
+before submitting it again. See [Hand off a Forge team](/guides/mobs#hand-off-a-forge-team)
+for installation options and destination access.
+
+## Upgrading to 0.9.27
+
+**Stop all writers and back up the store, files and configuration together.**
+For SQLite, take a consistent backup of the entire database. Meta reads v1
+and v2 approval snapshots but writes v3 on the first successful change.
+Older gateways cannot use v3. To roll back, stop writers, reconcile effects
+since the backup and restore the matching store, files and configuration before
+starting the older version.
+
+- **Before resuming announcement dispatch**, upgrade every announcement
+  writer. Make retirement hooks safe to repeat after an interruption.
+- **Before attaching files to work orders**, upgrade every participant.
+  A 0.9.26 reader rejects `terms.files` and cannot read a saved file order
+  or list a page containing one. It can still look up a plain order directly.
+  Reopen the store with 0.9.27 rather than assuming an order is missing.
+  Omit `files` for plain peer messages. If a required file reference is
+  malformed or the route cannot carry it, the handoff fails instead of
+  sending the text alone.
+- **Upgrade delivery adapters, gateways and clients together.** Return one
+  JSON receipt from `delivery.send`. For example, `{"status":"sent"}` means
+  the adapter accepted dispatch, not that a person read the message. Use
+  `failed` for an explicit refusal and `unconfirmed` for an uncertain result.
+  Check with the adapter before retrying an unconfirmed send, especially
+  after a restart. In Python and TypeScript, read `status` and `attempts`
+  instead of `delivered`, including in history.
+- **Keep reading JSON-RPC replies while requests are in flight.** A busy
+  connection can hit its [outbound limit](/api/rpc#outbound-limits) even
+  when the server has capacity for other connections. Rust hosts should
+  share one callback route per connection across the router, notification
+  sink and callback dispatcher. `CallbackRoute` no longer implements
+  `UnwindSafe` or `RefUnwindSafe`. If you use `catch_unwind`, keep the
+  route and references to it outside the closure.
+
+If you embed Meta in Rust, check the [0.9.27 migration notes](https://github.com/lukacf/meerkat/blob/meta-v0.9.27/meta/CHANGELOG.md#L47-L90)
+for delivery settlement, atomic approval writes, conditional Console and
+announcement store updates, and new image admission errors. Include a fallback
+arm when matching `AfterCommit`. Leave the batch unsubmitted for unknown actions.
+Treat `SourceIngestionState::apply` and `ReplaySubscriptionState::apply` as previews
+only. Check the event store’s replay or backfill result for ingestion and the
+subscription’s snapshot, gap and live events for replay.
+
+## Upgrading to 0.9.26
+
+**WorkGraph operators:** Keep a complete backup of the store before moving
+back to an older writer. Older writers can discard wait notes when they
+rewrite an item, structured answer fields when they update a proposal, or reasons
+when they replace a ruling. SQLite stores receipts for group changes in a
+separate `workgraph-dispositions` domain. Older tools may report that domain
+as unknown. Switching versions does not undo committed links or cancellations.
+
+For a [work order](/reference/workgraph-reference#work-order-tools) within
+the same mob, use `member_id` for the exact `agent_identity` from the native
+`list_members` tool, or `identity` for the durable `name` from Meta’s
+`identity_list`. The same text can refer to different members. Keep using
+the full `local` key on agents running 0.9.25.
+
+**Meta Console operators:** Existing MCP tokens retain their tools and
+expiration. Review [MCP access](/meta/guides/console-mcp) before issuing a
+named personal token. It survives sign-out and, on a durable gateway,
+restarts. Grant **Decide approvals** only to a client you intend to let
+act as you, subject to your current access rules.
+
+### Rust hosts that reload a runtime
+
+- Add an empty `op_left_at_owner_reload` set to `MeerkatMachineState` and
+  `generated::meerkat::State` literals. If your host serializes kernel state,
+  add that field to old snapshots **before decoding them**. Meerkat itself
+  tracks this set in memory. This change does not alter its store or wire
+  format.
+- Update exhaustive matches for `RecordOperationLeftAtOwnerReload` and
+  the five new transition IDs listed in the
+  [0.9.26 changelog](https://github.com/lukacf/meerkat/blob/v0.9.26/CHANGELOG.md#L42-L63).
+  Registry wrappers should forward
+  `OpsLifecycleRegistry::operation_left_at_owner_reload`; the default returns
+  `false`.
+- After the host store reconciles an outstanding write under a newer fence,
+  an explicit owner reload can retain a live operation only if its ID, owning
+  session, kind, source and epoch match. A mismatch leaves the registration
+  in place. Inspect `RuntimeDriverError::ReloadOperationNotKept` for the
+  reason. `MobHandle::reload_member_registration` reports
+  `MobError::MemberReloadOperationNotKept` with `retryable: false`.
+
+## Upgrading to 0.9.25
+
+**Before saving a presentation group**, stop all writers and back up the
+store and configuration together. The [Console Group field](/meta/guides/console#which-section-an-agent-is-listed-in)
+now changes `presentation_group`, not the `group` label used by some access
+rules. Leaving the field unset preserves the earlier record format. A 0.9.24
+reader refuses identity records containing the field. Restore both parts of
+the backup to downgrade.
+
+### Rust hosts that wrap a runtime store
+
+Add `poison_tokens` and `scope_generations` to `HostStoreWriterFenceMachineState`
+and the generated writer-fence `State` literals. Both maps start empty in a
+fresh realm. Update exhaustive matches for `RecoverScope`, `ScopeRecovered`,
+`ScopeRecoveryRefused` and the [new transitions](https://github.com/lukacf/meerkat/blob/v0.9.25/CHANGELOG.md#L42-L61).
+
+A failed or uncertain write can leave a session unavailable. After the writer
+stops and reacquires its fence with a higher token, a store that rejects the
+old write can recover that session on the next access. This does not recover
+a quarantined scope, a lost realm or a writer that never stopped. Ask the
+store for its current state rather than relying on an earlier refusal.
+
+Store wrappers must forward `open_runtime_generation` and
+`runtime_generation_view` and wrap the returned handle. Earlier handles can
+fail with `SpiError::StaleGeneration` on reads as well as writes. If you
+match session errors, handle `SessionError::Store` for persistent store
+refusals previously reported as `SessionError::Agent`. See the
+[host store upgrade notes](https://github.com/lukacf/meerkat/blob/v0.9.25/CHANGELOG.md#upgrade-notes).
+
+## Upgrading to 0.9.24
+
+**Before upgrading**, stop writers and back up the store and configuration
+together. An identity with a model override or pending reset cannot be read
+by 0.9.23. A recorded model reset can also prevent journal replay for the
+mob. Removing the model policy does not remove those records. Restore the
+matching store and configuration to roll back.
+
+**WorkGraph audiences:** If the Console serves confidential items, configure
+`WorkGraphService::with_audience_membership` for authenticated principals.
+A grant set on the service by hand no longer gives Console callers that
+access. Even an administrator needs audience membership. Review the
+[Meta recovery and pruning rules](https://github.com/lukacf/meerkat/blob/meta-v0.9.24/meta/CHANGELOG.md#upgrade-notes).
+
+For a timed-out [wait](/reference/workgraph-reference#waits), a session or mob
+member holding the item no longer gets even a reduced notification if the
+store uses named audiences and the recipient lacks access to the item. The wake stays `owed` until it can be delivered
+or becomes `undeliverable` seven days after the deadline. This does not
+change who receives the waiter’s notification.
+
+## Upgrading to 0.9.23
+
+This section is for systems running 0.9.22. The full list of changes is in
+the CHANGELOG under `## [0.9.23]`; read its Breaking and Upgrade notes
+sections before you upgrade.
+
+### A catalog model you had defined yourself: `gpt-6.3-astra`
+
+Model IDs are unique across the catalog, `[models.<id>]` entries and
+self-hosted models, and 0.9.23 adds `gpt-6.3-astra` to the catalog. A realm,
+project or user configuration, or a mob definition, that has
+`[models."gpt-6.3-astra"]` (quoted, as the id contains a dot) is refused with
+`model id 'gpt-6.3-astra' must be unique across built-in, custom, and self-hosted entries`:
+a configuration by configuration validation, a mob definition when one of
+its members is built. You have such an entry if you ran the model before the
+catalog listed it. (The refusal is pinned by a test for this id. Where it
+comes is read from the source and from the same case for the GPT-6.2 ids in
+0.9.17, below; it was not run on a stored realm for this id.)
+
+**Do:** remove the entry. The 0.9.17 notes in the CHANGELOG describe two ways
+that were run for `gpt-6.2-sol`: before the upgrade, the RPC `config/patch`
+with `{"models": {"<id>": null}}`; after a refused start, removing the
+`[models."<id>"]` table from the realm's `config.toml` by hand.
+
+The catalog row then serves the model with its own limits and reasoning
+effort levels (see [Providers](/concepts/providers)), and the request changes
+form. Through an entry of your own, which cannot declare reasoning, a request
+to OpenAI's API that set no reasoning override of its own carried no
+`reasoning` member and did not ask for `reasoning.encrypted_content`. Through
+the catalog row it states a reasoning effort (`medium` when none is named),
+asks for a reasoning summary and asks for `reasoning.encrypted_content`.
+After going back to 0.9.22 the catalog has no such row again: there the model
+needs the entry back.
+
+### The OpenAI default model on the API route
+
+0.9.23 changes the OpenAI and global catalog default from `gpt-6-astra` to
+`gpt-6.3-astra`, and each OpenAI route now states its own default. What a
+session that names no model runs depends on its first OpenAI route: the
+route of the binding its request names or, where it names none, the one the
+build tries first (the OpenAI binding of the session's realm, else of the
+nearest parent realm that has one, else of `global`, else the route found in
+the environment):
+
+| First OpenAI route | No model named, 0.9.22 | No model named, 0.9.23 |
+|---|---|---|
+| OpenAI API (an API key; also an endpoint of your own set as its `base_url`) | `gpt-6-astra` | `gpt-6.3-astra` |
+| GitHub Copilot | `gpt-6-astra` | `gpt-6-astra` |
+| ChatGPT sign-in | `gpt-6-astra` | `gpt-6-astra` |
+| Azure OpenAI | `gpt-6-astra` | `gpt-6-astra` |
+
+The first route is also the route that serves the session, unless the request
+names no binding and the first route's credential does not resolve: the build
+then goes on to the next route of the chain, and the route that serves the
+session is asked for the first route's default. So a GitHub Copilot, ChatGPT
+sign-in or Azure OpenAI route behind an API key route that does not resolve is
+asked for `gpt-6.3-astra`, and an API key route behind one of those three for
+`gpt-6-astra`. (Run for Azure OpenAI behind an API key route, and for an API
+key route behind a ChatGPT sign-in or GitHub Copilot route; read from the
+source for a GitHub Copilot or ChatGPT sign-in route as the later one, and for
+an API key route behind Azure OpenAI.)
+
+Nothing changes for a session that names its model, for `[agent] model` or
+`[models] openai`, for the `default_model` of a binding the request names, or
+for a session that exists: it keeps the model it recorded, also when it is
+resumed. The two catalog rows are equal in every member but the id and the
+display name, so the request Meerkat builds differs only in the model it
+names. `rkat models` and the catalog methods state one OpenAI default, the
+API route's.
+
+**Do:** where the first route is the API route, to stay on the previous model
+pass `--model gpt-6-astra` or set `[models] openai = "gpt-6-astra"`. If the
+route's `base_url` is an endpoint of your own, name the model that endpoint
+serves. If the realm chain has another OpenAI route behind an API key route,
+name the model, or set `[models] openai` to a model that route serves: a
+binding's `default_model` is read only for a request that names the binding.
+Where the first route is a GitHub Copilot or ChatGPT sign-in route, name
+`gpt-6.3-astra` to run it where the account offers it. An Azure OpenAI binding
+names its deployment in `default_model`.
+
+After going back to 0.9.22 the default is `gpt-6-astra` on every route
+again. A session created on 0.9.23 without a named model, whose first OpenAI
+route was the API route, has recorded `gpt-6.3-astra`, which 0.9.22's catalog
+does not list (read from the source, not run on a stored realm).
+
+## Upgrading to 0.9.22
+
+Before changing a deployment, back up the state root with its writers stopped.
+Do not assume 0.9.21 can read every store written by 0.9.22. Check which of
+these conditions applies before returning to the older version.
+
+### Host stores with segmented sessions
+
+If your host opted into segmented session documents, 0.9.21 cannot read
+those documents. Recovery can prevent the realm from opening; even when it
+opens, the first such read can make realm-wide listings fail until restart.
+Before downgrading, switch the store declaration to `Whole`, restart on
+0.9.22, and call `save_session_documents_whole()` for **each affected realm**.
+Proceed only when `is_clear()` is true for every realm. Restarting or running
+one more turn does not convert archived sessions. See the
+[conversion procedure](/reference/host-store-spi#going-back-to-a-release-without-segments).
+
+### Meta gateway options and retained data
+
+Remove the entire `runtime_options.console_log` option (not just its
+`retention_ms` field) before starting the older `rpc_gateway`: it rejects the unknown
+option. The older `meta_gateway` ignores the retention setting and keeps new
+frames. Downgrading does not bring removed frames back. Memory review-by
+times are not shown by 0.9.21; that is not evidence that they were deleted.
+
+### Deployments with remote member hosts
+
+Downgrade the member hosts first and keep the controller on 0.9.22 while
+it records their changed capabilities. The release version is part of each
+host capability record. A mob that ran with 0.9.22 hosts can still hold their
+0.9.22 records after the hosts return to 0.9.21. A running mob updates the
+record at its next status poll; a stopped or completed mob does not.
+
+- **Stopped mob:** While the controller still runs 0.9.22, resume each stopped
+  mob with remote hosts. Let it run through a successful status poll and check
+  that `rkat mob hosts <mob-id> --json` shows the updated host records before downgrading the
+  controller. Changing both sides together skips this step.
+- **Completed mob:** It cannot be resumed. If it last ran with 0.9.22 hosts
+  and still holds their old records, expect its status on 0.9.21 to report
+  `DurabilityFailStop`. When a bound host declares a different record than a
+  stopped or completed mob holds, the 0.9.21 controller ends the actor of
+  that mob at its five-second poll after each start. Restarting does not fix
+  the mismatch.
+
+Let an
+unfinished host revocation complete on 0.9.22 first. If a host was already
+revoked and rebound, do not assume the older controller can resume that mob.
+
+### Shared plugin Markdown on Unix
+
+Two authorized skills can read the same declared plugin Markdown document
+on Unix. Declare the plugin root, the document and the permitted skill keys;
+this does not grant access to other files. See [Filesystem skill resources](/guides/skills#filesystem-skill-resources).
+
+### Realtime stores with a recorded duplicate
+
+In 0.9.22, a replayed assistant transcript delta for a discarded
 realtime response is accepted as a duplicate. It does not add the text to
 the transcript a second time, but the realtime sidecar **records the event**.
 Once such an event is written, 0.9.21 and earlier cannot replay that store.
 Do not roll it back to a pre-fix reader or share it with a mix of old and
 fixed readers. For a rollback, use a backup from before the event was written.
 Merely opening a store with the new build does not trigger this incompatibility.
+
+For the full list of behavior changes and limits, read the tagged
+[Core changelog](https://github.com/lukacf/meerkat/blob/v0.9.22/CHANGELOG.md)
+and [Meta changelog](https://github.com/lukacf/meerkat/blob/meta-v0.9.22/meta/CHANGELOG.md).
 
 ## Upgrading to 0.9.21
 
@@ -98,11 +1264,14 @@ binding, it refuses to build a request when two things hold together:
 
 Neither earlier release writes that combination itself: on such a binding
 both keep a change waiting while the session holds conversation. 0.9.21
-writes it, because it applies the change at the next fresh run and moves
-the entry ahead of the conversation only in the model request. A session
-that applied a change on a binding that takes a System row anywhere, and is
-then moved to one that does not, has it too: a switch to such a binding can
-matter even if nobody edited the instructions under 0.9.21. The
+writes it on a binding that carries additional System rows only before the
+conversation: there it applies the change at the next fresh run and moves
+the entry ahead of the conversation only in the model request. On a binding
+that carries none it keeps the change waiting, as the earlier releases do.
+A session that applied a change on a binding that takes a System row
+anywhere, and is then moved to one that does not, has it too: a switch to
+such a binding can matter even if nobody edited the instructions under
+0.9.21. The
 [System-message projection](/reference/capability-matrix#system-message-projection)
 table says which provider wires take a System row anywhere; a model's
 `supports_mid_conversation_system_messages` capability, as its binding
@@ -190,9 +1359,19 @@ built-in `work-orders` skill, about 2.4 KB. A new session receives the text in i
 at its first fresh run if the host can resolve the skill. On an ordinary
 runtime, an existing session receives it at its next fresh run; if compaction
 later removes that block, a subsequent fresh run can supply it again.
+The text has versions (0.9.21 holds version 4, 0.9.22 version 5), and a
+session is given each change of version once: the first build by a release
+whose text differs from the version the session records owes that release's
+text, and the session's next fresh run carries it, beside the copy it
+already holds. A start of an earlier release and the return from it are such
+builds too.
 A governed runtime does not add the block to an existing session, including
 after compaction. If the skill cannot be resolved, the run proceeds without
-it. Mounting the tools and receiving their guidance are separate. See
+it. In 0.9.22, a session that is shown none of the nine receives
+no text on any runtime: its build's own tool policy leaves it none (a
+profile that denies them all, for one), or the tool filter it inherited
+from the agent that spawned it does. Mounting the tools and receiving their
+guidance are separate. See
 [What an agent is told about work orders](/reference/workgraph-reference#what-an-agent-is-told-about-work-orders).
 
 **Keeping them from a profile's members.** To keep the other WorkGraph tools
@@ -230,14 +1409,36 @@ definition and is declared as one (see
 - A profile without the WorkGraph tools (`workgraph = false`, the default)
   has none of the nine and none of the item tools, and its members are not
   given the text.
-- The deny list hides the tools, not the `work-orders` text: that text
-  follows the tools a build mounts, so a member whose profile denies the
-  nine can still be given it once.
+- In 0.9.21 the deny list hides the tools, not the `work-orders` text: that
+  text follows the tools a build mounts, so a member whose profile denies
+  the nine can still receive it, as described above. In 0.9.22,
+  a member that is shown none of the nine receives no text. Two things are
+  read for that: the build's own tool policy (this deny list, a launch's
+  deny list, an allow list that names none of the nine), and the tool
+  filter a spawned member inherits (a helper an agent creates with
+  `delegate`, and a member it creates with `mob_spawn_member` and a
+  `tooling`, is shown at most the tools its spawner was shown, so the
+  helpers of a member that is denied the nine are shown none of them
+  either). A member whose profile denies only some of the nine still
+  receives the text: the deny list hides tools and unmounts none, and the
+  text is for a build that mounts the eight tools it names (seven of the
+  nine and `workgraph_add_evidence`) and shows the model at least one of
+  the nine.
+- In 0.9.22, taking the names out of the deny list later shows
+  the member the tools from its next build on, and a session that was told
+  nothing while the deny was in force is then owed the text. On an ordinary
+  runtime it receives the text at its next fresh run. On a governed runtime
+  it does not: a session that was created while the deny was in force
+  existed before the text was due, so it is shown the tools and reads
+  `unavailable` with `governed_host` until the session is created anew or
+  the host gives it the text itself.
 - A member without the tools cannot read, accept, decline or close an order.
   Keep them for every member that is offered work.
 - An earlier release does not know the nine names. It refuses to build a
   member whose deny list names one, as it refuses any tool name it does not
-  know (unless a declared MCP server without a tool list defers that check).
+  know, unless the member's build leaves unknown names to call time (the
+  three cases are in
+  [Denying individual tools](/guides/mobs#denying-individual-tools)).
   Add the names once every host that builds the profile's members runs this
   release, and take them out again before you step back.
 
@@ -294,7 +1495,7 @@ Restoring it also discards later work unrelated to orders.
 
 ### Responsibility register: a work graph's SQLite file gains register tables with its first register step
 
-The responsibility register is kept in `workgraph.sqlite3` too, under a
+In 0.9.21 the responsibility register is kept in `workgraph.sqlite3` under a
 schema domain of its own, `workgraph-register`, at version 1: five tables
 (`workgraph_register_responsibilities`, `workgraph_register_proposals`,
 `workgraph_register_rulings`, `workgraph_register_keys`,
@@ -321,20 +1522,24 @@ does not implement the register:
   `unknown-ledger-domain`, a warning: it cannot certify a domain it does not
   know. This release knows the name.
 
-To return to the state before the register was used, restore a backup of
-the whole realm taken with writers stopped before that first use. Later
-changes to the realm are not in that backup.
+For a 0.9.21 realm, restoring a complete backup taken with writers
+stopped before first use also discards all subsequent changes. If a newer
+host has enrolled a writer, follow [register recovery](#register-storage-and-recovery)
+before attempting any restore.
 
-The ten register tools (`workgraph_register_open`, `_delegate`, `_name`,
+The first ten register tools (`workgraph_register_open`, `_delegate`, `_name`,
 `_bind_decider`, `_propose`, `_answer`, `_rule`, `_take_over`,
-`_succession`, `_read`) are new names of the WorkGraph tool family. No stock
-binary offers them, and nothing writes one of these names unless you do: in
-a profile's or a member's tool restriction (a `tools.deny` list, for one).
-An earlier release does not know them: it refuses to build an agent whose
-deny list names one, as it refuses any tool name it does not know (unless a
-declared MCP server without a tool list defers that check). Before you step
-back, take these names out of the restrictions you added them to; the
-refusal goes away with them.
+`_succession`, `_read`) joined the WorkGraph tool family in 0.9.21.
+The stock Core binaries in that release did not offer them. In later
+Meta gateways the host can enable them for members with
+`work_register_tools`. See the [additional register tools](#check-register-access-after-upgrading)
+when moving beyond 0.9.33. Review tool restrictions such as `tools.deny`
+when changing versions. A release before 0.9.21 refuses to build an agent whose
+deny list names one, as it refuses any tool name it does not know, unless
+the agent's build leaves unknown names to call time (the three cases are in
+[Denying individual tools](/guides/mobs#denying-individual-tools)). Before
+you step back, take these names out of the restrictions you added them to;
+the refusal goes away with them.
 
 ## Upgrading to 0.9.20
 
@@ -610,8 +1815,14 @@ the CHANGELOG under `## [0.9.18]`.
 
 Core's Gemini session-model resolver now selects `gemini-4-neon` instead of
 `gemini-4-argon` when no explicit model or applicable configured/binding default
-is supplied. Both require a paid Gemini API tier. For these sessions, retain
-Argon with `--model gemini-4-argon` or `[models] gemini = "gemini-4-argon"`.
+is supplied. Neon requires a paid Gemini API tier.
+
+**Gemini API availability changed on December 15, 2026.** Pinning the Argon
+ID does not keep the original model. [Google](https://aistudio.google.com/docs/changelog#12-15-2026)
+routes Argon requests from existing projects to `gemini-4-carbon` at Carbon rates.
+New projects cannot call Argon. To select Carbon explicitly on a paid tier,
+use `--model gemini-4-carbon` or set `gemini = "gemini-4-carbon"` under `[models]`.
+
 Explicit model selections, configured/binding defaults and existing sessions'
 recorded models keep their precedence. Hydrogen remains recommended and
 selectable; `gemini-3.1-pro-preview` remains at the supported catalog tier.
@@ -619,7 +1830,7 @@ selectable; `gemini-3.1-pro-preview` remains at the supported catalog tier.
 An unset thinking level sends no thinking override. For a session moving from
 Argon to Neon, Google's documented default therefore changes from `medium` to
 `high`; Meerkat does not explicitly send `high`. To retain medium thinking in
-that session, keep Argon or set `--reasoning-effort medium` (or the corresponding
+that session, set `--reasoning-effort medium` (or the corresponding
 `reasoning_effort` parameter). An unsupported turn reasoning preference, such
 as `xhigh`, is recorded as not applied and preserves the existing request level
 or provider default. This is separate from strict `reasoning_effort` validation.
@@ -631,8 +1842,8 @@ Two other consumers use the catalog default:
   provider. An existing configured Gemini model remains in effect.
 - When the fallback web-search helper uses Gemini, it now selects Neon directly
   from the catalog. It does not use the main session's explicit model,
-  `[models] gemini` override or binding default. Pinning the session to Argon
-  therefore does not retain Argon for this helper. The helper supplies no
+  `[models] gemini` override or binding default. Selecting Carbon for the session
+  therefore does not change the helper's model. The helper supplies no
   thinking override, so Google's documented Neon default is `high`.
 
 With no provider, model, binding or configured default, the global catalog
@@ -791,61 +2002,96 @@ This section is for systems running 0.9.16. The full list of changes is in
 the CHANGELOG under `## [0.9.17]`; read its Breaking and Upgrade notes
 sections before you upgrade.
 
+### Before restarting servers
+
+- **Unix sockets:** if you reuse the same `[comms]` socket `address`,
+  stop the old process and wait for it to exit before starting the new
+  members. A live listener now blocks the new bind. If the processes
+  overlapped and a restored member is broken, restart the successor or
+  respawn the member after the old process exits. The listener checks
+  were tested on real sockets in one process; recovery after overlap
+  follows from the source, not a two-process test.
+- **REST and RPC clients:** list forwarded host names in `[rest] served_hosts`
+  and cross-origin browser origins in `[rest] allowed_origins` before
+  restarting `rkat-rest`. Handle `403` (`HOST_NOT_SERVED` or
+  `ORIGIN_NOT_ALLOWED`). Without an `Origin` header, don't expect a wildcard
+  CORS response. Don't send HTTP health checks to `rkat-rpc`: it closes
+  the connection without replying if the first line looks like an HTTP request.
+- **Persistent `meta_gateway`:** before starting without a definition file,
+  check `store_path` and `auth_config`. The gateway can now serve the stored
+  mob even when the launch settings differ. Omitting sign-in configuration
+  can leave the Console identifying nobody. Reload open Console pages.
+- **Console gateway clients:** match `meta/init` bootstrap errors by the
+  request ID, not a null ID or the old message. A composition mismatch
+  returns `-32019` with details in `error.data`; other bootstrap failures
+  can still return `-32603`. Accept `other_schedules` in `meta/schedule/list`
+  responses. Those entries are for inspection, not Console schedule edits.
+
+**Before rolling back Meta:** keep the default mob's `definition.json`.
+If going back to 0.9.9–0.9.16 on a state directory created by another
+version, copy the `definition` object from
+`<state directory>/event_log.sqlite3.composition.json` to
+`<workspace>/definition.json` before startup. Follow the
+[Meta 0.9.16 procedure](#meta-0-9-16). For state created by 0.9.17,
+this precaution comes from source inspection, not a rollback run.
+
 ### What was sent to a session that an earlier release had stopped
 
-This is for a host on which, before the upgrade, a session stopped running
-after a response to a peer request that carried no result. From 0.9.17
-such a response no longer stops the session (see Fixed in the CHANGELOG
-under `## [0.9.17]`, the entry that begins "Peer requests: a response to a
-peer request without a result no longer stops the requester"). What was
-sent to such a session while it was stopped:
+A peer response without a result could stop the requester before 0.9.17.
+Upgrading prevents that stop but does not replay everything sent while the
+requester was stopped. On the first restart, ordinary inputs queued behind
+that stop were abandoned even after a short interruption. New work ran.
 
-- At the first start on 0.9.17, an input that was queued behind the stop is
-  ended as abandoned and is not run, however soon after the stop that start
-  comes. Any start on 0.9.15 and 0.9.16 did the same. New work runs.
-- One exception was seen: a message that a Meta gateway took with an
-  idempotency key (`meta/send` with `idempotency_key`) is run at that
-  start, once. Sending it again under the same key makes no second input
-  and answers the session id and the input id.
-- No log line and no event reports an abandoned input to a host. A program
-  that embeds Meerkat and waits on the input in the same process is given
-  its end (read from the source).
-- Where the caller holds the input's id, its status can be asked:
-  JSON-RPC `session/input_status`, or `meta/send_status` on a Meta gateway,
-  reads `abandoned`, without a reason. A `meta/send` without a key answers
-  no input id.
+**Check before sending again.** A keyed `meta/send` was different: the
+retained prompt ran once on restart. Repeating the same send with the
+original key returned the session and input IDs without creating another
+input. An unkeyed send returned no input ID. Resend only work you have
+confirmed was lost; don't switch to a fresh key to check a keyed send.
 
-(Shown by runs on the published 0.9.15 and 0.9.16 and on a candidate build
-of 0.9.17.)
+These cases were observed on published 0.9.15 and 0.9.16 and development
+builds for 0.9.17. In the keyed cases the stop had not finished. Recovery
+completed it on startup, so time spent down did not exhaust the retention
+window. Do not rely on that behavior after a completed graceful stop.
 
-**Do:** after the first start on 0.9.17, send again what was sent to such a
-session while it was stopped. A `meta/send` that carried an idempotency key
-need not be sent again; if you do repeat it, use the same key, not a new
-one: the repeat makes no second input and answers the ids, with which its
-status can be asked.
+### Check retained inputs after a graceful stop
+
+A completed graceful stop can keep a durable prompt for the next start.
+The default limit is 15 minutes from the stop. Beyond that limit the input
+can expire (`requeue_expired`) rather than run. **A process restart alone
+may not have opened the session yet.**
+
+After the session reopens, use `session/input_status` with the input ID or
+idempotency key. For an admitted Meta send, use `meta/send_status` with
+`identity`, `session_id` and `input_id`. Neither status read gives the
+abandonment reason: `abandoned` alone does not establish expiry. Check
+whether work took effect before retrying. Announcement deliveries are a
+separate case: their handling result can name `requeue_expired`.
 
 ### A catalog model you had defined yourself: `gpt-6.2-astra`, `gpt-6.2-sol`
 
-Model IDs are unique across the catalog, `[models.<id>]` entries and
-self-hosted models, and 0.9.17 adds `gpt-6.2-astra` and `gpt-6.2-sol` to the
-catalog. A realm or project configuration, or a mob definition, that has
-`[models."gpt-6.2-astra"]` or `[models."gpt-6.2-sol"]` (quoted, as the ids
-contain dots) is refused with
-`model id '<id>' must be unique across built-in, custom, and self-hosted entries`:
-a configuration by configuration validation, a mob definition when one of
-its members is built. You have such an entry if you ran one of the models
-before the catalog listed it. (Read from the source, not run on 0.9.17. On
-the published 0.9.16, in one run each: `gpt-6.2-sol` ran with such an
-entry, and `rkat config patch` refused an entry for an id its catalog
-lists, `gpt-6.1-sol`, with this message.)
+Remove custom definitions for these IDs before upgrading. A duplicate
+model ID fails configuration validation at startup, even when the model
+isn't selected. `rkat-rpc` exits with status 1 and an SDK may report only
+that the process closed. A duplicate in a mob definition is refused when a
+member is built (source inspection).
 
-**Do:** remove the entry. The catalog row then serves the model with its own
-limits and reasoning effort levels (see [Providers](/concepts/providers)).
-After going back to 0.9.16 the catalog has no such row again: there
-`--model gpt-6.2-sol` is refused (`cannot infer provider from model
-'gpt-6.2-sol'`, or, with the provider named, `model 'openai:gpt-6.2-sol' is
-absent from the effective model registry`) until the entry is back (run on
-the published 0.9.16).
+The RPC patch and file edit below worked with a realm written by the
+published 0.9.16 server and a build containing the 0.9.17 catalog:
+
+- **Before upgrading:** send `config/patch` on 0.9.16 with the merge patch
+  `{"models": {"gpt-6.2-sol": null}}`. The model is then unavailable until
+  you upgrade.
+- **Standalone CLI:** to remove only this override without a running RPC
+  server, set `REALMS_DIR` to the directory containing your realm, not the
+  realm directory itself. For a realm named `cfg62`, run
+  `rkat --realm cfg62 --state-root "$REALMS_DIR" config patch --json '{"models":{"gpt-6.2-sol":null}}'`.
+  Do not use `config set` with an empty object: it replaces the whole configuration.
+- **File edit after a refused start:** stop the host and remove the
+  `[models."gpt-6.2-sol"]` table from the realm's `config.toml` directly.
+  A configuration request cannot reach the stopped server.
+
+Restart and use the catalog entry. If you roll back to 0.9.16, restore
+the saved custom entry before selecting that model again.
 
 ## Upgrading to 0.9.16
 
@@ -1207,8 +2453,9 @@ default and the option set the response header only. A request without an
 check who calls it. See
 [the proxy example](/examples/wasm).
 
-Nothing changes for a page served from a loopback origin that calls a proxy
-on the same machine, or for a local tool that sends no `Origin` header.
+The default listener uses IPv4. If `localhost` resolves only to `::1`,
+use `127.0.0.1` in the proxy URL. Allowing a page from an IPv6 loopback
+origin does not make the proxy listen on IPv6.
 
 **Do**, where one of these applies:
 
@@ -1218,7 +2465,8 @@ on the same machine, or for a local tool that sends no `Origin` header.
   is forwarded with no check, so put the proxy behind your own
   authentication.
 - The page that calls the proxy is not on a loopback origin: pass
-  `--cors-origin https://app.example.com`. `--cors-origin '*'` allows every
+  `--cors-origin https://app.example.com`. This replaces the default loopback
+  origins rather than adding to them. `--cors-origin '*'` allows every
   origin and is the only setting that serves a page opened from a file or a
   sandboxed frame (`Origin: null`).
 - Your server embeds `createProxyHandler` without `allowOrigin`: the handler
@@ -1276,6 +2524,20 @@ text meets a code it did not know, `profile_held_by_identity`. Rust code
 that matches `meerkat_mob::DiagnosticCode` exhaustively adds an arm for
 `ProfileHeldByIdentity`, which is appended last.
 
+### Members appear wired but cannot exchange messages
+
+On 0.8.26 through 0.9.14, adopting an identity or changing its tool
+declaration could leave `wired_to` intact while the agents lost trust in
+each other. Check the agents’ `peers` lists, not just the roster. From
+0.9.15 the rebuild restores trust for existing edges and retries failures.
+
+If you must stay on the affected version, repeat `mob/wire` for each
+existing pair on Core, or restart the host. On Meta restart the gateway:
+it doesn't serve `mob/wire`, and `reconcile_edges()` alone did not repair
+the loss after adoption. Repeat the repair after each subsequent change.
+These remedies were exercised on 0.9.14; the earlier range comes from
+source inspection.
+
 ### Schedules paused for their target and a rollback
 
 A schedule can be paused for its target (`ScheduleService::pause_for_target`):
@@ -1293,6 +2555,9 @@ mark was dropped stays paused when its target comes back: resume by name
 the schedules of the targets that take deliveries again and are still
 paused. The loss is on the safe side: such a schedule never fires at a
 target that takes no delivery.
+
+See the [rollback evidence and limits](#target-pause-rollback-evidence)
+for which operations were tested.
 
 ### Schedule tick reports are non-exhaustive (Rust)
 
@@ -2487,8 +3752,16 @@ in the Meta changelog: do not stop the process before the identity has
 answered one message. After a crash during a respawn, start 0.9.15 once more
 so that it finishes the rotation.
 
-**A schedule paused for its target.** Nothing is refused, and the pause is
-not lost. 0.9.14 has no such mark: it ignores `paused_for_target` and reads
+#### Target pause rollback evidence
+
+On the published Meta 0.9.14 gateway, startup, list and get preserved
+`paused_for_target`. Renaming a schedule or pausing it by name dropped the mark. On return
+to a development build for 0.9.15, unarchiving the target resumed only
+the untouched schedule. A manual resume worked for the renamed schedule.
+The triggers were in the future: this did not test firing. The snapshot
+sync and late acknowledgement cases below come from source inspection.
+
+The pause is not lost. 0.9.14 has no such mark: it ignores `paused_for_target` and reads
 the schedule as paused, so the schedule stays paused while rolled back, and
 nothing on 0.9.14 resumes it when its target takes deliveries again. Any
 write of the schedule by the earlier release while it is paused (an update,
@@ -4332,8 +5605,12 @@ eligibility with `PublishedConsentEligibility::observe` overrides
   started without a rotation: the call is refused retryable
   (`MobError::LifecycleOperationPending`) until that retirement finishes or is
   re-driven (`MobHandle::redrive_retirement`).
-- A retire that races a spawn of the same identity is refused
-  `MobError::LifecycleOperationPending`, retryable once the spawn settles.
+- If `MobHandle::retire` finds no member in the roster and the identity still
+  maps to no runtime when the mob checks it, the call returns `Ok(())` without
+  retiring anything. If a spawn commits membership after the roster read and
+  the identity still maps to that runtime when the mob checks it, the call
+  returns `MobError::LifecycleOperationPending`. Retry after the spawn settles
+  only if you intend to retire the newly spawned incarnation.
 - A spawn, a spawn policy's auto-spawn or a dormant seat of a local session
   member in a mob with no runtime (every profile `TurnDriven`, on a session
   service without a runtime adapter) is refused before anything of it exists,
@@ -5062,7 +6339,7 @@ enter the operation once (`ToolDispatchContext::enter_governed_operation`) and
 build the steps with `GovernedHelperAdmissionFence::from_entered` and
 `GovernedHelperChildIssuance::from_entered`.
 
-#### `rkat resume` and `meerkat_resume` refuse mob members' sessions
+#### `rkat run --resume` and `meerkat_resume` refuse mob members' sessions
 
 They refuse a session built as a mob member's when no mob in their own process
 owns it (`SESSION_UNSUPPORTED`).

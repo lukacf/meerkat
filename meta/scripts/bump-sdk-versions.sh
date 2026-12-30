@@ -110,12 +110,10 @@ if [ -f "$ROOT/MODULE.bazel" ]; then
     echo "  Bazel MODULE.bazel version: $VERSION"
 fi
 
-# Installation docs are executable release inputs too: a stale 0.x Cargo
-# requirement never selects a newer minor line. Keep every canonical Rust
-# install snippet on the same version as the package surfaces above.
+# Keep the installation examples exact: patch releases can break the Rust API.
 for DOC in "$ROOT/docs/quickstart.mdx" "$ROOT/docs/sdks/rust.mdx"; do
     if [ -f "$DOC" ]; then
-        sedi -E 's/(meerkat-meta = ")[^"]*(")/\1'"$VERSION"'\2/g' "$DOC"
+        sedi -E 's/(meerkat-meta = ")[^"]*(")/\1='"$VERSION"'\2/g' "$DOC"
         echo "  Rust install docs ($(basename "$DOC")): $VERSION"
     fi
 done
@@ -124,7 +122,8 @@ done
 # Meta's packages move with this bump (scripts/check_inrepo_version_pins.py
 # --write): Connect's TypeScript SDK accepts @rkat/meta-sdk, and its Python
 # native-host extra requires meerkat-meta, from this version. A pin it cannot
-# move stays listed for CI's version parity check; only an error stops the bump.
+# move stays listed for CI's version parity check, and for the release hook,
+# which runs the check again and stops on it; only an error stops the bump.
 TOPLEVEL="$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || true)"
 if [ -n "$TOPLEVEL" ] && [ -f "$TOPLEVEL/scripts/check_inrepo_version_pins.py" ]; then
     set +e

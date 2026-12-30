@@ -3,9 +3,9 @@ name: Meta release semver readiness
 # Meta's release line in the monorepo: the semver-breaks gate for
 # meta-extension-state and meerkat-meta (scripts/release-meta-crates.sh),
 # measured against Meta's newest crates.io release with the breaks named in
-# meta/CHANGELOG.md (`make semver-breaks-meta`). A workflow of its own, so
-# Core's release-semver-readiness.yml (and the contract test that pins it)
-# is unchanged, and each product's evidence names its own product. The
+# meta/CHANGELOG.md (`make semver-breaks-meta`). Both products measure
+# the same candidate markers as CI, even on a replacement candidate
+# with unchanged manifests. Each attestation names its own product. The
 # meta-release.yml semver gate trusts only the main-push artifact
 # `meta-semver-attestation-main-<tree_sha>` of this workflow.
 
@@ -14,6 +14,8 @@ on:
     branches:
       - main
     paths:
+      - artifacts/schemas/version.json
+      - ci/release-candidate
       # Cargo.toml: the workspace dependency table carries the Core version
       # Meta's crates declare.
       - Cargo.toml
@@ -26,6 +28,8 @@ on:
       - reopened
       - ready_for_review
     paths:
+      - artifacts/schemas/version.json
+      - ci/release-candidate
       # Cargo.toml: the workspace dependency table carries the Core version
       # Meta's crates declare.
       - Cargo.toml
@@ -44,24 +48,31 @@ concurrency:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   semver:
     name: Measure and attest Meta release semver
     runs-on: ubuntu-24.04
-    # Only crates that differ from the published baseline are rebuilt and the
-    # baseline is one checkout of its tag, so a release measurement is a
-    # minutes-scale job. Anything longer is a regression, not a slow day.
-    # The limit is sized for the other path: when the newest release carries
-    # no baseline rustdoc asset, the gate measures against the published
-    # crates, and the tool then builds both sides itself with no compile cache.
-    timeout-minutes: 75
+    # Without a compatible rustdoc archive (including meta-v0.9.29), a
+    # clean runner builds the candidate docs and measures against crates.io.
+    # Run 50745679852 spent 26 minutes on the first build and was still
+    # compiling the published baseline at 75 minutes. Allow 30 more minutes.
+    timeout-minutes: 105
     steps:
       - name: Checkout candidate
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_ref || github.sha }}
           fetch-depth: 0
+          # Keep every tag and commit for post-release ancestry. Fetch blobs
+          # for the candidate and any baseline the measurement actually reads.
+          filter: blob:none
+        # Allow checkout's existing fetch retry to recover a stalled
+        # connection without consuming the measurement budget.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "300"
 
       - name: Resolve candidate identity
         id: candidate
@@ -113,8 +124,11 @@ jobs:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
       - name: Measure and verify declared breaks
+        id: measure
         if: ${{ steps.unpublished.outputs.needed == 'true' }}
         env:
+          MEERKAT_META_BASELINE_TOKEN: ${{ github.token }}
+          MEERKAT_KEEP_META_RUSTDOC: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           MEERKAT_SEMVER_REPORT_OUT: ${{ runner.temp }}/semver-evidence/report.txt
         run: make semver-breaks-meta
 
@@ -182,5 +196,20 @@ jobs:
         with:
           name: ${{ github.event_name == 'push' && format('meta-semver-attestation-main-{0}', steps.candidate.outputs.tree_sha) || format('meta-semver-attestation-preview-{0}', steps.candidate.outputs.tree_sha) }}
           path: ${{ runner.temp }}/semver-evidence
+          if-no-files-found: error
+          retention-days: 30
+
+      # A separate optional artifact keeps both the attestation and the
+      # closed inventory of a Meta release unchanged. Only a later release
+      # whose baseline tag peels to this exact commit can use these docs.
+      - name: Retain measured Meta rustdoc for the next baseline
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          steps.notes.outputs.baseline == 'published' && steps.measure.outputs.rustdoc_dir != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: meta-semver-rustdoc-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.measure.outputs.rustdoc_dir }}
           if-no-files-found: error
           retention-days: 30

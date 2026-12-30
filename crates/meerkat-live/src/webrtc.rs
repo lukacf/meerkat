@@ -60,8 +60,8 @@ use crate::transport::{
 };
 use crate::wire_input::{live_input_chunk_decode_rejection, live_input_chunk_from_wire};
 
-/// Canonical JSON-RPC signaling method for browser-offer WebRTC.
-pub const LIVE_WEBRTC_ANSWER_METHOD: &str = "live/webrtc/answer";
+pub use crate::LIVE_WEBRTC_ANSWER_METHOD;
+
 pub const LIVE_WEBRTC_ANSWER_PATH: &str = "/live/webrtc/answer";
 
 /// Time-to-live for a minted but unconsumed WebRTC signaling token.

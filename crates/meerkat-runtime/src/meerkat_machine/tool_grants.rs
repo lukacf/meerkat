@@ -26,7 +26,60 @@ use crate::tool_grant::{
     ToolGrantSubjectObserver, hold_tool_grant_request, tool_grant_requests_of,
 };
 
+/// Excludes new live MCP attempts on one registration during the
+/// quiescent close for a member build update. Dropping the guard on
+/// refusal leaves the existing registration open for attachments.
+#[derive(Debug)]
+pub struct BuildUpdateGuard {
+    _hold: crate::tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
 impl MeerkatMachine {
+    /// Subscribe before attempting a quiescent build release. An attachment
+    /// may have won the race after admission and be retired after the last
+    /// run settles. Each notification is only a reason to recheck the same
+    /// registration. A failed release itself never sends a notification.
+    pub async fn subscribe_live_attachment_releases(
+        &self,
+        registration: &super::RuntimeSessionRegistrationWitness,
+    ) -> Option<crate::tokio::sync::watch::Receiver<()>> {
+        let gate = self.build_update_gate(registration).await?;
+        let releases = gate.attachment_releases.subscribe();
+        gate.is_open().then_some(releases)
+    }
+
+    /// Pin the exact registration against live MCP attachment, without
+    /// loading or waking a session. A stale registration, a concurrent
+    /// update or an actor-local attempt already held by its router refuses.
+    /// The caller must still close through the quiescent close operation.
+    pub async fn try_hold_build_update(
+        &self,
+        registration: &super::RuntimeSessionRegistrationWitness,
+    ) -> Option<Arc<BuildUpdateGuard>> {
+        let gate = self.build_update_gate(registration).await?;
+        let hold = Arc::clone(&gate.live_attachments).try_write_owned().ok()?;
+        gate.is_open()
+            .then(|| Arc::new(BuildUpdateGuard { _hold: hold }))
+    }
+
+    async fn build_update_gate(
+        &self,
+        registration: &super::RuntimeSessionRegistrationWitness,
+    ) -> Option<Arc<crate::handles::HandleTeardownGate>> {
+        if !registration.belongs_to(self) {
+            return None;
+        }
+        let sessions = self.sessions.read().await;
+        let entry = sessions.get(registration.session_id())?;
+        if &entry.epoch_id != registration.epoch_id()
+            || !registration.matches_entry(entry)
+            || entry.handle_teardown_gate.is_closed()
+        {
+            return None;
+        }
+        Some(Arc::clone(&entry.handle_teardown_gate))
+    }
+
     /// The scoped tool grant gate the session `session_id` runs now, as its
     /// machine records it: the gate its build installed, the names a
     /// boundary since gated for a gated server, the names a live grant

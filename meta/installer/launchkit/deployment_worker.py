@@ -23,9 +23,10 @@ from .deployment import (MAX_PACKAGE_BYTES, await_validation, journal, materiali
 from .projects import DraftConflict
 from .admission_health import NativeAdmissionPending, PENDING_HEALTH_WINDOW, pending_admission
 from .templates.storage_setup import project_lock
-from .deployment_deadlines import (APPLICATION_STOP_TIMEOUT, LEGACY_USER_SERVICE_STOP_TIMEOUT,
-                                   PROCESS_FORCE_REAP_TIMEOUT, USER_SERVICE_STOP_MARGIN, WORKER_STOP_MARGIN,
-                                   reported_gateway_horizon, shutdown_budget)
+from .deployment_deadlines import (APPLICATION_STOP_TIMEOUT, FOLLOWED_STARTUP_TIMEOUT,
+                                   LEGACY_USER_SERVICE_STOP_TIMEOUT, PROCESS_FORCE_REAP_TIMEOUT,
+                                   STARTUP_STEPS_VARIABLE, USER_SERVICE_STOP_MARGIN, WORKER_STOP_MARGIN,
+                                   reported_gateway_horizon, shutdown_budget, startup_steps_record)
 from .deployment_ports import require_available_console_port, LocalConsolePortUnavailable
 from .native_definition_continuity import valid_continuity_projection
 from .owned_worker import end_after_owner_loss, serve_as_owned_worker, spawn_owned_worker
@@ -33,6 +34,22 @@ from .owned_worker import end_after_owner_loss, serve_as_owned_worker, spawn_own
 INSTALL_TIMEOUT = 1200
 CHECK_TIMEOUT = 180
 START_TIMEOUT = 240
+# An application that reports its startup steps on the readiness pipe (it
+# does when STARTUP_STEPS_VARIABLE is set for it) may stay silent this long
+# after a step, and take this long in all before it reports readiness. An
+# application that reports no step is held to START_TIMEOUT, as before.
+# One stretch has no silence limit: the agent runtime's own start, from the
+# step that announces it to the step that reports it ready. A restart there
+# restores every agent that was at work when the runtime last ended, in one
+# piece and for as long as their histories need, and the application has
+# nothing it could report meanwhile. Only the end of the whole start ends a
+# start in that stretch.
+STARTUP_STEP_SILENCE = START_TIMEOUT
+STARTUP_STEPS_TIMEOUT = FOLLOWED_STARTUP_TIMEOUT
+# A step line is short and a start has a bounded number of them. A longer
+# line, or a step past this count, is read and renews nothing.
+MAX_STARTUP_STEP_BYTES = 1024
+MAX_STARTUP_STEPS = 4096
 CONSOLE_START_TIMEOUT = 30
 CONSOLE_START_RETRY_INTERVAL = 1
 STOP_TIMEOUT = APPLICATION_STOP_TIMEOUT
@@ -152,6 +169,75 @@ def readiness(payload, definition, expected_pid, port):
             or not expected.issubset(bootstrap.get("identities", {}))):
         raise ValueError("The native agents did not finish bootstrap.")
     return bootstrap, url
+
+
+# The startup steps an application may report before readiness, as one line
+# {"progress": {"step": ...}} each. The set is closed: a step outside it, or
+# with members other than the ones named here, is no step.
+STARTUP_CHILD_PHASES = {
+    "entered": "The application process started.",
+    "custody-observed": "The application confirmed its installed source.",
+    "sdk-imported": "The agent runtime library is loaded.",
+    "app-imported": "Your application code is loaded.",
+    "app-main": "Your application is starting.",
+}
+STARTUP_PLAIN_STEPS = {
+    "application_loaded": "Your application definition is loaded.",
+    "runtime_starting": "Starting the agent runtime.",
+    "runtime_ready": "The agent runtime is ready.",
+    "application_started": "Your application started.",
+}
+STARTUP_GATEWAY_PHASES = ("storage", "owner_publication", "prepare", "roster", "register_owners", "activate",
+                          "restore", "schedules", "serve", "cleanup")
+
+
+def startup_step(record, definition, agents):
+    """The journal sentence for one startup step an application reported, or None.
+
+    ``record`` is the value of ``progress`` in a line of the readiness pipe.
+    The sentence is composed here, from the closed set of steps and from names
+    in the checked ``definition``: no text an application wrote is shown.
+    ``agents`` is this start's list of the configured identities reported so
+    far, in order; a newly reported one is added to it. None means the record
+    is no step: it is not journalled and renews no wait.
+    """
+    if not isinstance(record, dict) or type(record.get("step")) is not str:
+        return None
+    step = record["step"]
+    detail = {key: value for key, value in record.items() if key != "step"}
+    if step in STARTUP_PLAIN_STEPS:
+        return None if detail else STARTUP_PLAIN_STEPS[step]
+    if step == "child":
+        phase = detail.get("phase")
+        return STARTUP_CHILD_PHASES.get(phase) if set(detail) == {"phase"} and type(phase) is str else None
+    if step == "gateway_phase":
+        phase = detail.get("phase")
+        if set(detail) != {"phase"} or type(phase) is not str or phase not in STARTUP_GATEWAY_PHASES:
+            return None
+        return f"The agent runtime is in its {phase} phase."
+    if step == "tool_connection":
+        index, total, identifier = (detail.get(key) for key in ("index", "total", "id"))
+        if (set(detail) != {"index", "total", "id"} or type(index) is not int or type(total) is not int
+                or not 1 <= index <= total <= MAX_STARTUP_STEPS or type(identifier) is not str):
+            return None
+        connections = definition.get("mcpConnections")
+        names = [item.get("name") for item in connections if isinstance(item, dict)
+                 and item.get("id") == identifier] if isinstance(connections, list) else []
+        name = names[0] if len(names) == 1 and type(names[0]) is str and names[0] else None
+        return (f"Tool connection {index} of {total} is ready." if name is None else
+                f"Tool connection {index} of {total} is ready: {name}.")
+    if step == "agent":
+        if not set(detail) <= {"identity"}:
+            return None
+        identity = detail.get("identity")
+        configured = [item["identity"] for item in definition["agents"]]
+        if type(identity) is not str or identity not in configured:
+            # A helper or an agent this definition does not name: counted by no one.
+            return None if "identity" in detail and type(identity) is not str else "An agent is being built."
+        if identity not in agents:
+            agents.append(identity)
+        return f"Agent {agents.index(identity) + 1} of {len(configured)} is being built: {identity}."
+    return None
 
 
 def knowledge_container_owned(labels, destination):
@@ -420,9 +506,18 @@ class Supervisor:
                 raise failures[0]
             raise BaseExceptionGroup("Owned child operation was interrupted or cleanup failed.", failures)
 
-    async def install_selected_sdk_pair(self, meta_path, toolkit_path, *, meta, toolkit,
+    async def install_selected_sdk_pair(self, meta_path, toolkit_path, *, meta, toolkit, **options):
+        from .templates.install_candidate import install_meta_toolkit_wheels
+        return await self._install_selected_sdk(install_meta_toolkit_wheels,
+            meta_path, toolkit_path, meta=meta, toolkit=toolkit, **options)
+
+    async def install_selected_meta_sdk(self, meta_path, *, meta, **options):
+        from .templates.install_candidate import install_meta_wheel
+        return await self._install_selected_sdk(install_meta_wheel, meta_path, meta=meta, **options)
+
+    async def _install_selected_sdk(self, install, *paths,
             site_packages, sdk_python, require_current, dependency_requirements=None,
-            dependency_wheels=None, timeout=INSTALL_TIMEOUT, require_owner_current=None):
+            dependency_wheels=None, timeout=INSTALL_TIMEOUT, require_owner_current=None, **expectations):
         """Join the existing byte installer and every interpreter child owner.
 
         The trusted caller still owns its original project lease and artifact
@@ -430,7 +525,7 @@ class Supervisor:
         Its staging worker cannot settle until the original command has joined
         cleanup, including across repeated cancellation of this waiter.
         """
-        from .templates.install_candidate import install_meta_toolkit_wheels, CandidateArtifactError
+        from .templates.install_candidate import CandidateArtifactError
         if (type(timeout) not in {int, float} or not 0 < timeout < float("inf")
                 or not callable(require_current)
                 or require_owner_current is not None and not callable(require_owner_current)):
@@ -491,8 +586,7 @@ class Supervisor:
         if require_owner_current is not None:
             require_owner_current()
         current()
-        task = asyncio.create_task(asyncio.to_thread(install_meta_toolkit_wheels,
-            meta_path, toolkit_path, meta=meta, toolkit=toolkit,
+        task = asyncio.create_task(asyncio.to_thread(install, *paths, **expectations,
             deployment_root=self.destination, site_packages=site_packages,
             sdk_python=sdk_python, require_current=current,
             dependency_requirements=dependency_requirements, dependency_wheels=dependency_wheels,
@@ -871,6 +965,9 @@ class Supervisor:
         """Retain the existing installer's owned artifact receipt, not a version guess."""
         if self._candidate_runtime_target(files) is not None:
             proof = self._verify_candidate_runtime(files)
+            if proof["source"] == "meta-product":
+                return {"native_binary_sha256": proof["binaries"]["rpc_gateway"]["binary_sha256"],
+                    "native_binary_version": proof["version"], "native_binary_source": proof["source"]}
             if proof["source"] == "meta-toolkit-product":
                 return {"native_binary_sha256": proof["binaries"]["toolkit_gateway"]["binary_sha256"],
                     "native_binary_version": proof["version"], "native_binary_source": proof["source"],
@@ -910,7 +1007,7 @@ class Supervisor:
             files, artifacts, require_current = product_inputs
             from .deployment import product_runtime_source
             from .runtime_dependencies import verify_runtime
-            from .runtime_selection import selected_runtime_version
+            from .runtime_selection import MetaRuntimeTarget, selected_runtime_version
             from .templates.install_candidate import verify_selected_application_dependencies
             from .product_runtime_custody import await_product_validation
             source_custody = getattr(self, "_product_source_custody", None)
@@ -925,7 +1022,9 @@ class Supervisor:
             await await_product_validation(source_custody, verify_selected_application_dependencies,
                 files.get("requirements.application.txt", (b"", 0o644))[0], artifacts)
             require_current()
-            journal(self.directory, "Installing the exact selected Meta/Toolkit SDK pair and native prefix.",
+            meta_only = type(target) is MetaRuntimeTarget
+            journal(self.directory, "Installing the selected Meta SDK." if meta_only else
+                "Installing the exact selected Meta/Toolkit SDK pair and native prefix.",
                 status="installing", phase="install")
             async def command(*args, **kwargs):
                 require_current()
@@ -1417,8 +1516,10 @@ class Supervisor:
                 _, files = checked_package(self.directory, "package.zip", current["package_sha256"])
                 if json.loads(files["deployment.json"][0]) != definition:
                     raise RuntimeError("The candidate startup definition differs from its checked package.")
-                from .runtime_selection import MetaToolkitRuntimeTarget
-                if type(self._candidate_runtime_target(files)) is MetaToolkitRuntimeTarget and application_startup is None:
+                from .runtime_selection import MetaRuntimeTarget, MetaToolkitRuntimeTarget
+                target = self._candidate_runtime_target(files)
+                if (type(target) is MetaRuntimeTarget
+                        or type(target) is MetaToolkitRuntimeTarget and application_startup is None):
                     from .deployment import PRODUCT_CONFIGURE_REQUIRED
                     raise DraftConflict(PRODUCT_CONFIGURE_REQUIRED)
                 candidate_proof = await asyncio.to_thread(self._verify_candidate_runtime, files)
@@ -1437,7 +1538,7 @@ class Supervisor:
         self.gateway_shutdown_horizon_ms = None
         journal(self.directory, "Starting your application and bootstrapping its native agents.",
                 status="starting", phase="start", startup_attempt_id=attempt_id, startup_console_health=None,
-                gateway_shutdown_horizon_ms=None, admission_health=None,
+                gateway_shutdown_horizon_ms=None, admission_health=None, startup_steps=None,
                 startup_port_observation={**observation, "attempt_id": attempt_id,
                     "deployment_id": current["deployment_id"], "package_sha256": current["package_sha256"]},
                 **({"startup_candidate_runtime_proof": candidate_proof} if candidate_proof is not None else {}),
@@ -1452,7 +1553,9 @@ class Supervisor:
             require_bootstrap_original()
             self.require_child_slot()
         read_fd, write_fd = os.pipe()
-        environment = {**self.environment, "MOBKIT_LAUNCH_READY_FD": str(write_fd)}
+        # The second variable tells the application that this worker follows
+        # the startup steps it reports on the pipe; without it, it reports none.
+        environment = {**self.environment, "MOBKIT_LAUNCH_READY_FD": str(write_fd), STARTUP_STEPS_VARIABLE: "1"}
         process = None
         reader = asyncio.StreamReader(limit=MAX_READY_BYTES)
         protocol = asyncio.StreamReaderProtocol(reader)
@@ -1489,18 +1592,42 @@ class Supervisor:
         try:
             if cancelled or self.stop.is_set():
                 raise asyncio.CancelledError
-            startup_timeout = START_TIMEOUT
+            clock = asyncio.get_running_loop().time
+            # One wait ends at `deadline`. A child that reports nothing has
+            # START_TIMEOUT. Each step it reports starts the wait again, for
+            # STARTUP_STEP_SILENCE and never past `limit`, the end of the
+            # whole start. A step can only renew the wait: readiness comes
+            # from the readiness line alone.
+            deadline = clock() + START_TIMEOUT
+            limit = clock() + STARTUP_STEPS_TIMEOUT
+            reported_steps, last_step, agents_reported, admission_pending = 0, None, [], False
+            # The agent runtime's own start: "ahead" until the first step
+            # that announces it, "under way" until the step that reports it
+            # ready, "over" from then on. It is entered once. While it is
+            # under way the wait has no silence limit and ends at `limit`.
+            runtime_start, runtime_phase = "ahead", None
             pending_budget_attempted = False
             while True:
-                done, _ = await asyncio.wait({started, exited, stopped}, timeout=startup_timeout, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait({started, exited, stopped}, timeout=max(0, deadline - clock()),
+                                             return_when=asyncio.FIRST_COMPLETED)
                 if stopped in done:
                     raise asyncio.CancelledError
                 if exited in done:
                     # A child that refused its source custody said why before exiting.
                     refusal = await self._startup_refusal(started)
                     raise RuntimeError(refusal or f"The application stopped before startup verification (exit {process.returncode}).")
-                if started not in done:
-                    raise TimeoutError("The application did not finish native startup verification in time. Rebuild a package with the current host if it lacks Forge readiness reporting.")
+                # The limit is the limit: a line that is waiting when it has
+                # passed is not read, so an application that writes lines
+                # without a pause is ended like one that writes none.
+                if started not in done or clock() >= deadline:
+                    if last_step is None or admission_pending:
+                        raise TimeoutError("The application did not finish native startup verification in time. Rebuild a package with the current host if it lacks Forge readiness reporting.")
+                    if runtime_start == "under way":
+                        phase = "" if runtime_phase is None else f" Its last startup phase: {runtime_phase}."
+                        raise TimeoutError(f"The agent runtime did not finish starting within {STARTUP_STEPS_TIMEOUT} seconds, the limit of a whole start.{phase}")
+                    if deadline >= limit:
+                        raise TimeoutError(f"The application did not finish starting within {STARTUP_STEPS_TIMEOUT} seconds. Its last reported step: {last_step}")
+                    raise TimeoutError(f"The application reported nothing for {STARTUP_STEP_SILENCE} seconds after this step: {last_step}")
                 startup = started.result()
                 if not startup:
                     raise RuntimeError("The application closed its startup verification channel before reporting readiness. Inspect the runtime logs for the native startup failure.")
@@ -1511,6 +1638,33 @@ class Supervisor:
                     payload = json.loads(startup)
                 except (ValueError, UnicodeError):
                     raise ValueError("The application returned invalid startup evidence. Inspect the runtime logs and rebuild the checked package.") from None
+                if isinstance(payload, dict) and "progress" in payload:
+                    if len(payload) != 1:
+                        # A step carries nothing else, least of all readiness.
+                        raise ValueError("The application returned invalid startup evidence. Inspect the runtime logs and rebuild the checked package.")
+                    record = payload["progress"]
+                    # A line past the size or the count of steps is read and
+                    # changes nothing, the agent runtime's start included.
+                    sentence = (None if admission_pending or len(startup) > MAX_STARTUP_STEP_BYTES
+                                or reported_steps >= MAX_STARTUP_STEPS
+                                else startup_step(record, definition, agents_reported))
+                    started = asyncio.create_task(reader.readline())
+                    if sentence is None:
+                        continue
+                    reported_steps, last_step = reported_steps + 1, sentence
+                    if record["step"] == "runtime_starting" and runtime_start == "ahead":
+                        runtime_start = "under way"
+                    elif record["step"] == "runtime_ready" and runtime_start == "under way":
+                        runtime_start = "over"
+                    elif record["step"] == "gateway_phase" and runtime_start == "under way":
+                        runtime_phase = record["phase"]
+                    deadline = limit if runtime_start == "under way" else min(clock() + STARTUP_STEP_SILENCE, limit)
+                    # The record says how long this wait still runs: the update
+                    # of a background service waits for its start by it.
+                    journal(self.directory, sentence, status="starting", phase="start",
+                            runtime_pid=process.pid, process_live=True,
+                            startup_steps=startup_steps_record(attempt_id, reported_steps, deadline - clock()))
+                    continue
                 try:
                     bootstrap, url = readiness(payload, definition, process.pid, self.port)
                 except NativeAdmissionPending as pending:
@@ -1518,7 +1672,7 @@ class Supervisor:
                         status="starting", phase="start", bootstrap=pending.bootstrap,
                         admission_health={"attempt_id": attempt_id, **pending.admission},
                         console_url=None, runtime_pid=process.pid, process_live=True,
-                        health="pending", health_checked_at=now())
+                        health="pending", health_checked_at=now(), startup_steps=None)
                     if self.service_owned and not pending_budget_attempted:
                         # Admission may remain pending while the gateway owns
                         # durable sessions. Size a Stop for the unreported
@@ -1530,7 +1684,7 @@ class Supervisor:
                     # silent child must fail instead of holding startup open.
                     # This performs no admission or retry.
                     started = asyncio.create_task(reader.readline())
-                    startup_timeout = PENDING_HEALTH_WINDOW
+                    deadline, admission_pending = clock() + PENDING_HEALTH_WINDOW, True
                     continue
                 break
             horizon_ms = reported_gateway_horizon(payload)
@@ -1538,7 +1692,7 @@ class Supervisor:
             journal(self.directory, "Native agents finished bootstrap. Checking the actual Console before publishing readiness.",
                     status="starting", phase="start", bootstrap=bootstrap, console_url=None, runtime_pid=process.pid,
                     process_live=True, health="unknown", health_checked_at=now(), admission_health=None,
-                    gateway_shutdown_horizon_ms=horizon_ms)
+                    gateway_shutdown_horizon_ms=horizon_ms, startup_steps=None)
             self.gateway_shutdown_horizon_ms = horizon_ms
             if self.service_owned:
                 # An application that reports nothing is sized for the
@@ -1707,12 +1861,12 @@ async def _install_selected_product(supervisor, artifacts, require_current, comm
         *, source_custody=None, files=None, report_progress=lambda message: None):
     """Prepare selected bytes using the original child executor and fence.
 
-    Only stdlib venv/site inspection and the existing selected SDK-pair owner
+    Only stdlib venv/site inspection and the selected SDK installer
     run here. Neither an authored shell installer nor a native runtime starts.
     """
-    from .connect_application_startup import _joined
-    from .templates.install_candidate import (owned_directory, install_meta_toolkit_prefix,
-        _sdk_location)
+    from .meta_host_startup import _joined
+    from .runtime_selection import MetaRuntimeTarget
+    from .templates.install_candidate import owned_directory, _sdk_location
     from .product_runtime_custody import (await_product_validation, require_product_source,
         require_product_installation)
     from .deployment import _DestinationSourceObservation, selected_host_refusal, selected_interpreter_refusal
@@ -1796,10 +1950,17 @@ async def _install_selected_product(supervisor, artifacts, require_current, comm
     current()
     target = artifacts.selection
     report_progress("Installing the agent software and its dependencies.")
-    await supervisor.install_selected_sdk_pair(target.meta_wheel.path, target.toolkit_wheel.path,
-        meta=target.meta, toolkit=target.toolkit, site_packages=site, sdk_python=python,
+    options = dict(meta=target.meta, site_packages=site, sdk_python=python,
         dependency_requirements=target.dependency_requirements, dependency_wheels=target.dependency_wheels,
-        require_current=files_current,
+        require_current=files_current)
+    if type(target) is MetaRuntimeTarget:
+        # The standalone gateway stays at the launcher's pinned location.
+        await supervisor.install_selected_meta_sdk(target.meta_wheel.path, **options)
+        current()
+        return {"sdk_python": python, "site_packages": site}
+    from .templates.install_candidate import install_meta_toolkit_prefix
+    await supervisor.install_selected_sdk_pair(target.meta_wheel.path, target.toolkit_wheel.path,
+        toolkit=target.toolkit, **options,
         **({"require_owner_current": current} if source_custody is not None else {}))
     current()
     report_progress("Copying and checking the native runtime files.")
@@ -2466,8 +2627,7 @@ async def run(directory, mode, *, update_selection=None, bootstrap_selection=Non
             from .deployment import DeploymentService
             from .deployment_application_bootstrap import require_bootstrap_history_settled
             from .deployment_updates import require_replacement_history_settled
-            from .connect_application_update_startup import _file_identity
-            from .connect_installer_caller import _private_directory
+            from .meta_host_startup import _file_identity, _private_directory
             current = read_receipt(directory)
             if current.get("update") is not None:
                 raise DraftConflict("Use the original selected product update or recovery owner; initial installation cannot replace it.")
@@ -2497,9 +2657,9 @@ async def run(directory, mode, *, update_selection=None, bootstrap_selection=Non
         receipt = read_receipt(directory)
         _, checked = checked_package(directory, "package.zip", receipt["package_sha256"])
         if "runtimeCandidate" in json.loads(checked["deployment.json"][0]):
-            from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
+            from .runtime_selection import PRODUCT_TARGET_TYPES, parse_candidate_selection
             selected = receipt.get("runtime_candidate")
-            if selected is None or type(parse_candidate_selection(selected)) is not MetaToolkitRuntimeTarget:
+            if selected is None or type(parse_candidate_selection(selected)) not in PRODUCT_TARGET_TYPES:
                 raise RuntimeError("A private runtime candidate requires its checked stopped-installation update; a fresh installation is not admitted.")
             if update_selection is not None or receipt.get("update") is not None:
                 raise DraftConflict("Use the original selected product update or recovery owner; initial installation cannot replace it.")
@@ -2507,8 +2667,7 @@ async def run(directory, mode, *, update_selection=None, bootstrap_selection=Non
                 from .deployment import PRODUCT_CONFIGURE_REQUIRED
                 raise DraftConflict(PRODUCT_CONFIGURE_REQUIRED)
             from .deployment import DeploymentService, product_runtime_source, OWNER_FILE
-            from .connect_application_update_startup import _file_identity
-            from .connect_installer_caller import _private_directory
+            from .meta_host_startup import _file_identity, _private_directory
             from .templates.install_candidate import verify_selected_application_dependencies
             destination = Path(receipt["destination"])
             initial_binding = DeploymentService._configuration_binding(receipt)
@@ -2526,9 +2685,9 @@ async def run(directory, mode, *, update_selection=None, bootstrap_selection=Non
                 checked.get("requirements.application.txt", (b"", 0o644))[0], initial_product)
             require_original()
     if mode in {"start", "service"} and original_bootstrap is None and update_selection is None:
-        from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
+        from .runtime_selection import PRODUCT_TARGET_TYPES, parse_candidate_selection
         selected = read_receipt(directory).get("runtime_candidate")
-        if selected is not None and type(parse_candidate_selection(selected)) is MetaToolkitRuntimeTarget:
+        if selected is not None and type(parse_candidate_selection(selected)) in PRODUCT_TARGET_TYPES:
             from .deployment import PRODUCT_CONFIGURE_REQUIRED
             raise DraftConflict(PRODUCT_CONFIGURE_REQUIRED)
     if mode == "service":

@@ -96,7 +96,9 @@ CONFINEMENT_SHELL_POSITIVE_COUNT := 6
 
 test-mcp-confinement-positive:
 	@echo "$(GREEN)Running confinement positive acceptance lane...$(NC)"
-	@status=0; \
+	@group="$${CONFINEMENT_GROUP-all}"; \
+	case "$$group" in all|native|hooks) ;; *) echo "Invalid confinement group: $$group" >&2; exit 2 ;; esac; \
+	status=0; \
 	MEERKAT_MCP_TEST_SERVER="$$(scripts/mcp-test-server-fixture)" || { \
 		echo "confinement lane: mcp-test-server fixture setup failed" >&2; \
 		status=1; \
@@ -110,13 +112,14 @@ test-mcp-confinement-positive:
 		fi; \
 	}; \
 	suite() { \
+		[ "$$group" = all ] || [ "$$group" = "$$4" ] || return 0; \
 		exact_count "$$1" "$$2" "$$3" || status=1; \
 		$(CARGO) nextest run --locked --all-features $$1 --run-ignored all --no-tests=fail --no-fail-fast -E "$$2" || status=1; \
 	}; \
-	suite "-p meerkat-mcp --lib" '$(CONFINEMENT_MCP_POSITIVE)' $(CONFINEMENT_MCP_POSITIVE_COUNT); \
-	suite "-p meerkat --lib --test command_hook_confinement" '$(CONFINEMENT_HOOK_POSITIVE)' $(CONFINEMENT_HOOK_POSITIVE_COUNT); \
-	suite "-p meerkat-sandbox --test process_confinement --test compiled_confinement" '$(CONFINEMENT_SANDBOX_POSITIVE)' $(CONFINEMENT_SANDBOX_POSITIVE_COUNT); \
-	suite "-p meerkat-tools --lib" '$(CONFINEMENT_SHELL_POSITIVE)' $(CONFINEMENT_SHELL_POSITIVE_COUNT); \
+	suite "-p meerkat-mcp --lib" '$(CONFINEMENT_MCP_POSITIVE)' $(CONFINEMENT_MCP_POSITIVE_COUNT) native; \
+	suite "-p meerkat --lib --test command_hook_confinement" '$(CONFINEMENT_HOOK_POSITIVE)' $(CONFINEMENT_HOOK_POSITIVE_COUNT) hooks; \
+	suite "-p meerkat-sandbox --test process_confinement --test compiled_confinement" '$(CONFINEMENT_SANDBOX_POSITIVE)' $(CONFINEMENT_SANDBOX_POSITIVE_COUNT) native; \
+	suite "-p meerkat-tools --lib" '$(CONFINEMENT_SHELL_POSITIVE)' $(CONFINEMENT_SHELL_POSITIVE_COUNT) native; \
 	exit $$status
 
 .PHONY: test-macos-confinement
@@ -329,15 +332,20 @@ lint-feature-matrix:
 	$(CARGO) clippy -p rkat --no-default-features --features session-store,mcp
 	$(CARGO) clippy -p meerkat-rpc --no-default-features
 
-# Check formatting
+# Check formatting. `cargo fmt` goes from each crate's root through `mod`
+# declarations only: a Rust source that a crate mounts with `include!` is
+# checked by scripts/fmt-included-sources.mjs, which names those sources and
+# refuses to run when one is missing from its list.
 fmt-check:
 	@echo "$(GREEN)Checking formatting...$(NC)"
 	$(CARGO) fmt --all -- --check
+	node scripts/fmt-included-sources.mjs --check
 
-# Fix formatting
+# Fix formatting (the sources mounted with `include!` too, see fmt-check)
 fmt:
 	@echo "$(GREEN)Fixing formatting...$(NC)"
 	$(CARGO) fmt --all
+	node scripts/fmt-included-sources.mjs
 
 # Security audit using cargo-deny, over every feature set the releases ship:
 # the whole workspace with default features (each of Core's four binaries
@@ -423,8 +431,11 @@ ci-lanes-selftest-evidence:
 	@node scripts/ci-release-projection-selftest.mjs
 	@echo "$(GREEN)Checking that the CI gate requires exactly the lanes the job conditions run...$(NC)"
 	@node scripts/ci-gate-consistency-selftest.mjs
-	@echo "$(GREEN)Checking that every lane that runs the SDK suites builds and requires their WorkGraph named audiences rows...$(NC)"
+	@echo "$(GREEN)Checking that every lane that runs the SDK suites builds and requires their WorkGraph named audiences rows and their skill resources rows...$(NC)"
 	@node scripts/ci-sdk-workgraph-audience-rows-selftest.mjs
+	@echo "$(GREEN)Checking that every Meta SDK test file that reaches a built gateway is a named case or listed with its reason...$(NC)"
+	@$(PYTHON) meta/scripts/verify-sdk-gateway-rows.py --selftest
+	@$(PYTHON) meta/scripts/verify-sdk-gateway-rows.py
 	@echo "$(GREEN)Self-testing the product-scoped CI evidence the release gates read...$(NC)"
 	@node scripts/ci-product-evidence-selftest.mjs
 	@echo "$(GREEN)Self-testing the reasoning effort execution receipt (generator, schemas, row manifest)...$(NC)"
@@ -433,6 +444,8 @@ ci-lanes-selftest-evidence:
 	@node scripts/ci-push-base-selftest.mjs
 	@echo "$(GREEN)Self-testing the sections a self-test shares out over worker processes...$(NC)"
 	@node scripts/ci-selftest-sections-selftest.mjs
+	@echo "$(GREEN)Self-testing the format step for the Rust sources mounted with include! (its list fits the workspace; an unlisted mount stops it)...$(NC)"
+	@node scripts/fmt-included-sources-selftest.mjs
 	@scripts/test-ci-clippy-sccache-wrapper.sh
 	@scripts/test-setup-sccache-ci.sh
 	@scripts/test-ci-release-downloads.sh
@@ -488,6 +501,7 @@ path-classifier-selftest-classifiers:
 	@bash scripts/tests/require_python_test.sh
 	@bash scripts/tests/require_bash_test.sh
 	@bash scripts/tests/live_gate_selftest.sh
+	@bash scripts/tests/catalog_rows_changed_selftest.sh
 	@node scripts/ci-action-pins-selftest.mjs
 	@node scripts/buildbuddy-edge-changes-selftest.mjs
 	@node scripts/rust-source-text-selftest.mjs
@@ -497,6 +511,7 @@ path-classifier-selftest-classifiers:
 tlc-lane-selftest:
 	@echo "$(GREEN)Self-testing the TLC lane's parts over a stand-in tlc...$(NC)"
 	@bash scripts/tests/xtask_scripts_dogma_gates.sh --lane-rows parts
+	@python3 scripts/tests/test_exclusivity_guard_prefix.py
 
 buildbuddy-install:
 	@echo "$(GREEN)Installing pinned BuildBuddy CLI...$(NC)"
@@ -644,8 +659,13 @@ turbo-s-oracle-gate:
 	@echo "$(GREEN)Checking Turbo S scenarios for soft checks...$(NC)"
 	@scripts/turbo-s-oracle-gate
 
+# The fixture test runs first: on scratch trees the scan must still pass over
+# the credentials file a hosted run's sign-in step writes into the checkout
+# root, and fail, listing file names and no line, on a reference in any other
+# file.
 deprecated-backend-gate:
 	@echo "$(GREEN)Checking for deprecated backend references...$(NC)"
+	@scripts/test-deprecated-backend-scan.sh
 	@scripts/deprecated_backend_scan.sh
 
 # Lint every workflow under .github/workflows, and through them the local
@@ -654,16 +674,17 @@ deprecated-backend-gate:
 # names a context its key does not have, an unknown key, a `needs` on a job
 # that does not exist, an input a local action or a reusable workflow does not
 # declare, a configuration variable .github/actionlint.yaml does not list.
-# The lint's own checks fail what the linter passes over: a `uses:` of a
-# local path that is no action or workflow of the tree, a local action no
-# workflow uses, an ignore in the lint's configuration, a workflow started
-# by `pull_request_target`, and the other spellings a workflow is written
-# with where those checks read one (a step in flow style, a `uses` value on
-# the next line, an event that is no plain name, a configuration line that
-# is no plain key or item). Not read: the steps inside a composite action,
-# the `run:` scripts, the inputs of another repository's action, whether a
-# `secrets.` name exists, and a file written to be misread (the script's
-# header names the forms).
+# The lint's own checks fail what the linter passes over: a step whose local
+# action the linter looked up and did not find (read from its debug output,
+# however the step is written), a `uses` that holds an expression (read from
+# the file's lines; scripts/workflow-lint.sh names the forms it reads), a
+# local action the linter read for no workflow, an ignore in the lint's
+# configuration, a workflow started by `pull_request_target`, an event of
+# `on:` that is no plain name, a configuration line that is no plain key or
+# item, and a step through the release tooling checkout that is not
+# `uses: ./.release-tooling/<path>` on one line. Not read: the steps inside
+# a composite action, the `run:` scripts, the inputs of another repository's
+# action, and whether a `secrets.` name exists.
 # The target is a step of the required `Builder check` and of ci.yml's
 # Format + governance job.
 # The fixture test runs first: the same command must still fail on each
@@ -732,8 +753,9 @@ machine-verify: xtask-build
 	./crates/xtask/tests/machine_verify_all_tlc_test.sh $(XTASK_BIN) $(if $(MACHINE_VERIFY_PART),--part $(MACHINE_VERIFY_PART))
 
 # Every group validates the whole nightly partition before its model sweep.
-# Generic real TLC controls run once, in session_document; without a group
-# the local target still runs every companion and all the generic controls.
+# Generic semantic/enum/record-shape/OOM controls run once in session_document. Generic
+# guard-prefix, permutation and dead-binding controls run once in workgraph;
+# they are generic controls. With no group, every companion and control runs once.
 machine-verify-exclusivity: xtask-build
 	./scripts/repo-cargo test \
 		$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-schema) \
@@ -745,13 +767,77 @@ machine-verify-exclusivity: xtask-build
 			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
 			--test artifacts_semantic_model exclusivity_ && \
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
+			--test structural_enum_domains structural_enum_domains_preserve_values_and_reject_marker_erasure && \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
+			--test operation_source_domains operation_source_domains_validate_complete_records_and_reject_field_erasure && \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p meerkat-machine-codegen) \
+			--test operation_source_domains session_llm_generated_helpers_and_malformed_shape_controls && \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib exclusivity_tlc_oom_is_a_visible_failure; \
 	fi
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = workgraph ]; then \
+		guard_prefix_root=; \
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
-			--lib workgraph_claim_witness_tlc_controls; \
+			--lib workgraph_claim_witness_tlc_controls && \
+		python3 scripts/tests/test_exclusivity_guard_prefix.py && \
+		guard_prefix_root=$$(mktemp -d "$${TMPDIR:-/tmp}/meerkat-guard-prefix-controls.XXXXXX") && \
+		MEERKAT_GUARD_PREFIX_CONTROLS="$$guard_prefix_root/exports" ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib guard_prefix_controls:: && \
+		python3 scripts/verify-exclusivity-guard-prefix.py --suite guard-prefix \
+			--exports "$$guard_prefix_root/exports" --output "$$guard_prefix_root/tlc"; \
+		guard_prefix_status=$$?; \
+		if [ -n "$${guard_prefix_root:-}" ]; then \
+			if [ "$$guard_prefix_status" -eq 0 ]; then \
+				rm -rf -- "$$guard_prefix_root" || exit $$?; \
+			else \
+				printf 'Guard-prefix controls failed (status %s); inputs and results retained at %s\n' "$$guard_prefix_status" "$$guard_prefix_root" >&2; \
+			fi; \
+		fi; \
+		[ "$$guard_prefix_status" -eq 0 ] || exit "$$guard_prefix_status"; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = workgraph ]; then \
+		guard_permutation_root=; \
+		guard_permutation_root=$$(mktemp -d "$${TMPDIR:-/tmp}/meerkat-guard-permutation-controls.XXXXXX") && \
+		MEERKAT_GUARD_PERMUTATION_CONTROLS="$$guard_permutation_root/exports" ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib guard_permutation_controls:: && \
+		python3 scripts/verify-exclusivity-guard-prefix.py --suite guard-permutation \
+			--exports "$$guard_permutation_root/exports" --output "$$guard_permutation_root/tlc"; \
+		guard_permutation_status=$$?; \
+		if [ -n "$${guard_permutation_root:-}" ]; then \
+			if [ "$$guard_permutation_status" -eq 0 ]; then \
+				rm -rf -- "$$guard_permutation_root" || exit $$?; \
+			else \
+				printf 'Guard-permutation controls failed (status %s); inputs and results retained at %s\n' "$$guard_permutation_status" "$$guard_permutation_root" >&2; \
+			fi; \
+		fi; \
+		[ "$$guard_permutation_status" -eq 0 ] || exit "$$guard_permutation_status"; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = workgraph ]; then \
+		dead_binding_root=; \
+		dead_binding_root=$$(mktemp -d "$${TMPDIR:-/tmp}/meerkat-dead-binding-controls.XXXXXX") && \
+		MEERKAT_DEAD_BINDING_CONTROLS="$$dead_binding_root/exports" ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib guard_dead_binding_controls:: && \
+		python3 scripts/verify-exclusivity-guard-prefix.py --suite dead-binding \
+			--exports "$$dead_binding_root/exports" --output "$$dead_binding_root/tlc"; \
+		dead_binding_status=$$?; \
+		if [ -n "$${dead_binding_root:-}" ]; then \
+			if [ "$$dead_binding_status" -eq 0 ]; then \
+				rm -rf -- "$$dead_binding_root" || exit $$?; \
+			else \
+				printf 'Dead-binding controls failed (status %s); inputs and results retained at %s\n' "$$dead_binding_status" "$$dead_binding_root" >&2; \
+			fi; \
+		fi; \
+		[ "$$dead_binding_status" -eq 0 ] || exit "$$dead_binding_status"; \
 	fi
 
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = mob ]; then \
@@ -787,6 +873,18 @@ machine-verify-exclusivity: xtask-build
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib finite_switch_approval_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib deep_finite_switch_domain_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib live_token_tlc_controls; \
 	fi
 
@@ -800,6 +898,24 @@ machine-verify-exclusivity: xtask-build
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib routing_handoff_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib deep_handoff_domain_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib deep_operation_source_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = meerkat ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib deep_peer_overlay_tlc_controls; \
 	fi
 
 	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = mob ]; then \
@@ -818,6 +934,12 @@ machine-verify-exclusivity: xtask-build
 		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
 			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
 			--lib work_declared_release_tlc_controls; \
+	fi
+
+	@if [ -z "$(MACHINE_EXCLUSIVITY_GROUP)" ] || [ "$(MACHINE_EXCLUSIVITY_GROUP)" = remaining ]; then \
+		MEERKAT_EXCLUSIVITY_TLC=1 ./scripts/repo-cargo nextest run --no-tests=fail --test-threads=1 \
+			$$(node scripts/core-workspace-args.mjs --tests -p xtask) --features machine-authority \
+			--lib actor_materialization_tlc_controls; \
 	fi
 
 # Deep-profile TLC (deep.cfg, -coverage 1, every witness with its completion
@@ -1161,6 +1283,7 @@ bump-sdk-versions:
 regen-schemas:
 	@echo "$(GREEN)Emitting schemas...$(NC)"
 	$(CARGO) run -p meerkat-contracts --features schema --bin emit-schemas
+	$(CARGO) run -p meerkat-files --example emit-file-schemas
 	@echo "$(GREEN)Running SDK codegen...$(NC)"
 	$(PYTHON) tools/sdk-codegen/generate.py
 	@echo "$(GREEN)Syncing Bazel package-version metadata...$(NC)"
@@ -1206,18 +1329,23 @@ semver-breaks-meta:
 # `rpc_dispatch_path_fits_debug_worker_stack_budget` (4 MiB at opt-level 0).
 # Nightly only: a release build of meerkat-rpc's tests is minutes of runner
 # time that must not land on the release path.
+# The router tests live in the library. Filter at Cargo target selection
+# in both phases so nextest never builds unrelated integration binaries.
+# The nightly job supplies the MCP fixture separately before this target.
 stack-budget-release:
 	@echo "$(GREEN)Measuring the RPC dispatch path on 1 MiB release worker stacks...$(NC)"
-	$(CARGO) nextest run --release -p meerkat-rpc --all-features --no-run
+	$(CARGO) nextest run --release -p meerkat-rpc --all-features --lib --no-run
 	@# RUST_MIN_STACK sizes every spawned thread of every process it reaches,
 	@# rustc's included (it segfaults at 1 MiB), so build first and only run
 	@# the test binaries under the budget.
-	RUST_MIN_STACK=1048576 $(CARGO) nextest run --release -p meerkat-rpc --all-features --no-fail-fast -E 'test(/router::tests::/)'
+	RUST_MIN_STACK=1048576 $(CARGO) nextest run --release -p meerkat-rpc --all-features --lib --no-fail-fast -E 'test(/router::tests::/)'
 
 semver-breaks-selftest:
 	@echo "$(GREEN)Self-testing the semver-breaks gates...$(NC)"
 	@$(PYTHON) scripts/test_check_semver_breaks.py
 	@$(PYTHON) scripts/test_semver_changed_crates.py
+	@$(PYTHON) scripts/test_meta_semver_baseline.py
+	@$(PYTHON) scripts/test_core_semver_baseline.py
 	@$(PYTHON) scripts/test_verify_semver_recovery_evidence.py
 	@PYTHON=$(PYTHON) scripts/test-semver-baseline.sh
 	@PYTHON=$(PYTHON) scripts/test-semver-readiness-workflow-contract.sh
@@ -1282,8 +1410,8 @@ release-web-sdk:
 	@scripts/release-workflow-dispatch --mode web-sdk
 
 # Pre-tag prebuild of the release commit already on main (VERSION=vX.Y.Z):
-# builds and attests every release artifact, publishes nothing; the tag run of
-# that exact commit then publishes them instead of rebuilding.
+# Start Core, both Meta tiers and the Connect and Forge downloads together.
+# Each product verifies its candidates before publication.
 release-prebuild:
 	@echo "$(GREEN)Dispatching release prebuild workflow...$(NC)"
 	@scripts/release-workflow-dispatch --mode prebuild
@@ -1474,7 +1602,7 @@ help:
 	@echo "  $(GREEN)release-assets$(NC)        - Dispatch binary asset release/recovery workflow"
 	@echo "  $(GREEN)release-packages$(NC)      - Dispatch registry package release/recovery workflow"
 	@echo "  $(GREEN)release-web-sdk$(NC)       - Dispatch Web SDK package recovery workflow"
-	@echo "  $(GREEN)release-prebuild$(NC)      - Dispatch the pre-tag prebuild of the release commit on main"
+	@echo "  $(GREEN)release-prebuild$(NC)      - Prebuild Core, Meta, Connect and Forge together on main"
 	@echo "  $(GREEN)publish-dry-run$(NC)       - Dry-run cargo publish for all crates"
 	@echo "  $(GREEN)publish-dry-run-python$(NC) - Dry-run Python SDK publish check (build + twine check)"
 	@echo "  $(GREEN)publish-dry-run-typescript$(NC)- Dry-run TypeScript SDK publish check (npm publish --dry-run)"

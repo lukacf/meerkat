@@ -7,7 +7,7 @@
 // record, the agent's details, Routing). Pure module (no React): the rail's
 // node test bundle loads it.
 
-import { memberKickoffNotice, memberKickoffPhaseLabel, type MemberKickoffNotice } from "../../../../packages/console-core/src/member-kickoff";
+import { MEMBER_KICKOFF_FRAME_KIND, memberKickoffNotice, memberKickoffPhaseLabel, memberKickoffRecord, type MemberKickoffNotice } from "../../../../packages/console-core/src/member-kickoff";
 import {
   EMPTY_AGENT_DIRECTORY,
   agentDisplayName,
@@ -59,6 +59,7 @@ export interface SignalGroup {
 export interface PendingApprovalLike {
   pendingId: string;
   action: string;
+  actionId?: string;
   actorId?: string;
   rationale?: string;
   riskTier?: string;
@@ -118,7 +119,9 @@ function recordOf(value: unknown): Record<string, unknown> {
 function textFromValue(value: unknown): string {
   if (typeof value === "string") {
     const trimmed = value.trim();
-    if (!trimmed) return "";
+    // Only a JSON object, array or quoted string can supply different
+    // display text. A typical burst is plain text from many agents.
+    if (trimmed[0] !== "{" && trimmed[0] !== "[" && trimmed[0] !== '"') return trimmed;
     try {
       return textFromValue(JSON.parse(trimmed)) || trimmed;
     } catch {
@@ -294,11 +297,10 @@ function chatTarget(frame: ConsoleFrame): SignalTarget | undefined {
 function signalFromFrame(
   frame: ConsoleFrame,
   displayName: NameResolver,
-  directory: AgentDirectory | undefined,
+  classified: ReturnType<typeof classifyFrame>,
   turnLabels?: ReadonlyMap<string, string>,
 ): Signal | null {
   const data = recordOf(frame.data);
-  const classified = classifyFrame(frame, directory);
   const severity: SignalSeverity = classified.severity === "crit" ? "critical" : classified.severity === "warn" ? "warning" : "info";
   const base = {
     id: frame.id || `${frame.event}:${frame.timestampMs || 0}`,
@@ -370,6 +372,23 @@ function signalFromFrame(
         label: `${comms.incoming ? "Received from" : "Sent to"} ${peer}`,
         detail: truncate(comms.detail || "Peer comms"),
         target: chatTarget(frame),
+      };
+    }
+    case MEMBER_KICKOFF_FRAME_KIND: {
+      // The member's own record of its kickoff, whoever was told of it: the
+      // words of a peer's notice, and why a failed one failed.
+      const kickoff = memberKickoffRecord(data);
+      if (!kickoff) break;
+      const member = base.agent;
+      const failed = kickoff.phase === "failed";
+      const name = displayName(member);
+      return {
+        ...base,
+        id: `kickoff:${frame.id || frame.timestampMs || member}`,
+        severity: failed ? "warning" : base.severity,
+        label: `Kickoff ${memberKickoffPhaseLabel(kickoff.phase).toLowerCase()}`,
+        detail: truncate(failed && kickoff.error ? `${name} · ${kickoff.error}` : kickoff.role ? `${name} (${kickoff.role})` : name),
+        target: { kind: "agent", identity: member },
       };
     }
     case "interaction_complete": {
@@ -511,6 +530,7 @@ export function approvalSignal(approval: PendingApprovalLike, nowMs: number = Da
   if (approval.status && approval.status !== "pending") return null;
   if (approval.deadlineAtMs !== undefined && approval.deadlineAtMs < nowMs) return null;
   const actor = approval.actorId?.trim() || approval.origin?.identity?.trim() || "_system";
+  const label = approval.action === approval.actionId ? humanizeEnum(approval.action) : approval.action;
   const raw: ConsoleFrame = {
     id: `approval:${approval.pendingId}`,
     event: "approval_pending",
@@ -523,7 +543,7 @@ export function approvalSignal(approval: PendingApprovalLike, nowMs: number = Da
     id: `approval:${approval.pendingId}`,
     severity: "warning",
     label: "Approval requested",
-    detail: truncate(approval.action || approval.rationale || "Waiting for a decision"),
+    detail: truncate(label || approval.rationale || "Waiting for a decision"),
     agent: actor,
     atMs: approval.createdAtMs ?? nowMs,
     raw,
@@ -582,8 +602,11 @@ function detailForGroup(items: Signal[]): string {
 
 /** Where a group leads: its strongest item's target, a turn's chat. */
 function targetForGroup(items: Signal[]): SignalTarget | undefined {
-  const ranked = items.slice().sort((a, b) => rank(b.severity) - rank(a.severity));
-  return ranked.find((item) => item.target)?.target;
+  let best: Signal | undefined;
+  for (const item of items) {
+    if (item.target && (!best || rank(item.severity) > rank(best.severity))) best = item;
+  }
+  return best?.target;
 }
 
 function rank(severity: SignalSeverity): number {
@@ -598,6 +621,7 @@ function groupSignals(signals: Signal[]): SignalGroup[] {
   const byId = new Map<string, SignalGroup>();
   const bursts = new Map<string, SignalGroup>();
   const burstGroups = new Set<SignalGroup>();
+  const itemKeys = new Map<string, Set<string>>();
   for (const signal of signals) {
     let key = groupKeyFor(signal);
     // Signals of no turn that repeat (one agent, one kind, close together)
@@ -613,23 +637,21 @@ function groupSignals(signals: Signal[]): SignalGroup[] {
     }
     const existing = byId.get(key);
     if (existing) {
-      const seenItemKeys = new Set(existing.items.map(semanticSignalKey));
-      if (!seenItemKeys.has(semanticSignalKey(signal))) {
+      const seen = itemKeys.get(key) ?? new Set([semanticSignalKey(existing.items[0])]);
+      itemKeys.set(key, seen);
+      const itemKey = semanticSignalKey(signal);
+      if (!seen.has(itemKey)) {
+        seen.add(itemKey);
         existing.items.push(signal);
       }
       existing.severity = strongerSeverity(existing.severity, signal.severity);
-      existing.title = titleForGroup(existing.items);
-      existing.detail = detailForGroup(existing.items);
-      existing.agent = existing.items[0]?.agent || signal.agent;
-      existing.atMs = existing.items[0]?.atMs || signal.atMs;
-      existing.target = targetForGroup(existing.items);
       continue;
     }
     const group: SignalGroup = {
       id: key,
       severity: signal.severity,
-      title: titleForGroup([signal]),
-      detail: detailForGroup([signal]),
+      title: signal.label,
+      detail: signal.detail,
       agent: signal.agent,
       atMs: signal.atMs,
       items: [signal],
@@ -638,6 +660,14 @@ function groupSignals(signals: Signal[]): SignalGroup[] {
     byId.set(key, group);
     groups.push(group);
     if (key.startsWith("single:") && !signal.approval) bursts.set(`${signal.agent}\u0000${signal.label}`, group);
+  }
+  // Derive the summary once per group. Re-scanning on every item is
+  // quadratic for a burst or a heavily tooled turn.
+  for (const group of groups) {
+    if (group.items.length < 2) continue;
+    group.title = titleForGroup(group.items);
+    group.detail = detailForGroup(group.items);
+    group.target = targetForGroup(group.items);
   }
   // A burst keeps the id of its oldest signal, so new arrivals keep its row.
   for (const group of burstGroups) group.id = `burst:${group.items[group.items.length - 1].id}`;
@@ -675,13 +705,19 @@ export function buildSignalGroups(
   const seenSemantic = new Set<string>();
   const next: Signal[] = [];
   const window = frames.slice(0, 260);
-  // One logical event lists once: a live frame and its saved copy share the
-  // classifier's event key, and the live copy speaks (it names the sender).
-  const shown = new Map<string, ConsoleFrame>();
-  for (const frame of window) {
-    const key = classifyFrame(frame, directory).eventKey;
-    const held = shown.get(key);
-    if (!held || (held.sourceKind === "session_history" && frame.sourceKind !== "session_history")) shown.set(key, frame);
+  // One logical event lists once: the copies of it share the classifier's
+  // event key. A first-hand copy speaks before a second-hand one (a member's
+  // own kickoff record before a peer's notice of it), and a live copy before
+  // its saved one (it names the sender); among equals, the window's first.
+  const candidates = window.map(frame => {
+    const classified = classifyFrame(frame, directory);
+    const rank = (classified.secondHand ? 1 : 0) + (frame.sourceKind === "session_history" ? 2 : 0);
+    return { frame, classified, rank };
+  });
+  const shown = new Map<string, typeof candidates[number]>();
+  for (const entry of candidates) {
+    const held = shown.get(entry.classified.eventKey);
+    if (!held || entry.rank < held.rank) shown.set(entry.classified.eventKey, entry);
   }
   // Each turn's sender line, from its user_input frame.
   const turnLabels = new Map<string, string>();
@@ -689,9 +725,10 @@ export function buildSignalGroups(
     if (frame.event !== "user_input" || !frame.interactionId) continue;
     turnLabels.set(frame.interactionId, turnSenderLine(recordOf(frame.data), displayName(agentFor(frame))));
   }
-  for (const frame of window) {
-    if (shown.get(classifyFrame(frame, directory).eventKey) !== frame) continue;
-    const signal = signalFromFrame(frame, displayName, directory, turnLabels);
+  for (const entry of candidates) {
+    const { frame, classified } = entry;
+    if (shown.get(classified.eventKey) !== entry) continue;
+    const signal = signalFromFrame(frame, displayName, classified, turnLabels);
     if (!signal) continue;
     if (seen.has(signal.id)) continue;
     seen.add(signal.id);
@@ -721,15 +758,15 @@ export function groupMatchesPreset(
   watchedIdentities?: ReadonlySet<string>,
 ): boolean {
   if (preset.watchedOnly) {
-    const watched = watchedIdentities || new Set<string>();
+    if (!watchedIdentities?.size) return false;
     const isWatched = group.items.some((item) => {
       const identity = item.raw.identity || "";
-      return identity && watched.has(identity);
+      return identity && watchedIdentities.has(identity);
     });
     if (!isWatched) return false;
   }
-  const alertLevels = new Set((preset.alertLevels || []).map((level) => level.toLowerCase()));
-  if (alertLevels.size > 0 && !alertLevels.has(group.severity)) return false;
+  const levels = preset.alertLevels;
+  if (levels?.length && !levels.some((level) => level.toLowerCase() === group.severity)) return false;
   const eventTypes = preset.eventTypes;
   if (eventTypes?.length && !group.items.some((item) => eventTypes.includes(item.raw.event))) return false;
   return true;

@@ -972,6 +972,38 @@ impl LocalGrantAuthority {
             .transpose()
     }
 
+    /// Whether this owner is the one the host configured for a retained
+    /// journal. A restarted embedding must not silently adopt another root
+    /// or namespace from a valid but unrelated journal.
+    pub fn matches_configuration(
+        &self,
+        configuration: &LocalGrantConfiguration,
+    ) -> Result<bool, GrantRefusal> {
+        let owner = self.owner.lock().map_err(|_| GrantRefusal::Unavailable)?;
+        require_custody(&owner)?;
+        let state = owner.state();
+        Ok(
+            state.root.as_ref().map(GrantPrincipal::principal) == Some(&configuration.root)
+                && state.namespace.as_ref() == Some(&configuration.namespace)
+                && state.generation == configuration.generation,
+        )
+    }
+
+    /// Return the retained root-to-leaf coordinates for an exact reference.
+    /// These are historical facts, including after revocation. A caller
+    /// deciding use must still resolve the lineage for the actual executor.
+    pub fn retained_lineage(
+        &self,
+        reference: &GrantLineageRef,
+    ) -> Result<Vec<GrantLineageRef>, GrantRefusal> {
+        let owner = self.owner.lock().map_err(|_| GrantRefusal::Unavailable)?;
+        require_custody(&owner)?;
+        chain(&owner, exact_record(&owner, reference)?)?
+            .iter()
+            .map(|record| lineage_ref(&owner, record))
+            .collect()
+    }
+
     /// The references of the grants this owner issued and has not revoked
     /// whose id `select` selects, in id order. The read is of the owner's
     /// resident state: the owner holds every grant it issued in memory (a

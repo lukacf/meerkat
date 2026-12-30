@@ -58,6 +58,41 @@ pub struct MobMemberKickoffSnapshot {
     pub updated_at: SystemTime,
 }
 
+/// Whether a member's kickoff phases are told to its wired peers.
+///
+/// A host states it per spawn ([`crate::SpawnMemberSpec::kickoff_notices`]).
+/// The choice is recorded with the member, on its `MemberSpawned` row and in
+/// the roster, and the member's respawn and rotation keep it. It decides one
+/// thing: whether the mob sends the member's peers a lifecycle notice for
+/// each phase of its kickoff. The kickoff itself is the same for both
+/// values: the first message, the phases MobMachine holds and journals, what
+/// a restart reads to run an owed kickoff once, and the member's own status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum KickoffNotices {
+    /// Each phase of the member's kickoff is sent to every peer wired to it,
+    /// as a one-way lifecycle notice the receiving agent is shown. The
+    /// default, and what every release before this type did.
+    #[default]
+    WiredPeers,
+    /// No peer is sent a notice of the member's kickoff.
+    Off,
+}
+
+impl KickoffNotices {
+    /// Whether wired peers are sent the member's kickoff notices.
+    #[must_use]
+    pub fn tells_wired_peers(self) -> bool {
+        matches!(self, Self::WiredPeers)
+    }
+
+    /// Whether this is the default, which stored records leave out.
+    pub(crate) fn is_wired_peers(&self) -> bool {
+        self.tells_wired_peers()
+    }
+}
+
 /// Local session authority of a member's current generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MemberLocalSession {
@@ -233,6 +268,16 @@ pub struct Roster {
     #[serde(skip)]
     owed_kickoff_prompts:
         BTreeMap<AgentIdentity, (Generation, crate::event::RecordedKickoffPrompt)>,
+    /// The members whose incarnation was spawned with kickoff notices off,
+    /// with that incarnation's generation, from its `MemberSpawned` row
+    /// (`MemberSpawnedEvent::kickoff_notices`). A member that is not here
+    /// tells its wired peers, the default. The mob actor reads it where it
+    /// realizes a kickoff notice, and a respawn and a rotation read it for
+    /// the member's successor. MobMachine holds no copy: it emits the
+    /// notice effect for every kickoff phase of every member, and no
+    /// kickoff phase and no recovery step reads this record.
+    #[serde(skip)]
+    silent_kickoffs: BTreeMap<AgentIdentity, Generation>,
     /// The continuity intent each member's incarnation was spawned with, with
     /// that incarnation's generation, from its `MemberSpawned` row
     /// (`MemberSpawnedEvent::continuity_intent`): a same-session successor
@@ -598,6 +643,9 @@ impl Roster {
                 {
                     self.owed_kickoff_prompts.remove(agent_identity);
                 }
+                if self.silent_kickoffs.get(agent_identity) == Some(generation) {
+                    self.silent_kickoffs.remove(agent_identity);
+                }
                 if self
                     .spawn_continuity
                     .get(agent_identity)
@@ -771,6 +819,7 @@ impl Roster {
             MobEventKind::MobReset => {
                 self.entries.clear();
                 self.owed_kickoff_prompts.clear();
+                self.silent_kickoffs.clear();
                 self.spawn_continuity.clear();
                 self.resume_from_roles.clear();
                 self.incarnation_builds.clear();
@@ -824,6 +873,7 @@ impl Roster {
         let mut projected = Self {
             creation_history: Default::default(),
             owed_kickoff_prompts: BTreeMap::new(),
+            silent_kickoffs: BTreeMap::new(),
             spawn_continuity: BTreeMap::new(),
             resume_from_roles: BTreeMap::new(),
             incarnation_builds: BTreeMap::new(),
@@ -936,6 +986,24 @@ impl Roster {
     ) -> Option<&crate::event::RecordedKickoffPrompt> {
         let (generation, prompt) = self.owed_kickoff_prompts.get(agent_identity)?;
         (self.entries.get(agent_identity)?.generation == *generation).then_some(prompt)
+    }
+
+    /// Whether the kickoff phases of the current incarnation of
+    /// `agent_identity` are told to its wired peers, from its `MemberSpawned`
+    /// row: the host's choice at the spawn that seated it. The default for a
+    /// member the roster does not hold, and for a row that is not the
+    /// current incarnation's.
+    pub(crate) fn kickoff_notices(&self, agent_identity: &AgentIdentity) -> crate::KickoffNotices {
+        let recorded = self.silent_kickoffs.get(agent_identity);
+        let current = self
+            .entries
+            .get(agent_identity)
+            .map(|entry| &entry.generation);
+        if recorded.is_some() && recorded == current {
+            crate::KickoffNotices::Off
+        } else {
+            crate::KickoffNotices::WiredPeers
+        }
     }
 
     /// The continuity intent the current incarnation of `agent_identity` was
@@ -1062,6 +1130,40 @@ impl Roster {
             }
             _ => false,
         }
+    }
+
+    /// Set, on `agent_identity`'s entry, each label its host's declaration
+    /// names to the declared value, and answer whether the entry changed: a
+    /// key the entry lacks is added, and a key it holds under another value
+    /// takes the declared one. Every other key of the entry is left as it
+    /// is: a label only the member's seat carries (one the host's build
+    /// step added, a mark the host sets on its seats) stays, and so does a
+    /// label the declaration stopped naming, since what a declaration named
+    /// at the member's seat is recorded nowhere.
+    ///
+    /// Only the roster entry changes, as when a store-owned identity's
+    /// entry follows its row ([`Self::set_store_owned_seat_labels`]): no
+    /// seat row is written, the member keeps its generation, fence and
+    /// session, and its live session keeps the labels it was built with
+    /// until its next build. The journal's last seat row keeps the labels
+    /// the member was seated with, so a start projects those again and the
+    /// host's next declaration is followed again.
+    pub(crate) fn follow_declared_labels(
+        &mut self,
+        agent_identity: &AgentIdentity,
+        declared: &BTreeMap<String, String>,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(agent_identity) else {
+            return false;
+        };
+        let mut changed = false;
+        for (key, value) in declared {
+            if entry.labels.get(key) != Some(value) {
+                entry.labels.insert(key.clone(), value.clone());
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// The labels of `agent_identity`'s last seat row, as the journal holds
@@ -1208,6 +1310,14 @@ impl Roster {
             None => {
                 self.owed_kickoff_prompts.remove(identity);
             }
+        }
+        // The host's choice for this incarnation's kickoff notices, as the
+        // row says: each seat row replaces what the last one recorded.
+        if member_spawned.kickoff_notices().tells_wired_peers() {
+            self.silent_kickoffs.remove(identity);
+        } else {
+            self.silent_kickoffs
+                .insert(identity.clone(), member_spawned.generation);
         }
         self.spawn_continuity.insert(
             identity.clone(),
@@ -1670,6 +1780,73 @@ mod tests {
         let mut roster = Roster::new();
         roster.remove(&AgentIdentity::from("nonexistent"));
         assert!(roster.is_empty());
+    }
+
+    /// A declaration's labels are followed key by key: a key the entry
+    /// lacks is added, a key it holds under another value takes the
+    /// declared one, and every other key stays, also one the declaration
+    /// does not name. A declaration the entry agrees with changes nothing,
+    /// and neither does one that names no label or one of an identity no
+    /// member holds.
+    #[test]
+    fn follow_declared_labels_sets_the_declared_keys_and_keeps_the_rest() {
+        fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect()
+        }
+        let mut roster = Roster::new();
+        let scout = AgentIdentity::from("scout");
+        roster.add(make_add_entry(
+            scout.clone(),
+            ProfileName::from("worker"),
+            MobRuntimeMode::TurnDriven,
+            MemberRef::from_bridge_session_id(session_id()),
+            labels(&[
+                ("group", "Research"),
+                ("team", "Research"),
+                ("built", "yes"),
+            ]),
+        ));
+
+        assert!(
+            !roster.follow_declared_labels(
+                &scout,
+                &labels(&[("group", "Research"), ("team", "Research")])
+            ),
+            "a declaration the entry agrees with changes nothing"
+        );
+        assert!(
+            roster
+                .follow_declared_labels(&scout, &labels(&[("group", "Field"), ("desk", "north")]))
+        );
+        assert_eq!(
+            roster.get(&scout).map(|entry| entry.labels.clone()),
+            Some(labels(&[
+                ("built", "yes"),
+                ("desk", "north"),
+                ("group", "Field"),
+                ("team", "Research"),
+            ])),
+            "the declared keys are set, the others stay"
+        );
+        assert!(
+            !roster
+                .follow_declared_labels(&scout, &labels(&[("group", "Field"), ("desk", "north")])),
+            "a declaration followed once is agreed with"
+        );
+        assert!(
+            !roster.follow_declared_labels(&scout, &BTreeMap::new()),
+            "a declaration that names no label changes nothing"
+        );
+        assert!(
+            !roster.follow_declared_labels(
+                &AgentIdentity::from("absent"),
+                &labels(&[("group", "Field")])
+            ),
+            "an identity no member holds has no entry to follow on"
+        );
     }
 
     #[test]

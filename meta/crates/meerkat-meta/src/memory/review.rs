@@ -466,7 +466,7 @@ mod tests {
             working_set_rank: None,
             created_at_ms: 1,
             updated_at_ms: 1,
-            usage: UsageStats::default(),
+            usage: UsageStats::default().into(),
             ever_quarantined: true,
         }
     }

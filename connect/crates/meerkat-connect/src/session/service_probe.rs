@@ -365,8 +365,12 @@ impl Ready {
         // Native installation equality and grants still decide its attachment.
         // No setup helper, shell, peer, external dispatcher or callback is added.
         config.tools.mcp_servers = vec![self.selected.config.clone()];
-        let model = meerkat::resolve_create_session_model(&config, self.capture.model.clone())
-            .map_err(|_| contract::unavailable())?;
+        let model = crate::realm::resolve_session_model(
+            &config,
+            &self.capture.storage.locator,
+            self.capture.model.clone(),
+        )
+        .map_err(|_| contract::unavailable())?;
         let exposed = self
             .selected
             .config

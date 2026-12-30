@@ -17,6 +17,8 @@ import math
 import re
 from typing import Any
 
+from .attachments import AttachmentPart, AttachmentSource
+
 _ID = re.compile(r"[A-Za-z0-9]{1,128}\Z")
 _CHANNEL = re.compile(r"[CDG][A-Za-z0-9]{1,127}\Z")
 _TS = re.compile(r"[0-9]{1,32}(?:\.[0-9]{1,32})?\Z")
@@ -98,6 +100,36 @@ class SlackUnsupportedEvent:
     app_id: str | None
     team_id: str | None
     body_sha256: str
+    attachment: AttachmentSource | None = None
+
+
+def attachment_source(event: SlackUnsupportedEvent) -> AttachmentSource:
+    """Return the verified reply facts for a media event, without a download URL."""
+    if not isinstance(event, SlackUnsupportedEvent) or event.attachment is None:
+        raise ValueError("not an eligible Slack attachment event")
+    return event.attachment
+
+
+def _attachment_parts(event: dict[str, Any]) -> tuple[AttachmentPart, ...]:
+    parts = []
+    for field in ("files", "attachments"):
+        entries = event.get(field, [])
+        if not isinstance(entries, list):
+            raise SlackFrontendError("invalid_event")
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                raise SlackFrontendError("invalid_event")
+            # Block payloads and preview links are not downloadable file IDs.
+            file_id = entry.get("id") if field == "files" else None
+            mime = entry.get("mimetype")
+            size = entry.get("size")
+            parts.append(AttachmentPart(
+                file_id if _id(file_id) else f"{field}:{index}",
+                mime if _utf8(mime, maximum=255) and mime.isprintable() else None,
+                size if type(size) is int and 0 <= size < 2**53 else None,
+                fetch_supported=_id(file_id),
+            ))
+    return tuple(parts)
 
 
 def _object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -267,15 +299,15 @@ def verify_event_request(
         raise SlackFrontendError("invalid_event")
     if event["type"] not in {"message", "app_mention"}:
         return SlackUnsupportedEvent("event_type", *facts)
-    if "subtype" in event or "edited" in event:
+    media = "files" in event or "attachments" in event
+    file_share = event.get("subtype") == "file_share" and "files" in event
+    if ("subtype" in event and not file_share) or "edited" in event:
         return SlackUnsupportedEvent("message_variant", *facts)
     if (
         any(key in event for key in ("bot_id", "bot_profile", "app_id"))
         or event.get("user") == installation.bot_user_id
     ):
         return SlackUnsupportedEvent("bot_or_self", *facts)
-    if any(key in event for key in ("files", "attachments")):
-        return SlackUnsupportedEvent("media", *facts)
     for name in ("team", "user_team", "source_team"):
         if name in event and event[name] != installation.team_id:
             return SlackUnsupportedEvent("shared_channel", *facts)
@@ -289,12 +321,21 @@ def verify_event_request(
         or not _CHANNEL.fullmatch(event["channel"])
         or not _timestamp(event.get("ts"))
         or not _timestamp(event.get("event_ts"))
-        or not _utf8(event.get("text"), maximum=max_body_bytes)
+        or not _utf8(event.get("text", ""), maximum=max_body_bytes, nonempty=not media)
         or ("thread_ts" in event and not _timestamp(event["thread_ts"]))
     ):
         raise SlackFrontendError("invalid_event")
     if event["type"] == "message" and not event["channel"].startswith("D"):
         raise SlackFrontendError("invalid_event")
+    if media:
+        # Remain unsupported for the text-only contract. Preserve only bounded
+        # attachment facts after the normal sender and conversation checks.
+        parts = _attachment_parts(event)
+        source = AttachmentSource(
+            "slack", event_id, event["user"], event["channel"], event.get("thread_ts", event["ts"]),
+            event.get("text", ""), parts, None if event["channel"].startswith("D") else event["channel"],
+        ) if parts else None
+        return SlackUnsupportedEvent("media", *facts, attachment=source)
     return SlackTextEvent(
         installation.app_id,
         installation.team_id,

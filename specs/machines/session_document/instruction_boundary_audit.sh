@@ -26,9 +26,10 @@
 # arm or field fails the run instead of a vacuous pass. It then checks the
 # invariants (safety), and reruns once per reachability witness, with that
 # witness's negation as an extra invariant, requiring TLC to report exactly
-# that violation. With --mutants it seeds thirteen defects into a copy of the
+# that violation. With --mutants it seeds fourteen defects into a copy of the
 # generated model and requires TLC to refuse each with the invariant it
 # targets, checked as the run's only invariant:
+#   - treat every active target as current, even before a run takes it;
 #   - apply on ResumeRun (the FreshRun guard widened to any run);
 #   - keep a revoked slot in effect at an application (the slots in effect
 #     take the target's whole effect map);
@@ -157,6 +158,7 @@ replace_exact_line() {
 audit_invariants="  AuditEffectiveChangesOnlyAtRunStart
   AuditEffectiveHoldsOnlyActiveSlots
   AuditApplicationReachesTheTarget
+  AuditPendingMatchesMemberSlots
   AuditOneEntryPerRunStart
   AuditAppliedRevokeStaysAbsent
   AuditMidRunFoldKeepsEffective
@@ -171,7 +173,7 @@ audit_invariants="  AuditEffectiveChangesOnlyAtRunStart
   AuditMemberSessionTakesNoHostWrite
   AuditOnlyAMemberSessionTargetIsTakenOver"
 
-witnesses="Applied RevokeApplied MobOwnedEffective ReboundAfterRelease ReleasedInstructionsRevoked Adopted"
+witnesses="Applied RevokeApplied MobOwnedEffective BusyMemberEdit ReboundAfterRelease ReleasedInstructionsRevoked Adopted"
 
 # usage: write_cfg <file> <extra invariant lines>
 write_cfg() {
@@ -332,6 +334,9 @@ PY
     echo "mutant ${name} refused by ${target} in ${depth} states"
   }
 
+  mutate_part pending_active_ignored AuditPendingMatchesMemberSlots \
+    instruction_change_pending ' = "Active") /\ (IF ((slot \in DOMAIN effective_effect) = FALSE)' \
+    ' = "Active") /\ FALSE /\ (IF ((slot \in DOMAIN effective_effect) = FALSE)'
   mutate apply_on_resume_run AuditEffectiveChangesOnlyAtRunStart \
     ResolveRunStartInstructionsApply 'run_start = "FreshRun"' \
     '    /\ (run_start # "NoRun")'

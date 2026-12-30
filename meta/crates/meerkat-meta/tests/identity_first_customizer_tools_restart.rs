@@ -47,6 +47,19 @@
 //!   identity the roster really dropped is still retired. The resumed runs
 //!   reach the host's event log through Meta's forwarded member events,
 //!   from their resume to their terminal, once.
+//! - A durable member spawned at runtime keeps no tool record: restored and
+//!   not materialized, it answers `meta/identity/resolved_tools` with the
+//!   typed `no_build_recorded`, on its session. That read, and the reads of
+//!   its model routing status and of its guidance status, ask Core for no
+//!   member status, so none of them reads the member's committed session
+//!   from the store for one. They keep the admission of a member status
+//!   read: a handle without the `list` scope is refused, and a mob whose
+//!   actor ended answers that the member was not looked up.
+//! - The Console's inspection, status read and list of identities start no
+//!   history pass of a member that is not materialized, a spawned worker or
+//!   a roster identity; an explicit read of its timeline still reads its
+//!   history on demand. A new Console router's roster walk reads no status
+//!   of such a member and shows it with the progress Core records for it.
 //! - A member restored without its comms identity reads broken everywhere.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
@@ -950,6 +963,792 @@ async fn a_member_whose_run_a_kill_left_open_continues_it_only_with_its_tools() 
     runtime.shutdown().await;
 }
 
+/// How long a row waits for a start that must not wait for a member's run.
+const START_BOUND: Duration = Duration::from_mins(2);
+/// How long a row waits for an answer that must not wait for a member's run.
+const ANSWER_BOUND: Duration = Duration::from_secs(30);
+/// How long a warm may take that reads nothing from the member's session:
+/// half the ten seconds a warm gives a read of that session, so an answer
+/// that came by way of such a read is told apart from one that did not.
+const AT_ONCE: Duration = Duration::from_secs(5);
+
+/// The reply of `meta/identity/warm` for [`MEMBER`], asked through the
+/// runtime's JSON-RPC dispatch as a host asks it, or `None` when none came
+/// within [`ANSWER_BOUND`].
+async fn warm_reply(runtime: &meerkat_meta::UnifiedRuntime) -> Option<serde_json::Value> {
+    let context = meerkat_meta::rpc::IdentityFirstContext {
+        runtime: runtime.identity_runtime().expect("identity runtime"),
+        roster_provider: Arc::new(ListedRoster(&[MEMBER])),
+        topology_provider: None,
+        customizer: None,
+        agent_memory_provider: None,
+        mob_definition: None,
+        transcript_edit_service: None,
+        compaction_floors: None,
+    };
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "warm",
+        "method": "meta/identity/warm",
+        "params": { "identity": MEMBER },
+    })
+    .to_string();
+    let reply = tokio::time::timeout(
+        ANSWER_BOUND,
+        meerkat_meta::rpc::handle_unified_rpc_json(
+            runtime,
+            &request,
+            Duration::from_secs(30),
+            None,
+            Some(&context),
+        ),
+    )
+    .await
+    .ok()?;
+    Some(serde_json::from_str(&reply).expect("a JSON-RPC reply"))
+}
+
+/// Have [`MEMBER`] built and its tool record written before a row sends it
+/// work, by a warm of the idle member: the warm builds the member, reads its
+/// live tools and writes its record, which is returned.
+///
+/// A first boot seats the roster identity Dormant and builds no member; the
+/// member's first delivery builds it. Core reports that build off its actor,
+/// so the run the delivery starts can reach the member's session before the
+/// report's read of it, and the build's record would then wait for the end
+/// of that run. A row that needs the member's record written before its run
+/// asks here first. The report of the build the warm made writes the record
+/// too, before the warm's write or after it.
+async fn built_and_recorded_by_a_warm(runtime: &meerkat_meta::UnifiedRuntime) -> serde_json::Value {
+    let idle = warm_reply(runtime)
+        .await
+        .expect("a warm of the idle member answers");
+    assert_eq!(
+        idle["error"],
+        serde_json::Value::Null,
+        "a warm of the idle member builds it, reads its live tools and writes its record: {idle}"
+    );
+    idle["result"].clone()
+}
+
+/// What both rows below ask of a warm of [`MEMBER`] while its run is open,
+/// waiting on its model after its committed round: the warm answers within
+/// [`AT_ONCE`], so by no read of the member's session, with the member's
+/// tool record on its session, which lists the customizer's tool. It builds
+/// nothing (the host's `customize_build` count stays at `builds`) and writes
+/// nothing (a second warm answers the same record), and the run is still
+/// open afterwards.
+async fn warm_answers_the_record_of_the_member_in_its_run(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    model: &WorkerModel,
+    host_builds: &AtomicUsize,
+) {
+    let builds = host_builds.load(Ordering::SeqCst);
+    let asked = Instant::now();
+    let first = warm_reply(runtime)
+        .await
+        .expect("a warm of a member whose run is open answers without waiting for the run to end");
+    let answered_in = asked.elapsed();
+    assert_eq!(
+        first["error"],
+        serde_json::Value::Null,
+        "a warm of a member whose run is open is answered, not refused: {first}"
+    );
+    assert!(
+        answered_in < AT_ONCE,
+        "a warm of a member whose run is open reads nothing from the member's session, so it \
+         answers well inside the time such a read is given: {answered_in:?}"
+    );
+    let session_id = member_status(runtime)
+        .await
+        .session_id
+        .expect("member has a session");
+    assert_eq!(first["result"]["identity"], serde_json::json!(MEMBER));
+    assert_eq!(
+        first["result"]["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the record is the one of the member's session: {first}"
+    );
+    assert!(
+        answered_tools(&first["result"]).contains(&TOOL.to_string()),
+        "the record lists the customizer's tool: {first}"
+    );
+    assert!(
+        first["result"]["record_revision"].is_u64() && first["result"]["published_at_ms"].is_u64(),
+        "the answer is the tool record, in the warm's result shape: {first}"
+    );
+    let asked = Instant::now();
+    let second = warm_reply(runtime)
+        .await
+        .expect("a second warm of the member answers as the first did");
+    let answered_in = asked.elapsed();
+    assert_eq!(
+        second["result"], first["result"],
+        "a warm of a member whose run is open writes nothing: the record is as it was"
+    );
+    assert!(
+        answered_in < AT_ONCE,
+        "the second warm reads nothing from the member's session either: {answered_in:?}"
+    );
+    assert_eq!(
+        host_builds.load(Ordering::SeqCst),
+        builds,
+        "a warm of a live member builds nothing"
+    );
+    assert_eq!(
+        model.after_round(MEMBER),
+        1,
+        "the member's run is still open, waiting on its model: {:?}",
+        model.requests()
+    );
+}
+
+/// A warm of a member whose run a restart continued does not wait for that
+/// run. A kill left the member's run open after a committed round, and the
+/// next start continues it; here its model does not answer, so the run stays
+/// open. The start itself returns: the roster pass publishes the member's
+/// tools, writes what the member then offers to its tool record and only then
+/// lets its run continue, so it never reads behind the run it released. A
+/// warm of the member then answers at once with that record
+/// ([`warm_answers_the_record_of_the_member_in_its_run`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_of_a_member_in_a_resumed_run_answers_its_tool_record_at_once() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-resumed";
+    if let Some(state) = std::env::var_os(UNCLEAN_STOP_CHILD_STATE) {
+        // The child: the member's run commits a round and waits on its
+        // model, then the process exits without shutdown.
+        let model = WorkerModel::holding();
+        let runtime = boot_spawning(
+            MOB_ID,
+            Path::new(&state),
+            model.clone(),
+            Arc::new(ToolCustomizer::default()),
+            &[MEMBER],
+        )
+        .await;
+        send_member(&runtime, &worker_turn(MEMBER))
+            .await
+            .expect("send the member its work");
+        wait_for_round(&model, MEMBER).await;
+        std::process::exit(0);
+    }
+
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "a_warm_of_a_member_in_a_resumed_run_answers_its_tool_record_at_once",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(UNCLEAN_STOP_CHILD_STATE, &state)
+        .status()
+        .expect("run the first boot in a child process");
+    assert!(child.success(), "the child's first boot failed: {child}");
+
+    let model = WorkerModel::holding();
+    let customizer = Arc::new(RealContextCustomizer::default());
+    let runtime = tokio::time::timeout(
+        START_BOUND,
+        boot_spawning(MOB_ID, &state, model.clone(), customizer.clone(), &[MEMBER]),
+    )
+    .await
+    .expect("the start does not wait for the run it lets continue");
+    wait_for_round(&model, MEMBER).await;
+    warm_answers_the_record_of_the_member_in_its_run(&runtime, &model, &customizer.calls).await;
+    runtime.shutdown().await;
+}
+
+/// The same without a restart: a warm of a member whose own run is open (a
+/// delivery started it, and its model does not answer after its first round)
+/// answers at once with the member's tool record
+/// ([`warm_answers_the_record_of_the_member_in_its_run`]). A run a restart
+/// continued and any other run are one case to a warm. The member is built
+/// and its record written before its run
+/// ([`built_and_recorded_by_a_warm`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_of_a_member_in_a_run_answers_its_tool_record_at_once() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-run";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let model = WorkerModel::holding();
+    let customizer = Arc::new(ToolCustomizer::default());
+    let runtime = boot_spawning(MOB_ID, &state, model.clone(), customizer.clone(), &[MEMBER]).await;
+    built_and_recorded_by_a_warm(&runtime).await;
+    send_member(&runtime, &worker_turn(MEMBER))
+        .await
+        .expect("send the member its work");
+    wait_for_round(&model, MEMBER).await;
+    warm_answers_the_record_of_the_member_in_its_run(&runtime, &model, &customizer.calls).await;
+    runtime.shutdown().await;
+}
+
+/// A warm of a member in a run answers the tool record this process wrote
+/// for the member's session, whatever the store has held since. The store is
+/// shared with any other process over the same state directory, and a record
+/// such a process writes for the member's session is not this process's: the
+/// member it describes is not the one this process built.
+///
+/// The row writes such a record into the store directly while the member's
+/// run is open: the member's session, another tool list, a later date, the
+/// next revision. The warm answers at once with a record this process
+/// wrote, and leaves the store as the other writer left it.
+///
+/// The member is built and its record written before its run
+/// ([`built_and_recorded_by_a_warm`]), so this process wrote the record
+/// twice, from the warm and from the report of the build the warm made, in
+/// either order: the answer is one of the two, and both list what the
+/// member offers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_of_a_member_in_a_run_answers_what_this_process_wrote_not_what_the_store_holds() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-other-writer";
+    const OTHER_WRITERS_TOOL: &str = "a_tool_only_the_other_writer_lists";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let model = WorkerModel::holding();
+    let customizer = Arc::new(ToolCustomizer::default());
+    let runtime = boot_spawning(MOB_ID, &state, model.clone(), customizer.clone(), &[MEMBER]).await;
+    built_and_recorded_by_a_warm(&runtime).await;
+    send_member(&runtime, &worker_turn(MEMBER))
+        .await
+        .expect("send the member its work");
+    wait_for_round(&model, MEMBER).await;
+
+    let store = Arc::clone(runtime.persistent_metadata());
+    let own = store
+        .identity_tool_record(&runtime.mob_id(), MEMBER)
+        .await
+        .expect("the store reads")
+        .expect("this process recorded the member's build");
+    assert!(
+        own.tools.contains(&TOOL.to_string()),
+        "the record this process wrote lists the customizer's tool: {own:?}"
+    );
+    let of_another_writer = meerkat_meta::IdentityToolRecord {
+        tools: vec![OTHER_WRITERS_TOOL.to_string()],
+        record_revision: own.record_revision + 1,
+        published_at_ms: unix_ms_now(),
+        ..own.clone()
+    };
+    store
+        .set_identity_tool_record(&of_another_writer)
+        .await
+        .expect("the other writer's record is written");
+
+    let asked = Instant::now();
+    let reply = warm_reply(&runtime)
+        .await
+        .expect("a warm of a member whose run is open answers without waiting for the run to end");
+    let answered_in = asked.elapsed();
+    assert_eq!(
+        reply["error"],
+        serde_json::Value::Null,
+        "a warm of a member whose run is open is answered, not refused: {reply}"
+    );
+    assert!(
+        answered_in < AT_ONCE,
+        "the warm reads nothing from the member's session: {answered_in:?}"
+    );
+    assert_eq!(
+        answered_tools(&reply["result"]),
+        own.tools,
+        "the warm answers a record this process wrote, not the one the store holds: {reply}"
+    );
+    assert!(
+        reply["result"]["record_revision"]
+            .as_u64()
+            .is_some_and(|revision| revision <= own.record_revision),
+        "a record this process wrote: the other writer's is the revision after them: {reply}"
+    );
+    assert_eq!(
+        store
+            .identity_tool_record(&runtime.mob_id(), MEMBER)
+            .await
+            .expect("the store reads"),
+        Some(of_another_writer),
+        "the warm wrote nothing: the store is as the other writer left it"
+    );
+    assert_eq!(
+        model.after_round(MEMBER),
+        1,
+        "the member's run is still open, waiting on its model: {:?}",
+        model.requests()
+    );
+    runtime.shutdown().await;
+}
+
+/// Where nothing tells the identity runtime of its members' builds, a warm
+/// of a member in a run answers no tool record: it cannot know whether the
+/// record it wrote is of the member as it was last built.
+///
+/// The host composes with `UnifiedRuntime::bootstrap`, declares no agent
+/// customizer and installs none, so its mob's build preparer stays inert:
+/// it prepares no build and reports none
+/// ([`boot_without_a_build_preparer`]). A warm of the idle member reads its
+/// live tools, writes its record and answers it. Then the member's run is
+/// open, waiting on its model: the warm is refused, typed and retryable,
+/// until the run has ended ([`warm_is_refused_until_the_members_run_ends`]).
+/// The warm that then answers wrote the record once more, and no warm
+/// between the two wrote it: its revision is the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_of_a_member_in_a_run_is_refused_where_nothing_reports_the_members_builds() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-unreported";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let model = WorkerModel::holding();
+    let runtime = boot_without_a_build_preparer(MOB_ID, &state, model.clone()).await;
+
+    let idle = warm_reply(&runtime)
+        .await
+        .expect("a warm of the idle member answers");
+    assert_eq!(
+        idle["error"],
+        serde_json::Value::Null,
+        "a warm of the idle member reads its live tools and writes its record: {idle}"
+    );
+    let written = idle["result"]["record_revision"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("the warm answers the record it wrote: {idle}"));
+
+    send_member(&runtime, &worker_turn(MEMBER))
+        .await
+        .expect("send the member its work");
+    wait_for_round(&model, MEMBER).await;
+    let session_id = member_status(&runtime)
+        .await
+        .session_id
+        .expect("member has a session");
+    assert_eq!(
+        idle["result"]["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the record the idle warm wrote is of the session the member's run is on"
+    );
+    let warmed =
+        warm_is_refused_until_the_members_run_ends(&runtime, &model, None, BUILDS_NOT_REPORTED, 1)
+            .await;
+    assert_eq!(
+        warmed["record_revision"],
+        serde_json::json!(written + 1),
+        "the refused warm wrote nothing, and the warm that answered wrote the record once: \
+         {warmed}"
+    );
+    runtime.shutdown().await;
+}
+
+/// How the refusal of a warm opens where the member is in a run and no tool
+/// record answers for it: what happened, and what the caller does.
+const NO_RECORD_ANSWERS: &str = "the member is in a run and this process has written no tool record of its session since the \
+     member was last built or its tools were last published; ask again after the run";
+/// How it opens where nothing tells the runtime of its members' builds.
+const BUILDS_NOT_REPORTED: &str = "the member is in a run, and this runtime is not told when its members are built, so it \
+     answers no tool record while a run is open; ask again after the run";
+
+/// What the rows below ask of a warm of [`MEMBER`] while its run is open and
+/// no tool record answers for it. The warm reads the member's session for
+/// the bound of that read (ten seconds), is refused typed and retryable with
+/// the cause and the caller's next step in its text (`opens`), and writes
+/// nothing: the run stays open, and where the runtime keeps its records in
+/// the store the row reads (`stored`, the record that store holds for the
+/// member), the record stays as it was. Then the run is let end, and the
+/// first warm that finds the member idle reads its live tools and writes its
+/// record, which is returned. `held_calls` is how many of the model's calls
+/// after a committed round the member's runs have made by now: one for a
+/// member in its first run.
+async fn warm_is_refused_until_the_members_run_ends(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    model: &WorkerModel,
+    stored: Option<&meerkat_meta::IdentityToolRecord>,
+    opens: &str,
+    held_calls: usize,
+) -> serde_json::Value {
+    let asked = Instant::now();
+    let refused = warm_reply(runtime)
+        .await
+        .expect("a warm of a member whose run is open answers within the bound of its read");
+    a_refused_warm_is_answered_once_the_run_ends(
+        runtime,
+        model,
+        &refused,
+        asked.elapsed(),
+        stored,
+        opens,
+        held_calls,
+    )
+    .await
+}
+
+/// [`warm_is_refused_until_the_members_run_ends`] from the warm's reply on,
+/// for a row that asked the warm itself: `refused` is the reply it got, and
+/// `waited` how long the warm took.
+async fn a_refused_warm_is_answered_once_the_run_ends(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    model: &WorkerModel,
+    refused: &serde_json::Value,
+    waited: Duration,
+    stored: Option<&meerkat_meta::IdentityToolRecord>,
+    opens: &str,
+    held_calls: usize,
+) -> serde_json::Value {
+    let store = Arc::clone(runtime.persistent_metadata());
+    let mob_id = runtime.mob_id();
+    let session_id = member_status(runtime)
+        .await
+        .session_id
+        .expect("member has a session");
+
+    assert_eq!(refused["error"]["code"], -32052, "{refused}");
+    let data = &refused["error"]["data"];
+    assert_eq!(data["kind"], "identity_wake_retryable", "{refused}");
+    assert_eq!(data["retryable"], true, "{refused}");
+    assert_eq!(
+        data["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the refusal names the member's session: {refused}"
+    );
+    let cause = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        cause.contains(opens),
+        "the refusal says what happened and what the caller does: {refused}"
+    );
+    assert!(
+        cause.contains("no tool record was written") && !cause.contains("nothing was built"),
+        "the refusal claims only that no tool record was written: {refused}"
+    );
+    assert!(
+        waited >= Duration::from_secs(9),
+        "the warm read the member's session for the bound of that read first: {waited:?}"
+    );
+    if let Some(stored) = stored {
+        assert_eq!(
+            store
+                .identity_tool_record(&mob_id, MEMBER)
+                .await
+                .expect("the store reads")
+                .as_ref(),
+            Some(stored),
+            "a refused warm writes nothing: the record stays as it was, unanswered"
+        );
+    }
+    assert_eq!(
+        model.after_round(MEMBER),
+        held_calls,
+        "the member's run is still open, waiting on its model: {:?}",
+        model.requests()
+    );
+
+    // The run ends. A warm that still meets it is refused as before and
+    // writes nothing; the first one that finds the member idle answers.
+    model.release();
+    let run_ended_by = Instant::now() + Duration::from_mins(1);
+    let warmed = loop {
+        let reply = warm_reply(runtime)
+            .await
+            .expect("a warm of the member answers within the bound of its read");
+        if reply["error"].is_null() {
+            break reply;
+        }
+        assert!(
+            Instant::now() < run_ended_by,
+            "the member's run did not end, or a warm of the idle member is still refused: {reply}"
+        );
+    };
+    assert_eq!(
+        warmed["result"]["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the warm wrote the record of the member's session: {warmed}"
+    );
+    if let Some(stored) = stored {
+        assert!(
+            warmed["result"]["record_revision"]
+                .as_u64()
+                .is_some_and(|revision| revision > stored.record_revision),
+            "the warm wrote the record: {warmed}"
+        );
+    }
+    warmed["result"].clone()
+}
+
+/// Set in the child process of
+/// [`a_warm_never_answers_the_tool_record_the_launch_before_wrote`]: the
+/// state directory its first boot runs in.
+const EARLIER_LAUNCH_CHILD_STATE: &str = "META_CUSTOMIZER_TOOLS_EARLIER_LAUNCH_CHILD_STATE";
+
+/// The current time in Unix milliseconds, as a tool record's date reads it.
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .expect("the clock reads after 1970")
+}
+
+/// A warm never answers, as a member's tools, the record the launch before
+/// wrote. A restart keeps a member's session, so the store holds the earlier
+/// launch's record of that very session until this launch writes its own,
+/// and the member this launch built may offer other tools.
+///
+/// The host composes no agent customizer, so nothing holds a member and no
+/// publication writes its record before its run. A kill left the member's run
+/// open after a committed round; the next start continues it, and here its
+/// model does not answer, so the run stays open. Core's report of the
+/// member's build reads the member's session, and either the continued run or
+/// the report reached that session first:
+/// - the run did. This launch has written no record, and the store still
+///   holds the earlier launch's: the warm is refused until the run has ended
+///   ([`warm_is_refused_until_the_members_run_ends`]), and the warm that then
+///   answers returns a record this launch wrote;
+/// - the report did. This launch wrote the member's record before its run
+///   continued, and the warm answers that record at once; once the run has
+///   ended, the member this launch built offers exactly the tools it lists.
+///
+/// Either way the answer is never the record the store held when this launch
+/// began.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_never_answers_the_tool_record_the_launch_before_wrote() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-earlier-launch";
+    if let Some(state) = std::env::var_os(EARLIER_LAUNCH_CHILD_STATE) {
+        // The child: the member is built and its record written
+        // ([`built_and_recorded_by_a_warm`]), then its run commits a round
+        // and waits on its model, and the process exits without shutdown.
+        let model = WorkerModel::holding();
+        let runtime =
+            boot_spawning_without_customizer(MOB_ID, Path::new(&state), model.clone(), &[MEMBER])
+                .await;
+        built_and_recorded_by_a_warm(&runtime).await;
+        send_member(&runtime, &worker_turn(MEMBER))
+            .await
+            .expect("send the member its work");
+        wait_for_round(&model, MEMBER).await;
+        std::process::exit(0);
+    }
+
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "a_warm_never_answers_the_tool_record_the_launch_before_wrote",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(EARLIER_LAUNCH_CHILD_STATE, &state)
+        .status()
+        .expect("run the first boot in a child process");
+    assert!(child.success(), "the child's first boot failed: {child}");
+
+    let before_this_launch = unix_ms_now();
+    let model = WorkerModel::holding();
+    let runtime = tokio::time::timeout(
+        START_BOUND,
+        boot_spawning_without_customizer(MOB_ID, &state, model.clone(), &[MEMBER]),
+    )
+    .await
+    .expect("the start does not wait for the run it lets continue");
+    wait_for_round(&model, MEMBER).await;
+    let session_id = member_status(&runtime)
+        .await
+        .session_id
+        .expect("member has a session");
+
+    let store = Arc::clone(runtime.persistent_metadata());
+    let recorded = store
+        .identity_tool_record(&runtime.mob_id(), MEMBER)
+        .await
+        .expect("the store reads")
+        .expect("the member's build is recorded");
+    assert_eq!(
+        recorded.session_id, session_id,
+        "the restart kept the member's session, and the record is of it"
+    );
+    let warmed = if recorded.published_at_ms < before_this_launch {
+        // The continued run reached the member's session before the report
+        // of its build: this launch has written no record, and the store
+        // still holds the earlier launch's.
+        warm_is_refused_until_the_members_run_ends(
+            &runtime,
+            &model,
+            Some(&recorded),
+            NO_RECORD_ANSWERS,
+            1,
+        )
+        .await
+    } else {
+        // The report was first: this launch wrote the member's record before
+        // its run continued, and the warm answers that record at once.
+        let asked = Instant::now();
+        let reply = warm_reply(&runtime).await.expect(
+            "a warm of a member whose run is open answers without waiting for the run to end",
+        );
+        let answered_in = asked.elapsed();
+        assert_eq!(
+            reply["error"],
+            serde_json::Value::Null,
+            "a warm of a member whose record this launch wrote is answered: {reply}"
+        );
+        assert!(
+            answered_in < AT_ONCE,
+            "the warm reads nothing from the member's session: {answered_in:?}"
+        );
+        assert_eq!(
+            reply["result"]["record_revision"],
+            serde_json::json!(recorded.record_revision),
+            "the warm answers the record this launch wrote: {reply}"
+        );
+        // Whose tools the answer holds: once the run has ended, the member
+        // this launch built offers exactly them.
+        model.release();
+        let offered = tokio::time::timeout(Duration::from_mins(1), resolved_tools(&runtime))
+            .await
+            .expect("the member's session answers once its run has ended");
+        assert_eq!(
+            answered_tools(&reply["result"]),
+            offered,
+            "the record lists what the member this launch built offers: {reply}"
+        );
+        reply["result"].clone()
+    };
+    assert_eq!(
+        warmed["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the record is of the session the restart kept: {warmed}"
+    );
+    assert!(
+        warmed["published_at_ms"]
+            .as_u64()
+            .is_some_and(|written| written >= before_this_launch),
+        "the record the warm answers is one this launch wrote: {warmed}"
+    );
+    runtime.shutdown().await;
+}
+
+/// The prompt the respawn row queues behind the member's open run.
+const QUEUED_FOR_THE_SUCCESSOR: &str = "PROMPT-QUEUED-FOR-THE-SUCCESSOR";
+
+/// A warm never answers, for a member that was built again, the tool record
+/// written of the member before. A respawn ends the member's incarnation and
+/// builds its successor on the session it keeps, so the record of the
+/// incarnation before is of that very session.
+///
+/// The member is built and its record written
+/// ([`built_and_recorded_by_a_warm`]); then its run is open and a prompt is
+/// queued behind it. The respawn ends the run; the queued prompt runs on the
+/// successor, and here its model does not answer, so the successor's run
+/// stays open. Core's report of the successor's build reads the member's
+/// session, and either the queued prompt's run or the report reached that
+/// session first. The row asks a warm and takes what it answers:
+/// - refused: the run was first, and no record of the successor is written
+///   yet. The refusal is the typed, retryable one, and the warm answers once
+///   the run has ended
+///   ([`a_refused_warm_is_answered_once_the_run_ends`]);
+/// - answered, at once: the report was first, and its record answers.
+///
+/// Either way the answer is never the record written before the respawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warm_never_answers_the_tool_record_written_before_a_respawn() {
+    const MOB_ID: &str = "customizer-tools-restart-warm-respawn";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let model = WorkerModel::holding();
+    let runtime = boot_spawning_without_customizer(MOB_ID, &state, model.clone(), &[MEMBER]).await;
+    built_and_recorded_by_a_warm(&runtime).await;
+    let session_id = member_status(&runtime)
+        .await
+        .session_id
+        .expect("member has a session");
+
+    // The member's run is open, and a prompt is queued behind it.
+    send_member(&runtime, &worker_turn(MEMBER))
+        .await
+        .expect("send the member its work");
+    wait_for_round(&model, MEMBER).await;
+    send_member(&runtime, QUEUED_FOR_THE_SUCCESSOR)
+        .await
+        .expect("the prompt is queued behind the open run");
+
+    // What is written of the member before the respawn.
+    let store = Arc::clone(runtime.persistent_metadata());
+    let before = store
+        .identity_tool_record(&runtime.mob_id(), MEMBER)
+        .await
+        .expect("the store reads")
+        .expect("the member's tool record is written before its run");
+    assert_eq!(
+        before.session_id, session_id,
+        "the record written before the respawn is of the member's session"
+    );
+
+    runtime
+        .identity_runtime()
+        .expect("identity runtime")
+        .respawn(&id(MEMBER))
+        .await
+        .expect("the respawn completes");
+    assert_eq!(
+        member_status(&runtime).await.session_id,
+        Some(session_id.clone()),
+        "the successor keeps the member's session"
+    );
+    // The queued prompt runs on the successor and waits on its model.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !model
+        .requests()
+        .iter()
+        .any(|request| request.contains(QUEUED_FOR_THE_SUCCESSOR))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the prompt queued at the respawn did not run on the successor: {:?}",
+            model.requests()
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+
+    let stored = store
+        .identity_tool_record(&runtime.mob_id(), MEMBER)
+        .await
+        .expect("the store reads")
+        .expect("the member's tool record");
+    let asked = Instant::now();
+    let reply = warm_reply(&runtime)
+        .await
+        .expect("a warm of a member whose run is open answers within the bound of its read");
+    let answered_in = asked.elapsed();
+    let warmed = if reply["error"].is_null() {
+        // The report of the successor's build was first: its record answers.
+        assert!(
+            answered_in < AT_ONCE,
+            "the warm reads nothing from the member's session: {answered_in:?}"
+        );
+        reply["result"].clone()
+    } else {
+        // The queued prompt's run was first: no record of the successor is
+        // written yet, and the warm answers none.
+        a_refused_warm_is_answered_once_the_run_ends(
+            &runtime,
+            &model,
+            &reply,
+            answered_in,
+            Some(&stored),
+            NO_RECORD_ANSWERS,
+            2,
+        )
+        .await
+    };
+    assert_eq!(
+        warmed["session_id"],
+        serde_json::json!(session_id.to_string()),
+        "the record is of the session the successor keeps: {warmed}"
+    );
+    assert!(
+        warmed["record_revision"]
+            .as_u64()
+            .is_some_and(|revision| revision > before.record_revision),
+        "the answer is never the record written before the respawn: {warmed}"
+    );
+    runtime.shutdown().await;
+}
+
 /// R121, R109, R73: a first boot seats the roster identity Dormant. The seat
 /// records the host's build of the member's draft (one `customize_build`,
 /// with the runtime's real context) and builds no member. Until a build is
@@ -1588,11 +2387,13 @@ fn worker_turn(worker: &str) -> String {
 /// The model of the rows whose runs a kill or a shutdown leaves open. A run
 /// whose work carries [`WORKER_TURN`] first asks for a tool no catalog has
 /// (refused per call), so its round commits; with `hold`, the call after
-/// that round never answers, so the run stays open.
+/// that round does not answer until [`WorkerModel::release`], so the run
+/// stays open.
 #[derive(Clone, Default)]
 struct WorkerModel {
     requests: Arc<std::sync::Mutex<Vec<String>>>,
     hold: bool,
+    release: Arc<tokio::sync::Notify>,
 }
 
 impl WorkerModel {
@@ -1601,6 +2402,11 @@ impl WorkerModel {
             hold: true,
             ..Self::default()
         }
+    }
+
+    /// Let the call a holding model keeps open answer, so its run ends.
+    fn release(&self) {
+        self.release.notify_one();
     }
 
     fn requests(&self) -> Vec<String> {
@@ -1653,9 +2459,10 @@ impl meerkat_client::LlmClient for WorkerModel {
                 StopReason::EndTurn
             },
         );
+        let release = Arc::clone(&self.release);
         Box::pin(async_stream::stream! {
             if held {
-                std::future::pending::<()>().await;
+                release.notified().await;
             }
             if call_tool {
                 yield Ok(LlmEvent::ToolCallComplete {
@@ -1730,6 +2537,37 @@ async fn boot_spawning(
     )
     .await
     .expect("build the spawning runtime")
+}
+
+/// [`boot_spawning`] for a host that composes no agent customizer: nothing
+/// holds a member this runtime builds, and nothing is published for it.
+async fn boot_spawning_without_customizer(
+    mob_id: &str,
+    state: &Path,
+    model: WorkerModel,
+    roster: &'static [&'static str],
+) -> meerkat_meta::UnifiedRuntime {
+    // A boot may reopen the directory: wait for the predecessor's custody.
+    custody_wait::predecessor_custody_released(state).await;
+    Box::pin(
+        UnifiedRuntimeBuilder::default()
+            .definition(
+                MobDefinition::from_toml(&SPAWNING_MOB_TOML.replace("{MOB_ID}", mob_id))
+                    .expect("definition"),
+            )
+            .persistent_state(state)
+            .continuity_from_state_dir(state)
+            .await
+            .expect("open the state-dir identity substrate")
+            .roster_provider(Arc::new(ListedRoster(roster)))
+            .identity_bootstrap_mode(IdentityBootstrapMode::EagerMaterialize)
+            .identity_runtime_instance_id(mob_id)
+            .comms(true)
+            .default_llm_client(Arc::new(model))
+            .build(),
+    )
+    .await
+    .expect("build the spawning runtime without a customizer")
 }
 
 /// The first boot of the spawned-worker rows. The roster lists [`MEMBER`]
@@ -1883,6 +2721,1307 @@ async fn durable_workers_spawned_at_runtime_continue_after_a_graceful_shutdown()
             .await,
     );
     workers_continue_at_the_restart(MOB_ID, &state).await;
+}
+
+// ---------------------------------------------------------------------------
+// Reads of a restored member that is not materialized
+// ---------------------------------------------------------------------------
+
+/// How long a read of a member that is not materialized may take in these
+/// rows. Each of them answers from memory or from the session's committed
+/// document; a read that asks Core for the member's status while that status
+/// read is held does not answer inside it.
+const UNMATERIALIZED_READ_BOUND: Duration = Duration::from_secs(5);
+
+/// How long a row waits for the member status read a new Console router's
+/// first roster walk may make of a member.
+const CONSOLE_ROSTER_WALK_BOUND: Duration = Duration::from_secs(10);
+
+/// How long a row watches the Console store for a history pass a read must
+/// not start.
+const NO_HISTORY_PASS_WINDOW: Duration = Duration::from_secs(3);
+
+/// The turn the roster identity [`MEMBER`] runs in the first boot of these
+/// rows.
+const MEMBER_TURN: &str = "MEMBER-TURN-PAPA-4";
+
+/// The sessions of the two members the first boot of these rows leaves
+/// settled: the worker spawned at runtime and the roster identity
+/// [`MEMBER`].
+struct SettledSessions {
+    worker: String,
+    member: String,
+}
+
+/// The roster member id of `name`, as the mob's roster keys it.
+fn roster_id(name: &str) -> meerkat_mob::AgentIdentity {
+    meerkat_meta::member_comms_id::roster_member_id_for_supplied_id(name)
+}
+
+/// Wait (bounded) until the run of the member `name` has ended, and answer
+/// its session.
+async fn settled_session(handle: &meerkat_mob::MobHandle, name: &str) -> String {
+    let identity = roster_id(name);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = handle
+            .member_status(&identity)
+            .await
+            .unwrap_or_else(|error| panic!("{name}'s status: {error}"));
+        let idle = status.progress.as_ref().is_some_and(|progress| {
+            matches!(progress.run_state, meerkat_mob::MemberRunState::Idle)
+        });
+        if idle && let Some(session_id) = status.current_session_id.as_ref() {
+            return session_id.to_string();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {name}'s run to end: {status:?}"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The first boot of the rows that read a member: `worker` is spawned at
+/// runtime from the durable worker profile with its work, as a member's
+/// `mob_spawn_member` tool spawns it, and the roster identity [`MEMBER`] is
+/// sent one turn. Both runs end. Answers the runtime, in which both members
+/// are live and idle, and their sessions.
+async fn boot_with_settled_members(
+    mob_id: &str,
+    state: &Path,
+    worker: &str,
+) -> (meerkat_meta::UnifiedRuntime, SettledSessions) {
+    let model = WorkerModel::default();
+    let runtime = boot_spawning(
+        mob_id,
+        state,
+        model.clone(),
+        Arc::new(ToolCustomizer::default()),
+        &[MEMBER],
+    )
+    .await;
+    let handle = runtime.mob_runtime().handle();
+    let spec =
+        meerkat_mob::SpawnMemberSpec::new("worker", meerkat_mob::AgentIdentity::from(worker))
+            .with_initial_message(meerkat_core::ContentInput::Text(worker_turn(worker)));
+    handle
+        .spawn_spec(spec)
+        .await
+        .unwrap_or_else(|error| panic!("spawn {worker} with its work: {error}"));
+    wait_for_round(&model, worker).await;
+    let worker_session = settled_session(&handle, worker).await;
+
+    send_member(&runtime, MEMBER_TURN)
+        .await
+        .expect("send the roster identity its turn");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !model
+        .requests()
+        .iter()
+        .any(|request| request.contains(MEMBER_TURN))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the roster identity's turn: {:?}",
+            model.requests()
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    let member_session = settled_session(&handle, MEMBER).await;
+    (
+        runtime,
+        SettledSessions {
+            worker: worker_session,
+            member: member_session,
+        },
+    )
+}
+
+/// A clean stop of the first boot and the next start on its state. Nothing
+/// is sent to `worker` or to [`MEMBER`]: the roster lists both as active,
+/// and Core holds both not materialized in the new process.
+async fn restart_over_settled_members(
+    first: meerkat_meta::UnifiedRuntime,
+    mob_id: &str,
+    state: &Path,
+    worker: &str,
+) -> meerkat_meta::UnifiedRuntime {
+    custody_wait::teardown_settled(&first.shutdown().await);
+    // The first lifetime's handles go before the reopen.
+    drop(first);
+    let runtime = boot_spawning(
+        mob_id,
+        state,
+        WorkerModel::default(),
+        Arc::new(ToolCustomizer::default()),
+        &[MEMBER],
+    )
+    .await;
+    let handle = runtime.mob_runtime().handle();
+    let members = handle.list_members().await;
+    for name in [worker, MEMBER] {
+        let identity = roster_id(name);
+        let member = members
+            .iter()
+            .find(|member| member.agent_identity == identity)
+            .unwrap_or_else(|| panic!("{name} is still a member: {members:?}"));
+        assert_eq!(
+            member.status,
+            meerkat_mob::MobMemberStatus::Active,
+            "{name}: {:?}",
+            member.error
+        );
+        assert!(
+            handle.member_unmaterialized(&identity),
+            "these rows read members Core holds not materialized, and the restart built {name}"
+        );
+    }
+    runtime
+}
+
+/// Whether Core holds the member `name` seated and not materialized.
+fn not_materialized(runtime: &meerkat_meta::UnifiedRuntime, name: &str) -> bool {
+    runtime
+        .mob_runtime()
+        .handle()
+        .member_unmaterialized(&roster_id(name))
+}
+
+/// One call of `method` for the member `name` through the runtime's JSON-RPC
+/// dispatch, as a host makes it: the whole reply, a result or an error.
+async fn member_read(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    method: &str,
+    name: &str,
+) -> serde_json::Value {
+    let request = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "member-read",
+        "method": method,
+        "params": { "identity": name },
+    });
+    let reply = meerkat_meta::rpc::handle_unified_rpc_json(
+        runtime,
+        &request.to_string(),
+        Duration::from_secs(30),
+        None,
+        None,
+    )
+    .await;
+    serde_json::from_str(&reply).expect("a JSON-RPC reply")
+}
+
+/// Whether a JSON-RPC reply carries no error.
+fn answered_a_result(reply: &serde_json::Value) -> bool {
+    reply.get("error").is_none_or(serde_json::Value::is_null)
+}
+
+/// The two ends of Core's test gate for one member's status reads.
+type HeldMemberStatusReads = (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+);
+
+/// Hold every member status read of the member `name`, through any handle
+/// in this process, at Core's test gate. The receiver resolves when a read
+/// reaches the gate; dropping the sender lets it go on.
+fn hold_member_status_reads(name: &str) -> HeldMemberStatusReads {
+    meerkat_mob::MobHandle::arm_member_status_read_test_gate(roster_id(name))
+}
+
+/// The answer of `read`, made while the gate `held` holds every member
+/// status read of the member `name`. The read must answer inside
+/// [`UNMATERIALIZED_READ_BOUND`], and no member status read of the member
+/// may have reached the gate: a read that asks Core for the member's status
+/// sits at the gate and answers nothing.
+async fn answer_with_member_status_held<T>(
+    name: &str,
+    what: &str,
+    held: HeldMemberStatusReads,
+    read: impl std::future::Future<Output = T>,
+) -> T {
+    let (mut reached, release) = held;
+    let answer = tokio::time::timeout(UNMATERIALIZED_READ_BOUND, read).await;
+    let asked = reached.try_recv().is_ok();
+    // Nothing stays parked at the gate once the row has its reading.
+    drop(release);
+    assert!(
+        !asked,
+        "{what} asked Core for {name}'s member status, which reads the committed session of a \
+         member that is not materialized"
+    );
+    answer.unwrap_or_else(|_| panic!("{what} did not answer inside {UNMATERIALIZED_READ_BOUND:?}"))
+}
+
+/// What the tools read of a member that keeps no tool record and is not
+/// materialized answers: the typed `no_build_recorded`, with the member's
+/// name, its session and no tools.
+fn assert_no_build_recorded(reply: &serde_json::Value, name: &str, session_id: &str) {
+    assert!(
+        answered_a_result(reply),
+        "the tools read answers a result: {reply}"
+    );
+    let answer = &reply["result"];
+    assert_eq!(answer["tools_source"], "no_build_recorded", "{answer}");
+    assert_eq!(answer["identity"], name, "{answer}");
+    assert_eq!(answer["session_id"], session_id, "{answer}");
+    assert!(answered_tools(answer).is_empty(), "{answer}");
+}
+
+/// A live worker's tools read asks Core for the worker's member status, as
+/// it always did, and answers its live session's tools, on its session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tools_read_of_a_live_worker_answers_its_live_tools() {
+    const MOB_ID: &str = "customizer-tools-restart-read-live";
+    const WORKER: &str = "live-read-worker";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (runtime, sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+
+    let (mut reached, release) = hold_member_status_reads(WORKER);
+    let read = member_read(&runtime, "meta/identity/resolved_tools", WORKER);
+    tokio::pin!(read);
+    // The read sits at the gate until the row lets it go on: a read that
+    // answers first asked Core for no member status.
+    tokio::select! {
+        reply = &mut read => panic!(
+            "the tools read of a live worker answered without Core's member status: {reply}"
+        ),
+        arrived = tokio::time::timeout(CONSOLE_ROSTER_WALK_BOUND, &mut reached) => arrived
+            .expect("the tools read of a live worker asks Core for its member status")
+            .expect("the gate reports the read"),
+    }
+    drop(release);
+    let reply = read.await;
+    assert!(
+        answered_a_result(&reply),
+        "the tools read answers a result: {reply}"
+    );
+    let answer = &reply["result"];
+    assert_eq!(answer["tools_source"], "live", "{answer}");
+    assert_eq!(answer["identity"], WORKER, "{answer}");
+    assert_eq!(answer["session_id"], sessions.worker.as_str(), "{answer}");
+    assert!(!answered_tools(answer).is_empty(), "{answer}");
+    runtime.shutdown().await;
+}
+
+/// A durable worker spawned at runtime, restored by a restart and not
+/// materialized, answers `meta/identity/resolved_tools` typed: no build of
+/// it is recorded, on its session, with no tools. The read asks Core for no
+/// member status, so it reads nothing of the worker's session from the
+/// store, and it wakes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tools_read_of_a_restored_worker_asks_no_member_status_and_answers_typed() {
+    const MOB_ID: &str = "customizer-tools-restart-read-tools";
+    const WORKER: &str = "tools-read-worker";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (first, sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
+
+    let reply = answer_with_member_status_held(
+        WORKER,
+        "the tools read",
+        hold_member_status_reads(WORKER),
+        member_read(&runtime, "meta/identity/resolved_tools", WORKER),
+    )
+    .await;
+    assert_no_build_recorded(&reply, WORKER, &sessions.worker);
+    assert!(
+        not_materialized(&runtime, WORKER),
+        "the tools read woke {WORKER}"
+    );
+    runtime.shutdown().await;
+}
+
+/// The decisions of a Console that asks for no sign-in.
+fn open_console_decisions() -> meerkat_meta::RuntimeDecisionState {
+    meerkat_meta::build_runtime_decision_state(meerkat_meta::RuntimeDecisionInputs {
+        bigquery: meerkat_meta::BigQueryNaming {
+            dataset: "customizer_tools_restart".to_string(),
+            table: "events".to_string(),
+        },
+        trusted_meta_toml: "modules = []\n".to_string(),
+        auth: meerkat_meta::AuthPolicy {
+            default_provider: meerkat_meta::AuthProvider::GoogleOAuth,
+            email_allowlist: vec![],
+        },
+        trusted_oidc: meerkat_meta::TrustedOidcRuntimeConfig {
+            discovery_json:
+                r#"{"issuer":"https://trusted.meta.local","jwks_uri":"https://trusted.meta.local/.well-known/jwks.json"}"#
+                    .to_string(),
+            jwks_json: r#"{"keys":[{"kid":"kid-current","kty":"oct","alg":"HS256","k":"cGhhc2U3LXRydXN0ZWQtY3VycmVudC1zZWNyZXQ"}]}"#
+                .to_string(),
+            audience: "meerkat-console".to_string(),
+            require_verified_email: false,
+            shared_account_tokens: false,
+        },
+        console: meerkat_meta::ConsolePolicy {
+            require_app_auth: false,
+            ..meerkat_meta::ConsolePolicy::default()
+        },
+        ops: meerkat_meta::RuntimeOpsPolicy::default(),
+        release_metadata_json: include_str!("../assets/release-targets.json").to_string(),
+    })
+    .expect("decision state builds")
+}
+
+/// One Console JSON-RPC call of `method` with `params` on `app`: the whole
+/// reply.
+async fn console_rpc(
+    app: &axum::Router,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/console/rpc")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "member-read",
+                "method": method,
+                "params": params,
+            })
+            .to_string(),
+        ))
+        .expect("rpc request");
+    let response = app.clone().oneshot(request).await.expect("rpc response");
+    let body = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("rpc body");
+    serde_json::from_slice(&body).unwrap_or_else(|_| panic!("rpc json for {method}"))
+}
+
+/// [`console_rpc`] of `method` for the member `name`.
+async fn console_member_read(app: &axum::Router, method: &str, name: &str) -> serde_json::Value {
+    console_rpc(app, method, serde_json::json!({ "identity": name })).await
+}
+
+/// The Console's experience document on `app`.
+async fn console_experience(app: &axum::Router) -> serde_json::Value {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .uri("/console/experience")
+        .body(axum::body::Body::empty())
+        .expect("experience request");
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("experience response");
+    assert_eq!(response.status(), 200, "the experience read answers");
+    let body = axum::body::to_bytes(response.into_body(), 16 * 1024 * 1024)
+        .await
+        .expect("experience body");
+    serde_json::from_slice(&body).expect("experience json")
+}
+
+/// The runtime's Console router, its first roster walk done, and a gate
+/// that holds the member status reads of the member `name` that come after
+/// that walk. The walk runs off the request path and is not the read a row
+/// that calls this is about: a status read it made of the member passes
+/// before the gate this answers holds.
+async fn console_with_member_status_held(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    name: &str,
+) -> (axum::Router, HeldMemberStatusReads) {
+    let (mut walk_reached, walk_release) = hold_member_status_reads(name);
+    let app = runtime.build_console_json_router(open_console_decisions());
+    // The first experience read waits for the router's first roster walk.
+    console_experience(&app).await;
+    let held = if walk_reached.try_recv().is_ok() {
+        // The walk's read reached the gate: it goes on, and a new gate holds
+        // the reads that come after it.
+        drop(walk_release);
+        hold_member_status_reads(name)
+    } else {
+        // The walk read no status of the member: the gate still holds.
+        (walk_reached, walk_release)
+    };
+    (app, held)
+}
+
+/// The Console's tools read of such a worker answers the same typed answer
+/// and asks Core for no member status.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_console_tools_read_of_a_restored_worker_asks_no_member_status_and_answers_typed() {
+    const MOB_ID: &str = "customizer-tools-restart-read-tools-console";
+    const WORKER: &str = "console-tools-read-worker";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (first, sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
+
+    let (app, held) = console_with_member_status_held(&runtime, WORKER).await;
+    let reply = answer_with_member_status_held(
+        WORKER,
+        "the Console's tools read",
+        held,
+        console_member_read(&app, "meta/identity/resolved_tools", WORKER),
+    )
+    .await;
+    assert_no_build_recorded(&reply, WORKER, &sessions.worker);
+    assert!(
+        not_materialized(&runtime, WORKER),
+        "the Console's tools read woke {WORKER}"
+    );
+    runtime.shutdown().await;
+}
+
+/// The model routing status read of such a worker asks Core for no member
+/// status: with the worker's status reads held it answers what it answers
+/// with none held, the typed refusal that the runtime machine holds no
+/// session of a member that is not materialized.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_routing_status_read_of_a_restored_worker_asks_no_member_status() {
+    const MOB_ID: &str = "customizer-tools-restart-read-routing";
+    const WORKER: &str = "routing-read-worker";
+    const METHOD: &str = "meta/identity/routing_status";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (first, _sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
+
+    let unheld = member_read(&runtime, METHOD, WORKER).await;
+    let held = answer_with_member_status_held(
+        WORKER,
+        "the routing status read",
+        hold_member_status_reads(WORKER),
+        member_read(&runtime, METHOD, WORKER),
+    )
+    .await;
+    assert_eq!(
+        held, unheld,
+        "the read answers the same with the status reads held"
+    );
+    assert_eq!(
+        held["error"]["data"]["kind"], "routing_status_unavailable",
+        "{held}"
+    );
+    assert_eq!(
+        held["error"]["data"]["reason"], "session_not_held",
+        "{held}"
+    );
+    runtime.shutdown().await;
+}
+
+/// The guidance status read of such a worker asks Core for no member status:
+/// with the worker's status reads held it answers what it answers with none
+/// held, from the committed document of the worker's session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guidance_status_read_of_a_restored_worker_asks_no_member_status() {
+    const MOB_ID: &str = "customizer-tools-restart-read-guidance";
+    const WORKER: &str = "guidance-read-worker";
+    const METHOD: &str = "meta/identity/guidance_status";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (first, sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
+
+    let unheld = member_read(&runtime, METHOD, WORKER).await;
+    let held = answer_with_member_status_held(
+        WORKER,
+        "the guidance status read",
+        hold_member_status_reads(WORKER),
+        member_read(&runtime, METHOD, WORKER),
+    )
+    .await;
+    assert_eq!(
+        held, unheld,
+        "the read answers the same with the status reads held"
+    );
+    assert!(
+        answered_a_result(&held),
+        "the guidance status read answers a result: {held}"
+    );
+    assert_eq!(held["result"]["identity"], WORKER, "{held}");
+    assert_eq!(
+        held["result"]["session_id"],
+        sessions.worker.as_str(),
+        "{held}"
+    );
+    assert!(held["result"]["guidance"].is_array(), "{held}");
+    runtime.shutdown().await;
+}
+
+/// The three reads of a member through `handle`, as their errors read: the
+/// tools read's error text, and the routing and the guidance status read's
+/// typed refusal. A read that answers fails the row.
+async fn refused_member_reads(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    handle: &meerkat_mob::MobHandle,
+    name: &str,
+) -> (
+    String,
+    meerkat_meta::mob_handle_runtime::RoutingStatusUnavailable,
+    meerkat_meta::mob_handle_runtime::GuidanceStatusUnavailable,
+) {
+    use meerkat_meta::mob_handle_runtime::{
+        guidance_status_for_member, model_routing_status_for_member, resolved_tools_for_member,
+    };
+    let session_service = runtime.mob_runtime().session_service();
+    let tools = match resolved_tools_for_member(handle, session_service, name).await {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!("the tools read of {name} answered"),
+    };
+    let routing = match model_routing_status_for_member(handle, session_service, name).await {
+        Err(error) => error,
+        Ok(_) => panic!("the routing status read of {name} answered"),
+    };
+    let guidance = match guidance_status_for_member(handle, session_service, name).await {
+        Err(error) => error,
+        Ok(_) => panic!("the guidance status read of {name} answered"),
+    };
+    (tools, routing, guidance)
+}
+
+/// The three reads keep Core's admission of a member status read: a handle
+/// bound to a principal that holds no `list` scope is refused each of them
+/// with the denial its own member status read is refused with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handle_without_the_list_scope_is_refused_the_reads_of_a_restored_worker() {
+    use meerkat_meta::mob_handle_runtime::{GuidanceStatusUnavailable, RoutingStatusUnavailable};
+
+    const MOB_ID: &str = "customizer-tools-restart-read-scope";
+    const WORKER: &str = "scope-read-worker";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (first, _sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
+
+    let narrow = runtime.mob_runtime().handle().with_command_authority(
+        meerkat_mob::CommandAuthority::principal(meerkat_mob::MobControlPrincipal::External(
+            meerkat_core::auth::PrincipalId::new("reader-without-a-grant").expect("principal id"),
+        )),
+    );
+    let denial = match narrow.member_status(&roster_id(WORKER)).await {
+        Err(error) => error,
+        Ok(status) => panic!("a principal without the list scope read a member status: {status:?}"),
+    };
+    assert!(
+        matches!(denial, meerkat_mob::MobError::ScopeDenied(_)),
+        "{denial}"
+    );
+    let denial = denial.to_string();
+
+    let (tools, routing, guidance) = refused_member_reads(&runtime, &narrow, WORKER).await;
+    assert!(tools.contains(&denial), "{tools}");
+    assert_eq!(
+        routing,
+        RoutingStatusUnavailable::MemberLookupFailed(denial.clone())
+    );
+    assert_eq!(
+        guidance,
+        GuidanceStatusUnavailable::MemberLookupFailed(denial)
+    );
+    runtime.shutdown().await;
+}
+
+/// A mob whose actor has ended answers the three reads of a member that is
+/// not materialized as a member status read of it is answered: the actor
+/// takes no command, so the member is not looked up. The state the mob last
+/// published still holds the member not materialized and bound to its
+/// session, and the reads do not answer from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reads_of_a_mob_whose_actor_ended_answer_that_the_member_was_not_looked_up() {
+    use meerkat_meta::mob_handle_runtime::{GuidanceStatusUnavailable, RoutingStatusUnavailable};
+
+    const MOB_ID: &str = "customizer-tools-restart-read-ended";
+    const WORKER: &str = "ended-read-worker";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (first, _sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
+    let handle = runtime.mob_runtime().handle();
+    custody_wait::teardown_settled(&runtime.shutdown().await);
+    assert!(
+        handle.member_unmaterialized(&roster_id(WORKER)),
+        "the state the mob last published holds {WORKER} not materialized"
+    );
+    assert!(
+        handle
+            .resolve_bridge_session_id(&roster_id(WORKER))
+            .await
+            .is_some(),
+        "the state the mob last published binds {WORKER} to its session"
+    );
+    let closed = match handle.member_status(&roster_id(WORKER)).await {
+        Err(error) => error.to_string(),
+        Ok(status) => panic!("the shutdown left an actor that reads a member status: {status:?}"),
+    };
+
+    let (tools, routing, guidance) = refused_member_reads(&runtime, &handle, WORKER).await;
+    assert!(tools.contains(&closed), "{tools}");
+    assert_eq!(
+        routing,
+        RoutingStatusUnavailable::MemberLookupFailed(closed.clone())
+    );
+    assert_eq!(
+        guidance,
+        GuidanceStatusUnavailable::MemberLookupFailed(closed)
+    );
+}
+
+/// What the Console store keeps of the last history pass over the session
+/// `session_id`: every pass that reads the session rewrites it, and a
+/// session no pass has read has none.
+async fn history_pass_mark(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    session_id: &str,
+) -> Option<String> {
+    let store = runtime.console_log_store();
+    meerkat_meta::console_aggregator::ConsoleLogStore::source_watermark(
+        store.as_ref(),
+        &format!("default:session-history:{session_id}"),
+        meerkat_meta::console_aggregator::ConsoleFrameSourceKind::SessionHistory,
+    )
+    .await
+    .expect("read the session's history watermark")
+}
+
+/// Fail unless no history pass reads the session `session_id` inside
+/// [`NO_HISTORY_PASS_WINDOW`]: what the Console store keeps of its last pass
+/// stays `before`.
+async fn assert_no_history_pass(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    session_id: &str,
+    before: Option<&str>,
+    what: &str,
+) {
+    let deadline = Instant::now() + NO_HISTORY_PASS_WINDOW;
+    loop {
+        let now = history_pass_mark(runtime, session_id).await;
+        assert_eq!(
+            now.as_deref(),
+            before,
+            "{what} started a history pass, which reads the whole committed session of a member \
+             that is not materialized"
+        );
+        if Instant::now() >= deadline {
+            return;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The positive control of the rows that watch the Console store for a
+/// history pass a read must not start: an explicit read of the timeline of
+/// the member `name` reads its history on demand, and what the store keeps
+/// of the last pass over the session `session_id` then moves from `before`.
+/// So the record those rows watched does show a pass over that session.
+async fn assert_a_timeline_read_starts_a_history_pass(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    app: &axum::Router,
+    name: &str,
+    session_id: &str,
+    before: Option<&str>,
+) {
+    let reply = console_rpc(
+        app,
+        "meta/console/query_timeline",
+        serde_json::json!({ "identity": name, "limit": 50 }),
+    )
+    .await;
+    assert!(
+        answered_a_result(&reply),
+        "the timeline read of {name} answers a result: {reply}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while history_pass_mark(runtime, session_id).await.as_deref() == before {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the history pass an explicit timeline read of {name} asks for"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The runtime's Console router over a restart that left `worker` and
+/// [`MEMBER`] not materialized, with what the Console store keeps of the
+/// last history pass over each of their sessions. The router's own sweeps
+/// read no member that is not materialized.
+async fn console_over_settled_members(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    sessions: &SettledSessions,
+) -> (axum::Router, Option<String>, Option<String>) {
+    let app = runtime.build_console_json_router(open_console_decisions());
+    // The first experience read waits for the router's first roster walk.
+    console_experience(&app).await;
+    let worker = history_pass_mark(runtime, &sessions.worker).await;
+    let member = history_pass_mark(runtime, &sessions.member).await;
+    (app, worker, member)
+}
+
+/// The Console's inspection of a worker that is not materialized answers
+/// its record and starts no history pass of its session. An explicit read
+/// of the worker's timeline after it does start one, in the record the row
+/// watched.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inspection_of_a_restored_worker_starts_no_history_pass() {
+    const MOB_ID: &str = "customizer-tools-restart-read-inspect-worker";
+    const WORKER: &str = "inspect-read-worker";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (first, sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
+    let (app, before, _member) = console_over_settled_members(&runtime, &sessions).await;
+
+    let reply = console_member_read(&app, "meta/console/inspect_identity", WORKER).await;
+    assert!(
+        answered_a_result(&reply),
+        "the inspection answers a result: {reply}"
+    );
+    assert_eq!(
+        reply["result"]["identity"]["session_id"],
+        sessions.worker.as_str(),
+        "{reply}"
+    );
+    assert_no_history_pass(
+        &runtime,
+        &sessions.worker,
+        before.as_deref(),
+        "the inspection of the worker",
+    )
+    .await;
+    assert!(
+        not_materialized(&runtime, WORKER),
+        "the inspection woke {WORKER}"
+    );
+    assert_a_timeline_read_starts_a_history_pass(
+        &runtime,
+        &app,
+        WORKER,
+        &sessions.worker,
+        before.as_deref(),
+    )
+    .await;
+    runtime.shutdown().await;
+}
+
+/// The Console's inspection of a roster identity that is not materialized,
+/// by its name and by the runtime id its status names, answers its record
+/// and starts no history pass of its session. An explicit read of the
+/// identity's timeline after them does start one, in the record the row
+/// watched.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inspection_of_a_restored_roster_identity_starts_no_history_pass() {
+    const MOB_ID: &str = "customizer-tools-restart-read-inspect-member";
+    const WORKER: &str = "inspect-member-worker";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (first, sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
+    let (app, _worker, before) = console_over_settled_members(&runtime, &sessions).await;
+
+    let mut names = vec![MEMBER.to_string()];
+    if let Some(runtime_id) = member_status(&runtime).await.agent_runtime_id {
+        names.push(runtime_id.as_str().to_string());
+    }
+    for name in &names {
+        let reply = console_member_read(&app, "meta/console/inspect_identity", name).await;
+        assert!(
+            answered_a_result(&reply),
+            "the inspection of {name} answers a result: {reply}"
+        );
+        assert_eq!(
+            reply["result"]["identity"]["session_id"],
+            sessions.member.as_str(),
+            "{reply}"
+        );
+        assert_no_history_pass(
+            &runtime,
+            &sessions.member,
+            before.as_deref(),
+            "the inspection of the roster identity",
+        )
+        .await;
+    }
+    assert!(
+        not_materialized(&runtime, MEMBER),
+        "the inspection woke {MEMBER}"
+    );
+    assert_a_timeline_read_starts_a_history_pass(
+        &runtime,
+        &app,
+        MEMBER,
+        &sessions.member,
+        before.as_deref(),
+    )
+    .await;
+    runtime.shutdown().await;
+}
+
+/// The Console's status read of a worker that is not materialized answers
+/// from the worker's record and starts no history pass of its session. An
+/// explicit read of the worker's timeline after it does start one, in the
+/// record the row watched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_console_status_read_of_a_restored_worker_starts_no_history_pass() {
+    const MOB_ID: &str = "customizer-tools-restart-read-status";
+    const WORKER: &str = "status-read-worker";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (first, sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
+    let (app, before, _member) = console_over_settled_members(&runtime, &sessions).await;
+
+    let reply = console_member_read(&app, "meta/status_identity", WORKER).await;
+    assert!(
+        answered_a_result(&reply),
+        "the status read answers a result: {reply}"
+    );
+    assert_eq!(
+        reply["result"]["session_id"],
+        sessions.worker.as_str(),
+        "{reply}"
+    );
+    assert_no_history_pass(
+        &runtime,
+        &sessions.worker,
+        before.as_deref(),
+        "the Console's status read of the worker",
+    )
+    .await;
+    assert_a_timeline_read_starts_a_history_pass(
+        &runtime,
+        &app,
+        WORKER,
+        &sessions.worker,
+        before.as_deref(),
+    )
+    .await;
+    runtime.shutdown().await;
+}
+
+/// The Console's list of identities lists both members that are not
+/// materialized and starts no history pass of either session. An explicit
+/// read of each member's timeline after it does start one, in the records
+/// the row watched.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_identities_list_starts_no_history_pass_of_a_member_that_is_not_materialized() {
+    const MOB_ID: &str = "customizer-tools-restart-read-list";
+    const WORKER: &str = "list-read-worker";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (first, sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
+    let (app, worker_before, member_before) =
+        console_over_settled_members(&runtime, &sessions).await;
+
+    let reply = console_rpc(&app, "meta/console/list_identities", serde_json::json!({})).await;
+    assert!(
+        answered_a_result(&reply),
+        "the list answers a result: {reply}"
+    );
+    let listed = reply["result"]["identities"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the list answers identities: {reply}"));
+    for session in [&sessions.worker, &sessions.member] {
+        assert!(
+            listed
+                .iter()
+                .any(|identity| identity["session_id"] == session.as_str()),
+            "the list holds the member on session {session}: {reply}"
+        );
+    }
+    let deadline = Instant::now() + NO_HISTORY_PASS_WINDOW;
+    loop {
+        assert_eq!(
+            history_pass_mark(&runtime, &sessions.worker).await,
+            worker_before,
+            "the list started a history pass of the worker, which is not materialized"
+        );
+        assert_eq!(
+            history_pass_mark(&runtime, &sessions.member).await,
+            member_before,
+            "the list started a history pass of the roster identity, which is not materialized"
+        );
+        if Instant::now() >= deadline {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_a_timeline_read_starts_a_history_pass(
+        &runtime,
+        &app,
+        WORKER,
+        &sessions.worker,
+        worker_before.as_deref(),
+    )
+    .await;
+    assert_a_timeline_read_starts_a_history_pass(
+        &runtime,
+        &app,
+        MEMBER,
+        &sessions.member,
+        member_before.as_deref(),
+    )
+    .await;
+    runtime.shutdown().await;
+}
+
+/// An explicit read of the timeline of a member that is not materialized, a
+/// spawned worker or a roster identity, still reads its history on demand
+/// and wakes nothing: the Console store then keeps the pass over its
+/// session. The rows above watch that same record for the passes the other
+/// reads must not start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timeline_read_of_a_member_that_is_not_materialized_reads_its_history_on_demand() {
+    const MOB_ID: &str = "customizer-tools-restart-read-timeline";
+    const WORKER: &str = "timeline-read-worker";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (first, sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
+    let (app, worker_before, member_before) =
+        console_over_settled_members(&runtime, &sessions).await;
+
+    assert_a_timeline_read_starts_a_history_pass(
+        &runtime,
+        &app,
+        WORKER,
+        &sessions.worker,
+        worker_before.as_deref(),
+    )
+    .await;
+    assert_a_timeline_read_starts_a_history_pass(
+        &runtime,
+        &app,
+        MEMBER,
+        &sessions.member,
+        member_before.as_deref(),
+    )
+    .await;
+    for name in [WORKER, MEMBER] {
+        assert!(
+            not_materialized(&runtime, name),
+            "the timeline read woke {name}"
+        );
+    }
+    runtime.shutdown().await;
+}
+
+/// The row of the member `name` among the agents of the experience
+/// document's sidebar.
+fn experience_agent<'a>(experience: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    experience["agent_sidebar"]["live_snapshot"]["agents"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the experience lists agents: {experience}"))
+        .iter()
+        .find(|agent| agent["member_id"] == name || agent["identity"] == name)
+        .unwrap_or_else(|| panic!("the experience lists {name}: {experience}"))
+}
+
+/// The progress Core's own record gives for the member `name`, with no
+/// status read: for a member that is not materialized, what a status read
+/// of it answers.
+async fn recorded_progress(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    name: &str,
+) -> serde_json::Value {
+    let progress = runtime
+        .mob_runtime()
+        .handle()
+        .member_recorded_progress(&roster_id(name))
+        .await
+        .unwrap_or_else(|| panic!("Core records a progress of {name}"));
+    serde_json::to_value(progress).expect("progress json")
+}
+
+/// A new Console router's roster walk reads no status of a worker that is
+/// not materialized, and the experience document shows the worker with the
+/// progress Core's own record gives it: idle and healthy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_console_roster_walk_reads_no_status_of_a_restored_worker() {
+    const MOB_ID: &str = "customizer-tools-restart-read-walk";
+    const WORKER: &str = "walk-read-worker";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (first, _sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+    let runtime = restart_over_settled_members(first, MOB_ID, &state, WORKER).await;
+
+    let (mut reached, release) = hold_member_status_reads(WORKER);
+    let app = runtime.build_console_json_router(open_console_decisions());
+    // The first experience read waits for the router's first roster walk.
+    let experience = console_experience(&app).await;
+    // The experience read starts the next walk when none is under way:
+    // that walk has the time to reach the gate too.
+    sleep(Duration::from_secs(1)).await;
+    let asked = reached.try_recv().is_ok();
+    drop(release);
+    assert!(
+        !asked,
+        "the Console's roster walk asked Core for {WORKER}'s member status, which reads the \
+         committed session of a member that is not materialized"
+    );
+    let progress = &experience_agent(&experience, WORKER)["progress"];
+    assert_eq!(
+        *progress,
+        recorded_progress(&runtime, WORKER).await,
+        "{experience}"
+    );
+    assert_eq!(progress["run_state"], "idle", "{progress}");
+    assert_eq!(progress["health"], "healthy", "{progress}");
+    assert!(
+        not_materialized(&runtime, WORKER),
+        "the roster walk woke {WORKER}"
+    );
+    runtime.shutdown().await;
+}
+
+/// A new Console router's roster walk reads the status of a live worker, as
+/// it always did, and the experience document shows what that read answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_console_roster_walk_reads_the_status_of_a_live_worker() {
+    const MOB_ID: &str = "customizer-tools-restart-read-walk-live";
+    const WORKER: &str = "walk-live-worker";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let (runtime, _sessions) = boot_with_settled_members(MOB_ID, &state, WORKER).await;
+
+    let (mut reached, release) = hold_member_status_reads(WORKER);
+    let app = runtime.build_console_json_router(open_console_decisions());
+    tokio::time::timeout(CONSOLE_ROSTER_WALK_BOUND, &mut reached)
+        .await
+        .expect("the roster walk reads a live worker's status")
+        .expect("the gate reports the read");
+    drop(release);
+    let experience = console_experience(&app).await;
+    let progress = &experience_agent(&experience, WORKER)["progress"];
+    assert_eq!(progress["run_state"], "idle", "{progress}");
+    assert_eq!(progress["health"], "healthy", "{progress}");
+    runtime.shutdown().await;
+}
+
+/// Spawn `name` into the mob `mob_id` below the registration from the
+/// profile `profile`, turn-driven, with one turn of work; wait until that
+/// turn has ended, and answer the member's session. The turn carries
+/// [`HELPER_MESSAGE`], so the agent-spawn rows' model records the request.
+async fn spawn_below_with_a_turn(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    model: &CreatorModel,
+    mob_id: &meerkat_mob::MobId,
+    profile: &str,
+    name: &str,
+) -> String {
+    let mobs = runtime
+        .mob_runtime()
+        .agent_mob_mcp_state()
+        .expect("the agent mob tools' state");
+    let turn = format!("{HELPER_MESSAGE} turn of {name}");
+    let mut spec = meerkat_mob::SpawnMemberSpec::host_root(
+        ProfileName::from(profile),
+        meerkat_mob::AgentIdentity::from(name),
+    )
+    .with_initial_message(meerkat_core::ContentInput::Text(turn.clone()));
+    spec.runtime_mode = Some(meerkat_mob::MobRuntimeMode::TurnDriven);
+    mobs.mob_spawn_spec(mob_id, spec)
+        .await
+        .unwrap_or_else(|error| panic!("spawn {name} into {mob_id} with its work: {error}"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !model
+        .helper_turns
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|recorded| recorded.contains(&turn))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the turn of {name} in {mob_id}"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    let handle = mobs
+        .handle_for(mob_id)
+        .await
+        .unwrap_or_else(|error| panic!("the handle of {mob_id}: {error}"));
+    settled_session(&handle, name).await
+}
+
+/// Wait (bounded) until the runtime holds the mob `mob_id` below the
+/// registration with its member `name` not materialized, and answer the
+/// mob's handle. The mob binds the member to `session`, the session it held
+/// before the restart.
+async fn restored_below_not_materialized(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    mob_id: &meerkat_mob::MobId,
+    name: &str,
+    session: &str,
+) -> meerkat_mob::MobHandle {
+    let mobs = runtime
+        .mob_runtime()
+        .agent_mob_mcp_state()
+        .expect("the agent mob tools' state");
+    let member = meerkat_mob::AgentIdentity::from(name);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let handle = loop {
+        if let Ok(handle) = mobs.handle_for(mob_id).await
+            && handle.member_unmaterialized(&member)
+        {
+            break handle;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the restart left {name} of {mob_id} not materialized"
+        );
+        sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        handle
+            .resolve_bridge_session_id(&member)
+            .await
+            .map(|bound| bound.to_string())
+            .as_deref(),
+        Some(session),
+        "{mob_id} binds {name} to the session it held"
+    );
+    handle
+}
+
+/// Whether a history pass reads the session `session_id` inside
+/// [`NO_HISTORY_PASS_WINDOW`]: what the Console store keeps of its last pass
+/// moves from `before`.
+async fn a_history_pass_starts(
+    runtime: &meerkat_meta::UnifiedRuntime,
+    session_id: &str,
+    before: Option<&str>,
+) -> bool {
+    let deadline = Instant::now() + NO_HISTORY_PASS_WINDOW;
+    loop {
+        if history_pass_mark(runtime, session_id).await.as_deref() != before {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A member of a mob below the registration that is not materialized is
+/// read like one of the registration's own mob. Two such mobs: one that an
+/// agent of the registration made (as its `mob_create` makes one), with a
+/// worker, and that agent's implicit mob (as its first `delegate` makes
+/// it), with a helper of the `delegate` profile.
+///
+/// The Console's roster walk reads every mob the Console lists by that
+/// mob's own handle, before any policy decides what a caller is shown, and
+/// asks no status of either member. The list of identities lists the worker
+/// and starts no history pass of its session: it finds the member in the
+/// mob it is of, by the mob its record names. The row reads the three facts
+/// before it fails on any, so one run says all three. An explicit read of
+/// the worker's timeline after it does start a pass, in the record the row
+/// watched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_walk_and_a_list_read_nothing_of_a_member_of_a_mob_below_that_is_not_materialized() {
+    const MOB_ID: &str = "customizer-tools-restart-read-below";
+    const WORKER: &str = "below-read-worker";
+    const DELEGATE: &str = "below-read-delegate";
+    let temp = tempfile::TempDir::new().expect("temp dir");
+    let state = temp.path().join("state");
+    let model = CreatorModel::new(MOB_ID);
+
+    // The first lifetime: each of the two members runs one turn, so its
+    // session holds a history. Every handle of this lifetime stays in the
+    // block: a restart over the same directory opens only once they are gone.
+    let (owned, worker_session, delegate_session) = {
+        let runtime = boot_agent_spawn(MOB_ID, &state, model.clone()).await;
+        let owned = creator_owns_mobs(&runtime, &format!("{MOB_ID}-child")).await;
+        let worker_session =
+            spawn_below_with_a_turn(&runtime, &model, &owned.child, "worker", WORKER).await;
+        let delegate_session =
+            spawn_below_with_a_turn(&runtime, &model, &owned.implicit, "delegate", DELEGATE).await;
+        custody_wait::teardown_settled(&runtime.shutdown().await);
+        (owned, worker_session, delegate_session)
+    };
+
+    let runtime = boot_agent_spawn(MOB_ID, &state, model.clone()).await;
+    let child =
+        restored_below_not_materialized(&runtime, &owned.child, WORKER, &worker_session).await;
+    let implicit =
+        restored_below_not_materialized(&runtime, &owned.implicit, DELEGATE, &delegate_session)
+            .await;
+    let worker = meerkat_mob::AgentIdentity::from(WORKER);
+    let delegate = meerkat_mob::AgentIdentity::from(DELEGATE);
+
+    // The gates hold every status read of the two members from before the
+    // router is built: the router's first roster walk reads both mobs.
+    let (mut worker_reached, worker_release) = hold_member_status_reads(WORKER);
+    let (mut delegate_reached, delegate_release) = hold_member_status_reads(DELEGATE);
+    let app = runtime.build_console_json_router(open_console_decisions());
+    // The first experience read waits for the router's first roster walk.
+    let experience = console_experience(&app).await;
+    // The experience read starts the next walk when none is under way:
+    // that walk has the time to reach the gates too.
+    sleep(Duration::from_secs(1)).await;
+    let walk_asked_worker = worker_reached.try_recv().is_ok();
+    let walk_asked_delegate = delegate_reached.try_recv().is_ok();
+    drop(worker_release);
+    drop(delegate_release);
+
+    let before = history_pass_mark(&runtime, &worker_session).await;
+    let reply = console_rpc(&app, "meta/console/list_identities", serde_json::json!({})).await;
+    assert!(
+        answered_a_result(&reply),
+        "the list answers a result: {reply}"
+    );
+    let listed = reply["result"]["identities"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the list answers identities: {reply}"));
+    let record = listed
+        .iter()
+        .find(|identity| identity["session_id"] == worker_session.as_str())
+        .unwrap_or_else(|| panic!("the list holds the worker of the mob below: {reply}"));
+    assert_eq!(
+        record["labels"]["source_mob_id"],
+        owned.child.as_str(),
+        "the record names the mob its member is of: {record}"
+    );
+    let list_started_a_pass =
+        a_history_pass_starts(&runtime, &worker_session, before.as_deref()).await;
+    assert!(
+        !walk_asked_worker && !walk_asked_delegate && !list_started_a_pass,
+        "of two members of mobs below that are not materialized: the Console's roster walk \
+         asked Core for the member status of the worker of the mob an agent made \
+         ({walk_asked_worker}) and of the helper of the implicit mob ({walk_asked_delegate}), \
+         each of which reads a committed session; the list started a history pass of the \
+         worker's session ({list_started_a_pass})"
+    );
+    assert!(
+        child.member_unmaterialized(&worker) && implicit.member_unmaterialized(&delegate),
+        "the walk or the list woke a member of a mob below"
+    );
+    let name = record["identity"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the record names its identity: {record}"))
+        .to_string();
+    // The walk did read the mob below: the experience document shows its
+    // worker with the progress Core's own record gives it.
+    let recorded = child
+        .member_recorded_progress(&worker)
+        .await
+        .unwrap_or_else(|| panic!("Core records a progress of the worker of the mob below"));
+    assert_eq!(
+        experience_agent(&experience, &name)["progress"],
+        serde_json::to_value(recorded).expect("progress json"),
+        "{experience}"
+    );
+    assert_a_timeline_read_starts_a_history_pass(
+        &runtime,
+        &app,
+        &name,
+        &worker_session,
+        before.as_deref(),
+    )
+    .await;
+    drop(child);
+    drop(implicit);
+    runtime.shutdown().await;
 }
 
 /// An event log that records every event the runtime persists.
@@ -4622,6 +6761,16 @@ async fn bootstrap_declaring(
     model: WorkerModel,
     customizer: Arc<dyn AgentCustomizer>,
 ) -> meerkat_meta::UnifiedRuntime {
+    bootstrap_spec(mob_id, state, model, Some(customizer)).await
+}
+
+/// [`bootstrap_declaring`] for a spec that declares `customizer`, or none.
+async fn bootstrap_spec(
+    mob_id: &str,
+    state: &Path,
+    model: WorkerModel,
+    customizer: Option<Arc<dyn AgentCustomizer>>,
+) -> meerkat_meta::UnifiedRuntime {
     std::fs::create_dir_all(state).expect("state root");
     let (storage, provenance) =
         meerkat_meta::mob_composition_manifest::persistent_mob_storage(state.join("mob.sqlite3"))
@@ -4640,8 +6789,11 @@ async fn bootstrap_declaring(
         allow_ephemeral_sessions: true,
         notify_orchestrator_on_resume: true,
         default_llm_client: Some(Arc::new(model)),
-    })
-    .with_agent_customizer(customizer);
+    });
+    let spec = match customizer {
+        Some(customizer) => spec.with_agent_customizer(customizer),
+        None => spec,
+    };
     meerkat_meta::UnifiedRuntime::bootstrap(
         spec,
         meerkat_meta::MetaConfig {
@@ -4712,6 +6864,25 @@ async fn boot_declaring(
 ) -> meerkat_meta::UnifiedRuntime {
     let mut runtime = bootstrap_declaring(mob_id, state, model, Arc::clone(&customizer)).await;
     let context = bootstrap_identity_context(&runtime, mob_id, state, Some(customizer)).await;
+    runtime
+        .install_and_bootstrap_identity_first_context(context, &[durable_spec(MEMBER)])
+        .await
+        .expect("install and bootstrap the identity context");
+    runtime
+}
+
+/// A host that composes with `UnifiedRuntime::bootstrap`, declares no agent
+/// customizer on its spec and installs none: its identity context is
+/// installed and bootstrapped, and its mob's build preparer, which learned
+/// only then that the composition has no customizer, stays inert. It
+/// prepares no member's build and reports none to the identity runtime.
+async fn boot_without_a_build_preparer(
+    mob_id: &str,
+    state: &Path,
+    model: WorkerModel,
+) -> meerkat_meta::UnifiedRuntime {
+    let mut runtime = bootstrap_spec(mob_id, state, model, None).await;
+    let context = bootstrap_identity_context(&runtime, mob_id, state, None).await;
     runtime
         .install_and_bootstrap_identity_first_context(context, &[durable_spec(MEMBER)])
         .await

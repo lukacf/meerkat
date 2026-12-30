@@ -1338,7 +1338,7 @@ fn projection_file(
 
 /// The suffix of the composition manifest 0.9.3 writes beside a durable mob
 /// store (`<store>.composition.json`), and nowhere else.
-const COMPOSITION_MANIFEST_SUFFIX: &str = ".composition.json";
+pub(super) const COMPOSITION_MANIFEST_SUFFIX: &str = ".composition.json";
 
 /// The directory's mob storage: the store `--mob-store` names, else
 /// `event_log.sqlite3` in the directory, else none. A composition manifest

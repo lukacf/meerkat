@@ -63,7 +63,14 @@ impl McpRuntimeIngressError {
     pub(crate) fn into_tool_error(self, context: impl std::fmt::Display) -> crate::ToolCallError {
         match self {
             Self::Session(error) => session_error_to_tool_error(error, context),
-            Self::Runtime(error) => crate::ToolCallError::internal(format!("{context}: {error}")),
+            Self::Runtime(error) => match meerkat::surface::build_release_busy_error(&error) {
+                Some(busy) => crate::ToolCallError::new(
+                    busy.code.jsonrpc_code(),
+                    busy.message.into_owned(),
+                    busy.details,
+                ),
+                None => crate::ToolCallError::internal(format!("{context}: {error}")),
+            },
         }
     }
 }
@@ -1961,6 +1968,9 @@ pub(crate) fn session_error_to_tool_error(
     error: SessionError,
     context: impl std::fmt::Display,
 ) -> crate::ToolCallError {
+    if let Some(typed) = crate::restore_rejected_tool_error(&error) {
+        return typed;
+    }
     match error {
         SessionError::FailedWithData { message, data }
             if data
@@ -2926,6 +2936,27 @@ mod tests {
     use meerkat_core::{MemoryConfigStore, RealmId};
     use meerkat_runtime::SessionServiceRuntimeExt as _;
     use meerkat_store::{JsonlStore, MemoryBlobStore};
+
+    #[test]
+    fn build_release_pending_is_a_retryable_session_busy_error() {
+        let busy = McpRuntimeIngressError::Runtime(
+            meerkat_runtime::RuntimeDriverError::BuildReleasePending {
+                state: meerkat_runtime::RuntimeState::Running,
+            },
+        )
+        .into_tool_error("accept");
+        assert_eq!(
+            busy.code,
+            meerkat_contracts::ErrorCode::SessionBusy.jsonrpc_code()
+        );
+        assert_eq!(
+            busy.data,
+            Some(serde_json::json!({
+                "kind": "build_release_pending",
+                "retryable": true,
+            }))
+        );
+    }
 
     async fn pending_completion_handle(
         adapter: &meerkat_runtime::meerkat_machine::MeerkatMachine,

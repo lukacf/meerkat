@@ -8,9 +8,7 @@ responsibility the party takes no part in is refused
 proposal and a ruling, a ruling's verdict, a party's ``kind`` and a
 refusal's ``code`` are closed: a value this SDK does not know fails the read
 (``INVALID_RESPONSE``). The source of a decision grant and where an actor's
-party was bound from are kept as the server sent them. The RPC serves no
-register input: the client has no wrapper that opens, delegates, proposes,
-answers, rules or takes over.
+party was bound from are kept as the server sent them.
 """
 
 from __future__ import annotations
@@ -28,16 +26,21 @@ from meerkat import (
     MeerkatError,
     WorkActorRecord,
     WorkDecisionGrant,
+    WorkDecisionInterpretation,
+    WorkDecisionTrace,
     WorkDelegationRead,
     WorkMemberSeat,
     WorkOwnerKey,
     WorkRegisterReadback,
     WorkRulingException,
+    decision_trace_by_id,
+    operative_work_rulings,
     parse_work_register_readback,
     parse_work_register_refusal,
+    work_register,
     work_register_refusal,
+    work_ruling_by_id,
 )
-from meerkat import work_register
 
 INCARNATION = "0190a7c8-1111-4222-8333-444455556666"
 WORK_ID = "work_01a22f26-03b3-7462-bdbc-90f00ab7efd4"
@@ -336,6 +339,186 @@ async def test_read_sends_the_one_name_and_reads_the_readback() -> None:
     assert read.delegated is None
 
 
+def test_action_query_keeps_scope_and_inherited_rejections() -> None:
+    data = fuller_readback()
+    ruling = data["operative"][1]["ruling"]
+    ruling.update(
+        verdict="rejected",
+        affects=[WORK_ID, CHILD_WORK_ID],
+        scope=["release.notes", "release.cut"],
+    )
+    snapshot = parse_work_register_readback(data)
+    assert snapshot.operative
+    assert (
+        operative_work_rulings(snapshot, work_id=WORK_ID, topic="release.cut")
+        == snapshot.operative
+    )
+    assert operative_work_rulings(
+        snapshot, work_id=CHILD_WORK_ID, topic="release.cut"
+    ) == [snapshot.operative[1]]
+    assert not operative_work_rulings(snapshot, work_id=WORK_ID, topic="release")
+    del data["operative"]
+    assert not operative_work_rulings(
+        parse_work_register_readback(data), work_id=WORK_ID, topic="release.cut"
+    )
+
+
+def test_history_keeps_the_superseded_decision_and_its_original_grant() -> None:
+    data = readback()
+    original = data["superseded"][0]["ruling"]
+    original["decider"] = actor("chair", 4)
+    original["grant"]["reference"] = "grant-previous-chair"
+    snapshot = parse_work_register_readback(data)
+    assert snapshot.superseded and snapshot.operative
+
+    row = work_ruling_by_id(snapshot, FIRST_RULING_ID)
+    assert row is snapshot.superseded[0]
+    assert row.ruling.superseded_by == SECOND_RULING_ID
+    assert row.ruling.decider == WorkActorRecord(
+        party=member_party("chair", 4), source="mob_member"
+    )
+    assert row.ruling.grant == WorkDecisionGrant(
+        reference="grant-previous-chair", source=grant()["source"]
+    )
+    assert row.ruling.statement == "Cut on Friday."
+    assert row.ruling.exceptions == [
+        WorkRulingException(text="Not while the audit is open.")
+    ]
+    assert work_ruling_by_id(snapshot, SECOND_RULING_ID) is snapshot.operative[0]
+    assert (
+        operative_work_rulings(snapshot, work_id=WORK_ID, topic="release.cut")
+        == snapshot.operative
+    )
+
+
+@pytest.mark.parametrize(
+    ("state", "ruling_id", "proposal_id"),
+    [
+        ("operative", SECOND_RULING_ID, SECOND_PROPOSAL_ID),
+        ("superseded", FIRST_RULING_ID, FIRST_PROPOSAL_ID),
+    ],
+)
+def test_history_keeps_inherited_rejections(
+    state: str, ruling_id: str, proposal_id: str
+) -> None:
+    data = readback()
+    data["responsibility"]["parent"] = PARENT_RESPONSIBILITY_ID
+    data["responsibility"]["delegated_by"] = actor("director", 2)
+    del data["proposals"]
+    for inherited in (data["operative"][0], data["superseded"][0]):
+        inherited["inherited_from"] = PARENT_RESPONSIBILITY_ID
+        inherited["ruling"]["responsibility"] = PARENT_RESPONSIBILITY_ID
+        for exception in inherited["ruling"]["exceptions"]:
+            exception["work"] = WORK_ID
+    data[state][0]["ruling"].update(
+        verdict="rejected",
+        statement="Reject the release cut while the audit is open.",
+        exceptions=[{"work": WORK_ID, "text": "Security fixes may still ship."}],
+    )
+    snapshot = parse_work_register_readback(data)
+    row = work_ruling_by_id(snapshot, ruling_id)
+    assert row is not None
+    assert row.inherited_from == PARENT_RESPONSIBILITY_ID
+    assert row.ruling.responsibility == PARENT_RESPONSIBILITY_ID
+    assert row.ruling.proposal == proposal_id
+    assert row.ruling.state == state
+    assert row.ruling.verdict == "rejected"
+    assert row.ruling.statement == "Reject the release cut while the audit is open."
+    assert row.ruling.exceptions == [
+        WorkRulingException(work=WORK_ID, text="Security fixes may still ship.")
+    ]
+
+
+def test_history_requires_the_exact_row_even_when_another_ruling_names_it() -> None:
+    data = readback()
+    del data["superseded"]
+    snapshot = parse_work_register_readback(data)
+    assert work_ruling_by_id(snapshot, FIRST_RULING_ID) is None
+    assert work_ruling_by_id(snapshot, SECOND_RULING_ID[:-1]) is None
+    del data["operative"]
+    assert (
+        work_ruling_by_id(parse_work_register_readback(data), SECOND_RULING_ID) is None
+    )
+
+
+@pytest.mark.parametrize("state", ["operative", "superseded"])
+def test_history_refuses_duplicate_ids_within_a_list(state: str) -> None:
+    data = readback()
+    data[state].append(copy.deepcopy(data[state][0]))
+    snapshot = parse_work_register_readback(data)
+    assert work_ruling_by_id(snapshot, data[state][0]["ruling"]["id"]) is None
+
+
+def test_history_refuses_duplicate_ids_across_lists() -> None:
+    data = readback()
+    data["superseded"][0]["ruling"]["id"] = SECOND_RULING_ID
+    assert (
+        work_ruling_by_id(parse_work_register_readback(data), SECOND_RULING_ID) is None
+    )
+
+
+def test_trace_keeps_the_agent_decision_distinct_from_the_discussion() -> None:
+    data = readback()
+    original = data["superseded"][0]["ruling"]
+    original["reason"] = "The audit window closes before the weekend."
+    original["grant"]["source"] = {
+        "kind": "principal",
+        "key": {"kind": "principal", "id": "operator"},
+    }
+    data["proposals"][0]["answers"] = [
+        {
+            "at": "2026-12-01T01:09:10.196750000Z",
+            "by": actor("reviewer", 1),
+            "role": "consulted",
+            "text": "I would wait until Monday.",
+            "interpretation": dict(_READING, quote="Friday"),
+        }
+    ]
+    snapshot = parse_work_register_readback(data)
+    assert snapshot.superseded and snapshot.proposals
+    trace = decision_trace_by_id(snapshot, FIRST_RULING_ID)
+    assert isinstance(trace, WorkDecisionTrace)
+    assert trace.decision is snapshot.superseded[0]
+    assert trace.decision.ruling.decider.party == member_party("chair", 5)
+    assert trace.decision.ruling.grant.source == original["grant"]["source"]
+    assert trace.decision.ruling.reason == original["reason"]
+    assert trace.proposal is snapshot.proposals[0]
+    assert trace.proposal.answers and trace.proposal.answers[0].interpretation
+    assert trace.proposal.answers[0].interpretation.quote == "Friday"
+    current = decision_trace_by_id(snapshot, SECOND_RULING_ID)
+    assert current and current.proposal is snapshot.proposals[1]
+    assert current.decision.ruling.reason is None
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("operative", 0, "inherited_from"), PARENT_RESPONSIBILITY_ID),
+        (("operative", 0, "ruling", "responsibility"), PARENT_RESPONSIBILITY_ID),
+        (("proposals", 1, "responsibility"), PARENT_RESPONSIBILITY_ID),
+        (("proposals", 1, "state"), "open"),
+        (("proposals", 1, "ruling"), FIRST_RULING_ID),
+        (("proposals", 0, "id"), SECOND_PROPOSAL_ID),
+        (("proposals", 1, "id"), FIRST_PROPOSAL_ID),
+        (("proposals",), None),
+    ],
+)
+def test_trace_omits_an_unproven_source(path: tuple[Any, ...], value: Any) -> None:
+    snapshot = parse_work_register_readback(altered(readback(), path, value))
+    trace = decision_trace_by_id(snapshot, SECOND_RULING_ID)
+    assert snapshot.operative and trace
+    assert trace.decision is snapshot.operative[0]
+    assert trace.proposal is None
+
+
+def test_trace_requires_a_unique_exact_ruling() -> None:
+    data = readback()
+    data["superseded"][0]["ruling"]["id"] = SECOND_RULING_ID
+    snapshot = parse_work_register_readback(data)
+    assert decision_trace_by_id(snapshot, FIRST_RULING_ID) is None
+    assert decision_trace_by_id(snapshot, SECOND_RULING_ID) is None
+
+
 def test_every_part_the_schema_names_is_read() -> None:
     read = parse_work_register_readback(fuller_readback())
 
@@ -365,6 +548,8 @@ def test_every_part_the_schema_names_is_read() -> None:
     (said,) = pending.answers
     assert (said.role, said.text) == ("consulted", "Tuesday suits the reviewers.")
     assert said.by.party == member_party("reviewer", 1)
+    assert said.interpretation is None
+    assert own.ruling.reason is None
     responsibility = read.responsibility
     assert responsibility.parent == PARENT_RESPONSIBILITY_ID
     assert responsibility.delegated_by is not None
@@ -423,6 +608,86 @@ _PARTICIPANT = ("responsibility", "participants", 0)
 _DECIDER = ("responsibility", "decider")
 _RULING = ("operative", 0, "ruling")
 _ANSWER = ("proposals", 2, "answers", 0)
+_INTERPRETATION = (*_ANSWER, "interpretation")
+_READING = {
+    "quote": "the notes to Tuesday",
+    "strength": "uncertain",
+    "certainty": "low",
+    "duration": "unspecified",
+    "context": "  The reviewers meet on Tuesday.\nNo deadline was given.  ",
+}
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [
+        _READING,
+        dict(_READING, strength="permission", certainty="high", duration="standing"),
+        dict(_READING, strength="request", certainty="medium", duration="once"),
+    ],
+)
+def test_an_interpretation_belongs_to_the_answer_and_decides_nothing(
+    reading: dict[str, Any],
+) -> None:
+    data = altered(fuller_readback(), _INTERPRETATION, reading)
+    snapshot = parse_work_register_readback(data)
+    assert snapshot.proposals
+    proposal = snapshot.proposals[-1]
+    assert proposal.state == "open" and proposal.ruling is None
+    assert proposal.answers
+    (answer,) = proposal.answers
+    assert answer.by.party == member_party("reviewer", 1)
+    assert answer.text == "Tuesday suits the reviewers."
+    assert answer.interpretation == WorkDecisionInterpretation(**reading)
+
+
+def test_decider_reasons_stay_with_their_own_rulings() -> None:
+    data = readback()
+    data["superseded"][0]["ruling"]["reason"] = "  The audit was due Friday.\n"
+    data["operative"][0]["ruling"]["reason"] = "The audit moved to Monday."
+    snapshot = parse_work_register_readback(data)
+    previous = work_ruling_by_id(snapshot, FIRST_RULING_ID)
+    current = work_ruling_by_id(snapshot, SECOND_RULING_ID)
+    assert previous and current
+    assert previous.ruling.reason == "  The audit was due Friday.\n"
+    assert current.ruling.reason == "The audit moved to Monday."
+    assert current.ruling.statement == "Cut on Monday."
+    assert current.ruling.verdict == "approved"
+
+
+@pytest.mark.parametrize("field", _READING)
+def test_an_interpretation_requires_every_field(field: str) -> None:
+    reading = _without(_READING, field)
+    data = altered(fuller_readback(), _INTERPRETATION, reading)
+    with pytest.raises(MeerkatError) as refused:
+        parse_work_register_readback(data)
+    assert refused.value.code == "INVALID_RESPONSE"
+    assert field in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [
+        "Tuesday",
+        dict(_READING, quote=4),
+        dict(_READING, quote=" "),
+        dict(_READING, quote="Tuesday suits the reviewers."),
+        dict(_READING, context=None),
+        dict(_READING, context="\t "),
+        dict(_READING, strength="approved"),
+        dict(_READING, certainty="sure"),
+        dict(_READING, duration="forever"),
+        dict(_READING, verdict="approved"),
+    ],
+)
+def test_malformed_interpretations_fail_the_read(reading: Any) -> None:
+    data = altered(fuller_readback(), _INTERPRETATION, reading)
+    with pytest.raises(MeerkatError) as refused:
+        parse_work_register_readback(data)
+    assert refused.value.code == "INVALID_RESPONSE"
+    assert "interpretation" in str(refused.value)
+
+
 CLOSED_VALUE_ROWS: list[tuple[str, tuple[Any, ...], str]] = [
     ("reader_role", ("reader_role",), "auditor"),
     ("participant_role", (*_PARTICIPANT, "role"), "observer"),
@@ -532,6 +797,8 @@ def _without(document: dict[str, Any], key: str) -> dict[str, Any]:
         altered(readback(), ("operative", 0, "ruling", "grant"), "grant-release-chair"),
         altered(readback(), ("operative", 0, "ruling", "grant", "source"), "host"),
         altered(readback(), ("operative", 0, "ruling", "exceptions", 0), "none"),
+        altered(readback(), (*_RULING, "reason"), 42),
+        altered(readback(), (*_RULING, "reason"), " \n"),
         altered(readback(), ("proposals", 0, "affects"), [7]),
         altered(readback(), ("proposals", 0, "proposer"), "liaison"),
     ],
@@ -549,6 +816,8 @@ def _without(document: dict[str, Any], key: str) -> dict[str, Any]:
         "text_grant",
         "text_grant_source",
         "text_exception",
+        "numeric_reason",
+        "blank_reason",
         "number_in_affects",
         "text_proposer",
     ],
@@ -694,18 +963,111 @@ def test_the_closed_vocabularies_are_the_schemas() -> None:
         defs["WorkResponsibilityState"]
     )
     assert work_register.WORK_PROPOSAL_STATES == _consts(defs["WorkProposalState"])
+    assert work_register.WORK_DECISION_STRENGTHS == _consts(
+        defs["WorkDecisionStrength"]
+    )
+    assert work_register.WORK_DECISION_CERTAINTIES == _consts(
+        defs["WorkDecisionCertainty"]
+    )
+    assert work_register.WORK_DECISION_DURATIONS == _consts(
+        defs["WorkDecisionDuration"]
+    )
     assert work_register.WORK_RULING_STATES == _consts(defs["WorkRulingState"])
     assert work_register.WORK_VERDICTS == _consts(defs["WorkVerdict"])
-    assert work_register.WORK_RULING_STATES == {"operative", "superseded"}
+    assert work_register.WORK_RULING_STATES == {
+        "operative", "superseded", "revoked", "spent", "deleted"
+    }
     for role in sorted(work_register.WORK_REGISTER_ROLES):
         document = altered(readback(), ("reader_role",), role)
         assert parse_work_register_readback(document).reader_role == role
 
 
-def test_the_client_has_no_register_input_wrapper() -> None:
-    """The readback is the one register method of the public RPC, so the
-    client names nothing else of the register."""
+def test_the_client_has_one_keyed_register_input_wrapper() -> None:
     register_methods = sorted(
-        name for name in dir(MeerkatClient) if "workgraph_register" in name
+        name for name in dir(MeerkatClient)
+        if "workgraph_register" in name or "workgraph_instruction" in name
     )
-    assert register_methods == ["read_workgraph_register"]
+    assert register_methods == [
+        "cite_workgraph_instruction", "read_workgraph_register", "submit_workgraph_register_input"
+    ]
+
+
+def citation() -> tuple[dict[str, str], dict[str, Any]]:
+    import hashlib
+
+    words = "  Keep café labels.\nDo not send.  "
+    approval = readback()["operative"][0]["ruling"]
+    del approval["exceptions"]
+    request = {
+        "responsibility_id": RESPONSIBILITY_ID,
+        "proposal_id": SECOND_PROPOSAL_ID,
+        "ruling_id": SECOND_RULING_ID,
+        "work_id": WORK_ID,
+        "topic": "release.cut",
+        "namespace": "release",
+        "key": "notes",
+    }
+    return request, {
+        "session_id": "0190a7c8-0000-7000-8000-000000000001",
+        "namespace": "release",
+        "key": "notes",
+        "revision": "18446744073709551615",
+        "original_speaker": "unavailable",
+        "content_sha256": "sha256:" + hashlib.sha256(words.encode()).hexdigest(),
+        "body_bytes": len(words.encode()),
+        "words": words,
+        "approval": approval,
+        "proposed_by": {
+            "party": {"kind": "local", "key": {"id": "office", "kind": "principal"}},
+            "source": "host_principal",
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_citation_rechecks_the_exact_words_and_ruling() -> None:
+    request, doc = citation()
+    client, calls = fake_client({"workgraph/register/cite": doc})
+    result = await client.cite_workgraph_instruction(**request)
+    assert calls == [("workgraph/register/cite", request)]
+    assert result.words == doc["words"] != result.approval.statement
+    assert result.body_bytes == len(result.words.encode())
+    assert result.revision == doc["revision"]
+    assert result.original_speaker == "unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("session_id",), "not-a-session"),
+        (("approval", "grant", "reference"), ""),
+        (("approval", "responsibility"), PARENT_RESPONSIBILITY_ID),
+        (("approval", "proposal"), FIRST_PROPOSAL_ID),
+        (("approval", "id"), FIRST_RULING_ID),
+        (("approval", "state"), "superseded"),
+        (("approval", "superseded_by"), FIRST_RULING_ID),
+        (("approval", "exceptions"), [{"text": "Except today."}]),
+        (("approval", "verdict"), "rejected"),
+        (("approval", "scope"), ["another.topic"]),
+        (("approval", "affects"), [WORK_ID, CHILD_WORK_ID]),
+        (("proposed_by", "source"), "mob_member"),
+        (("proposed_by", "party", "key", "kind"), "agent"),
+        (("original_speaker",), "office"),
+        (("namespace",), "ops"),
+        (("key",), "today"),
+        (("revision",), "18446744073709551616"),
+        (("revision",), "0"),
+        (("words",), "Keep labels."),
+        (("body_bytes",), 1),
+        (("content_sha256",), "sha256:" + "0" * 64),
+    ],
+)
+async def test_citation_refuses_mismatched_authority_or_text(
+    path: tuple[str, ...], value: Any
+) -> None:
+    request, doc = citation()
+    client, _ = fake_client({"workgraph/register/cite": altered(doc, path, value)})
+    with pytest.raises(MeerkatError) as exc:
+        await client.cite_workgraph_instruction(**request)
+    assert exc.value.code == "INVALID_RESPONSE"

@@ -2671,15 +2671,9 @@ class ConsoleFront:
     async def _connect_request(self, request, login):
         """Closed authenticated setup transport, separate from native Console."""
         from starlette.responses import JSONResponse, StreamingResponse
-        try:
-            from .console_connect import ConnectError, REFUSALS, MAX_UINT
-        except ImportError:
-            from console_connect import ConnectError, REFUSALS, MAX_UINT
         headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                    "Referrer-Policy": "no-referrer", "Content-Security-Policy": "frame-ancestors 'none'"}
         def refusal(code, status=None):
-            if code not in REFUSALS:
-                code = "unavailable"
             if status is None:
                 status = (400 if code in {"invalid_message", "invalid_answer"} else
                           403 if code == "approver_unauthenticated" else
@@ -2697,6 +2691,12 @@ class ConsoleFront:
             return refusal("invalid_message", 405)
         if login is None or not self._login_current(login):
             return refusal("invalid_binding", 401)
+        if self.connect_factory is None:
+            return refusal("unsupported_presenter")
+        if __package__:
+            from .console_connect import ConnectError, REFUSALS, MAX_UINT
+        else:
+            from console_connect import ConnectError, REFUSALS, MAX_UINT
         try:
             query = parse_qsl(request.url.query, keep_blank_values=True, strict_parsing=True)
             offset = None
@@ -2732,15 +2732,13 @@ class ConsoleFront:
                 # Every setup prompt asks for a decision or a credential, and
                 # an account people share decides nothing.
                 return refusal("approver_unauthenticated")
-            if self.connect_factory is None:
-                return refusal("unsupported_presenter")
             if suffix == "/initialize":
                 bridge = self._reserve_connect(login)
             else:
                 if not login.connect_created or login.connect is None:
                     return refusal("unavailable")
                 if login.connect_failure:
-                    return refusal(login.connect_failure)
+                    return refusal(login.connect_failure if login.connect_failure in REFUSALS else "unavailable")
                 bridge = login.connect
             if suffix in {"/initialize", "/state"}:
                 if not login.connect_start.done():
@@ -2805,7 +2803,7 @@ class ConsoleFront:
                 return refusal("invalid_binding", 401)
             return JSONResponse(value, status_code=status, headers=headers)
         except ConnectError as error:
-            return refusal(error.code)
+            return refusal(error.code if error.code in REFUSALS else "unavailable")
         except (ValueError, TypeError, UnicodeError, RecursionError):
             return refusal("invalid_message")
         except Exception:

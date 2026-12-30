@@ -89,7 +89,7 @@ export function StatusPill({
 
 /** A small count in mono with tabular numbers (tabs, section headers). */
 export function Count({ value, className }: { value: number | string; className?: string }) {
-  return <span className={cx("cc-count", className)}>{value}</span>;
+  return <span className={cx("cc-count", className)}>{typeof value === "number" ? value.toLocaleString() : value}</span>;
 }
 
 /**

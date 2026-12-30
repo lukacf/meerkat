@@ -1,0 +1,36 @@
+{
+  "manifest_version": "0.3",
+  "name": "excel",
+  "version": "1.0.0",
+  "description": "Write an Excel spreadsheet (.xlsx) with tabular rows and optional exact numeric column totals.",
+  "author": {
+    "name": "Meerkat"
+  },
+  "server": {
+    "type": "node",
+    "entry_point": "server.mjs",
+    "mcp_config": {
+      "command": "node",
+      "args": [
+        "${__dirname}/server.mjs",
+        "${user_config.output}"
+      ]
+    }
+  },
+  "compatibility": {
+    "platforms": [
+      "linux",
+      "darwin"
+    ],
+    "runtimes": {
+      "node": ">=22.2.0"
+    }
+  },
+  "user_config": {
+    "output": {
+      "type": "string",
+      "title": "Output directory",
+      "required": true
+    }
+  }
+}

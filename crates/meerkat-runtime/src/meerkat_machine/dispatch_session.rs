@@ -19,9 +19,9 @@ pub(super) enum SessionBindingPreparation {
 }
 
 enum MaterializationClaimRequest<'a> {
-    ReleaseOnDrop,
+    Unreserved,
     Owned {
-        claim_id: uuid::Uuid,
+        claim_id: crate::ActorClaimId,
         state_sink: &'a std::sync::Mutex<
             Option<Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>>,
         >,
@@ -1564,22 +1564,15 @@ mod sticky_model_fallback_commit_tests {
 
 fn release_failed_materialization_claim(
     claim_state: &Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
-    claim_id: Option<uuid::Uuid>,
+    claim_id: Option<crate::ActorClaimId>,
 ) {
     let Some(claim_id) = claim_id else {
         return;
     };
-    let changed = {
-        let mut state = claim_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.current != Some(claim_id) {
-            return;
-        }
-        state.phase = crate::RuntimeActorMaterializationClaimPhase::Aborting;
-        Arc::clone(&state.changed)
-    };
-    changed.notify_waiters();
+    claim_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .abort(claim_id);
 }
 
 fn visibility_authorities_for_names(
@@ -1860,18 +1853,18 @@ impl MeerkatMachine {
 
     async fn cleanup_failed_materialization_claim(
         &self,
-        session_id: &SessionId,
+        registration: &RuntimeSessionRegistrationWitness,
         inserted_by_call: bool,
-        epoch_id: &meerkat_core::RuntimeEpochId,
-        claim_id: Option<uuid::Uuid>,
+        claim_id: Option<crate::ActorClaimId>,
         claim_state: &Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
     ) {
+        let session_id = registration.session_id();
         if let Some(claim_id) = claim_id {
             if let Err(error) = self
                 .abort_prepared_session_materialization_claim(
                     session_id,
                     claim_id,
-                    Some(epoch_id),
+                    Some(registration.epoch_id()),
                     Some(claim_state),
                     false,
                     super::UnregisterDisposition::KEEP,
@@ -1885,9 +1878,7 @@ impl MeerkatMachine {
                 );
             }
         } else if inserted_by_call
-            && let Err(error) = self
-                .unregister_session_inner_if_epoch(session_id, epoch_id)
-                .await
+            && let Err(error) = self.unregister_rejected_materialization(registration).await
         {
             tracing::warn!(
                 %session_id,
@@ -2487,8 +2478,33 @@ impl MeerkatMachine {
                 session_id,
                 preparation,
                 attempt,
-                MaterializationClaimRequest::ReleaseOnDrop,
+                MaterializationClaimRequest::Unreserved,
                 None,
+                None,
+            )
+        })
+        .await
+    }
+
+    /// [`Self::prepare_session_runtime_bindings_with_attempt`] for a caller
+    /// that must not re-admit a stopped attachment's residue: a session whose
+    /// registration is such a residue is refused before anything is staged,
+    /// and `met_stopped_residue` is set.
+    pub(super) async fn prepare_session_runtime_bindings_refusing_stopped_residue(
+        &self,
+        session_id: SessionId,
+        preparation: SessionBindingPreparation,
+        attempt: Option<&mut super::session_management::IdempotentBindingPreparationAttempt>,
+        met_stopped_residue: &std::sync::atomic::AtomicBool,
+    ) -> Result<MeerkatMachineCommandResult, RuntimeDriverError> {
+        crate::stack_relief::box_in_own_frame(|| {
+            self.prepare_session_runtime_bindings_with_claim(
+                session_id,
+                preparation,
+                attempt,
+                MaterializationClaimRequest::Unreserved,
+                None,
+                Some(met_stopped_residue),
             )
         })
         .await
@@ -2501,31 +2517,24 @@ impl MeerkatMachine {
         attempt: Option<&mut super::session_management::IdempotentBindingPreparationAttempt>,
         claim: MaterializationClaimRequest<'_>,
         expected_registration: Option<&RuntimeSessionRegistrationWitness>,
+        met_stopped_residue: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<MeerkatMachineCommandResult, RuntimeDriverError> {
-        let (
-            requested_claim_id,
-            release_materialization_claim_on_drop,
-            claim_state_sink,
-            inserted_sink,
-        ) = match claim {
-            MaterializationClaimRequest::ReleaseOnDrop => (uuid::Uuid::new_v4(), true, None, None),
+        let (requested_claim_id, claim_state_sink, inserted_sink) = match claim {
+            MaterializationClaimRequest::Unreserved => (None, None, None),
             MaterializationClaimRequest::Owned {
                 claim_id,
                 state_sink,
                 inserted_sink,
-            } => (claim_id, false, Some(state_sink), Some(inserted_sink)),
+            } => (Some(claim_id), Some(state_sink), Some(inserted_sink)),
         };
-        let unique_materialization_transaction = !release_materialization_claim_on_drop;
         let candidate_materialization_claim_state = Arc::new(std::sync::Mutex::new(
-            crate::RuntimeActorMaterializationClaimState::new(unique_materialization_transaction),
+            crate::RuntimeActorMaterializationClaimState::for_insertion(requested_claim_id)
+                .ok_or_else(|| {
+                    RuntimeDriverError::Internal(
+                        "new registration refused its initial actor reservation".into(),
+                    )
+                })?,
         ));
-        if unique_materialization_transaction {
-            let mut state = candidate_materialization_claim_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.current = Some(requested_claim_id);
-            state.phase = crate::RuntimeActorMaterializationClaimPhase::Prepared;
-        }
         if let Some(claim_state_sink) = claim_state_sink {
             *claim_state_sink
                 .lock()
@@ -2600,17 +2609,35 @@ impl MeerkatMachine {
         {
             return Err(RuntimeDriverError::MaterializationRegistrationOwned { session_id });
         }
+        // A caller that must not re-admit a stopped attachment's residue is
+        // answered here: under the registration transaction and M, where
+        // the take-over's own admission decides, and before a claim is
+        // granted or RegisterSession is staged. Nothing of the residue has
+        // changed, and the caller takes it over instead of registering.
+        if let Some(met_stopped_residue) = met_stopped_residue {
+            let residue = {
+                let sessions = self.sessions.read().await;
+                sessions.get(&session_id).is_some_and(|entry| {
+                    Self::is_stopped_attachment_residue(&session_id, entry)
+                })
+            };
+            if residue {
+                met_stopped_residue.store(true, std::sync::atomic::Ordering::Release);
+                return Err(RuntimeDriverError::NotReady {
+                    state: RuntimeState::Stopped,
+                });
+            }
+        }
         drop(registration_guard);
         let (
             driver_handle,
-            epoch_id,
+            registration,
             ops_lifecycle,
             cursor_state,
             tool_visibility_owner,
             dsl_authority_shared,
             quiescence,
             handle_teardown_gate,
-            live_attachment,
             materialization_claim_state,
         ) = {
             let sessions = self.sessions.read().await;
@@ -2621,86 +2648,45 @@ impl MeerkatMachine {
                 )))?;
             (
                 Arc::clone(&entry.driver),
-                entry.epoch_id.clone(),
+                self.registration_for_entry(&session_id, entry),
                 Arc::clone(&entry.ops_lifecycle),
                 Arc::clone(&entry.cursor_state),
                 Arc::clone(&entry.tool_visibility_owner),
                 Arc::clone(&entry.dsl_authority),
                 entry.quiescence.clone(),
                 Arc::clone(&entry.handle_teardown_gate),
-                entry.has_live_attachment(),
                 Arc::clone(&entry.materialization_claim_state),
             )
         };
+        let epoch_id = registration.epoch_id().clone();
         let terminal_supervisor_cleanup_bindings = matches!(
             self.existing_session_runtime_state(&session_id).await,
             Some(RuntimeState::Destroyed)
         ) && self
             .has_terminal_supervisor_cleanup_authority(&session_id)
             .await;
-        let materialization_claim_id = if live_attachment
-            || terminal_supervisor_cleanup_bindings
-            || !unique_materialization_transaction
-        {
-            if terminal_supervisor_cleanup_bindings {
-                let mut state = materialization_claim_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.current == Some(requested_claim_id) {
-                    state.current = None;
-                    state.phase = crate::RuntimeActorMaterializationClaimPhase::Vacant;
-                    state.changed.notify_waiters();
-                }
-            }
-            None
-        } else {
-            // The claim is granted and the registration's use stamped under
-            // one session map lock: a use-gated discard or unregister decides
-            // under that lock too, so it sees both or neither.
+        let (actor_binding, live_attachment) = {
             let sessions = self.sessions.read().await;
-            let granted = {
-                let mut state = materialization_claim_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.current == Some(requested_claim_id)
-                    && state.phase == crate::RuntimeActorMaterializationClaimPhase::Prepared
-                {
-                    requested_claim_id
-                } else if state.current.is_some()
-                    || state.phase != crate::RuntimeActorMaterializationClaimPhase::Vacant
-                {
-                    // Another owner holds this pre-existing registration's claim.
-                    // The refusal happens before this call reserved a claim,
-                    // inserted a registration, or installed handles, so it is the
-                    // typed pre-effect "registration owned" verdict (#1251), not
-                    // an opaque stale-authority failure.
-                    return Err(RuntimeDriverError::MaterializationRegistrationOwned { session_id });
-                } else {
-                    state.current = Some(requested_claim_id);
-                    state.phase = crate::RuntimeActorMaterializationClaimPhase::Prepared;
-                    requested_claim_id
-                }
-            };
-            if let Some(entry) = sessions.get(&session_id)
-                && Arc::ptr_eq(&entry.materialization_claim_state, &materialization_claim_state)
-            {
-                // An actor-materialization claim granted to this call hands
-                // the registration to this caller.
+            let entry = sessions.get(&session_id).filter(|entry| {
+                entry.epoch_id == epoch_id
+                    && Arc::ptr_eq(&entry.materialization_claim_state, &materialization_claim_state)
+            }).ok_or_else(|| RuntimeDriverError::StaleAuthority {
+                reason: format!("session {session_id} changed while preparing runtime bindings"),
+            })?;
+            let attached = entry.has_live_attachment();
+            let binding = materialization_claim_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .bind(requested_claim_id, attached, terminal_supervisor_cleanup_bindings)
+                .ok_or_else(|| RuntimeDriverError::MaterializationRegistrationOwned {
+                    session_id: session_id.clone(),
+                })?;
+            if binding.claim_id().is_some() {
                 entry.stamp_adoption(self.next_registration_use());
             }
-            Some(granted)
+            (binding, attached)
         };
-        let legacy_actor_materialization_generation = {
-            let state = materialization_claim_state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (!live_attachment
-                && !terminal_supervisor_cleanup_bindings
-                && !unique_materialization_transaction
-                && state.current.is_none()
-                && state.phase == crate::RuntimeActorMaterializationClaimPhase::Vacant)
-                .then_some(state.legacy_capability_generation)
-        };
+        let materialization_claim_id = actor_binding.claim_id();
         // A committed terminal outbox is process-owned predecessor authority.
         // It is also the durable actor-exclusion fence for cold/stored-only
         // publication: no same-SessionId actor incarnation may materialize
@@ -2718,9 +2704,8 @@ impl MeerkatMachine {
             );
             drop(mutation_guard);
             self.cleanup_failed_materialization_claim(
-                &session_id,
+                &registration,
                 inserted_by_call,
-                &epoch_id,
                 materialization_claim_id,
                 &materialization_claim_state,
             )
@@ -2781,9 +2766,8 @@ impl MeerkatMachine {
                 );
                 drop(mutation_guard);
                 self.cleanup_failed_materialization_claim(
-                    &session_id,
+                    &registration,
                     inserted_by_call,
-                    &epoch_id,
                     materialization_claim_id,
                     &materialization_claim_state,
                 )
@@ -2841,9 +2825,8 @@ impl MeerkatMachine {
                     );
                     drop(mutation_guard);
                     self.cleanup_failed_materialization_claim(
-                        &session_id,
+                        &registration,
                         inserted_by_call,
-                        &epoch_id,
                         materialization_claim_id,
                         &materialization_claim_state,
                     )
@@ -2884,9 +2867,8 @@ impl MeerkatMachine {
                         );
                         drop(mutation_guard);
                         self.cleanup_failed_materialization_claim(
-                            &session_id,
+                            &registration,
                             inserted_by_call,
-                            &epoch_id,
                             materialization_claim_id,
                             &materialization_claim_state,
                         )
@@ -2951,9 +2933,8 @@ impl MeerkatMachine {
                     );
                     drop(mutation_guard);
                     self.cleanup_failed_materialization_claim(
-                        &session_id,
+                        &registration,
                         inserted_by_call,
-                        &epoch_id,
                         materialization_claim_id,
                         &materialization_claim_state,
                     )
@@ -2971,9 +2952,8 @@ impl MeerkatMachine {
                 );
                 drop(mutation_guard);
                 self.cleanup_failed_materialization_claim(
-                    &session_id,
+                    &registration,
                     inserted_by_call,
-                    &epoch_id,
                     materialization_claim_id,
                     &materialization_claim_state,
                 )
@@ -2994,9 +2974,8 @@ impl MeerkatMachine {
                 );
                 drop(mutation_guard);
                 self.cleanup_failed_materialization_claim(
-                    &session_id,
+                    &registration,
                     inserted_by_call,
-                    &epoch_id,
                     materialization_claim_id,
                     &materialization_claim_state,
                 )
@@ -3023,9 +3002,8 @@ impl MeerkatMachine {
                 );
                 drop(mutation_guard);
                 self.cleanup_failed_materialization_claim(
-                    &session_id,
+                    &registration,
                     inserted_by_call,
-                    &epoch_id,
                     materialization_claim_id,
                     &materialization_claim_state,
                 )
@@ -3086,9 +3064,8 @@ impl MeerkatMachine {
                 );
                 drop(mutation_guard);
                 self.cleanup_failed_materialization_claim(
-                    &session_id,
+                    &registration,
                     inserted_by_call,
-                    &epoch_id,
                     materialization_claim_id,
                     &materialization_claim_state,
                 )
@@ -3118,34 +3095,15 @@ impl MeerkatMachine {
             );
             None
         };
-        let runtime_authority = match preparation {
-            SessionBindingPreparation::AuthoritativeRuntimeBinding => {
-                crate::session_runtime_bindings_authority(
-                    session_id.clone(),
-                    epoch_id.clone(),
-                    Arc::clone(&dsl_authority_shared),
-                    Arc::clone(&handle_teardown_gate),
-                    materialization_claim_id,
-                    Arc::clone(&materialization_claim_state),
-                    legacy_actor_materialization_generation,
-                    release_materialization_claim_on_drop,
-                    Arc::downgrade(&self.shared),
-                )
-            }
-            SessionBindingPreparation::LocalSessionResources(_) => {
-                crate::local_session_runtime_bindings_authority(
-                    session_id.clone(),
-                    epoch_id.clone(),
-                    Arc::clone(&dsl_authority_shared),
-                    Arc::clone(&handle_teardown_gate),
-                    materialization_claim_id,
-                    Arc::clone(&materialization_claim_state),
-                    legacy_actor_materialization_generation,
-                    release_materialization_claim_on_drop,
-                    Arc::downgrade(&self.shared),
-                )
-            }
-        };
+        let runtime_authority = crate::session_runtime_bindings_authority(
+            session_id.clone(),
+            epoch_id.clone(),
+            Arc::clone(&dsl_authority_shared),
+            Arc::clone(&handle_teardown_gate),
+            actor_binding,
+            Arc::clone(&materialization_claim_state),
+            Arc::downgrade(&self.shared),
+        );
 
         tracing::debug!(
             %session_id,
@@ -3175,9 +3133,8 @@ impl MeerkatMachine {
                 );
                 drop(mutation_guard);
                 self.cleanup_failed_materialization_claim(
-                    &session_id,
+                    &registration,
                     inserted_by_call,
-                    &epoch_id,
                     materialization_claim_id,
                     &materialization_claim_state,
                 )
@@ -3232,7 +3189,7 @@ impl MeerkatMachine {
         preparation: SessionBindingPreparation,
         expected_registration: Option<RuntimeSessionRegistrationWitness>,
     ) -> Result<PreparedSessionMaterialization, RuntimeBindingsError> {
-        let claim_id = uuid::Uuid::new_v4();
+        let claim_id = crate::ActorClaimId(uuid::Uuid::new_v4());
         let mut pending =
             PendingPreparedMaterialization::new(Arc::clone(self), session_id.clone(), claim_id)
                 .map_err(|error| {
@@ -3251,6 +3208,7 @@ impl MeerkatMachine {
                     inserted_sink: &inserted_registration,
                 },
                 expected_registration.as_ref(),
+                None,
             )
             .await
             .map_err(|error| match error {

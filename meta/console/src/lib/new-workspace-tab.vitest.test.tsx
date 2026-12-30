@@ -53,7 +53,9 @@ describe("New workspace", () => {
     render(<ConsoleApp baseUrl="" storageNamespace={namespace} transport={transport()} />);
     await screen.findByTestId("roster-panel");
     fireEvent.click(screen.getByTestId("wstab-add"));
-    await waitFor(() => expect(screen.getByText("Nothing to show here")).toBeTruthy());
+    const browse = await screen.findByRole("button", { name: "Browse views and agents" });
+    fireEvent.click(browse);
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Find a view or an agent" })).toBeTruthy());
     expect(screen.queryByTestId("roster-panel")).toBeNull();
     expect(document.querySelectorAll('[data-testid^="wstab:"]')).toHaveLength(2);
   });

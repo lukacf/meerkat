@@ -358,6 +358,9 @@ impl<'de> Deserialize<'de> for MemberRef {
 // `MemberSpawned` may also carry the internal `dispatch_admission_lineage`
 // marker of a member whose lineage runs under a host's tool dispatch
 // admission; a reader that predates it ignores it. A stored `MemberSpawned`
+// may also carry the internal `kickoff_notices` choice of a member whose
+// spawn asked that its kickoff be told to no peer; a reader that predates it
+// ignores it and sends that member's kickoff notices. A stored `MemberSpawned`
 // may also carry the internal `instruction_lineage_root` of a fork-derived
 // member (the first member of its fork family, for operator instructions);
 // a reader that predates it ignores it, and the member reads there as one
@@ -371,6 +374,12 @@ const CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION: u32 = 9;
 /// row rather than replay the saved prompt as a direct input.
 #[cfg(not(target_arch = "wasm32"))]
 const INITIAL_TURN_MEMBERSHIP_VERSION: u32 = 11;
+
+/// An older reader must not ignore a model reset in the otherwise open
+/// build inputs. Fence both the rotation intent and the new seat, including
+/// a revival after the identity's pending migration has been settled.
+#[cfg(not(target_arch = "wasm32"))]
+const SELECTED_MODEL_RESET_VERSION: u32 = 12;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn stored_mob_event_format_error(message: impl Into<String>) -> serde_json::Error {
@@ -1432,6 +1441,18 @@ pub struct MemberSpawnedEvent {
     /// journals written before it decode it as `false`.
     #[serde(skip, default)]
     pub(crate) dispatch_admission_lineage: bool,
+    /// Whether this incarnation's kickoff phases are told to its wired peers
+    /// ([`crate::KickoffNotices`]): the host's choice at the spawn that
+    /// seated it, which a respawn's successor and a rotation's next
+    /// incarnation keep. The roster reads it from the row, live and on
+    /// replay, and the mob actor reads the roster where it realizes a
+    /// kickoff notice. MobMachine holds no copy, and no kickoff phase and no
+    /// recovery step reads it. Stored only by the internal event codec, and
+    /// only when it is not the default; a reader that predates it ignores it
+    /// and sends the notices, and journals written before it decode it as
+    /// the default.
+    #[serde(skip, default)]
+    pub(crate) kickoff_notices: crate::KickoffNotices,
     /// The fork lineage root of a fork-derived member, for operator
     /// instructions: the first member of the fork family this incarnation
     /// belongs to, exactly as its seat recorded it in MobMachine
@@ -1497,6 +1518,7 @@ impl MemberSpawnedEvent {
             seat_session: None,
             approval_branch: None,
             dispatch_admission_lineage: false,
+            kickoff_notices: crate::KickoffNotices::WiredPeers,
             instruction_lineage_root: None,
             seat_lineage: None,
         }
@@ -1524,6 +1546,17 @@ impl MemberSpawnedEvent {
     /// admission.
     pub(crate) fn dispatch_admission_lineage(&self) -> bool {
         self.dispatch_admission_lineage
+    }
+
+    pub(crate) fn with_kickoff_notices(mut self, kickoff_notices: crate::KickoffNotices) -> Self {
+        self.kickoff_notices = kickoff_notices;
+        self
+    }
+
+    /// Whether this incarnation's kickoff phases are told to its wired
+    /// peers.
+    pub(crate) fn kickoff_notices(&self) -> crate::KickoffNotices {
+        self.kickoff_notices
     }
 
     pub(crate) fn with_instruction_lineage_root(mut self, root: Option<AgentIdentity>) -> Self {
@@ -2524,6 +2557,15 @@ pub(crate) fn encode_stored_mob_event(event: &MobEvent) -> Result<Vec<u8>, serde
         kind.insert("dispatch_admission_lineage".to_string(), Value::Bool(true));
     }
     if let Some(member_spawned) = event.kind.member_spawned()
+        && !member_spawned.kickoff_notices().tells_wired_peers()
+        && let Some(kind) = value.get_mut("kind").and_then(Value::as_object_mut)
+    {
+        kind.insert(
+            "kickoff_notices".to_string(),
+            serde_json::to_value(member_spawned.kickoff_notices())?,
+        );
+    }
+    if let Some(member_spawned) = event.kind.member_spawned()
         && let Some(root) = member_spawned.instruction_lineage_root()
         && let Some(kind) = value.get_mut("kind").and_then(Value::as_object_mut)
     {
@@ -2710,10 +2752,22 @@ pub(crate) fn encode_stored_mob_event(event: &MobEvent) -> Result<Vec<u8>, serde
 /// journal events are stored at
 /// [`meerkat_core::OPERATOR_INSTRUCTION_MOB_EVENT_SCHEMA_VERSION`], so a
 /// release before operator instructions refuses a journal that holds one,
-/// and every other kind at [`CURRENT_STORED_MOB_EVENT_SCHEMA_VERSION`].
+/// and membership rows carrying first-turn admission or a model reset also
+/// require their own reader. Other rows retain their original format.
 #[cfg(not(target_arch = "wasm32"))]
 fn stored_mob_event_schema_version(kind: &MobEventKind) -> u32 {
-    if kind.member_spawned().is_some_and(|member| {
+    let inputs = kind
+        .member_spawned()
+        .and_then(MemberSpawnedEvent::seat_build_inputs)
+        .or_else(|| {
+            kind.retirement_rotation()?
+                .successor
+                .seat_build_inputs
+                .as_ref()
+        });
+    if inputs.is_some_and(|inputs| inputs.model_reset.is_some()) {
+        SELECTED_MODEL_RESET_VERSION
+    } else if kind.member_spawned().is_some_and(|member| {
         matches!(
             member.kickoff_prompt,
             Some(RecordedKickoffPrompt::InitialTurn(_))
@@ -2889,7 +2943,11 @@ pub(crate) fn decode_stored_journal_row(
     } else {
         stored_mob_event_schema_version_for_type(tag)
     };
-    if schema_version != u64::from(expected_schema_version) {
+    // The typed record below determines whether the reset version is
+    // required. Never admit it for another kind (including host records).
+    let possible_reset = schema_version == u64::from(SELECTED_MODEL_RESET_VERSION)
+        && matches!(tag, Some("member_spawned" | "member_retirement_started"));
+    if !possible_reset && schema_version != u64::from(expected_schema_version) {
         return Err(stored_mob_event_format_error(format!(
             "unsupported stored mob event schema_version={schema_version}; expected {expected_schema_version}",
         )));
@@ -3008,6 +3066,19 @@ pub(crate) fn decode_stored_journal_row(
         .map(serde_json::from_value::<bool>)
         .transpose()?
         .unwrap_or(false);
+    // A value this build cannot read is the default: the notices are sent.
+    let spawned_kickoff_notices = value
+        .get_mut("kind")
+        .and_then(Value::as_object_mut)
+        .and_then(|kind| {
+            if kind.get("type").and_then(Value::as_str) == Some("member_spawned") {
+                kind.remove("kickoff_notices")
+            } else {
+                None
+            }
+        })
+        .and_then(|stored| serde_json::from_value::<crate::KickoffNotices>(stored).ok())
+        .unwrap_or_default();
     let spawned_instruction_lineage_root = value
         .get_mut("kind")
         .and_then(Value::as_object_mut)
@@ -3349,6 +3420,11 @@ pub(crate) fn decode_stored_journal_row(
     {
         member_spawned.dispatch_admission_lineage = true;
     }
+    if !spawned_kickoff_notices.tells_wired_peers()
+        && let Some(member_spawned) = event.kind.member_spawned_mut()
+    {
+        member_spawned.kickoff_notices = spawned_kickoff_notices;
+    }
     if let Some(root) = spawned_instruction_lineage_root
         && let Some(member_spawned) = event.kind.member_spawned_mut()
     {
@@ -3433,6 +3509,11 @@ pub(crate) fn decode_stored_journal_row(
         && let Some(stored) = event.kind.retired_facts_mut()
     {
         *stored = facts;
+    }
+    if u64::from(stored_mob_event_schema_version(&event.kind)) != schema_version {
+        return Err(stored_mob_event_format_error(
+            "stored membership version does not match its build inputs",
+        ));
     }
     Ok(StoredJournalRow::Event(event))
 }
@@ -4415,6 +4496,113 @@ mod tests {
         }
     }
 
+    /// The host's choice for a member's kickoff notices is internal to the
+    /// spawn row: stored by the event codec only, and only when it is not
+    /// the default; absent from the public event; decoded as the default
+    /// from a journal written before it and from a value this build does
+    /// not know. Roster replay reads it for the member's incarnation, and a
+    /// later seat row of the member that carries none replaces it. The key
+    /// changes no schema version, so a reader that predates it reads the
+    /// row as an ordinary member row.
+    #[test]
+    fn test_stored_kickoff_notices_roundtrip_and_stay_internal() {
+        let sid = SessionId::from_uuid(Uuid::nil());
+        let identity = AgentIdentity::from("quiet-helper");
+        let spawned = |generation: u64, kickoff_notices: crate::KickoffNotices| MobEvent {
+            cursor: generation,
+            timestamp: Utc::now(),
+            mob_id: MobId::from("test-mob"),
+            kind: MobEventKind::MemberSpawned(
+                MemberSpawnedEvent::new(
+                    identity.clone(),
+                    Generation::new(generation),
+                    FenceToken::new(generation + 1),
+                    AgentRuntimeId::new(identity.clone(), Generation::new(generation)),
+                    ProfileName::from("worker"),
+                )
+                .with_bridge_member_ref(Some(MemberRef::from_bridge_session_id(sid.clone())))
+                .with_kickoff_notices(kickoff_notices),
+            ),
+        };
+        let key = "kickoff_notices";
+        let quiet = spawned(1, crate::KickoffNotices::Off);
+        let public = serde_json::to_value(&quiet).expect("public event payload");
+        assert!(
+            public["kind"].get(key).is_none(),
+            "the public event never carries {key}"
+        );
+
+        let encoded = encode_stored_mob_event(&quiet).expect("encode");
+        let mut stored: serde_json::Value = serde_json::from_slice(&encoded).expect("parse");
+        assert_eq!(stored["event"]["kind"][key], serde_json::json!("off"));
+        // The same row with the default: the same event, the choice put back.
+        let mut plain = quiet.clone();
+        if let MobEventKind::MemberSpawned(spawned) = &mut plain.kind {
+            spawned.kickoff_notices = crate::KickoffNotices::WiredPeers;
+        }
+        let plain_stored: serde_json::Value =
+            serde_json::from_slice(&encode_stored_mob_event(&plain).expect("encode"))
+                .expect("parse");
+        assert!(
+            plain_stored["event"]["kind"].get(key).is_none(),
+            "the default is not written"
+        );
+        assert_eq!(
+            stored["schema_version"], plain_stored["schema_version"],
+            "the key changes no schema version"
+        );
+        let mut without_the_key = stored.clone();
+        without_the_key["event"]["kind"]
+            .as_object_mut()
+            .expect("the stored kind")
+            .remove(key);
+        assert_eq!(
+            without_the_key, plain_stored,
+            "the stored row differs from the member's ordinary row by the one key and nothing else"
+        );
+
+        let decoded = decode_stored_mob_event(&encoded).expect("decode");
+        assert_eq!(notices(&decoded.kind), crate::KickoffNotices::Off);
+        let roster = crate::roster::Roster::project(std::slice::from_ref(&decoded));
+        assert_eq!(
+            roster.kickoff_notices(&identity),
+            crate::KickoffNotices::Off,
+            "roster replay keeps the member's choice"
+        );
+        let reseated = spawned(2, crate::KickoffNotices::WiredPeers);
+        let roster = crate::roster::Roster::project(&[decoded, reseated]);
+        assert_eq!(
+            roster.kickoff_notices(&identity),
+            crate::KickoffNotices::WiredPeers,
+            "a later seat row of the member that carries none replaces it"
+        );
+
+        stored["event"]["kind"]
+            .as_object_mut()
+            .expect("the stored kind")
+            .remove(key);
+        let legacy = serde_json::to_vec(&stored).expect("encode without the key");
+        assert_eq!(
+            notices(&decode_stored_mob_event(&legacy).expect("decode").kind),
+            crate::KickoffNotices::WiredPeers,
+            "a journal written before {key} decodes it as the default"
+        );
+        stored["event"]["kind"][key] = serde_json::json!("a value of a later release");
+        let later = serde_json::to_vec(&stored).expect("encode a later value");
+        assert_eq!(
+            notices(&decode_stored_mob_event(&later).expect("decode").kind),
+            crate::KickoffNotices::WiredPeers,
+            "a value this build cannot read is the default: the notices are sent"
+        );
+
+        fn notices(kind: &MobEventKind) -> crate::KickoffNotices {
+            match kind {
+                MobEventKind::MemberSpawned(spawned) => spawned.kickoff_notices(),
+                other => panic!("unexpected kind {other:?}"),
+            }
+        }
+    }
+
     /// The fork lineage root of a fork-derived member, for operator
     /// instructions, is stored by the event codec only, absent from the
     /// public event and from the stored row of a member that is not
@@ -4587,6 +4775,43 @@ mod tests {
         }
     }
 
+    // The v0.9.23 envelope check for the two membership rows in this
+    // fixture (neither carries an initial turn). It runs before that
+    // reader's open SeatBuildInputs decoder would ignore the reset.
+    fn check_model_reset_envelope(event: &MobEvent, reset_path: &str) {
+        let encoded = encode_stored_mob_event(event).unwrap();
+        let mut stored: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(stored["schema_version"], SELECTED_MODEL_RESET_VERSION);
+        assert_ne!(
+            stored["schema_version"], 9,
+            "the previous reader must refuse"
+        );
+        assert_eq!(
+            encode_stored_mob_event(&decode_stored_mob_event(&encoded).unwrap()).unwrap(),
+            encoded
+        );
+        let mut downgraded = stored.clone();
+        downgraded["schema_version"] = 9.into();
+        assert!(decode_stored_mob_event(&serde_json::to_vec(&downgraded).unwrap()).is_err());
+        let inputs = stored
+            .pointer_mut(reset_path)
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        assert!(inputs.remove("model_reset").is_some());
+        assert!(decode_stored_mob_event(&serde_json::to_vec(&stored).unwrap()).is_err());
+    }
+
+    fn reset_inputs(session_id: SessionId) -> crate::runtime::SeatBuildInputs {
+        crate::runtime::SeatBuildInputs {
+            model_reset: Some(Box::new(crate::identity::SelectedModelReset {
+                session_id,
+                from: ProfileName::from("lead"),
+            })),
+            ..Default::default()
+        }
+    }
+
     /// The build inputs an unborn seat carries to its first build survive the
     /// stored roundtrip, never reach the public event, and are absent from a
     /// row written before them.
@@ -4595,6 +4820,7 @@ mod tests {
         let sid = SessionId::from_uuid(Uuid::nil());
         let identity = AgentIdentity::from("seated");
         let inputs = crate::runtime::SeatBuildInputs {
+            model_reset: None,
             context: Some(serde_json::json!({"desk": "north"})),
             additional_instructions: Some(vec!["Answer briefly.".to_string()]),
             system_prompt_override: Some(crate::runtime::SpawnSystemPromptOverride::Replace(
@@ -4637,6 +4863,13 @@ mod tests {
             panic!("unexpected kind {decoded:?}");
         };
         assert_eq!(spawned.seat_build_inputs(), Some(&inputs));
+        let mut revival = seat.clone();
+        let member = revival.kind.member_spawned_mut().unwrap();
+        member.seat_session_unborn = false;
+        member.resume_from_role = Some(ProfileName::from("lead"));
+        member.seat_build_inputs = Some(reset_inputs(SessionId::from_uuid(Uuid::nil())));
+        check_model_reset_envelope(&revival, "/event/kind/seat_build_inputs");
+        assert_eq!(serde_json::to_value(&revival).unwrap(), public);
 
         let mut stored: serde_json::Value = serde_json::from_slice(&encoded).expect("parse");
         let removed = stored
@@ -4644,7 +4877,8 @@ mod tests {
             .and_then(|event| event.get_mut("kind"))
             .and_then(serde_json::Value::as_object_mut)
             .and_then(|kind| kind.remove("seat_build_inputs"));
-        assert!(removed.is_some(), "the stored row carries the inputs");
+        assert_eq!(stored["schema_version"], 9);
+        assert!(removed.unwrap().get("model_reset").is_none());
         let legacy = serde_json::to_vec(&stored).expect("encode without the inputs");
         let decoded = decode_stored_mob_event(&legacy).expect("decode").kind;
         let MobEventKind::MemberSpawned(spawned) = &decoded else {
@@ -4654,6 +4888,92 @@ mod tests {
             spawned.seat_build_inputs(),
             None,
             "a row written before the inputs decodes them as absent"
+        );
+    }
+
+    /// A seat's context is a free value from outside (a spawn's context, a
+    /// roster row's). The stored row keeps it four levels deeper than it
+    /// nests alone: the row, the event, its kind and the seat's build
+    /// inputs. A context nested to the bound of `meerkat_core`'s entry
+    /// check, and eight levels more, survives the stored roundtrip; and the
+    /// deepest context that does is pinned, so that a new wrapper around it
+    /// shows here.
+    #[test]
+    fn a_stored_seat_context_nested_to_the_bound_reads_back() {
+        /// The deepest nesting the JSON layer reads.
+        const READ_BY_THE_JSON_LAYER: usize = 127;
+        /// The levels the stored row adds around a seat's context.
+        const LEVELS_AROUND_THE_CONTEXT: usize = 4;
+        /// The room that must stay under what the JSON layer reads.
+        const ROOM: usize = 8;
+
+        // A context whose arrays and objects nest `depth` deep.
+        fn nested(depth: usize) -> serde_json::Value {
+            let mut value = serde_json::json!(1);
+            for _ in 1..depth {
+                value = serde_json::Value::Array(vec![value]);
+            }
+            serde_json::json!({ "rows": value })
+        }
+
+        // Whether a seat whose context nests `depth` deep is stored and
+        // read back as it was.
+        fn reads_back(depth: usize) -> bool {
+            let sid = SessionId::from_uuid(Uuid::nil());
+            let identity = AgentIdentity::from("seated");
+            let inputs = crate::runtime::SeatBuildInputs {
+                context: Some(nested(depth)),
+                ..Default::default()
+            };
+            let seat = MobEvent {
+                cursor: 1,
+                timestamp: Utc::now(),
+                mob_id: MobId::from("test-mob"),
+                kind: MobEventKind::MemberSpawned(
+                    MemberSpawnedEvent::new(
+                        identity.clone(),
+                        Generation::new(1),
+                        FenceToken::new(2),
+                        AgentRuntimeId::new(identity, Generation::new(1)),
+                        ProfileName::from("worker"),
+                    )
+                    .with_bridge_member_ref(Some(MemberRef::from_bridge_session_id(sid)))
+                    .with_seat_session_unborn(true)
+                    .with_seat_build_inputs(Some(inputs.clone())),
+                ),
+            };
+            let Ok(encoded) = encode_stored_mob_event(&seat) else {
+                return false;
+            };
+            match decode_stored_mob_event(&encoded) {
+                Ok(decoded) => matches!(
+                    &decoded.kind,
+                    MobEventKind::MemberSpawned(spawned)
+                        if spawned.seat_build_inputs() == Some(&inputs)
+                ),
+                Err(_) => false,
+            }
+        }
+
+        let bound = meerkat_core::MAX_JSON_NESTING;
+        for depth in [bound, bound + ROOM] {
+            assert!(
+                reads_back(depth),
+                "a seat's context nested {depth} deep is stored and reads back"
+            );
+        }
+        let deepest = (bound..=READ_BY_THE_JSON_LAYER + 1)
+            .rev()
+            .find(|depth| reads_back(*depth))
+            .expect("a depth reads back");
+        assert_eq!(
+            READ_BY_THE_JSON_LAYER - deepest,
+            LEVELS_AROUND_THE_CONTEXT,
+            "the deepest context that reads back nests {deepest} deep"
+        );
+        assert!(
+            bound + LEVELS_AROUND_THE_CONTEXT + ROOM <= READ_BY_THE_JSON_LAYER,
+            "the bound leaves room"
         );
     }
 
@@ -4844,6 +5164,7 @@ mod tests {
                 effective_profile_override: None,
                 effective_model_override: None,
                 definition_wiring: crate::DefinitionWiring::Applies,
+                kickoff_notices: crate::KickoffNotices::WiredPeers,
                 kickoff_prompt: Some("pick up where you left off".into()),
                 objective_id: None,
                 seat_build_inputs: None,
@@ -4885,6 +5206,46 @@ mod tests {
         );
         let decoded = decode_stored_mob_event(&encoded).expect("decode").kind;
         assert_eq!(decoded.retirement_rotation(), Some(&record));
+        assert_eq!(stored["schema_version"], 9);
+        let mut migrating = event.clone();
+        let mut handoff = record.clone();
+        handoff.successor.seat_build_inputs = Some(reset_inputs(sid.clone()));
+        migrating.kind.set_retirement_rotation(handoff).unwrap();
+        check_model_reset_envelope(
+            &migrating,
+            "/event/kind/rotation/successor/seat_build_inputs",
+        );
+        assert_eq!(serde_json::to_value(&migrating).unwrap(), public);
+
+        // The member's recorded kickoff notices ride the record's successor
+        // only when they are not the default; a record written before the
+        // key reads as the default, and a record that carries it is read
+        // and written back with it.
+        assert!(
+            stored["event"]["kind"]["rotation"]["successor"]
+                .get("kickoff_notices")
+                .is_none(),
+            "the default kickoff notices are not written"
+        );
+        let mut quiet = stored.clone();
+        quiet["event"]["kind"]["rotation"]["successor"]["kickoff_notices"] =
+            serde_json::json!("off");
+        let quiet = decode_stored_mob_event(&serde_json::to_vec(&quiet).expect("encode"))
+            .expect("a record with the key decodes");
+        assert_eq!(
+            quiet
+                .kind
+                .retirement_rotation()
+                .map(|record| record.successor.kickoff_notices),
+            Some(crate::KickoffNotices::Off)
+        );
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&encode_stored_mob_event(&quiet).expect("encode"))
+                .expect("parse");
+        assert_eq!(
+            rewritten["event"]["kind"]["rotation"]["successor"]["kickoff_notices"],
+            serde_json::json!("off")
+        );
 
         // A reader that predates the field parses the row and ignores it.
         let older_reader: MobEvent = serde_json::from_value(stored["event"].clone())
@@ -6497,10 +6858,11 @@ mod tests {
 
     /// The keys the reasoning effort option brought. None of them may sit
     /// anywhere in a record whose profile names no level.
-    const REASONING_EFFORT_KEYS: [&str; 3] = [
+    const REASONING_EFFORT_KEYS: [&str; 4] = [
         "reasoning_effort",
         "reasoning_route_witness",
         "reasoning_effort_resolved",
+        "resolved_thinking_level",
     ];
 
     /// Every place in `value` where an object has a reasoning effort key.
@@ -6727,6 +7089,7 @@ mod tests {
                 tool_category_overrides: meerkat_core::ToolCategoryOverrides::default(),
                 application_tool_policy: meerkat_core::ApplicationToolPolicyBinding::Unmanaged,
                 mob_tool_authority_context: None,
+                work_orders: false,
                 auth_binding: None,
                 budget_limits: None,
                 runtime_mode: WireMobRuntimeMode::AutonomousHost,

@@ -1,0 +1,18 @@
+{
+  "project": "launch-brief",
+  "snapshots": [
+    {
+      "member": "researcher:main",
+      "operation": "documents.read",
+      "resource": "project-documents",
+      "purpose": "decision-context",
+      "operator_reviewed": true,
+      "tool": "launch_decision",
+      "description": "Read the trail map launch decision",
+      "data": {
+        "decision": "Publish the trail map on Friday morning.",
+        "reason": "Visitors can plan their weekend walks before the visitor center opens."
+      }
+    }
+  ]
+}

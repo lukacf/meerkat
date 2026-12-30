@@ -591,7 +591,7 @@ describe("adding a tool, and handing one back", () => {
     expect(toolAddedIn(draft, { name: "web_search" })).toBe(true);
     const shown = toolEntryShown(of, draft, entryOf(of, "web_search"));
     expect([shown.mark, shown.label, shown.tone]).toEqual(["adding", "To be added", "warn"]);
-    expect(shown.unsaved).toBe("Not saved yet. It is added when you save; the agent's next build then takes it.");
+    expect(shown.unsaved).toBe("Not saved yet. Save to add this tool, then check its availability after the agent runs.");
     // The form's own change can always be taken back.
     expect(shown.control).toEqual({ action: "hand_back", label: "Do not add", undo: true });
     expect(withToolHandedBack(of, draft, { name: "web_search" })).toEqual(start);
@@ -605,7 +605,7 @@ describe("adding a tool, and handing one back", () => {
     expect(draft).toEqual({ families: {}, tools: ["kept_tool"], rest: {} });
     const shown = toolEntryShown(of, draft, entryOf(of, "read_file"));
     expect([shown.mark, shown.label]).toEqual(["handing_back", "To be handed back"]);
-    expect(shown.unsaved).toBe("Not saved yet. It is handed back when you save; until its next build the agent keeps the tools it has.");
+    expect(shown.unsaved).toBe("Not saved yet. Save to hand this tool back. Tool changes alone leave current work running.");
     expect(shown.control).toEqual({ action: "add", label: "Keep it", undo: true });
     expect(withToolAdded(of, draft, { name: "read_file" })).toEqual(toolDraftOf(of));
   });
@@ -1037,7 +1037,7 @@ describe("a family that is on only by the single tools added for the agent", () 
     const live = unitWith(["task_list"], null);
     expect(shown(live)).toEqual({
       mark: "off", label: "Off", tone: "neutral",
-      lines: ["The agent does not have it now.", "Its next build includes the 1 added tool only. Until then it keeps what it has now."],
+      lines: ["The agent does not have it now.", "Its next build includes the 1 added tool only."],
     });
     expect(hint(live)).toBe(PARTLY_HINT);
     // An agent that is not running.
@@ -1056,7 +1056,7 @@ describe("a family that is on only by the single tools added for the agent", () 
     const grown = unitWith(["task_list", "read_file"], ["task_list"]);
     expect(shown(grown)).toEqual({
       mark: "partly_on", label: "Partly on", tone: "ok",
-      lines: ["The agent has the 1 added tool of it now and no other.", "Its next build includes the 2 added tools only. Until then it keeps what it has now."],
+      lines: ["The agent has the 1 added tool of it now and no other.", "Its next build includes the 2 added tools only."],
     });
     // A tool the read lists twice is one tool.
     expect(shown(unitWith(["task_list"], ["task_list", "task_list"])).lines).toEqual(["The agent has the 1 added tool of it now and no other."]);
@@ -1115,10 +1115,9 @@ describe("a family that is on only by the single tools added for the agent", () 
     // neither does and its added tools cannot be named, "on" for the next build is by something the console
     // cannot say of the family, and the family is not said to be included.
     const NEXT_NOT_KNOWN = "What its next build includes of it is not known.";
-    const KEEPS = `${NEXT_NOT_KNOWN} Until then it keeps what it has now.`;
     // A running agent that has it: what it has now cannot be shown to be what its next build includes, so
     // the line is said of it too.
-    const ON_NEXT_NOT_KNOWN = { ...ON, lines: [...ON.lines, KEEPS] };
+    const ON_NEXT_NOT_KNOWN = { ...ON, lines: [...ON.lines, NEXT_NOT_KNOWN] };
     const idle = { active: { state: "not_known", source: "none" }, usable: { state: "not_known" } };
     // The tools could not be read one by one.
     expect(shown(unitWith(["task_list"], ["task_list"], { entries: "ten" }), { record: undefined })).toEqual(ON_NEXT_NOT_KNOWN);
@@ -1126,7 +1125,7 @@ describe("a family that is on only by the single tools added for the agent", () 
     // No tool is listed at all.
     expect(shown(unitWith([], null, { entries: [], resolved: { state: "on" }, ...idle }), { record: undefined }).lines[1]).toBe(NEXT_NOT_KNOWN);
     // A running agent that does not have it: the same word, and it keeps what it has.
-    expect(shown(unitWith(["task_list"], null, { entries: [7], active: { state: "off", source: "live" } }), { record: undefined }).lines[1]).toBe(KEEPS);
+    expect(shown(unitWith(["task_list"], null, { entries: [7], active: { state: "off", source: "live" } }), { record: undefined }).lines[1]).toBe(NEXT_NOT_KNOWN);
     // The stored state of one tool is not known, beside one that is stored as added.
     const unsure = wireUnit([addedEntry({ name: "task_list" }), wireEntry({ name: "read_file", stored: "maybe" })], {
       preset: "off", resolved: { state: "on" }, active: { state: "on", source: "live" }, tools: ["task_list"], switchable: { enable: true, disable: false },
@@ -1162,7 +1161,7 @@ describe("a family that is on only by the single tools added for the agent", () 
     expect(shown(unitWith(["task_list"], null, { kind: "server", ...idle })).lines[1]).toBe(NEXT);
     // What the agent has now is not the added tools alone (it was built under another choice): the head stays
     // plain, and the next build is still said as it is.
-    const KEPT = "Its next build includes the 1 added tool only. Until then it keeps what it has now.";
+    const KEPT = "Its next build includes the 1 added tool only.";
     expect(shown(unitWith(["task_list"], ["task_list", "read_file"]))).toEqual({ mark: "on", label: "On", tone: "ok", lines: ["The agent has it now and can use it.", KEPT] });
     // A next build that leaves the family out, or one that is locked, is said as before.
     expect(shown(unitWith(["task_list"], null, { resolved: { state: "off" } })).lines).toEqual(["The agent does not have it now."]);
@@ -1171,7 +1170,7 @@ describe("a family that is on only by the single tools added for the agent", () 
   });
 
   it("says that the agent has tools of the family, and not which, where the read does not list them: never that it has the whole family", () => {
-    const KEPT = "Its next build includes the 1 added tool only. Until then it keeps what it has now.";
+    const KEPT = "Its next build includes the 1 added tool only.";
     const NOT_LISTED = "The agent has tools of it now; which ones is not known.";
     // A live agent that has the family by the typed members, with a list that is empty, or left out.
     for (const unit of [unitWith(["task_list"], []), unitWith(["task_list"], ["task_list"], { tools: undefined })]) {
@@ -1326,7 +1325,7 @@ describe("what a form says after a save that carried tools", () => {
   });
 
   it("says of a tool the save carried and the record does not hold what the read made after the save says of it", () => {
-    const UNTIL = "until then it keeps the tools it has, and nothing it is doing now is stopped.";
+    const TOOL_TIMING = "Tool changes alone leave current work running. An idle agent can pick up saved choices on its next run.";
     const GIVEN = "The agent's profile already gives this tool.";
     const given = (name: string, members: Wire = {}) => wireEntry({ name, profile: "on", add: { allowed: false, reason: "tool_given_by_profile" }, ...members });
     // The record held read_file; the save carried it beside two more; the record then holds one of the three.
@@ -1336,7 +1335,7 @@ describe("what a form says after a save that carried tools", () => {
     // The read after the save: the two the record does not hold cannot be added, because the profile gives them.
     const after = read([wireUnit([given("list_dir"), given("read_file", { title: "Read a file" }), addedEntry({ name: "web_search" })])]);
     expect(toolChoicesSavedWords(sent, held, before, undefined, after)).toEqual([
-      `Saved. The record holds the added tool web_search; the agent's next build takes it, and ${UNTIL}`,
+      `Saved. The record holds the added tool web_search. ${TOOL_TIMING}`,
       `list_dir: not stored as an added tool. ${GIVEN}`,
       `read_file: no longer stored as an added tool. ${GIVEN}`,
     ]);
@@ -1386,7 +1385,7 @@ describe("what a form says after a save that carried tools", () => {
     );
     expect(lines).toEqual([
       "Saved. Memory: not stored, because it is what the profile already gives; the agent keeps following its profile for it.",
-      "The record holds the added tool web_search; the agent's next build takes it, and until then it keeps the tools it has, and nothing it is doing now is stopped.",
+      "The record holds the added tool web_search. Tool changes alone leave current work running. An idle agent can pick up saved choices on its next run.",
     ]);
     expect(toolChoicesCreatedWords({ families: { memory: "enable" }, tools: ["read_file", "web_search"] }, parseToolOverrides({ tools: ["read_file", "web_search"] }))).toEqual([
       "Memory: not stored, because it is what the profile already gives; the new agent follows its profile for it.",
@@ -1404,7 +1403,7 @@ describe("what a form says after a save that carried tools", () => {
       parseToolOverrides({ tools: ["read_file", "web_search"] }),
       parseToolOverrides({ tools: ["web_search"] }),
       titles,
-    )[1]).toBe("The record holds the added tools Read a file and Web search; the agent's next build takes them, and until then it keeps the tools it has, and nothing it is doing now is stopped.");
+    )[1]).toBe("The record holds the added tools Read a file and Web search. Tool changes alone leave current work running. An idle agent can pick up saved choices on its next run.");
     expect(toolChoicesCreatedWords({ families: { memory: "enable" }, tools: ["web_search"] }, parseToolOverrides({ tools: ["web_search"] }), titles)[1])
       .toBe("The added tool Web search is stored for the new agent. Its first build, at its first message or delivery, takes it.");
     const kept = parseToolOverrides({ tools: ["gone_tool", "web_search"] });

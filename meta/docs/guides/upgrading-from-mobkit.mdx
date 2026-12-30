@@ -221,8 +221,11 @@ Review them before upgrading.
   `invalid_model_fallback`.
 - **`tools.deny`** now denies the listed tools to the profile's members.
   MobKit 0.8.45 and earlier ignored it. A name outside the known tool
-  vocabularies fails the member build (`DeclaredToolUnknown`), and an empty or
-  whitespace entry refuses the definition:
+  vocabularies fails the member build (`DeclaredToolUnknown`), unless the
+  member's build leaves unknown names to call time (the three cases are in
+  Meerkat's
+  [Denying individual tools](https://docs.rkat.ai/guides/mobs#denying-individual-tools)),
+  and an empty or whitespace entry refuses the definition:
 
   ```text
   malformed_tool_deny: profiles.<name> tools.deny[<i>] "<entry>" is not a tool name

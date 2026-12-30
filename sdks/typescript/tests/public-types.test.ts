@@ -1,6 +1,10 @@
-import { MeerkatClient, Mob } from "../src/index.js";
+import { MeerkatClient, Mob, decisionTraceById } from "../src/index.js";
 import type {
   AgentErrorReport,
+  WorkDecisionTrace,
+  WorkProposal,
+  WorkRegisterReadback,
+  WorkRulingRead,
   BridgeCommandDeclareMemberOutboundTaint,
   BridgeCommandDeliverMemberInput,
   BridgeCommandHardCancelMember,
@@ -2243,3 +2247,11 @@ const invalidMcpNotice: import("../src/generated/types.js").SystemNoticeBlockMcp
   confinement_refusal: "invented_cause",
 };
 void [typedMcpStatus, generatedMcpStatus, generatedMcpNotice, legacyMcpNotice, invalidMcpNotice];
+
+declare const registerSnapshot: WorkRegisterReadback;
+const trace: WorkDecisionTrace | undefined = decisionTraceById(registerSnapshot, "ruling_1");
+if (trace) {
+  const decision: WorkRulingRead = trace.decision;
+  const proposal: WorkProposal | undefined = trace.proposal;
+  void [decision, proposal];
+}

@@ -49,6 +49,10 @@
 //!   authoritative state through `get`/`list`/`ready`/`snapshot`. Nothing on
 //!   this surface may treat a fact as authority.
 
+mod history;
+mod holders;
+mod operational;
+
 use meerkat::{
     AddEvidenceRequest, AttentionListRequest, AttentionPauseRequest, AttentionProjectionRequest,
     AttentionPruneRequest, AttentionReassignRequest, AttentionResumeRequest,
@@ -57,7 +61,7 @@ use meerkat::{
     GoalStatusRequest, LinkWorkItemsRequest, PolicyEscalateRequest, ReadyWorkFilter,
     ReleaseWorkItemRequest, WorkAttentionBindingId, WorkGraphError, WorkGraphEventFilter,
     WorkGraphIdParams, WorkGraphService, WorkGraphSnapshotFilter, WorkItemFilter, WorkItemId,
-    WorkNamespace, WorkOwnerKey, WorkStatus,
+    WorkNamespace, WorkOwnerKey,
 };
 use serde_json::Map;
 
@@ -86,6 +90,7 @@ pub(crate) const WORKGRAPH_MUTATE_METHODS: &[&str] = &[
     "meta/workgraph/release",
     "meta/workgraph/close",
     "meta/workgraph/block",
+    "meta/workgraph/unblock",
     "meta/workgraph/link",
     "meta/workgraph/evidence/add",
     "meta/workgraph/policy/escalate",
@@ -108,6 +113,7 @@ pub(crate) const WORKGRAPH_MUTATE_METHODS: &[&str] = &[
 /// it is an access admin's alone (see its arm in
 /// [`handle_workgraph_method`]).
 pub(crate) const WORKGRAPH_CONSOLE_MUTATE_METHODS: &[&str] = &[
+    "meta/workgraph/dispose",
     "meta/workgraph/attention/break_glass_reassign",
     "meta/workgraph/attention/reconcile",
 ];
@@ -689,6 +695,36 @@ pub(crate) struct WorkgraphReadAudience<'a> {
     pub(crate) namespace: &'a str,
 }
 
+impl WorkgraphReadAudience<'_> {
+    /// A fact is one entry of the pull's outer `facts` array. Apply the
+    /// same reference judgment as `read_answer_for_audience` to its wire
+    /// payload, including session targets and the owner of an expired lease.
+    pub(crate) async fn reads_fact(
+        self,
+        runtime: &crate::mob_handle_runtime::MobRuntime,
+        stored_mob: Option<&meerkat_mob::MobId>,
+        event: &crate::types::ModuleEvent,
+    ) -> Result<bool, JsonRpcError> {
+        // Resolve references against the graph whose admission authority
+        // judges them, just as withheld_in does for a pull.
+        let admission = runtime.workgraph_admission();
+        let named = NamedInAnswer::collect(&admission.mob_handle().definition().id, &event.payload);
+        if named.is_empty() {
+            return Ok(true);
+        }
+        // A stream may have its own controller, and the member may have
+        // joined since it opened. Load the roster and current runtime aliases
+        // as the Console does, only for facts that need that judgment.
+        crate::http_console::prime_access_cache_from_runtime_of(
+            runtime,
+            &self.view.controller(),
+            stored_mob,
+        )
+        .await;
+        Ok(withheld_names(&admission, self, named).await?.is_empty())
+    }
+}
+
 /// What a read's answer names: the members of this mob its owner keys name,
 /// and the sessions its session targets name.
 #[derive(Default)]
@@ -698,6 +734,12 @@ struct NamedInAnswer {
 }
 
 impl NamedInAnswer {
+    fn collect(mob_id: &meerkat_mob::MobId, value: &Value) -> Self {
+        let mut named = Self::default();
+        collect_named_in_answer(mob_id, value, &mut named);
+        named
+    }
+
     fn is_empty(&self) -> bool {
         self.members.is_empty() && self.sessions.is_empty()
     }
@@ -856,9 +898,16 @@ async fn withheld_in(
     audience: WorkgraphReadAudience<'_>,
     value: &Value,
 ) -> Result<NamedInAnswer, JsonRpcError> {
+    let named = NamedInAnswer::collect(&admission.mob_handle().definition().id, value);
+    withheld_names(admission, audience, named).await
+}
+
+async fn withheld_names(
+    admission: &WorkGraphAdmission,
+    audience: WorkgraphReadAudience<'_>,
+    named: NamedInAnswer,
+) -> Result<NamedInAnswer, JsonRpcError> {
     let mob_id = &admission.mob_handle().definition().id;
-    let mut named = NamedInAnswer::default();
-    collect_named_in_answer(mob_id, value, &mut named);
     let mut withheld = NamedInAnswer::default();
     for session in named.sessions {
         let Ok(session_id) = meerkat::SessionId::parse(&session) else {
@@ -934,6 +983,36 @@ async fn refuse_withheld_binding(
     )))
 }
 
+/// A write that moves a binding onto a target answers the binding as its
+/// caller reads it before the target is read. Whether a target is occupied
+/// is read as the host reads, and that read leaves out the binding the call
+/// names ([`WorkGraphAdmission::check_target_free`]). Asked first, it finds
+/// the target free for a binding the caller is not given that holds it, and
+/// occupied for a binding id that names nothing: the two calls would be
+/// answered apart, and the refusal would tell which binding holds the
+/// target. So the binding is looked up here, as the caller. One the
+/// caller's access view withholds, one the caller is not given and one that
+/// names nothing all answer the service's not-found, whatever holds the
+/// target.
+async fn binding_as_its_caller_reads_it(
+    surface: &WorkgraphSurface<'_>,
+    service: &WorkGraphService,
+    admission: &WorkGraphAdmission,
+    namespace: Option<WorkNamespace>,
+    binding_id: &WorkAttentionBindingId,
+) -> Result<(), JsonRpcError> {
+    refuse_withheld_binding(surface, service, admission, namespace.clone(), binding_id).await?;
+    service
+        .attention_binding(meerkat::AttentionBindingRequest {
+            binding_id: binding_id.clone(),
+            realm_id: None,
+            namespace,
+        })
+        .await
+        .map_err(workgraph_error_to_rpc)?;
+    Ok(())
+}
+
 /// The access view of a console caller that has one.
 fn console_view<'a>(surface: &WorkgraphSurface<'a>) -> Option<&'a crate::access::AccessView> {
     match surface {
@@ -996,6 +1075,15 @@ async fn item_withheld(
         Err(WorkGraphError::NotFound { .. }) => return Ok(false),
         Err(error) => return Err(workgraph_error_to_rpc(error)),
     };
+    item_view_withheld(view, admission, &item).await
+}
+
+/// Judge the same item and targets that the caller would disclose.
+pub(crate) async fn item_view_withheld(
+    view: &crate::access::AccessView,
+    admission: &WorkGraphAdmission,
+    item: &meerkat::WorkItemView,
+) -> Result<bool, JsonRpcError> {
     let answer = serde_json::json!({ "item": item });
     let audience = WorkgraphReadAudience {
         view,
@@ -1083,6 +1171,9 @@ pub(crate) async fn read_answer_for_audience(
         }
         _ => {
             leave_out_withheld(mob_id, &mut answer, &withheld);
+            if method == "meta/workgraph/snapshot" {
+                operational::restrict_to_visible_items(&mut answer);
+            }
             if answer_names_withheld(mob_id, &answer, &withheld) {
                 return Err(read_not_judged());
             }
@@ -1323,38 +1414,158 @@ pub(crate) async fn handle_workgraph_method(
     method: &str,
     params: &Value,
 ) -> Result<Value, JsonRpcError> {
-    let answer = workgraph_method_answer(service, admission, surface, method, params).await?;
-    match (surface, service) {
-        (
-            WorkgraphSurface::Console {
-                access: Some(view), ..
-            },
-            Some(service),
-        ) if is_workgraph_read_method(method) => {
-            read_answer_for_audience(
-                service,
-                admission,
-                WorkgraphReadAudience {
-                    view,
-                    namespace: "",
-                },
-                method,
-                params,
-                answer,
-            )
-            .await
-        }
-        _ => Ok(answer),
-    }
+    let audience = match surface {
+        WorkgraphSurface::Console {
+            access: Some(view), ..
+        } if is_workgraph_read_method(method) => Some(WorkgraphReadAudience {
+            view,
+            namespace: "",
+        }),
+        _ => None,
+    };
+    answer_as_read_by(service, admission, surface, audience, method, params, true).await
 }
 
-async fn workgraph_method_answer(
+/// Answer a `meta/workgraph/*` read of a Console shared by several
+/// runtimes, for the runtime the Console selected. The caller is the person
+/// that Console authenticated for the connection, bound to the call as the
+/// runtime's own Console binds it. The answer is the one `audience` reads:
+/// the caller's access view under the names that Console gives the
+/// runtime's members. The route serves reads only, so it names no deciding
+/// person.
+pub(crate) async fn handle_workgraph_read_of_a_shared_console(
     service: Option<&WorkGraphService>,
     admission: &WorkGraphAdmission,
-    surface: WorkgraphSurface<'_>,
+    authenticated_principal: Option<&str>,
+    audience: Option<WorkgraphReadAudience<'_>>,
     method: &str,
     params: &Value,
 ) -> Result<Value, JsonRpcError> {
+    let surface = WorkgraphSurface::Console {
+        authenticated_principal,
+        person: None,
+        access: None,
+    };
+    answer_as_read_by(service, admission, surface, audience, method, params, false).await
+}
+
+/// One answer of the door, whole: the answer of the call
+/// ([`answer_through`]), then what `audience` reads of it where the
+/// entry names one ([`read_answer_for_audience`]), then what the answer
+/// says of its caller ([`SaidOfTheCaller`]).
+///
+/// What is said of the caller is put on last, on whatever is answered: a
+/// refusal the access view makes carries it as one the WorkGraph makes
+/// does, so the two stay one refusal to the caller.
+async fn answer_as_read_by(
+    service: Option<&WorkGraphService>,
+    admission: &WorkGraphAdmission,
+    surface: WorkgraphSurface<'_>,
+    audience: Option<WorkgraphReadAudience<'_>>,
+    method: &str,
+    params: &Value,
+    primary: bool,
+) -> Result<Value, JsonRpcError> {
+    let scoped = service_for_the_call(service, surface, method).await?;
+    let said = SaidOfTheCaller::of(&scoped);
+    let answer = answer_through(&scoped, admission, surface, method, params).await;
+    let mut answer = match (answer, audience, service) {
+        (Ok(answer), Some(audience), Some(service)) => {
+            read_answer_for_audience(service, admission, audience, method, params, answer).await
+        }
+        (answer, _, _) => answer,
+    };
+    if method == "meta/workgraph/snapshot"
+        && let Ok(ref mut visible) = answer
+    {
+        holders::observe(admission, visible).await;
+        if !primary {
+            visible["supports_disposition"] = Value::Bool(false);
+            visible["supports_wait_note"] = Value::Bool(false);
+        }
+    }
+    // Use exactly the snapshot's caller and grant. Never append personal
+    // history to the shared Console route or an incomplete audience view.
+    if primary
+        && method == "meta/workgraph/snapshot"
+        && said.audience_membership.is_none()
+        && let Ok(ref mut visible) = answer
+    {
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            history::add_history(&scoped, admission, surface, visible)
+        })
+        .await;
+    }
+    said.put_on(answer)
+}
+
+/// What an answer of the door says of the caller it was made for, beside
+/// what was asked. Today one thing: that the host could not read the
+/// caller's audience membership, under the name and with the value the
+/// WorkGraph tools use ([`meerkat::WORK_AUDIENCE_MEMBERSHIP_MEMBER`],
+/// [`meerkat::WorkAudienceMembershipMarker`]). Such a caller is answered as
+/// a caller of no audience, so its view may be incomplete, and an id it was
+/// refused as unknown may name an item it is in fact given.
+///
+/// It depends on the caller alone: it is on every answer and every refusal
+/// made for such a caller, whatever was asked and whatever the store holds.
+/// A refusal that carried it only where an audience withheld the item
+/// would be told apart from the refusal of an id that names nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SaidOfTheCaller {
+    audience_membership: Option<meerkat::WorkAudienceMembershipMarker>,
+}
+
+impl SaidOfTheCaller {
+    /// What the answers made through `service`, the value the call is
+    /// answered through, say of the caller it is bound to.
+    fn of(service: &WorkGraphService) -> Self {
+        Self {
+            audience_membership: service
+                .audience_membership_unreadable()
+                .then_some(meerkat::WorkAudienceMembershipMarker::Unreadable),
+        }
+    }
+
+    /// Put it on what the door answers: as a member of an answer's object,
+    /// and as a member of a refusal's `data`.
+    fn put_on(self, answer: Result<Value, JsonRpcError>) -> Result<Value, JsonRpcError> {
+        let Some(marker) = self.audience_membership else {
+            return answer;
+        };
+        let member = meerkat::WORK_AUDIENCE_MEMBERSHIP_MEMBER.to_string();
+        let marker = serde_json::json!(marker);
+        match answer {
+            Ok(mut answer) => {
+                if let Some(members) = answer.as_object_mut() {
+                    members.insert(member, marker);
+                }
+                Ok(answer)
+            }
+            Err(mut refusal) => {
+                match refusal.data.as_mut() {
+                    Some(Value::Object(data)) => {
+                        data.insert(member, marker);
+                    }
+                    // A refusal with `data` of another shape keeps it.
+                    Some(_) => {}
+                    None => {
+                        refusal.data = Some(Value::Object(Map::from_iter([(member, marker)])));
+                    }
+                }
+                Err(refusal)
+            }
+        }
+    }
+}
+
+/// The WorkGraph value one call of `surface` is answered through: the
+/// launch's value, or the copy of it this door makes for the call.
+async fn service_for_the_call<'a>(
+    service: Option<&'a WorkGraphService>,
+    surface: WorkgraphSurface<'_>,
+    method: &str,
+) -> Result<std::borrow::Cow<'a, WorkGraphService>, JsonRpcError> {
     if !is_workgraph_read_method(method) && !is_workgraph_mutating_method(method) {
         return Err(method_not_found());
     }
@@ -1368,29 +1579,66 @@ async fn workgraph_method_answer(
     let Some(service) = service else {
         return Err(workgraph_unavailable_error());
     };
-    // The one place a host operator is named as the origin of a WorkGraph
-    // write. The name is the principal this door authenticated for the
-    // connection, and nothing a request carries is read for it. The host's
-    // stdin door authenticates nobody, and so does a console whose caller
-    // presented no token: their writes stay attributed to nobody. The
-    // service made here is used for this one call; every copy the handler
-    // makes of it below carries the same origin.
-    let operators_service;
-    let service = match surface {
+    // The one place a Console caller is bound to its call, and the one
+    // place a host operator is named as the origin of a WorkGraph write.
+    // Both come from the principal this door authenticated for the
+    // connection, and nothing a request carries is read for either.
+    //
+    // The origin is set for every signed-in caller. The caller is bound
+    // only where the launch's value says something of audiences
+    // (`WorkGraphService::audiences_are_judged_per_caller`, the question
+    // Core's own tool entry asks). There a signed-in caller reads and
+    // writes as itself: with what the host's membership source gives its
+    // principal key, with nothing of a reach set on the value by hand, and
+    // as the actor of the events its writes append. A caller with no
+    // sign-in, and one whose principal makes no owner key, belong to no
+    // audience there. On a launch that says nothing of audiences no caller
+    // is bound and every answer is as it was. The host's stdin door
+    // authenticates nobody: it reads the value as it was handed in, and its
+    // writes stay attributed to nobody. The service made here is used for
+    // this one call; every copy the handler makes of it below carries the
+    // same caller and the same origin.
+    Ok(match surface {
         WorkgraphSurface::Console {
             authenticated_principal: Some(principal),
             ..
         } if !principal.trim().is_empty() => {
-            operators_service =
+            let operators =
                 service
                     .clone()
                     .with_commit_origin(meerkat::WorkGraphCommitOrigin::Operator {
                         principal: principal.trim().to_string(),
                     });
-            &operators_service
+            std::borrow::Cow::Owned(if service.audiences_are_judged_per_caller() {
+                match console_trusted_principal(Some(principal)) {
+                    Some(caller) => operators
+                        .for_caller(caller)
+                        .await
+                        .map_err(workgraph_error_to_rpc)?,
+                    None => outside_every_audience(operators),
+                }
+            } else {
+                operators
+            })
         }
-        WorkgraphSurface::Console { .. } | WorkgraphSurface::HostStdin => service,
-    };
+        WorkgraphSurface::Console { .. } if service.audiences_are_judged_per_caller() => {
+            std::borrow::Cow::Owned(outside_every_audience(service.clone()))
+        }
+        WorkgraphSurface::Console { .. } | WorkgraphSurface::HostStdin => {
+            std::borrow::Cow::Borrowed(service)
+        }
+    })
+}
+
+/// The answer of one call through `service`, the value
+/// [`service_for_the_call`] gave it.
+async fn answer_through(
+    service: &WorkGraphService,
+    admission: &WorkGraphAdmission,
+    surface: WorkgraphSurface<'_>,
+    method: &str,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
     let mob_id = &admission.mob_handle().definition().id;
     let object = params_object(params)?;
     // The service is realm-scoped at construction; a caller-supplied realm
@@ -1403,11 +1651,10 @@ async fn workgraph_method_answer(
     match method {
         "meta/workgraph/snapshot" => {
             let filter: WorkGraphSnapshotFilter = parse_request(object)?;
-            let snapshot = service
-                .snapshot_views(filter)
-                .await
-                .map_err(workgraph_error_to_rpc)?;
-            Ok(to_result_value(&snapshot))
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                operational::snapshot(service, admission, surface, filter)
+            })
+            .await
         }
         "meta/workgraph/list" => {
             let filter: WorkItemFilter = parse_request(object)?;
@@ -1556,6 +1803,10 @@ async fn workgraph_write_answer(
         }
         "meta/workgraph/claim" => {
             let mut object = object;
+            let decider = requested_decider(surface, &mut object)?;
+            if decider.is_some() {
+                reject_non_default_namespace(service, &object)?;
+            }
             // On the console a claim is owned by its caller: the owner comes
             // from the connection, and an owner that names anyone else is
             // refused.
@@ -1564,7 +1815,10 @@ async fn workgraph_write_answer(
                 ..
             } = surface
             {
-                let owner = console_claim_owner(authenticated_principal, object.get("owner"))?;
+                let owner = match decider {
+                    Some(person) => serde_json::json!({"key": person.decision_owner()?}),
+                    None => console_claim_owner(authenticated_principal, object.get("owner"))?,
+                };
                 object.insert("owner".to_string(), owner);
             }
             // The wire contract writes owner flat ({kind, id, display_name?});
@@ -1595,6 +1849,12 @@ async fn workgraph_write_answer(
                 &request.id,
             )
             .await?;
+            if let Some(person) = decider {
+                person.recheck(method, params)?;
+                if !crate::console_work_grants::can_claim(person, mob_id.as_str(), &request.id) {
+                    return Err(decider_claim_denied());
+                }
+            }
             let item = service
                 .claim(request)
                 .await
@@ -1602,6 +1862,11 @@ async fn workgraph_write_answer(
             Ok(item_answer(service, item).await)
         }
         "meta/workgraph/release" => {
+            let mut object = object;
+            let decider = requested_decider(surface, &mut object)?;
+            if decider.is_some() {
+                reject_non_default_namespace(service, &object)?;
+            }
             let request: ReleaseWorkItemRequest = parse_request(object)?;
             // On the console the claim's owner releases it; an access admin
             // releases anyone's, as a break-glass release the work graph
@@ -1617,6 +1882,7 @@ async fn workgraph_write_answer(
                         service,
                         admission,
                         authenticated_principal,
+                        decider,
                         access,
                         &request,
                         params,
@@ -1641,12 +1907,19 @@ async fn workgraph_write_answer(
             .map_err(workgraph_error_to_rpc)?;
             Ok(item_answer(service, item).await)
         }
+        "meta/workgraph/dispose" => {
+            let request = parse_request(object)?;
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                operational::dispose(service, admission, surface, request, params)
+            })
+            .await
+        }
         "meta/workgraph/close" => {
             let request: CloseWorkItemRequest = parse_request(object)?;
-            if !matches!(
-                request.status,
-                WorkStatus::Completed | WorkStatus::Cancelled | WorkStatus::Failed
-            ) {
+            if meerkat::WorkGraphMachine::close_target(request.status)
+                .map_err(workgraph_error_to_rpc)?
+                .is_none()
+            {
                 return Err(invalid_params(
                     "status must be one of: completed, cancelled, failed",
                 ));
@@ -1668,6 +1941,8 @@ async fn workgraph_write_answer(
         "meta/workgraph/block" => {
             #[derive(serde::Deserialize)]
             struct BlockParams {
+                #[serde(default)]
+                wait_note: Option<meerkat::WorkWaitNote>,
                 id: WorkItemId,
                 expected_revision: u64,
                 #[serde(default)]
@@ -1682,8 +1957,49 @@ async fn workgraph_write_answer(
                 &request.id,
             )
             .await?;
+            if let Some(note) = request.wait_note {
+                let item = service
+                    .block_with_note(
+                        None,
+                        request.namespace,
+                        request.id,
+                        request.expected_revision,
+                        note,
+                    )
+                    .await
+                    .map_err(workgraph_error_to_rpc)?;
+                return Ok(serde_json::json!({ "item": item }));
+            }
             let item = service
                 .block(
+                    None,
+                    request.namespace,
+                    request.id,
+                    request.expected_revision,
+                )
+                .await
+                .map_err(workgraph_error_to_rpc)?;
+            Ok(item_answer(service, item).await)
+        }
+        "meta/workgraph/unblock" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct UnblockParams {
+                id: WorkItemId,
+                expected_revision: u64,
+                namespace: Option<WorkNamespace>,
+            }
+            let request: UnblockParams = parse_request(object)?;
+            refuse_withheld_item(
+                console_view(&surface),
+                service,
+                admission,
+                request.namespace.clone(),
+                &request.id,
+            )
+            .await?;
+            let item = service
+                .unblock(
                     None,
                     request.namespace,
                     request.id,
@@ -2008,6 +2324,14 @@ async fn workgraph_write_answer(
             crate::workgraph_realm::refuse_foreign_mob_target(&target, service)
                 .map_err(workgraph_error_to_rpc)?;
             let _permit = admission.acquire().await.map_err(admission_error_to_rpc)?;
+            binding_as_its_caller_reads_it(
+                &surface,
+                service,
+                admission,
+                namespace.clone(),
+                &binding_id,
+            )
+            .await?;
             admission
                 .check_target_free(
                     service,
@@ -2018,8 +2342,6 @@ async fn workgraph_write_answer(
                 )
                 .await
                 .map_err(admission_error_to_rpc)?;
-            refuse_withheld_binding(&surface, service, admission, namespace.clone(), &binding_id)
-                .await?;
             let projection =
                 fetch_authority_projection(service, binding_id.clone(), namespace.clone()).await?;
             let binding_mode = projection.mode;
@@ -2042,6 +2364,34 @@ async fn workgraph_write_answer(
             // audit history. Scope narrowing beyond this runtime's realm and
             // default namespace is the caller's `updated_before` bound.
             reject_non_default_namespace(service, &object)?;
+            // A prune deletes every ended binding of the graph up to its
+            // bound, whatever audience the binding's goal belongs to, and a
+            // caller bound to its call is given only what the host's
+            // audiences give it. So where the value says something of
+            // audiences the prune at the Console is an access admin's
+            // alone, under the configuration committed now, as the
+            // reconciliation below is: a caller who holds
+            // `workgraph.manage` and is no access admin is refused, a
+            // member of an audience included, and so is every caller of a
+            // console with no access configuration. The host's stdin door
+            // authenticates nobody and is no Console caller: its prune is
+            // carried out as before, and so is every caller's where the
+            // value says nothing of audiences.
+            if service.audiences_are_judged_per_caller()
+                && let WorkgraphSurface::Console { access, .. } = surface
+                && !access
+                    .map(crate::access::AccessView::refreshed)
+                    .as_ref()
+                    .is_some_and(crate::access::AccessView::can_administer)
+            {
+                return Err(JsonRpcError {
+                    code: crate::http_console::ACCESS_DENIED_RPC_CODE,
+                    message: "only an access admin prunes attention bindings where the \
+                              WorkGraph names audiences; nothing was deleted"
+                        .to_string(),
+                    data: Some(serde_json::json!({ "kind": "access_denied" })),
+                });
+            }
             let request: AttentionPruneRequest = parse_request(object)?;
             let result = service
                 .prune_terminal_attention(request)
@@ -2113,6 +2463,14 @@ async fn workgraph_write_answer(
             crate::workgraph_realm::refuse_foreign_mob_target(&target, service)
                 .map_err(workgraph_error_to_rpc)?;
             let _permit = admission.acquire().await.map_err(admission_error_to_rpc)?;
+            binding_as_its_caller_reads_it(
+                &surface,
+                service,
+                admission,
+                namespace.clone(),
+                &binding_id,
+            )
+            .await?;
             admission
                 .check_target_free(
                     service,
@@ -2123,8 +2481,6 @@ async fn workgraph_write_answer(
                 )
                 .await
                 .map_err(admission_error_to_rpc)?;
-            refuse_withheld_binding(&surface, service, admission, namespace.clone(), &binding_id)
-                .await?;
             let result = service
                 .break_glass_reassign_attention(BreakGlassAttentionReassignRequest {
                     binding_id,
@@ -2245,6 +2601,43 @@ async fn workgraph_write_answer(
     }
 }
 
+/// A decision seat belongs to the signed-in issuer and subject. Only
+/// explicit requests switch owner keys. Audience checks still use the
+/// policy principal on the original connection.
+fn requested_decider<'a>(
+    surface: WorkgraphSurface<'a>,
+    object: &mut Map<String, Value>,
+) -> Result<Option<&'a crate::http_console::ConsoleApprovalDecider>, JsonRpcError> {
+    match object.remove("as_decider") {
+        None | Some(Value::Bool(false)) => return Ok(None),
+        Some(Value::Bool(true)) => {}
+        Some(_) => return Err(invalid_params("as_decider must be boolean")),
+    }
+    if object.contains_key("owner") {
+        return Err(invalid_params("omit owner when claiming as a decider"));
+    }
+    match surface {
+        WorkgraphSurface::Console {
+            person: Some(person),
+            ..
+        } => Ok(Some(person)),
+        WorkgraphSurface::Console { .. } => {
+            Err(crate::http_console::person_authentication_required_error())
+        }
+        WorkgraphSurface::HostStdin => Err(invalid_params(
+            "as_decider requires a signed-in Console user",
+        )),
+    }
+}
+
+fn decider_claim_denied() -> JsonRpcError {
+    JsonRpcError {
+        code: crate::http_console::ACCESS_DENIED_RPC_CODE,
+        message: "The signed-in person cannot change this decision claim".into(),
+        data: Some(serde_json::json!({"kind": "access_denied"})),
+    }
+}
+
 /// The owner of a console claim: the caller the connection names. An open
 /// console's caller without a token owns nothing
 /// (`person_authentication_required`), and an `owner` param that names
@@ -2293,6 +2686,7 @@ async fn console_release_admin(
     service: &WorkGraphService,
     admission: &WorkGraphAdmission,
     authenticated_principal: Option<&str>,
+    decider: Option<&crate::http_console::ConsoleApprovalDecider>,
     access: Option<&crate::access::AccessView>,
     request: &ReleaseWorkItemRequest,
     params: &Value,
@@ -2328,6 +2722,17 @@ async fn console_release_admin(
         params,
     ) {
         return Err(error);
+    }
+    // The qualified holder may relinquish the lease even if the work
+    // grant has since ended. Never fall through to an admin release.
+    if let Some(person) = decider {
+        person.recheck("meta/workgraph/release", params)?;
+        let owner = person.decision_owner()?;
+        return if item.claim.as_ref().map(|claim| &claim.owner.key) == Some(&owner) {
+            Ok(None)
+        } else {
+            Err(decider_claim_denied())
+        };
     }
     if item.claim.as_ref().map(|claim| &claim.owner.key) == Some(&caller) {
         return Ok(None);
@@ -2369,6 +2774,11 @@ pub(crate) fn console_trusted_principal(
     }
 }
 
+/// `service` as a reader and a writer of no audience.
+fn outside_every_audience(service: WorkGraphService) -> WorkGraphService {
+    service.with_audience_grant(meerkat::WorkGraphAudienceGrant::outside_every_audience())
+}
+
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
@@ -2376,6 +2786,33 @@ mod tests {
     use meerkat::WorkAttentionStatus;
 
     use super::*;
+
+    #[test]
+    fn decision_claim_requires_a_person_and_never_uses_a_supplied_owner() {
+        let console = WorkgraphSurface::Console {
+            authenticated_principal: Some("ordinary"),
+            person: None,
+            access: None,
+        };
+        let mut object = Map::new();
+        assert!(matches!(requested_decider(console, &mut object), Ok(None)));
+        object.insert("as_decider".into(), Value::Bool(false));
+        assert!(matches!(requested_decider(console, &mut object), Ok(None)));
+        for value in [
+            Value::Null,
+            Value::from("true"),
+            Value::from(1),
+            Value::Bool(true),
+        ] {
+            object.insert("as_decider".into(), value);
+            assert!(requested_decider(console, &mut object).is_err());
+        }
+        object.insert("as_decider".into(), Value::Bool(true));
+        assert!(requested_decider(WorkgraphSurface::HostStdin, &mut object).is_err());
+        object.insert("as_decider".into(), Value::Bool(true));
+        object.insert("owner".into(), serde_json::json!({"id":"ordinary"}));
+        assert!(matches!(requested_decider(console, &mut object), Err(e) if e.code == -32602));
+    }
 
     /// A member's row that cannot be read while a request's target is judged
     /// is answered to a console caller whose view does not show the member

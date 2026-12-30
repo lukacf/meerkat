@@ -335,6 +335,12 @@ else
   bad "Every release binary must be asked for its link-time registrations (scripts/check-release-binary-registrations) on a runner that runs it before it is published, the BuildBuddy lane's Linux aarch64 and macOS arm64 binaries by one bounded job the critical gate requires (${registrations_contract//$'\n'/; })"
 fi
 
+if archive_shape_contract="$(workflow_contract archive-shape)"; then
+  pass "Every release build job reads each archive it packs with the SDKs' own reader (scripts/check-release-archive-shape) before the archive is stamped, attested or uploaded, each publisher reads every archive in the step right before it uploads it, and the jobs that can pack on a macOS runner pack through scripts/release-pack-archive"
+else
+  bad "Every release build job must read each archive it packs with the SDKs' own reader (scripts/check-release-archive-shape) before the archive is stamped, attested or uploaded, each publisher must read every archive in the step right before it uploads it (an archive of a prebuild or of an earlier run passed no build job of this run), and a job that can pack on a macOS runner must pack through scripts/release-pack-archive: a published archive is never replaced, and an archive the SDKs refuse could never be installed (${archive_shape_contract//$'\n'/; })"
+fi
+
 if closures_contract="$(workflow_contract release-closures)"; then
   pass "The release binaries and the Web SDK runtime compile no package under another product's root"
 else

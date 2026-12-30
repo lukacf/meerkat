@@ -1,5 +1,9 @@
 import { EventSubscription } from './events.js';
-import { foldUnknownSkillResolutionReason, isKnownEvent } from './types.js';
+import {
+  foldUnknownSkillResolutionReason,
+  isKnownEvent,
+  KNOWN_AGENT_EVENT_TYPES,
+} from './types.js';
 import type {
   ContentBlock,
   WireTurnInputOptions,
@@ -118,6 +122,24 @@ function parseErrorEnvelope(
   return { code, message, data };
 }
 
+/**
+ * The error a reader throws for an event that `isKnownEvent` refused, with
+ * the message that reader gives it.
+ *
+ * A `type` outside the generated `AgentEvent` inventory is a
+ * {@link MeerkatError} with the code `UNKNOWN_EVENT_TYPE`, the code the
+ * Python and TypeScript SDKs give the same case. A `type` the inventory
+ * holds, whose payload fails the inventory's structural guards, stays a
+ * plain `Error`: that event is malformed, its type is not unknown.
+ *
+ * @internal
+ */
+export function refusedEventError(type: string, message: string): Error {
+  return (KNOWN_AGENT_EVENT_TYPES as readonly string[]).includes(type)
+    ? new Error(message)
+    : new MeerkatError('UNKNOWN_EVENT_TYPE', message);
+}
+
 function normalizeSessionEvent(raw: unknown): SessionEvent {
   if (!isRecord(raw)) {
     throw new Error('Invalid session event: expected object');
@@ -134,10 +156,14 @@ function normalizeSessionEvent(raw: unknown): SessionEvent {
   // discriminant is a malformed/forward-incompatible wire shape, not a
   // silently-coercible one. The full record is passed (not a synthetic
   // `{ type }`) so the structural skill-resolution guards inside
-  // `isKnownEvent` validate against the real payload.
+  // `isKnownEvent` validate against the real payload. The refusal of a type
+  // outside the inventory carries the code `UNKNOWN_EVENT_TYPE`.
   const event = foldUnknownSkillResolutionReason(raw as { type: string });
   if (!isKnownEvent(event)) {
-    throw new Error(`Invalid session event: unknown event type "${raw.type}"`);
+    throw refusedEventError(
+      raw.type,
+      `Invalid session event: unknown event type "${raw.type}"`,
+    );
   }
   return event as unknown as SessionEvent;
 }

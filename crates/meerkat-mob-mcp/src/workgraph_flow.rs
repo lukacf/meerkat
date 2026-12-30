@@ -107,6 +107,22 @@ impl WorkGraphFlowHost for MobMcpState {
             .map(meerkat::WorkGraphService::execution_bridge)
     }
 
+    async fn loaded_workgraph_flow_observer(
+        &self,
+        mob_id: &MobId,
+    ) -> Option<(meerkat::WorkExecutionAuthority, meerkat_mob::MobHandle)> {
+        let authority = self.current_workgraph_flow_authority().ok()?;
+        // Skip even the initial census. An idle read must never restore a mob.
+        let hosted = self.hosted.read().await;
+        let crate::hosted_set::Hosted::Managed(store) = hosted.hosted(mob_id) else {
+            return None;
+        };
+        let handle = store.handle()?.clone().with_command_authority(
+            meerkat_mob::CommandAuthority::principal(self.console_principal.clone()),
+        );
+        Some((authority, handle))
+    }
+
     async fn acquire_workgraph_flow_custody(
         &self,
         binding_id: &meerkat::WorkExecutionBindingId,

@@ -21,8 +21,9 @@ use super::{
     },
     dsl::{
         dsl_approval_lifecycle_machine, dsl_auth_machine, dsl_detached_job_machine,
-        dsl_forked_participant_lifecycle_machine, dsl_host_store_writer_fence_machine,
-        dsl_meerkat_machine, dsl_mob_hosted_set_lifecycle_machine, dsl_mob_machine,
+        dsl_file_upload_lifecycle_machine, dsl_forked_participant_lifecycle_machine,
+        dsl_host_store_writer_fence_machine, dsl_meerkat_machine,
+        dsl_mob_hosted_set_lifecycle_machine, dsl_mob_machine,
         dsl_mob_store_restore_lifecycle_machine, dsl_occurrence_lifecycle_machine,
         dsl_runtime_delivery_machine, dsl_schedule_lifecycle_machine, dsl_session_document_machine,
         dsl_session_turn_admission_machine, dsl_temporary_council_lifecycle_machine,
@@ -333,6 +334,17 @@ pub struct CompositionCoverageManifest {
     pub invariant_coverage: Vec<SemanticCoverageEntry>,
 }
 
+// Paths exercised in only_a_transition_into_calling_grants_a_check_for_its_run.
+// A new path must earn its coverage before the manifest can claim it.
+const TURN_COMPACTION_TRANSITIONS: &[&str] = &[
+    "PrimitiveAppliedConversation",
+    "ToolCallsResolvedToCalling",
+    "BoundaryContinueToCalling",
+    "ExtractionStart",
+    "ExtractionValidationFailedRetry",
+    "RetryRequested",
+];
+
 pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
     vec![
         machine_manifest_from_schema(
@@ -455,6 +467,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "StopRuntimeExecutorRetired",
                             "DestroyInitializing",
                             "Destroy",
+                            "DestroyUnbound",
                             "RecoverInitializing",
                             "RecoverRetired",
                             "RecoverStopped",
@@ -614,6 +627,56 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     ]),
                 ),
                 machine_anchor(
+                    "meerkat_operation_left_at_owner_reload_record",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/ops_lifecycle.rs",
+                    "the record, on the operations registry of a registration its session's reload replaces, of each operation that has not ended there and that the registry of the registration in its place does not hold, taken where the reload's worker publishes that registration (RuntimeOpsLifecycleRegistry::record_operations_left_at_owner_reload)",
+                    CoverageClaims::none().transitions(&[
+                        "RecordOperationLeftAtOwnerReloadIdle",
+                        "RecordOperationLeftAtOwnerReloadAttached",
+                        "RecordOperationLeftAtOwnerReloadRunning",
+                        "RecordOperationLeftAtOwnerReloadRetired",
+                        "RecordOperationLeftAtOwnerReloadStopped",
+                    ]),
+                ),
+                machine_anchor(
+                    "meerkat_turn_compaction_grant",
+                    "MeerkatMachine",
+                    "crates/meerkat-core/src/agent/compaction_check.rs",
+                    "Handoff::issued accepts the check emitted for this run. Handoff::take_for moves it once into the request that supplies the measurements.",
+                    CoverageClaims::none()
+                        .transitions(TURN_COMPACTION_TRANSITIONS)
+                        .effects(&["TurnCheckCompaction"]),
+                ),
+                machine_anchor(
+                    "meerkat_build_release_ingress",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/meerkat_machine/dispatch_ingress.rs",
+                    "SessionMutationGate::build_release_requires_replay applies ClassifyBuildReleaseIngress before admission with or without wake on the registration awaiting release. For fresh work both drivers must prove a prior admission under the input's key.",
+                    CoverageClaims::none()
+                        .transitions(&["ClassifyBuildReleaseIngressIdle"])
+                        .effects(&["BuildReleaseIngressClassified"]),
+                ),
+                machine_anchor(
+                    "meerkat_turn_boundary_cancellation",
+                    "MeerkatMachine",
+                    "crates/meerkat-core/src/agent/state.rs",
+                    "observe_cancel_after_boundary_request delivers queued commands. complete_terminal_boundary takes the hook plan from the machine and consumes BoundaryComplete's final effects before publishing success.",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ObserveBoundaryCancellation",
+                            "ObserveBoundaryCancellationInertInitializing",
+                            "ObserveBoundaryCancellationInertIdle",
+                            "ObserveBoundaryCancellationInertAttached",
+                            "ObserveBoundaryCancellationInertRetired",
+                            "ObserveBoundaryCancellationInertStopped",
+                            "ObserveBoundaryCancellationInertDestroyed",
+                            "PlanBoundaryCompletion",
+                            "EnterExtractionCancelled",
+                        ])
+                        .effects(&["TurnBoundaryCompletionPlanned", "TurnExtractionEntered"]),
+                ),
+                machine_anchor(
                     "meerkat_recovered_operation_a_job_record_tells",
                     "MeerkatMachine",
                     "crates/meerkat-runtime/src/ops_lifecycle.rs",
@@ -633,6 +696,19 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "ResolveLiveContextAppendAmbiguousRevokedRunning",
                     ]),
                 ),
+                machine_anchor(
+                    "meerkat_live_turn_start_over_a_held_turn",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs",
+                    "the start of a user turn on a Live channel that still records an earlier turn as open: observe_live_provider_turn_started fires ObserveLiveProviderTurnStarted through the generated authority, the machine abandons the held turn's interaction and records the new turn in one transition, and the authority the call returns reads that transition's LiveHeldProviderTurnAbandoned effect",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ObserveLiveProviderTurnStartedOverHeldTurnIdle",
+                            "ObserveLiveProviderTurnStartedOverHeldTurnAttached",
+                            "ObserveLiveProviderTurnStartedOverHeldTurnRunning",
+                        ])
+                        .effects(&["LiveHeldProviderTurnAbandoned"]),
+                ),
             ],
             &[
                 scenario(
@@ -643,7 +719,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                 scenario(
                     "retire-reset-destroy",
                     "runtime retires, resets, stops, and destroys without reopening superseded work",
-                    CoverageClaims::none().transitions(&["Reset", "Destroy"]),
+                    CoverageClaims::none().transitions(&["Reset", "Destroy", "DestroyUnbound"]),
                 ),
                 scenario(
                     "staged_visibility_apply",
@@ -670,6 +746,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "PrepareBindingsRetired",
                             "DestroyInitializing",
                             "Destroy",
+                            "DestroyUnbound",
                             "RecoverInitializing",
                             "RecoverRetired",
                             "AttachSessionIngressRetired",
@@ -746,11 +823,18 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     CoverageClaims::none().transitions(&["Reset"]),
                 ),
                 scenario(
-                    "recycle_and_compaction",
-                    "recycle from idle or retired, initiate recycle, check compaction, and re-enter ready runtime ownership without preserving stale completed records",
+                    "compaction_at_model_request",
+                    "enter a model call from the primitive, recovery, tool resolution, boundary continuation, extraction or extraction retry. Each issues one check for its run. A cancelled boundary issues none.",
+                    CoverageClaims::none()
+                        .transitions(TURN_COMPACTION_TRANSITIONS)
+                        .effects(&["TurnCheckCompaction"]),
+                ),
+                scenario(
+                    "retire_and_recycle",
+                    "retire a runtime, finish any bound run and recycle from idle, attached or retired without preserving stale completed records",
                     CoverageClaims::none()
                         .transitions(&["RunCompleted"])
-                        .effects(&["RuntimeRetired", "InitiateRecycle", "CheckCompaction"]),
+                        .effects(&["RuntimeRetired", "InitiateRecycle"]),
                 ),
                 scenario(
                     "model_routing_and_image_operation",
@@ -792,8 +876,6 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     "MobMachine actor authority and command execution for wire, unwire, spawn, ensure member, reconcile, observe runtime, submit work, retire, recover durable incarnations, complete, mark completed, stop/stopped, resume, force cancel, subscribe events, shutdown, classify exact autonomous shutdown interruption versus terminal retirement anchors and kept durable runs, destroy, terminalized member, record operator action provenance, flow, run, create frame seed, create loop seed, project frame phase, project loop state, orchestrator, coordinator, cleanup, append failure ledger, escalate supervisor, peer, progress, notices, kickoff pending/replay and resolve started/callback pending/failed/clear, wiring graph, and session binding",
                     CoverageClaims::none()
                         .transitions(&[
-                            "ReconcileStopped",
-                            "ReconcileCompleted",
                             "KickoffMarkPending",
                             "KickoffMarkPendingReplayRunning",
                             "KickoffMarkPendingReplayStopped",
@@ -1252,6 +1334,19 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         ]),
                 ),
                 machine_anchor(
+                    "mob_build_delivery_authority",
+                    "MobMachine",
+                    "crates/meerkat-mob/src/runtime/actor/member_wake.rs",
+                    "MobMachine fences new deliveries to the exact live registration that owes release after a build edit",
+                    CoverageClaims::none().transitions(&[
+                        "ClassifyMemberBuildDeliveryPending",
+                        "ClassifyMemberBuildDeliveryClear",
+                        "ClassifyMemberBuildDeliveryInactiveStopped",
+                        "ClassifyMemberBuildDeliveryInactiveCompleted",
+                        "ClassifyMemberBuildDeliveryInactiveDestroyed",
+                    ]),
+                ),
+                machine_anchor(
                     "mob_scoped_release_authority",
                     "MobMachine",
                     "crates/meerkat-mob/src/runtime/actor/member_wake.rs",
@@ -1391,6 +1486,14 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ResolveMemberCustodyRestoredUnrecordedDestroyed",
                         ])
                         .invariants(&["custody_unrestored_members_are_seated"]),
+                ),
+                scenario(
+                    "placed-spawn-member-work-orders",
+                    "a placed spawn that requires member work orders is refused on a host that did not declare them, after the refusals of the capabilities before it and before the checks that follow it, and admitted on a host that declared them; the admitted spawn records the member, a placed spawn that requires nothing forgets it, and a host cannot drop its declaration while such a member is placed there (meerkat-machine-kernels test target mob_host_member_work_orders)",
+                    CoverageClaims::none()
+                        .transitions(&["BeginSpawnExecDeniedMissingCapabilityMemberWorkOrders"])
+                        .effects(&["SpawnMemberWorkOrdersNotDeclared"])
+                        .invariants(&["placed_members_with_work_orders_are_placed"]),
                 ),
                 scenario(
                     "wiring-and-session-binding",
@@ -1802,7 +1905,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     "auth_lease_handle",
                     "AuthMachine",
                     "crates/meerkat-runtime/src/handles/auth_lease.rs",
-                    "per-binding AuthMachine registry; AuthLeaseHandle trait impl drives acquire, observe credential freshness, expiring, expired, refresh, reauth, publication refusal, release, source-credential publication, stored-publication adoption (the verdict and the restore of a refused lease it asks for), lifecycle event, and wake loop DSL transitions through it",
+                    "per-binding AuthMachine registry; AuthLeaseHandle trait impl drives acquire, observe credential freshness, expiring, expired, refresh, reauth, publication refusal, release, source-credential publication, stored-publication adoption (the verdict and the restore of a refused lease it asks for), fallback-resume admission, lifecycle event, and wake loop DSL transitions through it",
                     CoverageClaims::none()
                         .transitions(&[
                             "Acquire",
@@ -1840,11 +1943,22 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ResolveStoredPublicationAdoptionKeepExpired",
                             "ResolveStoredPublicationAdoptionKeepRefreshing",
                             "ResolveStoredPublicationAdoptionKeepReleased",
+                            "ResolveFallbackResumeAdmissionAdmitValid",
+                            "ResolveFallbackResumeAdmissionAdmitExpiring",
+                            "ResolveFallbackResumeAdmissionAdmitExpired",
+                            "ResolveFallbackResumeAdmissionAdmitRefreshing",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialValid",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialExpiring",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialExpired",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing",
+                            "ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired",
+                            "ResolveFallbackResumeAdmissionHoldAbsentReleased",
                         ])
                         .effects(&[
                             "WakeRefreshLoop",
                             "SourceCredentialPublicationResolved",
                             "StoredPublicationAdoptionResolved",
+                            "FallbackResumeAdmissionResolved",
                         ]),
                 ),
                 machine_anchor(
@@ -2000,6 +2114,24 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "RestoreAuthoritySnapshotReauthRequired",
                         ])
                         .effects(&["StoredPublicationAdoptionResolved"]),
+                ),
+                scenario(
+                    "fallback_resume_admission",
+                    "a session that already runs on its model fallback target asks before each request whether the target's credential lets the request go on: a lease that holds a credential and requires no new sign-in is admitted while it is valid, expiring, expired or refreshing, so the request's own credential resolution uses or refreshes it; a lease that requires a new sign-in is held under that name; a lease that holds no credential and a released lease are held as absent; the verdict changes nothing",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ResolveFallbackResumeAdmissionAdmitValid",
+                            "ResolveFallbackResumeAdmissionAdmitExpiring",
+                            "ResolveFallbackResumeAdmissionAdmitExpired",
+                            "ResolveFallbackResumeAdmissionAdmitRefreshing",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialValid",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialExpiring",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialExpired",
+                            "ResolveFallbackResumeAdmissionHoldNoCredentialRefreshing",
+                            "ResolveFallbackResumeAdmissionHoldNewSignInReauthRequired",
+                            "ResolveFallbackResumeAdmissionHoldAbsentReleased",
+                        ])
+                        .effects(&["FallbackResumeAdmissionResolved"]),
                 ),
             ],
         ),
@@ -3382,7 +3514,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                 ),
                 scenario(
                     "session_product_guidance_region",
-                    "RecoverSessionGuidance recovers, per guidance, the version and digest of the text a session's status speaks of and that status, and refuses a torn projection (maps naming different guidance, a version of zero, an empty digest); ObserveGuidanceAtBuild decides from what a build observed where the session stands: given at birth when the build creates the session with the text in its first prompt, owed at the session's first fresh run start on every road when the build creates it without the text in its first prompt, kept when the session was given the text at this digest, deferred to the next fresh run start on an open road, unavailable with the road's reason on a governed runtime or without a skill engine for a session that existed before, and not applicable when the build's tools include no tool the guidance is for; CloseGuidanceAtRunStart, asked before a run's input is resolved, closes a text that is due to a session which existed before when the road of the run's build is not open, as a build on that road does; GiveGuidanceAtRunStart gives a text only at a fresh run start whose input carries it and on whose road it is due (the first run of a session created under the guidance on every road, any other on an open road), records an unresolved text as unavailable, and gives nothing on a resumed run; FoldGuidance returns a text given at a run start to deferred; CarryGuidanceAtFork decides a fork's copied record from whether the fork's rows hold what gave the text: held, it stands as given and is not given again, and dropped by the fork's selection, it is owed once at the fork's first fresh run start; ReplaceGuidancePrompt returns a text given at birth to deferred when a host replaces the prompt the session was born with, and changes nothing for a text given at a run start or for another prompt. The shell states facts (what a build observed, the kind of run start it is at and the road of its build, whether the text resolved, whether a fork's rows hold what gave the text, which prompt a host replaced), resolves and renders the text, and takes every verdict from the machine",
+                    "RecoverSessionGuidance recovers, per guidance, the version and digest of the text a session's status speaks of and that status, and refuses a torn projection (maps naming different guidance, a version of zero, an empty digest); ObserveGuidanceAtBuild decides from what a build observed where the session stands: given at birth when the build creates the session with the text in its first prompt, owed at the session's first fresh run start on every road when the build creates it without the text in its first prompt, kept when the session was given the text at this digest, deferred to the next fresh run start on an open road, unavailable with the road's reason on a governed runtime or without a skill engine for a session that existed before, and not applicable when the build did not match the guidance; CloseGuidanceAtRunStart, asked before a run's input is resolved, closes a text that is due to a session which existed before when the road of the run's build is not open, as a build on that road does; GiveGuidanceAtRunStart gives a text only at a fresh run start whose input carries it and on whose road it is due (the first run of a session created under the guidance on every road, any other on an open road), records an unresolved text as unavailable, and gives nothing on a resumed run; FoldGuidance returns a text given at a run start to deferred; CarryGuidanceAtFork decides a fork's copied record from whether the fork's rows hold what gave the text: held, it stands as given and is not given again, and dropped by the fork's selection, it is owed once at the fork's first fresh run start; ReplaceGuidancePrompt returns a text given at birth to deferred when a host replaces the prompt the session was born with, and changes nothing for a text given at a run start or for another prompt. The shell states facts (what a build observed, the kind of run start it is at and the road of its build, whether the text resolved, whether a fork's rows hold what gave the text, which prompt a host replaced), resolves and renders the text, and takes every verdict from the machine",
                     CoverageClaims::none()
                         .transitions(&[
                             "RecoverSessionGuidance",
@@ -3605,7 +3737,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                 "workgraph_lifecycle",
                 "WorkGraphLifecycleMachine",
                 "crates/meerkat-workgraph/src/machine.rs",
-                "WorkGraphMachine domain-facing lifecycle transition seam over CreateDefaultOrOpen, CreateRequestedBlocked, CreateOpen, CreateBlocked, CreateOpenRejectedUnpairedAdmission, CreateBlockedRejectedUnpairedAdmission, UpdateOpen, UpdateInProgress, UpdateBlocked, ClaimOpen, ClaimExpiredInProgress, ReleaseInProgress, BlockOpen, BlockInProgress, BlockBlocked, RefreshEligibilityOpen, RefreshEligibilityInProgress, RefreshEligibilityBlocked, ClassifyBlockerSatisfiedCompleted, ClassifyBlockerUnsatisfiedAbsent, ClassifyBlockerUnsatisfiedOpen, ClassifyBlockerUnsatisfiedInProgress, ClassifyBlockerUnsatisfiedBlocked, ClassifyBlockerUnsatisfiedCancelled, ClassifyBlockerUnsatisfiedFailed, ClassifyTerminalityAbsent, ClassifyTerminalityOpen, ClassifyTerminalityInProgress, ClassifyTerminalityBlocked, ClassifyTerminalityCompleted, ClassifyTerminalityCancelled, ClassifyTerminalityFailed, ValidateLink, CloseOpenDefaultOrCompleted, CloseInProgressDefaultOrCompleted, CloseBlockedDefaultOrCompleted, CloseOpenRequestedCancelled, CloseInProgressRequestedCancelled, CloseBlockedRequestedCancelled, CloseOpenRequestedFailed, CloseInProgressRequestedFailed, CloseBlockedRequestedFailed, CloseOpenCompleted, CloseInProgressCompleted, CloseBlockedCompleted, CloseOpenCancelled, CloseInProgressCancelled, CloseBlockedCancelled, CloseOpenFailed, CloseInProgressFailed, CloseBlockedFailed, AddEvidenceOpen, AddEvidenceInProgress, AddEvidenceBlocked, AddEvidenceCompleted, AddEvidenceCancelled, AddEvidenceFailed, SetAudienceOpen, SetAudienceInProgress, SetAudienceBlocked, SetAudienceCompleted, SetAudienceCancelled, SetAudienceFailed, ClassifyCreateStatusAdmissionOpen, ClassifyCreateStatusAdmissionBlocked, ClassifyCreateStatusAdmissionDeniedAbsent, ClassifyCreateStatusAdmissionDeniedInProgress, ClassifyCreateStatusAdmissionDeniedCompleted, ClassifyCreateStatusAdmissionDeniedCancelled, ClassifyCreateStatusAdmissionDeniedFailed, ClassifyPublicConfirmationAdmissionSelfAttest, ClassifyPublicConfirmationAdmissionHostConfirmed, ClassifyPublicConfirmationAdmissionPrincipalConfirmed, ClassifyPublicConfirmationAdmissionSupervisor, ClassifyPublicConfirmationAdmissionReviewerQuorum, ClassifyCompletionPolicyMutationAdmissionUnchanged, ClassifyCompletionPolicyMutationAdmissionChanged; effects Created, UnpairedAdmissionIdentityRejected, Updated, Claimed, Released, Blocked, BlockerSatisfied, BlockerUnsatisfied, LifecycleTerminal, LifecycleNonTerminal, LinkValidated, Closed, EvidenceAdded, CreateStatusAdmissionClassified, PublicConfirmationAdmissionClassified, CompletionPolicyMutationAdmissionClassified; invariants absent_has_zero_revision, live_has_positive_revision, terminal_has_terminal_time, claim_only_in_progress, blocked_has_no_claim, terminal_has_no_claim; revision, leases, due eligibility, unresolved blockers, blocker satisfaction, public status defaults, terminality classification, create status admission, public confirmation admission, completion policy mutation admission, and topology legality",
+                "WorkGraphMachine domain-facing lifecycle transition seam over CreateDefaultOrOpen, CreateRequestedBlocked, CreateOpen, CreateBlocked, CreateOpenRejectedUnpairedAdmission, CreateBlockedRejectedUnpairedAdmission, UpdateOpen, UpdateInProgress, UpdateBlocked, ClaimOpen, ClaimExpiredInProgress, ReleaseInProgress, BlockOpen, BlockInProgress, BlockBlocked, UnblockBlocked, RefreshEligibilityOpen, RefreshEligibilityInProgress, RefreshEligibilityBlocked, ClassifyBlockerSatisfiedCompleted, ClassifyBlockerUnsatisfiedAbsent, ClassifyBlockerUnsatisfiedOpen, ClassifyBlockerUnsatisfiedInProgress, ClassifyBlockerUnsatisfiedBlocked, ClassifyBlockerUnsatisfiedCancelled, ClassifyBlockerUnsatisfiedFailed, ClassifyTerminalityAbsent, ClassifyTerminalityOpen, ClassifyTerminalityInProgress, ClassifyTerminalityBlocked, ClassifyTerminalityCompleted, ClassifyTerminalityCancelled, ClassifyTerminalityFailed, ValidateLink, CloseOpenDefaultOrCompleted, CloseInProgressDefaultOrCompleted, CloseBlockedDefaultOrCompleted, CloseOpenRequestedCancelled, CloseInProgressRequestedCancelled, CloseBlockedRequestedCancelled, CloseOpenRequestedFailed, CloseInProgressRequestedFailed, CloseBlockedRequestedFailed, CloseOpenCompleted, CloseInProgressCompleted, CloseBlockedCompleted, CloseOpenCancelled, CloseInProgressCancelled, CloseBlockedCancelled, CloseOpenFailed, CloseInProgressFailed, CloseBlockedFailed, AddEvidenceOpen, AddEvidenceInProgress, AddEvidenceBlocked, AddEvidenceCompleted, AddEvidenceCancelled, AddEvidenceFailed, SetAudienceOpen, SetAudienceInProgress, SetAudienceBlocked, SetAudienceCompleted, SetAudienceCancelled, SetAudienceFailed, ClassifyCreateStatusAdmissionOpen, ClassifyCreateStatusAdmissionBlocked, ClassifyCreateStatusAdmissionDeniedAbsent, ClassifyCreateStatusAdmissionDeniedInProgress, ClassifyCreateStatusAdmissionDeniedCompleted, ClassifyCreateStatusAdmissionDeniedCancelled, ClassifyCreateStatusAdmissionDeniedFailed, ClassifyPublicConfirmationAdmissionSelfAttest, ClassifyPublicConfirmationAdmissionHostConfirmed, ClassifyPublicConfirmationAdmissionPrincipalConfirmed, ClassifyPublicConfirmationAdmissionSupervisor, ClassifyPublicConfirmationAdmissionReviewerQuorum, ClassifyCompletionPolicyMutationAdmissionUnchanged, ClassifyCompletionPolicyMutationAdmissionChanged; effects Created, UnpairedAdmissionIdentityRejected, Updated, Claimed, Released, Blocked, Unblocked, BlockerSatisfied, BlockerUnsatisfied, LifecycleTerminal, LifecycleNonTerminal, LinkValidated, Closed, EvidenceAdded, CreateStatusAdmissionClassified, PublicConfirmationAdmissionClassified, CompletionPolicyMutationAdmissionClassified; invariants absent_has_zero_revision, live_has_positive_revision, terminal_has_terminal_time, claim_only_in_progress, blocked_has_no_claim, terminal_has_no_claim; revision, leases, due eligibility, unresolved blockers, blocker satisfaction, public status defaults, terminality classification, create status admission, public confirmation admission, completion policy mutation admission, and topology legality",
                 CoverageClaims::none()
                     .transitions(&[
                         "CreateOpen",
@@ -3621,6 +3753,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "BlockOpen",
                         "BlockInProgress",
                         "BlockBlocked",
+                        "UnblockBlocked",
                         "RefreshEligibilityOpen",
                         "RefreshEligibilityInProgress",
                         "RefreshEligibilityBlocked",
@@ -3850,6 +3983,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "Claimed",
                         "Released",
                         "Blocked",
+                        "Unblocked",
                         "LinkValidated",
                         "Closed",
                         "EvidenceAdded",
@@ -3919,12 +4053,13 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                 ),
                 scenario(
                     "workgraph_block_close_evidence",
-                    "BlockOpen, BlockInProgress, BlockBlocked, Blocked, CloseOpenDefaultOrCompleted, CloseInProgressDefaultOrCompleted, CloseBlockedDefaultOrCompleted, CloseOpenRequestedCancelled, CloseInProgressRequestedCancelled, CloseBlockedRequestedCancelled, CloseOpenRequestedFailed, CloseInProgressRequestedFailed, CloseBlockedRequestedFailed, CloseOpenCompleted, CloseInProgressCompleted, CloseBlockedCompleted, CloseOpenCancelled, CloseInProgressCancelled, CloseBlockedCancelled, CloseOpenFailed, CloseInProgressFailed, CloseBlockedFailed, Closed, AddEvidenceOpen, AddEvidenceInProgress, AddEvidenceBlocked, AddEvidenceCompleted, AddEvidenceCancelled, AddEvidenceFailed, EvidenceAdded, public close status defaulting, public confirmation admission admits only a self-attested completion policy and denies every other policy as requiring trusted host, absent_has_zero_revision, live_has_positive_revision, and terminal_has_terminal_time",
+                    "BlockOpen, BlockInProgress, BlockBlocked, Blocked, UnblockBlocked, Unblocked, CloseOpenDefaultOrCompleted, CloseInProgressDefaultOrCompleted, CloseBlockedDefaultOrCompleted, CloseOpenRequestedCancelled, CloseInProgressRequestedCancelled, CloseBlockedRequestedCancelled, CloseOpenRequestedFailed, CloseInProgressRequestedFailed, CloseBlockedRequestedFailed, CloseOpenCompleted, CloseInProgressCompleted, CloseBlockedCompleted, CloseOpenCancelled, CloseInProgressCancelled, CloseBlockedCancelled, CloseOpenFailed, CloseInProgressFailed, CloseBlockedFailed, Closed, AddEvidenceOpen, AddEvidenceInProgress, AddEvidenceBlocked, AddEvidenceCompleted, AddEvidenceCancelled, AddEvidenceFailed, EvidenceAdded, public close status defaulting, public confirmation admission admits only a self-attested completion policy and denies every other policy as requiring trusted host, absent_has_zero_revision, live_has_positive_revision, and terminal_has_terminal_time",
                     CoverageClaims::none()
                         .transitions(&[
                             "BlockOpen",
                             "BlockInProgress",
                             "BlockBlocked",
+                            "UnblockBlocked",
                             "CloseOpenCompleted",
                             "CloseInProgressCompleted",
                             "CloseBlockedCompleted",
@@ -3941,7 +4076,7 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "AddEvidenceCancelled",
                             "AddEvidenceFailed",
                         ])
-                        .effects(&["Blocked", "Closed", "EvidenceAdded"])
+                        .effects(&["Blocked", "Unblocked", "Closed", "EvidenceAdded"])
                         .invariants(&[
                             "absent_has_zero_revision",
                             "live_has_positive_revision",
@@ -3962,6 +4097,52 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ClassifyTerminalityTerminalFailed",
                         ])
                         .effects(&["Blocked", "LinkValidated"]),
+                ),
+            ],
+        ),
+        machine_manifest_from_schema(
+            &dsl_file_upload_lifecycle_machine(),
+            &[machine_anchor(
+                "file_upload_lifecycle",
+                "FileUploadLifecycleMachine",
+                "crates/meerkat-files/src/lifecycle.rs",
+                "FileUploadLifecycleMachine owns one upload's phase. advance restores its persisted snapshot and applies exactly one typed storage event.",
+                CoverageClaims::none()
+                    .transitions(&[
+                        "BeginUpload", "ReplayReservationStaging", "ReplayReservationVerifying",
+                        "ReplayReservationCommitted", "ReplayReservationCancelled",
+                        "ReplayReservationExpired", "ReplayReservationDeleted",
+                        "AppendChunk", "RestartUpload", "BeginVerification", "ResumeVerification",
+                        "PublishRevision", "ReplayReceipt", "CancelStaging", "CancelVerifying",
+                        "ReplayCancellation", "RejectVerification", "ExpireStaging", "ExpireVerifying",
+                        "ExpireCommitted", "DeleteRevision",
+                    ])
+                    .effects(&["Applied", "Replayed"]),
+            )],
+            &[
+                scenario(
+                    "file_upload_publication",
+                    "A reserved upload accepts chunks and restart until verification freezes the bytes. A matching retry resumes verification or replays the committed revision.",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "BeginUpload", "AppendChunk", "RestartUpload", "BeginVerification",
+                            "ResumeVerification", "PublishRevision", "ReplayReceipt",
+                        ])
+                        .effects(&["Applied", "Replayed"]),
+                ),
+                scenario(
+                    "file_upload_cleanup",
+                    "Cancellation, failed verification, expiry and deletion close access. Replaying a reservation keeps the original identity in every recorded phase.",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ReplayReservationStaging", "ReplayReservationVerifying",
+                            "ReplayReservationCommitted", "ReplayReservationCancelled",
+                            "ReplayReservationExpired", "ReplayReservationDeleted",
+                            "CancelStaging", "CancelVerifying", "ReplayCancellation",
+                            "RejectVerification", "ExpireStaging", "ExpireVerifying",
+                            "ExpireCommitted", "DeleteRevision",
+                        ])
+                        .effects(&["Applied", "Replayed"]),
                 ),
             ],
         ),
@@ -4058,6 +4239,11 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "InitializeWeighingUnresolved",
                             "InitializeWeighingOwed",
                             "InitializeWeighingUnresolvedOverOwedWork",
+                            "ReconsiderReleasedDependency",
+                            "RestoreReleasedDependencyActive",
+                            "RestoreReleasedDependencyPaused",
+                            "RestoreReleasedDependencySuperseded",
+                            "RestoreReleasedDependencyStopped",
                             "MarkUnweighedClaimed",
                             "MarkUnweighedUnclaimed",
                             "BindClaimActive",
@@ -4235,6 +4421,11 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "InitializeWeighingUnresolved",
                             "InitializeWeighingOwed",
                             "InitializeWeighingUnresolvedOverOwedWork",
+                            "ReconsiderReleasedDependency",
+                            "RestoreReleasedDependencyActive",
+                            "RestoreReleasedDependencyPaused",
+                            "RestoreReleasedDependencySuperseded",
+                            "RestoreReleasedDependencyStopped",
                             "MarkUnweighedClaimed",
                             "MarkUnweighedUnclaimed",
                             "BindClaimActive",
@@ -5065,6 +5256,18 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "ScopePoisonedQuarantinedWaitingOut",
                         "ScopePoisonedUnopened",
                         "ScopePoisonedLost",
+                        "RecoverScope",
+                        "RecoverScopeTokenNotAbove",
+                        "RecoverScopeNeverLifted",
+                        "RecoverScopeQuarantined",
+                        "RecoverScopeNotPoisoned",
+                        "RecoverScopeNotLiveStopped",
+                        "RecoverScopeNotLiveAcquiring",
+                        "RecoverScopeNotLiveProving",
+                        "RecoverScopeNotLiveResuming",
+                        "RecoverScopeNotLiveWaitingOut",
+                        "RecoverScopeUnopened",
+                        "RecoverScopeLost",
                     ])
                     .effects(&[
                         "WriterOpened",
@@ -5080,6 +5283,8 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "RequestRefused",
                         "ScopeQuarantineRecorded",
                         "ScopePoisonRecorded",
+                        "ScopeRecovered",
+                        "ScopeRecoveryRefused",
                     ])
                     .invariants(&[
                         "unopened_holds_nothing",
@@ -5092,6 +5297,8 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "waited_holder_needs_a_timed_out_acquire",
                         "no_scope_is_quarantined_and_poisoned",
                         "quarantine_records_are_whole",
+                        "poison_tokens_follow_the_poisons",
+                        "no_poison_token_is_above_the_token",
                     ]),
             )],
             &[
@@ -5277,6 +5484,31 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "no_scope_is_quarantined_and_poisoned",
                             "quarantine_records_are_whole",
                             "unopened_holds_nothing",
+                        ]),
+                ),
+                scenario(
+                    "writer_fence_scope_recovery",
+                    "host_store_writer_fence_machine.rs::a_scope_poison_records_the_token_it_was_poisoned_under, a_scope_poison_records_the_token_the_writer_holds_while_it_reacquires, a_poisoned_scope_is_recovered_only_under_a_token_above_its_poisons, a_recovery_waits_for_a_live_writer, a_recovery_lifts_only_the_causes_a_reload_lifts, a_recovered_scope_is_poisoned_and_recovered_again, a_recovery_changes_its_own_scope_alone, a_quarantined_scope_is_not_recovered and a_recovery_is_refused_unopened_or_lost record the writer's token with a poison, recover a poisoned scope only while the writer is live under a token above that one and only from a cause a reload lifts, remove the poison with its token and advance that scope's generation by one, and refuse every other request for a typed reason, changing nothing",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "RecoverScope",
+                            "RecoverScopeTokenNotAbove",
+                            "RecoverScopeNeverLifted",
+                            "RecoverScopeQuarantined",
+                            "RecoverScopeNotPoisoned",
+                            "RecoverScopeNotLiveStopped",
+                            "RecoverScopeNotLiveAcquiring",
+                            "RecoverScopeNotLiveProving",
+                            "RecoverScopeNotLiveResuming",
+                            "RecoverScopeNotLiveWaitingOut",
+                            "RecoverScopeUnopened",
+                            "RecoverScopeLost",
+                        ])
+                        .effects(&["ScopeRecovered", "ScopeRecoveryRefused"])
+                        .invariants(&[
+                            "poison_tokens_follow_the_poisons",
+                            "no_poison_token_is_above_the_token",
+                            "no_scope_is_quarantined_and_poisoned",
                         ]),
                 ),
                 scenario(
@@ -7957,61 +8189,100 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                 "work_ruling_lifecycle",
                 "WorkRulingLifecycleMachine",
                 "crates/meerkat-workgraph/src/machines/work_ruling_lifecycle.rs",
-                "WorkRulingLifecycleMachine owns one proposal of the responsibility register and the ruling on it: who may propose and answer (every party that takes part), who may rule (the decider the host bound, and nobody else), at which version of the responsibility and in which phase; that a ruling needs the proposal within the decider's bound scope, its exceptions within the affected work, a replaced ruling that is operative and covered, and the host's answer about the decider's grant, asked last and by name; and that a replaced ruling moves to superseded and stays in the register. Every input carries what the shell read as raw facts",
+                "WorkRulingLifecycleMachine owns one proposal of the responsibility register and the ruling on it: who may propose and answer (every party that takes part), who may rule (the decider the host bound, and nobody else), at which version of the responsibility and in which phase; that a ruling needs the proposal within the decider's bound scope, its exceptions within the affected work, a replaced ruling that is operative and covered, and the host's answer about the decider's grant, asked last and by name; and that a replaced ruling moves to superseded and stays in the register. The original decider, still bound and granted at the version named, may revoke, spend an eligible approval or soft-delete a record while preserving every earlier step. Every input carries what the shell read as raw facts",
                 CoverageClaims::none()
                     .transitions(&[
                         "ProposeUnboundAbsent",
                         "ProposeUnboundProposed",
                         "ProposeUnboundRuled",
                         "ProposeUnboundSuperseded",
+                        "ProposeUnboundRevoked",
+                        "ProposeUnboundSpent",
+                        "ProposeUnboundDeleted",
                         "ProposeNoPartAbsent",
                         "ProposeNoPartProposed",
                         "ProposeNoPartRuled",
                         "ProposeNoPartSuperseded",
+                        "ProposeNoPartRevoked",
+                        "ProposeNoPartSpent",
+                        "ProposeNoPartDeleted",
                         "ProposeStaleAbsent",
                         "ProposeStaleProposed",
                         "ProposeStaleRuled",
                         "ProposeStaleSuperseded",
+                        "ProposeStaleRevoked",
+                        "ProposeStaleSpent",
+                        "ProposeStaleDeleted",
                         "ProposeOnExistingProposed",
                         "ProposeOnExistingRuled",
                         "ProposeOnExistingSuperseded",
+                        "ProposeOnExistingRevoked",
+                        "ProposeOnExistingSpent",
+                        "ProposeOnExistingDeleted",
                         "ProposeWorkNotUnder",
                         "Propose",
                         "AnswerUnboundAbsent",
                         "AnswerUnboundProposed",
                         "AnswerUnboundRuled",
                         "AnswerUnboundSuperseded",
+                        "AnswerUnboundRevoked",
+                        "AnswerUnboundSpent",
+                        "AnswerUnboundDeleted",
                         "AnswerNoPartAbsent",
                         "AnswerNoPartProposed",
                         "AnswerNoPartRuled",
                         "AnswerNoPartSuperseded",
+                        "AnswerNoPartRevoked",
+                        "AnswerNoPartSpent",
+                        "AnswerNoPartDeleted",
                         "AnswerStaleAbsent",
                         "AnswerStaleProposed",
                         "AnswerStaleRuled",
                         "AnswerStaleSuperseded",
+                        "AnswerStaleRevoked",
+                        "AnswerStaleSpent",
+                        "AnswerStaleDeleted",
                         "AnswerNoProposal",
                         "AnswerNotOpenRuled",
                         "AnswerNotOpenSuperseded",
+                        "AnswerNotOpenRevoked",
+                        "AnswerNotOpenSpent",
+                        "AnswerNotOpenDeleted",
                         "Answer",
                         "RuleUnboundAbsent",
                         "RuleUnboundProposed",
                         "RuleUnboundRuled",
                         "RuleUnboundSuperseded",
+                        "RuleUnboundRevoked",
+                        "RuleUnboundSpent",
+                        "RuleUnboundDeleted",
                         "RuleNoPartAbsent",
                         "RuleNoPartProposed",
                         "RuleNoPartRuled",
                         "RuleNoPartSuperseded",
+                        "RuleNoPartRevoked",
+                        "RuleNoPartSpent",
+                        "RuleNoPartDeleted",
                         "RuleNotDeciderAbsent",
                         "RuleNotDeciderProposed",
                         "RuleNotDeciderRuled",
                         "RuleNotDeciderSuperseded",
+                        "RuleNotDeciderRevoked",
+                        "RuleNotDeciderSpent",
+                        "RuleNotDeciderDeleted",
                         "RuleStaleAbsent",
                         "RuleStaleProposed",
                         "RuleStaleRuled",
                         "RuleStaleSuperseded",
+                        "RuleStaleRevoked",
+                        "RuleStaleSpent",
+                        "RuleStaleDeleted",
                         "RuleNoProposal",
                         "RuleNotOpenRuled",
                         "RuleNotOpenSuperseded",
+                        "RuleNotOpenRevoked",
+                        "RuleNotOpenSpent",
+                        "RuleNotOpenDeleted",
                         "RuleOutsideScope",
                         "RuleExceptionOutside",
                         "RuleReplacedNotOperative",
@@ -8025,8 +8296,69 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "SupersedeNotOperativeAbsent",
                         "SupersedeNotOperativeProposed",
                         "SupersedeNotOperativeSuperseded",
+                        "SupersedeNotOperativeRevoked",
+                        "SupersedeNotOperativeSpent",
+                        "SupersedeNotOperativeDeleted",
                         "SupersedeOfAnotherResponsibility",
                         "Supersede",
+                        "WithdrawUnboundAbsent",
+                        "WithdrawUnboundProposed",
+                        "WithdrawUnboundRuled",
+                        "WithdrawUnboundSuperseded",
+                        "WithdrawUnboundRevoked",
+                        "WithdrawUnboundSpent",
+                        "WithdrawUnboundDeleted",
+                        "WithdrawNoPartAbsent",
+                        "WithdrawNoPartProposed",
+                        "WithdrawNoPartRuled",
+                        "WithdrawNoPartSuperseded",
+                        "WithdrawNoPartRevoked",
+                        "WithdrawNoPartSpent",
+                        "WithdrawNoPartDeleted",
+                        "WithdrawNotDeciderAbsent",
+                        "WithdrawNotDeciderProposed",
+                        "WithdrawNotDeciderRuled",
+                        "WithdrawNotDeciderSuperseded",
+                        "WithdrawNotDeciderRevoked",
+                        "WithdrawNotDeciderSpent",
+                        "WithdrawNotDeciderDeleted",
+                        "WithdrawStaleAbsent",
+                        "WithdrawStaleProposed",
+                        "WithdrawStaleRuled",
+                        "WithdrawStaleSuperseded",
+                        "WithdrawStaleRevoked",
+                        "WithdrawStaleSpent",
+                        "WithdrawStaleDeleted",
+                        "WithdrawNotOperativeAbsent",
+                        "WithdrawNotOperativeProposed",
+                        "WithdrawNotOperativeDeleted",
+                        "WithdrawAnotherDecidersRulingRuled",
+                        "WithdrawAnotherDecidersRulingSuperseded",
+                        "WithdrawAnotherDecidersRulingRevoked",
+                        "WithdrawAnotherDecidersRulingSpent",
+                        "WithdrawOutsideScopeRuled",
+                        "WithdrawOutsideScopeSuperseded",
+                        "WithdrawOutsideScopeRevoked",
+                        "WithdrawOutsideScopeSpent",
+                        "WithdrawHistoricalSuperseded",
+                        "WithdrawHistoricalRevoked",
+                        "WithdrawHistoricalSpent",
+                        "SpendUnavailable",
+                        "WithdrawNeedsGrant",
+                        "DeleteNeedsGrantSuperseded",
+                        "DeleteNeedsGrantRevoked",
+                        "DeleteNeedsGrantSpent",
+                        "WithdrawNotGranted",
+                        "DeleteNotGrantedSuperseded",
+                        "DeleteNotGrantedRevoked",
+                        "DeleteNotGrantedSpent",
+                        "WithdrawGrantNotKnown",
+                        "DeleteGrantNotKnownSuperseded",
+                        "DeleteGrantNotKnownRevoked",
+                        "DeleteGrantNotKnownSpent",
+                        "Revoke",
+                        "Spend",
+                        "Delete",
                     ])
                     .effects(&[
                         "RulingMoved",
@@ -8050,34 +8382,58 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ProposeUnboundProposed",
                             "ProposeUnboundRuled",
                             "ProposeUnboundSuperseded",
+                            "ProposeUnboundRevoked",
+                            "ProposeUnboundSpent",
+                            "ProposeUnboundDeleted",
                             "ProposeNoPartAbsent",
                             "ProposeNoPartProposed",
                             "ProposeNoPartRuled",
                             "ProposeNoPartSuperseded",
+                            "ProposeNoPartRevoked",
+                            "ProposeNoPartSpent",
+                            "ProposeNoPartDeleted",
                             "ProposeStaleAbsent",
                             "ProposeStaleProposed",
                             "ProposeStaleRuled",
                             "ProposeStaleSuperseded",
+                            "ProposeStaleRevoked",
+                            "ProposeStaleSpent",
+                            "ProposeStaleDeleted",
                             "ProposeOnExistingProposed",
                             "ProposeOnExistingRuled",
                             "ProposeOnExistingSuperseded",
+                            "ProposeOnExistingRevoked",
+                            "ProposeOnExistingSpent",
+                            "ProposeOnExistingDeleted",
                             "ProposeWorkNotUnder",
                             "Propose",
                             "AnswerUnboundAbsent",
                             "AnswerUnboundProposed",
                             "AnswerUnboundRuled",
                             "AnswerUnboundSuperseded",
+                            "AnswerUnboundRevoked",
+                            "AnswerUnboundSpent",
+                            "AnswerUnboundDeleted",
                             "AnswerNoPartAbsent",
                             "AnswerNoPartProposed",
                             "AnswerNoPartRuled",
                             "AnswerNoPartSuperseded",
+                            "AnswerNoPartRevoked",
+                            "AnswerNoPartSpent",
+                            "AnswerNoPartDeleted",
                             "AnswerStaleAbsent",
                             "AnswerStaleProposed",
                             "AnswerStaleRuled",
                             "AnswerStaleSuperseded",
+                            "AnswerStaleRevoked",
+                            "AnswerStaleSpent",
+                            "AnswerStaleDeleted",
                             "AnswerNoProposal",
                             "AnswerNotOpenRuled",
                             "AnswerNotOpenSuperseded",
+                            "AnswerNotOpenRevoked",
+                            "AnswerNotOpenSpent",
+                            "AnswerNotOpenDeleted",
                             "Answer",
                         ])
                         .effects(&[
@@ -8096,21 +8452,36 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "RuleUnboundProposed",
                             "RuleUnboundRuled",
                             "RuleUnboundSuperseded",
+                            "RuleUnboundRevoked",
+                            "RuleUnboundSpent",
+                            "RuleUnboundDeleted",
                             "RuleNoPartAbsent",
                             "RuleNoPartProposed",
                             "RuleNoPartRuled",
                             "RuleNoPartSuperseded",
+                            "RuleNoPartRevoked",
+                            "RuleNoPartSpent",
+                            "RuleNoPartDeleted",
                             "RuleNotDeciderAbsent",
                             "RuleNotDeciderProposed",
                             "RuleNotDeciderRuled",
                             "RuleNotDeciderSuperseded",
+                            "RuleNotDeciderRevoked",
+                            "RuleNotDeciderSpent",
+                            "RuleNotDeciderDeleted",
                             "RuleStaleAbsent",
                             "RuleStaleProposed",
                             "RuleStaleRuled",
                             "RuleStaleSuperseded",
+                            "RuleStaleRevoked",
+                            "RuleStaleSpent",
+                            "RuleStaleDeleted",
                             "RuleNoProposal",
                             "RuleNotOpenRuled",
                             "RuleNotOpenSuperseded",
+                            "RuleNotOpenRevoked",
+                            "RuleNotOpenSpent",
+                            "RuleNotOpenDeleted",
                             "RuleOutsideScope",
                             "RuleExceptionOutside",
                             "RuleReplacedNotOperative",
@@ -8138,9 +8509,78 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "SupersedeNotOperativeAbsent",
                             "SupersedeNotOperativeProposed",
                             "SupersedeNotOperativeSuperseded",
+                            "SupersedeNotOperativeRevoked",
+                            "SupersedeNotOperativeSpent",
+                            "SupersedeNotOperativeDeleted",
                             "SupersedeOfAnotherResponsibility",
                             "Supersede",
                         ]),
+                ),
+                scenario(
+                    "work_ruling_withdraw",
+                    "work_ruling_lifecycle_machine.rs::every_input_in_every_phase_is_total_and_only_moves_where_intended checks original and current decider, version, scope, eligibility and grant in every phase. Revocation and spend require an operative ruling. Soft deletion retains each earlier outcome and cannot be undone",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "WithdrawUnboundAbsent",
+                            "WithdrawUnboundProposed",
+                            "WithdrawUnboundRuled",
+                            "WithdrawUnboundSuperseded",
+                            "WithdrawUnboundRevoked",
+                            "WithdrawUnboundSpent",
+                            "WithdrawUnboundDeleted",
+                            "WithdrawNoPartAbsent",
+                            "WithdrawNoPartProposed",
+                            "WithdrawNoPartRuled",
+                            "WithdrawNoPartSuperseded",
+                            "WithdrawNoPartRevoked",
+                            "WithdrawNoPartSpent",
+                            "WithdrawNoPartDeleted",
+                            "WithdrawNotDeciderAbsent",
+                            "WithdrawNotDeciderProposed",
+                            "WithdrawNotDeciderRuled",
+                            "WithdrawNotDeciderSuperseded",
+                            "WithdrawNotDeciderRevoked",
+                            "WithdrawNotDeciderSpent",
+                            "WithdrawNotDeciderDeleted",
+                            "WithdrawStaleAbsent",
+                            "WithdrawStaleProposed",
+                            "WithdrawStaleRuled",
+                            "WithdrawStaleSuperseded",
+                            "WithdrawStaleRevoked",
+                            "WithdrawStaleSpent",
+                            "WithdrawStaleDeleted",
+                            "WithdrawNotOperativeAbsent",
+                            "WithdrawNotOperativeProposed",
+                            "WithdrawNotOperativeDeleted",
+                            "WithdrawAnotherDecidersRulingRuled",
+                            "WithdrawAnotherDecidersRulingSuperseded",
+                            "WithdrawAnotherDecidersRulingRevoked",
+                            "WithdrawAnotherDecidersRulingSpent",
+                            "WithdrawOutsideScopeRuled",
+                            "WithdrawOutsideScopeSuperseded",
+                            "WithdrawOutsideScopeRevoked",
+                            "WithdrawOutsideScopeSpent",
+                            "WithdrawHistoricalSuperseded",
+                            "WithdrawHistoricalRevoked",
+                            "WithdrawHistoricalSpent",
+                            "SpendUnavailable",
+                            "WithdrawNeedsGrant",
+                            "DeleteNeedsGrantSuperseded",
+                            "DeleteNeedsGrantRevoked",
+                            "DeleteNeedsGrantSpent",
+                            "WithdrawNotGranted",
+                            "DeleteNotGrantedSuperseded",
+                            "DeleteNotGrantedRevoked",
+                            "DeleteNotGrantedSpent",
+                            "WithdrawGrantNotKnown",
+                            "DeleteGrantNotKnownSuperseded",
+                            "DeleteGrantNotKnownRevoked",
+                            "DeleteGrantNotKnownSpent",
+                            "Revoke",
+                            "Spend",
+                            "Delete",
+                        ])
+                        .effects(&["RulingMoved", "InputRefused", "FactsRequired"]),
                 ),
             ],
         ),
@@ -10820,6 +11260,53 @@ mod tests {
         );
         assert!(unclaimed.anchor_ids.is_empty());
         assert!(unclaimed.scenario_ids.is_empty());
+    }
+
+    #[test]
+    fn compaction_coverage_follows_every_model_call_entry_and_only_those_entries() {
+        use crate::{Expr, Update};
+
+        let machine = dsl_meerkat_machine();
+        let mut issuers = std::collections::BTreeSet::new();
+        for arm in &machine.transitions {
+            let enters_call = arm.updates.iter().any(|update| {
+                matches!(
+                    update,
+                    Update::Assign {
+                        field,
+                        expr: Expr::NamedVariant { enum_name, variant }
+                    } if field.as_str() == "turn_phase"
+                        && enum_name.as_str() == "TurnPhase"
+                        && variant.as_str() == "CallingLlm"
+                )
+            });
+            let mut checks = arm
+                .emit
+                .iter()
+                .filter(|emit| emit.variant.as_str() == "TurnCheckCompaction");
+            let check = checks.next();
+            assert_eq!(check.is_some(), enters_call, "{}", arm.name.as_str());
+            if let Some(check) = check {
+                assert!(
+                    checks.next().is_none(),
+                    "multiple checks on {}",
+                    arm.name.as_str()
+                );
+                assert!(
+                    check.fields.iter().any(|(field, value)| {
+                        field.as_str() == "run_id"
+                            && matches!(value, Expr::Binding(id) if id == "run_id")
+                    }),
+                    "check must name the issuing run on {}",
+                    arm.name.as_str()
+                );
+                issuers.insert(arm.name.as_str());
+            }
+        }
+        assert_eq!(
+            issuers,
+            TURN_COMPACTION_TRANSITIONS.iter().copied().collect()
+        );
     }
 
     #[test]

@@ -22,7 +22,8 @@ npm install @rkat/sdk
 
 1. `MEERKAT_BIN_PATH`, when set.
 2. An explicit `new MeerkatClient(rkatPath)` other than the default `"rkat-rpc"`.
-3. `rkat-rpc` on `PATH`.
+3. `rkat-rpc` on `PATH`. On Unix the search skips directories and files
+   without execute permission.
 4. The release binary of this SDK's own version, downloaded once from the
    project's GitHub release and cached under
    `~/.cache/meerkat/bin/rkat-rpc/v<version>/<target>/`.
@@ -35,22 +36,58 @@ release's manifest, with each archive's build attestation verified, and never
 fetched at download time. The
 download uses HTTPS only, redirects included, and refuses an archive over
 256 MiB (`BINARY_DOWNLOAD_TOO_LARGE`). The archive
-is checked before anything is written or extracted, the binary before it is
+is checked before it is opened, the binary before it is
 installed, and the cached binary again each time it is reused (a few tenths of
 a second). On a mismatch the SDK throws `BinaryIntegrityError` (code
 `BINARY_INTEGRITY_MISMATCH`), deletes what failed, runs nothing and does not
 fall back to another binary.
 
+The download is written to a staging file beside the cache entry as it
+arrives and is never held whole in memory. The staging directory is removed
+whether the install succeeds or not; if it cannot be removed, the SDK emits a
+process warning that names it (code `MEERKAT_STAGING_NOT_REMOVED`) and the
+outcome stands: a verified binary stays installed, and a refusal stays the
+refusal it was. The SDK reads the archive itself: no `tar` or PowerShell on
+the host is involved. The archive must hold the one `rkat-rpc` binary at its
+root and nothing else. A second or nested member, a link, an extension header
+or a damaged stream is refused with `BINARY_DOWNLOAD_EXTRACT_FAILED`, and
+nothing is installed. A binary that cannot be written to its file (a full
+disk) is reported under the same code, and a
+download that cannot be written under `BINARY_DOWNLOAD_FAILED`, each with the
+file and the cause; neither is blamed on the archive or the connection. Every
+archive of a release is read back this way in the job that builds it, before
+it is published.
+
+The Linux `rkat-rpc` binaries need glibc 2.31 or newer and load
+`libstdc++.so.6` and `libgcc_s.so.1`: read from the dynamic sections of the
+two that 0.9.22 published (x86_64 and aarch64, which name glibc symbols up to
+2.30), not a tested floor, and the SDK looks at the C library only. On a musl host such as
+Alpine, or with an older glibc, the SDK does not download the binary: it throws
+`MeerkatError` with code `UNSUPPORTED_PLATFORM` and says what to do. Build
+`rkat-rpc` of the SDK's own version on that host
+(`cargo install meerkat-rpc --version <version>`; the error states the command
+with the version) or use an image with glibc 2.31 or newer, then put the
+binary on `PATH`, pass its path to `new MeerkatClient(path)` or set
+`MEERKAT_BIN_PATH`.
+
 A source or git install of the SDK pins no digests, so instead of downloading
 it throws `MeerkatError` with code `BINARY_DIGEST_UNAVAILABLE`. Install
 `rkat-rpc` yourself and put it on `PATH`, or pass its path to
-`new MeerkatClient(path)` or set `MEERKAT_BIN_PATH` to a binary you trust. In
-that case, and when the download fails, an `rkat` binary on `PATH` is still
-used through its `rpc` subcommand.
+`new MeerkatClient(path)` or set `MEERKAT_BIN_PATH` to a binary you trust.
+
+If installation fails, `connect()` rejects with the installation error. The SDK
+never selects `rkat` automatically. The current CLI treats `rpc` as a prompt.
+Only select a legacy `rkat` explicitly if it supports the `rpc` subcommand.
 
 ## tsconfig Requirements
 
-The SDK is published as ESM (`"type": "module"` in package.json). Your project's `tsconfig.json` must use Node16 module resolution:
+The SDK ships as an ES module. The quick start uses top-level `await`:
+save it as `quick.mts`, or use `quick.ts` with `"type": "module"` in your
+project's `package.json`. With the Node16 settings below, a plain `.ts`
+file in a CommonJS package cannot use top-level `await`.
+
+For a new project, install the compiler and Node types with
+`npm install -D typescript@5 @types/node`. Use this `tsconfig.json`:
 
 ```json
 {
@@ -125,6 +162,43 @@ async close(): Promise<void>
 ```
 
 Kills the `rkat-rpc` subprocess and cleans up resources.
+
+### MeerkatClient.forWorkRegister(request)
+
+To use the responsibility register, supply a JSON-RPC request function for
+a connection that your host has authenticated. The host binds the participant
+and checks each call. Stock `rkat-rpc` over stdio refuses register writes with
+`actor_required`. Calling `connect()` cannot grant that authority.
+
+The factory returns a `WorkRegisterClient` with only the three register
+methods. It starts no child process. Your transport owns the connection and
+its lifetime. Return the unwrapped JSON-RPC result. For an RPC error, throw
+`new MeerkatError(String(error.code), error.message, error.data)` so
+`workRegisterRefusal(error)` can read the typed refusal.
+
+```typescript
+import { MeerkatClient, type WorkRegisterTransport } from "@rkat/sdk";
+
+async function propose(request: WorkRegisterTransport, workId: string, inputKey: string) {
+  const register = MeerkatClient.forWorkRegister(request);
+  const { responsibility } = await register.readWorkGraphRegister({ workId });
+  return register.submitWorkGraphRegisterInput({
+    input_key: inputKey,
+    input: {
+      step: "propose",
+      responsibility_id: responsibility.id,
+      expected_version: responsibility.version,
+      scope: ["release.cut"],
+      question: "Release on Friday?",
+    },
+  });
+}
+```
+
+Keep the original input and its key together. If the outcome is uncertain,
+retry that exact pair. `committed` and `replayed` carry the same receipt.
+A changed input under the same key returns `conflict`. A stale version calls
+for a fresh read before deciding whether to submit a new input.
 
 ### createSession(prompt, options?)
 
@@ -265,7 +339,7 @@ async callScheduleTool(request: ScheduleToolCallRequest): Promise<Record<string,
 // reads an agent's tool result events finds the receipt there, not the whole
 // schedule or `item`.
 
-// WorkGraph is read-only from the SDK; agents mutate it through WorkGraph tools.
+// WorkGraph item and event reads.
 async getWorkGraphItem(itemId: string, options?: WorkGraphItemLookupOptions): Promise<WorkItem>
 async listWorkGraphItems(filter?: WorkItemFilter): Promise<WorkItemsResult>
 async listReadyWorkGraphItems(filter?: ReadyWorkFilter): Promise<WorkItemsResult>
@@ -277,10 +351,15 @@ async listWorkGraphAttention(params?: AttentionListRequest): Promise<AttentionLi
 // WorkGraph service; a plain rkat-rpc binds none and refuses actor_required.
 async getWorkGraphOrder(orderId: string): Promise<WorkOrderRead>
 async listWorkGraphOrders(filter?: WorkOrderFilter): Promise<WorkOrdersResult>
-// The responsibility register: one read, of one responsibility named by its
+// The responsibility register: read history for one responsibility named by its
 // id or its work item, made for the party the host bound; a plain rkat-rpc
 // binds none and refuses actor_required. The register is unstable.
 async readWorkGraphRegister(target: { responsibilityId: string } | { workId: string }): Promise<WorkRegisterReadback>
+async submitWorkGraphRegisterInput(params: WorkRegisterInputParams): Promise<WorkRegisterOutcome>
+
+// Recheck the exact operator words behind a ruling. This needs a host-bound
+// principal and a source reader. The result grants no permission.
+async citeWorkGraphInstruction(target: WorkRegisterCiteParams): Promise<WorkRegisterCitation>
 
 async readMobEvents(mobId: string, options?: MobEventsOptions): Promise<MobEventsResult>
 async spawnMobMembers(mobId: string, specs: SpawnSpec[]): Promise<MobSpawnManyResultEntry[]>
@@ -321,12 +400,99 @@ audio track or the `meerkat.live` data channel, set the local description,
 wait for ICE gathering to complete, and send `peer.localDescription.sdp`.
 The 0.8.24 `answerLiveWebrtcOffer` helper does not wait for ICE completion and
 sends the original offer SDP, so it is not the canonical browser exchange.
-The 0.8.24 release binary omits the non-default `live-webrtc` Cargo feature,
-so WebRTC requires a custom `rkat-rpc` build, for example:
+WebRTC needs an `rkat-rpc` compiled with the non-default `live-webrtc` Cargo
+feature. The release binaries for Linux and macOS are compiled with it. The
+Windows `rkat-rpc.exe` is not: it serves the WebSocket transport only. (A
+release built on the project's GitHub-hosted fallback backend has the feature
+on no platform, and its release notes say so.) To build a binary with the
+feature from the Meerkat repository:
 
 ```bash
 ./scripts/repo-cargo build -p meerkat-rpc --features live-webrtc
 ```
+
+### Optional camera input on public GPT Live 1.2
+
+Use `answerGptLiveVideoOffer` only when the host has explicitly enabled video
+on `gpt-live-1.2`. The host owns the model choice. The default remains
+`gpt-live-1.1`. The `video_in` flag describes frame uploads through
+`live/send_input`. Camera frames travel directly on the WebRTC peer.
+
+Import the standalone `@rkat/sdk/live-webrtc` module in browser code.
+It runs without Node built-ins or the Node WebSocket client. Use a
+bundler or import map to resolve the package name.
+
+On a fresh browser peer, add the microphone track and set up the call's
+event channel first. Register the session readiness listener **before**
+creating the offer. In this example, `waitUntilReady(channelId, signal)`
+is an application callback that resolves for that channel after the
+session starts and rejects on cancellation or failure. The SDP answer
+alone does not establish readiness. Use a browser bridge that implements
+`LiveWebrtcAnswerClient` by forwarding the request to the owning Node
+client's `liveWebrtcAnswer`. Keep credentials and delegation on the server.
+
+```ts
+import { answerGptLiveVideoOffer } from "@rkat/sdk/live-webrtc";
+
+if (opened.transport.transport !== "webrtc") throw new Error("Expected WebRTC");
+// The call owner aborts this signal on hangup, transport loss or replacement.
+const call = new AbortController();
+const video = await answerGptLiveVideoOffer(
+  bridge, opened.channel_id, opened.transport, peer,
+  {
+    model: "gpt-live-1.2",
+    codecs: RTCRtpSender.getCapabilities("video")?.codecs ?? [],
+    signal: call.signal,
+    waitUntilReady,
+  },
+);
+shareButton.disabled = !video.available;
+shareButton.onclick = async () => {
+  try {
+    await video.startCamera(navigator.mediaDevices);
+  } catch {
+    // Permission denial leaves the microphone running.
+    statusLabel.textContent = "Camera unavailable. Voice is still available.";
+  }
+};
+stopButton.onclick = () => video.stopCamera();
+```
+
+The helper negotiates a send-only H.264 transceiver before creating the
+offer and waits for ICE gathering to finish. It leaves the camera off until
+the user starts sharing. If H.264 is unavailable or the answer declines
+video, `available` is false and the call can continue by voice. Stopping
+and restarting the camera reuses the same sender. An audio-only offer
+requires a new call to add video.
+
+A host that already owns a video source can supply a dedicated live
+`MediaStreamTrack` instead. For example, an authorized robot camera bridge
+could return the video track of its incoming WebRTC stream. The application
+owns device selection and permission. The callback below is application code.
+
+```ts
+shareRobotButton.onclick = async () => {
+  await video.startVideo(signal => acquireAuthorizedVideoTrack(signal));
+};
+```
+
+Listen for abort inside the callback to close the upstream subscription,
+including while the source is opening. If other consumers share a camera,
+hand the controller a dedicated track or clone. It stops that track on
+`stopCamera()`, hangup, or a failed attachment. End one share before starting
+another. A late track from an obsolete request is stopped. Keep media out
+of the control RPC and do not pass a URL or device credentials to the model.
+
+Hosts with their own SDP exchange can use `prepareGptLiveCamera` before
+`createOffer()` and `waitForLiveWebrtcIce` after `setLocalDescription()`.
+The former returns `undefined` without H.264. Keep the share action disabled
+until the same call is active and the controller reports `available`.
+
+Abort the call signal on teardown, including during setup. Once connected,
+`await video.close()` also stops capture and waits for detachment. The call
+owner still closes the channel, microphone and peer. Earlier images can
+remain in the provider's conversation after capture stops. See
+[OpenAI's WebRTC video guide](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live#share-video).
 
 ### Session lifecycle on wrappers
 
@@ -352,10 +518,14 @@ Returns the cached `Capability[]` collected during `connect()`.
 hasCapability(capabilityId: string): boolean
 ```
 
-Returns `true` if the given capability is `"Available"` in the runtime. Known capability IDs:
+For `"mob"`, returns `true` if the server advertised **either** `mob/create`
+or `mob/list` at initialization. This does not authorize a particular call.
+For other IDs, checks for `"Available"` in the cached capability report.
+`requireCapability` uses the same test. Known capability IDs:
 
 | Capability ID | Description |
 |---------------|-------------|
+| `"mob"` | Mob method discovery (see above) |
 | `"sessions"` | Session lifecycle (create/turn/list/read/archive) |
 | `"streaming"` | Real-time event streaming |
 | `"structured_output"` | JSON schema-based structured output extraction |
@@ -618,6 +788,44 @@ console.log(updated.config);
 
 await client.close();
 ```
+
+## Skill Resources Example
+
+A realm's `skills.resources` configuration states which filesystem skills
+serve resources to its sessions (`skill_list_resources`,
+`skill_read_resource`): a skill's own `references/*.md`, and one shared
+Markdown document of a plugin for the skills an entry names. Write it with
+`patchConfig` as a plain object; a skill is named by its key in the wire form
+`{ source_uuid, skill_name }`, as `listSkills()` returns it:
+
+```ts
+const keys = Object.fromEntries(
+  (await client.listSkills()).map((entry) => [entry.key.skill_name, entry.key]),
+);
+await client.patchConfig({
+  skills: {
+    resources: {
+      skills: [keys["release-notes"]],
+      shared_documents: [
+        {
+          plugin_root: "/opt/plugins/team",
+          document: "docs/conventions.md",
+          skills: [keys["release-notes"], keys["changelog"]],
+        },
+      ],
+    },
+  },
+});
+```
+
+Each named skill then lists the document as `shared/docs/conventions.md`
+under its own key; a skill the entry does not name is refused. The
+declaration is in force for the next session, with no restart. The two tools
+are builtin tools, which `rkat-rpc` offers a session unless it is created
+with `enableBuiltins: false`. A declaration that cannot be
+served is refused at the write: `MeerkatError` with code `"-32602"`, whose
+`details` name the refused entry (`key`) and the `reason`. See the
+[TypeScript SDK guide](https://docs.rkat.ai/sdks/typescript/overview#skill-resources).
 
 ## Structured Output Example
 

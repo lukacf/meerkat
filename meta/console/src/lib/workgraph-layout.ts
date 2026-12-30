@@ -36,8 +36,8 @@ export const WORKGRAPH_LARGE_ITEM_COUNT = 300;
 /// Most nodes the Graph draws (the kit's SVG budget); the rest is
 /// reported as "+N more items not drawn", never silently cut.
 export const WORKGRAPH_GRAPH_NODE_CAP = 300;
-/// Rows the Outline renders before "+N more items not shown".
-export const WORKGRAPH_OUTLINE_ROW_CAP = 200;
+/// Maximum rows on each page of the Outline, including its goal headings.
+export const WORKGRAPH_OUTLINE_ROW_CAP = 48;
 /// Edge words stay on every labelled edge up to this many, then on hover.
 export const WORKGRAPH_EDGE_LABEL_LIMIT = 40;
 /// The frame for items that belong to no goal.
@@ -231,9 +231,16 @@ export interface WorkGraphModelItem {
   /// Known items this one blocks.
   dependentIds: string[];
   ready: boolean;
+  /// The runtime says the item waits, and it waits on nothing held here:
+  /// on an item that is not among the items (see `buildWorkGraphModel`).
+  waitsUnseen: boolean;
   critical: boolean;
   bindings: WorkGraphWireBinding[];
 }
+
+/// What a row, a card and the drawer say of an item that waits on an item
+/// the panel does not hold.
+export const WORKGRAPH_WAITS_UNSEEN_TEXT = "Waits on an item that is not shown";
 
 export interface WorkGraphModelFrame {
   id: string;
@@ -287,6 +294,14 @@ export interface WorkGraphModel {
   readySource: "server" | "client";
   /// Input rows that cannot be drawn: no id, or a repeated id.
   invalidCount: number;
+  /// Whether the read included finished rows, even if the history was cut.
+  finishedHeld: boolean;
+  /// A goal's completion ratio needs the entire history, not just the
+  /// finished items on the loaded pages.
+  historyComplete: boolean;
+  /// Whether every unfinished item is among the items. False: more are open
+  /// than the read returned.
+  liveComplete: boolean;
 }
 
 export interface WorkGraphModelInput {
@@ -296,7 +311,21 @@ export interface WorkGraphModelInput {
   /// The snapshot's ready_item_ids; null or absent falls back to the
   /// client rule (older runtimes).
   readyItemIds?: readonly string[] | null;
+  /// Rows fetched separately lack both a readiness verdict and a complete set of links.
+  outsideSnapshotIds?: readonly string[];
   now?: number;
+  /// The snapshot's captured_at: the time the runtime judged the ready ids
+  /// at. What the model says about an item those ids leave out is judged at
+  /// that time; absent or unreadable, at `now`.
+  capturedAt?: string | null;
+  /// False when `items` is the working set alone; absent: they are every
+  /// item that was read, finished ones included.
+  finishedHeld?: boolean;
+  /// Even a mixed page can be missing earlier finished rows and links.
+  truncated?: boolean;
+  /// False when more items are unfinished than the read returned; absent:
+  /// every unfinished item is among `items`.
+  liveComplete?: boolean;
 }
 
 function linkId(kind: string, from: string, to: string): string {
@@ -307,11 +336,6 @@ function textId(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function storedBlockerCount(item: WorkGraphWireItem): number {
-  const count = item.machine_state?.unresolved_blocker_count;
-  return typeof count === "number" && Number.isFinite(count) ? count : 0;
-}
-
 /// A blocker resolves only when it is present and completed: an absent
 /// blocker (unknown or outside the snapshot) and a cancelled or failed one
 /// still block, as the server's own readiness rule says.
@@ -319,7 +343,8 @@ export function workGraphBlockerResolved(blocker: WorkGraphWireItem | undefined)
   return Boolean(blocker) && workGraphItemStatus(blocker) === "completed";
 }
 
-/// Open, nothing unresolved before it, every child completed, and its time
+/// Open or eligible to reclaim, nothing unresolved before it, every child
+/// completed, and its time
 /// window open (due_at, not_before and snoozed_until all past): the
 /// client's copy of the server's readiness, for snapshots without
 /// ready_item_ids.
@@ -329,7 +354,13 @@ function clientReady(
   children: readonly WorkGraphWireItem[],
   now: number,
 ): boolean {
-  if (workGraphItemStatus(item) !== "open" || unresolved > 0) return false;
+  if (unresolved > 0) return false;
+  const status = workGraphItemStatus(item);
+  if (status === "in_progress") {
+    // The lifecycle machine allows a claim again once its lease expires.
+    const expiry = Date.parse(item.claim?.lease_expires_at ?? "");
+    if (!item.claim?.owner?.key?.id || !Number.isFinite(expiry) || expiry > now) return false;
+  } else if (status !== "open") return false;
   if (children.some((child) => workGraphItemStatus(child) !== "completed")) return false;
   for (const value of [item.due_at, item.not_before, item.snoozed_until]) {
     if (!value) continue;
@@ -383,17 +414,20 @@ export function workGraphCriticalPath(
     return status !== "completed" && status !== "cancelled";
   };
   const rankOf = new Map(order.map((id, index) => [id, index]));
-  const next = new Map<string, string[]>();
+  const targets = new Map<string, Set<string>>();
   for (const edge of edges) {
     if (edge.kind !== "blocks") continue;
     const from = textId(edge.from_id);
     const to = textId(edge.to_id);
     if (!from || !to || from === to || !eligible(from) || !eligible(to)) continue;
-    const list = next.get(from) ?? [];
-    if (!list.includes(to)) list.push(to);
-    next.set(from, list);
+    const list = targets.get(from) ?? new Set<string>();
+    list.add(to);
+    targets.set(from, list);
   }
-  for (const list of next.values()) list.sort((a, b) => (rankOf.get(a) ?? 0) - (rankOf.get(b) ?? 0));
+  const next = new Map<string, string[]>();
+  for (const [from, ids] of targets) {
+    next.set(from, [...ids].sort((a, b) => (rankOf.get(a) ?? 0) - (rankOf.get(b) ?? 0)));
+  }
   interface Chain { length: number; priority: number; next: string | null }
   const best = new Map<string, Chain>();
   const onPath = new Set<string>();
@@ -464,6 +498,9 @@ export function workGraphCriticalPath(
 /// Reads one snapshot into the model every WorkGraph view draws from.
 export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel {
   const now = input.now ?? Date.now();
+  // The time of the read, where the snapshot says it.
+  const captured = input.capturedAt ? Date.parse(input.capturedAt) : Number.NaN;
+  const readAt = Number.isFinite(captured) ? captured : now;
   const byId = new Map<string, WorkGraphWireItem>();
   for (const item of input.items) {
     if (typeof item.id === "string" && item.id) byId.set(item.id, item);
@@ -536,22 +573,28 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
   for (const binding of input.attention ?? []) {
     const itemId = binding.work_ref?.item_id;
     if (!itemId) continue;
-    bindingsOf.set(itemId, [...(bindingsOf.get(itemId) ?? []), binding]);
+    const entries = bindingsOf.get(itemId);
+    if (entries) entries.push(binding);
+    else bindingsOf.set(itemId, [binding]);
   }
 
   // Blocks edges, deduplicated, self edges dropped.
-  const blockersOf = new Map<string, string[]>();
+  const blockersOf = new Map<string, Set<string>>();
   const dependentsOf = new Map<string, string[]>();
   for (const edge of input.edges) {
     if (edge.kind !== "blocks") continue;
     const from = textId(edge.from_id);
     const to = textId(edge.to_id);
     if (!from || !to || from === to) continue;
-    const blockers = blockersOf.get(to) ?? [];
-    if (blockers.includes(from)) continue;
-    blockers.push(from);
+    const blockers = blockersOf.get(to) ?? new Set<string>();
+    if (blockers.has(from)) continue;
+    blockers.add(from);
     blockersOf.set(to, blockers);
-    if (byId.has(to)) dependentsOf.set(from, [...(dependentsOf.get(from) ?? []), to]);
+    if (byId.has(to)) {
+      const dependents = dependentsOf.get(from) ?? [];
+      dependents.push(to);
+      dependentsOf.set(from, dependents);
+    }
   }
 
   // Goals and frames.
@@ -563,22 +606,20 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
   };
   const goalIds = order.filter(isGoal);
   const hasFrames = goalIds.length > 0;
-  const frameOf = (id: string): string | null => {
-    if (isGoal(id) || isNestedGoal(id)) return id;
-    for (let ancestor = parentOf.get(id) ?? null; ancestor; ancestor = parentOf.get(ancestor) ?? null) {
-      if (isGoal(ancestor) || isNestedGoal(ancestor)) return ancestor;
-    }
-    return hasFrames ? WORKGRAPH_OTHER_FRAME_ID : null;
-  };
-  const topGoalOf = (id: string): string | null => {
-    let top: string | null = null;
-    for (let current: string | null = id; current; current = parentOf.get(current) ?? null) {
-      if (isGoal(current)) top = current;
-    }
-    return top;
-  };
+  // resolve inserts a parent before its children, even after cutting a
+  // cycle. Inherit each placement once instead of walking two ancestor
+  // chains per item (quadratic on a deeply nested project).
+  const frameOf = new Map<string, string | null>();
+  const topGoalOf = new Map<string, string | null>();
+  for (const [id, parent] of parentOf) {
+    const goal = isGoal(id);
+    topGoalOf.set(id, goal ? id : parent ? topGoalOf.get(parent) ?? null : null);
+    const inherited = parent ? frameOf.get(parent) : null;
+    frameOf.set(id, goal || isNestedGoal(id) ? id : inherited ?? (hasFrames ? WORKGRAPH_OTHER_FRAME_ID : null));
+  }
 
   const readySet = Array.isArray(input.readyItemIds) ? new Set(input.readyItemIds) : null;
+  const outside = input.outsideSnapshotIds?.length ? new Set(input.outsideSnapshotIds) : null;
   const critical = workGraphCriticalPath(order, byId, input.edges);
   const criticalSet = new Set(critical.itemIds);
 
@@ -586,21 +627,40 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
   for (const id of order) {
     const item = byId.get(id)!;
     const status = workGraphItemStatus(item);
-    const blockerIds = blockersOf.get(id) ?? [];
+    const blockerIds = Array.from(blockersOf.get(id) ?? []);
     const unresolvedBlockerIds = blockerIds.filter((blocker) => !workGraphBlockerResolved(byId.get(blocker)));
     const childIds = childrenOf.get(id) ?? [];
-    const frameId = frameOf(id);
+    const frameId = frameOf.get(id) ?? null;
     const parentId = parentOf.get(id) ?? null;
     const ownFrame = frameId === id;
     const breadcrumb = !ownFrame && parentId && parentId !== frameId
       ? byId.get(parentId)?.title || "Untitled work item"
       : null;
     // Ready: the server's set, cross-checked against the snapshot's own
-    // blockers and the item's stored blocker count; without the set, the
-    // client rule.
-    const ready = readySet
-      ? readySet.has(id) && unresolvedBlockerIds.length === 0 && storedBlockerCount(item) === 0
-      : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)!), now);
+    // blockers; without the set, the client rule. The blocker count an item
+    // stores is not read: the runtime writes it when it checks that item (at
+    // a claim, or at a host's readiness sweep), so it can be older than the
+    // links, while the set is judged from every item and link at the read.
+    // A by-id read keeps the row visible, but supplies neither a Ready
+    // verdict nor the links needed to infer one on an older runtime.
+    const inSnapshot = !outside?.has(id);
+    const ready = inSnapshot && (readySet
+      ? (status === "open" || status === "in_progress") && readySet.has(id) && unresolvedBlockerIds.length === 0
+      : clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)!), now));
+    // An open item waits and nothing held here says on what. Said only on
+    // the runtime's word at the read: the ready ids leave the item out,
+    // while by everything held it could start (no unresolved blocker among
+    // the items, its children done, its time window open at the time of the
+    // read). It then waits on an item that is not among the items here:
+    // over the working set one that failed or was cancelled (which still
+    // blocks), or one the read did not reach. An in-progress item may instead
+    // have a live lease. The blocker count an item stores
+    // is what the runtime counted when it last checked that item, not what
+    // holds now: neither is read here, and nothing is said for them.
+    const waitsUnseen = inSnapshot && readySet !== null
+      && status === "open"
+      && !readySet.has(id)
+      && clientReady(item, unresolvedBlockerIds.length, childIds.map((child) => byId.get(child)!), readAt);
     items.set(id, {
       id,
       item,
@@ -611,7 +671,7 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
       extraParentIds: extraParents.get(id) ?? [],
       childIds,
       frameId,
-      goalId: topGoalOf(id),
+      goalId: topGoalOf.get(id) ?? null,
       isGoal: isGoal(id),
       isNestedGoal: isNestedGoal(id),
       breadcrumb,
@@ -619,6 +679,7 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
       unresolvedBlockerIds,
       dependentIds: dependentsOf.get(id) ?? [],
       ready,
+      waitsUnseen,
       critical: criticalSet.has(id),
       bindings: bindingsOf.get(id) ?? [],
     });
@@ -757,6 +818,9 @@ export function buildWorkGraphModel(input: WorkGraphModelInput): WorkGraphModel 
     counts,
     readySource: readySet ? "server" : "client",
     invalidCount,
+    finishedHeld: input.finishedHeld !== false,
+    historyComplete: input.finishedHeld !== false && !input.truncated && input.liveComplete !== false,
+    liveComplete: input.liveComplete !== false,
   };
 }
 
@@ -768,7 +832,7 @@ export function workGraphBlockedFoot(model: WorkGraphModel): string {
     if (entry.status !== "blocked") continue;
     for (const blocker of entry.unresolvedBlockerIds) blockers.add(blocker);
   }
-  if (blockers.size === 0) return model.counts.blocked > 0 ? "marked blocked" : "nothing waiting";
+  if (blockers.size === 0) return model.counts.blocked > 0 ? "marked blocked" : "none marked blocked";
   if (blockers.size === 1) {
     const [only] = blockers;
     return `waiting on ${model.items.get(only)?.title ?? "an item outside this view"}`;
@@ -784,6 +848,9 @@ export interface WorkGraphNodeData {
   /// An attention binding rests on the item (the goal ring).
   bound: boolean;
   critical: boolean;
+  /// Links to items in other frames that are not drawn (they are drawn
+  /// when the item is selected); the card shows the count.
+  crossLinks?: number;
 }
 
 export type WorkGraphVizNode = VizNode & { kind: "item" | "goal"; data?: WorkGraphNodeData };
@@ -793,8 +860,9 @@ export type WorkGraphVizFrame = VizFrame;
 export interface WorkGraphGraphOptions {
   selectedId?: string | null;
   /// Expand goals whose every item is finished (collapsed by default).
+  /// Read only without `visible`.
   showDone?: boolean;
-  /// Draw cancelled items (hidden by default).
+  /// Draw cancelled items (hidden by default). Read only without `visible`.
   showCancelled?: boolean;
   /// Draw the critical path in the accent.
   highlightCriticalPath?: boolean;
@@ -803,6 +871,31 @@ export interface WorkGraphGraphOptions {
   /// Who finished a completed item, from the activity (workGraphDoneBy).
   doneBy?: ReadonlyMap<string, string>;
   cap?: number;
+  /// The items to draw: what the panel's filters show (workgraph-filter).
+  /// Then the filters decide what is left out, and when more items remain
+  /// than the cap draws, the most pressing ones are drawn first. Absent:
+  /// every item, under `showDone` and `showCancelled`.
+  visible?: ReadonlySet<string>;
+  /// Of the visible items, the ones drawn quietly (ancestors of a selected
+  /// item, kept to place it).
+  context?: ReadonlySet<string>;
+  /// Goals drawn open although every item under them is finished.
+  openedGoals?: ReadonlySet<string>;
+  /// Draw one item with everything that blocks it and everything it blocks,
+  /// across goals and without frames.
+  focusId?: string | null;
+  /// Links between items of different frames: drawn for the selected item
+  /// only (the default), or all of them.
+  crossFrameLinks?: "selected" | "all";
+}
+
+export interface WorkGraphFocus {
+  id: string;
+  title: string;
+  /// Items that block it, directly or through others.
+  blockers: number;
+  /// Items it blocks, directly or through others.
+  dependents: number;
 }
 
 export interface WorkGraphGraph {
@@ -817,22 +910,27 @@ export interface WorkGraphGraph {
   notDrawn: number;
   hiddenCancelled: number;
   edgeLabels: "always" | "hover";
+  /// Links between frames left out until one of their ends is selected.
+  crossFrameHidden: number;
+  /// The item the picture is focused on; null for the whole picture.
+  focus: WorkGraphFocus | null;
 }
 
 /// The second line of an item card: priority when it matters (high, low),
 /// what holds it or that it can start, who has it, where it sits when
-/// deeper than its frame, and its age.
+/// deeper than its frame (or, in a picture without frames, the goal it is
+/// under), and its age.
 export function workGraphCardMeta(
   entry: WorkGraphModelItem,
   model: WorkGraphModel,
-  options: { directory?: AgentDirectory; now: number; doneBy?: ReadonlyMap<string, string> },
+  options: { directory?: AgentDirectory; now: number; doneBy?: ReadonlyMap<string, string>; under?: string | null },
 ): string {
   const priority = entry.item.priority === "high" || entry.item.priority === "low"
     ? humanizeEnum(entry.item.priority)
     : "";
   const blockedBy = entry.unresolvedBlockerIds.length > 0 && !isWorkGraphTerminal(entry.status)
     ? workGraphBlockedByText(entry.unresolvedBlockerIds.map((id) => model.items.get(id)?.title ?? "an item outside this view"))
-    : "";
+    : entry.waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : "";
   const owner = workGraphItemOwner(entry.item, options.directory);
   let who: string;
   if (entry.status === "completed") {
@@ -840,25 +938,40 @@ export function workGraphCardMeta(
     who = by ? `Done by ${by}` : "Done";
   } else if (owner) who = owner.name;
   else who = isWorkGraphTerminal(entry.status) ? workGraphStatusWord(entry.status) : "Unassigned";
+  const under = options.under === undefined ? entry.breadcrumb : options.under;
   return joinMeta(
     priority,
     blockedBy,
+    entry.ready && entry.status === "in_progress" ? "Ready to reclaim" : "",
     who,
-    !blockedBy && entry.ready ? "Ready" : "",
-    entry.breadcrumb ? `Under ${entry.breadcrumb}` : "",
+    !blockedBy && entry.ready && entry.status === "open" ? "Ready" : "",
+    under ? `Under ${under}` : "",
     workGraphAge(entry.item.created_at, options.now),
   );
 }
 
-function hoverText(entry: WorkGraphModelItem, ownerName: string): string {
+function hoverText(entry: WorkGraphModelItem, ownerName: string, links = 0): string {
   const lines = [entry.title, `Status: ${workGraphStatusWord(entry.status)}`];
+  if (entry.ready && entry.status === "in_progress") lines.push("Lease expired · Ready to reclaim");
   if (ownerName) lines.push(`Owner: ${ownerName}`);
+  if (links) lines.push(`${plural(links, "link")} to other goals`);
   if (entry.item.description) lines.push(entry.item.description);
   return lines.join("\n");
 }
 
-/// "3 of 5 done"; a goal with no items reads its own status.
-export function workGraphProgressText(progress: WorkGraphProgress): string {
+/// The unfinished items a progress counts (cancelled ones are not part of
+/// its total).
+export function workGraphProgressOpen(progress: Pick<WorkGraphProgress, "total" | "completed" | "failed">): number {
+  return Math.max(0, progress.total - progress.completed - progress.failed);
+}
+
+/// Only a complete history supplies the denominator of "3 of 5 done".
+/// Otherwise show the open work, even if some finished rows are loaded.
+export function workGraphProgressText(progress: WorkGraphProgress, historyComplete = true): string {
+  if (!historyComplete) {
+    const open = workGraphProgressOpen(progress);
+    return open > 0 ? `${open} open` : "No open items";
+  }
   return progress.total > 0 ? `${progress.completed} of ${progress.total} done` : "No items yet";
 }
 
@@ -890,14 +1003,162 @@ export function workGraphBindingTrailer(
   return text ? { text, ...(target?.name ? { avatar: agentInitial(target.name) } : {}) } : null;
 }
 
-/// What the Graph draws for a model and the view options: cards inside goal
-/// frames, the links between them, the critical path in the accent, and
-/// the level of detail for very large graphs (done goals folded, and only
-/// the critical path, the work in progress and the blocked items drawn).
-export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGraphOptions = {}): WorkGraphGraph {
+/// Which items the Graph draws first when it cannot draw them all: frame
+/// headers (they hold the picture together), work in progress, blocked
+/// work, the critical path, what can start, the rest of the open work, and
+/// finished work last. The selected item is not named here: the cap keeps
+/// it whatever it cuts, and the order lays the picture out, so an item that
+/// led it when selected would move its row, and other cards with it.
+function drawPriority(entry: WorkGraphModelItem): number {
+  if (entry.frameId === entry.id) return 1;
+  if (entry.status === "in_progress") return 2;
+  if (entry.status === "blocked") return 3;
+  if (entry.critical) return 4;
+  if (isWorkGraphTerminal(entry.status)) return 7;
+  return entry.ready ? 5 : 6;
+}
+
+/// The frame a node is laid out in, as a key: a frame header's own frame is
+/// the frame it heads; an item outside every frame has the empty key.
+function frameKeyOf(entry: WorkGraphModelItem | undefined): string {
+  if (!entry) return "";
+  return entry.frameId === entry.id ? entry.id : entry.frameId ?? "";
+}
+
+function vizEdge(model: WorkGraphModel, link: WorkGraphModelLink, critical: ReadonlySet<string>): WorkGraphVizEdge {
+  const fromTitle = model.items.get(link.from)?.title ?? "";
+  const toTitle = model.items.get(link.to)?.title ?? "";
+  const word = workGraphEdgeWord(link.kind);
+  return {
+    id: link.id,
+    from: link.from,
+    to: link.to,
+    relation: link.relation,
+    directed: link.relation === "blocks" || link.kind === "supersedes" || link.kind === "derived_from",
+    label: word,
+    title: link.relation === "parent" ? `${fromTitle} is also under ${toTitle}` : `${fromTitle} ${word} ${toTitle}`,
+    className: `workgraph-graph__edge is-${link.kind}${critical.has(link.id) ? " is-critical" : ""}`,
+    attributes: { "data-kind": link.kind },
+  };
+}
+
+/// One item with everything that blocks it (left of it) and everything it
+/// blocks (right of it), through any number of steps and across goals, and
+/// the items it is otherwise linked to. No frames: each card says which goal
+/// it is under. Finished blockers are part of the story, so they are drawn
+/// whatever the filters hide. Null when the item is not in the model.
+export function workGraphDependencies(model: WorkGraphModel, focusId: string) {
+  const focusEntry = model.items.get(focusId);
+  if (!focusEntry) return null;
+  // Nearest first, so the cap keeps what is closest to the item.
+  const walk = (next: (entry: WorkGraphModelItem) => readonly string[]): string[] => {
+    const found: string[] = [];
+    const seen = new Set([focusId]);
+    const queue = [focusId];
+    for (let index = 0; index < queue.length; index += 1) {
+      for (const id of next(model.items.get(queue[index])!)) {
+        if (seen.has(id) || !model.items.has(id)) continue;
+        seen.add(id);
+        found.push(id);
+        queue.push(id);
+      }
+    }
+    return found;
+  };
+  const blockers = walk((entry) => entry.blockerIds);
+  const dependents = walk((entry) => entry.dependentIds);
+  const chain = new Set([focusId, ...blockers, ...dependents]);
+  const links: WorkGraphModelLink[] = [];
+  for (const link of model.links) {
+    if (link.relation === "blocks") {
+      if (chain.has(link.from) && chain.has(link.to)) links.push(link);
+    } else if (link.from === focusId || link.to === focusId) {
+      links.push(link);
+    }
+  }
+  // An item beside the chain is only linked to the focus itself, even
+  // if it also has dependencies of its own.
+  for (const link of links) {
+    if (link.relation !== "blocks") chain.add(link.from === focusId ? link.to : link.from);
+  }
+  return {
+    items: [...chain], links,
+    focus: { id: focusId, title: focusEntry.title, blockers: blockers.length, dependents: dependents.length },
+  };
+}
+
+function buildWorkGraphFocus(model: WorkGraphModel, focusId: string, options: WorkGraphGraphOptions): WorkGraphGraph | null {
+  const scope = workGraphDependencies(model, focusId);
+  if (!scope) return null;
   const now = options.now ?? Date.now();
   const cap = options.cap ?? WORKGRAPH_GRAPH_NODE_CAP;
-  const lod = model.items.size >= WORKGRAPH_LARGE_ITEM_COUNT;
+  const selectedId = options.selectedId ?? null;
+  const wanted = scope.items;
+  const drawnIds = new Set(wanted.slice(0, Math.max(1, cap)));
+  if (selectedId && wanted.includes(selectedId)) drawnIds.add(selectedId);
+  const position = new Map(model.order.map((id, index) => [id, index]));
+  const drawn = [...drawnIds].map((id) => model.items.get(id)!).sort((a, b) => (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0));
+  const nodes: WorkGraphVizNode[] = drawn.map((entry, index) => {
+    const owner = workGraphItemOwner(entry.item, options.directory);
+    const statusWord = workGraphStatusWord(entry.status);
+    const goal = entry.goalId && entry.goalId !== entry.id ? model.items.get(entry.goalId)?.title ?? null : null;
+    return {
+      id: entry.id,
+      kind: "item",
+      label: entry.title,
+      sublabel: workGraphCardMeta(entry, model, { directory: options.directory, now, doneBy: options.doneBy, under: goal }),
+      order: index,
+      tone: statusTone(entry.status),
+      status: entry.status,
+      statusLabel: statusWord,
+      avatar: owner && !isWorkGraphTerminal(entry.status) ? agentInitial(owner.name) : undefined,
+      className: `is-${entry.status}${entry.id === selectedId ? " is-selected" : ""}${entry.critical ? " is-critical" : ""}${entry.id === focusId ? " is-focus" : ""}`,
+      attributes: { "data-item-id": entry.id, "data-status": entry.status, "data-focus": entry.id === focusId ? "true" : undefined },
+      ariaLabel: `${entry.title}, ${statusWord}`,
+      title: hoverText(entry, owner?.name ?? ""),
+      data: { bound: entry.bindings.length > 0, critical: entry.critical },
+    };
+  });
+  const critical = new Set(model.criticalPath.edgeIds);
+  const edges: WorkGraphVizEdge[] = [];
+  for (const link of scope.links) {
+    if (!drawnIds.has(link.from) || !drawnIds.has(link.to)) continue;
+    edges.push(vizEdge(model, link, critical));
+  }
+  const pathNodes = model.criticalPath.itemIds.filter((id) => drawnIds.has(id));
+  const drawnEdges = new Set(edges.map(edge => edge.id));
+  const pathEdges = model.criticalPath.edgeIds.filter(id => drawnEdges.has(id));
+  return {
+    nodes,
+    edges,
+    frames: [],
+    accentPath: options.highlightCriticalPath && pathNodes.length > 0 ? { nodes: pathNodes, edges: pathEdges } : null,
+    lod: false,
+    notDrawn: wanted.length - drawnIds.size,
+    hiddenCancelled: 0,
+    edgeLabels: edges.length > WORKGRAPH_EDGE_LABEL_LIMIT ? "hover" : "always",
+    crossFrameHidden: 0,
+    focus: scope.focus,
+  };
+}
+
+/// What the Graph draws for a model and the view options: cards inside goal
+/// frames, the links between them and the critical path in the accent. With
+/// `visible` (the panel's filters) it draws those items, the most pressing
+/// first when they outnumber the cap; without it, every item under the
+/// level of detail for very large graphs (done goals folded, and only the
+/// critical path, the work in progress and the blocked items drawn). A link
+/// between two frames is left out until one of its ends is selected: drawn,
+/// it runs across the cards between.
+export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGraphOptions = {}): WorkGraphGraph {
+  if (options.focusId) {
+    const focused = buildWorkGraphFocus(model, options.focusId, options);
+    if (focused) return focused;
+  }
+  const now = options.now ?? Date.now();
+  const cap = options.cap ?? WORKGRAPH_GRAPH_NODE_CAP;
+  const filtered = options.visible !== undefined;
+  const lod = !filtered && model.items.size >= WORKGRAPH_LARGE_ITEM_COUNT;
   const selectedId = options.selectedId ?? null;
   const frameById = new Map(model.frames.map((frame) => [frame.id, frame]));
   // A done goal folds to its header, unless it holds the selected item
@@ -912,7 +1173,15 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
   }
   const collapsedFrames = new Set<string>();
   for (const frame of model.frames) {
-    if (frame.state === "done" && (lod || !options.showDone) && !holdsSelection.has(frame.id)) collapsedFrames.add(frame.id);
+    if (frame.state !== "done" || holdsSelection.has(frame.id)) continue;
+    // In the picture the filters decide, the frame of the items under no
+    // goal is never folded: it is no goal a person could open (the panel
+    // keeps opened goals by their item), and the Outline lists those items
+    // one by one.
+    const open = filtered
+      ? frame.id === WORKGRAPH_OTHER_FRAME_ID || options.openedGoals?.has(frame.id) === true
+      : !lod && options.showDone === true;
+    if (!open) collapsedFrames.add(frame.id);
   }
   // A nested frame inside a collapsed frame is folded with it.
   const folded = (frameId: string | null): boolean => {
@@ -933,6 +1202,11 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
   for (const id of model.order) {
     const entry = model.items.get(id)!;
     const header = entry.frameId === entry.id;
+    if (filtered) {
+      // The filters decide; the selected item is always part of the picture.
+      if (options.visible!.has(id) || id === selectedId) candidates.push(entry);
+      continue;
+    }
     if (!header && entry.status === "cancelled" && !options.showCancelled && id !== selectedId) {
       hiddenCancelled += 1;
       continue;
@@ -945,19 +1219,26 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
     }
     candidates.push(entry);
   }
-  // Frame headers first (they hold the picture together), then items in
-  // frame order; the cap cuts from the end.
   const frameRank = new Map(model.frames.map((frame, index) => [frame.id, index]));
-  candidates.sort((a, b) => {
-    const aHeader = a.frameId === a.id ? 0 : 1;
-    const bHeader = b.frameId === b.id ? 0 : 1;
-    if (aHeader !== bHeader) return aHeader - bHeader;
-    const aFrame = frameRank.get(a.frameId ?? "") ?? Number.MAX_SAFE_INTEGER;
-    const bFrame = frameRank.get(b.frameId ?? "") ?? Number.MAX_SAFE_INTEGER;
-    return aFrame - bFrame;
-  });
+  const position = new Map(model.order.map((id, index) => [id, index]));
+  const frameOrder = (entry: WorkGraphModelItem) => frameRank.get(entry.frameId ?? "") ?? Number.MAX_SAFE_INTEGER;
+  if (filtered) {
+    // The most pressing first; the cap cuts what is left. Each frame then
+    // reads in the same order: its work in progress before the rest. The
+    // selected item keeps its place in that order (the cap below keeps it).
+    candidates.sort((a, b) =>
+      drawPriority(a) - drawPriority(b) || (position.get(a.id) ?? 0) - (position.get(b.id) ?? 0));
+  } else {
+    // Frame headers first (they hold the picture together), then items in
+    // frame order; the cap cuts from the end.
+    candidates.sort((a, b) => {
+      const aHeader = a.frameId === a.id ? 0 : 1;
+      const bHeader = b.frameId === b.id ? 0 : 1;
+      if (aHeader !== bHeader) return aHeader - bHeader;
+      return frameOrder(a) - frameOrder(b);
+    });
+  }
   let drawn = candidates;
-  let capped = 0;
   // Items folded into a collapsed frame are passed to the kit (it routes
   // their edges to the frame's header) but are not drawn; only drawn cards
   // count toward the cap.
@@ -968,7 +1249,8 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
     for (const entry of candidates) {
       const hidden = inCollapsed(entry);
       if (!hidden && visible >= cap && entry.id !== selectedId) {
-        capped += 1;
+        const frame = entry.frameId ?? "";
+        lodHidden.set(frame, (lodHidden.get(frame) ?? 0) + 1);
         continue;
       }
       if (!hidden) visible += 1;
@@ -978,6 +1260,33 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
   }
   const drawnIds = new Set(drawn.map((entry) => entry.id));
 
+  // Links. One whose ends sit in different frames would run across the
+  // cards between them: it is drawn only for the selected item (or when all
+  // are asked for), and counted on its two cards otherwise.
+  const critical = new Set(model.criticalPath.edgeIds);
+  const edges: WorkGraphVizEdge[] = [];
+  const crossLinks = new Map<string, number>();
+  let crossFrameHidden = 0;
+  for (const link of model.links) {
+    if (!drawnIds.has(link.from) || !drawnIds.has(link.to)) continue;
+    const from = model.items.get(link.from);
+    const to = model.items.get(link.to);
+    const crosses = frameKeyOf(from) !== frameKeyOf(to);
+    // The critical path too: its cards carry the accent in their frames,
+    // and the focus on one of them draws the chain whole.
+    const wanted = options.crossFrameLinks === "all" || link.from === selectedId || link.to === selectedId;
+    if (crosses && !wanted) {
+      // A link into a folded goal is not counted on cards that are not drawn.
+      if (!(from && inCollapsed(from)) && !(to && inCollapsed(to))) {
+        crossLinks.set(link.from, (crossLinks.get(link.from) ?? 0) + 1);
+        crossLinks.set(link.to, (crossLinks.get(link.to) ?? 0) + 1);
+      }
+      crossFrameHidden += 1;
+      continue;
+    }
+    edges.push(vizEdge(model, link, critical));
+  }
+
   const bound = (entry: WorkGraphModelItem) => entry.bindings.length > 0;
   const nodes: WorkGraphVizNode[] = drawn.map((entry, index) => {
     const header = entry.frameId === entry.id;
@@ -986,11 +1295,16 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
     const frameGoal = header ? frameById.get(entry.id)?.parentFrameId ?? null : entry.frameId;
     const progress = header ? frameById.get(entry.id)?.progress : undefined;
     const trailing = header ? workGraphBindingTrailer(entry.bindings, options.directory, now) : null;
+    const links = crossLinks.get(entry.id) ?? 0;
     return {
-      ...(progress && progress.total > 0
+      // The ring says how much of a goal is done: only with the finished
+      // items held.
+      ...(progress && progress.total > 0 && model.historyComplete
         ? { progress: { done: progress.completed, inProgress: progress.inProgress, blocked: progress.blocked, total: progress.total } }
         : {}),
       ...(trailing ? { trailing } : {}),
+      // Kept only to place a selected item: quiet.
+      ...(options.context?.has(entry.id) && entry.id !== selectedId ? { dim: true } : {}),
       id: entry.id,
       kind: header ? "goal" : "item",
       label: entry.title,
@@ -1009,9 +1323,11 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
         "data-status": entry.status,
         "data-goal-id": frameGoal && frameGoal !== WORKGRAPH_OTHER_FRAME_ID ? frameGoal : undefined,
       },
-      ariaLabel: `${entry.title}, ${statusWord}`,
-      title: hoverText(entry, owner?.name ?? ""),
-      data: { bound: bound(entry), critical: entry.critical },
+      ariaLabel: links > 0
+        ? `${entry.title}, ${statusWord}, ${plural(links, "link")} to other goals`
+        : `${entry.title}, ${statusWord}`,
+      title: hoverText(entry, owner?.name ?? "", links),
+      data: { bound: bound(entry), critical: entry.critical, ...(links > 0 ? { crossLinks: links } : {}) },
     };
   });
 
@@ -1023,9 +1339,9 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
         id: frame.id,
         label: frame.label,
         meta: joinMeta(
-          workGraphProgressText(frame.progress),
-          hidden > 0 ? `+${hidden} ${hidden === 1 ? "item" : "items"}` : "",
-          // A folded goal says so: "Show done goals" in the menu opens it.
+          workGraphProgressText(frame.progress, model.historyComplete),
+          hidden > 0 ? `${hidden} not drawn` : "",
+          // A folded goal says so: double-click its header to open it.
           collapsedFrames.has(frame.id) ? "collapsed" : "",
         ),
         parent: frame.parentFrameId ?? undefined,
@@ -1036,32 +1352,13 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
       };
     });
 
-  const critical = new Set(model.criticalPath.edgeIds);
-  const edges: WorkGraphVizEdge[] = [];
-  for (const link of model.links) {
-    if (!drawnIds.has(link.from) || !drawnIds.has(link.to)) continue;
-    const fromTitle = model.items.get(link.from)?.title ?? "";
-    const toTitle = model.items.get(link.to)?.title ?? "";
-    const word = workGraphEdgeWord(link.kind);
-    edges.push({
-      id: link.id,
-      from: link.from,
-      to: link.to,
-      relation: link.relation,
-      directed: link.relation === "blocks" || link.kind === "supersedes" || link.kind === "derived_from",
-      label: word,
-      title: link.relation === "parent" ? `${fromTitle} is also under ${toTitle}` : `${fromTitle} ${word} ${toTitle}`,
-      className: `workgraph-graph__edge is-${link.kind}${critical.has(link.id) ? " is-critical" : ""}`,
-      attributes: { "data-kind": link.kind },
-    });
-  }
-
   const pathNodes = model.criticalPath.itemIds.filter((id) => drawnIds.has(id));
-  const pathEdges = model.criticalPath.edgeIds.filter((id) => edges.some((edge) => edge.id === id));
+  const drawnEdges = new Set(edges.map(edge => edge.id));
+  const pathEdges = model.criticalPath.edgeIds.filter(id => drawnEdges.has(id));
   const accentPath = options.highlightCriticalPath && pathNodes.length > 0
     ? { nodes: pathNodes, edges: pathEdges }
     : null;
-  let notDrawn = capped + model.invalidCount;
+  let notDrawn = model.invalidCount;
   for (const count of lodHidden.values()) notDrawn += count;
 
   return {
@@ -1069,21 +1366,20 @@ export function buildWorkGraphGraph(model: WorkGraphModel, options: WorkGraphGra
     edges,
     frames,
     accentPath,
-    lod,
+    // With filters, the level of detail is the cap: it says when it cut.
+    lod: filtered ? lodHidden.size > 0 : lod,
     notDrawn,
     hiddenCancelled,
     edgeLabels: edges.length > WORKGRAPH_EDGE_LABEL_LIMIT ? "hover" : "always",
+    crossFrameHidden,
+    focus: null,
   };
 }
 
-/// The view a WorkGraph panel opens in: the Graph when the pane is at
-/// least 720 px wide and holds 3 or more items (and fewer than the large
-/// threshold), else the Outline. Without a measured width (server render,
-/// jsdom) it is the Outline.
+/// The graph overview keeps large ledgers legible. Showing finished work
+/// or crossing the canvas limit must not change the active view.
 export function workGraphDefaultView(width: number | null | undefined, itemCount: number): "graph" | "tree" {
-  if (!width || width <= 0) return "tree";
-  if (itemCount >= WORKGRAPH_LARGE_ITEM_COUNT) return "tree";
-  return width >= 720 && itemCount >= 3 ? "graph" : "tree";
+  return width && width >= 720 && itemCount >= 3 ? "graph" : "tree";
 }
 
 // ── Activity ─────────────────────────────────────────────────────────────
@@ -1380,6 +1676,8 @@ export function workGraphEventSentence(
       return `${subject} was released`;
     case "blocked":
       return `${subject} became blocked`;
+    case "unblocked":
+      return `${subject} was unblocked`;
     case "closed":
       if (item?.status === "completed") return `${subject} was completed`;
       if (item?.status === "failed") return `${subject} failed`;

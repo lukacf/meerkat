@@ -44,6 +44,10 @@ max_sessions = 100000
 recent_turn_budget = 4
 max_summary_tokens = 4096
 min_turns_between_compactions = 3
+# A session whose context nears a compaction is told once, by a notice that
+# names the memory_handover tool. Set this to false when the host asks for
+# the handover itself; the tool and the carry of a recorded handover stay.
+# near_notice = false
 
 [hooks]
 default_timeout_ms = 5000

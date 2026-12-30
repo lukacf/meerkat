@@ -9,6 +9,9 @@ mod tool_application_projection;
 mod assistant_message_identity_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod candidate_launch_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod conflict_signal_replay_tests;
 mod council;
 mod delta_compaction;
@@ -28,6 +31,9 @@ mod member_cut_tests;
 mod member_frame_access_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod member_kickoff_frame_tests;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_lookup_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
@@ -36,6 +42,7 @@ mod mob_read_bound_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_registration_tests;
 pub(crate) mod mob_writers;
+pub(crate) mod presentation;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod provenance_search_tests;
@@ -43,12 +50,18 @@ mod provenance_search_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod provenance_store_revision_tests;
 mod query_error;
+mod retention;
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
+mod retention_tests;
+pub(crate) mod retirement;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod runtime_notice_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod runtime_plane_writer_tests;
+mod send_machine;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod send_mob_tests;
@@ -58,6 +71,8 @@ mod send_recovery;
 mod send_recovery_tests;
 mod send_scope;
 mod state;
+use send_machine::SendPlan;
+use state::CheckedCommand;
 mod store;
 // The thread a send records is used outside tests; the delivery into it is
 // not yet. The console's requester reply route, its first caller, removes
@@ -92,14 +107,17 @@ use crate::blob_store::BinaryBlobStore;
 use crate::console_contracts::SYSTEM_EVENT_IDENTITY;
 #[cfg(test)]
 use crate::mob_handle_runtime::send_message_on_mob_with_mode;
-use crate::mob_handle_runtime::{
-    MobRuntime, assert_member_accepts_images_with_config, is_recoverable_lifecycle_cleanup_error,
-};
+use crate::mob_handle_runtime::{MobRuntime, assert_member_accepts_images_with_config};
 use crate::runtime::ConsoleMember;
 use crate::unified_runtime::{ConsoleEventStore, UnifiedRuntime};
 
 pub use query_error::{ConsoleTimelineQueryError, ConsoleTimelineQueryResult};
 pub(crate) use query_error::{OperationServesTheDefaultMobAlone, StoreServesTheDefaultMobAlone};
+pub use retention::{
+    CONSOLE_LOG_PRUNED_FRAME_KIND, ConsoleLogPrune, ConsoleLogPruneMarker, ConsoleLogPruned,
+    ConsoleLogRetention, ConsoleLogRetentionError, ConsoleLogRetentionMode, ConsoleLogRetentionRun,
+    retention_keeps,
+};
 pub(crate) use send_recovery::{
     ConsoleSendRecovery, INTERACTIVE_SEND_READ_BOUND, NativeSendObservation, ScopedReservation,
     SendDispatchClaim, governed_delivery_key, governed_input_id,
@@ -114,8 +132,8 @@ pub use state::{
 };
 use store::stable_frame_id;
 pub use store::{
-    ConsoleLogError, ConsoleLogResult, ConsoleLogStore, ConsoleSendDedupeDurability,
-    InMemoryConsoleLogStore, SqliteConsoleLogStore,
+    ConsoleLogError, ConsoleLogResult, ConsoleLogStore, ConsoleSendCommit,
+    ConsoleSendDedupeDurability, InMemoryConsoleLogStore, SqliteConsoleLogStore,
 };
 pub(crate) use thread::{
     ConsoleSendThread, ConsoleThreadAudience, ConsoleThreadReference, KeptReplyServing,
@@ -132,6 +150,24 @@ pub use types::{
     NewConsoleFrame,
 };
 pub(crate) use types::{ConsoleHumanAttribution, ConsoleSendWaiter};
+
+/// The file owner evaluates both parties' rights against the actual
+/// member the lane will use. No grant travels on a Console frame.
+#[async_trait::async_trait]
+pub(crate) trait ConsoleFileAdmission: Send + Sync {
+    async fn check(
+        self: Arc<Self>,
+        member: &AgentIdentity,
+        generation: meerkat_mob::Generation,
+    ) -> Result<(), ConsoleSendError>;
+}
+
+enum ConsoleMemberInput<'a> {
+    Ordinary,
+    OperatorNotice(meerkat_runtime::OperatorNoticeMark),
+    Scheduled(&'a crate::schedule_wiring::ConsoleFire),
+    Files(&'a Arc<dyn ConsoleFileAdmission>),
+}
 
 // The admission evidence reader, for the send-evidence test seam.
 #[cfg(test)]
@@ -225,7 +261,10 @@ impl Default for ConsoleAggregatorOptions {
 
 const MEMBER_PROVENANCE_CACHE_LIMIT: usize = 2_048;
 const NOTICE_OBSERVATION_CACHE_LIMIT: usize = 16;
-const NOTICE_OBSERVATION_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// What the history indexes of the cached observations may weigh together
+/// ([`cache_notice_observation`]): what the cache's sixteen sessions could
+/// hold when each index was cut at 8 MiB by itself.
+const NOTICE_OBSERVATION_BUDGET_BYTES: usize = NOTICE_OBSERVATION_CACHE_LIMIT * 8 * 1024 * 1024;
 
 struct BoundedProjectionCache<K, V> {
     entries: BTreeMap<K, V>,
@@ -293,6 +332,14 @@ impl ConsoleAggregatorId {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct UnresolvedWriteGate {
+    pub(crate) entered: tokio::sync::Notify,
+    pub(crate) waiting: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
+}
+
 struct AggregatorInner {
     /// Which aggregator this is ([`MetaConsoleAggregator::id`]).
     id: ConsoleAggregatorId,
@@ -353,7 +400,10 @@ struct AggregatorInner {
     /// nothing committed moved, so the full session read and the watermark
     /// row write would add nothing. Entries are dropped with their runtime; a
     /// missing entry, or a runtime whose store does not answer the authority
-    /// as a bounded read, always reads.
+    /// as a bounded read, always reads. A pass that owes the settled read
+    /// ends on the same authority too, once the rest of what it has read
+    /// says nothing of the session moved and its member is settled
+    /// ([`session_unchanged_since_last_clean_pass`]).
     session_backfill_authorities:
         std::sync::Mutex<BTreeMap<String, meerkat_runtime::RuntimeSessionAuthority>>,
     /// Per-session committed boundary authority at which an UNSETTLED
@@ -425,6 +475,8 @@ struct AggregatorInner {
     /// The live dispatch owner of each console send frame in this process,
     /// shared with every policy view (see [`SendDispatchClaims`]).
     send_dispatch_claims: Arc<SendDispatchClaims>,
+    #[cfg(test)]
+    unresolved_write_gate: std::sync::OnceLock<UnresolvedWriteGate>,
     /// The streamed blocks whose delta rows the projection compacts (see
     /// [`delta_compaction`]), shared with every policy view: a dedupe cache
     /// over the console log's durable rows, holding no lifecycle.
@@ -434,6 +486,10 @@ struct AggregatorInner {
     /// first read, and again only after its entry is dropped, and kept
     /// current by [`append_frame`] (see [`last_activity`]).
     last_activity: Arc<last_activity::LastActivityCache>,
+    /// The retention the host declared for this console log, shared with
+    /// every policy view (see [`retention`]). A log that declares none
+    /// keeps every frame.
+    log_retention: Arc<retention::LogRetentionState>,
     /// Test seam: replaces the runtime's admission evidence for sends.
     #[cfg(test)]
     send_admission_override: std::sync::Mutex<Option<Arc<dyn send_recovery::SendAdmissionReader>>>,
@@ -700,6 +756,27 @@ struct ClassicResend<'a> {
 }
 
 impl ClassicResend<'_> {
+    /// Check only a real dispatch. Replaying a recorded receipt must not
+    /// depend on a model that may have changed since that send.
+    async fn check_image_input(&self) -> Result<(), ConsoleSendError> {
+        assert_member_accepts_images_with_config(
+            &self.resolved.handle,
+            self.resolved.entry.runtime.session_service(),
+            self.resolved.entry.runtime.member_model_config().as_deref(),
+            &self.resolved.runtime_identity,
+            self.content,
+        )
+        .await
+        .map_err(|err| match err {
+            crate::mob_handle_runtime::MobRuntimeError::ImageCapabilityUnavailable => {
+                ConsoleSendError::RuntimeOperation(Box::new(
+                    crate::identity_first::IdentityRuntimeError::ImageCapabilityUnavailable,
+                ))
+            }
+            other => ConsoleSendError::InvalidContent(other.to_string()),
+        })
+    }
+
     /// Whether dispatching `frame` again goes through a keyed delivery pinned
     /// to the session the send recorded: the member is a durable identity's
     /// local session (the identity runtime route of
@@ -990,7 +1067,10 @@ async fn member_provenance_for_identity(
         let Some(record) = identity_record_for_resolved_member(&resolved).await else {
             continue;
         };
-        if record.identity == identity && record.session_id.as_deref() == Some(session_id) {
+        if record.identity != identity {
+            continue;
+        }
+        if let Some(record) = record_of_session_member(&resolved, record, session_id).await {
             return Some(Box::pin(capture_member_provenance(inner, &resolved, &record)).await);
         }
     }
@@ -1000,6 +1080,69 @@ async fn member_provenance_for_identity(
     // A missing live member still needs its durable policy witness. Cache only
     // a verified log prefix, never the absence of the member itself.
     recover_member_provenance(inner, entry, identity, Some(session_id), key).await
+}
+
+/// `record` as the record of the member of the session `session_id`, when
+/// `resolved` is that member ([`record_as_member_of_session`]); `None` when
+/// it is not.
+///
+/// The session MobMachine binds the member to is read only for a member
+/// whose roster row names no session: every other member is told by its row
+/// alone. The read is a projection of the published machine state and never
+/// enters the mob actor's queue.
+async fn record_of_session_member(
+    resolved: &ResolvedConsoleMember,
+    record: ConsoleIdentityRecord,
+    session_id: &str,
+) -> Option<ConsoleIdentityRecord> {
+    let bound_session = match record.session_id {
+        Some(_) => None,
+        None => resolved
+            .handle
+            .resolve_bridge_session_id(&resolved.member.agent_identity)
+            .await
+            .map(|session| session.to_string()),
+    };
+    record_as_member_of_session(record, bound_session.as_deref(), session_id)
+}
+
+/// `record` as the record of the member of the session `session_id`: the
+/// record of a member that runs on that session, handed back naming it;
+/// `None` for a member that runs on another session or on none.
+///
+/// Two facts say which session a member's incarnation runs on. The roster
+/// row names it for a member whose session lives on this host
+/// (`record.session_id`). A member the mob placed on another host has its
+/// session there, so its row names none, and MobMachine alone holds the
+/// session it bound the member to (`bound_session`), the session the
+/// member's events name (the guard of an identity control call reads the
+/// same two facts for the same reason, in `identity_control_target.rs`).
+///
+/// The row is asked first, and alone where it names a session: a release
+/// during a retirement empties MobMachine's binding and leaves the row's,
+/// and a record that names a retiring member's session is still that
+/// member's. The session is compared in both cases: no member is the member
+/// of a session by its name, so a record of an earlier holder of the name,
+/// which names that holder's session, is never this member's.
+///
+/// A witness is kept and found again by the session its record names
+/// ([`retain_member_provenance_with_lineage`], [`recover_member_provenance`]),
+/// so the record handed back names `session_id` also where the row named
+/// none.
+fn record_as_member_of_session(
+    mut record: ConsoleIdentityRecord,
+    bound_session: Option<&str>,
+    session_id: &str,
+) -> Option<ConsoleIdentityRecord> {
+    let runs_on = match record.session_id.as_deref() {
+        Some(row_session) => row_session == session_id,
+        None => bound_session == Some(session_id),
+    };
+    if !runs_on {
+        return None;
+    }
+    record.session_id = Some(session_id.to_string());
+    Some(record)
 }
 
 /// The witness of the member a console send is addressed to, for a send to a
@@ -1593,8 +1736,11 @@ impl MetaConsoleAggregator {
                     delta_compaction::StreamedBlocks::default(),
                 )),
                 last_activity: Arc::new(last_activity::LastActivityCache::default()),
+                log_retention: Arc::new(retention::LogRetentionState::default()),
                 #[cfg(test)]
                 send_admission_override: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                unresolved_write_gate: std::sync::OnceLock::new(),
             }),
             member_scope: None,
         }
@@ -1724,8 +1870,11 @@ impl MetaConsoleAggregator {
                 send_dispatch_claims: owner.send_dispatch_claims.clone(),
                 streamed_blocks: owner.streamed_blocks.clone(),
                 last_activity: owner.last_activity.clone(),
+                log_retention: owner.log_retention.clone(),
                 #[cfg(test)]
                 send_admission_override: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                unresolved_write_gate: std::sync::OnceLock::new(),
             }),
             member_scope: self.member_scope.clone(),
         };
@@ -1981,6 +2130,9 @@ impl MetaConsoleAggregator {
     fn register_entry(&self, entry: RuntimeEntry) {
         let runtime_key = entry.runtime_key.clone();
         let console_events = entry.console_events.clone();
+        // Read before the entry is kept: a launch that does not speak for
+        // its composition (a candidate) writes no frame.
+        let writes_frames = entry.runtime.speaks_for_composition();
         if let Ok(mut runtimes) = self.inner.runtimes.write() {
             self.inner
                 .has_registered_runtime
@@ -2052,6 +2204,24 @@ impl MetaConsoleAggregator {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .retain(|key, _| !key.starts_with(&prefix));
         }
+        // The Console log is the authoritative launch's. A candidate's
+        // registration starts no live projection, no replay, no session
+        // history pass and no discovery loop: none of this launch's own
+        // Console events and nothing of its members' session histories is
+        // written into the log, and the Console's reads answer from the
+        // log as the authoritative launch left it.
+        if !writes_frames {
+            self.inner
+                .identity_read_model
+                .refresh_soon(self.inner.clone());
+            tracing::warn!(
+                runtime_key = %runtime_key,
+                "candidate launch census: the Console log is read and not written; this \
+                 launch's own Console events and its members' session histories are not \
+                 projected into it"
+            );
+            return;
+        }
         // Re-registering a key replaces its live-projection task: signal the
         // old one before spawning the new (otherwise both would project).
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -2073,6 +2243,16 @@ impl MetaConsoleAggregator {
         // observe it.
         let mut live_rx = events_for_live.subscribe();
         tokio::spawn(async move {
+            // The position of the last event this task wrote, until the log
+            // has it. A task that has caught up with its channel hands it
+            // over with the event. One that is behind keeps it until it has
+            // caught up, or until its recovery after a lag is about to read
+            // it: that recovery is the stored position's only reader, so a
+            // write with every event of a backlog is a commit nothing reads.
+            // The recovery works on this slot too: the events it replays
+            // are this task's, and a position the log refuses stays here
+            // until the log takes it.
+            let mut position_kept: Option<String> = None;
             loop {
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
@@ -2083,33 +2263,61 @@ impl MetaConsoleAggregator {
                     }
                     received = live_rx.recv() => match received {
                         Ok(envelope) => {
-                            if let Err(error) = project_console_event(
+                            match project_console_event_keeping_its_position(
                                 inner.clone(),
                                 &runtime_key_for_live,
                                 envelope,
                             )
                             .await
                             {
-                                warn_event_not_written(
+                                Ok(Some(position)) => position_kept = Some(position),
+                                Ok(None) => {}
+                                Err(error) => warn_event_not_written(
                                     &runtime_key_for_live,
                                     "live projection",
                                     &error,
-                                );
+                                ),
+                            }
+                            if live_rx.is_empty() {
+                                hand_over_console_event_position_or_warn(
+                                    &inner,
+                                    &runtime_key_for_live,
+                                    &mut position_kept,
+                                )
+                                .await;
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            if let Err(error) = recover_lagged_source_events(
+                            // A receiver that lagged stands at the oldest
+                            // event its channel holds, so while events
+                            // arrive each later read of it lags again. The
+                            // place to go on from is the channel's newest
+                            // event, taken before the recovery reads the
+                            // store: an event made meanwhile is in what the
+                            // recovery replays, in the new receiver or in
+                            // both, never in neither.
+                            let newest = live_rx.resubscribe();
+                            match recover_lagged_source_events(
                                 inner.clone(),
                                 &runtime_key_for_live,
                                 &events_for_live_recovery,
+                                &mut position_kept,
                             )
                             .await
                             {
-                                warn_event_not_written(
-                                    &runtime_key_for_live,
-                                    "lag recovery",
-                                    &error,
-                                );
+                                // The recovery said what was lost and wrote
+                                // what the store still holds.
+                                Ok(()) => live_rx = newest,
+                                // The lagged receiver is kept: it still
+                                // holds the events after the one the
+                                // recovery could not write.
+                                Err(error) => {
+                                    warn_event_not_written(
+                                        &runtime_key_for_live,
+                                        "lag recovery",
+                                        &error,
+                                    );
+                                }
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -2126,20 +2334,26 @@ impl MetaConsoleAggregator {
         let registration_activity = BackfillActivity::begin(&inner);
         tokio::spawn(async move {
             let _registration_activity = registration_activity;
-            let mut ingestion_state = SourceIngestionState::Registered;
-            if let Ok((next, _effects)) =
-                ingestion_state.apply(SourceIngestionTransition::StartBackfill)
-            {
-                ingestion_state = next;
-            }
-            if let Ok(events) = events_for_replay.replay_all(None).await {
-                for envelope in events {
-                    if let Err(error) =
-                        project_console_event(inner.clone(), &runtime_key_for_replay, envelope)
-                            .await
-                    {
-                        warn_event_not_written(&runtime_key_for_replay, "replay", &error);
+            // The live reader is already subscribed. A failed replay
+            // cannot certify that it has caught up.
+            match events_for_replay.replay_all(None).await {
+                Ok(events) => {
+                    for envelope in events {
+                        if let Err(error) =
+                            project_console_event(inner.clone(), &runtime_key_for_replay, envelope)
+                                .await
+                        {
+                            warn_event_not_written(&runtime_key_for_replay, "replay", &error);
+                        }
                     }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        runtime_key = %runtime_key_for_replay,
+                        error = %error.error,
+                        stream = %error.stream,
+                        "console event replay unavailable, recovering session history"
+                    );
                 }
             }
             spawn_session_history_backfill(
@@ -2152,12 +2366,6 @@ impl MetaConsoleAggregator {
                 runtime_key_for_replay.clone(),
                 None,
             );
-            if let Ok((next, _effects)) =
-                ingestion_state.apply(SourceIngestionTransition::BackfillComplete)
-            {
-                ingestion_state = next;
-            }
-            let _ = ingestion_state.apply(SourceIngestionTransition::StartLive);
         });
     }
 
@@ -2173,6 +2381,17 @@ impl MetaConsoleAggregator {
         runtime_key: &str,
         events: Vec<crate::console_contracts::ConsoleIdentityEventEnvelope>,
     ) -> ConsoleLogResult<()> {
+        // The events of a launch that does not speak for its composition
+        // are written at no time: its registration projects none, and
+        // neither does its shutdown.
+        let writes_frames = self.inner.runtimes.read().ok().is_none_or(|runtimes| {
+            runtimes
+                .get(runtime_key)
+                .is_none_or(|entry| entry.runtime.speaks_for_composition())
+        });
+        if !writes_frames {
+            return Ok(());
+        }
         let mut first_error = None;
         for envelope in events {
             if let Err(error) =
@@ -2317,6 +2536,12 @@ impl MetaConsoleAggregator {
                     .await;
             });
         }
+        // A launch that does not speak for its composition writes no frame
+        // of the mob either: its registration starts no live projection,
+        // no replay and no session history pass.
+        if !settles_sends {
+            return Ok(registration_id);
+        }
         // A registration of the same mob replaces its live projection:
         // signal the old one before the new one starts.
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
@@ -2358,6 +2583,10 @@ impl MetaConsoleAggregator {
                             }
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            // As for a runtime's registration: the place to
+                            // go on from is the channel's newest event,
+                            // taken before the recovery reads the store.
+                            let newest = live_rx.resubscribe();
                             match recover_lagged_mob_events(
                                 &inner,
                                 &entry_for_live,
@@ -2366,7 +2595,12 @@ impl MetaConsoleAggregator {
                             .await
                             {
                                 Ok(WrittenForRegistration::RegistrationEnded) => break,
-                                Ok(WrittenForRegistration::Written) => {}
+                                // The recovery said what was lost and wrote
+                                // what the store still holds.
+                                Ok(WrittenForRegistration::Written) => live_rx = newest,
+                                // The lagged receiver is kept: it still
+                                // holds the events after the one the
+                                // recovery could not write.
                                 Err(error) => {
                                     warn_event_not_written(
                                         &entry_for_live.runtime_key,
@@ -2444,6 +2678,11 @@ impl MetaConsoleAggregator {
         let Some(entry) = self.mob_entry_of_registration(mob, registration) else {
             return Ok(());
         };
+        // As for a runtime's own events: nothing of a launch that does not
+        // speak for its composition is written.
+        if !entry.runtime.speaks_for_composition() {
+            return Ok(());
+        }
         let mut first_error = None;
         for envelope in events {
             match project_mob_console_event(&self.inner, &entry, envelope).await {
@@ -3028,11 +3267,34 @@ impl MetaConsoleAggregator {
     /// A mob whose console events are not registered has no identity, as a
     /// mob no host has: both answer none, and nothing of another mob's
     /// identities is told.
+    ///
+    /// The read asks for the history pass of the session the identity
+    /// holds, and for none while Core holds its member seated and not
+    /// materialized in this process ([`record_member_unmaterialized`]).
     pub(crate) async fn inspect_identity_of_mob(
         &self,
         mob: Option<&meerkat_mob::MobId>,
         identity: &str,
     ) -> ConsoleLogResult<Option<ConsoleIdentityInspection>> {
+        Ok(
+            Box::pin(self.inspect_identity_with_retirement(mob, identity))
+                .await?
+                .map(|(inspection, _)| inspection),
+        )
+    }
+
+    /// Observe the very member authorized by this lookup, on its own mob.
+    /// A declared identity releases its materialization separately.
+    pub(crate) async fn inspect_identity_with_retirement(
+        &self,
+        mob: Option<&meerkat_mob::MobId>,
+        identity: &str,
+    ) -> ConsoleLogResult<
+        Option<(
+            ConsoleIdentityInspection,
+            Option<retirement::ActiveRetirement>,
+        )>,
+    > {
         let mob = self.mob_of_a_lookup(mob);
         let mob = mob.as_ref();
         let entries = self
@@ -3119,7 +3381,15 @@ impl MetaConsoleAggregator {
             {
                 return Err(stale_error.into());
             }
-            if let Some(session_id) = record.session_id.clone() {
+            if let Some(session_id) = record.session_id.clone()
+                && !Box::pin(record_member_unmaterialized(
+                    &entry,
+                    &record,
+                    &session_id,
+                    &mut MobsBelow::default(),
+                ))
+                .await
+            {
                 spawn_session_history_backfill_target(
                     self.inner.clone(),
                     SessionBackfillTarget {
@@ -3132,10 +3402,13 @@ impl MetaConsoleAggregator {
                     false,
                 );
             }
-            return Ok(Some(ConsoleIdentityInspection {
-                peers: record.topology_peers.clone(),
-                identity: record,
-            }));
+            return Ok(Some((
+                ConsoleIdentityInspection {
+                    peers: record.topology_peers.clone(),
+                    identity: record,
+                },
+                None,
+            )));
         }
         let mut runtime_id_matches = Vec::new();
         for entry in &entries {
@@ -3206,7 +3479,15 @@ impl MetaConsoleAggregator {
             {
                 return Err(stale_error.into());
             }
-            if let Some(session_id) = record.session_id.clone() {
+            if let Some(session_id) = record.session_id.clone()
+                && !Box::pin(record_member_unmaterialized(
+                    &entry,
+                    &record,
+                    &session_id,
+                    &mut MobsBelow::default(),
+                ))
+                .await
+            {
                 spawn_session_history_backfill_target(
                     self.inner.clone(),
                     SessionBackfillTarget {
@@ -3219,10 +3500,13 @@ impl MetaConsoleAggregator {
                     false,
                 );
             }
-            return Ok(Some(ConsoleIdentityInspection {
-                peers: record.topology_peers.clone(),
-                identity: record,
-            }));
+            return Ok(Some((
+                ConsoleIdentityInspection {
+                    peers: record.topology_peers.clone(),
+                    identity: record,
+                },
+                None,
+            )));
         }
 
         let live_matches = Box::pin(self.resolve_visible_members_of(mob, identity)).await;
@@ -3308,7 +3592,14 @@ impl MetaConsoleAggregator {
             if !Box::pin(resolved_member_visible(&resolved, &record)).await {
                 return Ok(None);
             }
-            if let Some(session_id) = record.session_id.clone() {
+            // The member is in hand: its own mob says whether it is
+            // materialized ([`record_member_unmaterialized`] says why none
+            // is asked for one that is not).
+            if let Some(session_id) = record.session_id.clone()
+                && !resolved
+                    .handle
+                    .member_unmaterialized(&resolved.member.agent_identity)
+            {
                 spawn_session_history_backfill_target(
                     self.inner.clone(),
                     SessionBackfillTarget {
@@ -3330,16 +3621,28 @@ impl MetaConsoleAggregator {
                 .iter()
                 .map(|peer| crate::member_comms_id::runtime_alias_str(peer.as_str()).into_owned())
                 .collect();
-            return Ok(Some(ConsoleIdentityInspection {
-                identity: record,
-                peers,
-            }));
+            return Ok(Some((
+                ConsoleIdentityInspection {
+                    identity: record,
+                    peers,
+                },
+                retirement::active_retirement(&resolved.handle, &resolved.member),
+            )));
         }
 
         Ok(None)
     }
 
     pub async fn retire_identity(&self, identity: &str) -> ConsoleLogResult<bool> {
+        Ok(Box::pin(self.retire_identity_for_console(identity)).await?
+            != retirement::RetireOutcome::Unknown)
+    }
+
+    pub(crate) async fn retire_identity_for_console(
+        &self,
+        identity: &str,
+    ) -> ConsoleLogResult<retirement::RetireOutcome> {
+        use retirement::RetireOutcome;
         let entries = self
             .inner
             .runtimes
@@ -3440,18 +3743,16 @@ impl MetaConsoleAggregator {
                             .err()
                     },
                 )
-                .await
-                .map_err(|err| -> ConsoleLogError {
-                    format!("retire failed for {identity}: {err}").into()
-                })?;
+                .await?;
             if let Some(err) = cleanup_error {
                 tracing::warn!(
                     identity,
                     error = %err,
                     "stale console member cleanup failed after durable identity retire"
                 );
+                return Ok(RetireOutcome::RetiredWithCleanupWarning);
             }
-            return Ok(true);
+            return Ok(RetireOutcome::Retired);
         }
         let matches = Box::pin(self.resolve_visible_members(identity)).await;
         if matches.len() > 1 {
@@ -3465,7 +3766,7 @@ impl MetaConsoleAggregator {
             )
             .into());
         }
-        let mut live_retired_any = false;
+        let mut outcome = RetireOutcome::Unknown;
         for resolved in matches {
             let Some(record) = identity_record_for_resolved_member(&resolved).await else {
                 continue;
@@ -3549,32 +3850,18 @@ impl MetaConsoleAggregator {
                         .unwrap_or_else(|| resolved.runtime_identity.clone());
                 identity_runtime
                     .retire_member_alias_tracked(&parsed_identity, &expected_alias)
-                    .await
-                    .map_err(|err| -> ConsoleLogError {
-                        format!("retire failed for {identity}: {err}").into()
-                    })?;
-                live_retired_any = true;
+                    .await?;
+                outcome = RetireOutcome::Retired;
                 continue;
             }
-            resolved
-                .handle
-                .retire(crate::member_comms_id::mob_member_id(
-                    resolved.runtime_identity.as_str(),
-                ))
-                .await
-                .map_err(|err| -> ConsoleLogError {
-                    format!("retire failed for {identity}: {err}").into()
-                })
-                .or_else(|err| {
-                    if lifecycle_archive_cleanup_completed(&err.to_string()) {
-                        Ok(())
-                    } else {
-                        Err(err)
-                    }
-                })?;
-            live_retired_any = true;
+            retirement::retire_live_member(
+                &resolved.handle,
+                &crate::member_comms_id::mob_member_id(resolved.runtime_identity.as_str()),
+            )
+            .await?;
+            outcome = RetireOutcome::Retired;
         }
-        Ok(live_retired_any)
+        Ok(outcome)
     }
 
     pub async fn clear_timeline_frames(&self) -> ConsoleLogResult<()> {
@@ -3583,7 +3870,17 @@ impl MetaConsoleAggregator {
             .projection_owner
             .as_deref()
             .unwrap_or(&self.inner);
-        owner.last_activity.clear(owner.store.as_ref()).await?;
+        {
+            // A step of a retention run and this clear take turns, and the
+            // clear counts itself before it empties the log. So a run the
+            // clear overtakes ends without touching the log that follows,
+            // and the next run walks from the old end, whether the clear
+            // then completes, fails or is dropped part-way: no cursor a run
+            // kept names a frame of the log that follows.
+            let _turn = owner.log_retention.turn().await;
+            owner.log_retention.log_cleared();
+            owner.last_activity.clear(owner.store.as_ref()).await?;
+        }
         owner
             .notice_observations
             .lock()
@@ -4100,6 +4397,15 @@ impl MetaConsoleAggregator {
         }
     }
 
+    /// Ask for a forced pass over the session history of every member of
+    /// every registered runtime, and wait for them. A pass over a session
+    /// nothing moved in since its last complete pass reads its member's
+    /// status and the session's committed boundary, and ends: it reads no
+    /// document. Every other pass reads its session's document and projects
+    /// it. A session is read in full again after a restart, after its
+    /// runtime is registered again, and after
+    /// [`Self::clear_timeline_frames`]; and a pass reads in full by itself
+    /// where frames of its member went from the log.
     pub async fn refresh_session_history(&self) -> ConsoleLogResult<()> {
         let runtime_keys = self
             .inner
@@ -4250,7 +4556,7 @@ impl MetaConsoleAggregator {
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
-        Box::pin(self.send_scoped_as(request, scope, sender, None)).await
+        Box::pin(self.send_scoped_as(request, scope, sender, ConsoleMemberInput::Ordinary)).await
     }
 
     /// [`Self::send_scoped`] for a send made as the operator's urgent
@@ -4265,15 +4571,30 @@ impl MetaConsoleAggregator {
         sender: Option<&ConsoleSender>,
         mark: meerkat_runtime::OperatorNoticeMark,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
-        Box::pin(self.send_scoped_as(request, scope, sender, Some(mark))).await
+        Box::pin(self.send_scoped_as(
+            request,
+            scope,
+            sender,
+            ConsoleMemberInput::OperatorNotice(mark),
+        ))
+        .await
     }
 
+    /// [`Self::send_scoped`], with the selected admission. With
+    /// `operator_notice` the send is the operator's urgent notice
+    /// ([`Self::send_operator_notice_scoped`]). With `fire` it is the fire
+    /// of a Console caller's scheduled send ([`Self::send_for_mob_of_a_fire`]):
+    /// the fire is read against the member this lane finds for the send,
+    /// before anything is reserved or recorded for it
+    /// ([`crate::schedule_wiring::ConsoleFire`]). A fire that read does not
+    /// let through is not sent, and the fire keeps why. File messages
+    /// require a current read check against the resolved seat.
     async fn send_scoped_as(
         &self,
         request: ConsoleSendRequest,
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
-        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
+        input: ConsoleMemberInput<'_>,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
         validate_send_request(&request)?;
         let Some(resolved) = Box::pin(self.resolve_send_member(&request.identity)).await? else {
@@ -4297,9 +4618,33 @@ impl MetaConsoleAggregator {
         if resolved.member.status == meerkat_mob::MobMemberStatus::Retiring {
             return Err(ConsoleSendError::Retired(request.identity));
         }
+        // A schedule's fire is read against the member this lane found,
+        // before anything is reserved or recorded for the send. The send is
+        // then made under that member's own runtime id and fence
+        // (`send_console_human_on_mob`), so the member the fire is read
+        // against is the member the send reaches. The read is made for the
+        // member the send's name spells in the roster of the mob the send
+        // path serves; a member of a mob inside it, and one the Console
+        // found under another name, is read before the send path only.
+        if let ConsoleMemberInput::Scheduled(fire) = &input
+            && !resolved.nested()
+            && fire.names(resolved.member.agent_identity.as_str())
+            && let Some((runtime_id, _fence)) = resolved.member.binding_atoms()
+            && !Box::pin(fire.lets_through(runtime_id.generation)).await
+        {
+            return Err(ConsoleSendError::State(
+                "the fire of a scheduled send was not let through to the member it was read against",
+            ));
+        }
 
         let content = content_input_from_value(&request.content)?;
         let handling_mode = parse_handling_mode(request.handling_mode.as_deref())?;
+        let operator_notice = match &input {
+            ConsoleMemberInput::OperatorNotice(mark) => Some(*mark),
+            ConsoleMemberInput::Ordinary
+            | ConsoleMemberInput::Scheduled(_)
+            | ConsoleMemberInput::Files(_) => None,
+        };
         // A notice is for the member's next turn, and only a member with a
         // local session takes one: refused before anything is reserved.
         // (A member placed on another host is refused at its dispatch, as
@@ -4355,16 +4700,19 @@ impl MetaConsoleAggregator {
                 ));
             }
         }
-        assert_member_accepts_images_with_config(
-            &resolved.handle,
-            resolved.entry.runtime.session_service(),
-            resolved.entry.runtime.member_model_config().as_deref(),
-            &resolved.runtime_identity,
-            &content,
-        )
-        .await
-        .map_err(|err| ConsoleSendError::InvalidContent(err.to_string()))?;
-
+        // The actual dispatch is fenced by this exact binding. An alias,
+        // nested mob or replacement member cannot reuse the read check.
+        if let ConsoleMemberInput::Files(files) = &input {
+            let Some((runtime_id, _)) = resolved.member.binding_atoms() else {
+                return Err(ConsoleSendError::NotAddressable(request.identity));
+            };
+            if resolved.nested() {
+                return Err(ConsoleSendError::NotAddressable(request.identity));
+            }
+            Arc::clone(files)
+                .check(&resolved.member.agent_identity, runtime_id.generation)
+                .await?;
+        }
         let dedupe_key = scope.dedupe_key(
             &resolved.entry.runtime_key,
             &request.identity,
@@ -4431,6 +4779,7 @@ impl MetaConsoleAggregator {
             };
         }
 
+        resend.check_image_input().await?;
         // The dispatch claim is taken before the frame exists, so a
         // concurrent identical send finds the frame owned.
         let frame_id = stable_frame_id(&dedupe_key);
@@ -4537,9 +4886,7 @@ impl MetaConsoleAggregator {
             crate::operator_notice::record_on_frame_payload(&mut new_frame.payload, mark);
         }
 
-        let _ = SendState::Requested
-            .apply(SendTransition::PersistAccepted)
-            .map_err(ConsoleSendError::State)?;
+        authorize_send_reservation(self.inner.store.as_ref())?;
         let witness = FrameWitness::of_capture(new_frame.source.member_provenance.take());
         let outcome = append_frame(&self.inner, new_frame, witness, FrameWriter::SendOrMark)
             .await
@@ -4564,23 +4911,12 @@ impl MetaConsoleAggregator {
                 frame: outcome.frame.clone(),
             });
         let accepted = accepted_from_frame(&outcome.frame);
-        if scope.is_scoped() && claim.is_none() {
-            // A concurrent identical send holds the claim; it finds this
-            // frame and owns its dispatch.
+        let Some(claim) =
+            claim.or_else(|| self.inner.send_dispatch_claims.claim(&outcome.frame.id))
+        else {
             return Ok(accepted);
-        }
-
-        let (dispatching, _effects) = SendState::AcceptedPersisted
-            .apply(SendTransition::StartDispatch)
-            .map_err(ConsoleSendError::State)?;
-        update_frame_status_and_emit(
-            &self.inner,
-            outcome.frame.mob_id.as_ref(),
-            &outcome.frame.id,
-            ConsoleFrameStatus::Dispatching,
-        )
-        .await
-        .map_err(ConsoleSendError::Log)?;
+        };
+        let dispatching = start_classic_dispatch(&self.inner, &outcome.frame, &claim).await?;
         faults::after_console_reserve();
 
         spawn_console_send_dispatch(
@@ -4588,8 +4924,7 @@ impl MetaConsoleAggregator {
             (resolved, host_policy),
             (content, request.selected_skill_keys()),
             handling_mode,
-            dispatching,
-            (outcome.frame, claim),
+            (dispatching, claim),
             interaction_id,
         );
         Ok(accepted)
@@ -4614,22 +4949,12 @@ impl MetaConsoleAggregator {
                 self.settle_admitted_send(&frame, &claim).await
             }
             NativeSendObservation::Absent if resend.keyed_and_pinned(&frame).await => {
+                resend.check_image_input().await?;
                 let state = self.begin_send_redispatch(&frame, &claim)?;
                 let dispatching = if state == SendState::Dispatching {
-                    state
+                    frame
                 } else {
-                    let (dispatching, _effects) = state
-                        .apply(SendTransition::StartDispatch)
-                        .map_err(ConsoleSendError::State)?;
-                    update_frame_status_and_emit(
-                        &self.inner,
-                        frame.mob_id.as_ref(),
-                        &frame.id,
-                        ConsoleFrameStatus::Dispatching,
-                    )
-                    .await
-                    .map_err(ConsoleSendError::Log)?;
-                    dispatching
+                    start_classic_dispatch(&self.inner, &frame, &claim).await?
                 };
                 let interaction_id = accepted.interaction_id.clone();
                 spawn_console_send_dispatch(
@@ -4637,8 +4962,7 @@ impl MetaConsoleAggregator {
                     (resend.resolved.clone(), resend.host_policy.clone()),
                     (resend.content.clone(), resend.skill_references),
                     resend.handling_mode,
-                    dispatching,
-                    (frame, Some(claim)),
+                    (dispatching, claim),
                     interaction_id,
                 );
                 Ok(accepted)
@@ -4676,6 +5000,9 @@ impl MetaConsoleAggregator {
                 _ => self.inner.send_dispatch_claims.claim(&frame.id),
             };
             if let Some(claim) = claim {
+                self.inner
+                    .send_dispatch_claims
+                    .remember(&frame.id, frame.frame_version);
                 return Ok(ExistingSend::Unsettled(
                     accepted_from_frame(&frame),
                     claim,
@@ -4691,55 +5018,63 @@ impl MetaConsoleAggregator {
     pub(crate) async fn settle_admitted_send(
         &self,
         frame: &ConsoleFrame,
-        _owner: &SendDispatchClaim,
+        owner: &SendDispatchClaim,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
-        let state = SendState::from_send_frame_status(frame.status)
-            .ok_or(ConsoleSendError::State("not a console send frame"))?;
-        let (_delivered, _effects) = state
-            .reconcile(SendEvidence::Admitted)
-            .map_err(ConsoleSendError::State)?;
-        let updated = update_frame_status_and_emit(
-            &self.inner,
-            frame.mob_id.as_ref(),
-            &frame.id,
-            ConsoleFrameStatus::Delivered,
-        )
-        .await
-        .map_err(ConsoleSendError::Log)?;
-        Ok(accepted_from_frame(updated.as_ref().unwrap_or(frame)))
+        let updated =
+            apply_owned_send(&self.inner, frame, owner, CheckedCommand::Admitted, None).await?;
+        Ok(accepted_from_frame(&updated))
     }
 
-    /// The typed transition of an owned, unsettled send whose input the
-    /// runtime does not hold and whose delivery is keyed and pinned: it is
-    /// dispatched again, in the state it is in. The caller dispatches.
     pub(crate) fn begin_send_redispatch(
         &self,
         frame: &ConsoleFrame,
-        _owner: &SendDispatchClaim,
+        owner: &SendDispatchClaim,
     ) -> Result<SendState, ConsoleSendError> {
         let state = SendState::from_send_frame_status(frame.status)
             .ok_or(ConsoleSendError::State("not a console send frame"))?;
-        let (state, _effects) = state
-            .reconcile(SendEvidence::AbsentRedispatchable)
+        let (state, effects) = state
+            .reconcile(frame.frame_version, SendEvidence::AbsentRedispatchable)
             .map_err(ConsoleSendError::State)?;
+        if owner.frame_id() != frame.id || effects.as_slice() != [SendEffect::DispatchSend] {
+            return Err(ConsoleSendError::State(
+                "send redispatch was not authorized",
+            ));
+        }
         Ok(state)
     }
 
-    /// A held governed send's replay, as the frame's one dispatch owner,
-    /// reconciled on the send's own hold: whatever the runtime's evidence
-    /// reads short of an admission, it is dispatched again (the caller then
-    /// takes the hold, [`Self::take_interaction_delivery_hold`]).
-    pub(crate) fn begin_held_send_redispatch(
+    /// One guarded write consumes the hold and records dispatch. A
+    /// competing change after the evidence read leaves this caller with
+    /// the original acceptance and no permission to dispatch.
+    pub(crate) async fn begin_held_send_redispatch(
         &self,
         frame: &ConsoleFrame,
-        _owner: &SendDispatchClaim,
-    ) -> Result<SendState, ConsoleSendError> {
-        let state = SendState::from_send_frame_status(frame.status)
-            .ok_or(ConsoleSendError::State("not a console send frame"))?;
-        let (state, _effects) = state
-            .reconcile(SendEvidence::Held)
-            .map_err(ConsoleSendError::State)?;
-        Ok(state)
+        owner: &SendDispatchClaim,
+    ) -> Result<bool, ConsoleSendError> {
+        if owner.frame_id() != frame.id {
+            return Err(ConsoleSendError::State(
+                "send claim does not match the input",
+            ));
+        }
+        let transition = SendTransition::checked(
+            frame.frame_version,
+            CheckedCommand::Resume {
+                pre_submission: governed_send_submitted_nothing(frame),
+            },
+        );
+        let Some(updated) = self
+            .inner
+            .store
+            .commit_send_change(frame.mob_id.as_ref(), &frame.id, transition, None)
+            .await
+            .map_err(ConsoleSendError::Log)?
+        else {
+            return Ok(false);
+        };
+        emit_frame_updated(&self.inner, updated)
+            .await
+            .map_err(ConsoleSendError::Log)?;
+        Ok(true)
     }
 
     /// Test seam: every send observation reads `reader`'s admission
@@ -4894,7 +5229,27 @@ impl MetaConsoleAggregator {
             && matches!(native, NativeSendObservation::Admitted { .. })
             && let Some(claim) = self.inner.send_dispatch_claims.claim(&frame.id)
         {
-            accepted = self.settle_admitted_send(&frame, &claim).await?;
+            // The dispatcher can finish while we await the native read and
+            // release its claim before we acquire ours. A stale observation
+            // must neither overwrite its receipt nor turn it into an error.
+            let settled = match try_apply_owned_send(
+                &self.inner,
+                &frame,
+                &claim,
+                CheckedCommand::Admitted,
+                None,
+            )
+            .await?
+            {
+                Some(updated) => updated,
+                None => {
+                    let Some(current) = self.concurrent_send_receipt(&frame).await? else {
+                        return Ok(None);
+                    };
+                    current
+                }
+            };
+            accepted = accepted_from_frame(&settled);
         } else if frame.status == ConsoleFrameStatus::Submitted
             && native == NativeSendObservation::Absent
             && let Some(claim) = self.inner.send_dispatch_claims.claim(&frame.id)
@@ -4904,12 +5259,52 @@ impl MetaConsoleAggregator {
         Ok(Some(ConsoleSendRecovery { accepted, native }))
     }
 
+    /// Read back only a newer, settled revision of the same visible input.
+    /// A refused write alone says nothing about delivery.
+    async fn concurrent_send_receipt(
+        &self,
+        frame: &ConsoleFrame,
+    ) -> Result<Option<ConsoleFrame>, ConsoleSendError> {
+        let Some(current) = self
+            .inner
+            .store
+            .frame_by_dedupe_key_of_mob(frame.mob_id.as_ref(), &frame.dedupe_key)
+            .await
+            .map_err(ConsoleSendError::Log)?
+        else {
+            return Ok(None);
+        };
+        if current.id != frame.id
+            || current.mob_id != frame.mob_id
+            || current.dedupe_key != frame.dedupe_key
+            || current.runtime_key != frame.runtime_key
+            || current.identity != frame.identity
+            || current.interaction_id != frame.interaction_id
+            || current.session_id != frame.session_id
+            || current.conversation_id != frame.conversation_id
+            || !self
+                .timeline_frame_visible_for_query(&current, Some(current.identity.as_str()))
+                .await
+        {
+            return Ok(None);
+        }
+        if current.frame_version <= frame.frame_version
+            || SendState::from_send_frame_status(current.status).is_none_or(SendState::is_unsettled)
+        {
+            return Err(ConsoleSendError::State(
+                "send revision changed or transition refused",
+            ));
+        }
+        Ok(Some(current))
+    }
+
     /// Settle, from native admission evidence, the console sends a previous
-    /// process accepted but did not see settle. Bounded (the newest
-    /// [`send_recovery::SEND_SWEEP_WINDOW`] frames, at most
-    /// [`send_recovery::SEND_SWEEP_LIMIT`] sends, one overall deadline, and
-    /// [`send_recovery::BOOT_SEND_READ_BOUND`] per send's evidence), since it
-    /// runs before the gateway serves; a send whose evidence the store did
+    /// process accepted but did not see settle. One page runs before
+    /// serving. The first page walks up to [`send_recovery::SEND_SWEEP_WINDOW`]
+    /// indexed rows. Background pages walk up to [`send_recovery::SEND_BACKGROUND_WINDOW`],
+    /// releasing the log and yielding between pages. Each page examines up to
+    /// [`send_recovery::SEND_SWEEP_LIMIT`] sends under one deadline. Each evidence read
+    /// gets [`send_recovery::BOOT_SEND_READ_BOUND`]. A send whose store did
     /// not answer in time stays unsettled for its sender's recovery, which
     /// waits longer. Evidence only: a send whose input was admitted is
     /// settled delivered; a submitted send whose input the runtime does not
@@ -4933,17 +5328,88 @@ impl MetaConsoleAggregator {
         mob: Option<&meerkat_mob::MobId>,
         registration: Option<uuid::Uuid>,
     ) -> SendSweepOutcome {
-        let deadline = tokio::time::Instant::now() + send_recovery::SEND_SWEEP_DEADLINE;
-        let frames = match self
-            .inner
-            .store
-            .unsettled_send_frames_of_mob(
-                mob,
-                send_recovery::SEND_SWEEP_WINDOW,
-                send_recovery::SEND_SWEEP_LIMIT,
-            )
-            .await
+        let (mut result, mut before) = self.reconcile_send_page(mob, registration, None).await;
+        if let Some(first) = before
+            && mob.is_none()
         {
+            // Startup waits for one bounded page only. Keep neither a
+            // disposed aggregator nor a retired runtime alive between pages.
+            let weak = Arc::downgrade(&self.inner);
+            let scope = self.member_scope.clone();
+            tokio::spawn(async move {
+                let mut ceiling = first;
+                loop {
+                    tokio::task::yield_now().await;
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let handle = MetaConsoleAggregator {
+                        inner,
+                        member_scope: scope.clone(),
+                    };
+                    let (_, next) = handle.reconcile_send_page(None, None, Some(ceiling)).await;
+                    let Some(next) = next.filter(|n| *n < ceiling) else {
+                        break;
+                    };
+                    ceiling = next;
+                }
+            });
+            result.completed = false;
+            return result;
+        }
+        // A hosted mob's entire sweep already runs in a background
+        // task. Every page and write still requires its registration.
+        while let Some(ceiling) = before {
+            tokio::task::yield_now().await;
+            if self.sweep_permit(mob, registration).is_err() {
+                result.completed = false;
+                break;
+            }
+            let (page, next) = self
+                .reconcile_send_page(mob, registration, Some(ceiling))
+                .await;
+            result.examined += page.examined;
+            result.delivered += page.delivered;
+            result.lost += page.lost;
+            result.completed &= page.completed;
+            before = next.filter(|n| *n < ceiling);
+        }
+        result
+    }
+
+    /// Both launches share the same read budget. Never cancel a settlement
+    /// that already holds a claim and may have committed to the log.
+    async fn read_send_page(
+        &self,
+        mob: Option<&meerkat_mob::MobId>,
+        before: Option<u64>,
+        deadline: tokio::time::Instant,
+    ) -> ConsoleLogResult<(Vec<ConsoleFrame>, Option<u64>)> {
+        let window = if before.is_some() {
+            send_recovery::SEND_BACKGROUND_WINDOW
+        } else {
+            send_recovery::SEND_SWEEP_WINDOW
+        };
+        tokio::time::timeout_at(
+            deadline,
+            self.inner.store.send_recovery_page(
+                mob,
+                before,
+                window,
+                send_recovery::SEND_SWEEP_LIMIT,
+            ),
+        )
+        .await?
+    }
+
+    async fn reconcile_send_page(
+        &self,
+        mob: Option<&meerkat_mob::MobId>,
+        registration: Option<uuid::Uuid>,
+        before: Option<u64>,
+    ) -> (SendSweepOutcome, Option<u64>) {
+        let deadline = tokio::time::Instant::now() + send_recovery::SEND_SWEEP_DEADLINE;
+        let (frames, mut next) = match self.read_send_page(mob, before, deadline).await {
             Ok(frames) => frames,
             Err(error) => {
                 tracing::warn!(
@@ -4951,12 +5417,12 @@ impl MetaConsoleAggregator {
                     %error,
                     "console send reconciliation could not list unsettled sends"
                 );
-                return SendSweepOutcome::default();
+                return (SendSweepOutcome::default(), None);
             }
         };
         let mut outcome = SendSweepOutcome::default();
-        // Cut at its limit, the sweep leaves the sends past it to the next.
-        let mut completed = frames.len() < send_recovery::SEND_SWEEP_LIMIT;
+        let mut completed = true;
+        let mut oldest_examined = before;
         for frame in frames {
             if tokio::time::Instant::now() >= deadline {
                 tracing::warn!(
@@ -4964,9 +5430,19 @@ impl MetaConsoleAggregator {
                     "console send reconciliation stopped at its deadline"
                 );
                 completed = false;
+                next = oldest_examined;
                 break;
             }
+            oldest_examined = frame.cursor.seq();
             outcome.examined += 1;
+            if frame.status == ConsoleFrameStatus::Unrecognized {
+                tracing::warn!(
+                    frame_id = %frame.id,
+                    "unknown stored send status needs repair"
+                );
+                completed = false;
+                continue;
+            }
             let Some(claim) = self.inner.send_dispatch_claims.claim(&frame.id) else {
                 // Another owner holds the send's dispatch (a live send, or
                 // the sweep of an earlier registration): the send is left
@@ -4975,8 +5451,9 @@ impl MetaConsoleAggregator {
                 completed = false;
                 continue;
             };
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let observed = self
-                .observe_native_send(&frame, send_recovery::BOOT_SEND_READ_BOUND)
+                .observe_native_send(&frame, remaining.min(send_recovery::BOOT_SEND_READ_BOUND))
                 .await;
             if matches!(observed, NativeSendObservation::Unknown { .. }) {
                 completed = false;
@@ -5023,38 +5500,26 @@ impl MetaConsoleAggregator {
             }
         }
         outcome.completed = completed;
-        outcome
+        (outcome, next)
     }
 
-    /// How many console sends a previous process accepted and did not see
-    /// settle, counted without settling any: the sends
-    /// [`Self::reconcile_interrupted_sends`] would examine. A candidate
-    /// launch's census of what it leaves to the authoritative launch.
-    pub(crate) async fn unsettled_send_count(&self) -> usize {
+    /// A candidate launch reads the first page only, without settling
+    /// anything. A failed census must not report an empty log.
+    pub(crate) async fn unsettled_send_count(&self) -> Option<usize> {
         self.unsettled_send_count_of_mob(None).await
     }
 
-    /// [`Self::unsettled_send_count`] of the mob `mob` alone (none for the
-    /// host's default mob).
-    async fn unsettled_send_count_of_mob(&self, mob: Option<&meerkat_mob::MobId>) -> usize {
-        match self
-            .inner
-            .store
-            .unsettled_send_frames_of_mob(
-                mob,
-                send_recovery::SEND_SWEEP_WINDOW,
-                send_recovery::SEND_SWEEP_LIMIT,
-            )
-            .await
-        {
-            Ok(frames) => frames.len(),
+    async fn unsettled_send_count_of_mob(&self, mob: Option<&meerkat_mob::MobId>) -> Option<usize> {
+        let deadline = tokio::time::Instant::now() + send_recovery::SEND_SWEEP_DEADLINE;
+        match self.read_send_page(mob, None, deadline).await {
+            Ok((frames, _)) => Some(frames.len()),
             Err(error) => {
                 tracing::warn!(
                     mob = mob.map(meerkat_mob::MobId::as_str),
                     %error,
                     "console send census could not list unsettled sends"
                 );
-                0
+                None
             }
         }
     }
@@ -5079,8 +5544,8 @@ impl MetaConsoleAggregator {
             tracing::warn!(
                 mob = mob.as_str(),
                 unsettled,
-                "candidate launch census: the console sends of this mob a previous process left \
-                 unsettled stay so; the authoritative launch settles them"
+                first_page_only = true,
+                "candidate launch census: leaves this mob's unsettled console sends to the authoritative launch"
             );
             writers.sweep_over(&runtime_key, registration, false);
             return;
@@ -5095,6 +5560,7 @@ impl MetaConsoleAggregator {
                 examined = outcome.examined,
                 delivered = outcome.delivered,
                 lost = outcome.lost,
+                completed = outcome.completed,
                 "reconciled the interrupted console sends of a mob"
             );
         }
@@ -5295,6 +5761,45 @@ impl MetaConsoleAggregator {
             return Err(ConsoleSendError::UnknownIdentity(request.identity));
         }
         Box::pin(self.send_scoped(request, scope, sender)).await
+    }
+
+    /// An authenticated file message uses the same owner and replay path
+    /// as a Console send. The recipient must already have the exact grant.
+    pub(crate) async fn send_with_files(
+        &self,
+        request: ConsoleSendRequest,
+        mob: Option<&meerkat_mob::MobId>,
+        scope: &ConsoleSendScope,
+        sender: Option<&ConsoleSender>,
+        files: &Arc<dyn ConsoleFileAdmission>,
+    ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
+        if self.names_another_mob(mob)? {
+            return Err(ConsoleSendError::UnknownIdentity(request.identity));
+        }
+        Box::pin(self.send_scoped_as(request, scope, sender, ConsoleMemberInput::Files(files)))
+            .await
+    }
+
+    /// [`Self::send_for_mob`] for the fire of a Console caller's scheduled
+    /// send: the lane has `fire` read against the member it finds for the
+    /// send, before it reserves or records anything for it
+    /// ([`crate::schedule_wiring::ConsoleFire`]). A fire that read does not
+    /// let through is not sent: the answer is an error, and `fire` keeps
+    /// why.
+    pub(crate) async fn send_for_mob_of_a_fire(
+        &self,
+        request: ConsoleSendRequest,
+        mob: Option<&meerkat_mob::MobId>,
+        scope: &ConsoleSendScope,
+        sender: Option<&ConsoleSender>,
+        fire: &crate::schedule_wiring::ConsoleFire,
+    ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
+        validate_send_request(&request)?;
+        if self.names_another_mob(mob)? {
+            return Err(ConsoleSendError::UnknownIdentity(request.identity));
+        }
+        Box::pin(self.send_scoped_as(request, scope, sender, ConsoleMemberInput::Scheduled(fire)))
+            .await
     }
 
     /// [`Self::send_for_mob`] for a send made as the operator's urgent
@@ -5565,6 +6070,7 @@ impl MetaConsoleAggregator {
         if let Some(mark) = operator_notice {
             crate::operator_notice::record_on_frame_payload(&mut new_frame.payload, mark);
         }
+        authorize_send_reservation(self.inner.store.as_ref())?;
         let witness = FrameWitness::of_capture(new_frame.source.member_provenance.take());
         let outcome = append_frame(&self.inner, new_frame, witness, FrameWriter::SendOrMark)
             .await
@@ -5586,12 +6092,15 @@ impl MetaConsoleAggregator {
                 frame: outcome.frame.clone(),
             });
         let accepted = accepted_from_frame(&outcome.frame);
-        if scope.is_scoped() && claim.is_none() {
-            // A concurrent identical send holds the claim; it finds this
-            // frame and owns its dispatch.
+        let Some(claim) =
+            claim.or_else(|| self.inner.send_dispatch_claims.claim(&outcome.frame.id))
+        else {
             return Ok(ScopedReservation::Replay(accepted));
-        }
-        Ok(ScopedReservation::Fresh(accepted, claim))
+        };
+        self.inner
+            .send_dispatch_claims
+            .remember(&outcome.frame.id, outcome.frame.frame_version);
+        Ok(ScopedReservation::Fresh(accepted, Some(claim)))
     }
 
     async fn runtime_key_for_identity_first_send(
@@ -5730,16 +6239,14 @@ impl MetaConsoleAggregator {
         mob: Option<&meerkat_mob::MobId>,
         input_frame_id: &str,
     ) -> Result<(), ConsoleSendError> {
-        let mob = self.mob_as_stored(mob);
-        update_frame_status_and_emit(
-            &self.inner,
-            mob.as_ref(),
+        self.transition_send(
+            mob,
             input_frame_id,
-            ConsoleFrameStatus::DeliveryFailed,
+            SendTransition::ReportRefusal,
+            None,
+            "send has already settled or the input is unavailable",
         )
         .await
-        .map_err(ConsoleSendError::Log)?;
-        Ok(())
     }
 
     /// A governed dispatch held past its door's budget: nothing was
@@ -5824,6 +6331,8 @@ impl MetaConsoleAggregator {
     /// (its `bound_session_id`): the runtime's evidence of the send is read
     /// there from now on. From here the send is delivered or fails, and is
     /// never held.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "Used only in one of the split unit test builds")]
     pub(crate) async fn mark_interaction_submitted(
         &self,
         input_frame_id: &str,
@@ -5833,8 +6342,8 @@ impl MetaConsoleAggregator {
             .await
     }
 
-    /// [`Self::mark_interaction_submitted`] for the send of the mob `mob`
-    /// (none for the host's default mob).
+    /// Record the bound session for the send's own mob. The default
+    /// mob has no stored ID.
     pub(crate) async fn mark_interaction_submitted_of_mob(
         &self,
         mob: Option<&meerkat_mob::MobId>,
@@ -5865,16 +6374,6 @@ impl MetaConsoleAggregator {
     /// once the runtime's evidence shows its input admitted, and a later
     /// process settles it from evidence as any send a stopped process left
     /// submitted.
-    pub(crate) async fn mark_interaction_unresolved(
-        &self,
-        input_frame_id: &str,
-    ) -> Result<(), ConsoleSendError> {
-        self.mark_interaction_unresolved_of_mob(None, input_frame_id)
-            .await
-    }
-
-    /// [`Self::mark_interaction_unresolved`] for the send of the mob `mob`
-    /// (none for the host's default mob).
     pub(crate) async fn mark_interaction_unresolved_of_mob(
         &self,
         mob: Option<&meerkat_mob::MobId>,
@@ -5937,10 +6436,12 @@ impl MetaConsoleAggregator {
         refused: &'static str,
     ) -> Result<(), ConsoleSendError> {
         let mob = self.mob_as_stored(mob);
+        let transition =
+            transition.for_dispatch(self.inner.send_dispatch_claims.revision(input_frame_id));
         let Some(updated) = self
             .inner
             .store
-            .transition_send_frame_of_mob(mob.as_ref(), input_frame_id, transition, note)
+            .commit_send_change(mob.as_ref(), input_frame_id, transition, note)
             .await
             .map_err(ConsoleSendError::Log)?
         else {
@@ -5965,12 +6466,20 @@ impl MetaConsoleAggregator {
     pub(crate) async fn settle_absent_submission(
         &self,
         frame: &ConsoleFrame,
-        _owner: &SendDispatchClaim,
+        owner: &SendDispatchClaim,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
+        if owner.frame_id() != frame.id {
+            return Err(ConsoleSendError::State(
+                "send claim does not match the input",
+            ));
+        }
         let state = SendState::from_send_frame_status(frame.status)
             .ok_or(ConsoleSendError::State("not a console send frame"))?;
         match state
-            .reconcile(SendEvidence::Absent(self.absent_read(&frame.id)))
+            .reconcile(
+                frame.frame_version,
+                SendEvidence::Absent(self.absent_read(&frame.id)),
+            )
             .map_err(ConsoleSendError::State)?
         {
             (SendState::DeliveryFailed, _) => {}
@@ -5983,10 +6492,10 @@ impl MetaConsoleAggregator {
         let Some(updated) = self
             .inner
             .store
-            .transition_send_frame_of_mob(
+            .commit_send_change(
                 frame.mob_id.as_ref(),
                 &frame.id,
-                SendTransition::MarkDeliveryFailed,
+                SendTransition::checked(frame.frame_version, CheckedCommand::AbsentAfterRestart),
                 Some((
                     "delivery_failure",
                     json!({"reason": "outcome_unknown", "retryable": true}),
@@ -5997,7 +6506,7 @@ impl MetaConsoleAggregator {
         else {
             return Ok(accepted_from_frame(frame));
         };
-        let accepted = accepted_from_frame(&updated);
+        let accepted = accepted_from_frame(&updated.frame);
         emit_frame_updated(&self.inner, updated)
             .await
             .map_err(ConsoleSendError::Log)?;
@@ -6008,13 +6517,8 @@ impl MetaConsoleAggregator {
     /// compare-and-set, so of concurrent replays exactly one gets `true` and
     /// dispatches; one that finds the hold taken gets `false` and dispatches
     /// nothing.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the console's door marks a send through the form that takes its mob; the rows of a send that names no mob call this one"
-        )
-    )]
+    #[cfg(test)]
+    #[allow(dead_code, reason = "Used only in one of the split unit test builds")]
     pub(crate) async fn take_interaction_delivery_hold(
         &self,
         input_frame_id: &str,
@@ -6026,6 +6530,8 @@ impl MetaConsoleAggregator {
     /// [`Self::take_interaction_delivery_hold`] for the send of the mob `mob`
     /// (none for the host's default mob): the hold of a frame of another mob
     /// under the id is not taken.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "Used only in one of the split unit test builds")]
     pub(crate) async fn take_interaction_delivery_hold_of_mob(
         &self,
         mob: Option<&meerkat_mob::MobId>,
@@ -6041,10 +6547,21 @@ impl MetaConsoleAggregator {
         else {
             return Ok(false);
         };
-        emit_frame_updated(&self.inner, taken)
-            .await
-            .map_err(ConsoleSendError::Log)?;
+        emit_frame_updated(
+            &self.inner,
+            ConsoleSendCommit {
+                frame: taken,
+                marker: None,
+            },
+        )
+        .await
+        .map_err(ConsoleSendError::Log)?;
         Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unresolved_write_gate(&self) -> &std::sync::OnceLock<UnresolvedWriteGate> {
+        &self.inner.unresolved_write_gate
     }
 
     /// Whether a live dispatch owns the send frame `frame_id`.
@@ -6069,16 +6586,14 @@ impl MetaConsoleAggregator {
         mob: Option<&meerkat_mob::MobId>,
         input_frame_id: &str,
     ) -> Result<(), ConsoleSendError> {
-        let mob = self.mob_as_stored(mob);
-        update_frame_status_and_emit(
-            &self.inner,
-            mob.as_ref(),
+        self.transition_send(
+            mob,
             input_frame_id,
-            ConsoleFrameStatus::Delivered,
+            SendTransition::ObserveAdmission,
+            None,
+            "send has already settled or the input is unavailable",
         )
         .await
-        .map_err(ConsoleSendError::Log)?;
-        Ok(())
     }
 
     pub async fn mark_steer_interaction_delivered(
@@ -6099,17 +6614,26 @@ impl MetaConsoleAggregator {
         interaction_id: &str,
     ) -> Result<(), ConsoleSendError> {
         let mob = self.mob_as_stored(mob);
-        let Some(updated) = update_frame_status_and_emit(
-            &self.inner,
-            mob.as_ref(),
-            input_frame_id,
-            ConsoleFrameStatus::Delivered,
-        )
-        .await
-        .map_err(ConsoleSendError::Log)?
+        let Some(updated) = self
+            .inner
+            .store
+            .commit_send_change(
+                mob.as_ref(),
+                input_frame_id,
+                SendTransition::ObserveAdmission
+                    .for_dispatch(self.inner.send_dispatch_claims.revision(input_frame_id)),
+                None,
+            )
+            .await
+            .map_err(ConsoleSendError::Log)?
         else {
-            return Ok(());
+            return Err(ConsoleSendError::State(
+                "steer input no longer awaits admission",
+            ));
         };
+        let updated = emit_frame_updated(&self.inner, updated)
+            .await
+            .map_err(ConsoleSendError::Log)?;
         append_steer_delivery_terminal(&self.inner, &updated, interaction_id)
             .await
             .map_err(ConsoleSendError::Log)?;
@@ -6976,17 +7500,12 @@ async fn retire_captured_console_members(
     stale_members: Vec<(MobHandle, meerkat_mob::ids::AgentIdentity)>,
 ) -> Result<(), String> {
     for (handle, member_id) in stale_members {
-        match handle.retire(member_id).await {
-            Ok(()) => {}
-            Err(err) if lifecycle_archive_cleanup_completed(&err.to_string()) => {}
-            Err(err) => return Err(err.to_string()),
-        }
+        handle
+            .retire(member_id)
+            .await
+            .map_err(|err| err.to_string())?;
     }
     Ok(())
-}
-
-fn lifecycle_archive_cleanup_completed(error: &str) -> bool {
-    is_recoverable_lifecycle_cleanup_error(error)
 }
 
 fn explicit_identity_query_needs_session_history_backfill(frames: &[ConsoleFrame]) -> bool {
@@ -7373,10 +7892,105 @@ async fn identity_runtime_topology_peers(
         .collect()
 }
 
+/// The mobs below a registration ([`mobs_below_the_registration`]), read at
+/// most once for each registration that one read of identities asks about.
+#[derive(Default)]
+struct MobsBelow(HashMap<uuid::Uuid, Vec<(meerkat_mob::MobId, MobHandle)>>);
+
+impl MobsBelow {
+    /// The mobs below `entry`'s registration; none without a mob tool state.
+    async fn of(&mut self, entry: &RuntimeEntry) -> &[(meerkat_mob::MobId, MobHandle)] {
+        let below = match self.0.remove(&entry.registration_id) {
+            Some(below) => below,
+            None => match entry.runtime.agent_mob_mcp_state() {
+                Some(state) => Box::pin(mobs_below_the_registration(entry, &state)).await,
+                None => Vec::new(),
+            },
+        };
+        self.0
+            .entry(entry.registration_id)
+            .or_insert(below)
+            .as_slice()
+    }
+}
+
+/// Whether `handle`'s mob holds the member `member` seated and not
+/// materialized in this process, on the session `expected`.
+async fn member_unmaterialized_on(
+    handle: &MobHandle,
+    member: &AgentIdentity,
+    expected: &meerkat_core::SessionId,
+) -> bool {
+    handle.member_unmaterialized(member)
+        && handle
+            .resolve_bridge_session_id_observation(member)
+            .await
+            .as_ref()
+            == Some(expected)
+}
+
+/// Whether Core holds the member `record` names, on the session
+/// `session_id`, seated and not materialized in this process (Dormant, or
+/// being woken).
+///
+/// A read of an identity (its inspection, the list of identities) asks for
+/// no history pass of such a session. The pass would read the member's
+/// whole committed session from the store, and nothing of it changes until
+/// the member runs: its wake changes the machine state, and the pass after
+/// it reads the session. An explicit read of its timeline reads it on
+/// demand (`session_backfill_targets_for_identity_of`), as it does for the
+/// runtime-wide sweep, which leaves such a member out for the same reason.
+///
+/// The member is looked up by its name: in the registration's own mob, or,
+/// for a member of a mob below the registration (named by its mob and its
+/// name there), in that mob (`below`). No member is listed and none is
+/// asked for its status. `false` when no such member holds the session: the
+/// pass is asked for, as it was.
+async fn record_member_unmaterialized(
+    entry: &RuntimeEntry,
+    record: &ConsoleIdentityRecord,
+    session_id: &str,
+    below: &mut MobsBelow,
+) -> bool {
+    let Ok(expected) = meerkat_core::SessionId::parse(session_id) else {
+        return false;
+    };
+    let member =
+        crate::member_comms_id::roster_member_id_for_supplied_id(&record.runtime_member_id);
+    if member_unmaterialized_on(&entry.runtime.handle(), &member, &expected).await {
+        return true;
+    }
+    let Some((mob_id, name)) =
+        crate::console_member_ref::parse_nested_member_identity(&record.runtime_member_id)
+    else {
+        return false;
+    };
+    if record.labels.get("source_mob_id").map(String::as_str) != Some(mob_id) {
+        return false;
+    }
+    let Some((_, handle)) = below
+        .of(entry)
+        .await
+        .iter()
+        .find(|(nested, _)| nested.as_str() == mob_id)
+    else {
+        return false;
+    };
+    member_unmaterialized_on(
+        handle,
+        &crate::member_comms_id::mob_member_id(name),
+        &expected,
+    )
+    .await
+}
+
 /// Ask for a session-history backfill of each listed live identity's session
 /// whose pass would read it now ([`identity_read_backfill_due`]): every read
 /// asks again for a session whose history may have moved since its last
 /// pass, and none for a session whose last pass already read what it holds.
+/// None is asked for a member that is not materialized
+/// ([`record_member_unmaterialized`]): what the record says of its health
+/// does not tell that.
 fn spawn_identity_backfills_for_records(
     inner: Arc<AggregatorInner>,
     records: &[ConsoleIdentityRecord],
@@ -7407,7 +8021,18 @@ fn spawn_identity_backfills_for_records(
     let activity = BackfillActivity::begin(&inner);
     tokio::spawn(async move {
         let _activity = activity;
+        let mut below = MobsBelow::default();
         for target in targets {
+            if Box::pin(record_member_unmaterialized(
+                &target.entry,
+                &target.record,
+                &target.session_id,
+                &mut below,
+            ))
+            .await
+            {
+                continue;
+            }
             if !Box::pin(identity_read_backfill_due(&inner, &target)).await {
                 continue;
             }
@@ -7515,6 +8140,13 @@ async fn identity_read_backfill_due(
     }
 }
 
+/// The key a session is held under once a live frame's opportunistic
+/// refresh has asked for it: the runtime key of the registration its member
+/// was found in, and the session.
+fn opportunistic_backfill_key(runtime_key: &str, session_id: &str) -> String {
+    format!("{runtime_key}:session-history:{session_id}")
+}
+
 /// Whether `target`'s session is asked for by a live frame's opportunistic
 /// refresh for the first time in this process.
 async fn first_opportunistic_backfill(
@@ -7525,10 +8157,28 @@ async fn first_opportunistic_backfill(
         .opportunistic_session_backfills
         .lock()
         .await
-        .insert(format!(
-            "{}:session-history:{}",
-            target.entry.runtime_key, target.session_id
+        .insert(opportunistic_backfill_key(
+            &target.entry.runtime_key,
+            &target.session_id,
         ))
+}
+
+/// Whether a live frame's opportunistic refresh has asked for the session
+/// `session_id` of the registration under `runtime_key` in this process
+/// ([`first_opportunistic_backfill`] holds it from the moment its member was
+/// found, whatever became of the pass). The lookup of a frame's member
+/// lists every member of the runtime, and for such a session it ends in
+/// that answer: a live frame asks here first.
+async fn opportunistic_backfill_asked(
+    inner: &Arc<AggregatorInner>,
+    runtime_key: &str,
+    session_id: &str,
+) -> bool {
+    backfill_owner(inner)
+        .opportunistic_session_backfills
+        .lock()
+        .await
+        .contains(&opportunistic_backfill_key(runtime_key, session_id))
 }
 
 async fn member_sources_for_entry(entry: &RuntimeEntry) -> Vec<ResolvedConsoleMember> {
@@ -7845,8 +8495,7 @@ fn spawn_console_send_dispatch(
     producer: (ResolvedConsoleMember, Arc<dyn ConsoleVisibilityPolicy>),
     turn: (ContentInput, Vec<meerkat_core::skills::SkillKey>),
     handling_mode: meerkat_core::types::HandlingMode,
-    dispatching: SendState,
-    owned: (ConsoleFrame, Option<SendDispatchClaim>),
+    owned: (ConsoleFrame, SendDispatchClaim),
     interaction_id: String,
 ) {
     let (resolved, host_policy) = producer;
@@ -7855,7 +8504,6 @@ fn spawn_console_send_dispatch(
     tokio::spawn(async move {
         // The claim names this task the frame's dispatch owner until it
         // settles the frame (dropped at the end of the task).
-        let _claim = claim;
         // The sender's requester and label, as the send's own frame recorded
         // them, so a redispatch after a restart carries the same ones.
         // So does its notice mark: a frame whose recorded notice this
@@ -7876,20 +8524,16 @@ fn spawn_console_send_dispatch(
         match dispatched {
             Ok(()) => {
                 faults::after_console_admission();
-                let _ = dispatching.apply(SendTransition::MarkDelivered);
-                if let Err(err) = update_frame_status_and_emit(
-                    &inner,
-                    user_frame.mob_id.as_ref(),
-                    &user_frame.id,
-                    ConsoleFrameStatus::Delivered,
-                )
-                .await
+                if let Err(err) =
+                    apply_owned_send(&inner, &user_frame, &claim, CheckedCommand::Delivered, None)
+                        .await
                 {
                     tracing::warn!(
                         frame_id = %user_frame.id,
                         error = %err,
-                        "failed to update console send delivery status"
+                        "could not confirm console admission, recovery required"
                     );
+                    return;
                 }
                 if handling_mode == HandlingMode::Steer
                     && let Err(err) =
@@ -7904,11 +8548,7 @@ fn spawn_console_send_dispatch(
                 }
             }
             Err(err) => {
-                let _ = dispatching.apply(SendTransition::MarkDeliveryFailed);
-                // The typed failure frame commits before the input frame turns
-                // `delivery_failed`: anyone who observes that status (a stream
-                // subscriber, a timeline query) can already read why.
-                let failure_frame = NewConsoleFrame {
+                let mut failure_frame = NewConsoleFrame {
                     mob_id: user_frame.mob_id.clone(),
                     id: None,
                     dedupe_key: format!("delivery-failed:{}", user_frame.id),
@@ -7932,7 +8572,31 @@ fn spawn_console_send_dispatch(
                     parent_frame_id: Some(user_frame.id.clone()),
                     caused_by_frame_id: Some(user_frame.id.clone()),
                 };
-                if let Err(append_err) = append_and_emit_written_by(
+                // Redact before persisting either copy. Commit the reason
+                // with the transition before projecting a timeline message.
+                redact_frame(host_policy.as_ref(), &mut failure_frame);
+                let evidence = if failure_frame.payload.is_object() {
+                    failure_frame.payload.clone()
+                } else {
+                    json!({"reason":"dispatch_refused"})
+                };
+                if let Err(error) = apply_owned_send(
+                    &inner,
+                    &user_frame,
+                    &claim,
+                    CheckedCommand::Failed,
+                    Some(("delivery_failure", evidence)),
+                )
+                .await
+                {
+                    tracing::warn!(
+                        frame_id = %user_frame.id,
+                        %error,
+                        "console refusal not committed, recovery required"
+                    );
+                    return;
+                }
+                if let Err(error) = append_and_emit_written_by(
                     &inner,
                     failure_frame,
                     host_policy,
@@ -7941,22 +8605,9 @@ fn spawn_console_send_dispatch(
                 .await
                 {
                     tracing::warn!(
-                        error = %append_err,
-                        "failed to append console send failure frame"
-                    );
-                }
-                if let Err(update_err) = update_frame_status_and_emit(
-                    &inner,
-                    user_frame.mob_id.as_ref(),
-                    &user_frame.id,
-                    ConsoleFrameStatus::DeliveryFailed,
-                )
-                .await
-                {
-                    tracing::warn!(
                         frame_id = %user_frame.id,
-                        error = %update_err,
-                        "failed to update console send failure status"
+                        %error,
+                        "console failure projection missing, evidence retained on the input"
                     );
                 }
             }
@@ -8304,6 +8955,19 @@ struct RuntimeNoticeObservation {
     verified_settled_digest: Option<String>,
     retained_bytes: usize,
     frontier_anchor: Option<(String, String)>,
+    /// The cursor the anchor frame was read at. Where the log's revision
+    /// moved, the anchor is looked for at that cursor again
+    /// ([`member_frames_stand`]): its key at another cursor says the log
+    /// gave its cursors out again.
+    frontier_anchor_cursor: u64,
+    /// How many frames of the member the scans read at or below
+    /// `observed_through`, of every session and kind: what the log is asked
+    /// to count when its revision moves ([`member_frames_stand`]).
+    member_frames: u64,
+    /// Those of `member_frames` that are no streamed delta rows. The
+    /// console's own compaction removes delta rows from below a place
+    /// without moving the revision, so only this count is held to.
+    member_frames_without_deltas: u64,
     restoration_search: Option<HistoryRestorationSearch>,
     /// The mob the observed member is of when its registration is the
     /// console events of a mob beside the host's default mob
@@ -8335,6 +8999,9 @@ impl Default for RuntimeNoticeObservation {
             verified_settled_digest: None,
             retained_bytes: 0,
             frontier_anchor: None,
+            frontier_anchor_cursor: 0,
+            member_frames: 0,
+            member_frames_without_deltas: 0,
             restoration_search: None,
             mob_id: None,
         }
@@ -8614,6 +9281,67 @@ fn attempt_strings(attempts: &BTreeSet<(uuid::Uuid, uuid::Uuid)>) -> BTreeSet<(S
         .collect()
 }
 
+/// Whether nothing of `session_id` moved since the last clean pass of
+/// `entry`'s registration read it, as far as a pass can tell once it has made
+/// its observation of the console log and before it asks its runtime
+/// anything. With the member settled as well, a pass over such a session
+/// would read the session's whole document and project it, to publish what
+/// the log already holds.
+///
+/// All of this holds then:
+///
+/// - `authority`, the session's committed boundary as the pass read it at
+///   its start, is the one the last clean pass read
+///   (`session_backfill_authorities`): nothing was committed to the session
+///   since. A store that answers no bounded authority never gets here.
+/// - `observation` was verified against the document that pass read, with
+///   the member settled, and no notice or assistant row of the session lies
+///   past what was verified. An observation that was built from the log
+///   again is verified against nothing: one whose cache entry was evicted,
+///   whose log was cleared or lost frames, or whose registration is another.
+///   So the committed boundary alone never says a session is unchanged.
+/// - Every attempt the observation names was read on a finalized input
+///   (`finalized_notice_attempts`), so none can read otherwise and the
+///   runtime need not be asked about any; and those attempts are the
+///   settled attempts of the image published last. Being kept as finalized
+///   does not say that: a pass keeps an attempt it read finalized before it
+///   reads the document, and publishes nothing when that read fails.
+fn session_unchanged_since_last_clean_pass(
+    inner: &AggregatorInner,
+    entry: &RuntimeEntry,
+    watermark_runtime_key: &str,
+    authority: &meerkat_runtime::RuntimeSessionAuthority,
+    session_id: &str,
+    observation: &RuntimeNoticeObservation,
+) -> bool {
+    let read_by_last_clean_pass = inner
+        .session_backfill_authorities
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(watermark_runtime_key)
+        == Some(authority);
+    if !read_by_last_clean_pass
+        || !observation.verified_assistant_settled
+        || observation.verified_history_digest.is_none()
+        || observation.verified_relevant_frontier < observation.relevant_frontier
+        || observation.verified_assistant_frontier < observation.assistant_frontier
+    {
+        return false;
+    }
+    let every_attempt_finalized = observation.attempts.is_empty()
+        || inner
+            .finalized_notice_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(entry.runtime_key.clone(), session_id.to_string()))
+            .is_some_and(|finalized| observation.attempts.is_subset(finalized));
+    // The settled attempts are every attempt once each is finalized: before
+    // that the settled set is not known without asking the runtime.
+    every_attempt_finalized
+        && observation.verified_settled_digest.as_deref()
+            == Some(settled_attempts_digest(&attempt_strings(&observation.attempts)).as_str())
+}
+
 /// Drop what the passes of `entry`'s registration kept of the sessions none
 /// of its members holds any more; `held` are the sessions its listed
 /// members hold now. A retired member's session, the one a member held
@@ -8715,6 +9443,86 @@ mod session_pass_floors {
     }
 }
 
+/// Whether the frames of the member `identity` of the mob `mob` that
+/// `observation` folded all stand, though the log's revision is no longer
+/// the one they were read under (`observation.prefix_revision`).
+///
+/// The log gives a new frame a cursor above every cursor it gave before, so
+/// no frame appears at or below the place, `observed_through`, and a frame
+/// below it can only go. The log counts the member's frames up to the place
+/// by the member's index: the count the scans made says none went. A lower
+/// count can be the console's own compaction, which removes a streamed
+/// block's delta rows from below a place and moves no revision; then the
+/// frames that are no delta rows are counted, and when those all stand the
+/// place does: the fold keeps nothing of a delta row but a frontier, and a
+/// delta row it holds as its anchor is looked for where the place is
+/// taken up again.
+///
+/// One log gives cursors out again: a log that names no mob, once its
+/// frames were cleared. Cleared through this console's own store, the log
+/// answers no count (below). Cleared by another holder of its file, it can
+/// hold as many frames of the member below the place as before, all of
+/// them other frames. So the frame the fold holds as its anchor must still
+/// be stored at the cursor it was read at: its key at another cursor, or
+/// nowhere, costs the place.
+///
+/// False for a log that does not answer: one that cannot count by member,
+/// and one whose frames were cleared or removed through it since, after
+/// which a cursor can be given out again. The place is then dropped and the
+/// member's frames are read from the first, as they were at every moved
+/// revision before. Not told by any count: a frame rewritten in place by
+/// another holder of the log, which no revision of the console's own
+/// connection tells either.
+async fn member_frames_stand(
+    inner: &AggregatorInner,
+    mob: Option<&meerkat_mob::MobId>,
+    identity: &str,
+    observation: &mut RuntimeNoticeObservation,
+) -> ConsoleLogResult<bool> {
+    let Some(since) = observation.prefix_revision.clone() else {
+        return Ok(false);
+    };
+    // Nothing was read: there is no place to keep.
+    if observation.observed_through == 0 {
+        return Ok(false);
+    }
+    if let Some((dedupe, id)) = &observation.frontier_anchor {
+        let anchored_at = observation.frontier_anchor_cursor;
+        let in_place = inner
+            .store
+            .frame_by_dedupe_key_of_mob(mob, dedupe)
+            .await?
+            .is_some_and(|frame| frame.id == *id && frame.cursor.seq() == Some(anchored_at));
+        if !in_place {
+            return Ok(false);
+        }
+    }
+    let through = ConsoleCursor::from_seq(observation.observed_through);
+    let Some(frames) = inner
+        .store
+        .member_frames_through(&since, mob, identity, &through, true)
+        .await?
+    else {
+        return Ok(false);
+    };
+    if frames == observation.member_frames {
+        return Ok(true);
+    }
+    if frames > observation.member_frames {
+        return Ok(false);
+    }
+    let without_deltas = inner
+        .store
+        .member_frames_through(&since, mob, identity, &through, false)
+        .await?;
+    if without_deltas != Some(observation.member_frames_without_deltas) {
+        return Ok(false);
+    }
+    // The delta rows that went are counted no more.
+    observation.member_frames = frames;
+    Ok(true)
+}
+
 async fn observe_runtime_notice_attempts(
     inner: &AggregatorInner,
     runtime_key: &str,
@@ -8764,19 +9572,36 @@ async fn observe_runtime_notice_attempts_with_cache(
     } else {
         observation.observed_through == 0
     };
+    // A revision that moved does not say the member's frames below the
+    // place went: a commit of another connection moves a SQLite log's
+    // revision whatever it stored. The log is asked for the count of the
+    // member's frames up to the place, and the place is kept when they all
+    // stand; a log that cannot answer costs the place, as before.
     if observation.observed_through > observed_through
         || !anchor_valid
         || prefix_revision.is_none()
-        || observation.prefix_revision != prefix_revision
+        || (observation.prefix_revision != prefix_revision
+            && !member_frames_stand(inner, mob.as_ref(), identity, &mut observation).await?)
     {
         observation = RuntimeNoticeObservation::default();
     }
+    // What was folded stands under the revision read now
+    // ([`member_frames_stand`]).
+    let kept_across_a_moved_revision =
+        observation.observed_through > 0 && observation.prefix_revision != prefix_revision;
     observation.prefix_revision = prefix_revision.clone();
     observation.mob_id = mob;
     let mut prefix_digest = Sha256::new();
     if observation.observed_through == observed_through {
         if prefix_revision.is_none() {
             observation.prefix_digest = Some(to_hex(&prefix_digest.finalize()));
+        }
+        // Nothing lies behind the place, so no scan keeps the observation
+        // under the new revision with the count the log answered for it.
+        // It is kept here: the next observation asks the log nothing
+        // while that revision stands.
+        if kept_across_a_moved_revision {
+            cache_notice_observation(inner, key, &observation);
         }
         return Ok(observation);
     }
@@ -8827,11 +9652,19 @@ async fn observe_runtime_notice_attempts_with_cache(
                 .seq()
                 .is_some_and(|seq| seq <= observed_through)
             {
-                let anchor = Some((frame.dedupe_key.clone(), frame.id.clone()));
+                // Every frame of the member at or below the place, counted
+                // as the log counts them ([`member_frames_stand`]).
+                observation.member_frames += 1;
+                if ConsoleDeltaKind::of_delta_frame_kind(&frame.kind).is_none() {
+                    observation.member_frames_without_deltas += 1;
+                }
+                let anchor = (frame.dedupe_key.clone(), frame.id.clone());
+                let anchored_at = frame.cursor.seq().unwrap_or(0);
                 if delta_compaction::is_compactable_delta_row(&frame) {
-                    fallback_anchor = anchor;
+                    fallback_anchor = Some((anchor, anchored_at));
                 } else {
-                    observation.frontier_anchor = anchor;
+                    observation.frontier_anchor = Some(anchor);
+                    observation.frontier_anchor_cursor = anchored_at;
                 }
             }
             if frame
@@ -8945,14 +9778,28 @@ async fn observe_runtime_notice_attempts_with_cache(
     }
     // A prefix of delta rows alone still anchors, on its newest row: if
     // compaction removes it, the next observation rescans once.
-    if observation.frontier_anchor.is_none() {
-        observation.frontier_anchor = fallback_anchor;
+    if observation.frontier_anchor.is_none()
+        && let Some((anchor, anchored_at)) = fallback_anchor
+    {
+        observation.frontier_anchor = Some(anchor);
+        observation.frontier_anchor_cursor = anchored_at;
     }
-    if inner.store.history_prefix_revision().await? != prefix_revision {
-        return Err(HistoryPassRunAgain(
-            "console history prefix changed during assistant history observation; retry required",
-        )
-        .into());
+    // The revision moved while the scan read: the scan stands when every
+    // frame of the member it read still does (a commit of another
+    // connection that took none), and the pass goes on under the revision
+    // read now. Otherwise the pass is one to be run again, as before.
+    let revision_after_scan = inner.store.history_prefix_revision().await?;
+    if revision_after_scan != prefix_revision {
+        let mob = observation.mob_id.clone();
+        if revision_after_scan.is_none()
+            || !member_frames_stand(inner, mob.as_ref(), identity, &mut observation).await?
+        {
+            return Err(HistoryPassRunAgain(
+                "console history prefix changed during assistant history observation; retry required",
+            )
+            .into());
+        }
+        observation.prefix_revision = revision_after_scan;
     }
     if prefix_revision.is_none() {
         observation.prefix_digest = Some(to_hex(&prefix_digest.finalize()));
@@ -8961,19 +9808,10 @@ async fn observe_runtime_notice_attempts_with_cache(
     Ok(observation)
 }
 
-fn cache_notice_observation(
-    inner: &AggregatorInner,
-    key: (String, String, String),
-    observation: &RuntimeNoticeObservation,
-) {
-    let mut cache = inner
-        .notice_observations
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Attempt identities remain exact and independently retained: the owner
-    // can settle an attempt without a corresponding console event. Only the
-    // expensive history index is eligible for bounded frontier-only caching.
-    let retained_bytes = observation
+/// What `observation` weighs in the cache: its history index, and the few
+/// records kept beside it.
+fn notice_observation_weight(observation: &RuntimeNoticeObservation) -> usize {
+    observation
         .retained_bytes
         .saturating_add(observation.restoration_search.as_ref().map_or(0, |search| {
             std::mem::size_of::<HistoryRestorationSearch>() + search.request_digest.len()
@@ -8998,19 +9836,72 @@ fn cache_notice_observation(
                         + frame.identity.len()
                         + frame.cursor.as_str().len()
                 }),
-        );
-    if retained_bytes <= NOTICE_OBSERVATION_MAX_BYTES {
-        cache.insert(key, observation.clone());
-    } else {
-        let mut frontier = observation.clone();
-        frontier.canonical_frames = Vec::new();
-        frontier.retained_bytes = 0;
-        frontier.history_index_complete = false;
+        )
+}
+
+fn cache_notice_observation(
+    inner: &AggregatorInner,
+    key: (String, String, String),
+    observation: &RuntimeNoticeObservation,
+) {
+    let mut cache = inner
+        .notice_observations
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.insert(key, observation.clone());
+    // The history indexes of the cached sessions share one budget. While
+    // they weigh more together, the heaviest gives its index up and keeps
+    // its frontier: a long session keeps its index while the others leave
+    // room for it, and a pass after an append of it reads its new frames
+    // alone. The pass that next needs an index that went builds it again
+    // from the member's stored frames ([`rebuild_history_index`]).
+    //
+    // Attempt identities remain exact and independently retained: the owner
+    // can settle an attempt without a corresponding console event. Only the
+    // expensive history index is eligible for bounded frontier-only caching.
+    while cache
+        .entries
+        .values()
+        .map(notice_observation_weight)
+        .fold(0_usize, usize::saturating_add)
+        > NOTICE_OBSERVATION_BUDGET_BYTES
+    {
+        let Some(heaviest) = cache
+            .entries
+            .values_mut()
+            .filter(|cached| cached.retained_bytes > 0)
+            .max_by_key(|cached| cached.retained_bytes)
+        else {
+            break;
+        };
+        heaviest.canonical_frames = Vec::new();
+        heaviest.retained_bytes = 0;
+        heaviest.history_index_complete = false;
         // A restoration witness was checked with exact active reservations.
         // Dropping that index cannot carry its negative lookup forward.
-        frontier.restoration_search = None;
-        cache.insert(key, frontier);
+        heaviest.restoration_search = None;
     }
+}
+
+/// Build the history index of a session again for a pass that finds it gone
+/// from the cache: the member's stored frames are read from the first
+/// ([`cache_notice_observation`] keeps the frontier alone of the heaviest
+/// index while the cached indexes weigh more than their budget together).
+async fn rebuild_history_index(
+    inner: &AggregatorInner,
+    runtime_key: &str,
+    identity: &str,
+    session_id: &str,
+) -> ConsoleLogResult<RuntimeNoticeObservation> {
+    tracing::debug!(
+        runtime_key,
+        identity,
+        session_id,
+        "console session history: the session's history index left the cache, and its member's \
+         stored frames are read from the first to build it again"
+    );
+    observe_runtime_notice_attempts_with_cache(inner, runtime_key, identity, session_id, false)
+        .await
 }
 
 fn complete_current_history_page(
@@ -9291,6 +10182,31 @@ async fn assistant_history_prefix_is_current(
         }
     }
     Ok(observation.prefix_digest.as_deref() == Some(to_hex(&digest.finalize()).as_str()))
+}
+
+/// [`assistant_history_prefix_is_current`] for a pass that goes on to
+/// publish: a revision that moved since the observation does not end the
+/// pass when the member's frames the observation folded all stand
+/// ([`member_frames_stand`]). The pass then goes on under the revision read
+/// here.
+async fn assistant_history_prefix_stands(
+    inner: &AggregatorInner,
+    identity: &str,
+    observation: &mut RuntimeNoticeObservation,
+) -> ConsoleLogResult<bool> {
+    if assistant_history_prefix_is_current(inner, identity, observation).await? {
+        return Ok(true);
+    }
+    let revision = inner.store.history_prefix_revision().await?;
+    if revision.is_none() || observation.prefix_revision.is_none() {
+        return Ok(false);
+    }
+    let mob = observation.mob_id.clone();
+    if !member_frames_stand(inner, mob.as_ref(), identity, observation).await? {
+        return Ok(false);
+    }
+    observation.prefix_revision = revision;
+    Ok(true)
 }
 
 async fn restore_current_history_frames(
@@ -10077,6 +10993,22 @@ where
     if runtime_plane_history_target(&target.record) {
         return Ok(());
     }
+    // A launch that does not speak for its composition (a candidate) runs no
+    // pass over a session's history, whoever asks for one: its registration
+    // asks for none, and a read of the identity list or of one identity
+    // through its Console asks as it does for every launch. The frames of a
+    // session's history and the session's position are the authoritative
+    // launch's to write, into the log it runs from; the registration's
+    // census line says so once for the launch.
+    if !target.entry.runtime.speaks_for_composition() {
+        tracing::debug!(
+            runtime_key = %target.entry.runtime_key,
+            session_id = %target.session_id,
+            "candidate launch: no pass over the session's history runs here; its frames are \
+             left to the authoritative launch"
+        );
+        return Ok(());
+    }
     let _permit = inner
         .session_backfill_permits
         .clone()
@@ -10193,6 +11125,59 @@ where
     if !runtime_entry_is_current(&inner, &entry) {
         return Ok(());
     }
+    // A pass that owes the settled read, over a session nothing moved in
+    // since its last clean pass, would read the session's whole document and
+    // project it, to publish what the log already holds. It asks for the
+    // member's status first, here, as the loop below would. With the member
+    // settled nothing is ahead of the committed boundary, so the document is
+    // the one that pass read, and this pass ends: the settled read it kept
+    // as owed above is owed no more (left behind, every identities read
+    // would ask for a pass of this session). With the member not settled it
+    // goes on as before, with the status it read.
+    //
+    // A commit of the session can land between this pass's read of the
+    // boundary and its read of the status, and leave the member settled
+    // over a boundary this pass did not read. So the boundary is read
+    // again once the status says settled: the pass ends only over the
+    // boundary it began with, and reads the session otherwise.
+    //
+    // Never ended here: a pass whose observation was built from the log
+    // again (it is verified against nothing), a pass an earlier one left a
+    // settled read owed, a pass while a status read that did not answer
+    // keeps the member unasked, and a pass that owes no settled read.
+    let mut gate_read_ahead = None;
+    if assistant_refresh_requested
+        && !assistant_retry_requested
+        && status_read_not_before(&inner, &assistant_retry_key).is_none()
+        && let Some(authority) = boundary_authority.as_ref()
+        && session_unchanged_since_last_clean_pass(
+            &inner,
+            &entry,
+            &watermark_runtime_key,
+            authority,
+            &session_id,
+            &notice_observation,
+        )
+    {
+        let gate = observe_refresh(&entry, &record, &session_id, true).await;
+        note_status_read(&inner, &assistant_retry_key, gate);
+        if gate == assistant_history_refresh::AssistantHistoryRefreshGate::Settled
+            && entry
+                .runtime
+                .session_boundary_authority(&session_id)
+                .await
+                .as_ref()
+                == Some(authority)
+        {
+            inner
+                .assistant_history_retries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&assistant_retry_key);
+            return Ok(());
+        }
+        gate_read_ahead = Some(gate);
+    }
     let mut settled_attempts =
         settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
     // Only a failure-free pass may admit the pre-read authority: recording it
@@ -10210,7 +11195,10 @@ where
         // observe fresh typed idle status and no pending commit before reading.
         // A member whose last status reads did not answer is not asked again
         // before its backoff ends: the pass stays unsettled without a read.
-        let assistant_refresh_gate = if assistant_refresh_requested
+        // A status this pass read before the loop is not read again.
+        let assistant_refresh_gate = if let Some(gate) = gate_read_ahead.take() {
+            gate
+        } else if assistant_refresh_requested
             && status_read_not_before(&inner, &assistant_retry_key).is_some()
         {
             assistant_history_refresh::AssistantHistoryRefreshGate::StatusUnknown
@@ -10309,14 +11297,9 @@ where
             // Rebuild the bounded index before the owner read, then recheck
             // runtime status against that new cutoff. This needs one history
             // read, not a speculative read followed by the same read again.
-            notice_observation = observe_runtime_notice_attempts_with_cache(
-                &inner,
-                &entry.runtime_key,
-                &record.identity,
-                &session_id,
-                false,
-            )
-            .await?;
+            notice_observation =
+                rebuild_history_index(&inner, &entry.runtime_key, &record.identity, &session_id)
+                    .await?;
             settled_attempts =
                 settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
             continue;
@@ -10326,8 +11309,8 @@ where
         // failure-free unsettled pass already read at this exact committed
         // boundary, re-reading the whole document every discovery tick adds
         // nothing: skip it and leave the retry armed, so the pass that
-        // observes the member settled still performs its read. An explicit
-        // forced refresh always reads.
+        // observes the member settled still performs its read. A forced
+        // refresh is not stopped here.
         if !force_refresh
             && matches!(
                 assistant_refresh_gate,
@@ -10396,14 +11379,9 @@ where
             // A changed image cannot use a truncated index as absence proof.
             // Rebuild once, then obtain settlement before a fresh history read
             // so the original observation ordering remains intact.
-            notice_observation = observe_runtime_notice_attempts_with_cache(
-                &inner,
-                &entry.runtime_key,
-                &record.identity,
-                &session_id,
-                false,
-            )
-            .await?;
+            notice_observation =
+                rebuild_history_index(&inner, &entry.runtime_key, &record.identity, &session_id)
+                    .await?;
             settled_attempts =
                 settled_notice_attempts_of(&inner, &entry, &session_id, &notice_observation).await;
             continue;
@@ -10425,10 +11403,10 @@ where
             )
             .await?;
             if assistant_identity_history {
-                if !assistant_history_prefix_is_current(
+                if !assistant_history_prefix_stands(
                     &inner,
                     &record.identity,
-                    &notice_observation,
+                    &mut notice_observation,
                 )
                 .await?
                 {
@@ -10500,10 +11478,10 @@ where
             }
             if let Some(mut snapshot) = assistant_snapshot {
                 if !runtime_entry_is_current(&inner, &entry)
-                    || !assistant_history_prefix_is_current(
+                    || !assistant_history_prefix_stands(
                         &inner,
                         &record.identity,
-                        &notice_observation,
+                        &mut notice_observation,
                     )
                     .await?
                 {
@@ -10614,6 +11592,10 @@ where
             }
             break;
         }
+        // A log that declares a retention stores no removable transcript row
+        // older than its cutoff: a run removed such a row, or will remove
+        // it, and the session still holds the message.
+        let history_cutoff_ms = retention::history_cutoff_ms(&inner, current_time_ms());
         for (idx, message) in messages.iter().enumerate() {
             let absolute_offset = base_offset + idx;
             let frames = frames_from_session_history_message_with_namespace(
@@ -10636,6 +11618,11 @@ where
                 // history holds the message; the call, its arguments and its
                 // outcome stand in this member's own frames.
                 if frame.identity != record.identity {
+                    continue;
+                }
+                if history_cutoff_ms.is_some_and(|cutoff| frame.timestamp_ms < cutoff)
+                    && !retention::retention_keeps_kind(&frame.kind, Some(&frame.source.kind))
+                {
                     continue;
                 }
                 // The frame is of the registration's own mob: stamped
@@ -11349,10 +12336,66 @@ fn status_read_not_before(
 /// The one pass a session's event passes owe after the pass in flight
 /// ([`run_targeted_session_history_backfill`]).
 struct OwedSessionPass {
-    /// The target of the newest request the pass answers.
-    target: SessionBackfillTarget,
+    /// The newest request the pass answers, without its registration's
+    /// entry.
+    pass: WaitingSessionPass,
     /// Whether a request the pass answers was forced.
     force_refresh: bool,
+}
+
+/// A session history pass kept in its session's slot until the slot runs
+/// it ([`run_targeted_session_history_backfill`]): what was asked, without
+/// the registration's entry. An entry holds its runtime's handles, so a
+/// slot that kept one through its wait would keep a runtime that was shut
+/// down alive for that long, and a host could not open that runtime again
+/// in the same process until the wait ended. The pass gets the entry of its
+/// registration back when the slot runs it
+/// ([`Self::with_its_registration`]), if that registration still stands.
+struct WaitingSessionPass {
+    assistant_refresh: AssistantHistoryRefreshReason,
+    provenance: Option<ConsoleFrameMemberProvenance>,
+    record: ConsoleIdentityRecord,
+    session_id: String,
+    runtime_key: String,
+    registration_id: uuid::Uuid,
+    /// Whether the registration is of the console events of a mob beside
+    /// the default mob: such a registration is current among its own kind
+    /// ([`runtime_entry_is_current`]).
+    of_a_mob: bool,
+}
+
+impl WaitingSessionPass {
+    fn of(target: &SessionBackfillTarget) -> Self {
+        Self {
+            assistant_refresh: target.assistant_refresh.clone(),
+            provenance: target.provenance.clone(),
+            record: target.record.clone(),
+            session_id: target.session_id.clone(),
+            runtime_key: target.entry.runtime_key.clone(),
+            registration_id: target.entry.registration_id,
+            of_a_mob: target.entry.mob.is_some(),
+        }
+    }
+
+    /// The pass with the entry of its registration, read from the registry
+    /// now: none once that registration ended or its key holds another.
+    fn with_its_registration(self, inner: &AggregatorInner) -> Option<SessionBackfillTarget> {
+        let registry = if self.of_a_mob {
+            inner.projection_owner.as_deref().unwrap_or(inner)
+        } else {
+            inner
+        };
+        let entry = registered_entry(registry, &self.runtime_key).filter(|entry| {
+            entry.registration_id == self.registration_id && entry.mob.is_some() == self.of_a_mob
+        })?;
+        Some(SessionBackfillTarget {
+            assistant_refresh: self.assistant_refresh,
+            provenance: self.provenance,
+            entry,
+            record: self.record,
+            session_id: self.session_id,
+        })
+    }
 }
 
 /// How many times its own duration a pass an event asked for keeps the
@@ -11460,8 +12503,13 @@ fn session_pass_wait(session_id: &str, pass_took: Duration, again_in_a_row: u32)
 /// flight: the pass in flight reads for it, and what changes after that
 /// pass has read is asked again by the next discovery sweep.
 /// A pass the console log changed under ([`HistoryPassRunAgain`]) is run
-/// again by the slot after its wait, and said in the log each time. Only a
-/// refresh of every session that a host calls
+/// again by the slot after its wait, and said in the log each time. While
+/// the slot waits it holds nothing of a registration: what it owes and
+/// what it runs again are kept without the registration's entry
+/// ([`WaitingSessionPass`]) and get it back after the wait, so a runtime
+/// that is shut down while a slot of its sessions waits is not kept alive
+/// by the slot, and a registration that ended meanwhile runs nothing more.
+/// Only a refresh of every session that a host calls
 /// ([`MetaConsoleAggregator::refresh_session_history`]) reads outside the
 /// slots, each session once.
 async fn run_targeted_session_history_backfill(
@@ -11497,21 +12545,21 @@ async fn run_targeted_session_history_backfill(
                     let owed = entry.get_mut();
                     if !target.assistant_refresh.permits_session(&target.session_id)
                         && let Some(previous) = owed.as_ref()
-                        && previous.target.entry.registration_id == target.entry.registration_id
-                        && previous.target.record.identity == target.record.identity
+                        && previous.pass.registration_id == target.entry.registration_id
+                        && previous.pass.record.identity == target.record.identity
                         && previous
-                            .target
+                            .pass
                             .assistant_refresh
                             .permits_session(&target.session_id)
                     {
-                        target.assistant_refresh = previous.target.assistant_refresh.clone();
+                        target.assistant_refresh = previous.pass.assistant_refresh.clone();
                     }
                     // The pass that answers a forced request is forced,
                     // whatever is asked after it.
                     let force_refresh =
                         force_refresh || owed.as_ref().is_some_and(|pass| pass.force_refresh);
                     *owed = Some(OwedSessionPass {
-                        target,
+                        pass: WaitingSessionPass::of(&target),
                         force_refresh,
                     });
                 }
@@ -11527,8 +12575,9 @@ async fn run_targeted_session_history_backfill(
     let mut again_in_a_row: u32 = 0;
     loop {
         let started = tokio::time::Instant::now();
-        // Kept to run the pass again if the console log changes under it.
-        let again = session_keeps_pass_floor(&session_id).then(|| target.clone());
+        // Kept to run the pass again if the console log changes under it:
+        // what was asked, without the registration's entry.
+        let again = session_keeps_pass_floor(&session_id).then(|| WaitingSessionPass::of(&target));
         let run_again =
             match backfill_one_session_history(inner.clone(), target, force_refresh).await {
                 Ok(()) => None,
@@ -11560,29 +12609,41 @@ async fn run_targeted_session_history_backfill(
         };
         // The slot is held through the wait: what is asked meanwhile is
         // owed, and the pass that answers it starts when the wait ends.
+        // Nothing of the registration is held through it.
         let wait = session_pass_wait(&session_id, started.elapsed(), again_in_a_row);
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
         let mut active = inner.targeted_session_backfills.lock().await;
-        if let Some(owed) = active.get_mut(&active_key).and_then(Option::take) {
-            target = owed.target;
-            // A pass that is run again is asked as it was, whatever else is
-            // owed.
-            force_refresh = owed.force_refresh || (run_again.is_some() && force_refresh);
-            // A burst during this pass requests one trailing read. New
-            // triggers during that read can request another, without polling
-            // or retaining one job per trigger.
-            drop(active);
-            continue;
-        }
-        if let Some(again) = run_again {
-            target = again;
-            drop(active);
-            continue;
-        }
-        active.remove(&active_key);
-        return first_error.map_or(Ok(()), Err);
+        // What is owed, and a pass that is run again, get the entry of
+        // their registration back here, after the wait: a registration
+        // that ended meanwhile runs nothing more. A pass that is run again
+        // is asked as it was, whatever else is owed.
+        let run_again_forced = run_again.is_some() && force_refresh;
+        let owed = active
+            .get_mut(&active_key)
+            .and_then(Option::take)
+            .and_then(|owed| {
+                let forced = owed.force_refresh || run_again_forced;
+                owed.pass
+                    .with_its_registration(&inner)
+                    .map(|target| (target, forced))
+            });
+        // A burst during a pass requests one trailing read. New triggers
+        // during that read can request another, without polling or
+        // retaining one job per trigger.
+        let next = owed.or_else(|| {
+            run_again
+                .and_then(|again| again.with_its_registration(&inner))
+                .map(|target| (target, force_refresh))
+        });
+        let Some((next_target, next_forced)) = next else {
+            active.remove(&active_key);
+            return first_error.map_or(Ok(()), Err);
+        };
+        target = next_target;
+        force_refresh = next_forced;
+        drop(active);
     }
 }
 
@@ -11635,7 +12696,9 @@ fn spawn_session_history_backfill_for_identity(
 }
 
 /// [`spawn_session_history_backfill_for_identity`], for a session no pass
-/// has read yet.
+/// has read yet. It lists every member of the runtime to find the member's
+/// session, so a live frame that names a session already asked for does not
+/// get here ([`opportunistic_backfill_asked`]).
 fn spawn_opportunistic_session_history_backfill_for_identity(
     inner: Arc<AggregatorInner>,
     mob: Option<meerkat_mob::MobId>,
@@ -11802,23 +12865,58 @@ fn requested_member_match(
 /// The events a runtime registered for the default mob missed while its
 /// live projection lagged. A mob's registration recovers its own
 /// ([`recover_lagged_mob_events`]).
+///
+/// A lag lost events: the channel dropped what its receiver had not taken.
+/// The recovery replays from the registration's position, the log's stored
+/// watermark. Where the store no longer holds that position, or the
+/// registration has none (its log took none of its events), the loss is
+/// said in one gap marker and what the store still holds is written after
+/// it.
+///
+/// `position_kept` is the slot of the registration's live projection: the
+/// position of the last event it wrote, where the log does not have it yet.
+/// The recovery hands it to the log before it reads the stored position,
+/// puts the position of each event it replays into the slot, and hands the
+/// slot over once when the replay ends, also where it ends at an event it
+/// could not write: the next recovery then starts from the last event this
+/// one wrote. A position the log refuses stays in the slot and is said in a
+/// warning of its own. It fails no recovery, and it is handed over the next
+/// time: by the projection when it has caught up, or by the next recovery
+/// before it reads.
 async fn recover_lagged_source_events(
     inner: Arc<AggregatorInner>,
     runtime_key: &str,
     console_events: &ConsoleEventStore,
+    position_kept: &mut Option<String>,
 ) -> ConsoleLogResult<()> {
+    // The replay starts from the position the log holds, so the log is
+    // handed the one the slot still keeps first. Where that write fails the
+    // recovery runs all the same, from the position the log already holds.
+    hand_over_console_event_position_or_warn(&inner, runtime_key, position_kept).await;
     let policy = capture_host_payload_policy(&inner, runtime_key, None)?;
     let watermark = inner
         .store
         .source_watermark(runtime_key, ConsoleFrameSourceKind::ConsoleEvent)
         .await?;
-    match console_events.replay_all(watermark.as_deref()).await {
-        Ok(events) => {
-            for envelope in events {
-                project_console_event(inner.clone(), runtime_key, envelope).await?;
-            }
-        }
-        Err(err) => {
+    let replay = match watermark.as_deref() {
+        Some(position) => console_events
+            .replay_all(Some(position))
+            .await
+            .map_err(|err| {
+                format!(
+                    "{}:{}:{}",
+                    err.error, err.stream, err.requested_last_event_id
+                )
+            }),
+        // No position was asked for, as a mob's registration says it.
+        None => Err(format!(
+            "lagged:{}:",
+            crate::console_contracts::ALL_EVENTS_STREAM_NAME
+        )),
+    };
+    let held = match replay {
+        Ok(events) => events,
+        Err(reason) => {
             // The gap marker is the default mob's and is appended whatever
             // the registry holds by now, as before a frame was told its
             // writer: it names no mob, so it needs no registration.
@@ -11826,17 +12924,34 @@ async fn recover_lagged_source_events(
                 &inner,
                 runtime_key,
                 None,
-                format!(
-                    "{}:{}:{}",
-                    err.error, err.stream, err.requested_last_event_id
-                ),
+                reason,
                 policy,
                 FrameWriter::NoRegistration,
             )
             .await?;
+            // The loss is said. What the store still holds comes after it:
+            // a read from no position is never refused.
+            console_events.replay_all(None).await.unwrap_or_default()
+        }
+    };
+    // The replay puts each event's position into the slot, in the place of
+    // the one before it, and the slot is handed to the log once, when the
+    // replay ends: also where it ends at an event it could not write. The
+    // answer is the replay's.
+    let mut replayed = Ok(());
+    for envelope in held {
+        match project_console_event_keeping_its_position(inner.clone(), runtime_key, envelope).await
+        {
+            Ok(Some(position)) => *position_kept = Some(position),
+            Ok(None) => {}
+            Err(error) => {
+                replayed = Err(error);
+                break;
+            }
         }
     }
-    Ok(())
+    hand_over_console_event_position_or_warn(&inner, runtime_key, position_kept).await;
+    replayed
 }
 
 async fn append_source_gap(
@@ -12068,17 +13183,8 @@ async fn recover_lagged_mob_events(
         )
         .await?;
     }
-    match console_events.replay_all(cursor.as_deref()).await {
-        Ok(events) => {
-            for envelope in events {
-                if matches!(
-                    project_mob_console_event(inner, entry, envelope).await?,
-                    WrittenForRegistration::RegistrationEnded
-                ) {
-                    return Ok(WrittenForRegistration::RegistrationEnded);
-                }
-            }
-        }
+    let held = match console_events.replay_all(cursor.as_deref()).await {
+        Ok(events) => events,
         Err(err) => {
             if mob_write_permit(inner, entry).is_err() {
                 return Ok(WrittenForRegistration::RegistrationEnded);
@@ -12095,6 +13201,17 @@ async fn recover_lagged_mob_events(
                 FrameWriter::Registration(entry),
             )
             .await?;
+            // The loss is said. What the store still holds comes after it:
+            // a read from no position is never refused.
+            console_events.replay_all(None).await.unwrap_or_default()
+        }
+    };
+    for envelope in held {
+        if matches!(
+            project_mob_console_event(inner, entry, envelope).await?,
+            WrittenForRegistration::RegistrationEnded
+        ) {
+            return Ok(WrittenForRegistration::RegistrationEnded);
         }
     }
     Ok(WrittenForRegistration::Written)
@@ -12105,30 +13222,98 @@ async fn recover_lagged_mob_events(
 /// default mob are not projected by their key: each is projected for the
 /// registration its task was started under ([`project_mob_console_event`]),
 /// so a registration found under a mob's key here writes nothing.
+///
+/// The event's position is handed to the log with it
+/// ([`hand_over_console_event_position`]).
 async fn project_console_event(
     inner: Arc<AggregatorInner>,
     runtime_key: &str,
     envelope: crate::console_contracts::ConsoleIdentityEventEnvelope,
 ) -> ConsoleLogResult<()> {
+    let mut position =
+        project_console_event_keeping_its_position(inner.clone(), runtime_key, envelope).await?;
+    hand_over_console_event_position(&inner, runtime_key, &mut position).await
+}
+
+/// [`project_console_event`] without the write of the event's position: the
+/// position is handed back, for a task that writes many events to keep and
+/// to hand to the log when it is read
+/// ([`hand_over_console_event_position`]). `None` where the event leaves no
+/// position: no runtime is registered under the key, or the registration
+/// found there is a mob's.
+async fn project_console_event_keeping_its_position(
+    inner: Arc<AggregatorInner>,
+    runtime_key: &str,
+    envelope: crate::console_contracts::ConsoleIdentityEventEnvelope,
+) -> ConsoleLogResult<Option<String>> {
     let Some(entry) = registered_entry(&inner, runtime_key) else {
-        return Ok(());
+        return Ok(None);
     };
     if entry.mob.is_some() {
         tracing::debug!(
             runtime_key,
             "a mob's console event is projected for its registration, not by its key"
         );
-        return Ok(());
+        return Ok(None);
     }
     project_console_event_for(inner, entry, envelope).await
 }
 
-/// Project one console event for the registration `entry`.
+/// Hand the log the position a runtime registered for the default mob keeps
+/// of its console events: the cursor of the last event it wrote, stored as
+/// the log's watermark under `runtime_key`. A recovery after a lag replays
+/// from it, and nothing else reads it. The position leaves `kept` once the
+/// log has it; where the write fails it stays for the next time.
+async fn hand_over_console_event_position(
+    inner: &AggregatorInner,
+    runtime_key: &str,
+    kept: &mut Option<String>,
+) -> ConsoleLogResult<()> {
+    if let Some(position) = kept.as_deref() {
+        inner
+            .store
+            .record_source_watermark(runtime_key, ConsoleFrameSourceKind::ConsoleEvent, position)
+            .await?;
+        *kept = None;
+    }
+    Ok(())
+}
+
+/// [`hand_over_console_event_position`] for the live projection of a runtime
+/// registered for the default mob and for its recovery after a lag, which
+/// have no caller to answer: a position the log refuses is said in a
+/// warning and stays in `kept`.
+async fn hand_over_console_event_position_or_warn(
+    inner: &AggregatorInner,
+    runtime_key: &str,
+    kept: &mut Option<String>,
+) {
+    if let Err(error) = hand_over_console_event_position(inner, runtime_key, kept).await {
+        warn_position_not_written(runtime_key, &error);
+    }
+}
+
+/// A position the live projection of a runtime registered for the default
+/// mob, or its recovery after a lag, could not hand to the log. Its events
+/// are written; the projection keeps the position and hands it over the
+/// next time.
+fn warn_position_not_written(runtime_key: &str, error: &ConsoleLogError) {
+    tracing::warn!(
+        runtime_key,
+        %error,
+        "the position of a runtime's console events was not written to the console log"
+    );
+}
+
+/// Project one console event for the registration `entry`. The position of
+/// a runtime registered for the default mob, the event's cursor, is handed
+/// back and not written; a mob's registration keeps its cursor in its own
+/// gate and is handed none.
 async fn project_console_event_for(
     inner: Arc<AggregatorInner>,
     entry: RuntimeEntry,
     envelope: crate::console_contracts::ConsoleIdentityEventEnvelope,
-) -> ConsoleLogResult<()> {
+) -> ConsoleLogResult<Option<String>> {
     // The store of a mob beside the default mob opens with a marker of its
     // own making (`runtime_bootstrapped`, under the system identity): it
     // says when the host first named the mob, which is no event of the mob.
@@ -12138,7 +13323,7 @@ async fn project_console_event_for(
         && envelope.identity == SYSTEM_EVENT_IDENTITY
         && envelope.event_type == "runtime_bootstrapped"
     {
-        return Ok(());
+        return Ok(None);
     }
     let mut frame = frame_from_console_event(&entry, envelope);
     retain_legacy_reasoning_replay_key(inner.store.as_ref(), &mut frame).await?;
@@ -12180,10 +13365,12 @@ async fn project_console_event_for(
     };
     let application_refresh_identity =
         (frame.kind == "turn_started").then(|| frame.identity.clone());
-    let opportunistic_refresh_identity = if refresh_identity.is_none()
+    // A live frame's opportunistic refresh: its member's name, and the
+    // session the frame names (none: it names no session).
+    let opportunistic_refresh = if refresh_identity.is_none()
         && console_event_should_start_session_history_backfill(&frame)
     {
-        Some(frame.identity.clone())
+        Some((frame.identity.clone(), frame.session_id.clone()))
     } else {
         None
     };
@@ -12214,21 +13401,18 @@ async fn project_console_event_for(
     } else {
         append_member_console_event(&inner, &entry, frame).await?;
     }
-    if entry.mob.is_some() {
+    let position = if entry.mob.is_some() {
         // A mob's registration keeps the cursor of the last event it wrote
         // in its own gate, and no store's watermark under the mob's key is
         // written or read: whatever mob held the id next would read it.
         mob_writers_of(&inner).wrote(&entry.runtime_key, entry.registration_id, &source_cursor);
+        None
     } else {
-        inner
-            .store
-            .record_source_watermark(
-                &entry.runtime_key,
-                ConsoleFrameSourceKind::ConsoleEvent,
-                &source_cursor,
-            )
-            .await?;
-    }
+        // A runtime registered for the default mob keeps it as the log's
+        // stored watermark, which its caller writes
+        // ([`hand_over_console_event_position`]).
+        Some(source_cursor)
+    };
     // The session-history passes and the tool application refresh below
     // find their member by its name among the members of the registration's
     // own mob: an event of another mob's member asks for that mob's member,
@@ -12241,17 +13425,30 @@ async fn project_console_event_for(
             true,
             assistant_refresh,
         );
-    } else if let Some(identity) = opportunistic_refresh_identity {
-        spawn_opportunistic_session_history_backfill_for_identity(
-            inner.clone(),
-            entry.mob.clone(),
-            identity,
-        );
+    } else if let Some((identity, session_id)) = opportunistic_refresh {
+        // The lookup of the frame's member lists every member of the
+        // runtime, and starts a pass only over a session no live frame
+        // asked for yet. A frame that names a session already asked for
+        // under this registration's key starts no lookup: it would end in
+        // that answer. A frame that names no session names nothing to ask
+        // about, and its member is looked up as before.
+        let asked = if let Some(session_id) = session_id.as_deref() {
+            opportunistic_backfill_asked(&inner, &entry.runtime_key, session_id).await
+        } else {
+            false
+        };
+        if !asked {
+            spawn_opportunistic_session_history_backfill_for_identity(
+                inner.clone(),
+                entry.mob.clone(),
+                identity,
+            );
+        }
     }
     if let Some(identity) = application_refresh_identity {
         tool_application_projection::spawn_for_identity(inner, entry.mob.clone(), identity);
     }
-    Ok(())
+    Ok(position)
 }
 
 /// Append a member's console event. A streamed block's delta rows go once
@@ -12573,9 +13770,84 @@ async fn append_frame(
         .await
 }
 
-/// Set the status of the frame `frame_id` of the mob `mob` (none for the
-/// host's default mob, as a stored frame names it) and emit the change. A
-/// frame of another mob under the id is not changed.
+/// Refuse unsupported stores before reserving a send or invoking Core.
+fn authorize_send_reservation(store: &dyn ConsoleLogStore) -> Result<(), ConsoleSendError> {
+    if !store.supports_send_transitions() {
+        return Err(ConsoleSendError::State(
+            "console log lacks conditional send transitions",
+        ));
+    }
+    match SendState::Requested
+        .plan(0, SendTransition::PersistAccepted)
+        .map_err(ConsoleSendError::State)?
+    {
+        (SendState::AcceptedPersisted, SendPlan::AppendAndEmit) => Ok(()),
+        _ => Err(ConsoleSendError::State(
+            "send reservation was not authorized",
+        )),
+    }
+}
+
+async fn start_classic_dispatch(
+    inner: &AggregatorInner,
+    frame: &ConsoleFrame,
+    claim: &SendDispatchClaim,
+) -> Result<ConsoleFrame, ConsoleSendError> {
+    let updated = apply_owned_send(inner, frame, claim, CheckedCommand::Start, None).await?;
+    if updated.status != ConsoleFrameStatus::Dispatching {
+        return Err(ConsoleSendError::State("send dispatch was not authorized"));
+    }
+    Ok(updated)
+}
+
+async fn apply_owned_send(
+    inner: &AggregatorInner,
+    frame: &ConsoleFrame,
+    claim: &SendDispatchClaim,
+    command: CheckedCommand,
+    note: Option<(&'static str, Value)>,
+) -> Result<ConsoleFrame, ConsoleSendError> {
+    try_apply_owned_send(inner, frame, claim, command, note)
+        .await?
+        .ok_or(ConsoleSendError::State(
+            "send revision changed or transition refused",
+        ))
+}
+
+/// Only a refused conditional write returns None. Storage errors and a
+/// mismatched claim always propagate, even during read-only recovery.
+async fn try_apply_owned_send(
+    inner: &AggregatorInner,
+    frame: &ConsoleFrame,
+    claim: &SendDispatchClaim,
+    command: CheckedCommand,
+    note: Option<(&'static str, Value)>,
+) -> Result<Option<ConsoleFrame>, ConsoleSendError> {
+    if claim.frame_id() != frame.id {
+        return Err(ConsoleSendError::State(
+            "send claim does not match the input",
+        ));
+    }
+    let Some(updated) = inner
+        .store
+        .commit_send_change(
+            frame.mob_id.as_ref(),
+            &frame.id,
+            SendTransition::checked(frame.frame_version, command),
+            note,
+        )
+        .await
+        .map_err(ConsoleSendError::Log)?
+    else {
+        return Ok(None);
+    };
+    emit_frame_updated(inner, updated)
+        .await
+        .map(Some)
+        .map_err(ConsoleSendError::Log)
+}
+
+#[cfg(test)]
 async fn update_frame_status_and_emit(
     inner: &AggregatorInner,
     mob: Option<&meerkat_mob::MobId>,
@@ -12589,15 +13861,21 @@ async fn update_frame_status_and_emit(
     else {
         return Ok(None);
     };
-    emit_frame_updated(inner, updated).await
+    emit_frame_updated(
+        inner,
+        ConsoleSendCommit {
+            frame: updated,
+            marker: None,
+        },
+    )
+    .await
+    .map(Some)
 }
 
-/// Emit `updated` as a `frame_updated` marker (once per frame version).
-async fn emit_frame_updated(
-    inner: &AggregatorInner,
-    updated: ConsoleFrame,
-) -> ConsoleLogResult<Option<ConsoleFrame>> {
-    let update_marker = NewConsoleFrame {
+/// The projection is a copy of the stored (already redacted) revision,
+/// including its original source witness. Nothing is resolved afresh.
+fn frame_update_marker(updated: &ConsoleFrame) -> NewConsoleFrame {
+    NewConsoleFrame {
         mob_id: updated.mob_id.clone(),
         id: None,
         dedupe_key: format!("frame-update:{}:{}", updated.id, updated.frame_version),
@@ -12608,7 +13886,7 @@ async fn emit_frame_updated(
         session_id: updated.session_id.clone(),
         kind: "frame_updated".to_string(),
         status: updated.status,
-        payload: json!({ "frame": updated.clone() }),
+        payload: json!({ "frame": updated }),
         source: ConsoleFrameSource {
             member_provenance: updated.source.member_provenance.clone(),
             kind: ConsoleFrameSourceKind::Synthetic,
@@ -12620,15 +13898,63 @@ async fn emit_frame_updated(
         run_id: updated.run_id.clone(),
         parent_frame_id: Some(updated.id.clone()),
         caused_by_frame_id: Some(updated.id.clone()),
-    };
-    let witness = FrameWitness::of_source_frame(updated.source.member_provenance.as_ref());
-    let outcome = append_frame(inner, update_marker, witness, FrameWriter::SendOrMark).await?;
-    if outcome.disposition == AppendDisposition::Inserted {
-        let _ = inner.event_tx.send(ConsoleTimelineEvent::ConsoleFrame {
-            frame: outcome.frame,
-        });
     }
-    Ok(Some(updated))
+}
+
+/// Emit `updated` as a `frame_updated` marker (once per frame version).
+async fn emit_frame_updated(
+    inner: &AggregatorInner,
+    change: ConsoleSendCommit,
+) -> ConsoleLogResult<ConsoleFrame> {
+    let ConsoleSendCommit {
+        frame: updated,
+        marker,
+    } = change;
+    if updated.kind == "user_input" && updated.source.kind == ConsoleFrameSourceKind::Send {
+        inner
+            .send_dispatch_claims
+            .remember(&updated.id, updated.frame_version);
+        if matches!(
+            updated.status,
+            ConsoleFrameStatus::Delivered | ConsoleFrameStatus::DeliveryFailed
+        ) {
+            inner.send_dispatch_claims.settled(&updated.id);
+        }
+    }
+    let marker = match marker {
+        Some(marker) => marker,
+        None => {
+            let witness = FrameWitness::of_source_frame(updated.source.member_provenance.as_ref());
+            let inserted = append_frame(
+                inner,
+                frame_update_marker(&updated),
+                witness,
+                FrameWriter::SendOrMark,
+            )
+            .await?;
+            // A delegating store may already have committed the marker
+            // inside its transition. This call owns the changed revision.
+            if inserted.frame.kind != "frame_updated"
+                || inserted.frame.caused_by_frame_id.as_deref() != Some(updated.id.as_str())
+                || inserted
+                    .frame
+                    .payload
+                    .pointer("/frame/frame_version")
+                    .and_then(Value::as_u64)
+                    != Some(updated.frame_version)
+            {
+                return Err(std::io::Error::other(
+                    "send update marker does not match the input revision",
+                )
+                .into());
+            }
+            inserted.frame
+        }
+    };
+    let _ = inner
+        .event_tx
+        .send(ConsoleTimelineEvent::ConsoleFrame { frame: marker });
+    Ok(updated)
 }
 
 // Older logs keyed reasoning by text. Reuse that key only for the exact
@@ -14769,6 +16095,11 @@ fn parse_handling_mode(
 fn accepted_replay_from_frame(
     frame: &ConsoleFrame,
 ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
+    if frame.status == ConsoleFrameStatus::Unrecognized {
+        return Err(ConsoleSendError::State(
+            "unrecognized send status requires repair",
+        ));
+    }
     if frame.status == ConsoleFrameStatus::DeliveryFailed {
         return Err(ConsoleSendError::RuntimeOperation(Box::new(
             crate::identity_first::IdentityRuntimeError::HostHumanInput(
@@ -15079,6 +16410,11 @@ pub(crate) mod tests {
         pub(super) fn source_watermark_calls(&self) -> usize {
             self.source_watermark_calls.load(Ordering::SeqCst)
         }
+
+        /// How many source positions were written to the log.
+        pub(super) fn record_watermark_calls(&self) -> usize {
+            self.record_watermark_calls.load(Ordering::SeqCst)
+        }
     }
 
     struct SlowTestClient {
@@ -15135,6 +16471,10 @@ pub(crate) mod tests {
         scripted_application_reads:
             Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedApplicationRead>>>,
         refused_event_sessions: Arc<std::sync::Mutex<BTreeSet<String>>>,
+        /// The gate the held lookups of a session's interaction event
+        /// injector wait at, and which lookups are held
+        /// ([`Self::hold_event_injector_lookups_when`]).
+        held_injector_lookups: Arc<std::sync::Mutex<Option<HeldInjectorLookups>>>,
     }
 
     #[derive(Clone)]
@@ -15179,6 +16519,19 @@ pub(crate) mod tests {
         }
     }
 
+    /// Says whether the lookup of one session's interaction event injector is
+    /// held.
+    type HeldInjectorLookup =
+        Arc<dyn Fn(SessionId) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
+    /// The lookups of interaction event injectors a row holds, and the gate
+    /// they wait at.
+    #[derive(Clone)]
+    struct HeldInjectorLookups {
+        gate: Arc<HistoryReadGate>,
+        held: HeldInjectorLookup,
+    }
+
     impl DelayedHistorySessionService {
         pub(crate) fn new(inner: Arc<dyn MobSessionService>, delay: Duration) -> Self {
             Self {
@@ -15196,6 +16549,61 @@ pub(crate) mod tests {
                     std::collections::VecDeque::new(),
                 )),
                 refused_event_sessions: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+                held_injector_lookups: Arc::new(std::sync::Mutex::new(None)),
+            }
+        }
+
+        /// Hold the lookups of a session's interaction event injector that
+        /// `held` says to hold, until the returned gate is released. A mob
+        /// looks a member's injector up more than once in a spawn, before it
+        /// admits the spawn and again while it readies the seated member for
+        /// its kickoff, and it looks other members' injectors up meanwhile:
+        /// `held` is asked at each lookup, with the session whose injector
+        /// is wanted. A lookup held after the member is on the roster keeps
+        /// the spawn in flight in the mob, admitted and with its first
+        /// records in the journal, until the lookup answers. One release
+        /// lets every held lookup go on, and every later one.
+        pub(super) fn hold_event_injector_lookups_when(
+            &self,
+            held: impl Fn(SessionId) -> futures::future::BoxFuture<'static, bool>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Arc<HistoryReadGate> {
+            let gate = HistoryReadGate::new();
+            *self
+                .held_injector_lookups
+                .lock()
+                .expect("held injector lookups lock") = Some(HeldInjectorLookups {
+                gate: gate.clone(),
+                held: Arc::new(held),
+            });
+            gate
+        }
+
+        /// Wait where the lookup of `session_id`'s event injector is held
+        /// ([`Self::hold_event_injector_lookups_when`]).
+        async fn injector_lookup_allowed(&self, session_id: &SessionId) {
+            let lookups = self
+                .held_injector_lookups
+                .lock()
+                .expect("held injector lookups lock")
+                .clone();
+            let Some(lookups) = lookups else {
+                return;
+            };
+            if (lookups.held)(session_id.clone()).await {
+                lookups.gate.entered.add_permits(1);
+                // The permit goes back: the one release opens the gate for
+                // every lookup that waits and every one that follows.
+                drop(
+                    lookups
+                        .gate
+                        .release
+                        .acquire()
+                        .await
+                        .expect("release gate open"),
+                );
             }
         }
 
@@ -15227,6 +16635,16 @@ pub(crate) mod tests {
                 .lock()
                 .expect("scripted history lock")
                 .extend(reads);
+        }
+
+        /// Drop the history reads scripted so far and not yet made. A pass
+        /// that ends without reading leaves the read scripted for it
+        /// behind.
+        pub(super) fn forget_scripted_history(&self) {
+            self.scripted_reads
+                .lock()
+                .expect("scripted history lock")
+                .clear();
         }
 
         pub(super) fn read_calls(&self) -> usize {
@@ -15480,6 +16898,7 @@ pub(crate) mod tests {
             &self,
             session_id: &SessionId,
         ) -> Option<Arc<dyn meerkat_core::event_injector::SubscribableInjector>> {
+            self.injector_lookup_allowed(session_id).await;
             self.inner.interaction_event_injector(session_id).await
         }
     }
@@ -16314,7 +17733,7 @@ comms = true
         runtime
     }
 
-    pub(super) async fn build_empty_runtime(mob_id: &str) -> UnifiedRuntime {
+    pub(crate) async fn build_empty_runtime(mob_id: &str) -> UnifiedRuntime {
         let definition = MobDefinition::from_toml(&format!(
             r#"
 [mob]
@@ -16704,6 +18123,28 @@ comms = true
         Arc<UnifiedRuntime>,
         DelayedHistorySessionService,
     ) {
+        build_stress_runtime_as(
+            member_count,
+            history_delay,
+            durable_runtime_store,
+            crate::mob_composition_manifest::CompositionAuthority::default(),
+        )
+        .await
+    }
+
+    /// [`build_stress_runtime_with_durable_runtime_store`] for a launch of
+    /// the given authority: one that speaks for its composition, or a
+    /// candidate.
+    pub(super) async fn build_stress_runtime_as(
+        member_count: usize,
+        history_delay: Duration,
+        durable_runtime_store: Option<Arc<dyn meerkat_runtime::RuntimeStore>>,
+        authority: crate::mob_composition_manifest::CompositionAuthority,
+    ) -> (
+        tempfile::TempDir,
+        Arc<UnifiedRuntime>,
+        DelayedHistorySessionService,
+    ) {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let session_path = temp_dir.path().join("sessions");
         std::fs::create_dir_all(&session_path).expect("session path");
@@ -16731,6 +18172,7 @@ comms = true
         ))
         .expect("definition parses");
         let mut spec = MobBootstrapSpec::new(definition, MobStorage::in_memory(), session_service)
+            .with_composition_authority(authority)
             .with_options(crate::mob_handle_runtime::MobBootstrapOptions {
                 allow_ephemeral_sessions: true,
                 notify_orchestrator_on_resume: true,
@@ -18798,6 +20240,8 @@ comms = true
 
         // The agent created at run time: Core seats it from its row, and the
         // change path registers the row.
+        let mut spec = meerkat_mob::CreatedIdentitySpec::new("keeper", "worker");
+        spec.presentation_group = Some("Duty roster".to_string());
         let created = handle
             .create_store_owned_identities(
                 meerkat_mob::StoreOwnedIdentityCreate::new(
@@ -18807,9 +20251,7 @@ comms = true
                             .as_str(),
                     ),
                     meerkat_mob::IdentityChangeRequesterInput::host("console"),
-                    vec![meerkat_mob::CreatedIdentityRequest::new(
-                        meerkat_mob::CreatedIdentitySpec::new("keeper", "worker"),
-                    )],
+                    vec![meerkat_mob::CreatedIdentityRequest::new(spec)],
                 ),
                 meerkat_mob::IdentityChangeConsentInput::Policy(
                     meerkat_mob::IdentityPolicyOutcome::Allow,
@@ -18861,6 +20303,41 @@ comms = true
             .get("identity-first")
             .cloned()
             .ok_or("the runtime is registered")?;
+
+        // A status-only record and a live binding on the same mob get
+        // their group from the same store. A mislabeled record gets none.
+        let status = identity_runtime.status(&keeper).await?;
+        let mut unbound = identity_record_for_status(&entry, &status);
+        unbound.runtime_member_id = "keeper".to_string();
+        unbound.member_id = None;
+        unbound.session_id = None;
+        let mut wrong_binding = identity_record_for_status(&entry, &status);
+        wrong_binding.member_id = Some("twin".to_string());
+        let mut wrong_mob = unbound.clone();
+        wrong_mob
+            .labels
+            .insert("source_mob_id".to_string(), "other".to_string());
+        let presented = aggregator
+            .presented_identities(&[unbound, wrong_binding, wrong_mob])
+            .await;
+        let rows = &presented["identities"];
+        assert_eq!(rows[0]["presentation_group"], "Duty roster");
+        assert!(rows[0]["labels"].get("presentation_group").is_none());
+        assert!(rows[1].get("presentation_group").is_none());
+        assert!(rows[2].get("presentation_group").is_none());
+        for name in ["keeper", "twin"] {
+            let inspection = aggregator
+                .inspect_identity(name)
+                .await?
+                .ok_or("identity is listed")?;
+            let body = aggregator.presented_inspection(None, &inspection).await;
+            assert_eq!(
+                body["identity"]
+                    .get("presentation_group")
+                    .and_then(Value::as_str),
+                (name == "keeper").then_some("Duty roster")
+            );
+        }
 
         let keeper_answers =
             binding_answers(&aggregator, &entry, &identity_runtime, "keeper").await;
@@ -23692,8 +25169,9 @@ comms = true
             identity_namespace: "stress".to_string(),
             visibility_policy: Arc::new(AllowAllConsoleVisibilityPolicy),
         });
-        // Registration replays the (empty) event log, then backfills every
-        // member's session history; its first read now waits on the gate.
+        // Registration replays the event log, which holds the members'
+        // kickoff records and nothing else, then backfills every member's
+        // session history; its first read now waits on the gate.
         held_read.wait_until_entered().await;
 
         let console_events = runtime.console_events();
@@ -23715,7 +25193,7 @@ comms = true
         let mut observed = 0;
         while observed < LIVE_EVENT_COUNT && Instant::now() < hang_guard {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            observed = count_console_event_frames(&aggregator, "stress/agent-0").await;
+            observed = count_burst_frames(&aggregator, "stress/agent-0").await;
         }
         assert_eq!(
             observed, LIVE_EVENT_COUNT,
@@ -23739,16 +25217,17 @@ comms = true
             "the released read finishes"
         );
         assert_eq!(
-            count_console_event_frames(&aggregator, "stress/agent-0").await,
+            count_burst_frames(&aggregator, "stress/agent-0").await,
             LIVE_EVENT_COUNT
         );
         let _ = runtime.mob_handle().stop().await;
     }
 
-    async fn count_console_event_frames(
-        aggregator: &MetaConsoleAggregator,
-        identity: &str,
-    ) -> usize {
+    /// The frames of the burst the log holds under `identity`: its
+    /// `text_delta` Console events. The member's kickoff records are
+    /// Console events of the same member too (three for its spawn) and
+    /// no part of the burst, so the count is of the burst's own kind.
+    async fn count_burst_frames(aggregator: &MetaConsoleAggregator, identity: &str) -> usize {
         let mut after = None;
         let mut count = 0;
         loop {
@@ -23767,7 +25246,10 @@ comms = true
             count += page
                 .frames
                 .iter()
-                .filter(|frame| frame.source.kind == ConsoleFrameSourceKind::ConsoleEvent)
+                .filter(|frame| {
+                    frame.source.kind == ConsoleFrameSourceKind::ConsoleEvent
+                        && frame.kind == "text_delta"
+                })
                 .count();
             after = page.next_cursor;
             if after.is_none() {
@@ -23810,14 +25292,10 @@ comms = true
             .await
             .expect("append frame");
 
-        update_frame_status_and_emit(
-            &aggregator.inner,
-            None,
-            &inserted.frame.id,
-            ConsoleFrameStatus::Delivered,
-        )
-        .await
-        .expect("update status");
+        aggregator
+            .mark_interaction_delivered(&inserted.frame.id)
+            .await
+            .expect("admission and marker");
 
         let page = aggregator
             .query_timeline(ConsoleTimelineQuery {
@@ -23946,7 +25424,10 @@ comms = true
         Message::SystemNotice(notice)
     }
 
-    fn registration_test_target(entry: RuntimeEntry, session: &SessionId) -> SessionBackfillTarget {
+    pub(super) fn registration_test_target(
+        entry: RuntimeEntry,
+        session: &SessionId,
+    ) -> SessionBackfillTarget {
         let mut record = identity_record_for_test("archived-worker");
         record.runtime_key = entry.runtime_key.clone();
         record.session_id = Some(session.to_string());
@@ -23960,7 +25441,7 @@ comms = true
         }
     }
 
-    fn registration_test_page(session: &SessionId, body: &str) -> SessionHistoryPage {
+    pub(super) fn registration_test_page(session: &SessionId, body: &str) -> SessionHistoryPage {
         SessionHistoryPage::from_messages(
             session.clone(),
             &[runtime_notice_test_message(session, body)],
@@ -24218,7 +25699,7 @@ comms = true
                 .get(&key)
                 .and_then(Option::as_ref)
                 .is_some_and(|pending| pending
-                    .target
+                    .pass
                     .assistant_refresh
                     .permits_session(&session.to_string())),
             "a later positive-only trigger must preserve the queued negative reconciliation request"

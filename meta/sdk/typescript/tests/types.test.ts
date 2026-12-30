@@ -6,6 +6,7 @@
  *   2. Missing optional fields get appropriate defaults
  *   3. The output is readonly / immutable where declared
  */
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { GatingDecisionResult, ReconcileEdgesReport } from "../dist/index.js";
@@ -261,6 +262,44 @@ describe("parseStatusResult", () => {
     assert.equal(typeof result, "object");
     assert.ok(Object.keys(result).length > 0);
   });
+
+  it("carries the members whose wake is being retried, each with its kind", () => {
+    const result = parseStatusResult({
+      contract_version: "0.9.23",
+      running: true,
+      loaded_modules: [],
+      retrying_members: [
+        { member_id: "team:a", kind: "resume_gate_unavailable" },
+        { member_id: "team:b", kind: "a_kind_of_a_later_gateway" },
+      ],
+    });
+    assert.deepEqual(result.retryingMembers, [
+      { memberId: "team:a", kind: "resume_gate_unavailable" },
+      { memberId: "team:b", kind: "a_kind_of_a_later_gateway" },
+    ]);
+  });
+
+  it("names no retrying members where the gateway names none", () => {
+    const absent = parseStatusResult({ running: true });
+    assert.equal("retryingMembers" in absent, false);
+    assert.equal("retryingMembersError" in absent, false);
+    const malformed = parseStatusResult({ running: true, retrying_members: "team:a" });
+    assert.equal("retryingMembers" in malformed, false);
+  });
+
+  it("reads a list the gateway could not read as unknown and not as empty", () => {
+    const unknown = parseStatusResult({
+      running: true,
+      retrying_members_error: "the entries were not listed",
+    });
+    assert.equal(unknown.retryingMembersError, "the entries were not listed");
+    assert.equal("retryingMembers" in unknown, false);
+    // A status that says the list is unknown is not the status that names none.
+    assert.notDeepEqual(unknown, parseStatusResult({ running: true }));
+    // A value that is no text is not an error text.
+    const noText = parseStatusResult({ running: true, retrying_members_error: 7 });
+    assert.equal("retryingMembersError" in noText, false);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -499,18 +538,68 @@ describe("parseRoutingResolution", () => {
 // ---------------------------------------------------------------------------
 
 describe("parseDeliveryResult", () => {
-  it("parses valid wire-format object", () => {
-    const result = parseDeliveryResult({
-      delivered: true,
-      delivery_id: "del-1",
-    });
-    assert.equal(result.delivered, true);
-    assert.equal(result.deliveryId, "del-1");
+  it("requires the receipt contract on each record, including mixed history", () => {
+    for (const status of ["sent", "failed", "unconfirmed"]) {
+      const wire = {
+        delivery_id: "del-1", status, receipt_contract: "adapter_receipt_v1",
+        attempts: [{ attempt: 1, status, backoff_ms: 0 }],
+      };
+      const result = parseDeliveryResult(wire);
+      assert.equal(result.status, status);
+      assert.equal(result.receiptContract, "adapter_receipt_v1");
+      assert.equal(result.deliveryId, "del-1");
+      assert.deepEqual(result.attempts, [{ attempt: 1, status, backoffMs: 0 }]);
+      const history = parseDeliveryHistoryResult({
+        deliveries: [wire, { ...wire, receipt_contract: null }],
+      });
+      assert.deepEqual(history.deliveries[0], result);
+      assert.equal(history.deliveries[1]?.status, "unconfirmed");
+      assert.equal(history.deliveries[1]?.receiptContract, null);
+    }
+  });
+
+  it("discards synthetic success from 0.9.26 even without retries", () => {
+    const path = new URL("../../fixtures/delivery-0.9.26.json", import.meta.url);
+    const data = JSON.parse(readFileSync(path, "utf8"));
+    const history = parseDeliveryHistoryResult(data);
+    assert.equal(history.deliveries.length, 3);
+    for (const [i, parsed] of history.deliveries.entries()) {
+      const wire = data.deliveries[i];
+      assert.equal(wire.status, "sent");
+      assert.deepEqual(parsed, parseDeliveryResult(wire));
+      assert.equal(parsed.deliveryId, wire.delivery_id);
+      assert.equal(parsed.status, "unconfirmed");
+      assert.deepEqual(parsed.attempts, []);
+      assert.equal(parsed.receiptContract, null);
+    }
+  });
+
+  it("discards unsupported or inconsistent attempts and adapter names", () => {
+    const attempt = { attempt: 1, status: "sent", backoff_ms: 0 };
+    const valid = {
+      receipt_contract: "adapter_receipt_v1", status: "sent",
+      attempts: [attempt], sink_adapter: "legacy",
+    };
+    for (const change of [
+      { receipt_contract: "adapter_receipt_v2" }, { status: "future" },
+      { status: "failed" }, { attempts: [attempt, attempt] },
+      { attempts: [] }, { attempts: [null] },
+      { attempts: [{ ...attempt, attempt: true }] },
+      { attempts: [{ ...attempt, backoff_ms: 1 }] },
+    ]) {
+      const result = parseDeliveryResult({ ...valid, ...change });
+      assert.equal(result.status, "unconfirmed");
+      assert.equal(result.receiptContract, null);
+      assert.equal(result.sinkAdapter, null);
+      assert.deepEqual(result.attempts, []);
+    }
   });
 
   it("defaults missing fields", () => {
     const result = parseDeliveryResult({});
-    assert.equal(result.delivered, false);
+    assert.equal(result.status, "unconfirmed");
+    assert.equal(parseDeliveryResult({ delivered: true }).status, "unconfirmed");
+    assert.equal(parseDeliveryResult({ status: "future" }).status, "unconfirmed");
     assert.equal(result.deliveryId, "");
   });
 });
@@ -522,10 +611,11 @@ describe("parseDeliveryResult", () => {
 describe("parseDeliveryHistoryResult", () => {
   it("parses valid wire-format object", () => {
     const result = parseDeliveryHistoryResult({
-      deliveries: [{ id: "d1" }, { id: "d2" }],
+      deliveries: [{ delivery_id: "d1", status: "failed" }, { delivery_id: "d2" }],
     });
     assert.equal(result.deliveries.length, 2);
-    assert.deepEqual(result.deliveries[0], { id: "d1" });
+    assert.equal(result.deliveries[0]?.deliveryId, "d1");
+    assert.equal(result.deliveries[0]?.status, "unconfirmed");
   });
 
   it("defaults missing deliveries to empty array", () => {

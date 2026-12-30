@@ -590,31 +590,26 @@ impl MeerkatMachine {
                     ),
                 }
             })?;
-            let phase = entry.control_snapshot().phase;
-            let exact_claim = entry.epoch_id == lease.epoch_id
+            let step = (entry.epoch_id == lease.epoch_id
                 && Arc::ptr_eq(&entry.materialization_claim_state, &lease.claim_state)
-                && !entry.physical_attachment_is_live()
-                && matches!(phase, RuntimeState::Retired | RuntimeState::Idle)
-                && lease
-                    .claim_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .exact_claim_is(
-                        lease.claim_id,
-                        &[crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit],
-                    );
-            if !exact_claim {
-                return Err(RuntimeDriverError::StaleAuthority {
-                    reason: format!(
-                        "archived-resume session {} lost its exact quiescent claim before reset",
-                        lease.session_id
-                    ),
-                });
-            }
-            if phase == RuntimeState::Idle {
-                return Ok(ResetReport {
-                    inputs_abandoned: 0,
-                });
+                && !entry.physical_attachment_is_live())
+            .then(|| entry.revival_step(&lease.session_id, lease.claim_id))
+            .flatten();
+            match step {
+                Some(crate::actor_materialization::RevivalStep::ResetSession) => {}
+                Some(crate::actor_materialization::RevivalStep::AlreadyIdle) => {
+                    return Ok(ResetReport {
+                        inputs_abandoned: 0,
+                    });
+                }
+                None => {
+                    return Err(RuntimeDriverError::StaleAuthority {
+                        reason: format!(
+                            "archived-resume session {} lost its exact quiescent claim before reset",
+                            lease.session_id
+                        ),
+                    });
+                }
             }
             (Arc::clone(&entry.driver), Arc::clone(&entry.completions))
         };
@@ -934,6 +929,29 @@ impl MeerkatMachine {
                                 .map_err(Self::control_plane_error_from_driver_error)?
                         };
 
+                        // Direct Ingest holds the registration gate across
+                        // preview and commit. Keep the driver's proven
+                        // duplicates, refuse fresh work before staging any
+                        // acceptance, and require the proof again at write.
+                        let resolved = if mutation_gate
+                            .build_release_requires_replay(&input)
+                            .map_err(Self::control_plane_error_from_driver_error)?
+                        {
+                            if matches!(preview_result, AcceptOutcome::Accepted { .. }) {
+                                let state = driver.lock().await.runtime_state();
+                                crate::hook_observation::dispatch_runtime_input_error(
+                                    &post_commit_hooks,
+                                    &hook_input,
+                                    &RuntimeDriverError::BuildReleasePending { state },
+                                );
+                                return Err(RuntimeControlPlaneError::InvalidState { state });
+                            }
+                            resolved.with_admission_requirement(
+                                crate::accept::AdmissionRequirement::ExistingOnly,
+                            )
+                        } else {
+                            resolved
+                        };
                         let (signal, cancel_plan, accepted_effects, fallback_wake) =
                             match &preview_result {
                                 AcceptOutcome::Accepted { input_id, .. } => {
@@ -1352,7 +1370,7 @@ impl MeerkatMachine {
                                 "runtime reset lookup changed logical session from {session_id} to {locked_session_id} while holding the current mutation gate"
                             )));
                         }
-                        let (claim_outstanding, mutation_gate, publication_handle) = {
+                        let (unclaimed, mutation_gate, publication_handle) = {
                             let sessions = self.sessions.read().await;
                             let entry = sessions.get(&session_id).ok_or_else(|| {
                                 RuntimeControlPlaneError::NotFound(runtime_id.clone())
@@ -1362,13 +1380,12 @@ impl MeerkatMachine {
                                     .materialization_claim_state
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .current
-                                    .is_some(),
+                                    .is_unclaimed(),
                                 entry.mutation_gate.clone(),
                                 entry.publication_handle(),
                             )
                         };
-                        if claim_outstanding {
+                        if !unclaimed {
                             return Err(RuntimeControlPlaneError::Internal(format!(
                                 "runtime reset for session {session_id} requires the exact prepared materialization lease while an actor/attachment claim is outstanding"
                             )));

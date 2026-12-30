@@ -43,6 +43,7 @@ async function scriptedRuntime(replies: Record<string, Reply[]>) {
     consoleRequireAppAuth: null,
     consoleReadOnly: null,
     consoleListNestedMobs: null,
+    consoleLogRetentionMs: null,
     consoleFetchTimeoutMs: null,
     gatingConfigPath: null,
     routingConfigPath: null,

@@ -1,3 +1,4 @@
+use crate::store::OccurrencePageKey;
 use crate::{
     CreateScheduleRequest, DeliveryReceipt, MisfirePolicy, MissingTargetPolicy, MobTargetBinding,
     Occurrence, OccurrenceFailureClass, OccurrenceFilter, OccurrenceId, OccurrenceOrdinal,
@@ -429,6 +430,28 @@ pub fn schedule_session_creation_not_allowed(tool_name: &str) -> ToolError {
     ))
 }
 
+/// The denial code of a session's schedule write whose create spec carries
+/// a member a session's turn may not write
+/// ([`crate::SessionMaterializationSpec::turn_refusal`]).
+pub const SCHEDULE_SESSION_SPEC_NOT_ALLOWED: &str = "schedule_session_spec_not_allowed";
+
+/// The refusal of a session's schedule write for a member of its create
+/// spec. The session a schedule creates is the host's to name and to place:
+/// the sentence names the member, and the call can be made again without
+/// it.
+pub fn schedule_session_spec_not_allowed(
+    tool_name: &str,
+    refusal: &crate::SessionSpecRefusal,
+) -> ToolError {
+    ToolError::policy_denied(meerkat_core::ToolConsequenceDenial::new(
+        SCHEDULE_SESSION_SPEC_NOT_ALLOWED,
+        format!(
+            "{tool_name} refused: {refusal}. A session a schedule creates is named and placed \
+             by the host; write the schedule again without that member"
+        ),
+    ))
+}
+
 /// The refusal of a session's schedule write whose target spawns or forks
 /// a helper: the code of a schedule that creates a session
 /// ([`SCHEDULE_SESSION_CREATION_NOT_ALLOWED`]), with the helper's sentence.
@@ -527,6 +550,22 @@ fn writer_is_unrestricted(context: &meerkat_core::ToolDispatchContext) -> bool {
 /// host allows it by name
 /// ([`ScheduleService::allow_agent_session_creation`]).
 ///
+/// THE MEMBERS OF A CREATE SPEC. A writer that is admitted still does not
+/// name or place the session the host creates: the spec of such a target,
+/// the one the call writes or the one the schedule holds, carries no comms
+/// name, no realm but the writer's own as the composition that built the
+/// writer's tools states it
+/// ([`meerkat_core::ToolDispatchContext::session_realm_stated`]) and only
+/// where that is the realm the schedule's service stands in
+/// ([`crate::SessionMaterializationSpec::realm_refusal`]), no instance id,
+/// no backend and no config generation, and no
+/// label, peer-metadata label or app-context key the host reserves
+/// ([`crate::SessionMaterializationSpec::turn_refusal`]), nor a label this
+/// host keeps for itself ([`ScheduleService::reserve_session_label`]). The
+/// same calls are refused for it ([`schedule_session_spec_not_allowed`]),
+/// under the host's allowance too: the allowance admits the writer, not the
+/// members.
+///
 /// A SCHEDULE THAT CREATES A HELPER. A target that spawns or forks a
 /// helper has the host create a helper at the fire, from the role the
 /// schedule names. The same calls are refused with the same code unless
@@ -621,6 +660,20 @@ pub(crate) async fn refuse_write_out_of_reach(
         && !service.agent_session_creation_allowed()
     {
         return Err(schedule_session_creation_not_allowed(name));
+    }
+    // A writer that may have the host create a session still does not name
+    // or place it: the spec is held to what a session's turn may write, to
+    // the realm the schedule's service stands in (a realm the writer may
+    // name is still no realm the host builds this schedule's session in
+    // unless it is the schedule's own), and to the labels this host keeps
+    // for itself.
+    if let Some(refusal) = target.session_creation_spec().and_then(|create| {
+        create
+            .turn_refusal(context.session_realm_stated())
+            .or_else(|| create.realm_refusal(service.realm().as_ref()))
+            .or_else(|| service.reserved_session_label_in(create))
+    }) {
+        return Err(schedule_session_spec_not_allowed(name, &refusal));
     }
     // A helper target is asked about after the writer's reach, so a target
     // out of the writer's reach is answered as it was before this rule.
@@ -751,6 +804,73 @@ pub struct CurrentSessionScheduleToolDispatcher {
     /// Whether the composition that built these tools mounted the mob
     /// tools for the session ([`Self::with_mob_tools_held`]).
     mob_tools_held: bool,
+    /// The realm the session's build stands in, as the composition that
+    /// built these tools states it ([`Self::with_writer_realm`]).
+    writer_realm: Option<meerkat_core::RealmId>,
+    /// The definitions built for the wrapped tools' definitions of the
+    /// latest listing ([`ShownDefinitions`]).
+    shown_definitions: ShownDefinitions,
+}
+
+/// The definitions a [`CurrentSessionScheduleToolDispatcher`] has built from
+/// the wrapped tools' own, for the wrapped definitions of its latest
+/// listing.
+///
+/// A shown definition is read from the wrapped definition and from nothing
+/// else ([`current_session_tool_def`]), so it is built once for a wrapped
+/// definition and listed for as long as the wrapped tools list that same
+/// definition. Each entry holds the wrapped definition it was built from,
+/// which is how the next listing recognises it: while the entry lives no
+/// other definition can be that object.
+///
+/// A listing whose wrapped definitions are not the kept ones, one for one,
+/// builds from the ones it does not know and keeps the entries of what it
+/// listed and no other: nothing is kept of a wrapped definition that is
+/// listed no more. The entries go with the dispatcher.
+#[derive(Default)]
+struct ShownDefinitions {
+    of_latest_listing: std::sync::Mutex<Vec<ShownDefinition>>,
+}
+
+struct ShownDefinition {
+    /// The wrapped tools' definition `shown` was built from.
+    wrapped: Arc<ToolDef>,
+    shown: Arc<ToolDef>,
+}
+
+impl ShownDefinitions {
+    /// The definitions shown for the entries of `wrapped`, in their order.
+    fn shown_for(&self, wrapped: &[meerkat_core::ToolCatalogEntry]) -> Vec<Arc<ToolDef>> {
+        let mut kept = self
+            .of_latest_listing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let as_kept = kept.len() == wrapped.len()
+            && kept
+                .iter()
+                .zip(wrapped)
+                .all(|(known, entry)| Arc::ptr_eq(&known.wrapped, &entry.tool));
+        if !as_kept {
+            let listed: Vec<ShownDefinition> = wrapped
+                .iter()
+                .map(|entry| {
+                    let shown = kept
+                        .iter()
+                        .find(|known| Arc::ptr_eq(&known.wrapped, &entry.tool))
+                        .map_or_else(
+                            || Arc::new(current_session_tool_def(entry.tool.as_ref())),
+                            |known| Arc::clone(&known.shown),
+                        );
+                    ShownDefinition {
+                        wrapped: Arc::clone(&entry.tool),
+                        shown,
+                    }
+                })
+                .collect();
+            *kept = listed;
+        }
+        kept.iter().map(|known| Arc::clone(&known.shown)).collect()
+    }
 }
 
 impl CurrentSessionScheduleToolDispatcher {
@@ -774,7 +894,23 @@ impl CurrentSessionScheduleToolDispatcher {
             creator_tool_access_policy: None,
             host_default_build: false,
             mob_tools_held: false,
+            writer_realm: None,
+            shown_definitions: ShownDefinitions::default(),
         }
+    }
+
+    /// Say which realm the session these tools are built for stands in.
+    /// Only the composition that builds the session says so, from the
+    /// build itself (the facade's agent factory). The tools then state it
+    /// on every dispatch of that session's turn
+    /// ([`meerkat_core::ToolDispatchContext::with_session_realm_stated`]),
+    /// where the write of a schedule that creates a session asks whether a
+    /// realm its spec names is the writer's own. Not said is unknown, and
+    /// a spec that names a realm is then refused.
+    #[must_use]
+    pub fn with_writer_realm(mut self, writer_realm: Option<meerkat_core::RealmId>) -> Self {
+        self.writer_realm = writer_realm;
+        self
     }
 
     /// Say whether the session these tools are built for is built as the
@@ -866,7 +1002,12 @@ impl CurrentSessionScheduleToolDispatcher {
         let context = context
             .clone()
             .without_host_default_build_stated()
-            .with_mob_tools_held_stated(own_turn && self.mob_tools_held);
+            .with_mob_tools_held_stated(own_turn && self.mob_tools_held)
+            .with_session_realm_stated(if own_turn {
+                self.writer_realm.clone()
+            } else {
+                None
+            });
         if self.host_default_build && own_turn {
             return context.with_host_default_build_stated();
         }
@@ -1051,12 +1192,14 @@ impl AgentToolDispatcher for CurrentSessionScheduleToolDispatcher {
     }
 
     fn tool_catalog(&self) -> Arc<[meerkat_core::ToolCatalogEntry]> {
-        self.inner
-            .tool_catalog()
+        let wrapped = self.inner.tool_catalog();
+        let shown = self.shown_definitions.shown_for(&wrapped);
+        wrapped
             .iter()
-            .map(|entry| {
+            .zip(shown)
+            .map(|(entry, tool)| {
                 let mut rewritten = entry.clone();
-                rewritten.tool = Arc::new(current_session_tool_def(entry.tool.as_ref()));
+                rewritten.tool = tool;
                 rewritten
             })
             .collect::<Vec<_>>()
@@ -2246,7 +2389,8 @@ async fn bounded_occurrences(
                 .await?
         };
         let exhausted = rows.len() < fetch;
-        rows.sort_by_key(OccurrencePageKey::of);
+        // The store applied the limit in this order. A local re-sort
+        // could never recover a row lost on the wrong side of that cut.
         if let Some(after) = &after_key {
             rows.retain(|occurrence| OccurrencePageKey::of(occurrence) > *after);
         }
@@ -2298,27 +2442,7 @@ fn parse_due_bound(
     .transpose()
 }
 
-/// The order the store lists one schedule's occurrences in, and the position
-/// a page cursor names. A revision bump re-plans with new ordinals and a
-/// refill appends later rows, so `(due_at, revision, ordinal)` stays a strict
-/// order across both: a row already returned never sorts after the cursor.
-/// Callers see the cursor only as an opaque string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct OccurrencePageKey {
-    due_at_ms: i64,
-    schedule_revision: u64,
-    occurrence_ordinal: u64,
-}
-
 impl OccurrencePageKey {
-    fn of(occurrence: &Occurrence) -> Self {
-        Self {
-            due_at_ms: occurrence.due_at_utc.timestamp_millis(),
-            schedule_revision: occurrence.schedule_revision.0,
-            occurrence_ordinal: occurrence.occurrence_ordinal.0,
-        }
-    }
-
     fn encode(&self) -> String {
         encode_cursor(
             OCCURRENCE_CURSOR_PREFIX,
@@ -3361,6 +3485,9 @@ fn missing_target_policy_schema() -> Value {
         "description": "What happens when the target session or mob does not exist at fire time. \"mark_misfired\" (recommended): record the occurrence as misfired so failures are visible. \"skip\": silently skip the occurrence. Use mark_misfired unless you expect transient target absence and do not want noise."
     })
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod kept_definition_rows;
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
@@ -9012,6 +9139,537 @@ mod tests {
             resumed.is_ok(),
             "a resume through tools that state the build: {resumed:?}"
         );
+    }
+
+    /// The denial code of a session's schedule write whose create spec
+    /// carries what a session's turn may not write.
+    const SESSION_SPEC_NOT_ALLOWED: &str = "schedule_session_spec_not_allowed";
+
+    fn is_session_spec_refusal(answer: &Result<Value, ToolError>) -> bool {
+        matches!(
+            answer,
+            Err(ToolError::PolicyDenied { denial }) if denial.code == SESSION_SPEC_NOT_ALLOWED
+        )
+    }
+
+    /// A schedule request whose target is a session created on demand from
+    /// `create`.
+    fn session_creating_request_with(create: Value) -> Value {
+        let mut request = session_creating_request();
+        request["target"]["create"] = create;
+        request
+    }
+
+    /// The create specs a session's turn may not write, each with the member
+    /// that is refused.
+    fn create_specs_a_turn_may_not_write() -> Vec<(&'static str, Value)> {
+        const MODEL: &str = "claude-sonnet-4-5";
+        vec![
+            (
+                "a comms name",
+                json!({ "model": MODEL, "comms_name": "scheduled-worker" }),
+            ),
+            (
+                "a comms name of a mob member's form",
+                json!({ "model": MODEL, "comms_name": "ops/worker/w1" }),
+            ),
+            (
+                "a realm, where the composition stated none for the writer",
+                json!({ "model": MODEL, "realm_id": "another" }),
+            ),
+            (
+                "an instance id",
+                json!({ "model": MODEL, "instance_id": "instance-1" }),
+            ),
+            ("a backend", json!({ "model": MODEL, "backend": "sqlite" })),
+            (
+                "a config generation",
+                json!({ "model": MODEL, "config_generation": 3 }),
+            ),
+            (
+                "the label mob_id",
+                json!({ "model": MODEL, "labels": { "mob_id": "ops" } }),
+            ),
+            (
+                "the label agent_identity",
+                json!({ "model": MODEL, "labels": { "agent_identity": "w1" } }),
+            ),
+            (
+                "the label role",
+                json!({ "model": MODEL, "labels": { "role": "worker" } }),
+            ),
+            (
+                "the label meerkat_id",
+                json!({ "model": MODEL, "labels": { "meerkat_id": "w1" } }),
+            ),
+            (
+                "a reserved label in another letter case",
+                json!({ "model": MODEL, "labels": { "Mob_Id": "ops" } }),
+            ),
+            (
+                "a label of the reserved namespace",
+                json!({ "model": MODEL, "labels": { "meerkat.runtime_id": "r-1" } }),
+            ),
+            (
+                "a reserved peer-metadata label",
+                json!({
+                    "model": MODEL,
+                    "peer_meta": { "labels": { "agent_identity": "w1" } },
+                }),
+            ),
+            (
+                "the label profile_name",
+                json!({ "model": MODEL, "labels": { "profile_name": "worker" } }),
+            ),
+            (
+                "the label profile_name in another letter case",
+                json!({ "model": MODEL, "labels": { "Profile_Name": "worker" } }),
+            ),
+            (
+                "the peer-metadata label profile_name",
+                json!({
+                    "model": MODEL,
+                    "peer_meta": { "labels": { "profile_name": "worker" } },
+                }),
+            ),
+            (
+                "an app-context key of the reserved namespace",
+                json!({ "model": MODEL, "app_context": { "meerkat.runtime_id": "r-1" } }),
+            ),
+        ]
+    }
+
+    /// WHAT A SESSION'S TURN MAY WRITE IN A CREATE SPEC. The session a
+    /// schedule creates is the host's to name and to place. A create spec
+    /// written from a session's turn carries no comms name, no realm but the
+    /// writer's own (none is stated for this writer, so none is taken), no
+    /// instance id, no backend, no config generation, and no label,
+    /// peer-metadata label or app-context key the host reserves.
+    /// Each is refused with one code, on a create and on an update that
+    /// writes the target, for a writer the host states unrestricted and for
+    /// one the host's allowance admits: the allowance admits the writer, not
+    /// the members. Nothing is stored. A spec with none of them is stored
+    /// as before, with its own labels, peer metadata and app context, and
+    /// with `keep_alive` as the turn wrote it.
+    #[tokio::test]
+    async fn a_sessions_create_spec_carries_no_name_no_other_realm_and_no_reserved_key() {
+        let writer = SessionId::new();
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        let tools = ScheduleToolDispatcher::new(service.clone());
+        let unrestricted = || {
+            turn_of(&writer)
+                .with_host_default_build_stated()
+                .with_live_tool_narrowing(Some(false))
+        };
+        let refused = create_specs_a_turn_may_not_write();
+
+        for (case, create) in &refused {
+            let answer = judged_call(
+                &tools,
+                &unrestricted(),
+                "meerkat_schedule_create",
+                session_creating_request_with(create.clone()),
+            )
+            .await;
+            assert!(is_session_spec_refusal(&answer), "{case}: {answer:?}");
+        }
+        assert!(
+            service.list().await.unwrap().is_empty(),
+            "nothing is stored"
+        );
+
+        // A spec with none of them, and members of its own, as before.
+        let ordinary = json!({
+            "model": "claude-sonnet-4-5",
+            "system_prompt": "Report.",
+            "labels": { "team": "infra" },
+            "peer_meta": { "description": "Reports.", "labels": { "lang": "rust" } },
+            "app_context": { "client_ref": "r-1" },
+            "keep_alive": true,
+        });
+        let taken = judged_call(
+            &tools,
+            &unrestricted(),
+            "meerkat_schedule_create",
+            session_creating_request_with(ordinary),
+        )
+        .await;
+        assert!(
+            taken.is_ok(),
+            "a spec with none of them is stored: {taken:?}"
+        );
+        let stored = ScheduleId::parse(taken.unwrap()["schedule_id"].as_str().unwrap()).unwrap();
+        let before = service.get(&stored).await.unwrap();
+        assert_eq!(
+            before
+                .target
+                .session_creation_spec()
+                .map(|create| create.keep_alive),
+            Some(true),
+            "keep_alive is stored as the turn wrote it"
+        );
+
+        // An update that writes the target writes the spec.
+        for (case, create) in &refused {
+            let answer = judged_call(
+                &tools,
+                &unrestricted(),
+                "meerkat_schedule_update",
+                json!({
+                    "schedule_id": stored,
+                    "target": session_creating_request_with(create.clone())["target"],
+                }),
+            )
+            .await;
+            assert!(
+                is_session_spec_refusal(&answer),
+                "an update, {case}: {answer:?}"
+            );
+        }
+        assert_eq!(
+            service.get(&stored).await.unwrap(),
+            before,
+            "the schedule is as it was"
+        );
+
+        // The host's allowance admits the writer, not the members.
+        service.allow_agent_session_creation(true);
+        for (case, create) in &refused {
+            let answer = judged_call(
+                &tools,
+                &turn_of(&writer),
+                "meerkat_schedule_create",
+                session_creating_request_with(create.clone()),
+            )
+            .await;
+            assert!(
+                is_session_spec_refusal(&answer),
+                "a writer the host's allowance admits, {case}: {answer:?}"
+            );
+        }
+        assert_eq!(
+            service.list().await.unwrap().len(),
+            1,
+            "nothing more is stored"
+        );
+    }
+
+    /// WHAT A HOST'S OWN CALL MAY WRITE IN A CREATE SPEC. A call of no
+    /// session's turn keeps the members a session's turn may not write: a
+    /// comms name, a realm where it is the realm the schedule's service
+    /// stands in, an instance id, a backend and a config generation. It is
+    /// held to the rule every door that takes
+    /// labels from a caller asks: no label, peer-metadata label or
+    /// app-context key the host reserves for facts it owns. And it names no
+    /// session by a mob member's form of comms name. Each such spec is
+    /// refused as the call's arguments, on a create and on an update that
+    /// writes the target, and nothing is stored for it.
+    #[tokio::test]
+    async fn a_hosts_create_spec_keeps_its_name_and_realm_and_carries_no_reserved_key() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        // The realm the realm case names is the schedule's own here.
+        service.stand_in_realm(Some(meerkat_core::RealmId::parse("another").unwrap()));
+        let tools = ScheduleToolDispatcher::new(service.clone());
+        let hosts = meerkat_core::ToolDispatchContext::default();
+        let kept = |case: &str| {
+            case == "a comms name"
+                || case.starts_with("a realm")
+                || matches!(case, "an instance id" | "a backend" | "a config generation")
+        };
+        let is_refused_arguments = |answer: &Result<Value, ToolError>| {
+            matches!(answer, Err(ToolError::InvalidArguments { .. }))
+        };
+
+        let mut stored = Vec::new();
+        for (case, create) in create_specs_a_turn_may_not_write() {
+            let answer = judged_call(
+                &tools,
+                &hosts,
+                "meerkat_schedule_create",
+                session_creating_request_with(create),
+            )
+            .await;
+            if kept(case) {
+                assert!(
+                    answer.is_ok(),
+                    "{case}: a host's own call keeps this member: {answer:?}"
+                );
+                let answer = answer.unwrap();
+                stored.push(ScheduleId::parse(answer["schedule_id"].as_str().unwrap()).unwrap());
+            } else {
+                assert!(is_refused_arguments(&answer), "{case}: {answer:?}");
+            }
+        }
+        assert_eq!(
+            service.list().await.unwrap().len(),
+            stored.len(),
+            "only the specs a host may write are stored"
+        );
+        assert_eq!(
+            stored.len(),
+            5,
+            "a comms name, a realm, an instance id, a backend and a config generation"
+        );
+
+        // An update that writes the target writes the spec.
+        let before = service.get(&stored[0]).await.unwrap();
+        for (case, create) in create_specs_a_turn_may_not_write() {
+            if kept(case) {
+                continue;
+            }
+            let answer = judged_call(
+                &tools,
+                &hosts,
+                "meerkat_schedule_update",
+                json!({
+                    "schedule_id": stored[0],
+                    "target": session_creating_request_with(create)["target"],
+                }),
+            )
+            .await;
+            assert!(
+                is_refused_arguments(&answer),
+                "an update, {case}: {answer:?}"
+            );
+        }
+        assert_eq!(
+            service.get(&stored[0]).await.unwrap(),
+            before,
+            "the schedule is as it was"
+        );
+    }
+
+    /// A REALM IN A CREATE SPEC IS THE WRITER'S OWN OR NONE. A session's
+    /// turn writes a spec that names a realm only when that realm is the
+    /// one the composition that built the writer's tools states for it.
+    /// Another realm is refused. The tools built for a session state the
+    /// realm for that session's turn only, and a statement that arrives
+    /// with a call is not kept. The service of these cases stands in the
+    /// writer's realm, so the realm the writer names is the schedule's own
+    /// too (`a_sessions_create_spec_names_no_realm_but_the_schedules_own`).
+    #[tokio::test]
+    async fn a_sessions_create_spec_names_no_realm_but_the_writers_own() {
+        let realm = |slug: &str| meerkat_core::RealmId::parse(slug).unwrap();
+        let naming = |slug: &str| {
+            session_creating_request_with(json!({ "model": "claude-sonnet-4-5", "realm_id": slug }))
+        };
+        let writer = SessionId::new();
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        service.stand_in_realm(Some(realm("writers")));
+        let tools = ScheduleToolDispatcher::new(service.clone());
+        let stated = || {
+            turn_of(&writer)
+                .with_host_default_build_stated()
+                .with_live_tool_narrowing(Some(false))
+                .with_session_realm_stated(Some(realm("writers")))
+        };
+
+        let other = judged_call(
+            &tools,
+            &stated(),
+            "meerkat_schedule_create",
+            naming("another"),
+        )
+        .await;
+        assert!(is_session_spec_refusal(&other), "another realm: {other:?}");
+        let own = judged_call(
+            &tools,
+            &stated(),
+            "meerkat_schedule_create",
+            naming("writers"),
+        )
+        .await;
+        assert!(own.is_ok(), "the writer's own realm: {own:?}");
+        assert_eq!(service.list().await.unwrap().len(), 1);
+
+        // The tools built for a session: the composition's word, for that
+        // session's turn only.
+        let unrestricted_round =
+            || meerkat_core::ToolDispatchContext::default().with_live_tool_narrowing(Some(false));
+        let built = |writer_realm: Option<meerkat_core::RealmId>| {
+            CurrentSessionScheduleToolDispatcher::new(
+                Arc::new(ScheduleToolDispatcher::new(service.clone())),
+                writer.clone(),
+            )
+            .with_host_default_build(true)
+            .with_writer_realm(writer_realm)
+        };
+        let silent = built(None);
+        let stating = built(Some(realm("writers")));
+        for (case, dispatcher, context) in [
+            (
+                "tools whose composition stated no realm",
+                &silent,
+                unrestricted_round(),
+            ),
+            (
+                "a realm that arrives with the call, through tools whose composition stated none",
+                &silent,
+                unrestricted_round().with_session_realm_stated(Some(realm("writers"))),
+            ),
+        ] {
+            let answer = judged_call(
+                dispatcher,
+                &context,
+                "meerkat_schedule_create",
+                naming("writers"),
+            )
+            .await;
+            assert!(is_session_spec_refusal(&answer), "{case}: {answer:?}");
+        }
+        let taken = judged_call(
+            &stating,
+            &unrestricted_round(),
+            "meerkat_schedule_create",
+            naming("writers"),
+        )
+        .await;
+        assert!(
+            taken.is_ok(),
+            "the tools state the realm for their session's turn: {taken:?}"
+        );
+        let refused = judged_call(
+            &stating,
+            &unrestricted_round(),
+            "meerkat_schedule_create",
+            naming("another"),
+        )
+        .await;
+        assert!(
+            is_session_spec_refusal(&refused),
+            "another realm through tools that state the writer's: {refused:?}"
+        );
+        assert_eq!(service.list().await.unwrap().len(), 2);
+    }
+
+    /// A LABEL THE HOST KEEPS IS NO MEMBER OF A CREATE SPEC A TURN WRITES.
+    /// Over a service whose host kept a session label, a session's turn
+    /// writes no create spec that carries it, as a label or as a label of
+    /// the peer metadata, in any letter case: the call is refused as the
+    /// other members a turn may not write are, and nothing is stored.
+    /// Another label is taken.
+    #[tokio::test]
+    async fn a_sessions_create_spec_carries_no_label_the_host_keeps() {
+        let writer = SessionId::new();
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+        service.reserve_session_label("desk.owner");
+        let tools = ScheduleToolDispatcher::new(service.clone());
+        let stated = || {
+            turn_of(&writer)
+                .with_host_default_build_stated()
+                .with_live_tool_narrowing(Some(false))
+        };
+
+        for (case, create) in [
+            (
+                "the kept label",
+                json!({ "model": "claude-sonnet-4-5", "labels": { "desk.owner": "someone" } }),
+            ),
+            (
+                "the kept label in another letter case",
+                json!({ "model": "claude-sonnet-4-5", "labels": { "Desk.Owner": "someone" } }),
+            ),
+            (
+                "the kept label among the peer metadata's labels",
+                json!({
+                    "model": "claude-sonnet-4-5",
+                    "peer_meta": { "labels": { "desk.owner": "someone" } },
+                }),
+            ),
+        ] {
+            let answer = judged_call(
+                &tools,
+                &stated(),
+                "meerkat_schedule_create",
+                session_creating_request_with(create),
+            )
+            .await;
+            assert!(is_session_spec_refusal(&answer), "{case}: {answer:?}");
+        }
+        assert!(
+            service.list().await.unwrap().is_empty(),
+            "nothing is stored"
+        );
+
+        let taken = judged_call(
+            &tools,
+            &stated(),
+            "meerkat_schedule_create",
+            session_creating_request_with(
+                json!({ "model": "claude-sonnet-4-5", "labels": { "team": "reports" } }),
+            ),
+        )
+        .await;
+        assert!(taken.is_ok(), "another label is taken: {taken:?}");
+    }
+
+    /// A REALM A TURN NAMES IS ALSO THE SCHEDULE'S OWN. A session's turn that
+    /// names its own realm writes a schedule only where that realm is the
+    /// realm the schedule service stands in. Over a service that stands in
+    /// another realm, or states none, the call is refused as the other
+    /// members a turn may not write are, and nothing is stored, so no
+    /// schedule is stored whose fire could never build its session. A spec
+    /// that names no realm is taken on each.
+    #[tokio::test]
+    async fn a_sessions_create_spec_names_no_realm_but_the_schedules_own() {
+        let realm = |slug: &str| meerkat_core::RealmId::parse(slug).unwrap();
+        let writer = SessionId::new();
+        let stated = || {
+            turn_of(&writer)
+                .with_host_default_build_stated()
+                .with_live_tool_narrowing(Some(false))
+                .with_session_realm_stated(Some(realm("writers")))
+        };
+        let naming = |named: Option<&str>| {
+            let mut create = json!({ "model": "claude-sonnet-4-5" });
+            if let Some(named) = named {
+                create["realm_id"] = json!(named);
+            }
+            session_creating_request_with(create)
+        };
+        for (case, schedules_realm, taken) in [
+            (
+                "a service that stands in the writer's realm",
+                Some("writers"),
+                true,
+            ),
+            (
+                "a service that stands in another realm",
+                Some("home"),
+                false,
+            ),
+            ("a service that states no realm", None, false),
+        ] {
+            let service = ScheduleService::new(Arc::new(MemoryScheduleStore::default()));
+            service.stand_in_realm(schedules_realm.map(realm));
+            let tools = ScheduleToolDispatcher::new(service.clone());
+
+            let own = judged_call(
+                &tools,
+                &stated(),
+                "meerkat_schedule_create",
+                naming(Some("writers")),
+            )
+            .await;
+            if taken {
+                assert!(own.is_ok(), "{case}: the writer's own realm: {own:?}");
+            } else {
+                assert!(
+                    is_session_spec_refusal(&own),
+                    "{case}: the writer's own realm: {own:?}"
+                );
+                assert!(
+                    service.list().await.unwrap().is_empty(),
+                    "{case}: nothing is stored"
+                );
+            }
+            let none =
+                judged_call(&tools, &stated(), "meerkat_schedule_create", naming(None)).await;
+            assert!(
+                none.is_ok(),
+                "{case}: a spec that names no realm is taken: {none:?}"
+            );
+        }
     }
 
     /// A host that allows it by name lets every session's turn write, update

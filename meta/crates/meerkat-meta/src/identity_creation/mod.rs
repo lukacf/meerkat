@@ -92,6 +92,7 @@ mod escape;
 mod executor;
 mod family;
 mod gate;
+pub(crate) mod model_choice;
 mod operation;
 mod outcome;
 mod parts;
@@ -149,10 +150,10 @@ pub use executor::{MOVE_INTO_PREPARED_PROFILE, PreparationSettle};
 pub use family::{
     AgentEntered, AgentPage, AgentProvenance, AgentReadiness, AgentRecord, AgentRef, AgentSet,
     AgentSpec, AgentSummary, ChangePlan, ChangesHold, ChangesHoldRequest, ConsentSummary,
-    CreateAgents, DirectoryPage, DirectoryPeer, DirectoryProfile, DirectoryVerdict, GetAgent,
-    IdentityChangeCall, IdentityChangeSpec, IdentityFamily, IdentityRead, IdentityReadAnswer,
-    ListAgents, OperationRef, OperationState, ReadDirectory, ToolsChangePlan, UpdateAgent,
-    WithdrawRequest, Withdrawn,
+    CreateAgents, DirectoryCause, DirectoryPage, DirectoryPeer, DirectoryProfile,
+    DirectoryRequester, DirectoryVerdict, GetAgent, IdentityChangeCall, IdentityChangeSpec,
+    IdentityFamily, IdentityRead, IdentityReadAnswer, ListAgents, OperationRef, OperationState,
+    ReadDirectory, ToolsChangePlan, UpdateAgent, WithdrawRequest, Withdrawn,
 };
 pub use family::{SettlePreparation, SettlePreparationCall};
 pub(crate) use gate::IdentityGate;
@@ -161,7 +162,7 @@ pub(crate) use gate::IdentityGate;
 pub(crate) use gate::agent_holds_tool_overrides;
 // For a surface: the attached family as its caller calls it, with whether
 // it is the launch's own, from one read of what is attached.
-pub(crate) use gate::ServedFamily;
+pub(crate) use gate::{InstructionEditor, ServedFamily};
 // For the composition of a mob a host serves beside its launch mob.
 pub(crate) use gate::{LaunchIdentityPolicy, attach_host_mob_family};
 // For the rows that ask the gate's own reader about a mob of a mob set.
@@ -171,10 +172,14 @@ pub use gate::{
     FIRST_MESSAGE_IN_GOVERNED_REALM, IdentityFamilyOptions, IdentityFamilySlot, IdentityHostHooks,
     PeerVisibility,
 };
+pub use model_choice::{
+    AgentModelChange, AgentModelChoice, AgentModelSelection, AgentWithModel, CreateWithModels,
+    DirectoryWithModels, ProfileModelChoices, ProfileWithModels,
+};
 pub use operation::{OperationId, REQUEST_ID_MAX_BYTES, ToolCallOrigin};
 pub use outcome::{
-    AgentChangeState, AgentOutcome, AgentSeat, IdentityOutcome, InstructionNextSessionReason,
-    InstructionOutcome, InstructionsChanged,
+    AgentChangeState, AgentOutcome, AgentSeat, BuildRelease, IdentityOutcome,
+    InstructionNextSessionReason, InstructionOutcome, InstructionsChanged,
 };
 pub use parts::{CanonicalPart, canonical_parts, part_ranges, shows_every_part};
 pub use policy::{

@@ -89,6 +89,15 @@ describe("Roster words", () => {
     expect(rosterActivity(writer)).toBe("stalled");
   });
 
+  it("shows a repair hold even when the last run was busy or stalled", () => {
+    for (const agent of [analyst, writer]) {
+      const held = { ...agent, state: "needs_repair" };
+      expect(rosterActivity(held)).toBe("needs repair");
+      expect(rosterHealthChip(held)).toEqual({ label: "Needs repair", tone: "warn" });
+      expect(rosterDotTone(held)).toBe("warn");
+    }
+  });
+
   it("raises a chip only for health problems and never tones status with the accent", () => {
     expect(rosterHealthChip(coordinator)).toBe(null);
     expect(rosterHealthChip(writer)).toEqual({ label: "Stalled", tone: "crit" });
@@ -121,7 +130,7 @@ describe("RosterPanel", () => {
     expect(view.getByTestId("roster-row:identity:writer").getAttribute("data-health")).toBe("wedged");
     const summary = view.getByTestId("roster-summary");
     expect(summary.classList.contains("cc-panel-head__sub")).toBe(true);
-    expect(summary.textContent).toBe("3 agents · 2 working · 1 needs attention · 1 retired");
+    expect(summary.textContent).toBe("3 agents on team · 2 working · 1 needs attention · 1 retired");
     expect(summary.querySelector('[data-tone="live"]')?.textContent?.includes("2 working")).toBe(true);
   });
 
@@ -211,6 +220,28 @@ describe("RosterPanel", () => {
     expect(peer.getAttribute("title")).toBe("identity:analyst");
     fireEvent.click(peer);
     expect(onSelect.mock.calls.at(-1)?.[0]?.member_id).toBe("identity:analyst");
+  });
+
+  it("finds peers beyond the first page without crossing nested teams", () => {
+    const peers = Array.from({ length: 48 }, (_, index) => agent({
+      member_id: `worker-${index}`, label: `Dispatch ${index}`, role: "worker", group: "Operations",
+    }));
+    const nested = agent({ member_id: "nested/dispatch", label: "Dispatch lead", mob_id: "nested" });
+    const leader = {
+      ...coordinator,
+      wired_to: [...peers.map(entry => entry.member_id), "nested/dispatch", "nested/worker-1", "worker-1"],
+    };
+    const { view, onSelect } = renderRoster([leader, ...peers, nested]);
+    fireEvent.click(hit(view.getByTestId("roster-row:identity:coordinator")));
+    const connections = within(view.getByTestId("roster-detail-peers"));
+    expect(connections.getAllByRole("button", { name: /Dispatch/ })).toHaveLength(16);
+    const input = connections.getByTestId("connections-search");
+    fireEvent.change(input, { target: { value: "nested/worker-1" } });
+    // The local worker with the same leaf name is not that peer.
+    expect(connections.queryByRole("button", { name: /Dispatch 1/ }) === null).toBe(true);
+    fireEvent.change(input, { target: { value: "operations Dispatch 47" } });
+    fireEvent.click(connections.getByRole("button", { name: /Dispatch 47/ }));
+    expect(onSelect.mock.calls.at(-1)?.[0]?.member_id).toBe("worker-47");
   });
 
   it("never says a stalled agent is working", () => {
@@ -331,6 +362,94 @@ describe("RosterPanel", () => {
     expect(detail.textContent?.includes("Coordinator")).toBe(true);
   });
 
+  it("filters long-lived agents, helpers and retired agents independently of working state", () => {
+    const spawned = agent({ member_id: "batch", label: "Batch", response_phase: "tool-executing" });
+    const side = agent({ member_id: "draft", label: "Draft", side_chat_of: analyst.identity });
+    const { view } = renderRoster([coordinator, analyst, spawned, side, monitor], {
+      lineage: { batch: "identity:coordinator" },
+    });
+    expect(view.getByTestId("roster-type:all").textContent).toContain("5");
+    expect(view.getByTestId("roster-type:retired").textContent).toContain("1");
+    fireEvent.click(view.getByTestId("roster-type:long-lived"));
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("2 matches");
+    expect(view.queryByTestId("roster-row:batch") === null).toBe(true);
+    fireEvent.click(view.getByTestId("roster-type:helpers"));
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("2 matches");
+    expect(view.queryByTestId("roster-row:draft") !== null).toBe(true);
+    fireEvent.click(view.getByTestId("roster-glance:working"));
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("1 match");
+    expect(view.queryByTestId("roster-row:batch") !== null).toBe(true);
+    fireEvent.click(view.getByTestId("roster-type:retired"));
+    expect(view.getByTestId("roster-glance:working").getAttribute("aria-pressed")).toBe("false");
+    expect(view.queryByTestId("roster-row:identity:monitor") !== null).toBe(true);
+    fireEvent.click(view.getByTestId("roster-glance:working"));
+    expect(view.getByTestId("roster-type:all").getAttribute("aria-pressed")).toBe("true");
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("3 matches");
+  });
+
+  it("combines a parent with helper search, unifying the parent's identity and member id", () => {
+    const lead = agent({ member_id: "alpha", identity: "identity:alpha", label: "Lead 1" });
+    const agents = [
+      lead, analyst,
+      agent({ member_id: "a", label: "East", labels: { spawned_by: "alpha" } }),
+      agent({ member_id: "b", label: "West", labels: { spawned_by: "identity:alpha" } }),
+      agent({ member_id: "c", label: "West", labels: { side_chat_of: "identity:analyst" } }),
+    ];
+    const { view } = renderRoster(agents);
+    fireEvent.click(view.getByTestId("roster-type:helpers"));
+    fireEvent.click(view.getByTestId("roster-parent-picker"));
+    const parent = view.getByRole("combobox", { name: "Search agents" });
+    fireEvent.change(parent, { target: { value: "lead 1" } });
+    fireEvent.keyDown(parent, { key: "Enter" });
+    expect(view.getByTestId("roster-parent-picker").textContent).toContain("Lead 1");
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("2 matches");
+    fireEvent.change(view.getByTestId("roster-search"), { target: { value: "west" } });
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("1 match");
+    expect(view.queryByTestId("roster-row:b") !== null).toBe(true);
+    fireEvent.click(view.getByRole("button", { name: "Clear" }));
+    expect(view.queryByTestId("roster-parent-picker") === null).toBe(true);
+    fireEvent.click(view.getByTestId("roster-type:helpers"));
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("3 matches");
+  });
+
+  it("names a helper’s parent and makes room for its other peers in the card preview", () => {
+    const helper = agent({
+      member_id: "identity:batch", label: "Transfer worker 104", role: "specialist",
+      labels: { spawned_by: coordinator.member_id },
+      wired_to: [coordinator.member_id, analyst.member_id, idler.member_id],
+    });
+    const { view } = renderRoster([coordinator, analyst, idler, helper]);
+    fireEvent.click(view.getByTestId("roster-view:cards"));
+    const card = view.getByTestId("roster-card:identity:batch");
+    expect(card.querySelector(".cc-entity__sub")?.textContent).toBe("Helper for Coordinator");
+    expect(card.querySelector(".roster__parent")?.getAttribute("title")).toContain("Specialist");
+    const peers = card.querySelector(".roster__relations");
+    expect(peers?.getAttribute("aria-label")).toBe("Connected to 3 agents");
+    expect(Array.from(card.querySelectorAll(".roster__relation"), link => link.textContent)).toEqual(["Research Analyst", "Idle Ivy"]);
+    expect(peers?.querySelector(".roster__relation-more")?.textContent).toBe("+1");
+    fireEvent.click(hit(card));
+    const drawer = view.getByTestId("roster-detail:identity:batch");
+    expect(drawer.textContent).toContain("Specialist");
+    expect(drawer.textContent).toContain("Started by");
+    expect(drawer.textContent).toContain("Coordinator");
+  });
+
+  it("can lift a live filter after the last helper leaves", () => {
+    const helper = agent({ member_id: "a", label: "East", labels: { spawned_by: coordinator.member_id } });
+    const { view, ...handlers } = renderRoster([coordinator, helper]);
+    fireEvent.click(view.getByTestId("roster-type:helpers"));
+    view.rerender(
+      <AgentDirectoryProvider directory={createAgentDirectory([agentDirectoryEntry(coordinator)])}>
+        <RosterPanel agents={[coordinator]} canResetLifecycle {...handlers} />
+      </AgentDirectoryProvider>,
+    );
+    expect(view.getByTestId("roster-type:helpers").textContent).toContain("0");
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("0 matches");
+    fireEvent.click(view.getByTestId("roster-type:all"));
+    expect(view.queryByTestId("roster-row:identity:coordinator") !== null).toBe(true);
+    expect(view.queryByTestId("roster-type:helpers") === null).toBe(true);
+  });
+
   it("renders only the rows in view for a very large team", () => {
     const many = Array.from({ length: 320 }, (_, index) => agent({ member_id: `identity:a${index}`, label: `Agent ${index}`, role: "specialist" }));
     const { view } = renderRoster(many);
@@ -338,5 +457,33 @@ describe("RosterPanel", () => {
     expect(list.getAttribute("data-windowed")).toBe("true");
     expect(list.querySelectorAll('[data-testid^="roster-row:"]').length < 120).toBe(true);
     expect(view.getByTestId("roster-glance:agents").textContent?.includes("320")).toBe(true);
+    fireEvent.click(view.getByTestId("roster-view:cards"));
+    const cards = view.getByTestId("roster-cards");
+    expect(cards.getAttribute("data-windowed")).toBe("true");
+    expect(cards.querySelectorAll(".roster__card").length).toBeLessThan(60);
+    expect(view.getByTestId("roster-card:identity:a0").textContent).toContain("Agent 0");
+  });
+
+  it("finds a worker by group and number, counting live helpers in both figures", () => {
+    const many = Array.from({ length: 64 }, (_, index) => agent({
+      member_id: `identity:a${index + 1}`,
+      label: `Transfer worker ${index + 1}`,
+      labels: { console_group: `Customer success ${1 + (index % 32)}` },
+    }));
+    const helper = agent({
+      member_id: "identity:report", label: "Report helper",
+      labels: { spawned_by: "identity:a1" }, response_phase: "tool-executing",
+    });
+    const { view } = renderRoster([...many, helper]);
+    expect(view.getByTestId("roster-glance:agents").textContent).toContain("1 working");
+    expect(view.getByTestId("roster-summary:working").textContent).toBe("1 working");
+    fireEvent.click(view.getByTestId("roster-group-picker"));
+    const input = view.getByRole("combobox", { name: "Search groups" });
+    fireEvent.change(input, { target: { value: "success 32" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("2 matches");
+    fireEvent.change(view.getByTestId("roster-search"), { target: { value: "transfer 64" } });
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("1 match");
+    expect(view.getByTestId("roster-row:identity:a64").textContent).toContain("Transfer worker 64");
   });
 });

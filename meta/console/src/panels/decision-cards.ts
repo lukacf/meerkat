@@ -30,6 +30,10 @@ export interface DecisionCardView {
   requesterName?: string;
   /** The decision's rendering, when it was read. */
   rendering?: string;
+  /** The gateway's digest of the held rendering, only on whole decisions. */
+  subjectDigest?: string;
+  /** Only a whole decision can have a reader. */
+  readRendering?: () => Promise<string | undefined>;
   presentations?: readonly DecisionPresentationView[];
   /** The caller may read the decision's status, not what it holds. */
   statusOnly: boolean;
@@ -91,7 +95,20 @@ function presentationsOf(value: unknown): DecisionPresentationView[] {
   });
 }
 
-function wholeCard(decision: RawRecord, renderings: ReadonlyMap<string, string>): DecisionCardView | null {
+type Renderings = ReadonlyMap<string, string> | ((decisionId: string) => Promise<string | undefined>);
+
+/** Two views of the same card share the read, including while it is in
+ * flight. A fresh list starts with fresh readers. An unavailable answer
+ * may be retried, and is never confused with an empty rendering. */
+function decisionReader(read: (id: string) => Promise<string | undefined>, id: string) {
+  let answer: Promise<string | undefined> | undefined;
+  return () => answer ??= read(id).catch(() => undefined).then(value => {
+    if (value === undefined) answer = undefined;
+    return value;
+  });
+}
+
+function wholeCard(decision: RawRecord, renderings: Renderings): DecisionCardView | null {
   const decisionId = textOf(decision.decision_id);
   const kind = textOf(decision.kind);
   const phase = textOf(decision.phase);
@@ -109,7 +126,10 @@ function wholeCard(decision: RawRecord, renderings: ReadonlyMap<string, string>)
     approverName: approverId ? approverName(approverId) : undefined,
     requester,
     requesterName: requester ? principalName(requester) : undefined,
-    rendering: renderings.get(decisionId),
+    subjectDigest: textOf(decision.subject_digest),
+    ...(typeof renderings === "function"
+      ? { readRendering: decisionReader(renderings, decisionId) }
+      : { rendering: renderings.get(decisionId) }),
     presentations: presentationsOf(decision.presentations),
     statusOnly: false,
   };
@@ -131,16 +151,6 @@ function statusCard(status: RawRecord): DecisionCardView | null {
   };
 }
 
-/** The decision ids of a list page whose rendering the caller may read. */
-export function wholeDecisionIds(page: unknown): string[] {
-  const decisions = recordOf(page)?.decisions;
-  if (!Array.isArray(decisions)) return [];
-  return decisions.flatMap((entry) => {
-    const id = textOf(recordOf(entry)?.decision_id);
-    return id ? [id] : [];
-  });
-}
-
 /** Soonest deadline first; the decision id breaks ties. */
 function byDeadline(left: DecisionCardView, right: DecisionCardView): number {
   return (left.deadlineAtMs ?? Number.MAX_SAFE_INTEGER) - (right.deadlineAtMs ?? Number.MAX_SAFE_INTEGER)
@@ -148,8 +158,8 @@ function byDeadline(left: DecisionCardView, right: DecisionCardView): number {
 }
 
 /** The cards of one `meta/decisions/list` page, soonest deadline first;
- *  `renderings` holds the renderings read for its whole decisions. */
-export function decisionCardsOf(page: unknown, renderings: ReadonlyMap<string, string>): DecisionCardView[] {
+ *  `renderings` supplies the text of whole decisions, immediately or on demand. */
+export function decisionCardsOf(page: unknown, renderings: Renderings): DecisionCardView[] {
   const record = recordOf(page);
   if (!record) return [];
   const whole = Array.isArray(record.decisions)
@@ -300,6 +310,47 @@ export function mergeDecisionCards(
   const byId = new Map<string, DecisionCardView>();
   for (const card of [...current, ...more]) byId.set(card.decisionId, card);
   return [...byId.values()].sort(byDeadline);
+}
+
+/** A new inbox listing with the same principal and runtime has
+ * confirmed the caller still sees this decision whole. Only its text can
+ * be reused, and only when the server confirms the same rendering digest.
+ * Take every other field, including presentations, from the new list. */
+export function keepDecisionRenderings(previous: readonly DecisionCardView[], fresh: DecisionCardView[]) {
+  const prior = new Map(previous.map(card => [card.decisionId, card]));
+  return fresh.map(card => {
+    const old = prior.get(card.decisionId);
+    if (!old?.readRendering || !card.readRendering || old.statusOnly || card.statusOnly
+      || !card.subjectDigest || old.subjectDigest !== card.subjectDigest
+      || old.kind !== card.kind || old.phase !== card.phase
+      || old.requester !== card.requester || old.approverId !== card.approverId) return card;
+    return { ...card, readRendering: old.readRendering };
+  });
+}
+
+type DecisionPage = { cards: DecisionCardView[]; nextAfter?: string };
+
+/** Each inbox refresh must re-authorize the cards a person has already
+ * loaded. Keep the same depth, even past the gateway's 500-row cap, and
+ * never append unseen pages or retain rows a new answer left out. Limit
+ * the number of reads too, in case the gateway repeats a cursor or serves
+ * unexpectedly short pages. */
+export async function refreshDecisionWindow(
+  loaded: number,
+  pageSize: number,
+  read: (after: string | undefined, limit: number) => Promise<DecisionPage>,
+): Promise<DecisionPage> {
+  const maxRows = 500;
+  const depth = Math.max(loaded, pageSize);
+  let page = await read(undefined, Math.min(depth, maxRows));
+  const seen = new Set<string>();
+  const cards = [...page.cards];
+  for (let offset = maxRows; offset < depth && page.nextAfter && !seen.has(page.nextAfter); offset += maxRows) {
+    seen.add(page.nextAfter);
+    page = await read(page.nextAfter, Math.min(depth - offset, maxRows));
+    cards.push(...page.cards);
+  }
+  return { cards: seen.size ? mergeDecisionCards([], cards) : cards, nextAfter: page.nextAfter };
 }
 
 /** The rendering of one `meta/decisions/rendering` answer, as the decision

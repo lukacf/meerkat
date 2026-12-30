@@ -14,7 +14,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from launchkit import connect_application_startup as startup
+from launchkit import connect_application_startup as startup, meta_host_startup
 from launchkit import deployment_application_bootstrap as bootstrap
 from launchkit.connect_installer_caller import CustodyError
 from launchkit.deployment import materialize, read_receipt, update_receipt
@@ -171,14 +171,14 @@ async def test_bootstrap_observes_model_files_off_loop_with_actual_source_and_pr
     assert observed.model_configuration.selection() == selection
     factory = bootstrap.BootstrapFactory(inputs.directory, admission)
     loop_thread, reads = threading.get_ident(), []
-    original = startup._read
+    original = meta_host_startup._read
     def read(path, *args, **kwargs):
         if path == Path(selection["host_config"]["path"]):
             reads.append(threading.get_ident())
             assert threading.get_ident() != loop_thread
         assert Path(selection["credential_config_root"]) not in Path(path).parents
         return original(path, *args, **kwargs)
-    monkeypatch.setattr(startup, "_read", read)
+    monkeypatch.setattr(meta_host_startup, "_read", read)
     with project_lock(inputs.destination) as lease:
         async with factory(lease) as owner:
             assert owner.lease is lease and factory.source.receipt == inputs.receipt

@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 Provider = Literal["anthropic", "openai", "gemini"]
 Template = Literal["personal", "operations", "research", "custom"]
-DEFAULT_MODELS = {"openai": "gpt-6.1-sol", "anthropic": "claude-sonnet-4-6", "gemini": "gemini-3.1-pro-preview"}
+DEFAULT_MODELS = {"openai": "gpt-6.1-sol", "anthropic": "claude-opus-5-6", "gemini": "gemini-3.1-pro-preview"}
 
 
 def default_model_values(value):

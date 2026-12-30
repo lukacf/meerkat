@@ -3,6 +3,9 @@
 //! lower fence token `FencedOut`, a repeated commit id lands once, and a
 //! deleted name is refused if created again. Faults are injected per call.
 
+#[cfg(all(test, feature = "sqlite-store"))]
+mod finite_routing_persistence;
+
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,8 +13,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use meerkat_core::host_store::{
     AcquireMode, CommitBatch, CommitId, FenceGrant, FenceTiming, FenceToken, HeadPage, HostStore,
-    HostStoreError, Row, RowIndex, ScopeConflict, ScopeHead, ScopeKind, ScopeName, ScopeRef,
-    ScopeVersion, VersionedHead,
+    HostStoreError, MAX_COMMIT_ID_BYTES, Row, RowIndex, ScopeConflict, ScopeHead, ScopeKind,
+    ScopeName, ScopeRef, ScopeVersion, SessionDocumentLayout, VersionedHead,
 };
 use tokio::time::Instant;
 
@@ -58,6 +61,8 @@ struct HostState {
     deleted: HashSet<(ScopeKind, String)>,
     landed: HashSet<String>,
     commits: u64,
+    /// The head and row bytes of every batch that landed, together.
+    committed_bytes: u64,
     /// Scopes the host loads as a typed conflict.
     conflicts: BTreeMap<(ScopeKind, String), ConflictedScope>,
 }
@@ -121,6 +126,9 @@ pub(crate) struct Faults {
     pub(crate) grant_reuses_token: u32,
     /// Head loads that answer `Unavailable`.
     pub(crate) load_head_unavailable: u32,
+    /// The next head read meets the test here twice, on arrival and when
+    /// the test lets it observe the store. Further reads pass through.
+    pub(crate) load_head_gate: Option<Arc<tokio::sync::Barrier>>,
     /// Retries of a batch that already landed that answer `Unavailable`
     /// instead of `Ok`.
     pub(crate) landed_retry_unavailable: u32,
@@ -157,14 +165,25 @@ pub(crate) struct TestHost {
     pub(crate) commit_gate: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
     /// Commits that started, counted before they wait at the gate.
     pub(crate) commits_started: std::sync::atomic::AtomicU64,
+    /// When set, every row read of a session scope waits here until
+    /// notified: the read of a session's body, and the fold of its rows.
+    pub(crate) session_read_gate: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
+    /// Row reads of session scopes that started, counted before they wait
+    /// at the gate.
+    pub(crate) session_reads_started: std::sync::atomic::AtomicU64,
     /// Reads of the host's scopes: head loads, head listings and row reads.
     reads: std::sync::atomic::AtomicU64,
+    /// The bytes of the rows `read_rows` answered, together.
+    rows_read_bytes: std::sync::atomic::AtomicU64,
     /// Row reads of session scopes waiting at `Faults::session_read_delay`
     /// now, and the most that waited at once.
     session_reads_waiting: std::sync::atomic::AtomicUsize,
     session_reads_peak: std::sync::atomic::AtomicUsize,
     /// Every call, in order, until a row takes them.
     calls: Mutex<Vec<HostCall>>,
+    /// Whether the host declares segmented session documents
+    /// ([`TestHost::declare_segmented_documents`]).
+    segmented_documents: std::sync::atomic::AtomicBool,
 }
 
 /// One row read waiting at its delay, counted until it is dropped (answered
@@ -200,11 +219,22 @@ impl TestHost {
             faults: Mutex::new(Faults::default()),
             commit_gate: Mutex::new(None),
             commits_started: std::sync::atomic::AtomicU64::new(0),
+            session_read_gate: Mutex::new(None),
+            session_reads_started: std::sync::atomic::AtomicU64::new(0),
             reads: std::sync::atomic::AtomicU64::new(0),
+            rows_read_bytes: std::sync::atomic::AtomicU64::new(0),
             session_reads_waiting: std::sync::atomic::AtomicUsize::new(0),
             session_reads_peak: std::sync::atomic::AtomicUsize::new(0),
             calls: Mutex::new(Vec::new()),
+            segmented_documents: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// From the next open on, the host declares the layout a row names for
+    /// its session documents: segmented, or whole again.
+    pub(crate) fn declare_segmented_documents(&self, segmented: bool) {
+        self.segmented_documents
+            .store(segmented, std::sync::atomic::Ordering::Release);
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, HostState> {
@@ -284,6 +314,41 @@ impl TestHost {
         self.reads.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// The bytes of every row the host answered to a row read, together:
+    /// what a load took from the host's rows, chunk rows included.
+    pub(crate) fn rows_read_bytes(&self) -> u64 {
+        self.rows_read_bytes
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Change the rows of the one visible scope of `kind` whose name starts
+    /// with `prefix`, behind Core's back: `alter` gets each visible row by
+    /// its index and may rewrite it. The scope's version and head stay as
+    /// they are, as after a fault inside the store. Answers the scope's
+    /// name, or `None` when no scope, or more than one, matches.
+    pub(crate) fn alter_rows(
+        &self,
+        kind: ScopeKind,
+        prefix: &str,
+        mut alter: impl FnMut(u64, &mut Vec<u8>),
+    ) -> Option<String> {
+        let mut state = self.state();
+        let matching: Vec<String> = state
+            .scopes
+            .keys()
+            .filter(|(scope_kind, name)| *scope_kind == kind && name.starts_with(prefix))
+            .map(|(_, name)| name.clone())
+            .collect();
+        let [name] = matching.as_slice() else {
+            return None;
+        };
+        let stored = state.scopes.get_mut(&(kind, name.clone()))?;
+        for (index, row) in &mut stored.rows {
+            alter(*index, row);
+        }
+        Some(name.clone())
+    }
+
     /// The most row reads of session scopes that waited at
     /// `Faults::session_read_delay` at once.
     pub(crate) fn session_read_peak(&self) -> usize {
@@ -333,10 +398,7 @@ impl TestHost {
             return None;
         }
         let name = name.clone();
-        let mut commit_ids = vec![
-            stored.commit_id.clone(),
-            CommitId::try_new(format!("late-{name}")).ok()?,
-        ];
+        let mut commit_ids = vec![stored.commit_id.clone(), late_commit_id(&name)?];
         commit_ids.sort();
         let version = stored.version;
         state.conflicts.insert(
@@ -429,6 +491,12 @@ impl TestHost {
         self.state().commits
     }
 
+    /// The head and row bytes of every batch that landed, together: what
+    /// the host received and kept.
+    pub(crate) fn committed_bytes(&self) -> u64 {
+        self.state().committed_bytes
+    }
+
     /// The highest token the host acquired.
     pub(crate) fn token(&self) -> u64 {
         self.state().token
@@ -478,6 +546,21 @@ impl TestHost {
             ..grant
         })
     }
+}
+
+/// The id of the late batch a row folds beside `name`'s own: `late-<name>`.
+/// A chunk of a session's runtime can have a name longer than a commit id
+/// may be; its late batch is then named by the name's tail, which is where a
+/// chunk's name differs from its neighbours'.
+fn late_commit_id(name: &str) -> Option<CommitId> {
+    const PREFIX: &str = "late-";
+    let room = MAX_COMMIT_ID_BYTES - PREFIX.len();
+    let start = name
+        .char_indices()
+        .map(|(index, _)| index)
+        .find(|index| name.len() - index <= room)
+        .unwrap_or(name.len());
+    CommitId::try_new(format!("{PREFIX}{}", &name[start..])).ok()
 }
 
 /// An acquire's answer, decided now: a live holder answers an exclusive
@@ -599,18 +682,34 @@ impl HostStore for TestHost {
         self.timing
     }
 
+    fn session_document_layout(&self) -> SessionDocumentLayout {
+        if self
+            .segmented_documents
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            SessionDocumentLayout::Segmented
+        } else {
+            SessionDocumentLayout::Whole
+        }
+    }
+
     async fn load_head(&self, scope: &ScopeRef) -> Result<Option<VersionedHead>, HostStoreError> {
         self.count_read();
         self.record(HostCall::LoadHead {
             kind: scope.kind,
             name: scope.name.as_str().to_string(),
         });
-        {
+        let gate = {
             let mut faults = self.faults();
             if faults.load_head_unavailable > 0 {
                 faults.load_head_unavailable -= 1;
                 return Err(HostStoreError::Unavailable("injected".into()));
             }
+            faults.load_head_gate.take()
+        };
+        if let Some(gate) = gate {
+            gate.wait().await;
+            gate.wait().await;
         }
         if let Some(conflict) = self.conflict_of(scope) {
             return Err(conflict);
@@ -725,6 +824,16 @@ impl HostStore for TestHost {
             return Err(conflict);
         }
         if scope.kind == ScopeKind::Session {
+            self.session_reads_started
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let gate = self
+                .session_read_gate
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             let (delay, failing) = {
                 let faults = self.faults();
                 let failing = faults
@@ -756,12 +865,17 @@ impl HostStore for TestHost {
                 "{scope}: row {from} was dropped"
             )));
         }
-        stored
+        let rows: Vec<Row> = stored
             .rows
             .range(from.get()..)
             .take(limit)
             .map(|(_, row)| Row::try_new(row.clone()))
-            .collect()
+            .collect::<Result<_, _>>()?;
+        self.rows_read_bytes.fetch_add(
+            rows.iter().map(|row| row.len() as u64).sum(),
+            std::sync::atomic::Ordering::AcqRel,
+        );
+        Ok(rows)
     }
 
     async fn commit(&self, batch: &CommitBatch) -> Result<(), HostStoreError> {
@@ -876,6 +990,7 @@ impl HostStore for TestHost {
         }
         state.landed.insert(batch.commit_id().as_str().to_string());
         state.commits += 1;
+        state.committed_bytes += batch.payload_bytes() as u64;
         if indeterminate {
             return Err(HostStoreError::Indeterminate("injected after apply".into()));
         }

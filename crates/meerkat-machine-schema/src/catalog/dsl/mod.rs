@@ -32,13 +32,16 @@ impl<T: Clone + Default> OptionValueExt<T> for Option<&T> {
     }
 }
 
+pub mod actor_materialization;
 pub mod approval_lifecycle;
 pub mod auth_machine;
 pub mod detached_job;
 pub mod durable_decision;
+pub mod file_upload_lifecycle;
 pub mod forked_participant_lifecycle;
 pub mod grant_authority;
 pub mod host_store_writer_fence;
+mod meerkat_handoff_tlc;
 pub mod meerkat_machine;
 pub mod mob_host_binding_authority;
 pub mod mob_hosted_set_lifecycle;
@@ -67,7 +70,7 @@ pub mod workgraph_lifecycle;
 use crate::identity::{EffectVariantId, InputVariantId, SignalVariantId, TransitionId};
 use crate::{
     CommandPlanSchema, EffectClosureSchema, MachineSchema, NamedTypeBinding, RustBinding,
-    TypePathEnumPayloadField, TypePathEnumStructuralVariant, TypePathStructField,
+    TypePathEnumPayloadField, TypePathEnumStructuralVariant, TypePathStructField, TypeRef,
 };
 
 pub struct MachineSchemaMetadata {
@@ -224,6 +227,8 @@ pub const SESSION_PERSISTENCE_VERSION_AUTHORITY_PRODUCTION_RUST_MODULE: &str =
     "generated::session_persistence_version_authority";
 pub const WORKGRAPH_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
 pub const WORKGRAPH_LIFECYCLE_PRODUCTION_RUST_MODULE: &str = "machines::workgraph_lifecycle";
+pub const FILE_UPLOAD_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-files";
+pub const FILE_UPLOAD_LIFECYCLE_PRODUCTION_RUST_MODULE: &str = "lifecycle";
 pub const WORK_ITEM_ADMISSION_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
 pub const WORK_ITEM_ADMISSION_PRODUCTION_RUST_MODULE: &str = "machines::work_item_admission";
 pub const WORK_ATTENTION_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
@@ -899,6 +904,10 @@ pub fn auth_machine_schema_metadata() -> MachineSchemaMetadata {
                 "StoredPublicationAdoptionDisposition",
                 &["Take", "Keep"],
             ),
+            NamedTypeBinding::string_enum(
+                "FallbackResumeAdmissionDisposition",
+                &["HoldNoCredential", "HoldNewSignInRequired", "Admit"],
+            ),
         ],
         vec![
             InputVariantId::from_trusted_catalog_literal("RestoreAuthoritySnapshot"),
@@ -911,6 +920,7 @@ pub fn auth_machine_schema_metadata() -> MachineSchemaMetadata {
             InputVariantId::from_trusted_catalog_literal("ResolveOAuthLoginCredentialDisposition"),
             InputVariantId::from_trusted_catalog_literal("ResolveSourceCredentialPublication"),
             InputVariantId::from_trusted_catalog_literal("ResolveStoredPublicationAdoption"),
+            InputVariantId::from_trusted_catalog_literal("ResolveFallbackResumeAdmission"),
         ],
     )
     .with_ci_step_limit(3)
@@ -1413,6 +1423,72 @@ pub fn dsl_session_persistence_version_authority_machine_production_schema() -> 
     )
 }
 
+fn registration_phase_binding() -> NamedTypeBinding {
+    NamedTypeBinding::string_enum("RegistrationPhase", &["Queuing", "Active", "Draining"])
+}
+
+/// A registration-scoped handoff, outside the durable machine registry.
+/// Its private runtime expansion is checked against this catalog schema.
+pub fn actor_materialization_schema_metadata() -> MachineSchemaMetadata {
+    machine_schema_metadata(
+        vec![
+            NamedTypeBinding::type_path(
+                "ClaimId",
+                "crate::catalog::dsl::actor_materialization::ClaimId",
+            ),
+            NamedTypeBinding::type_path_enum(
+                "MeerkatPhase",
+                "crate::catalog::dsl::meerkat_machine::MeerkatPhase",
+                &meerkat_machine::MeerkatMachineState::schema()
+                    .state
+                    .phase
+                    .variants
+                    .iter()
+                    .map(|variant| variant.name.as_str())
+                    .collect::<Vec<_>>(),
+            ),
+            registration_phase_binding(),
+        ],
+        Vec::new(),
+    )
+    .with_tlc_model(crate::MachineTlcModel {
+        ci: actor_slot_profile(),
+        deep: actor_slot_profile(),
+        ci_limits: crate::MachineTlcStateLimits {
+            step_limit: 10,
+            seq_limit: 1,
+            set_limit: 2,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    })
+}
+
+// A returning builder and a different claimant must both be in the model.
+// No claim ID would make almost every transition unreachable.
+fn actor_slot_profile() -> crate::MachineTlcProfile {
+    crate::MachineTlcProfile {
+        named_values: [(
+            crate::identity::NamedTypeId::from_trusted_catalog_literal("ClaimId"),
+            vec![
+                crate::TlcValue::String("red".into()),
+                crate::TlcValue::String("green".into()),
+            ],
+        )]
+        .into_iter()
+        .collect(),
+    }
+}
+
+pub fn actor_materialization_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        actor_materialization_schema_metadata()
+            .attach_to(actor_materialization::ActorMaterializationState::schema()),
+        "meerkat-runtime",
+        "actor_materialization",
+    )
+}
+
 pub fn session_persistence_version_authority_schema_metadata() -> MachineSchemaMetadata {
     machine_schema_metadata(
         vec![NamedTypeBinding::string_enum(
@@ -1565,6 +1641,144 @@ pub fn dsl_meerkat_machine_production_schema() -> MachineSchema {
         MEERKAT_MACHINE_PRODUCTION_RUST_CRATE,
         MEERKAT_MACHINE_PRODUCTION_RUST_MODULE,
     )
+}
+
+/// Opt-in structural record metadata for the canonical Meerkat projection.
+///
+/// The transition DSL and legacy schema remain shared; callers choose this
+/// metadata through [`dsl_typed_meerkat_machine`], never through a name lookup.
+#[allow(clippy::expect_used)]
+fn meerkat_machine_typed_record_metadata() -> crate::TypedRecordMetadata {
+    let named_field_type = |name| {
+        TypeRef::Named(
+            crate::identity::NamedTypeId::parse(name).expect("fixed structural field type"),
+        )
+    };
+    [
+        (
+            crate::identity::NamedTypeId::parse("SessionLlmCapabilitySurface")
+                .expect("fixed typed record name"),
+            crate::TypedRecordBinding::new(
+                "crate::catalog::dsl::meerkat_machine::SessionLlmCapabilitySurface",
+                vec![
+                    crate::TypedRecordField::new("supports_temperature", TypeRef::Bool),
+                    crate::TypedRecordField::new("supports_thinking", TypeRef::Bool),
+                    crate::TypedRecordField::new("supports_reasoning", TypeRef::Bool),
+                    crate::TypedRecordField::new("inline_video", TypeRef::Bool),
+                    crate::TypedRecordField::new("vision", TypeRef::Bool),
+                    crate::TypedRecordField::new("image_input", TypeRef::Bool),
+                    crate::TypedRecordField::new("image_tool_results", TypeRef::Bool),
+                    crate::TypedRecordField::new("supports_web_search", TypeRef::Bool),
+                    crate::TypedRecordField::new("image_generation", TypeRef::Bool),
+                    crate::TypedRecordField::new("realtime", TypeRef::Bool),
+                    crate::TypedRecordField::new(
+                        "call_timeout_secs",
+                        TypeRef::Option(Box::new(TypeRef::U64)),
+                    ),
+                ],
+            ),
+        ),
+        (
+            crate::identity::NamedTypeId::parse("SessionLlmIdentity")
+                .expect("fixed typed record name"),
+            crate::TypedRecordBinding::new(
+                "crate::catalog::dsl::meerkat_machine::SessionLlmIdentity",
+                vec![
+                    crate::TypedRecordField::new("model", TypeRef::String),
+                    crate::TypedRecordField::new("provider", named_field_type("Provider")),
+                    crate::TypedRecordField::new(
+                        "self_hosted_server_id",
+                        TypeRef::Option(Box::new(TypeRef::String)),
+                    ),
+                    crate::TypedRecordField::new(
+                        "provider_params_repr",
+                        TypeRef::Option(Box::new(TypeRef::String)),
+                    ),
+                    crate::TypedRecordField::new(
+                        "auth_binding",
+                        TypeRef::Option(Box::new(named_field_type("AuthBindingRef"))),
+                    ),
+                ],
+            ),
+        ),
+        (
+            crate::identity::NamedTypeId::parse("SessionToolVisibilityDelta")
+                .expect("fixed typed record name"),
+            crate::TypedRecordBinding::new(
+                "crate::catalog::dsl::meerkat_machine::SessionToolVisibilityDelta",
+                vec![
+                    crate::TypedRecordField::new(
+                        "previous_capability_base_filter",
+                        named_field_type("ToolFilter"),
+                    ),
+                    crate::TypedRecordField::new(
+                        "current_capability_base_filter",
+                        named_field_type("ToolFilter"),
+                    ),
+                    crate::TypedRecordField::new("committed_visible_set_changed", TypeRef::Bool),
+                    crate::TypedRecordField::new("revision_bumped", TypeRef::Bool),
+                ],
+            ),
+        ),
+        (
+            crate::identity::NamedTypeId::parse("SessionToolVisibilityState")
+                .expect("fixed typed record name"),
+            crate::TypedRecordBinding::new(
+                "crate::catalog::dsl::meerkat_machine::SessionToolVisibilityState",
+                vec![
+                    crate::TypedRecordField::new(
+                        "capability_base_filter",
+                        named_field_type("ToolFilter"),
+                    ),
+                    crate::TypedRecordField::new(
+                        "inherited_base_filter",
+                        named_field_type("ToolFilter"),
+                    ),
+                    crate::TypedRecordField::new(
+                        "policy_base_filter",
+                        named_field_type("ToolFilter"),
+                    ),
+                    crate::TypedRecordField::new("active_filter", named_field_type("ToolFilter")),
+                    crate::TypedRecordField::new("staged_filter", named_field_type("ToolFilter")),
+                    crate::TypedRecordField::new(
+                        "active_requested_deferred_names",
+                        TypeRef::Set(Box::new(named_field_type("ToolName"))),
+                    ),
+                    crate::TypedRecordField::new(
+                        "staged_requested_deferred_names",
+                        TypeRef::Set(Box::new(named_field_type("ToolName"))),
+                    ),
+                    crate::TypedRecordField::new("active_revision", TypeRef::U64),
+                    crate::TypedRecordField::new("staged_revision", TypeRef::U64),
+                    crate::TypedRecordField::new(
+                        "requested_witnesses",
+                        TypeRef::Map(
+                            Box::new(named_field_type("ToolName")),
+                            Box::new(named_field_type("ToolVisibilityWitness")),
+                        ),
+                    ),
+                    crate::TypedRecordField::new(
+                        "filter_witnesses",
+                        TypeRef::Map(
+                            Box::new(named_field_type("ToolName")),
+                            Box::new(named_field_type("ToolVisibilityWitness")),
+                        ),
+                    ),
+                ],
+            ),
+        ),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// The explicitly opted-in structural projection of the same Meerkat DSL.
+#[allow(clippy::expect_used)]
+pub fn dsl_typed_meerkat_machine() -> crate::TypedMachineSchema {
+    let mut schema = dsl_meerkat_machine();
+    schema.tlc_model = Some(meerkat_handoff_tlc::model());
+    crate::TypedMachineSchema::try_new(schema, meerkat_machine_typed_record_metadata())
+        .expect("canonical typed Meerkat schema is valid")
 }
 
 pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
@@ -2617,7 +2831,7 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
                 "Provider",
                 &["Anthropic", "OpenAI", "Gemini", "SelfHosted", "Other"],
             ),
-            NamedTypeBinding::string_enum("RegistrationPhase", &["Queuing", "Active", "Draining"]),
+            registration_phase_binding(),
             NamedTypeBinding::string_enum(
                 "RoutingApprovalParentKind",
                 &["SwitchTurn", "ImageOperation"],
@@ -3331,7 +3545,18 @@ pub fn meerkat_machine_schema_metadata() -> MachineSchemaMetadata {
         ],
         input_variant_ids(MEERKAT_MACHINE_RUNTIME_INTERNAL_INPUTS),
     )
-    .with_ci_step_limit(1);
+    .with_ci_step_limit(1)
+    // The current serial can exceed the default unsigned sample. Both
+    // settlement guards require this exact ticket, even after a reset.
+    .with_input_field_domain(
+        input_variant_id("SettleStarterJobEndedTurnReservation"),
+        crate::identity::FieldId::from_trusted_catalog_literal("reservation"),
+        crate::InputFieldDomainKind::StateField(
+            crate::identity::FieldId::from_trusted_catalog_literal(
+                "starter_turn_reservation_serial",
+            ),
+        ),
+    );
     metadata.command_plans = meerkat_queue_to_run_command_plans();
     metadata
 }
@@ -3835,6 +4060,14 @@ runtime_internal_inputs!(
         // run cursor that it discarded while the cursor's run was marked
         // resumable. No caller can ask for it.
         RecordRecoveryDiscardedCursorInput,
+        // The reload of a registration records, on the operations registry
+        // of the registration it replaces, an operation that the
+        // registration in its place does not hold. No caller can ask for it.
+        RecordOperationLeftAtOwnerReload,
+        // The turn driver delivers commands and receives the hook plan.
+        ObserveBoundaryCancellation,
+        PlanBoundaryCompletion,
+        ClassifyBuildReleaseIngress,
     ]
 );
 
@@ -4649,6 +4882,7 @@ pub fn mob_machine_schema_metadata() -> MachineSchemaMetadata {
                     "NotYetReleasable",
                     "PinnedByPlacedPeer",
                     "Stale",
+                    "OperationOwnerInUse",
                 ],
             ),
             // Identity entries (0.9.9).
@@ -5791,6 +6025,7 @@ runtime_internal_inputs!(
         // session, marked as one whose operation owner ended: sent by the
         // actor during an explicit resume. Not a surface command of its own.
         RecordExplicitResumeMemberOperationOwnerEndedDormant,
+        ClassifyMemberBuildDelivery,
     ]
 );
 
@@ -6065,6 +6300,54 @@ pub fn dsl_workgraph_lifecycle_machine() -> MachineSchema {
         .attach_to(workgraph_lifecycle::WorkGraphLifecycleMachineState::schema())
 }
 
+pub fn dsl_file_upload_lifecycle_machine() -> MachineSchema {
+    file_upload_lifecycle_schema_metadata()
+        .attach_to(file_upload_lifecycle::FileUploadLifecycleMachineState::schema())
+}
+
+pub fn dsl_file_upload_lifecycle_machine_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        dsl_file_upload_lifecycle_machine(),
+        FILE_UPLOAD_LIFECYCLE_PRODUCTION_RUST_CRATE,
+        FILE_UPLOAD_LIFECYCLE_PRODUCTION_RUST_MODULE,
+    )
+}
+
+pub fn file_upload_lifecycle_schema_metadata() -> MachineSchemaMetadata {
+    machine_schema_metadata(
+        vec![NamedTypeBinding::string_enum(
+            "UploadPhase",
+            &[
+                "New",
+                "Staging",
+                "Verifying",
+                "Committed",
+                "Cancelled",
+                "Expired",
+                "Deleted",
+            ],
+        )],
+        vec![],
+    )
+    // The longest shortest path to an arm is reserve, verify, publish,
+    // delete, replay reservation. Check every arm, including every replay.
+    .with_tlc_model(crate::MachineTlcModel {
+        ci: crate::MachineTlcProfile {
+            named_values: Default::default(),
+        },
+        deep: crate::MachineTlcProfile {
+            named_values: Default::default(),
+        },
+        ci_limits: crate::MachineTlcStateLimits {
+            step_limit: 5,
+            seq_limit: 1,
+            set_limit: 1,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    })
+}
+
 pub fn dsl_work_item_admission_machine() -> MachineSchema {
     work_item_admission_schema_metadata()
         .attach_to(work_item_admission::WorkItemAdmissionMachineState::schema())
@@ -6313,9 +6596,26 @@ pub fn host_store_writer_fence_schema_metadata() -> MachineSchemaMetadata {
                     "Adapter",
                 ],
             ),
+            NamedTypeBinding::string_enum(
+                "ScopeRecoveryRefusal",
+                &[
+                    "NotOpened",
+                    "Lost",
+                    "WriterNotLive",
+                    "Quarantined",
+                    "NotPoisoned",
+                    "NeverLifted",
+                    "TokenNotAbove",
+                ],
+            ),
         ],
         vec![],
     )
+    // A recovery is the eighth input at the earliest: an open, a stop, a
+    // re-acquire begun and granted, a poison under the token still held, a
+    // clean listing, the resume's renew, and the request. With the default
+    // of six steps the generated sweep never takes the recovering arm.
+    .with_ci_step_limit(8)
 }
 
 pub fn dsl_mob_hosted_set_lifecycle_machine() -> MachineSchema {
@@ -6630,8 +6930,17 @@ pub fn work_ruling_lifecycle_schema_metadata() -> MachineSchemaMetadata {
         vec![
             NamedTypeBinding::string_enum(
                 "WorkRulingLifecyclePhase",
-                &["Absent", "Proposed", "Ruled", "Superseded"],
+                &[
+                    "Absent",
+                    "Proposed",
+                    "Ruled",
+                    "Superseded",
+                    "Revoked",
+                    "Spent",
+                    "Deleted",
+                ],
             ),
+            NamedTypeBinding::string_enum("WorkRulingWithdrawal", &["Revoke", "Spend", "Delete"]),
             NamedTypeBinding::string_enum(
                 "WorkRulingActorRelation",
                 &[
@@ -6680,10 +6989,9 @@ pub fn work_ruling_lifecycle_schema_metadata() -> MachineSchemaMetadata {
 /// an input states (the one it was made on and the responsibility's) range
 /// over the default `0..2`, so every input meets its own version and
 /// another one in every phase. The machine names no opaque key. The deepest
-/// arm takes three steps (a proposal, its ruling, the ruling's replacement)
-/// and a fourth meets the superseded record, so the CI run requires every
-/// arm, each refusal of the superseded phase included, to generate a state
-/// within four steps.
+/// path takes four steps (propose, rule, revoke, delete). Each arm,
+/// including each refusal of a deleted record, is reachable within four
+/// steps because a ruling may also be deleted directly.
 fn work_ruling_lifecycle_tlc_model() -> crate::MachineTlcModel {
     let no_named_values = || crate::MachineTlcProfile {
         named_values: std::collections::BTreeMap::new(),

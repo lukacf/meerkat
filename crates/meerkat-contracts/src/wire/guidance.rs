@@ -46,8 +46,8 @@ pub enum WireGuidanceStatus {
     // The text at the recorded version is due and cannot be given to this
     // session; `reason` says why.
     Unavailable,
-    // The session's latest build composed no tool the guidance is for, and
-    // the session was never given it.
+    // The guidance did not match the session's latest build, and the
+    // session was never given it.
     NotApplicable,
 }
 

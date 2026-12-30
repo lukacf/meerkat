@@ -914,8 +914,12 @@ impl RecallCoordinator {
         {
             tracing::debug!(error = %err, "agent memory injection ledger write skipped");
         }
-        if let Err(err) = self.provider.mark_usage(ids, UsageEvent::Injected).await {
-            tracing::debug!(error = %err, "agent memory usage marking skipped");
+        if let Err(err) = self
+            .provider
+            .mark_usage(&self.config.realm, ids, UsageEvent::Injected)
+            .await
+        {
+            tracing::debug!(error = %err, "agent memory usage marking incomplete");
         }
     }
 }
@@ -1249,7 +1253,7 @@ pub(crate) fn defang_text(text: &str, header: &str) -> (String, usize) {
 
 /// ASCII case-insensitive literal replacement. `to_ascii_lowercase` is
 /// byte-length preserving, so lowercase indices map 1:1 onto the original.
-fn replace_ascii_ci(haystack: &str, needle: &str, replacement: &str) -> (String, usize) {
+pub(crate) fn replace_ascii_ci(haystack: &str, needle: &str, replacement: &str) -> (String, usize) {
     let lower_haystack = haystack.to_ascii_lowercase();
     let lower_needle = needle.to_ascii_lowercase();
     if lower_needle.is_empty() {
@@ -1515,6 +1519,7 @@ mod tests {
 
         async fn mark_usage(
             &self,
+            _realm: &str,
             ids: &[MemoryId],
             event: UsageEvent,
         ) -> Result<(), AgentMemoryError> {
@@ -2699,6 +2704,7 @@ mod tests {
 
         async fn mark_usage(
             &self,
+            _realm: &str,
             _ids: &[MemoryId],
             _event: UsageEvent,
         ) -> Result<(), AgentMemoryError> {

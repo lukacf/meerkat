@@ -127,14 +127,15 @@ Meerkat uses three update models:
 
 1. Layered config loading (`defaults -> file -> runtime`) uses **section-specific merge rules**:
   - optional settings such as `max_tokens` override when present; many non-optional scalars override only when nondefault
-  - `shell`, `store`, `comms`, `compaction`, and `rest`: a nondefault incoming section replaces the whole section, including its omitted fields' defaults
+  - `shell`, `store`, `comms`, `compaction`, and `rest`: a nondefault incoming section replaces the whole section, including its omitted fields' defaults; `compaction.near_notice` alone is carried on its own (a layer that states it wins, a layer that does not leaves it as it was)
   - hook entries append; hook scalar settings override only when nondefault
 2. Realm-chain composition reuses those rules, folding each realm doc parent-first:
   - per-provider model defaults: union, child-wins per provider (a child overrides its anthropic default while inheriting the parent's openai default)
   - MCP servers: map-key union, child-wins per name (add or override, never remove)
   - hook entries and skill sources: append parent-first (child cannot remove inherited entries); hook scalars retain the nondefault-value rule
+  - skill resource declarations (`skills.resources`): both lists append parent-first; a child adds to what its parents declare and removes nothing, and a declaration equal to an inherited one is kept once (see [Declaring resources in configuration](/guides/skills#declaring-resources-in-configuration))
   - limits: per-field optional child-wins (a child can tighten `max_sessions` while inheriting other caps)
-  - `shell`, `store`, `comms`, `compaction`, and `rest`: retain nondefault whole-section replacement, not per-field inheritance
+  - `shell`, `store`, `comms`, `compaction`, and `rest`: retain nondefault whole-section replacement, not per-field inheritance, except `compaction.near_notice`: a child realm that states it wins, and one that does not keeps its parent's choice, whatever else either states in `[compaction]`
   - filesystem-backed docs additionally use raw TOML presence for `tools`, `retry`, and `skills` overrides, so explicitly setting a supported field to its default can override a parent; this is not a universal rule for all scalar fields or non-filesystem sources
   - `model_fallback`: a nondefault table replaces the inherited table as a whole; an empty/default-valued table inherits, while `enabled = false` explicitly replaces and disables
   - `governance`: a present section, even an empty one, replaces the inherited one as a whole; a document without it inherits it
@@ -311,6 +312,7 @@ recent_turn_budget = 4
 max_summary_tokens = 4096
 min_turns_between_compactions = 3
 history_retained_rewrites = 4
+# near_notice = false         # optional: do not tell a session that a compaction is near
 ```
 
 When `session-compaction` is enabled, `AgentFactory` maps these values into
@@ -346,6 +348,37 @@ window fails with a typed error naming the oldest retained revision. The
 SQLite store applies the same bound to its rows: each compaction's write
 deletes the stored history below the window in the same transaction.
 
+`near_notice` says whether a session is told that a compaction is near. By
+default it is: when its context comes close to the trigger, the model gets one
+system notice that names the `memory_handover` tool (see
+[The notice that a compaction is near](/guides/memory#the-notice-that-a-compaction-is-near)).
+A host that asks its agents for the handover itself sets `near_notice = false`:
+no notice is given. Nothing else changes. The session is still offered
+`memory_handover`, what it records is still carried through every compaction,
+and compaction triggers as before.
+
+- The key is a boolean. A document that leaves it out states nothing, and the
+  session is told. `near_notice = true` states the default; a child realm
+  needs it to switch the notice back on under a parent that switched it off.
+- This key is inherited by itself; the section's other keys are replaced
+  together. A child realm that states `near_notice` wins. A child that does
+  not state it keeps its parent's choice, also when it states other keys of
+  `[compaction]` (those replace the parent's other keys as a whole). A child
+  that states only `near_notice` keeps its parent's other compaction keys.
+- It takes effect when a session's agent is built. A session whose agent is
+  already built when the key is written keeps the choice it was built with
+  until its agent is built again, for example when the session is resumed in
+  a new process.
+- It is the host's choice: the key is read from the realm's configuration
+  only. A mob profile and a mobpack's deployment policy cannot set it.
+- The browser runtime (`@rkat/web`) reads no realm configuration: it builds
+  its configuration from its init options, so no `[compaction]` key can be
+  stated there, this one included, and a browser session is told as before.
+- Rust hosts state it on the `Config` their factory is built with
+  (`CompactionRuntimeConfig::near_notice`, `Some(false)` for off) and read
+  the effective choice with `tells_near_compaction()`. The factory hands the
+  choice to the agent it builds (`AgentBuilder::compaction_near_notice`).
+
 ## Retry and stream watchdog settings
 
 LLM retry policy (`RetryPolicy`) is configurable in realm config:
@@ -371,13 +404,12 @@ whose stream reports no events for the window is aborted with the retryable
 event re-arms the window, so long-but-alive responses are unaffected. Set
 `stream_inactivity_timeout = "disabled"` to opt out, or a duration
 (`"120s"`) for an explicit window for every model. Like `call_timeout`, an
-omitted value inherits from the model profile: a model whose provider
-documents responses that can stay silent for minutes has its own catalog
-window (`gemini-4-carbon`, `gemini-4-argon`,
-`gemini-4-hydrogen`: 900 s; `gemini-4-neon`: 900 s from 0.9.18;
-`gpt-5.5-pro`: 7200 s), a self-hosted model
-can declare one with `stream_inactivity_timeout_secs` (at least 60 seconds;
-config validation refuses a shorter one), and every other model uses the
+omitted value inherits from the model profile. `gemini-4-carbon`,
+`gemini-4-argon`, `gemini-4-hydrogen` and `gemini-4-neon` (from 0.9.18)
+use 900 s. `gemini-helium` uses [1200 s](https://aistudio.google.com/docs/long-decode?generate-content=true)
+for both call and stream inactivity timeouts. `gpt-5.5-pro` uses 7200 s.
+A self-hosted model can declare a window of at least 60 seconds with
+`stream_inactivity_timeout_secs`. Every other model uses the
 built-in 300 s. The window is resolved for each LLM call, so a model change or
 fallback uses the new model's window. The watchdog covers all built-in
 provider clients; a custom `AgentLlmClient` that does not report stream
@@ -454,6 +486,16 @@ budget_warning_threshold = 0.8
 does not consume the limit. RPC, REST, and MCP snapshot this value when their
 session service builds its admission semaphore. Changing config does not resize
 an already-running service; rebuild or restart it to apply the new limit.
+
+A request the service refuses for the limit creates nothing and runs nothing,
+and the same request can succeed once work in flight has ended. Its message
+is `Max sessions reached (<taken>/<limit>)`. From 0.9.22 the refusal is typed:
+its data is `{"kind": "session_limit_reached", "active": <taken>,
+"max_sessions": <limit>}`, which JSON-RPC answers as `error.data`, and a Rust
+host reads it with `SessionError::is_session_limit_reached()`. The codes are
+the ones the refusal had before (JSON-RPC `-32603`, `AGENT_ERROR` where a
+surface names a session error code); the message no longer begins with
+`agent error: Internal error: `.
 
 ## HTML Presentation Defaults
 
@@ -600,6 +642,9 @@ nothing. Unsafe
 candidates produce typed `model_fallback_skipped` events,
 even if every candidate is rejected. Staging is not commitment; only
 `model_fallback_committed` confirms the canonical sticky route changed.
+[What a fallback reports](/concepts/providers#what-a-fallback-reports) lists
+the skip reasons, the failures that consult the chain and the failures that
+never fall back.
 
 New fallback commits persist target-bound provenance in the same canonical
 control transaction. An unsafe fallback-origin resume requires explicit model
@@ -732,9 +777,11 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
 - `workspace`: the launched process reads and writes the host's workspace
   root and the `write` subtrees, reads the `read` subtrees, gets the
   `command_runtime_v1` platform baseline, and opens IP sockets only with
-  `network = "unrestricted"`. The workspace root is the CLI's project root
-  and a server's `--context-root`; a server started without `--context-root`
-  refuses to start with this mode instead of confining nothing. Command hooks
+  `network = "unrestricted"`. The workspace root is `--context-root`.
+  Without that flag, `rkat` uses the working directory and a server
+  refuses to start in this mode. Finding realm state in an ancestor’s
+  `.rkat` directory does not expand the workspace. See the
+  [CLI example](/cli/configuration#os-process-confinement). Command hooks
   and MCP stdio servers start in the workspace root; the shell keeps its own
   working directory.
 - `custom`: an explicit requirement in the confinement wire shape (see
@@ -742,7 +789,7 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
   working directory of the command hooks and MCP stdio servers it confines.
 
 On macOS, unrestricted networking permits the system DNS resolver and
-system CA files. On main after 0.9.21, it also permits the native trust
+system CA files. In 0.9.22, it also permits the native trust
 service used to verify TLS certificates. The successful HTTPS check on
 macOS 15 used unrestricted IP; it does not establish HTTPS support under a
 narrower policy. These allowances add no keychain service or writable paths;
@@ -813,7 +860,7 @@ resolver's is the only one it can connect to. Without IP access the profile
 adds none of these: a process then creates Unix sockets, and connects to one,
 only where its requirement grants a Unix socket (a `custom` requirement can;
 the `workspace` mode grants none). A denied read (`deny_read`) still wins over
-the file and socket allowances. On main after 0.9.21, unrestricted IP access also permits lookup of
+the file and socket allowances. In 0.9.22, unrestricted IP access also permits lookup of
 `com.apple.TrustEvaluationAgent`, which the system TLS backend uses for
 certificate verification. Denied IP and host-limited IP grant no Mach
 services. This TLS allowance adds no other Mach service, including

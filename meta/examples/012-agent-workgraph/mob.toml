@@ -2,7 +2,7 @@
 id = "work-notes"
 
 [profiles.writer]
-model = "claude-sonnet-5-5"
+model = "claude-sonnet-5-6"
 runtime_mode = "autonomous_host"
 external_addressable = true
 

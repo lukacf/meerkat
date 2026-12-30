@@ -1,18 +1,9 @@
+pub use super::send_machine::SendState;
+use super::send_machine::{
+    ConsoleSendMachineAuthority, ConsoleSendMachineMutator, ConsoleSendMachineState, SendInput,
+    SendPlan,
+};
 use super::types::ConsoleFrameStatus;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendState {
-    Requested,
-    AcceptedPersisted,
-    Dispatching,
-    Delivered,
-    DeliveryFailed,
-    /// A governed send whose bind answered bound: its input is being
-    /// submitted, so it ends delivered or failed and is never held. It
-    /// comes between `Dispatching` and the settled states; it is declared
-    /// last so the earlier variants keep their discriminants.
-    Submitted,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendTransition {
@@ -33,6 +24,99 @@ pub enum SendTransition {
     /// stays submitted, recording the answer, until the runtime's evidence
     /// settles it; it is neither failed nor held.
     MarkUnresolved,
+    /// Read and apply against a particular revision. The driver builds
+    /// this only from a frame and the operation it has evidence for.
+    #[doc(hidden)]
+    Checked(CheckedSend),
+    /// Direct host receipt for a reserved interaction.
+    ObserveAdmission,
+    /// A host can refuse before dispatch, or report a dispatch failure.
+    ReportRefusal,
+    TakeHold,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedSend {
+    revision: u64,
+    command: CheckedCommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckedCommand {
+    Start,
+    Resume { pre_submission: bool },
+    Delivered,
+    Failed,
+    Admitted,
+    Hold,
+    Submit,
+    Unresolved,
+    ReportRefusal,
+    AbsentAfterRestart,
+}
+
+impl SendTransition {
+    pub(super) fn checked(revision: u64, command: CheckedCommand) -> Self {
+        Self::Checked(CheckedSend { revision, command })
+    }
+
+    pub(super) fn for_dispatch(self, revision: Option<u64>) -> Self {
+        let Some(revision) = revision else {
+            return self;
+        };
+        let command = match self {
+            Self::StartDispatch => CheckedCommand::Start,
+            Self::ObserveAdmission => CheckedCommand::Admitted,
+            Self::ReportRefusal => CheckedCommand::ReportRefusal,
+            Self::MarkSubmitted => CheckedCommand::Submit,
+            Self::MarkUnresolved => CheckedCommand::Unresolved,
+            Self::MarkHeld => CheckedCommand::Hold,
+            _ => return self,
+        };
+        Self::checked(revision, command)
+    }
+
+    fn input(self, state: SendState, revision: u64) -> SendInput {
+        let expected_revision = revision;
+        match self {
+            Self::TakeHold => SendInput::ClearHold { expected_revision },
+            Self::PersistAccepted => SendInput::Reserve { expected_revision },
+            Self::StartDispatch => SendInput::Begin { expected_revision },
+            Self::MarkDelivered => SendInput::Accept { expected_revision },
+            Self::MarkDeliveryFailed => SendInput::Refuse { expected_revision },
+            Self::MarkHeld => SendInput::Hold { expected_revision },
+            Self::MarkSubmitted => SendInput::Bound { expected_revision },
+            Self::MarkUnresolved => SendInput::Ambiguous { expected_revision },
+            Self::ObserveAdmission => SendEvidence::Admitted.input(expected_revision),
+            Self::ReportRefusal if state == SendState::AcceptedPersisted => {
+                SendInput::RefuseBeforeEntry { expected_revision }
+            }
+            Self::ReportRefusal => SendInput::Refuse { expected_revision },
+            Self::Checked(CheckedSend {
+                revision: expected_revision,
+                command,
+            }) => match command {
+                CheckedCommand::Start => SendInput::Begin { expected_revision },
+                CheckedCommand::Resume { pre_submission } => {
+                    SendEvidence::Held { pre_submission }.input(expected_revision)
+                }
+                CheckedCommand::Delivered => SendInput::Accept { expected_revision },
+                CheckedCommand::Failed => SendInput::Refuse { expected_revision },
+                CheckedCommand::Admitted => SendEvidence::Admitted.input(expected_revision),
+                CheckedCommand::Hold => SendInput::Hold { expected_revision },
+                CheckedCommand::Submit => SendInput::Bound { expected_revision },
+                CheckedCommand::Unresolved => SendInput::Ambiguous { expected_revision },
+                CheckedCommand::ReportRefusal if state == SendState::AcceptedPersisted => {
+                    SendInput::RefuseBeforeEntry { expected_revision }
+                }
+                CheckedCommand::ReportRefusal => SendInput::Refuse { expected_revision },
+                CheckedCommand::AbsentAfterRestart => SendInput::AbsentAfterSubmit {
+                    expected_revision,
+                    unresolved_here: false,
+                },
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,42 +127,59 @@ pub enum SendEffect {
     DispatchSend,
 }
 
+impl SendPlan {
+    fn effects(self) -> Vec<SendEffect> {
+        use SendEffect::{AppendFrame, DispatchSend, EmitFrame, UpdateFrameStatus};
+        match self {
+            Self::AppendAndEmit => vec![AppendFrame, EmitFrame],
+            Self::RecordAndDispatch | Self::ResumeDispatch => vec![UpdateFrameStatus, DispatchSend],
+            Self::RecordAndEmit
+            | Self::TakeHold
+            | Self::RecordHold
+            | Self::RecordBinding
+            | Self::RecordUnresolved
+            | Self::RecordFailure => vec![UpdateFrameStatus, EmitFrame],
+            Self::DispatchAgain => vec![DispatchSend],
+            Self::AwaitEvidence => Vec::new(),
+        }
+    }
+}
+
 impl SendState {
+    fn step(self, revision: u64, input: SendInput) -> Result<(Self, SendPlan), &'static str> {
+        const REFUSED: &str = "illegal send state transition";
+        if revision >= i64::MAX as u64 {
+            return Err(REFUSED);
+        }
+        let mut machine =
+            ConsoleSendMachineAuthority::recover_from_state(ConsoleSendMachineState {
+                send_phase: self,
+                revision,
+            })
+            .map_err(|_| REFUSED)?;
+        let [plan] = <[_; 1]>::try_from(machine.apply(input).map_err(|_| REFUSED)?.into_effects())
+            .map_err(|_| REFUSED)?;
+        Ok((machine.state().send_phase, plan))
+    }
+
+    pub(super) fn plan(
+        self,
+        revision: u64,
+        transition: SendTransition,
+    ) -> Result<(Self, SendPlan), &'static str> {
+        self.step(revision, transition.input(self, revision))
+    }
+
+    /// Public state-only preview. Storage uses plan at the actual revision.
     pub fn apply(
         self,
         transition: SendTransition,
     ) -> Result<(Self, Vec<SendEffect>), &'static str> {
-        match (self, transition) {
-            (Self::Requested, SendTransition::PersistAccepted) => Ok((
-                Self::AcceptedPersisted,
-                vec![SendEffect::AppendFrame, SendEffect::EmitFrame],
-            )),
-            (Self::AcceptedPersisted, SendTransition::StartDispatch) => Ok((
-                Self::Dispatching,
-                vec![SendEffect::UpdateFrameStatus, SendEffect::DispatchSend],
-            )),
-            (Self::Dispatching, SendTransition::MarkSubmitted) => Ok((
-                Self::Submitted,
-                vec![SendEffect::UpdateFrameStatus, SendEffect::EmitFrame],
-            )),
-            (Self::Dispatching | Self::Submitted, SendTransition::MarkDelivered) => Ok((
-                Self::Delivered,
-                vec![SendEffect::UpdateFrameStatus, SendEffect::EmitFrame],
-            )),
-            (Self::Dispatching | Self::Submitted, SendTransition::MarkDeliveryFailed) => Ok((
-                Self::DeliveryFailed,
-                vec![SendEffect::UpdateFrameStatus, SendEffect::EmitFrame],
-            )),
-            (Self::Dispatching, SendTransition::MarkHeld) => Ok((
-                Self::AcceptedPersisted,
-                vec![SendEffect::UpdateFrameStatus, SendEffect::EmitFrame],
-            )),
-            (Self::Submitted, SendTransition::MarkUnresolved) => Ok((
-                Self::Submitted,
-                vec![SendEffect::UpdateFrameStatus, SendEffect::EmitFrame],
-            )),
-            _ => Err("illegal send state transition"),
-        }
+        // Compatibility view for callers asking which effects a phase
+        // permits. The store passes the actual revision to plan().
+        let revision = u64::from(self != Self::Requested);
+        let (state, plan) = self.plan(revision, transition)?;
+        Ok((state, plan.effects()))
     }
 
     /// The lifecycle state of a stored `user_input` send frame. A send
@@ -93,7 +194,7 @@ impl SendState {
             ConsoleFrameStatus::Submitted => Some(Self::Submitted),
             ConsoleFrameStatus::Delivered => Some(Self::Delivered),
             ConsoleFrameStatus::DeliveryFailed => Some(Self::DeliveryFailed),
-            ConsoleFrameStatus::Completed => None,
+            ConsoleFrameStatus::Completed | ConsoleFrameStatus::Unrecognized => None,
         }
     }
 
@@ -133,29 +234,14 @@ impl SendState {
     /// or a later process reads it absent.
     pub(crate) fn reconcile(
         self,
+        expected_revision: u64,
         evidence: SendEvidence,
     ) -> Result<(Self, Vec<SendEffect>), &'static str> {
-        match (self, evidence) {
-            (
-                Self::AcceptedPersisted | Self::Dispatching | Self::Submitted,
-                SendEvidence::Admitted,
-            ) => Ok((
-                Self::Delivered,
-                vec![SendEffect::UpdateFrameStatus, SendEffect::EmitFrame],
-            )),
-            (
-                state @ (Self::AcceptedPersisted | Self::Dispatching),
-                SendEvidence::AbsentRedispatchable | SendEvidence::Held,
-            ) => Ok((state, vec![SendEffect::DispatchSend])),
-            (Self::Submitted, SendEvidence::Absent(AbsentRead::NoUnresolvedAnswerHere)) => Ok((
-                Self::DeliveryFailed,
-                vec![SendEffect::UpdateFrameStatus, SendEffect::EmitFrame],
-            )),
-            (Self::Submitted, SendEvidence::Absent(AbsentRead::SubmissionUnresolvedHere)) => {
-                Ok((Self::Submitted, Vec::new()))
-            }
-            _ => Err("illegal send reconciliation"),
-        }
+        let input = evidence.input(expected_revision);
+        let (state, plan) = self
+            .step(expected_revision, input)
+            .map_err(|_| "illegal send reconciliation")?;
+        Ok((state, plan.effects()))
     }
 }
 
@@ -179,7 +265,24 @@ pub(crate) enum SendEvidence {
     /// submitted anything, and it is taken (a compare-and-set) before any
     /// dispatch again, so it is the record that nothing was submitted since:
     /// the send is dispatched again under its own keyed input.
-    Held,
+    Held { pre_submission: bool },
+}
+
+impl SendEvidence {
+    fn input(self, expected_revision: u64) -> SendInput {
+        match self {
+            Self::Admitted => SendInput::NativeAdmission { expected_revision },
+            Self::AbsentRedispatchable => SendInput::AbsentKeyed { expected_revision },
+            Self::Held { pre_submission } => SendInput::Resume {
+                expected_revision,
+                pre_submission,
+            },
+            Self::Absent(read) => SendInput::AbsentAfterSubmit {
+                expected_revision,
+                unresolved_here: read == AbsentRead::SubmissionUnresolvedHere,
+            },
+        }
+    }
 }
 
 /// Where an absent read of a send's input was made, against the answers of
@@ -197,6 +300,8 @@ pub(crate) enum AbsentRead {
     NoUnresolvedAnswerHere,
 }
 
+/// Compatibility preview only. The live Console no longer advances this
+/// table. Check the replay or backfill result from the event store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceIngestionState {
     Registered,
@@ -226,6 +331,7 @@ pub enum SourceIngestionEffect {
 }
 
 impl SourceIngestionState {
+    #[deprecated(note = "Preview only. Check the replay or backfill result from the event store.")]
     pub fn apply(
         self,
         transition: SourceIngestionTransition,
@@ -261,6 +367,8 @@ impl SourceIngestionState {
     }
 }
 
+/// Compatibility preview only. The live Console no longer advances this
+/// table. Use the snapshot, gap and live events on the subscription.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplaySubscriptionState {
     Snapshotting,
@@ -287,6 +395,7 @@ pub enum ReplaySubscriptionEffect {
 }
 
 impl ReplaySubscriptionState {
+    #[deprecated(note = "Preview only. Use the snapshot, gap and live events on the subscription.")]
     pub fn apply(
         self,
         transition: ReplaySubscriptionTransition,
@@ -345,26 +454,34 @@ mod tests {
     fn send_reconciliation_settles_only_unsettled_sends_from_evidence() {
         for unsettled in [SendState::AcceptedPersisted, SendState::Dispatching] {
             assert_eq!(
-                unsettled.reconcile(SendEvidence::Admitted),
+                unsettled.reconcile(4, SendEvidence::Admitted),
                 Ok((
                     SendState::Delivered,
                     vec![SendEffect::UpdateFrameStatus, SendEffect::EmitFrame]
                 ))
             );
             assert_eq!(
-                unsettled.reconcile(SendEvidence::AbsentRedispatchable),
+                unsettled.reconcile(4, SendEvidence::AbsentRedispatchable),
                 Ok((unsettled, vec![SendEffect::DispatchSend]))
             );
             assert_eq!(
-                unsettled.reconcile(SendEvidence::Held),
-                Ok((unsettled, vec![SendEffect::DispatchSend]))
+                unsettled.reconcile(
+                    4,
+                    SendEvidence::Held {
+                        pre_submission: true
+                    }
+                ),
+                Ok((
+                    SendState::Dispatching,
+                    vec![SendEffect::UpdateFrameStatus, SendEffect::DispatchSend]
+                ))
             );
             for read in [
                 AbsentRead::NoUnresolvedAnswerHere,
                 AbsentRead::SubmissionUnresolvedHere,
             ] {
                 assert_eq!(
-                    unsettled.reconcile(SendEvidence::Absent(read)),
+                    unsettled.reconcile(4, SendEvidence::Absent(read)),
                     Err("illegal send reconciliation"),
                     "{unsettled:?} {read:?}: absent alone settles nothing before a submission"
                 );
@@ -374,7 +491,7 @@ mod tests {
         // that found none of its input where no unresolved answer of its
         // submission was seen, and is never dispatched again.
         assert_eq!(
-            SendState::Submitted.reconcile(SendEvidence::Admitted),
+            SendState::Submitted.reconcile(4, SendEvidence::Admitted),
             Ok((
                 SendState::Delivered,
                 vec![SendEffect::UpdateFrameStatus, SendEffect::EmitFrame]
@@ -382,15 +499,20 @@ mod tests {
         );
         assert_eq!(
             SendState::Submitted
-                .reconcile(SendEvidence::Absent(AbsentRead::NoUnresolvedAnswerHere)),
+                .reconcile(4, SendEvidence::Absent(AbsentRead::NoUnresolvedAnswerHere)),
             Ok((
                 SendState::DeliveryFailed,
                 vec![SendEffect::UpdateFrameStatus, SendEffect::EmitFrame]
             ))
         );
-        for evidence in [SendEvidence::AbsentRedispatchable, SendEvidence::Held] {
+        for evidence in [
+            SendEvidence::AbsentRedispatchable,
+            SendEvidence::Held {
+                pre_submission: true,
+            },
+        ] {
             assert_eq!(
-                SendState::Submitted.reconcile(evidence),
+                SendState::Submitted.reconcile(4, evidence),
                 Err("illegal send reconciliation"),
                 "{evidence:?}"
             );
@@ -405,10 +527,12 @@ mod tests {
                 SendEvidence::Absent(AbsentRead::NoUnresolvedAnswerHere),
                 SendEvidence::Absent(AbsentRead::SubmissionUnresolvedHere),
                 SendEvidence::AbsentRedispatchable,
-                SendEvidence::Held,
+                SendEvidence::Held {
+                    pre_submission: true,
+                },
             ] {
                 assert_eq!(
-                    settled.reconcile(evidence),
+                    settled.reconcile(4, evidence),
                     Err("illegal send reconciliation"),
                     "{settled:?} {evidence:?}"
                 );
@@ -424,14 +548,16 @@ mod tests {
     #[test]
     fn an_absent_read_is_final_only_where_no_unresolved_answer_was_seen() {
         assert_eq!(
-            SendState::Submitted
-                .reconcile(SendEvidence::Absent(AbsentRead::SubmissionUnresolvedHere)),
+            SendState::Submitted.reconcile(
+                4,
+                SendEvidence::Absent(AbsentRead::SubmissionUnresolvedHere)
+            ),
             Ok((SendState::Submitted, Vec::new())),
             "an absent read where the submission answered unresolved is not final"
         );
         assert_eq!(
             SendState::Submitted
-                .reconcile(SendEvidence::Absent(AbsentRead::NoUnresolvedAnswerHere)),
+                .reconcile(4, SendEvidence::Absent(AbsentRead::NoUnresolvedAnswerHere)),
             Ok((
                 SendState::DeliveryFailed,
                 vec![SendEffect::UpdateFrameStatus, SendEffect::EmitFrame]
@@ -595,6 +721,10 @@ mod tests {
         }
     }
 
+    #[allow(
+        deprecated,
+        reason = "The compatibility preview remains callable during migration"
+    )]
     #[test]
     fn source_ingestion_reducer_models_backfill_to_live() {
         let (state, _) = SourceIngestionState::Registered
@@ -610,6 +740,10 @@ mod tests {
         assert!(effects.contains(&SourceIngestionEffect::SubscribeLive));
     }
 
+    #[allow(
+        deprecated,
+        reason = "The compatibility preview remains callable during migration"
+    )]
     #[test]
     fn replay_subscription_reducer_emits_snapshot_boundary() {
         let (state, effects) = ReplaySubscriptionState::Snapshotting

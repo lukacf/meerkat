@@ -3,8 +3,9 @@
 // store overview, the injection ledger, dream sheets, the biography and the
 // live strip. Pure module (no React), exercised by MemoryPanel.test.ts.
 
+import { compareDisplayNames } from "../../../../packages/console-core/src/display-order";
 import type { ConversationTimelineEntry } from "@console-core";
-import { jsonRpcErrorCode } from "../../lib/errors";
+import { errorMessage, jsonRpcErrorCode } from "../../lib/errors";
 import {
   formatRelativeTime,
   joinMeta,
@@ -152,7 +153,7 @@ export function groupRecordsByScope(records: MemoryPanelRecord[]): MemoryScopeGr
   return Array.from(byKey.values()).sort((a, b) => {
     const rankDelta = scopeGroupRank(a.scope) - scopeGroupRank(b.scope);
     if (rankDelta !== 0) return rankDelta;
-    return a.label.localeCompare(b.label);
+    return compareDisplayNames(a.label, b.label);
   });
 }
 
@@ -302,13 +303,25 @@ export function buildRecordsListView(args: {
   };
 }
 
+export interface MemoryPageProblem {
+  operation: "replace" | "append";
+  message: string;
+}
+
+/** The transport prefixes Error.message with the method and code. Use
+ * the gateway's own explanation where available. */
+function pageError(error: unknown): string {
+  const message = (error as { rpcError?: { message?: unknown } } | null)?.rpcError?.message;
+  return typeof message === "string" && message.trim() ? message.trim() : errorMessage(error);
+}
+
 export interface MemoryRecordsPagerDeps {
+  setProblem?: (problem: MemoryPageProblem | null) => void;
   /// Resolves the page, or null when the query was DENIED (-32030). Other
-  /// failures must throw: the pager keeps the prior page for those (the
-  /// caller surfaces them via its own error banner).
+  /// failures must throw. Only the current request can report an error.
   query: (params: Record<string, unknown>) => Promise<MemoryPanelRecordsResult | null>;
   setPaged: (paged: MemoryPagedState | null) => void;
-  setLoading: (loading: boolean) => void;
+  setLoading: (loading: boolean, appending?: boolean) => void;
   /// Resolves a typed display name to the scope key the server matches.
   resolveKey?: (text: string) => string;
 }
@@ -321,6 +334,9 @@ export interface MemoryRecordsPagerDeps {
 export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
   let seqCounter = 0;
   let applied: MemoryRecordsFilter = {};
+  // The old rows can stay on screen after a failed filter, but their cursor
+  // belongs to the old query. A failed append can retry its own cursor.
+  let canAppend = true;
   const pager = {
     appliedFilter(): MemoryRecordsFilter {
       return applied;
@@ -329,11 +345,14 @@ export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
       applied = next;
       // Whatever an in-flight fetch was for, it is stale now.
       const seq = ++seqCounter;
+      deps.setProblem?.(null);
       if (!hasActiveFilter(next)) {
+        canAppend = true;
         deps.setPaged(null);
         deps.setLoading(false);
         return;
       }
+      canAppend = false;
       deps.setLoading(true);
       try {
         const first = await deps.query(buildRecordsQueryParams(next, { resolveKey: deps.resolveKey }));
@@ -355,9 +374,9 @@ export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
             nextCursor: result.next_cursor ?? null,
           });
         }
-      } catch {
-        // Non-denial error: keep whatever page was showing; the transport
-        // layer surfaces the error banner.
+        canAppend = true;
+      } catch (error) {
+        if (seq === seqCounter) deps.setProblem?.({ operation: "replace", message: pageError(error) });
       } finally {
         if (seq === seqCounter) deps.setLoading(false);
       }
@@ -376,9 +395,11 @@ export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
       baseCursor: string | null;
     }): Promise<void> {
       const cursor = current.paged ? current.paged.nextCursor : current.baseCursor;
-      if (!cursor) return;
+      if (!cursor || !canAppend || !filtersEquivalent(current.filter, applied)) return;
       const seq = ++seqCounter;
-      deps.setLoading(true);
+      canAppend = false;
+      deps.setProblem?.(null);
+      deps.setLoading(true, true);
       try {
         const first = await deps.query(
           buildRecordsQueryParams(current.filter, { cursor, resolveKey: deps.resolveKey }),
@@ -402,10 +423,13 @@ export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
             nextCursor: result.next_cursor ?? null,
           });
         }
-      } catch {
-        // Non-denial error: keep the current page.
+      } catch (error) {
+        if (seq === seqCounter) deps.setProblem?.({ operation: "append", message: pageError(error) });
       } finally {
-        if (seq === seqCounter) deps.setLoading(false);
+        if (seq === seqCounter) {
+          canAppend = true;
+          deps.setLoading(false);
+        }
       }
     },
   };
@@ -414,7 +438,8 @@ export function createMemoryRecordsPager(deps: MemoryRecordsPagerDeps) {
 
 // ── Recall utility (§5 RECALL) ────────────────────────────────────────────
 
-export interface RecordUtility {
+export type RecordUtility = {
+  available: true;
   injected: number;
   recalled: number;
   useful: number;
@@ -423,6 +448,31 @@ export interface RecordUtility {
   /// Estimated cumulative bytes from injection count and record size.
   bytesSpent: number;
   dead: boolean;
+} | {
+  available: false;
+  injected: null;
+  recalled: null;
+  useful: null;
+  ratio: null;
+  bytesSpent: null;
+  dead: null;
+};
+
+const UNKNOWN_UTILITY: RecordUtility = Object.freeze({
+  available: false, injected: null, recalled: null, useful: null,
+  ratio: null, bytesSpent: null, dead: null,
+});
+
+/** Older responses can provide individual counts. A missing count
+ * contributes no evidence to a ranking or a judgment. */
+export function usageCount(
+  usage: MemoryPanelRecord["usage"],
+  field: "injected_count" | "explicit_recall_count" | "judged_useful_count",
+): number | null {
+  const count = usage?.[field];
+  return usage?.status === undefined && typeof count === "number" && Number.isSafeInteger(count) && count >= 0
+    ? count
+    : null;
 }
 
 /// A record is DEAD weight when it keeps getting injected but has never been
@@ -432,10 +482,12 @@ export const DEAD_INJECTION_THRESHOLD = 3;
 export function recordUtility(
   record: Pick<MemoryPanelRecord, "usage" | "body_bytes">,
 ): RecordUtility {
-  const injected = record.usage?.injected_count ?? 0;
-  const recalled = record.usage?.explicit_recall_count ?? 0;
-  const useful = record.usage?.judged_useful_count ?? 0;
+  const injected = usageCount(record.usage, "injected_count");
+  const recalled = usageCount(record.usage, "explicit_recall_count");
+  const useful = usageCount(record.usage, "judged_useful_count");
+  if (injected === null || recalled === null || useful === null) return UNKNOWN_UTILITY;
   return {
+    available: true,
     injected,
     recalled,
     useful,
@@ -448,19 +500,21 @@ export function recordUtility(
 /// Utility ordering: dead weight first (most bytes wasted at the top), then
 /// ascending usefulness ratio: the rows most likely to need demotion lead.
 export function sortRecordsByUtility(records: MemoryPanelRecord[]): MemoryPanelRecord[] {
-  return [...records].sort((a, b) => {
-    const ua = recordUtility(a);
-    const ub = recordUtility(b);
-    if (ua.dead !== ub.dead) return ua.dead ? -1 : 1;
-    const ra = ua.ratio ?? Number.POSITIVE_INFINITY;
-    const rb = ub.ratio ?? Number.POSITIVE_INFINITY;
-    if (ra !== rb) return ra - rb;
-    return ub.bytesSpent - ua.bytesSpent;
-  });
+  return records.map((record) => ({ record, utility: recordUtility(record) }))
+    .sort(({ utility: a }, { utility: b }) => {
+      if (!a.available || !b.available) return Number(b.available) - Number(a.available);
+      if (a.dead !== b.dead) return a.dead ? -1 : 1;
+      const ra = a.ratio ?? Number.POSITIVE_INFINITY;
+      const rb = b.ratio ?? Number.POSITIVE_INFINITY;
+      if (ra !== rb) return ra - rb;
+      return b.bytesSpent - a.bytesSpent;
+    })
+    .map(({ record }) => record);
 }
 
 export function utilityLine(record: Pick<MemoryPanelRecord, "usage" | "body_bytes">): string {
   const u = recordUtility(record);
+  if (!u.available) return "Usage unavailable";
   const ratio = u.ratio === null ? "-" : u.ratio.toFixed(2);
   return `inj ${u.injected} · recall ${u.recalled} · useful ${u.useful} · ratio ${ratio} · ~${formatBytes(u.bytesSpent)} spent`;
 }
@@ -475,6 +529,7 @@ export function formatBytes(bytes: number): string {
 /// A record's usefulness in words, for the least-useful-first list.
 export function utilityDisplay(record: Pick<MemoryPanelRecord, "usage" | "body_bytes">): string {
   const utility = recordUtility(record);
+  if (!utility.available) return "Usage unavailable";
   if (utility.injected === 0 && utility.recalled === 0) return "Never given to agents or recalled";
   return joinMeta(
     `Given to agents ${plural(utility.injected, "time")}`,
@@ -842,7 +897,7 @@ export function computeVerdictTiles(inputs: VerdictInputs): VerdictTile[] {
     const walk = inputs.lattice;
     const violations = [...walk.llmCeilingViolations, ...walk.chainViolations];
     const count = violations.length;
-    const coverage = walk.complete ? "" : ` in the first ${walk.checked}`;
+    const coverage = walk.complete ? "" : ` in the first ${walk.checked.toLocaleString()}`;
     tiles.push({
       id: "lattice",
       label: "Trust rules",
@@ -855,8 +910,8 @@ export function computeVerdictTiles(inputs: VerdictInputs): VerdictTile[] {
         latticeScope,
         plural(count, "violation"),
         walk.complete
-          ? `Checked ${walk.checked} of ${plural(walk.checked, "record")}.`
-          : `Checked the first ${plural(walk.checked, "record")}; the check stops at ${LATTICE_WALK_MAX_RECORDS}.`,
+          ? `Checked ${walk.checked.toLocaleString()} of ${plural(walk.checked, "record")}.`
+          : `Checked the first ${plural(walk.checked, "record")}. The limit is ${LATTICE_WALK_MAX_RECORDS.toLocaleString()}.`,
         ...(count > VERDICT_EVIDENCE_MAX
           ? [`+${count - VERDICT_EVIDENCE_MAX} more violations`]
           : []),
@@ -879,21 +934,34 @@ export function computeVerdictTiles(inputs: VerdictInputs): VerdictTile[] {
       targetTab: "records",
     });
   } else {
-    const dead = inputs.records.filter((record) => recordUtility(record).dead);
-    const deadBytes = dead.reduce((sum, record) => sum + recordUtility(record).bytesSpent, 0);
-    const loaded = inputs.records.length;
+    let missing = 0;
+    let dead = 0;
+    let deadBytes = 0;
+    for (const record of inputs.records) {
+      const utility = recordUtility(record);
+      if (!utility.available) {
+        missing++;
+      } else if (utility.dead) {
+        dead++;
+        deadBytes += utility.bytesSpent;
+      }
+    }
+    const measured = inputs.records.length - missing;
+    const unavailable = `Usage unavailable for ${plural(missing, "record")}`;
     tiles.push({
       id: "recall",
       label: "Usefulness",
-      status: dead.length > 0 ? "degraded" : "holding",
-      summary:
-        dead.length > 0
-          ? `${dead.length} of ${plural(loaded, "record")} never ${dead.length === 1 ? "helps" : "help"}`
-          : "No record is given to agents without helping",
+      status: dead > 0 ? "degraded" : missing > 0 ? "unverifiable" : "holding",
+      summary: dead > 0
+        ? `${dead} of ${plural(measured, missing > 0 ? "measured record" : "record")} never ${dead === 1 ? "helps" : "help"}`
+        : missing > 0 ? unavailable : "No record is given to agents without helping",
       lines: [
         recallScope,
-        `${dead.length} of ${plural(loaded, "loaded record")} ${dead.length === 1 ? "is" : "are"} never useful.`,
-        ...(dead.length > 0 ? [`About ${formatSize(deadBytes)} spent giving them to agents.`] : []),
+        ...(measured > 0 ? [
+          `${dead} of ${plural(measured, missing > 0 ? "measured record" : "loaded record")} ${dead === 1 ? "is" : "are"} never useful.`,
+        ] : []),
+        ...(missing > 0 ? [`${unavailable}.`] : []),
+        ...(dead > 0 ? [`About ${formatSize(deadBytes)} spent giving them to agents.`] : []),
       ],
       targetTab: "records",
     });
@@ -1102,6 +1170,12 @@ export function filterForOverviewScope(scope: MemoryScopeOverview): MemoryRecord
   return {};
 }
 
+/** The quarantine method returns a limited page. Match the visible
+ * overview when available, while allowing a newer queue to be ahead of it. */
+export function quarantinedCount(loaded: number, scopes: readonly MemoryScopeOverview[] | null): number {
+  return Math.max(loaded, scopes?.reduce((sum, scope) => sum + (scope.quarantined ?? 0), 0) ?? 0);
+}
+
 /// Drop overview rows for scope kinds whose one-row probe was denied: a
 /// denied scope renders the access-denied-tone row, never its counts (the
 /// listing row-filters them; the aggregate must not leak what the rows hide).
@@ -1153,7 +1227,7 @@ export function sortOverviewScopes(scopes: MemoryScopeOverview[]): MemoryScopeOv
   return [...scopes].sort((a, b) => {
     const delta = rank(a.scope_kind) - rank(b.scope_kind);
     if (delta !== 0) return delta;
-    return overviewScopeLabel(a).localeCompare(overviewScopeLabel(b));
+    return compareDisplayNames(overviewScopeLabel(a), overviewScopeLabel(b));
   });
 }
 
@@ -1336,8 +1410,14 @@ export function evidenceExcerptLines(
 
 // ── Knowledge Lens composition (§3.3 phase-1 slice) ───────────────────────
 
-export function identityOptions(records: MemoryPanelRecord[]): string[] {
+export function identityOptions(
+  records: readonly MemoryPanelRecord[],
+  scopes?: readonly MemoryScopeOverview[] | null,
+): string[] {
   const identities = new Set<string>();
+  for (const scope of scopes ?? []) {
+    if (scope.scope_kind === "identity" && scope.scope_key) identities.add(scope.scope_key);
+  }
   for (const record of records) {
     if (record.scope.scope === "identity") identities.add(record.scope.identity);
   }
@@ -1353,39 +1433,34 @@ export interface KnowledgeSegment {
   approximate: boolean;
 }
 
+/** Match the active Records pivots, including across spaces. The overview
+ * covers identities that may never turn up in a bounded record walk. */
 export function knowledgeComposition(
-  records: MemoryPanelRecord[],
+  records: readonly MemoryPanelRecord[],
   identity: string,
+  scopes?: readonly MemoryScopeOverview[] | null,
 ): KnowledgeSegment[] {
-  const count = (predicate: (record: MemoryPanelRecord) => boolean) =>
-    records.filter(predicate).length;
+  const counts = { identity: 0, mob: 0, operator: 0, realm: 0 };
+  if (scopes) {
+    for (const { scope_kind: kind, scope_key: key, active } of scopes) {
+      if (kind === "identity" && key === identity) counts.identity += active ?? 0;
+      if (kind === "mob" || kind === "operator" || kind === "realm") counts[kind] += active ?? 0;
+    }
+  } else {
+    for (const { scope, status } of records) {
+      if (status?.status !== "active") continue;
+      if (scope.scope === "identity") {
+        if (scope.identity === identity) counts.identity++;
+      } else {
+        counts[scope.scope]++;
+      }
+    }
+  }
   return [
-    {
-      label: `identity:${identity}`,
-      count: count(
-        (record) => record.scope.scope === "identity" && record.scope.identity === identity,
-      ),
-      filter: { scope: "identity", key: identity },
-      approximate: false,
-    },
-    {
-      label: "mob (all mobs)",
-      count: count((record) => record.scope.scope === "mob"),
-      filter: { scope: "mob" },
-      approximate: true,
-    },
-    {
-      label: "operator",
-      count: count((record) => record.scope.scope === "operator"),
-      filter: { scope: "operator" },
-      approximate: true,
-    },
-    {
-      label: "realm",
-      count: count((record) => record.scope.scope === "realm"),
-      filter: { scope: "realm" },
-      approximate: true,
-    },
+    { label: `identity:${identity}`, count: counts.identity, filter: { scope: "identity", key: identity, status: "active" }, approximate: false },
+    { label: "mob (all mobs)", count: counts.mob, filter: { scope: "mob", status: "active" }, approximate: true },
+    { label: "operator", count: counts.operator, filter: { scope: "operator", status: "active" }, approximate: true },
+    { label: "realm", count: counts.realm, filter: { scope: "realm", status: "active" }, approximate: true },
   ];
 }
 

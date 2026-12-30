@@ -38,7 +38,7 @@ def test_trial_retains_proposed_models_and_peers_without_old_registry_or_executi
             assert profile["model"] == "gpt-6.1-sol"
         else:
             assert (profile["provider"], profile["model"]) == ("anthropic", "claude-fixture-other-model")
-        assert "auth_binding" not in profile, "Core cannot apply an auth binding from mob TOML"
+        assert "auth_binding" not in profile, "The selected route did not name a binding"
         tools = profile["tools"]
         assert tools["comms"] is True
         assert all(tools[name] is False for name in ["mob", "shell", "builtins", "workgraph", "schedule"])
@@ -137,6 +137,7 @@ async def test_parent_passes_private_runtime_seal_to_its_original_worker(selecte
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_trial_drains_failed_sdk_startup_cleanup_without_predecessor_maintenance(
         selected, tmp_path, monkeypatch, cancelled):
+    monkeypatch.delenv("MOBKIT_IDENTITY_RESTORE_CONCURRENCY", raising=False)
     directory = tmp_path / "trial"
     directory.mkdir(mode=0o700)
     spec = starter_blueprint()
@@ -170,6 +171,7 @@ async def test_trial_drains_failed_sdk_startup_cleanup_without_predecessor_maint
     with pytest.raises(type(failure)) as caught:
         await worker.execute(directory, asyncio.Event())
     assert caught.value is failure
+    assert "MOBKIT_IDENTITY_RESTORE_CONCURRENCY" not in worker.os.environ
     assert stops == ["stopped"]
     assert settings["gateway"] == (str(selected.gateway.path),)
     assert settings["persistent_state"] == (str(directory / "native/.meta/state"),)

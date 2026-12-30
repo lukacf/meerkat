@@ -5,10 +5,32 @@ type OpsLifecyclePersistenceReceiver = crate::tokio::sync::mpsc::UnboundedReceiv
     crate::ops_lifecycle::OpsLifecyclePersistenceRequest,
 >;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UnregisterTeardownCaller {
+#[derive(Clone, Copy)]
+enum UnregisterTeardownCaller<'a> {
     Explicit,
-    RuntimeLoopWatcher,
+    /// A build edit finishing an orphaned drain on the exact registration.
+    /// Pass its operation fence to the worker even if the caller leaves.
+    BuildEdit(&'a RuntimeSessionRegistrationWitness, &'a Arc<()>),
+    /// The caller must drop its registration or mutation lock to join
+    /// teardown. A reload in that window can keep the durable epoch.
+    ObservedRegistration(&'a RuntimeSessionRegistrationWitness),
+    /// A loop can be replaced even within a single registration.
+    RuntimeLoopWatcher(&'a Arc<crate::runtime_loop::RuntimeLoopTeardownSlot>),
+}
+
+impl UnregisterTeardownCaller<'_> {
+    fn still_current(self, entry: &RuntimeSessionEntry) -> bool {
+        match self {
+            Self::Explicit => true,
+            Self::ObservedRegistration(registration) | Self::BuildEdit(registration, _) => {
+                registration.matches_entry(entry)
+            }
+            Self::RuntimeLoopWatcher(slot) => entry
+                .runtime_loop_teardown
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, slot)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,7 +121,9 @@ pub(crate) struct UnregisterTeardownResultWait {
 }
 
 impl UnregisterTeardownResultWait {
-    async fn until_terminal(mut self) -> UnregisterTeardownResult {
+    /// The coordinator's terminal result, through a borrow: a bounded wait
+    /// can be followed by a further wait on the same channel.
+    async fn terminal(&mut self) -> UnregisterTeardownResult {
         loop {
             if let Some(result) = self.result_rx.borrow().clone() {
                 return result;
@@ -111,6 +135,10 @@ impl UnregisterTeardownResultWait {
                 ))
             })?;
         }
+    }
+
+    async fn until_terminal(mut self) -> UnregisterTeardownResult {
+        self.terminal().await
     }
 
     /// Wait until `deadline`, then answer typed `UnregisterInProgress`. The
@@ -128,6 +156,49 @@ impl UnregisterTeardownResultWait {
             Err(_elapsed) => Err(RuntimeDriverError::UnregisterInProgress { runtime_id }),
         }
     }
+
+    /// Wait until `deadline` for the coordinator's terminal result. `None`
+    /// when the deadline comes first: this wait is then still good for the
+    /// unregister's end ([`Self::end`]). The coordinator keeps owning the
+    /// teardown either way.
+    async fn terminal_within(
+        &mut self,
+        deadline: meerkat_core::time_compat::Instant,
+    ) -> Option<UnregisterTeardownResult> {
+        let remaining = deadline
+            .checked_duration_since(meerkat_core::time_compat::Instant::now())
+            .unwrap_or_default();
+        crate::tokio::time::timeout(remaining, self.terminal())
+            .await
+            .ok()
+    }
+
+    /// The unregister's end, however long it takes, for the runtime-loop
+    /// teardown watcher whose own wait ended before it
+    /// ([`RuntimeLoopTeardownFinish::StillInProgress`]).
+    ///
+    /// The wait is bounded by the unregister itself: its coordinator
+    /// publishes one result, or goes away and closes the channel, which is
+    /// answered as an error. Like every wait on this type it retains neither
+    /// the machine nor a session driver.
+    pub(crate) async fn end(self) -> UnregisterTeardownResult {
+        self.until_terminal().await
+    }
+}
+
+/// How the runtime-loop teardown watcher's observation ended
+/// ([`RuntimeLoopTeardownWait::finish`]).
+pub(crate) enum RuntimeLoopTeardownFinish {
+    /// The teardown ended, or failed, within the watcher's wait.
+    Ended(Result<(), RuntimeDriverError>),
+    /// The watcher's caller grace ended under an unregister that is still
+    /// running. `error` is the typed "still in progress" answer a caller
+    /// gets at that point; `rest` is the same unregister's result, on which
+    /// its end can still be awaited.
+    StillInProgress {
+        error: RuntimeDriverError,
+        rest: UnregisterTeardownResultWait,
+    },
 }
 
 /// What the runtime-loop teardown watcher still waits for once its kickoff
@@ -163,27 +234,50 @@ impl RuntimeLoopTeardownWait {
     /// before that recheck's own wait. A machine that is already gone, or an
     /// unregister of this slot that already succeeded, leaves no
     /// registration to recheck.
+    ///
+    /// An unregister the watcher joined is waited for until the caller
+    /// grace. When the grace ends first the answer is
+    /// [`RuntimeLoopTeardownFinish::StillInProgress`], which hands the
+    /// unregister's result back: the watcher says that the teardown is still
+    /// in progress and can then wait for its end.
     pub(crate) async fn finish(
         self,
         machine: &std::sync::Weak<MeerkatMachine>,
         session_id: &SessionId,
         observed_teardown_slot: &Arc<crate::runtime_loop::RuntimeLoopTeardownSlot>,
-    ) -> Result<(), RuntimeDriverError> {
+    ) -> RuntimeLoopTeardownFinish {
         let mut wait = self;
         loop {
             wait = match wait {
-                Self::Settled => return Ok(()),
-                Self::Unregister { result, deadline } => return result.within(deadline).await,
+                Self::Settled => return RuntimeLoopTeardownFinish::Ended(Ok(())),
+                Self::Unregister {
+                    mut result,
+                    deadline,
+                } => {
+                    return match result.terminal_within(deadline).await {
+                        Some(end) => RuntimeLoopTeardownFinish::Ended(end),
+                        None => RuntimeLoopTeardownFinish::StillInProgress {
+                            error: RuntimeDriverError::UnregisterInProgress {
+                                runtime_id: LogicalRuntimeId::for_session(session_id),
+                            },
+                            rest: result,
+                        },
+                    };
+                }
                 Self::RuntimeStop {
                     observed_epoch,
                     mut result_rx,
                 } => {
-                    wait_for_runtime_stop_cleanup_result(&mut result_rx, session_id).await?;
+                    if let Err(error) =
+                        wait_for_runtime_stop_cleanup_result(&mut result_rx, session_id).await
+                    {
+                        return RuntimeLoopTeardownFinish::Ended(Err(error));
+                    }
                     let Some(kickoff) = observed_teardown_slot.begin_watcher_kickoff() else {
-                        return Ok(());
+                        return RuntimeLoopTeardownFinish::Ended(Ok(()));
                     };
                     let Some(upgraded) = machine.upgrade() else {
-                        return Ok(());
+                        return RuntimeLoopTeardownFinish::Ended(Ok(()));
                     };
                     let recheck = upgraded
                         .join_unregister_if_observed_runtime_loop_became_draining(
@@ -194,7 +288,10 @@ impl RuntimeLoopTeardownWait {
                         .await;
                     drop(upgraded);
                     drop(kickoff);
-                    recheck?
+                    match recheck {
+                        Ok(next) => next,
+                        Err(error) => return RuntimeLoopTeardownFinish::Ended(Err(error)),
+                    }
                 }
             };
         }
@@ -456,6 +553,7 @@ enum BeginUnregisterYield {
 /// What a quiescent close hands its owned unregister worker: the mutation
 /// gate it checked quiescence under, still held, and the exact driver.
 struct QuiescentClosePrefix {
+    operations: Option<Arc<()>>,
     mutation_guard: crate::tokio::sync::OwnedMutexGuard<()>,
     driver: SharedDriver,
 }
@@ -464,7 +562,7 @@ struct QuiescentClosePrefix {
 enum OwnedUnregisterStart {
     /// An ordinary admission: the registration transaction it installed the
     /// coordinator under, handed to the saga.
-    Admitted(crate::tokio::sync::OwnedMutexGuard<()>),
+    Admitted(crate::tokio::sync::OwnedMutexGuard<()>, Option<Arc<()>>),
     /// A quiescent close: its admission already released the registration
     /// transaction. The worker commits the close's `BeginUnregisterSession`
     /// prefix under the still-held mutation gate, releases that gate, and
@@ -1259,6 +1357,161 @@ pub(super) fn replay_durable_unregister_progress_id(
 mod unregister_progress_recovery_tests {
     use super::*;
 
+    // An in-process reload can keep the durable epoch while publishing
+    // a different registration with a new mutation gate. Keep the old
+    // gate alive to exercise delayed callers that still own a reference.
+    async fn reloaded_registration() -> (
+        Arc<MeerkatMachine>,
+        RuntimeSessionRegistrationWitness,
+        SessionMutationGate,
+        RuntimeSessionRegistrationWitness,
+    ) {
+        let machine = Arc::new(
+            MeerkatMachine::persistent_without_blobs(Arc::new(
+                crate::store::InMemoryRuntimeStore::new(),
+            ))
+            .expect("persistent machine"),
+        );
+        let session = SessionId::new();
+        machine
+            .register_session(session.clone())
+            .await
+            .expect("first registration");
+        let before = machine
+            .current_session_registration_witness(&session)
+            .await
+            .expect("exact predecessor");
+        let gate = before.registration_gate().expect("retain predecessor gate");
+        machine
+            .persist_current_ops_lifecycle_for_test(&session)
+            .await
+            .expect("stored epoch");
+        assert!(
+            machine
+                .force_session_durability_reload_required_for_test(&session)
+                .await
+        );
+        assert_eq!(
+            machine
+                .recover_or_discard_reload_required_registration_if_current(&before)
+                .await
+                .expect("reload"),
+            ReloadRequiredRegistrationDisposition::Discarded
+        );
+        let after = machine
+            .current_session_registration_witness(&session)
+            .await
+            .expect("exact successor");
+        assert_eq!(before.epoch_id(), after.epoch_id());
+        assert_ne!(before, after);
+        (machine, before, gate, after)
+    }
+
+    #[tokio::test]
+    async fn a_delayed_cold_drain_cannot_unregister_a_reloaded_session() {
+        let (machine, before, _gate, after) = reloaded_registration().await;
+        machine
+            .conclude_cold_recovered_unregister_drain_before(
+                &before,
+                unregister_caller_wait_deadline(),
+            )
+            .await
+            .expect("obsolete drain is already settled");
+        assert_eq!(
+            machine
+                .current_session_registration_witness(before.session_id())
+                .await,
+            Some(after.clone()),
+        );
+        assert!(
+            machine
+                .unregister_session_registration_until_terminal_if_current(&after)
+                .await
+                .expect("the exact successor can still retire")
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_materialization_cannot_unregister_a_reloaded_session() {
+        let (machine, before, _gate, after) = reloaded_registration().await;
+        machine
+            .unregister_rejected_materialization(&before)
+            .await
+            .expect("rejecting an old materialization is idempotent");
+        assert_eq!(
+            machine
+                .current_session_registration_witness(before.session_id())
+                .await,
+            Some(after.clone()),
+        );
+        machine
+            .unregister_rejected_materialization(&after)
+            .await
+            .expect("a failed materialization may retire its own registration");
+        assert!(
+            machine
+                .current_session_registration_witness(after.session_id())
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delayed_watcher_cannot_unregister_a_reloaded_session() {
+        let (machine, before, _gate, after) = reloaded_registration().await;
+        // The callback observed its slot before the registration changed.
+        // Admission must recheck the slot even when the epoch still agrees.
+        let slot = crate::runtime_loop::RuntimeLoopTeardownSlot::pending();
+        let wait = machine
+            .join_or_start_unregister_teardown_for_watcher(
+                before.session_id(),
+                before.epoch_id(),
+                &slot,
+                unregister_caller_wait_deadline(),
+            )
+            .await
+            .expect("ignore the late watcher");
+        assert!(matches!(wait, RuntimeLoopTeardownWait::Settled));
+        assert_eq!(
+            machine
+                .current_session_registration_witness(before.session_id())
+                .await,
+            Some(after.clone()),
+        );
+        assert!(
+            machine
+                .unregister_session_registration_until_terminal_if_current(&after)
+                .await
+                .expect("the exact successor can still retire")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delayed_unregister_never_waits_on_the_replaced_registration_gate() {
+        let (machine, before, gate, after) = reloaded_registration().await;
+        let _held = gate.try_lock().expect("old gate is free after reload");
+        let changed = crate::tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            machine.unregister_session_registration_until_terminal_if_current(&before),
+        )
+        .await
+        .expect("a stale unregister must not wait on the old gate")
+        .expect("a stale unregister is not a durability error");
+        assert!(!changed);
+        assert_eq!(
+            machine
+                .current_session_registration_witness(before.session_id())
+                .await,
+            Some(after.clone()),
+        );
+        assert!(
+            machine
+                .unregister_session_registration_until_terminal_if_current(&after)
+                .await
+                .expect("the held gate belongs to another registration")
+        );
+    }
+
     #[test]
     fn durable_unregister_progress_replays_through_generated_feedback() {
         let session_id = SessionId::new();
@@ -1797,6 +2050,86 @@ async fn join_ops_lifecycle_persistence_worker(
     })
 }
 
+/// What a reload asks the registration it builds to keep.
+pub(super) struct ReloadOperationPreservation {
+    /// The operation to keep, as its owner names it.
+    pub(super) request: meerkat_core::OperationRetentionRequest,
+    /// The sealed operations snapshot of the registration the reload
+    /// replaces, when it was not stored: the store refuses that
+    /// registration's handle (its runtime's generation advanced, or its
+    /// scope is still refused), so nothing of that registration is written.
+    /// The registration being built takes the kept operation's record from
+    /// it, and nothing else.
+    pub(super) handed: Option<crate::ops_lifecycle::PersistedOpsSnapshot>,
+}
+
+/// What a reload answers when the registration it builds was not recovered
+/// with the operation it was asked to keep. A refusal to keep the operation
+/// answers [`RuntimeDriverError::ReloadOperationNotKept`], which names the
+/// session, the operation and why it is not kept.
+fn reload_operation_retention_error(
+    session_id: &SessionId,
+    error: crate::ops_lifecycle::OperationRetentionError,
+) -> RuntimeDriverError {
+    match error {
+        crate::ops_lifecycle::OperationRetentionError::Refused {
+            operation_id,
+            refusal,
+        } => RuntimeDriverError::ReloadOperationNotKept {
+            session_id: session_id.clone(),
+            operation_id,
+            refusal,
+        },
+        crate::ops_lifecycle::OperationRetentionError::Lifecycle(error) => {
+            RuntimeDriverError::Internal(error.to_string())
+        }
+    }
+}
+
+/// Seal the operations registry of a registration that is removed from the
+/// session table without an unregister: the one a predecessor settlement
+/// published for its drain, and the one an archive recovered.
+///
+/// The caller holds the table's write lock, T and the registration's
+/// mutation gate, has found the entry to be exactly the one it may remove,
+/// and removes it next. From the seal on, a caller that kept the registry
+/// is refused every change of an operation and nothing more reaches the
+/// persistence worker. The seal waits for a write in flight: that change
+/// reached the registry while its registration stood, and is the session's
+/// own. A failed seal removes nothing: the entry stays, with its worker, for
+/// an exact retry.
+pub(super) fn seal_ops_lifecycle_for_registration_removal(
+    entry: &RuntimeSessionEntry,
+    session_id: &SessionId,
+) -> Result<(), RuntimeDriverError> {
+    entry
+        .ops_lifecycle
+        .seal_owner_for_registration_removal()
+        .map_err(|error| {
+            RuntimeDriverError::Internal(format!(
+                "failed to seal the operations registry of session {session_id} before its \
+                 registration is removed: {error}"
+            ))
+        })
+}
+
+/// Join the persistence worker of a registration that was removed from the
+/// session table with its operations registry sealed
+/// ([`seal_ops_lifecycle_for_registration_removal`]).
+///
+/// The caller still holds T, so the worker has ended before a successor can
+/// register. The seal took the worker's producer with nothing queued, so the
+/// join waits for no write. An entry that never started a worker (a runtime
+/// without a store) has none to join.
+pub(super) async fn join_removed_registration_ops_persistence(
+    entry: &mut RuntimeSessionEntry,
+) -> Result<(), RuntimeDriverError> {
+    match entry.ops_lifecycle_persistence_worker.take() {
+        Some(worker) => join_ops_lifecycle_persistence_worker(worker).await,
+        None => Ok(()),
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 async fn retire_ops_lifecycle_owner_for_unregister(
     registry: Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry>,
@@ -2019,11 +2352,13 @@ impl MeerkatMachine {
     /// means registration touches the store (ops-lifecycle initialization)
     /// first; a competing cold registrar that wins that boundary therefore
     /// decides the epoch this entry carries, which is exactly the epoch the
-    /// entry owns.
+    /// entry owns. `registration_store` is the handle the registration being
+    /// built writes through ([`Self::open_registration_store`]).
     async fn ops_state_for_registration(
         &self,
         session_id: &SessionId,
         runtime_id: &LogicalRuntimeId,
+        registration_store: &RegistrationStore,
     ) -> Result<
         (
             Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry>,
@@ -2032,8 +2367,8 @@ impl MeerkatMachine {
         ),
         RuntimeDriverError,
     > {
-        if self.store.is_some() {
-            self.recover_or_create_ops_state(session_id, runtime_id)
+        if registration_store.handle().is_some() {
+            self.recover_or_create_ops_state(session_id, runtime_id, registration_store)
                 .await
         } else {
             Ok(Self::fresh_ops_state())
@@ -2043,12 +2378,15 @@ impl MeerkatMachine {
     /// The registration's runtime authority, from the session's converged
     /// lifecycle row. `placement_witness` is a predecessor settlement's: the
     /// converged row also carries it until the settlement's sweep commit.
+    /// `registration_store` is the handle the registration being built
+    /// writes through.
     async fn runtime_authority_for_registration(
         &self,
         runtime_id: &LogicalRuntimeId,
         session_id: &SessionId,
         runtime_epoch_id: &meerkat_core::RuntimeEpochId,
         placement_witness: Option<&crate::input_state::InteractionTerminalPlacement>,
+        registration_store: &RegistrationStore,
     ) -> Result<super::driver::ReconciledRuntimeAuthority, RuntimeDriverError> {
         let mut reconciled = self
             .unheld_runtime_authority_for_registration(
@@ -2056,6 +2394,7 @@ impl MeerkatMachine {
                 session_id,
                 runtime_epoch_id,
                 placement_witness,
+                registration_store,
             )
             .await?;
         // A new entry's authority carries the staged run-start holds (#1500)
@@ -2081,8 +2420,9 @@ impl MeerkatMachine {
         session_id: &SessionId,
         runtime_epoch_id: &meerkat_core::RuntimeEpochId,
         placement_witness: Option<&crate::input_state::InteractionTerminalPlacement>,
+        registration_store: &RegistrationStore,
     ) -> Result<super::driver::ReconciledRuntimeAuthority, RuntimeDriverError> {
-        let Some(store) = self.store.as_ref() else {
+        let Some(store) = registration_store.handle() else {
             return Ok(super::driver::ReconciledRuntimeAuthority {
                 authority: super::dsl_authority::new_registered_authority(
                     session_id,
@@ -2321,10 +2661,22 @@ impl MeerkatMachine {
                 version,
             },
         );
+        // The compare above is a compared write of the lifecycle row through
+        // the machine's own handle. The registration is built from the store
+        // from here on: the handle it writes through is asked for first.
+        let registration_store = match self.open_registration_store(&session_id, &runtime_id).await
+        {
+            Ok(registration_store) => registration_store,
+            Err(error) => {
+                return RuntimeSessionRegistrationOutcome::Backoff {
+                    reason: error.to_string(),
+                };
+            }
+        };
         // The entry's runtime epoch is a registration fact, so it is acquired
         // before the authority that registers under it.
         let ops_state = match self
-            .ops_state_for_registration(&session_id, &runtime_id)
+            .ops_state_for_registration(&session_id, &runtime_id, &registration_store)
             .await
         {
             Ok(ops_state) => ops_state,
@@ -2373,6 +2725,7 @@ impl MeerkatMachine {
                 None,
                 Some(Arc::clone(&write_fence)),
                 hosting_claim,
+                registration_store,
             )
             .await
         {
@@ -2552,15 +2905,12 @@ impl MeerkatMachine {
             )
             .await?;
         if outcome == RegisterSessionInnerOutcome::InsertedColdRecoveredDraining {
-            let epoch_id = {
-                let sessions = self.sessions.read().await;
-                sessions
-                    .get(session_id)
-                    .map(|entry| entry.epoch_id.clone())
-                    .ok_or(RuntimeDriverError::NotReady {
-                        state: RuntimeState::Destroyed,
-                    })?
-            };
+            let registration = self
+                .current_session_registration_witness(session_id)
+                .await
+                .ok_or(RuntimeDriverError::NotReady {
+                    state: RuntimeState::Destroyed,
+                })?;
             drop(registration_guard);
             let wait = attempt
                 .as_ref()
@@ -2569,8 +2919,8 @@ impl MeerkatMachine {
                 });
             self.join_or_start_unregister_teardown_with_admission(
                 session_id,
-                Some(&epoch_id),
-                UnregisterTeardownCaller::Explicit,
+                Some(registration.epoch_id()),
+                UnregisterTeardownCaller::ObservedRegistration(&registration),
                 UnregisterTeardownAdmission::AnyCurrentRegistration,
                 None,
                 wait,
@@ -2689,6 +3039,9 @@ impl MeerkatMachine {
         >,
     ) -> Result<(LogicalRuntimeId, RuntimeSessionEntry), RuntimeDriverError> {
         let runtime_id = Self::logical_runtime_id(session_id);
+        // A registration with no store handle: refused on a machine that has
+        // a store.
+        let registration_store = RegistrationStore::storeless(self.store.as_ref(), session_id)?;
         // Mint the entry's ops state (and with it the runtime epoch) before the
         // authority: registration owns the epoch.
         let (ops_lifecycle, epoch_id, cursor_state) = Self::fresh_ops_state();
@@ -2710,6 +3063,7 @@ impl MeerkatMachine {
             quiescence.clone(),
             initial_runtime_state,
             None,
+            &registration_store,
         )?;
         let control_projection = entry.control_projection_handle();
         let run_start_window = entry.run_start_window_handle();
@@ -2738,12 +3092,13 @@ impl MeerkatMachine {
             run_start_window,
             driver: Arc::new(Mutex::new(entry)),
             ops_lifecycle,
+            registration_store,
             ops_lifecycle_persistence_worker: None,
             epoch_id,
             handle_teardown_gate,
             materialization_claim_state: materialization_claim_state.unwrap_or_else(|| {
                 Arc::new(std::sync::Mutex::new(
-                    crate::RuntimeActorMaterializationClaimState::new(false),
+                    crate::RuntimeActorMaterializationClaimState::new(),
                 ))
             }),
             cursor_state,
@@ -2866,6 +3221,9 @@ impl MeerkatMachine {
         }
 
         let runtime_id = Self::logical_runtime_id(&session_id);
+        // A registration with no store handle: refused on a machine that has
+        // a store.
+        let registration_store = RegistrationStore::storeless(self.store.as_ref(), &session_id)?;
         // Mint the entry's ops state (and with it the runtime epoch) before the
         // authority: registration owns the epoch.
         let (ops_lifecycle, epoch_id, cursor_state) = Self::fresh_ops_state();
@@ -2887,6 +3245,7 @@ impl MeerkatMachine {
             quiescence.clone(),
             initial_runtime_state,
             None,
+            &registration_store,
         )?;
         tracing::debug!(
             %session_id,
@@ -2925,12 +3284,13 @@ impl MeerkatMachine {
             run_start_window,
             driver: Arc::new(Mutex::new(entry)),
             ops_lifecycle,
+            registration_store,
             ops_lifecycle_persistence_worker: None,
             epoch_id,
             handle_teardown_gate,
             materialization_claim_state: materialization_claim_state.unwrap_or_else(|| {
                 Arc::new(std::sync::Mutex::new(
-                    crate::RuntimeActorMaterializationClaimState::new(false),
+                    crate::RuntimeActorMaterializationClaimState::new(),
                 ))
             }),
             cursor_state,
@@ -3166,6 +3526,9 @@ impl MeerkatMachine {
     /// Build the entry around an authority that is ALREADY registered under
     /// `ops_state`'s runtime epoch (see [`Self::ops_state_for_registration`]):
     /// the epoch cannot be minted here, because registration already needed it.
+    /// `registration_store` is the handle this registration writes through
+    /// ([`Self::open_registration_store`]): its driver is built on it and the
+    /// entry keeps it.
     #[allow(clippy::too_many_arguments)]
     async fn prepare_registered_session_entry(
         &self,
@@ -3182,6 +3545,7 @@ impl MeerkatMachine {
         >,
         write_fence: Option<Arc<dyn crate::store::RuntimeStoreWriteFence>>,
         hosting_claim: meerkat_core::session_hosting::HostingClaim,
+        registration_store: RegistrationStore,
     ) -> Result<(RuntimeSessionEntry, bool), RuntimeDriverError> {
         let recovered_unregister_progress = recovery.unregister_progress.take();
         let recovered_teardown_observations = Arc::new(
@@ -3223,6 +3587,7 @@ impl MeerkatMachine {
             quiescence.clone(),
             initial_runtime_state,
             durability_health.clone(),
+            &registration_store,
         )?;
         entry.set_consent_hosting(hosting_claim.clone());
         tracing::debug!(
@@ -3317,6 +3682,7 @@ impl MeerkatMachine {
             run_start_window,
             driver: Arc::new(Mutex::new(entry)),
             ops_lifecycle,
+            registration_store,
             ops_lifecycle_persistence_worker: None,
             epoch_id,
             handle_teardown_gate,
@@ -3328,7 +3694,7 @@ impl MeerkatMachine {
             materialization_claim_state: match materialization_claim_state {
                 Some(claim_state) if !cold_recovered_generated_draining => claim_state,
                 _ => Arc::new(std::sync::Mutex::new(
-                    crate::RuntimeActorMaterializationClaimState::new(false),
+                    crate::RuntimeActorMaterializationClaimState::new(),
                 )),
             },
             cursor_state,
@@ -3387,7 +3753,7 @@ impl MeerkatMachine {
         &self,
         session_id: SessionId,
         durable_lifecycle_was_quiescent: bool,
-        operation_preservation: Option<meerkat_core::OperationRetentionRequest>,
+        operation_preservation: Option<ReloadOperationPreservation>,
     ) -> Result<super::PreparedArchiveSessionRegistration, RuntimeDriverError> {
         let mut prepared = self
             .prepare_mechanical_session_registration(session_id, operation_preservation, None)
@@ -3422,13 +3788,18 @@ impl MeerkatMachine {
     async fn prepare_mechanical_session_registration(
         &self,
         session_id: SessionId,
-        operation_preservation: Option<meerkat_core::OperationRetentionRequest>,
+        operation_preservation: Option<ReloadOperationPreservation>,
         placement_witness: Option<&crate::input_state::InteractionTerminalPlacement>,
     ) -> Result<super::PreparedArchiveSessionRegistration, RuntimeDriverError> {
         let hosting_claim = self.grant_registration_hosting(&session_id)?;
         let runtime_id = Self::logical_runtime_id(&session_id);
+        // The registration is built from the store: the handle it writes
+        // through is asked for first.
+        let registration_store = self
+            .open_registration_store(&session_id, &runtime_id)
+            .await?;
         let ops_state = self
-            .ops_state_for_registration(&session_id, &runtime_id)
+            .ops_state_for_registration(&session_id, &runtime_id, &registration_store)
             .await?;
         let recovery = self
             .runtime_authority_for_registration(
@@ -3436,6 +3807,7 @@ impl MeerkatMachine {
                 &session_id,
                 &ops_state.1,
                 placement_witness,
+                &registration_store,
             )
             .await?;
         let (mut entry, cold_recovered_generated_draining) = self
@@ -3447,10 +3819,11 @@ impl MeerkatMachine {
                 None,
                 None,
                 hosting_claim,
+                registration_store,
             )
             .await?;
         if let Some(preservation) = operation_preservation {
-            let store = self.store.as_ref().ok_or_else(|| {
+            let store = entry.registration_store.handle().cloned().ok_or_else(|| {
                 RuntimeDriverError::Internal(
                     "ReloadRequired operation preservation requires a durable store".to_string(),
                 )
@@ -3472,10 +3845,16 @@ impl MeerkatMachine {
             entry.ops_lifecycle = Arc::new(
                 crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::from_recovered_preserving_operation(
                     snapshot,
-                    &preservation,
+                    &session_id,
+                    &preservation.request,
+                    preservation.handed.as_ref(),
                 )
-                .map_err(|error| RuntimeDriverError::Internal(error.to_string()))?,
+                .map_err(|error| reload_operation_retention_error(&session_id, error))?,
             );
+            // This registry replaces the one bound during ordinary cold recovery.
+            entry
+                .ops_lifecycle
+                .bind_session_quiescence_counter(entry.quiescence.clone());
         }
         let ops_lifecycle_persistence_receiver = if self.store.is_some() {
             let (persist_tx, persist_rx) = crate::tokio::sync::mpsc::unbounded_channel::<
@@ -3548,27 +3927,30 @@ impl MeerkatMachine {
             );
         }
         let mut entry = entry;
-        entry.ops_lifecycle_persistence_worker =
-            match (self.store.as_ref(), ops_lifecycle_persistence_receiver) {
-                (Some(store), Some(receiver)) => Some(
-                    spawn_ops_lifecycle_persistence_worker(
-                        Arc::clone(store),
-                        runtime_id.clone(),
-                        receiver,
-                        Ok(self.execution_custody.clone()),
-                    )
-                    .map_err(SettlementRegistrationRefused::Runtime)?,
-                ),
-                (None, None) => None,
-                _ => {
-                    return Err(SettlementRegistrationRefused::Runtime(
-                        RuntimeDriverError::Internal(format!(
-                            "prepared settlement registration for {session_id} had mismatched ops \
+        // The worker is started on the handle the registration was built on.
+        entry.ops_lifecycle_persistence_worker = match (
+            entry.registration_store.handle().cloned(),
+            ops_lifecycle_persistence_receiver,
+        ) {
+            (Some(store), Some(receiver)) => Some(
+                spawn_ops_lifecycle_persistence_worker(
+                    store,
+                    runtime_id.clone(),
+                    receiver,
+                    Ok(self.execution_custody.clone()),
+                )
+                .map_err(SettlementRegistrationRefused::Runtime)?,
+            ),
+            (None, None) => None,
+            _ => {
+                return Err(SettlementRegistrationRefused::Runtime(
+                    RuntimeDriverError::Internal(format!(
+                        "prepared settlement registration for {session_id} had mismatched ops \
                          persistence authority"
-                        )),
-                    ));
-                }
-            };
+                    )),
+                ));
+            }
+        };
         entry.mechanical_registration = if cold_recovered_generated_draining {
             None
         } else {
@@ -3610,14 +3992,13 @@ impl MeerkatMachine {
     /// The caller released T first; the teardown takes it.
     pub(super) async fn conclude_cold_recovered_unregister_drain_before(
         &self,
-        session_id: &SessionId,
-        epoch_id: &meerkat_core::RuntimeEpochId,
+        registration: &RuntimeSessionRegistrationWitness,
         deadline: meerkat_core::time_compat::Instant,
     ) -> Result<(), RuntimeDriverError> {
         self.join_or_start_unregister_teardown_with_admission(
-            session_id,
-            Some(epoch_id),
-            UnregisterTeardownCaller::Explicit,
+            registration.session_id(),
+            Some(registration.epoch_id()),
+            UnregisterTeardownCaller::ObservedRegistration(registration),
             UnregisterTeardownAdmission::AnyCurrentRegistration,
             None,
             UnregisterTeardownWait::CallerGrace(deadline),
@@ -3663,12 +4044,13 @@ impl MeerkatMachine {
             return Ok(RegisterSessionInnerOutcome::Existing);
         }
         let mut entry = entry;
+        // The worker is started on the handle the registration was built on.
         entry.ops_lifecycle_persistence_worker = match (
-            self.store.as_ref(),
+            entry.registration_store.handle().cloned(),
             ops_lifecycle_persistence_receiver,
         ) {
             (Some(store), Some(receiver)) => Some(spawn_ops_lifecycle_persistence_worker(
-                Arc::clone(store),
+                store,
                 runtime_id.clone(),
                 receiver,
                 Ok(self.execution_custody.clone()),
@@ -3743,8 +4125,14 @@ impl MeerkatMachine {
         // while the other runs. Bodies are unchanged.
         let (session_entry, cold_recovered_generated_draining) =
             crate::stack_relief::box_in_own_frame(|| async {
+                // The registration is built from the store: the handle it
+                // writes through is asked for first.
+                let registration_store = crate::stack_relief::box_in_own_frame(|| {
+                    self.open_registration_store(&session_id, &runtime_id)
+                })
+                .await?;
                 let ops_state = crate::stack_relief::box_in_own_frame(|| {
-                    self.ops_state_for_registration(&session_id, &runtime_id)
+                    self.ops_state_for_registration(&session_id, &runtime_id, &registration_store)
                 })
                 .await?;
                 // Large hand-off values (#1474): the recovered authority and the
@@ -3756,6 +4144,7 @@ impl MeerkatMachine {
                         &session_id,
                         &ops_state.1,
                         None,
+                        &registration_store,
                     )
                     .await
                     .map(Box::new)
@@ -3776,6 +4165,7 @@ impl MeerkatMachine {
                             materialization_claim_state,
                             None,
                             hosting_claim,
+                            registration_store,
                         )
                         .await
                         .map(|(session_entry, draining)| (Box::new(session_entry), draining))
@@ -3842,15 +4232,14 @@ impl MeerkatMachine {
         .await
     }
 
-    pub(super) async fn unregister_session_inner_if_epoch(
+    pub(super) async fn unregister_rejected_materialization(
         &self,
-        session_id: &SessionId,
-        epoch_id: &meerkat_core::RuntimeEpochId,
+        registration: &RuntimeSessionRegistrationWitness,
     ) -> Result<(), RuntimeDriverError> {
         self.join_or_start_unregister_teardown(
-            session_id,
-            Some(epoch_id),
-            UnregisterTeardownCaller::Explicit,
+            registration.session_id(),
+            Some(registration.epoch_id()),
+            UnregisterTeardownCaller::ObservedRegistration(registration),
         )
         .await
     }
@@ -4155,7 +4544,7 @@ impl MeerkatMachine {
                 });
             }
         }
-        let (claim_id, previous_phase, claim_state, bindings) = {
+        let (claim_id, claim_state, bindings) = {
             let sessions = self.sessions.read().await;
             let entry = sessions
                 .get(witness.session_id())
@@ -4179,76 +4568,49 @@ impl MeerkatMachine {
                     ),
                 });
             }
-            let claim_id = uuid::Uuid::new_v4();
-            let previous_phase;
-            {
-                let mut state = entry
-                    .materialization_claim_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.current.is_some()
-                    || !matches!(
-                        state.phase,
-                        crate::RuntimeActorMaterializationClaimPhase::Vacant
-                            | crate::RuntimeActorMaterializationClaimPhase::RetainedActor
-                    )
-                {
-                    return Err(RuntimeDriverError::ValidationFailed {
-                        reason: format!(
-                            "session {} already has an actor-materialization owner",
-                            witness.session_id()
-                        ),
-                    });
-                }
-                previous_phase = state.phase;
-                state.current = Some(claim_id);
-                state.phase = crate::RuntimeActorMaterializationClaimPhase::Prepared;
-            }
-            // Recovering the attachment's actor hands the registration to
-            // this caller.
+            let claim_id = crate::ActorClaimId(uuid::Uuid::new_v4());
+            let binding = entry
+                .materialization_claim_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recover(claim_id)
+                .ok_or_else(|| RuntimeDriverError::ValidationFailed {
+                    reason: format!(
+                        "session {} already has an actor-materialization owner",
+                        witness.session_id()
+                    ),
+                })?;
             entry.stamp_adoption(self.next_registration_use());
             let claim_state = Arc::clone(&entry.materialization_claim_state);
-            let runtime_authority = crate::attached_actor_recovery_bindings_authority(
+            let runtime_authority = crate::session_runtime_bindings_authority(
                 witness.session_id().clone(),
                 entry.epoch_id.clone(),
                 Arc::clone(&entry.dsl_authority),
                 Arc::clone(&entry.handle_teardown_gate),
-                claim_id,
+                binding,
                 Arc::clone(&claim_state),
                 Arc::downgrade(&self.shared),
             );
             let bindings = match entry.canonical_runtime_bindings.as_ref() {
                 Some(canonical) => canonical.__clone_with_runtime_authority(runtime_authority),
                 None => {
-                    let changed = {
-                        let mut state = claim_state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if state.current == Some(claim_id) {
-                            state.current = None;
-                            state.phase = previous_phase;
-                            Some(Arc::clone(&state.changed))
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(changed) = changed {
-                        changed.notify_waiters();
-                    }
+                    claim_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .end_recovery(claim_id);
                     return Err(RuntimeDriverError::Internal(format!(
                         "serving executor attachment for session {} lost its canonical runtime handle bundle",
                         witness.session_id()
                     )));
                 }
             };
-            (claim_id, previous_phase, claim_state, bindings)
+            (claim_id, claim_state, bindings)
         };
         Ok(super::PreparedAttachedSessionActorRecovery::new(
             bindings,
             witness.clone(),
             claim_id,
             claim_state,
-            previous_phase,
             mutation_guard,
         ))
     }
@@ -4315,7 +4677,7 @@ impl MeerkatMachine {
                     .to_string(),
             });
         }
-        let claim_id = authority.materialization_claim_id.ok_or_else(|| {
+        let claim_id = authority.actor_binding.claim_id().ok_or_else(|| {
             RuntimeDriverError::StaleAuthority {
                 reason: format!(
                     "prepared binding for session {} has no actor-materialization authority",
@@ -4354,13 +4716,7 @@ impl MeerkatMachine {
                 .materialization_claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !state.exact_claim_is(
-                claim_id,
-                &[
-                    crate::RuntimeActorMaterializationClaimPhase::Prepared,
-                    crate::RuntimeActorMaterializationClaimPhase::Staged,
-                ],
-            ) {
+            if !state.is_unserved(claim_id) {
                 return Err(RuntimeDriverError::StaleAuthority {
                     reason: format!(
                         "prepared materialization claim for session {session_id} is no longer current"
@@ -4424,7 +4780,7 @@ impl MeerkatMachine {
                 reason: "staged materialization commit requires MeerkatMachine authority"
                     .to_string(),
             })?;
-        let claim_id = authority.materialization_claim_id.ok_or_else(|| {
+        let claim_id = authority.actor_binding.claim_id().ok_or_else(|| {
             RuntimeDriverError::StaleAuthority {
                 reason: "staged materialization binding has no exact claim".to_string(),
             }
@@ -4452,15 +4808,11 @@ impl MeerkatMachine {
             .materialization_claim_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.exact_claim_is(
-            claim_id,
-            &[crate::RuntimeActorMaterializationClaimPhase::Prepared],
-        ) {
+        if !state.stage(claim_id) {
             return Err(RuntimeDriverError::StaleAuthority {
                 reason: "staged materialization claim is no longer prepared".to_string(),
             });
         }
-        state.phase = crate::RuntimeActorMaterializationClaimPhase::Staged;
         Ok(())
     }
 
@@ -4477,7 +4829,7 @@ impl MeerkatMachine {
                 reason: "actor materialization commit requires MeerkatMachine authority"
                     .to_string(),
             })?;
-        let claim_id = authority.materialization_claim_id.ok_or_else(|| {
+        let claim_id = authority.actor_binding.claim_id().ok_or_else(|| {
             RuntimeDriverError::StaleAuthority {
                 reason: "actor materialization binding has no exact claim".to_string(),
             }
@@ -4485,7 +4837,7 @@ impl MeerkatMachine {
         let _gate_guard = self
             .lock_current_durability_ready_session_mutation_gate(bindings.session_id())
             .await?;
-        let changed = {
+        {
             let sessions = self.sessions.read().await;
             let entry =
                 sessions
@@ -4507,20 +4859,12 @@ impl MeerkatMachine {
                 .materialization_claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !state.exact_claim_is(
-                claim_id,
-                &[crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit],
-            ) {
+            if !state.retain(claim_id) {
                 return Err(RuntimeDriverError::StaleAuthority {
                     reason: "actor materialization claim is no longer committable".to_string(),
                 });
             }
-            state.current = None;
-            state.phase = crate::RuntimeActorMaterializationClaimPhase::RetainedActor;
-            state.rollback_registration_available = false;
-            Arc::clone(&state.changed)
-        };
-        changed.notify_waiters();
+        }
         Ok(())
     }
 
@@ -4572,36 +4916,17 @@ impl MeerkatMachine {
                 reason: "runtime registration rollback binding identity mismatch".to_string(),
             });
         }
-        let Some(claim_id) = authority.materialization_claim_id else {
+        let Some(claim_id) = authority.actor_binding.claim_id() else {
             return Ok(false);
         };
-        if authority.attached_actor_recovery {
-            // An attached actor recovery owns no registration or attachment
-            // rollback: its lease reverts the claim when it drops, and the
-            // abort below would wait for the gate that lease holds.
-            return Ok(false);
-        }
+        // Only the slot can grant an abort. In particular a recovery lease
+        // owns no rollback and still holds the gate the abort would acquire.
         let exact_claim = {
             let mut state = authority
                 .materialization_claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.current != Some(claim_id) {
-                false
-            } else if state.phase == crate::RuntimeActorMaterializationClaimPhase::Aborting {
-                true
-            } else if matches!(
-                state.phase,
-                crate::RuntimeActorMaterializationClaimPhase::Prepared
-                    | crate::RuntimeActorMaterializationClaimPhase::Staged
-                    | crate::RuntimeActorMaterializationClaimPhase::ActorCreating
-                    | crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit
-            ) {
-                state.phase = crate::RuntimeActorMaterializationClaimPhase::Aborting;
-                true
-            } else {
-                false
-            }
+            state.abort(claim_id)
         };
         if !exact_claim {
             return Ok(false);
@@ -4629,7 +4954,7 @@ impl MeerkatMachine {
     pub(super) async fn abort_prepared_session_materialization_claim(
         &self,
         session_id: &SessionId,
-        claim_id: uuid::Uuid,
+        claim_id: crate::ActorClaimId,
         expected_epoch: Option<&meerkat_core::RuntimeEpochId>,
         expected_claim_state: Option<
             &Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
@@ -4658,32 +4983,30 @@ impl MeerkatMachine {
                 .materialization_claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.current != Some(claim_id) {
+            if !state.abort(claim_id) {
                 return Ok(false);
             }
-            if state.phase != crate::RuntimeActorMaterializationClaimPhase::Aborting {
-                if matches!(
-                    state.phase,
-                    crate::RuntimeActorMaterializationClaimPhase::RetainedActor
-                        | crate::RuntimeActorMaterializationClaimPhase::Vacant
-                ) {
-                    return Ok(false);
-                }
-                state.phase = crate::RuntimeActorMaterializationClaimPhase::Aborting;
-            }
+            let Some(plan) = state.plan_cleanup(claim_id) else {
+                return Ok(false);
+            };
             if entry.composition_materialization_claim_id == Some(claim_id) {
                 entry.composition_signal_dispatcher = None;
                 entry.composition_materialization_claim_id = None;
             }
             (
-                state.rollback_registration_available,
+                match plan {
+                    crate::actor_materialization::CleanupPlan::RollbackRegistration => {
+                        Some(self.registration_for_entry(session_id, entry))
+                    }
+                    crate::actor_materialization::CleanupPlan::ReleaseHandles => None,
+                },
                 (entry.provisional_materialization_claim_id == Some(claim_id))
                     .then_some(entry.post_stop_cleanup_attachment_id)
                     .flatten(),
             )
         };
 
-        if rollback_registration {
+        if let Some(registration) = rollback_registration {
             // Lock ordering is live/lifecycle -> mutation everywhere. The
             // claim inspection above needed the mutation fence first, so drop
             // it, acquire the raw live lease, then re-acquire the mutation
@@ -4713,19 +5036,17 @@ impl MeerkatMachine {
                 let still_owns_rollback = {
                     let sessions = self.sessions.read().await;
                     sessions.get(session_id).is_some_and(|entry| {
-                        !expected_epoch.is_some_and(|epoch| &entry.epoch_id != epoch)
+                        registration.matches_entry(entry)
+                            && !expected_epoch.is_some_and(|epoch| &entry.epoch_id != epoch)
                             && !expected_claim_state.is_some_and(|state| {
                                 !Arc::ptr_eq(&entry.materialization_claim_state, state)
                             })
                             && {
-                                let state = entry
+                                entry
                                     .materialization_claim_state
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                state.current == Some(claim_id)
-                                    && state.phase
-                                        == crate::RuntimeActorMaterializationClaimPhase::Aborting
-                                    && state.rollback_registration_available
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .rollback_pending(claim_id)
                             }
                     })
                 };
@@ -4766,8 +5087,8 @@ impl MeerkatMachine {
             // boundary-held rollback on this path.
             self.join_or_start_unregister_teardown_with_queued_inputs(
                 session_id,
-                expected_epoch,
-                UnregisterTeardownCaller::Explicit,
+                Some(registration.epoch_id()),
+                UnregisterTeardownCaller::ObservedRegistration(&registration),
                 UnregisterTeardownAdmission::AnyCurrentRegistration,
                 None,
                 UnregisterTeardownWait::UntilTerminal,
@@ -4803,7 +5124,7 @@ impl MeerkatMachine {
             };
             gate_guard
         };
-        let changed = {
+        {
             let mut sessions = self.sessions.write().await;
             let Some(entry) = sessions.get_mut(session_id) else {
                 return Ok(false);
@@ -4817,30 +5138,22 @@ impl MeerkatMachine {
             {
                 return Ok(false);
             }
-            let changed = {
+            {
                 let mut state = entry
                     .materialization_claim_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !state.exact_claim_is(
-                    claim_id,
-                    &[crate::RuntimeActorMaterializationClaimPhase::Aborting],
-                ) {
+                if !state.cleanup_finished(claim_id) {
                     return Ok(false);
                 }
-                state.current = None;
-                state.phase = crate::RuntimeActorMaterializationClaimPhase::Vacant;
-                Arc::clone(&state.changed)
-            };
+            }
             entry.provisional_interrupt_handle = None;
             entry.provisional_materialization_claim_id = None;
             entry.post_stop_cleanup_handle = None;
             entry.post_stop_cleanup_attachment_id = None;
             entry.post_stop_cleanup_complete = false;
             entry.post_stop_cleanup_gate = Arc::new(Mutex::new(()));
-            changed
-        };
-        changed.notify_waiters();
+        }
         Ok(false)
     }
 
@@ -4857,11 +5170,46 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
         expected_epoch: &meerkat_core::RuntimeEpochId,
-        materialization_claim_id: uuid::Uuid,
+        materialization_claim_id: crate::ActorClaimId,
         expected_claim_state: &Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
         _mutation_guard: &crate::tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<(), RuntimeDriverError> {
-        let (driver, dsl_authority, quiescence, pending_lifecycle_persist) = {
+        use crate::actor_materialization::MissingLiveStep;
+
+        // Lock order matches actor build and publication. A successful check
+        // is usable only under the current session and claim locks.
+        let check = |authority: &dsl::MeerkatMachineAuthority,
+                     gate: &crate::handles::HandleTeardownGate| {
+            let not_ready = || RuntimeDriverError::NotReady {
+                state: dsl_authority::runtime_phase_from_authority(authority),
+            };
+            let read = crate::read_materialization_registration(
+                session_id,
+                expected_epoch,
+                gate,
+                authority,
+            )
+            .map_err(|_| not_ready())?;
+            let mut claim = expected_claim_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let session = authority.state();
+            match claim.check_missing_live(
+                materialization_claim_id,
+                read,
+                session.current_run_id.is_some(),
+                session.runtime_stop_deferred,
+            ) {
+                Some(MissingLiveStep::Normalize) => Ok(claim),
+                Some(MissingLiveStep::NotReady) => Err(not_ready()),
+                None => Err(RuntimeDriverError::StaleAuthority {
+                    reason: format!(
+                        "missing-live materialization for session {session_id} no longer owns its exact prepared claim"
+                    ),
+                }),
+            }
+        };
+        let (driver, dsl_authority, quiescence, pending_lifecycle_persist, teardown_gate) = {
             let mut sessions = self.sessions.write().await;
             let entry = sessions
                 .get_mut(session_id)
@@ -4877,22 +5225,6 @@ impl MeerkatMachine {
                     ),
                 });
             }
-            {
-                let claim = entry
-                    .materialization_claim_state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !claim.exact_claim_is(
-                    materialization_claim_id,
-                    &[crate::RuntimeActorMaterializationClaimPhase::Prepared],
-                ) {
-                    return Err(RuntimeDriverError::StaleAuthority {
-                        reason: format!(
-                            "missing-live materialization for session {session_id} no longer owns its exact prepared claim"
-                        ),
-                    });
-                }
-            }
             if let Some(error) = entry.dsl_mutation_blocked_by_unregister(session_id) {
                 return Err(error);
             }
@@ -4901,24 +5233,7 @@ impl MeerkatMachine {
                     .dsl_authority
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let state = authority.state();
-                let expected_session_id = dsl::SessionId::from_domain(session_id);
-                if state.session_id.as_ref() != Some(&expected_session_id)
-                    || !matches!(
-                        state.lifecycle_phase,
-                        dsl::MeerkatPhase::Idle | dsl::MeerkatPhase::Attached
-                    )
-                    || !matches!(
-                        state.registration_phase,
-                        dsl::RegistrationPhase::Queuing | dsl::RegistrationPhase::Active
-                    )
-                    || state.current_run_id.is_some()
-                    || state.runtime_stop_deferred
-                {
-                    return Err(RuntimeDriverError::NotReady {
-                        state: dsl_authority::runtime_phase_from_authority(&authority),
-                    });
-                }
+                drop(check(&authority, &entry.handle_teardown_gate)?);
             }
             if entry.runtime_stop_cleanup_coordinator.is_some() {
                 // A completed exact stop receipt has no live owner and may be
@@ -4947,6 +5262,7 @@ impl MeerkatMachine {
                 Arc::clone(&entry.dsl_authority),
                 entry.quiescence.clone(),
                 Arc::clone(&entry.pending_revival_lifecycle_persist),
+                Arc::clone(&entry.handle_teardown_gate),
             )
         };
 
@@ -4961,25 +5277,10 @@ impl MeerkatMachine {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let previous_snapshot = authority.snapshot();
         let normalize_result = (|| -> Result<(), RuntimeDriverError> {
-            let state = authority.state();
+            // The first observation cannot cross the driver wait. Hold this
+            // claim through both synchronous session transitions.
+            let _claim = check(&authority, &teardown_gate)?;
             let expected_session_id = dsl::SessionId::from_domain(session_id);
-            let admissible_shape = state.session_id.as_ref() == Some(&expected_session_id)
-                && matches!(
-                    state.lifecycle_phase,
-                    dsl::MeerkatPhase::Idle | dsl::MeerkatPhase::Attached
-                )
-                && matches!(
-                    state.registration_phase,
-                    dsl::RegistrationPhase::Queuing | dsl::RegistrationPhase::Active
-                )
-                && state.current_run_id.is_none()
-                && !state.runtime_stop_deferred;
-            if !admissible_shape {
-                return Err(RuntimeDriverError::NotReady {
-                    state: dsl_authority::runtime_phase_from_authority(&authority),
-                });
-            }
-
             let exited = Self::stage_runtime_owner_dsl_transition_on_locked_authority(
                 &mut authority,
                 &quiescence,
@@ -5096,7 +5397,7 @@ impl MeerkatMachine {
             Blocked(RuntimeDriverError),
             Rejected(String),
             JoinUnregister {
-                epoch_id: meerkat_core::RuntimeEpochId,
+                registration: RuntimeSessionRegistrationWitness,
             },
             /// This exact registration lost durable authority and its runtime
             /// loop has already handed its executor back, so registration can
@@ -5180,7 +5481,26 @@ impl MeerkatMachine {
                         || entry.unregister_coordinator.is_some()
                         || entry.pending_unregister_finalization.is_some()
                         || entry.handle_teardown_gate.is_closed();
-                    if unregister_settlement_required {
+                    // An unregister owns the registration while its
+                    // coordinator runs or its finalization is pending. A
+                    // draining phase or a closed handle teardown gate alone
+                    // names no owner: a reload that failed has closed the
+                    // gate, and an unregister that was refused can leave the
+                    // phase draining in memory. A degraded registration in
+                    // that state is not sent to an unregister, which would be
+                    // started here, refused, and asked for again by every
+                    // later call. It takes the degraded arm below, as it did
+                    // before the failed attempt. The reload that arm mints
+                    // refuses on the same two owners (and on a stop cleanup
+                    // still running), so registration joins an unregister
+                    // exactly where the reload would not take the entry. The
+                    // store still decides, since a reload that reads a
+                    // draining registration from it refuses.
+                    let unregister_owns_the_registration = entry.unregister_coordinator.is_some()
+                        || entry.pending_unregister_finalization.is_some();
+                    let degraded_without_an_unregister_owner = !unregister_owns_the_registration
+                        && entry.require_durability_ready().is_err();
+                    if unregister_settlement_required && !degraded_without_an_unregister_owner {
                         if expected_materialization_claim.is_some() {
                             break ExistingExecutorClaim::Blocked(
                                 RuntimeDriverError::StaleAuthority {
@@ -5191,7 +5511,7 @@ impl MeerkatMachine {
                             );
                         }
                         break ExistingExecutorClaim::JoinUnregister {
-                            epoch_id: entry.epoch_id.clone(),
+                            registration: self.registration_for_entry(&session_id, entry),
                         };
                     }
                     if let Err(required) = entry.require_durability_ready() {
@@ -5280,34 +5600,28 @@ impl MeerkatMachine {
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         match expected_materialization_claim.as_ref() {
-                        Some(expected)
-                            if entry.epoch_id == expected.epoch_id
-                                && Arc::ptr_eq(
-                                    &entry.materialization_claim_state,
-                                    &expected.claim_state,
-                                )
-                                && state.exact_claim_is(
-                                    expected.claim_id,
-                                    &[crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit],
-                                ) => None,
-                        Some(_) => Some(RuntimeDriverError::StaleAuthority {
-                            reason: format!(
-                                "session {session_id} no longer owns the exact actor-materialization claim required for executor attachment"
-                            ),
-                        }),
-                        None
-                            if state.current.is_none()
-                                && matches!(
-                                    state.phase,
-                                    crate::RuntimeActorMaterializationClaimPhase::Vacant
-                                        | crate::RuntimeActorMaterializationClaimPhase::RetainedActor
-                                ) => None,
-                        None => Some(RuntimeDriverError::ValidationFailed {
-                            reason: format!(
-                                "session {session_id} has an outstanding actor-materialization claim; attach through PreparedSessionMaterialization"
-                            ),
-                        }),
-                    }
+                            Some(expected)
+                                if entry.epoch_id == expected.epoch_id
+                                    && Arc::ptr_eq(
+                                        &entry.materialization_claim_state,
+                                        &expected.claim_state,
+                                    )
+                                    && state.can_attach(Some(expected.claim_id)) =>
+                            {
+                                None
+                            }
+                            Some(_) => Some(RuntimeDriverError::StaleAuthority {
+                                reason: format!(
+                                    "session {session_id} no longer owns the exact actor-materialization claim required for executor attachment"
+                                ),
+                            }),
+                            None if state.can_attach(None) => None,
+                            None => Some(RuntimeDriverError::ValidationFailed {
+                                reason: format!(
+                                    "session {session_id} has an outstanding actor-materialization claim; attach through PreparedSessionMaterialization"
+                                ),
+                            }),
+                        }
                     };
                     if let Some(error) = materialization_rejection {
                         break ExistingExecutorClaim::Blocked(error);
@@ -5401,11 +5715,27 @@ impl MeerkatMachine {
                 // without this runtime owner's hosting claim.
                 let hosting_claim = self.grant_registration_hosting(&session_id)?;
                 let runtime_id = Self::logical_runtime_id(&session_id);
+                // The registration is built from the store: the handle it
+                // writes through is asked for first.
+                let registration_store = match self
+                    .open_registration_store(&session_id, &runtime_id)
+                    .await
+                {
+                    Ok(registration_store) => registration_store,
+                    Err(err) => {
+                        tracing::error!(
+                            %session_id,
+                            error = %err,
+                            "failed to open the store's writer generation during executor registration"
+                        );
+                        return Err(err);
+                    }
+                };
                 // Recover ops state OUTSIDE the sessions lock, and BEFORE the
                 // authority: the entry's runtime epoch is a registration fact,
                 // so registration must already know it.
                 let (recovered_ops, recovered_epoch, recovered_cursors) = match self
-                    .ops_state_for_registration(&session_id, &runtime_id)
+                    .ops_state_for_registration(&session_id, &runtime_id, &registration_store)
                     .await
                 {
                     Ok(recovered) => recovered,
@@ -5424,6 +5754,7 @@ impl MeerkatMachine {
                         &session_id,
                         &recovered_epoch,
                         None,
+                        &registration_store,
                     )
                     .await
                 {
@@ -5467,6 +5798,7 @@ impl MeerkatMachine {
                     quiescence.clone(),
                     initial_runtime_state,
                     durability_health.clone(),
+                    &registration_store,
                 )?;
                 recovered_entry.set_consent_hosting(hosting_claim.clone());
                 // As in the prepared registration: a run the durable session
@@ -5556,11 +5888,12 @@ impl MeerkatMachine {
                         run_start_window,
                         driver: driver.clone(),
                         ops_lifecycle: recovered_ops.clone(),
+                        registration_store,
                         ops_lifecycle_persistence_worker: None,
                         epoch_id: recovered_epoch,
                         handle_teardown_gate: crate::handles::HandleTeardownGate::open(),
                         materialization_claim_state: Arc::new(std::sync::Mutex::new(
-                            crate::RuntimeActorMaterializationClaimState::new(false),
+                            crate::RuntimeActorMaterializationClaimState::new(),
                         )),
                         cursor_state: recovered_cursors,
                         post_commit_hooks: Arc::new(meerkat_core::PostCommitHookDispatcher::new(
@@ -5617,7 +5950,7 @@ impl MeerkatMachine {
                     || entry.handle_teardown_gate.is_closed();
                 if cold_recovered_unregister_settlement_required {
                     break ExistingExecutorClaim::JoinUnregister {
-                        epoch_id: entry.epoch_id.clone(),
+                        registration: self.registration_for_entry(&session_id, entry),
                     };
                 }
                 match entry.stage_generated_executor_registration_claim(&session_id) {
@@ -5707,11 +6040,11 @@ impl MeerkatMachine {
                     );
                     continue 'settle_unregister;
                 }
-                ExistingExecutorClaim::JoinUnregister { epoch_id } => {
+                ExistingExecutorClaim::JoinUnregister { registration } => {
                     self.join_or_start_unregister_teardown_with_admission(
                         &session_id,
-                        Some(&epoch_id),
-                        UnregisterTeardownCaller::Explicit,
+                        Some(registration.epoch_id()),
+                        UnregisterTeardownCaller::ObservedRegistration(&registration),
                         UnregisterTeardownAdmission::AnyCurrentRegistration,
                         None,
                         UnregisterTeardownWait::UntilTerminal,
@@ -5856,11 +6189,11 @@ impl MeerkatMachine {
             // Wire persistence before startup recovery. Lifecycle revival is
             // deliberately persisted only by the later exact commit: a failed
             // pre-publish attempt must not leave durable Attached truth behind.
-            if let Some(ref store) = self.store {
+            if self.store.is_some() {
                 let (persist_tx, persist_rx) = crate::tokio::sync::mpsc::unbounded_channel::<
                     crate::ops_lifecycle::OpsLifecyclePersistenceRequest,
                 >();
-                let (entry_epoch_id, entry_cursor, runtime_id) = {
+                let (entry_epoch_id, entry_cursor, runtime_id, registration_store) = {
                     let sessions = self.sessions.read().await;
                     let entry = sessions.get(&session_id).ok_or_else(|| {
                         RuntimeDriverError::Internal(format!(
@@ -5871,10 +6204,18 @@ impl MeerkatMachine {
                         entry.epoch_id.clone(),
                         Arc::clone(&entry.cursor_state),
                         entry.runtime_id.clone(),
+                        entry.registration_store.handle().cloned(),
                     )
                 };
+                // The worker is started on the handle the registration was
+                // built on.
+                let registration_store = registration_store.ok_or_else(|| {
+                    RuntimeDriverError::Internal(format!(
+                        "session {session_id} has no store handle for its ops persistence worker"
+                    ))
+                })?;
                 let persistence_worker = spawn_ops_lifecycle_persistence_worker(
-                    Arc::clone(store),
+                    registration_store,
                     runtime_id,
                     persist_rx,
                     Ok(self.execution_custody.clone()),
@@ -6325,7 +6666,7 @@ impl MeerkatMachine {
     /// not sufficient: callers receive a witness only after the surface has
     /// committed the exact attachment transaction.
     pub async fn current_executor_attachment_witness(
-        self: &Arc<Self>,
+        &self,
         session_id: &SessionId,
     ) -> Option<RuntimeExecutorAttachmentWitness> {
         let sessions = self.sessions.read().await;
@@ -6483,12 +6824,20 @@ impl MeerkatMachine {
     ) -> Option<RuntimeSessionRegistrationWitness> {
         let sessions = self.sessions.read().await;
         let entry = sessions.get(session_id)?;
-        Some(RuntimeSessionRegistrationWitness::new(
+        Some(self.registration_for_entry(session_id, entry))
+    }
+
+    pub(super) fn registration_for_entry(
+        &self,
+        session_id: &SessionId,
+        entry: &RuntimeSessionEntry,
+    ) -> RuntimeSessionRegistrationWitness {
+        RuntimeSessionRegistrationWitness::new(
             Arc::downgrade(&self.shared),
             session_id.clone(),
             entry.epoch_id.clone(),
             entry.mutation_gate.downgrade(),
-        ))
+        )
     }
 
     /// Every current registration of this machine, each as its exact
@@ -6585,12 +6934,10 @@ impl MeerkatMachine {
                     .materialization_claim_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.current.is_none()
-                    && state.phase == crate::RuntimeActorMaterializationClaimPhase::Vacant
-                {
+                if state.is_vacant() {
                     return;
                 }
-                Arc::clone(&state.changed)
+                Arc::clone(state.changed())
             };
             let notified = changed.notified();
             let mut notified = std::pin::pin!(notified);
@@ -6604,9 +6951,7 @@ impl MeerkatMachine {
                         .materialization_claim_state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    !Arc::ptr_eq(&state.changed, &changed)
-                        || (state.current.is_none()
-                            && state.phase == crate::RuntimeActorMaterializationClaimPhase::Vacant)
+                    !Arc::ptr_eq(state.changed(), &changed) || state.is_vacant()
                 })
             };
             if released {
@@ -6646,17 +6991,17 @@ impl MeerkatMachine {
                 .materialization_claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match (state.current, state.phase) {
-                (None, crate::RuntimeActorMaterializationClaimPhase::Vacant) => Observed::Released,
-                (None, crate::RuntimeActorMaterializationClaimPhase::RetainedActor) => {
-                    Observed::RetainedUnattached(RuntimeSessionRegistrationWitness::new(
-                        Arc::downgrade(&self.shared),
-                        session_id.clone(),
-                        entry.epoch_id.clone(),
-                        entry.mutation_gate.downgrade(),
-                    ))
-                }
-                _ => Observed::InFlight(Arc::clone(&state.changed)),
+            if state.is_vacant() {
+                Observed::Released
+            } else if state.is_retained() {
+                Observed::RetainedUnattached(RuntimeSessionRegistrationWitness::new(
+                    Arc::downgrade(&self.shared),
+                    session_id.clone(),
+                    entry.epoch_id.clone(),
+                    entry.mutation_gate.downgrade(),
+                ))
+            } else {
+                Observed::InFlight(Arc::clone(state.changed()))
             }
         };
         loop {
@@ -6702,8 +7047,7 @@ impl MeerkatMachine {
                 .materialization_claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.current.is_none()
-                && state.phase == crate::RuntimeActorMaterializationClaimPhase::Vacant
+            state.is_vacant()
         };
         let registration_has_no_teardown_owner = {
             let authority = entry
@@ -6859,8 +7203,18 @@ impl MeerkatMachine {
     ///
     /// This is recovery disposal, not lifecycle retirement: it persists no
     /// stop, retirement, input abandonment or live lifecycle write, and the
-    /// durable RuntimeStore remains the sole source for the next cold
-    /// registration. A runtime loop that is still attached is detached
+    /// durable RuntimeStore remains the source for the next cold
+    /// registration. One thing crosses from the discarded registration, and
+    /// only when its owner asks for it: the operation a reload is asked to
+    /// keep
+    /// ([`Self::recover_or_discard_reload_required_registration_with_operation_if_current`]).
+    /// While the discarded registration's store handle still writes, its
+    /// sealed operations snapshot is stored through that handle and the next
+    /// registration finds the operation in the store. Once the store refuses
+    /// that handle (the runtime's writer generation advanced, or its scope is
+    /// still refused), nothing of the discarded registration is stored: the
+    /// kept operation's record is handed to the next registration in the
+    /// process. A runtime loop that is still attached is detached
     /// through the session's degraded gate settlement, as a ready-gated
     /// caller that meets the degraded session detaches it: once the mutation
     /// gate is free, the settlement drops the attachment and hard-cancels the
@@ -6878,9 +7232,20 @@ impl MeerkatMachine {
         .await
     }
 
-    /// Reload one exact typed durable operation into the cold successor.
-    /// The opaque registration witness still fences every process-local owner;
-    /// the operation identity only selects durable authority to retain.
+    /// Reload the registration and keep one exact typed operation in the
+    /// cold successor. The opaque registration witness still fences every
+    /// process-local owner; the operation identity only selects the one
+    /// record to keep. The successor finds it in the store, where the
+    /// discarded registration's sealed snapshot is written while that
+    /// registration's store handle still writes, or is handed it in the
+    /// process once the store refuses that handle (see
+    /// [`Self::recover_or_discard_reload_required_registration_if_current`]).
+    ///
+    /// The operation must still be live and match the requested ID, owner
+    /// session, kind and source. The stored row must have the same epoch.
+    /// A mismatch in owner, kind, source or epoch, or an operation that
+    /// ended, returns [`RuntimeDriverError::ReloadOperationNotKept`]. The
+    /// refusal names the operation. No successor is published.
     pub async fn recover_or_discard_reload_required_registration_with_operation_if_current(
         &self,
         witness: &RuntimeSessionRegistrationWitness,
@@ -7028,8 +7393,21 @@ impl MeerkatMachine {
                         ),
                     });
                 }
+                // An executor stop keeps its cleanup coordinator on the entry
+                // after it has ended, as the record of its result. That
+                // result is published only once the stop's worker has ended,
+                // so a coordinator with a published result is no teardown in
+                // flight: what the stop left (after a failure, the executor
+                // handoff it put back) is what this discard claims. A stop
+                // whose record the store failed is what made the registration
+                // require this reload; refusing the reload for it would leave
+                // the session unusable in this process.
+                let stop_cleanup_in_flight = entry
+                    .runtime_stop_cleanup_coordinator
+                    .as_ref()
+                    .is_some_and(|coordinator| coordinator.result_rx.borrow().is_none());
                 if entry.unregister_coordinator.is_some()
-                    || entry.runtime_stop_cleanup_coordinator.is_some()
+                    || stop_cleanup_in_flight
                     || entry.pending_unregister_finalization.is_some()
                 {
                     return Err(RuntimeDriverError::RecoveryRepairBlocked {
@@ -7243,10 +7621,7 @@ impl MeerkatMachine {
                 .materialization_claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            claim.current = None;
-            claim.phase = crate::RuntimeActorMaterializationClaimPhase::Vacant;
-            claim.rollback_registration_available = false;
-            Arc::clone(&claim.changed).notify_waiters();
+            claim.discard();
         }
         drop(mutation_guard);
 
@@ -7272,6 +7647,7 @@ impl MeerkatMachine {
             persistence_worker,
             post_stop_cleanup_attachment_id,
             sealed_ops_snapshot,
+            replaced_registration_store,
         ) = {
             let mut sessions = self.sessions.write().await;
             let Some(entry) = sessions.get_mut(witness.session_id()) else {
@@ -7308,9 +7684,11 @@ impl MeerkatMachine {
             // Non-terminal operations persist only on terminal transitions,
             // so the exact operation named by a retention request may exist
             // solely in the sealed process registry. Capture its final state
-            // now; it is written to the durable store below (after the
-            // persistence worker drains) so the typed preservation check in
-            // the cold successor reads real durable authority.
+            // now. Below, after the persistence worker drains, it is written
+            // to the durable store while this registration's handle still
+            // writes, so that the typed preservation check in the cold
+            // successor reads it there; once the store refuses that handle,
+            // it is handed to the successor's build instead.
             let sealed_ops_snapshot = match operation_preservation.as_ref() {
                 Some(_) => Some(
                     entry
@@ -7336,6 +7714,7 @@ impl MeerkatMachine {
                 entry.ops_lifecycle_persistence_worker.take(),
                 entry.post_stop_cleanup_attachment_id,
                 sealed_ops_snapshot,
+                entry.registration_store.clone(),
             )
         };
         drop(mutation_guard);
@@ -7394,29 +7773,52 @@ impl MeerkatMachine {
         if let Some(persistence_worker) = persistence_worker {
             join_ops_lifecycle_persistence_worker(persistence_worker).await?;
         }
-        if let Some(sealed_ops_snapshot) = sealed_ops_snapshot.as_ref() {
-            // Written after the drained worker so this exact sealed snapshot
-            // is the durable state the retention-validating successor loads.
-            // A failed write fails the discard closed; retry re-seals and
-            // re-captures the same registry.
-            let store = self.store.as_ref().ok_or_else(|| {
-                RuntimeDriverError::Internal(
-                    "ReloadRequired operation preservation requires a durable store".to_string(),
-                )
-            })?;
-            store
-                .persist_ops_lifecycle(
-                    &Self::logical_runtime_id(witness.session_id()),
-                    sealed_ops_snapshot,
-                )
-                .await
-                .map_err(|error| {
-                    RuntimeDriverError::Internal(format!(
-                        "failed to persist sealed ops-lifecycle snapshot for session {}: {error}",
-                        witness.session_id()
-                    ))
+        // The sealed snapshot carries the operation the reload is asked to
+        // keep to the registration it builds. It is the replaced
+        // registration's memory, so it is written only through the handle
+        // that registration was built on, and only while that handle still
+        // writes: after the drained worker, so that this exact snapshot is
+        // the durable state the retention-validating successor loads. A
+        // failed write fails the discard closed; retry re-seals and
+        // re-captures the same registry. A write the store comes to refuse
+        // between the asking and the write fails this reload the same way,
+        // and the next one hands the snapshot over.
+        //
+        // Once the store refuses that handle (the runtime's writer
+        // generation advanced when its scope was recovered, or the scope is
+        // still refused), nothing of the replaced registration is written,
+        // through that handle or any other: what the store holds is what a
+        // recovery took, or will take, from the store, and a snapshot read
+        // before that recovery must not replace it. The snapshot is handed
+        // to the successor's build instead, which takes the kept operation's
+        // record from it, and nothing else, onto what it recovers from the
+        // store through its own handle.
+        let handed_ops_snapshot = match sealed_ops_snapshot {
+            Some(sealed_ops_snapshot) => {
+                let store = replaced_registration_store.handle().ok_or_else(|| {
+                    RuntimeDriverError::Internal(
+                        "ReloadRequired operation preservation requires a durable store"
+                            .to_string(),
+                    )
                 })?;
-        }
+                let runtime_id = Self::logical_runtime_id(witness.session_id());
+                if store.refuses_runtime_until_reopen(&runtime_id) {
+                    Some(sealed_ops_snapshot)
+                } else {
+                    store
+                        .persist_ops_lifecycle(&runtime_id, &sealed_ops_snapshot)
+                        .await
+                        .map_err(|error| {
+                            RuntimeDriverError::Internal(format!(
+                                "failed to persist sealed ops-lifecycle snapshot for session {}: {error}",
+                                witness.session_id()
+                            ))
+                        })?;
+                    None
+                }
+            }
+            None => None,
+        };
 
         // From this point every non-clone process owner is settled. The exact
         // teardown slot and surface cleanup handle remain entry-owned, so a
@@ -7498,7 +7900,10 @@ impl MeerkatMachine {
             .prepare_archive_session_registration(
                 witness.session_id().clone(),
                 false,
-                operation_preservation,
+                operation_preservation.map(|request| ReloadOperationPreservation {
+                    request,
+                    handed: handed_ops_snapshot,
+                }),
             )
             .await?;
         let super::PreparedArchiveSessionRegistration {
@@ -7606,17 +8011,39 @@ impl MeerkatMachine {
                 recovered_entry.composition_signal_dispatcher = Some(Arc::clone(dispatcher));
                 recovered_entry.composition_materialization_claim_id = None;
             }
+            // A holder can read the sealed registry without taking the session
+            // map lock. Keep these records private until the replacement is in
+            // the map. A failed worker start drops them before releasing readers.
+            let prior_registry = Arc::clone(&entry.ops_lifecycle);
+            let pending_records = prior_registry
+                .prepare_operations_left_at_owner_reload(&recovered_entry.ops_lifecycle)
+                .map_err(|error| {
+                    RuntimeDriverError::Internal(format!(
+                        "failed to record the operations left at the reload of session {}: {error}",
+                        witness.session_id()
+                    ))
+                })?;
             // The prepared candidate owns only the unstarted receiver until
             // every T/L/M witness has been revalidated. Starting the worker
             // earlier lets a stale-return or cancelled waiter detach its
             // JoinHandle. Spawn at the exact publication point so every
-            // started worker is owned by the inserted registration.
+            // started worker is owned by the inserted registration. It is
+            // started on the handle the successor was built on.
+            #[cfg(test)]
+            if self
+                .test_fail_next_reload_worker_start
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(RuntimeDriverError::Internal(
+                    "injected reload persistence worker start failure".into(),
+                ));
+            }
             recovered_entry.ops_lifecycle_persistence_worker = match (
-                self.store.as_ref(),
+                recovered_entry.registration_store.handle().cloned(),
                 recovered_ops_lifecycle_persistence_receiver,
             ) {
                 (Some(store), Some(receiver)) => Some(spawn_ops_lifecycle_persistence_worker(
-                    Arc::clone(store),
+                    store,
                     recovered_runtime_id.clone(),
                     receiver,
                     Ok(self.execution_custody.clone()),
@@ -7638,10 +8065,9 @@ impl MeerkatMachine {
             // The successor's first use, read where it is published: no one
             // can have adopted it yet.
             let successor_use = recovered_entry.registration_use();
-            (
-                sessions.insert(recovered_session_id, recovered_entry),
-                (successor, successor_use),
-            )
+            let replaced = sessions.insert(recovered_session_id, recovered_entry);
+            pending_records.commit();
+            (replaced, (successor, successor_use))
         };
         // The degraded registration is replaced: its agent binding ends here,
         // while the replacement's mutation interval is still held.
@@ -8404,7 +8830,7 @@ impl MeerkatMachine {
             drop(mutation_guard);
             return Ok(false);
         }
-        let registration_phase = {
+        let (registration_phase, registration) = {
             let sessions = self.sessions.read().await;
             let Some(entry) = sessions.get(witness.session_id()) else {
                 drop(mutation_guard);
@@ -8428,7 +8854,10 @@ impl MeerkatMachine {
                 drop(mutation_guard);
                 return Ok(false);
             }
-            registration_phase
+            (
+                registration_phase,
+                self.registration_for_entry(witness.session_id(), entry),
+            )
         };
 
         if registration_phase != dsl::RegistrationPhase::Draining {
@@ -8449,7 +8878,7 @@ impl MeerkatMachine {
         self.join_or_start_unregister_teardown_with_queued_inputs(
             witness.session_id(),
             Some(witness.epoch_id()),
-            UnregisterTeardownCaller::Explicit,
+            UnregisterTeardownCaller::ObservedRegistration(&registration),
             UnregisterTeardownAdmission::AnyCurrentRegistration,
             None,
             UnregisterTeardownWait::UntilTerminal,
@@ -8643,6 +9072,23 @@ impl MeerkatMachine {
         &self,
         registration: &RuntimeSessionRegistrationWitness,
     ) -> Result<RuntimeSessionQuiescentClose, RuntimeDriverError> {
+        self.close_quiescent_registration(registration, false).await
+    }
+
+    /// An edit must preserve work even after the run that started it.
+    /// Bind the operation fence to this exact registration's close.
+    pub async fn unregister_session_registration_for_build_update(
+        &self,
+        registration: &RuntimeSessionRegistrationWitness,
+    ) -> Result<RuntimeSessionQuiescentClose, RuntimeDriverError> {
+        self.close_quiescent_registration(registration, true).await
+    }
+
+    async fn close_quiescent_registration(
+        &self,
+        registration: &RuntimeSessionRegistrationWitness,
+        build_update: bool,
+    ) -> Result<RuntimeSessionQuiescentClose, RuntimeDriverError> {
         if !registration.belongs_to(self) {
             return Ok(RuntimeSessionQuiescentClose::NotCurrent);
         }
@@ -8706,9 +9152,9 @@ impl MeerkatMachine {
                 "generated registration state unavailable for quiescent close of session {session_id}: {error}"
             ))
         })?;
-        if finalization_pending
-            || state.registration_phase == crate::meerkat_machine::dsl::RegistrationPhase::Draining
-        {
+        let draining = finalization_pending
+            || state.registration_phase == crate::meerkat_machine::dsl::RegistrationPhase::Draining;
+        if draining {
             // A drain window or finalization that lost its owner, for
             // example a prefix whose persistence failed. Ingress is already
             // closed, so the canonical teardown admits nothing new; it still
@@ -8718,13 +9164,41 @@ impl MeerkatMachine {
             {
                 return Ok(RuntimeSessionQuiescentClose::Busy);
             }
+        } else if self
+            .registration_holds_active_work(session_id, &driver)
+            .await?
+        {
+            return Ok(RuntimeSessionQuiescentClose::Busy);
+        }
+        let operations = if build_update {
+            let Some(registry) = self
+                .ops_lifecycle_registry_if_current_registration(registration)
+                .await
+            else {
+                return Ok(RuntimeSessionQuiescentClose::NotCurrent);
+            };
+            let Some(fence) = registry
+                .fence_member_operations(session_id)
+                .map_err(|error| RuntimeDriverError::Internal(error.to_string()))?
+            else {
+                return Ok(RuntimeSessionQuiescentClose::Busy);
+            };
+            Some(fence)
+        } else {
+            None
+        };
+        if draining {
+            let caller = match &operations {
+                Some(fence) => UnregisterTeardownCaller::BuildEdit(registration, fence),
+                None => UnregisterTeardownCaller::Explicit,
+            };
             drop(mutation_guard);
             drop(registration_transaction_guard);
             let closed = self
                 .join_or_start_unregister_teardown_with_admission(
                     session_id,
                     Some(registration.epoch_id()),
-                    UnregisterTeardownCaller::Explicit,
+                    caller,
                     UnregisterTeardownAdmission::AnyCurrentRegistration,
                     Some(registration),
                     UnregisterTeardownWait::UntilTerminal,
@@ -8736,12 +9210,6 @@ impl MeerkatMachine {
             } else {
                 RuntimeSessionQuiescentClose::NotCurrent
             });
-        }
-        if self
-            .registration_holds_active_work(session_id, &driver)
-            .await?
-        {
-            return Ok(RuntimeSessionQuiescentClose::Busy);
         }
         // Quiescent under T and M. Install the canonical coordinator and hand
         // it M in one synchronous step: the owned worker, not this caller,
@@ -8812,6 +9280,7 @@ impl MeerkatMachine {
             result_tx,
             teardown_slot,
             OwnedUnregisterStart::QuiescentPrefix(QuiescentClosePrefix {
+                operations,
                 mutation_guard,
                 driver,
             }),
@@ -9232,6 +9701,7 @@ impl MeerkatMachine {
                 .join_or_start_unregister_teardown_for_watcher(
                     session_id,
                     &observed_epoch,
+                    &observed_teardown_slot,
                     self.unregister_caller_wait_deadline(),
                 )
                 .await;
@@ -9241,6 +9711,7 @@ impl MeerkatMachine {
                 .join_or_start_unregister_teardown_for_watcher(
                     session_id,
                     &observed_epoch,
+                    &observed_teardown_slot,
                     self.unregister_caller_wait_deadline(),
                 )
                 .await;
@@ -9393,6 +9864,7 @@ impl MeerkatMachine {
         self.join_or_start_unregister_teardown_for_watcher(
             session_id,
             observed_epoch,
+            observed_teardown_slot,
             unregister_caller_wait_deadline(),
         )
         .await
@@ -9418,7 +9890,7 @@ impl MeerkatMachine {
         self.join_or_start_unregister_teardown_with_admission(
             session_id,
             Some(observed_epoch),
-            UnregisterTeardownCaller::RuntimeLoopWatcher,
+            UnregisterTeardownCaller::RuntimeLoopWatcher(observed_teardown_slot),
             UnregisterTeardownAdmission::AnyCurrentRegistration,
             None,
             Self::unregister_wait_for_stop_caller(wait),
@@ -9462,13 +9934,14 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
         observed_epoch: &meerkat_core::RuntimeEpochId,
+        observed_teardown_slot: &Arc<crate::runtime_loop::RuntimeLoopTeardownSlot>,
         deadline: meerkat_core::time_compat::Instant,
     ) -> Result<RuntimeLoopTeardownWait, RuntimeDriverError> {
         match self
             .join_or_start_unregister_teardown_with_admission(
                 session_id,
                 Some(observed_epoch),
-                UnregisterTeardownCaller::RuntimeLoopWatcher,
+                UnregisterTeardownCaller::RuntimeLoopWatcher(observed_teardown_slot),
                 UnregisterTeardownAdmission::AnyCurrentRegistration,
                 None,
                 UnregisterTeardownWait::ReturnCallerGrace(deadline),
@@ -10102,7 +10575,7 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
         expected_epoch: Option<&meerkat_core::RuntimeEpochId>,
-        caller: UnregisterTeardownCaller,
+        caller: UnregisterTeardownCaller<'_>,
     ) -> Result<(), RuntimeDriverError> {
         self.join_or_start_unregister_teardown_with_admission(
             session_id,
@@ -10123,7 +10596,10 @@ impl MeerkatMachine {
     /// attachment's post-stop callback recorded and completed, and
     /// durability-ready. A registration that was never attached, a Retired
     /// one, or one that needs a durability reload, is not.
-    fn is_stopped_attachment_residue(session_id: &SessionId, entry: &RuntimeSessionEntry) -> bool {
+    pub(super) fn is_stopped_attachment_residue(
+        session_id: &SessionId,
+        entry: &RuntimeSessionEntry,
+    ) -> bool {
         // An ordinary stop keeps the registration Queuing; Draining belongs
         // to an unregister that owns it. A retired runtime is not served
         // again, so only a Stopped one is residue to take over.
@@ -10176,9 +10652,7 @@ impl MeerkatMachine {
                 .materialization_claim_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            claim.current.is_none()
-                && claim.phase == crate::RuntimeActorMaterializationClaimPhase::Vacant
-                && !claim.rollback_registration_available
+            claim.is_releasable()
         };
         // An ordinary Stop retains its closed channel slot, cleaned teardown
         // handoff, and completed coordinator as one idempotent result cache.
@@ -10243,7 +10717,7 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
         expected_epoch: Option<&meerkat_core::RuntimeEpochId>,
-        caller: UnregisterTeardownCaller,
+        caller: UnregisterTeardownCaller<'_>,
         admission: UnregisterTeardownAdmission,
         expected_registration: Option<&RuntimeSessionRegistrationWitness>,
         wait: UnregisterTeardownWait,
@@ -10272,7 +10746,7 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
         expected_epoch: Option<&meerkat_core::RuntimeEpochId>,
-        caller: UnregisterTeardownCaller,
+        caller: UnregisterTeardownCaller<'_>,
         admission: UnregisterTeardownAdmission,
         expected_registration: Option<&RuntimeSessionRegistrationWitness>,
         wait: UnregisterTeardownWait,
@@ -10315,7 +10789,8 @@ impl MeerkatMachine {
                 let sessions = self.sessions.read().await;
                 admission.joins_without_transaction()
                     && sessions.get(session_id).is_some_and(|entry| {
-                        !expected_epoch.is_some_and(|expected| expected != &entry.epoch_id)
+                        caller.still_current(entry)
+                            && !expected_epoch.is_some_and(|expected| expected != &entry.epoch_id)
                             && expected_registration
                                 .is_none_or(|witness| witness.matches_entry(entry))
                             && entry.unregister_coordinator.is_some()
@@ -10331,6 +10806,18 @@ impl MeerkatMachine {
             // path that may install a coordinator holds T first, then the
             // witness's exact M, before taking that map lock.
             let exact_mutation_guard = if registration_transaction_guard.is_some() {
+                // Under the transaction a stale witness cannot become current.
+                // Do not wait on a retained obsolete gate or read its old
+                // durability failure before checking which gate is live.
+                if let Some(witness) = expected_registration {
+                    let sessions = self.sessions.read().await;
+                    if !sessions
+                        .get(session_id)
+                        .is_some_and(|entry| witness.matches_entry(entry))
+                    {
+                        return Ok(UnregisterTeardownWaitOutcome::Completed(false));
+                    }
+                }
                 match expected_registration
                     .and_then(RuntimeSessionRegistrationWitness::registration_gate)
                 {
@@ -10354,8 +10841,9 @@ impl MeerkatMachine {
                         CoordinatorDecision::EpochChanged
                     }
                     Some(entry)
-                        if expected_registration
-                            .is_some_and(|witness| !witness.matches_entry(entry)) =>
+                        if !caller.still_current(entry)
+                            || expected_registration
+                                .is_some_and(|witness| !witness.matches_entry(entry)) =>
                     {
                         CoordinatorDecision::RegistrationChanged
                     }
@@ -10411,7 +10899,7 @@ impl MeerkatMachine {
                                 "unregister teardown for session {session_id} attempted to join its own coordinator task (runtime-stop cleanup)"
                             )));
                         }
-                        if caller == UnregisterTeardownCaller::RuntimeLoopWatcher
+                        if matches!(caller, UnregisterTeardownCaller::RuntimeLoopWatcher(_))
                             && let Some(result) = entry
                                 .runtime_loop_teardown
                                 .as_ref()
@@ -10451,7 +10939,7 @@ impl MeerkatMachine {
                             {
                                 Self::require_terminal_unattached_registration(session_id, entry)?;
                             }
-                            if caller == UnregisterTeardownCaller::Explicit
+                            if !matches!(caller, UnregisterTeardownCaller::RuntimeLoopWatcher(_))
                                 && let Some(teardown_slot) = entry.runtime_loop_teardown.as_ref()
                             {
                                 // A deliberate caller-owned retry supersedes the
@@ -10566,7 +11054,15 @@ impl MeerkatMachine {
                     coordinator_id,
                     result_tx,
                     teardown_slot,
-                    OwnedUnregisterStart::Admitted(registration_transaction_guard),
+                    OwnedUnregisterStart::Admitted(
+                        registration_transaction_guard,
+                        match caller {
+                            UnregisterTeardownCaller::BuildEdit(_, fence) => {
+                                Some(Arc::clone(fence))
+                            }
+                            _ => None,
+                        },
+                    ),
                 );
                 (result_rx, coordinator_id, recorded)
             }
@@ -10638,8 +11134,14 @@ impl MeerkatMachine {
         let worker = crate::tokio::spawn(unregister_coordinator_poll_scope(
             coordinator_id,
             async move {
+                // Cancellation of the original caller cannot reopen a
+                // registration while this worker still owns its close.
+                let _operations = match &start {
+                    OwnedUnregisterStart::QuiescentPrefix(prefix) => prefix.operations.clone(),
+                    OwnedUnregisterStart::Admitted(_, operations) => operations.clone(),
+                };
                 let registration_transaction_guard = match start {
-                    OwnedUnregisterStart::Admitted(registration_transaction_guard) => {
+                    OwnedUnregisterStart::Admitted(registration_transaction_guard, _) => {
                         registration_transaction_guard
                     }
                     OwnedUnregisterStart::QuiescentPrefix(prefix) => {
@@ -10712,6 +11214,7 @@ impl MeerkatMachine {
         let QuiescentClosePrefix {
             mutation_guard,
             driver,
+            ..
         } = prefix;
         self.begin_unregister_under_mutation_gate(
             &mutation_guard,
@@ -12048,17 +12551,7 @@ impl MeerkatMachine {
                     .materialization_claim_state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.current.is_some()
-                    && matches!(
-                        state.phase,
-                        crate::RuntimeActorMaterializationClaimPhase::Prepared
-                            | crate::RuntimeActorMaterializationClaimPhase::Staged
-                            | crate::RuntimeActorMaterializationClaimPhase::ActorCreating
-                            | crate::RuntimeActorMaterializationClaimPhase::ActorMaterializedPendingCommit
-                    )
-                {
-                    state.phase = crate::RuntimeActorMaterializationClaimPhase::Aborting;
-                }
+                state.closing();
             }
         }
 
@@ -13814,7 +14307,7 @@ Ok::<(), RuntimeDriverError>(())
         session_id: &SessionId,
         bound: std::time::Duration,
     ) -> Result<bool, RuntimeDriverError> {
-        let epoch_id = {
+        let registration = {
             let sessions = self.sessions.read().await;
             let Some(entry) = sessions.get(session_id) else {
                 return Ok(false);
@@ -13830,12 +14323,17 @@ Ok::<(), RuntimeDriverError>(())
                     runtime_id: entry.runtime_id.clone(),
                 });
             }
-            entry.epoch_id.clone()
+            RuntimeSessionRegistrationWitness::new(
+                Arc::downgrade(&self.shared),
+                session_id.clone(),
+                entry.epoch_id.clone(),
+                entry.mutation_gate.downgrade(),
+            )
         };
         self.join_or_start_unregister_teardown_with_admission(
             session_id,
-            Some(&epoch_id),
-            UnregisterTeardownCaller::Explicit,
+            Some(registration.epoch_id()),
+            UnregisterTeardownCaller::ObservedRegistration(&registration),
             UnregisterTeardownAdmission::AnyCurrentRegistration,
             None,
             UnregisterTeardownWait::CallerGrace(meerkat_core::time_compat::Instant::now() + bound),
@@ -14157,9 +14655,9 @@ Ok::<(), RuntimeDriverError>(())
         Some(slot.support_hold_watcher_wake())
     }
 
-    /// Shorten this machine's unregister caller grace (the plain unregister's
+    /// Set this machine's unregister caller grace (the plain unregister's
     /// bounded wait before it reports `UnregisterInProgress`) for a test.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn test_set_unregister_caller_wait_grace(&self, grace: std::time::Duration) {
         *self
             .test_unregister_caller_wait_grace
@@ -14270,7 +14768,7 @@ Ok::<(), RuntimeDriverError>(())
 
     /// The deadline for a plain unregister caller's bounded wait.
     fn unregister_caller_wait_deadline(&self) -> meerkat_core::time_compat::Instant {
-        #[cfg(feature = "test-support")]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(grace) = *self
             .test_unregister_caller_wait_grace
             .lock()

@@ -6201,6 +6201,7 @@ async fn identity_first_explicit_recall_marks_usage_mechanically() {
 
         async fn mark_usage(
             &self,
+            _realm: &str,
             ids: &[String],
             event: meerkat_meta::memory::UsageEvent,
         ) -> Result<(), meerkat_meta::identity_first::AgentMemoryError> {

@@ -27,10 +27,10 @@ run of exactly that commit then publishes those artifacts instead of
 rebuilding them. Dispatch it as soon as the release commit lands on main. It
 builds with the backend the tag run selects (auto reads the repository's
 MEERKAT_RELEASE_BUILDBUDDY, never the local MEERKAT_BUILDBUDDY), and
-release.yml refuses a prebuild on any other backend. It then dispatches
-Meta's two candidate tiers of the same commit, core then trailing
-(make -C meta release-candidate): they build before Core's tag exists, and
-Meta's promotion compares the Core they embed with that tag.
+release.yml refuses a prebuild on any other backend. The command also starts
+Meta's two candidate tiers (core then trailing) and Connect and Forge's
+native downloads at the same commit. All builds can run concurrently.
+Publication still requires the respective release checks and promotion.
 
 Environment equivalents:
   VERSION or RELEASE_TAG     Release tag, for example v0.6.1.
@@ -324,7 +324,7 @@ case "${mode}" in
     printf 'release workflow registry publishing: existing Web SDK artifact %s + GitHub-hosted credentialed publish\n' "${web_sdk_artifact_run_id}"
     ;;
   prebuild)
-    printf 'release workflow publishing: none (prebuild); the %s tag run of the same commit publishes these artifacts\n' "${version}"
+    printf 'release workflow publishing: none (prebuild); the %s tag run publishes Core artifacts. Meta and the Connect and Forge bundle require promotion.\n' "${version}"
     ;;
 esac
 
@@ -352,6 +352,12 @@ fi
 meta_tiers=""
 if [[ "${mode}" == "prebuild" ]]; then
   meta_tiers="core trailing"
+  # Preserve the workflow_dispatch identity checked by verify-colony-release.py.
+  # The workflow rejects a moved main before it builds either platform.
+  downloads=(
+    gh workflow run connect-forge-downloads.yml --repo lukacf/meerkat
+    --ref main -f "source_sha=${prebuild_commit:-<the prebuild commit>}"
+  )
 fi
 
 if [[ "${dry_run}" == "1" ]]; then
@@ -359,8 +365,11 @@ if [[ "${dry_run}" == "1" ]]; then
   printf '%q ' "${args[@]}"
   printf '\n'
   for tier in ${meta_tiers}; do
-    printf 'DRY-RUN make -C meta release-candidate SOURCE_SHA=<the prebuild commit> TIER=%s\n' "${tier}"
+    printf 'DRY-RUN make -C meta release-candidate SOURCE_SHA=<the prebuild commit> TIER=%s RELEASE_TAG=\n' "${tier}"
   done
+  if [[ "${mode}" == "prebuild" ]]; then
+    printf 'DRY-RUN %s\n' "${downloads[*]}"
+  fi
   exit 0
 fi
 
@@ -375,5 +384,12 @@ fi
 "${args[@]}"
 for tier in ${meta_tiers}; do
   printf 'release workflow prebuild: dispatching Meta candidate tier %s of %s\n' "${tier}" "${prebuild_commit}"
-  make --no-print-directory -C meta release-candidate SOURCE_SHA="${prebuild_commit}" TIER="${tier}"
+  # RELEASE_TAG is a VERSION alias here but a promotion input in Meta.
+  make --no-print-directory -C meta release-candidate SOURCE_SHA="${prebuild_commit}" TIER="${tier}" RELEASE_TAG=
 done
+printf 'release workflow prebuild: dispatching Connect and Forge downloads of %s\n' "${prebuild_commit}"
+"${downloads[@]}" || {
+  status=$?
+  echo "Connect and Forge dispatch failed. Check for an existing run at ${prebuild_commit} before retrying only the missing dispatch. Core and Meta were already requested." >&2
+  exit "${status}"
+}

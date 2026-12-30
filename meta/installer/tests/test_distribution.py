@@ -21,6 +21,7 @@ def bundle_source(tmp_path, monkeypatch):
     root = repo / "installer"
     contents = {
         "start.sh": Path(__file__).parents[1].joinpath("start.sh").read_text(),
+        "meta-forge": Path(__file__).parents[1].joinpath("meta-forge").read_text(),
         "README.md": "Public startup instructions. See [the setup walkthrough](GETTING_STARTED.md) and [frontend integration](FRONTEND_INTEGRATION.md).\n",
         "GETTING_STARTED.md": "Public novice setup walkthrough.\n\nReturn to [the reference](README.md).\n",
         "FRONTEND_INTEGRATION.md": "Public frontend integration instructions.\n\nReturn to [the reference](README.md).\n",
@@ -453,6 +454,18 @@ def test_bundle_is_deterministic_public_and_self_contained(bundle_source, tmp_pa
     assert (copied / "checker-dependencies/node_modules/jsdom/package.json").stat().st_mode & 0o777 == 0o600
 
 
+def test_both_launchers_are_packaged_executable(bundle_source, tmp_path):
+    root, wheel, _ = bundle_source
+    output = tmp_path / "launchers.zip"
+    distribution.package(root, wheel, output)
+    with zipfile.ZipFile(output) as archive:
+        modes = {name: archive.getinfo(name).external_attr >> 16 & 0o777
+                 for name in ("start.sh", "meta-forge", "README.md")}
+        assert archive.read("meta-forge") == (root / "meta-forge").read_bytes()
+    assert modes == {"start.sh": 0o755, "meta-forge": 0o755, "README.md": 0o644}
+    assert {"start.sh", "meta-forge"} <= distribution.REQUIRED
+
+
 def test_legacy_standalone_v1_without_walkthrough_still_verifies(bundle_source, tmp_path):
     root, wheel, _ = bundle_source
     (root / "README.md").write_text("Public legacy startup instructions.\n")
@@ -489,6 +502,33 @@ def test_stale_sdk_or_frontend_cannot_be_packaged(bundle_source, tmp_path):
         distribution.package(root, wheel, tmp_path / "stale-web.zip")
     assert not (tmp_path / "stale-sdk.zip").exists()
     assert not (tmp_path / "stale-web.zip").exists()
+
+
+def test_shared_workbook_encoder_is_an_exact_frontend_input(bundle_source):
+    root, _, _ = bundle_source
+    name = distribution.WORKBOOK_ENCODER
+    source = root.parent.parent / name
+    source.parent.mkdir(parents=True)
+    source.write_text("export function workbook() {}")
+    path = root / "web/dist/app.js.map"
+    data = json.loads(path.read_text())
+    data["sources"].append("../../../../" + name)
+    data["sourcesContent"].append(source.read_text())
+    path.write_text(json.dumps(data))
+    assert distribution._frontend_inputs(root)[name] == hashlib.sha256(source.read_bytes()).hexdigest()
+    source.write_text("changed")
+    with pytest.raises(distribution.DistributionError, match="frontend is stale"):
+        distribution._frontend_inputs(root)
+    sibling = source.with_name("other.mjs")
+    sibling.write_text(data["sourcesContent"][-1])
+    source.unlink()
+    source.symlink_to(sibling)
+    with pytest.raises(distribution.DistributionError):
+        distribution._frontend_inputs(root)
+    data["sources"][-1] = "../../../../" + name.replace("xlsx.mjs", "other.mjs")
+    path.write_text(json.dumps(data))
+    with pytest.raises(distribution.DistributionError):
+        distribution._frontend_inputs(root)
 
 
 def test_installed_package_sources_in_the_frontend_map_are_not_source_inputs(bundle_source, tmp_path):

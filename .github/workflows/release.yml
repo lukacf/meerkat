@@ -397,10 +397,19 @@ jobs:
             // why: a row at its time limit is cancelled (no matrix of ci.yml
             // cancels its other rows, each sets fail-fast: false), and so is
             // a row of a cancelled attempt whose gate ran in a later one.
+            // A matrix job listed without its rows is no row: GitHub lists
+            // it under its name with the matrix expression still in it (a
+            // dollar sign and two braces, put together here so that this
+            // workflow does not hold such an expression itself). It ran
+            // nothing and reached no limit, and the record names the rows it
+            // stood for one by one as rows that did not run.
+            const unexpanded = "$" + "{{";
             const cancelledRows = (attestation) => {
               const jobs = attestation?.product_evidence?.jobs;
               return Array.isArray(jobs)
-                ? jobs.filter((job) => job && job.conclusion === "cancelled").map((job) => String(job.name))
+                ? jobs
+                    .filter((job) => job && job.conclusion === "cancelled" && !String(job.name).includes(unexpanded))
+                    .map((job) => String(job.name))
                 : [];
             };
             async function coreScopedVerdict(run) {
@@ -1378,9 +1387,12 @@ jobs:
           sparse-checkout: |
             .github/actions/setup-rust-ci/action.yml
             scripts/ci-pin-rust-toolchain-env
+            scripts/check-release-archive-shape
             scripts/check-release-binary-markers
             scripts/check-release-binary-registrations
             scripts/check-release-binary-sqlite-profile
+            scripts/release-pack-archive
+            sdks/python/meerkat/_release_archive.py
           sparse-checkout-cone-mode: false
 
       - uses: ./.release-tooling/.github/actions/setup-rust-ci
@@ -1523,7 +1535,13 @@ jobs:
             # registers. Each runner is native to its target.
             python3 .release-tooling/scripts/check-release-binary-registrations "$src"
 
-            tar -czf "dist/${artifact_name}" -C "$(dirname "$src")" "$(basename "$src")"
+            # The one shape the SDKs install from: the binary alone, as a
+            # plain ustar member, also where the macOS tar packs it. The
+            # archive is read back with the SDKs' own reader before it is
+            # stamped, attested or uploaded: a published archive is never
+            # replaced, and the SDKs of this version pin its digest.
+            .release-tooling/scripts/release-pack-archive "dist/${artifact_name}" "$(dirname "$src")" "$(basename "$src")"
+            python3 .release-tooling/scripts/check-release-archive-shape "dist/${artifact_name}"
             echo "packaged=${bin} -> dist/${artifact_name}"
           done
 
@@ -1888,10 +1906,13 @@ jobs:
           sparse-checkout: |
             .github/actions/setup-rust-ci/action.yml
             scripts/ci-pin-rust-toolchain-env
+            scripts/check-release-archive-shape
             scripts/check-release-binary-markers
             scripts/check-macos-x86-release-binary
             scripts/check-release-binary-registrations
             scripts/check-release-binary-sqlite-profile
+            scripts/release-pack-archive
+            sdks/python/meerkat/_release_archive.py
           sparse-checkout-cone-mode: false
 
       - uses: ./.release-tooling/.github/actions/setup-rust-ci
@@ -1947,7 +1968,11 @@ jobs:
           # reports the capabilities and lists the built-in skills this tree
           # registers.
           python3 .release-tooling/scripts/check-release-binary-registrations "$src"
-          tar -czf "dist/${artifact_name}" -C "$(dirname "$src")" "$(basename "$src")"
+          # The one shape the SDKs install from, packed by the macOS tar: the
+          # binary alone, as a plain ustar member. Read back with the SDKs'
+          # own reader before it is stamped, attested or uploaded.
+          .release-tooling/scripts/release-pack-archive "dist/${artifact_name}" "$(dirname "$src")" "$(basename "$src")"
+          python3 .release-tooling/scripts/check-release-archive-shape "dist/${artifact_name}"
           echo "packaged=${bin} -> dist/${artifact_name}"
 
       # An asset recovery runs this workflow from main against the tag, so
@@ -2070,11 +2095,13 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             .github/actions/setup-buildbuddy-ci/action.yml
+            scripts/check-release-archive-shape
             scripts/check-release-binary-markers
             scripts/check-release-binary-registrations
             scripts/check-release-binary-sqlite-profile
             scripts/ci-pin-rust-toolchain-env
             scripts/install-buildbuddy-cli
+            sdks/python/meerkat/_release_archive.py
           sparse-checkout-cone-mode: false
 
       - uses: ./.release-tooling/.github/actions/setup-buildbuddy-ci
@@ -2218,6 +2245,11 @@ jobs:
             else
               tar -czf "${archive_path}" -C "${stage_dir}" "${payload_name}"
             fi
+            # The archive is read back with the SDKs' own reader before it is
+            # stamped, attested or uploaded: it must hold the one binary and
+            # nothing else, since a published archive is never replaced and
+            # the SDKs of this version pin its digest.
+            python3 .release-tooling/scripts/check-release-archive-shape "${archive_path}"
             echo "packaged=${bin} -> dist/${artifact_name}"
           done
 
@@ -2335,10 +2367,12 @@ jobs:
           sparse-checkout: |
             .github/actions/setup-buildbuddy-ci/action.yml
             scripts/check-macos-x86-release-binary
+            scripts/check-release-archive-shape
             scripts/check-release-binary-markers
             scripts/check-release-binary-sqlite-profile
             scripts/ci-pin-rust-toolchain-env
             scripts/install-buildbuddy-cli
+            sdks/python/meerkat/_release_archive.py
           sparse-checkout-cone-mode: false
 
       # An asset recovery runs this workflow on an existing tag's tree, and
@@ -2455,6 +2489,9 @@ jobs:
             # No release binary may carry compiled-in test code.
             .release-tooling/scripts/check-release-binary-markers "${stage_dir}/${bin}"
             tar -czf "${PWD}/dist/${artifact_name}" -C "${stage_dir}" "${bin}"
+            # Read back with the SDKs' own reader before it is stamped,
+            # attested or uploaded (see build_binaries_buildbuddy).
+            python3 .release-tooling/scripts/check-release-archive-shape "${PWD}/dist/${artifact_name}"
             echo "packaged=${bin} -> dist/${artifact_name}"
           done
 
@@ -2830,6 +2867,19 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: scripts/check-release-source-test-hooks "${RELEASE_TAG}"
 
+      # The last read before the upload, with the SDKs' own reader: each
+      # archive holds the one binary its asset is named for and nothing
+      # else. The build jobs read what they pack, but a prebuild's archives
+      # were packed by another run, which no job of this run can answer
+      # for. A published archive is never replaced and the SDK packages pin
+      # its digest, so one the SDKs refuse must not go up. Nothing runs
+      # between this step and the upload (make release-doctor, check
+      # archive-shape).
+      - name: Read every critical archive as the SDKs read it
+        run: |
+          set -euo pipefail
+          python3 scripts/check-release-archive-shape critical-release-artifacts/*.tar.gz
+
       # Add-only: an archive already on the release (an earlier attempt) is
       # never replaced. The manifest is not written here: it describes the
       # complete set, which only publish_github_release sees.
@@ -2915,6 +2965,16 @@ jobs:
       id-token: write
       attestations: write
     timeout-minutes: 180
+    # Use the existing owner release backend for a prebuild or a tag. Recovery
+    # dispatches may select an older tree which predates the remote target.
+    env:
+      WEB_WASM_REMOTE: >-
+        ${{ github.actor == 'lukacf' &&
+            ((github.event_name == 'workflow_dispatch' &&
+              github.event.inputs.prebuild_release_artifacts == 'true' &&
+              github.event.inputs.release_backend == 'buildbuddy') ||
+             (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+              (vars.MEERKAT_RELEASE_BUILDBUDDY == 'true' || vars.MEERKAT_RELEASE_BUILDBUDDY == '1'))) }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -2937,6 +2997,7 @@ jobs:
           sparse-checkout: |
             .github/actions/setup-rust-ci/action.yml
             scripts/ci-pin-rust-toolchain-env
+            scripts/install-buildbuddy-cli
           sparse-checkout-cone-mode: false
 
       - uses: ./.release-tooling/.github/actions/setup-rust-ci
@@ -2945,6 +3006,26 @@ jobs:
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.14"
+
+      # Only this step can use BuildBuddy. Avoid restoring any Actions cache
+      # into the build that supplies the attested package.
+      - name: Compile Web SDK runtime via BuildBuddy
+        id: remote_wasm
+        if: env.WEB_WASM_REMOTE == 'true'
+        shell: bash
+        env:
+          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bb_bin="$(bash .release-tooling/scripts/install-buildbuddy-cli --dir "$RUNNER_TEMP/buildbuddy-cli")"
+          PATH="$(dirname "$bb_bin"):$PATH"
+          export PATH
+          export BUILDBUDDY_BAZEL_COMMAND=release-web-wasm-rbe
+          export BUILDBUDDY_OUTPUT_BASE
+          BUILDBUDDY_OUTPUT_BASE="$(mktemp -d "$RUNNER_TEMP/web-release.XXXXXXXX")"
+          scripts/buildbuddy-bazel-poc
+          python3 -I scripts/release-web-wasm-output.py "$BUILDBUDDY_OUTPUT_BASE" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -3057,9 +3138,16 @@ jobs:
           # wasm-pack uses the pinned wasm-bindgen and wasm-opt above and
           # downloads nothing.
           MEERKAT_WEB_WASM_PACK_MODE: no-install
+          MEERKAT_WEB_RELEASE_WASM: ${{ steps.remote_wasm.outputs.wasm }}
         run: |
           set -euo pipefail
-          # One Cargo job, and no rustc wrapper. At one job no rustc runs
+          if [[ "$WEB_WASM_REMOTE" == true ]]; then
+            test -s "$MEERKAT_WEB_RELEASE_WASM"
+          else
+            test -z "$MEERKAT_WEB_RELEASE_WASM"
+            unset MEERKAT_WEB_RELEASE_WASM
+          fi
+          # Hosted fallback only. One Cargo job and no rustc wrapper. At one job no rustc runs
           # beside another, so the build's peak is its largest single rustc:
           # the machine catalog's (meerkat_machine_schema). A local build of
           # this step's Cargo part at one job, under a 15 GiB limit with no
@@ -3083,7 +3171,7 @@ jobs:
           # One job bounds how many rustc processes run at once. It bounds
           # neither one rustc's memory nor wasm-opt's parallelism.
           export CARGO_BUILD_JOBS=1
-          echo "Web SDK wasm build: CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} RUSTC_WRAPPER=${RUSTC_WRAPPER:-none}"
+          echo "Web SDK wasm build: remote=${WEB_WASM_REMOTE} CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} RUSTC_WRAPPER=${RUSTC_WRAPPER:-none}"
           scripts/release-build-web-sdk-package.sh "${GITHUB_WORKSPACE}/web-sdk-package"
 
       # Memory, disk and swap after the build, and the last 20 minutes of the
@@ -3538,6 +3626,15 @@ jobs:
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
         run: scripts/check-release-source-test-hooks "${RELEASE_TAG}"
 
+      # The last read before the upload, as in the critical publisher. Here
+      # the archives can also be an earlier run's (assets_run_id), one from
+      # before the build jobs read their archives included: this is then
+      # the only read they get before they are public.
+      - name: Read every archive as the SDKs read it
+        run: |
+          set -euo pipefail
+          python3 scripts/check-release-archive-shape prepared-release-artifacts/*.tar.gz prepared-release-artifacts/*.zip
+
       - name: Publish release archives
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
@@ -3695,6 +3792,7 @@ jobs:
       - name: Generate rustdoc JSON for every publishable library crate
         shell: bash
         env:
+          MEERKAT_CORE_RUSTDOC_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag || github.ref_name }}
         run: |
           set -euo pipefail

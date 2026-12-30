@@ -77,6 +77,7 @@ export function BarcodeMeter({
   filled,
   outlined = 0,
   live = 0,
+  liveOutlined = 0,
   peak,
   segments = 40,
   label,
@@ -95,6 +96,8 @@ export function BarcodeMeter({
   outlined?: number;
   /** Of `filled`, the ones working now (accent). */
   live?: number;
+  /** Of `outlined`, the helpers working now (accent outline). */
+  liveOutlined?: number;
   /** The highest count seen (a tick). */
   peak?: number;
   segments?: number;
@@ -116,10 +119,15 @@ export function BarcodeMeter({
   const filledN = safe(filled);
   const outlinedN = safe(outlined);
   const liveN = Math.min(filledN, safe(live));
+  const liveOutlinedN = Math.min(outlinedN, safe(liveOutlined));
   const per = barcodeUnitsPerSegment(filledN + outlinedN, slots);
-  const filledSeg = Math.min(slots, Math.ceil(filledN / per));
+  // Round the boundary, not both totals. Otherwise two partial groups
+  // consume an extra slot and can push the last helper off the ladder.
+  const occupied = Math.min(slots, Math.ceil((filledN + outlinedN) / per));
+  const filledSeg = Math.min(occupied - Number(occupied > 1 && outlinedN > 0),
+    Math.max(Number(filledN > 0), Math.round(filledN / per)));
   const liveSeg = Math.min(filledSeg, Math.ceil(liveN / per));
-  const outlinedSeg = Math.min(slots - filledSeg, Math.ceil(outlinedN / per));
+  const liveOutlinedSeg = Math.min(occupied - filledSeg, Math.ceil(liveOutlinedN / per));
   const slot = width / slots;
   const segW = Math.max(1.5, slot * 0.6);
   const scaleH = scale ? 11 : 0;
@@ -132,10 +140,10 @@ export function BarcodeMeter({
     let kind: "filled" | "live" | "outlined" | "unlit" = "unlit";
     if (index < filledSeg - liveSeg) kind = "filled";
     else if (index < filledSeg) kind = "live";
-    else if (index < filledSeg + outlinedSeg) kind = "outlined";
+    else if (index < occupied) kind = "outlined";
     rects.push(
       kind === "outlined" ? (
-        <rect key={index} className="cc-barcode__seg" data-kind={kind} x={x + 0.5} y={0.5} width={Math.max(0.5, segW - 1)} height={height - 1} />
+        <rect key={index} className="cc-barcode__seg" data-kind={kind} data-live={index >= occupied - liveOutlinedSeg || undefined} x={x + 0.5} y={0.5} width={Math.max(0.5, segW - 1)} height={height - 1} />
       ) : (
         <rect key={index} className="cc-barcode__seg" data-kind={kind} x={x} y={0} width={segW} height={height} />
       ),
@@ -146,6 +154,7 @@ export function BarcodeMeter({
     // under it instead of widening it past the room it was given.
     <span className={cx("cc-barcode", className)} data-testid={testId} style={legend ? { width } : undefined}>
       <svg className="cc-barcode__svg" width={width} height={svgH} style={{ width, height: svgH }} viewBox={`0 0 ${width} ${svgH}`} role="img" aria-label={unitNote ? `${label} (${unitNote})` : label}>
+        <title>{unitNote ? `${label} (${unitNote})` : label}</title>
         {rects}
         {peakSeg > 0 ? (
           <line
@@ -167,7 +176,7 @@ export function BarcodeMeter({
           </>
         ) : null}
       </svg>
-      {legend ? <BarcodeLegend filled={filledN} outlined={outlinedN} live={liveN} labels={labels} unitNote={unitNote} /> : null}
+      {legend ? <BarcodeLegend filled={filledN} outlined={outlinedN} live={liveN + liveOutlinedN} labels={labels} unitNote={unitNote} /> : null}
     </span>
   );
 }

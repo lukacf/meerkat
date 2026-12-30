@@ -30,6 +30,30 @@ use super::sqlite::SqliteAnnouncementStore;
 use super::store::AnnouncementStore;
 use super::types::*;
 
+/// Existing sequential scenarios state the phase they expect. Always
+/// present the revision from the corresponding fresh read to the store.
+#[async_trait]
+trait ScenarioStep: AnnouncementStore {
+    async fn transition_batch(
+        &self,
+        id: &BatchId,
+        expected: BatchStateTag,
+        event: BatchEvent,
+        now_ms: u64,
+    ) -> Result<Batch> {
+        let batch = self
+            .batch(id)
+            .await?
+            .ok_or(AnnouncementStoreError::UnknownBatch)?;
+        let version = BatchVersion {
+            phase: expected,
+            ..batch.version()
+        };
+        Ok(self.advance_batch(id, version, event, now_ms).await?.batch)
+    }
+}
+impl<S: AnnouncementStore + ?Sized> ScenarioStep for S {}
+
 /// Declarations and role-selected subscriptions, over this module's harness.
 #[path = "declarations_tests.rs"]
 mod declarations_tests;
@@ -1626,7 +1650,7 @@ async fn unconfirmed_batches_settle_what_they_held_and_keep_a_late_outcome(
         at_ms: 9,
     };
     let kept = store
-        .record_late_read(&b1, Some(applied.clone()), None)
+        .record_late_read(&b1, unverified.version(), Some(applied.clone()), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1636,11 +1660,29 @@ async fn unconfirmed_batches_settle_what_they_held_and_keep_a_late_outcome(
         }
     );
     assert_eq!(kept.updated_at_ms, 4, "a late read moves nothing");
+    assert!(matches!(
+        store
+            .record_late_read(&b1, unverified.version(), None, Some(25))
+            .await,
+        Err(AnnouncementStoreError::BatchMoved { .. })
+    ));
+    assert!(matches!(
+        store
+            .record_late_read(&b1, kept.version(), None, Some(25))
+            .await,
+        Err(AnnouncementStoreError::Invalid(_))
+    ));
     assert_eq!(store.batch(&b1).await.unwrap(), Some(kept));
     store
-        .record_late_read(&b2.id, None, Some(20))
+        .record_late_read(&b2.id, unconfirmed.version(), None, Some(20))
         .await
         .unwrap();
+    assert!(matches!(
+        store
+            .record_late_read(&b2.id, unconfirmed.version(), None, None)
+            .await,
+        Err(AnnouncementStoreError::BatchMoved { .. })
+    ));
     assert!(
         store.late_reads_due(19, 10).await.unwrap().is_empty(),
         "a read that names no next one ends the reads; the next is due when named"
@@ -1673,12 +1715,16 @@ async fn unconfirmed_batches_settle_what_they_held_and_keep_a_late_outcome(
         "what b2 held, and the gap line it carried, which may not have been read"
     );
     assert!(matches!(
-        store.record_late_read(&b3.id, Some(applied), None).await,
+        store
+            .record_late_read(&b3.id, b3.version(), Some(applied), None)
+            .await,
         Err(AnnouncementStoreError::Invalid(_))
     ));
     assert!(
         matches!(
-            store.record_late_read(&b3.id, None, Some(30)).await,
+            store
+                .record_late_read(&b3.id, b3.version(), None, Some(30))
+                .await,
             Err(AnnouncementStoreError::Invalid(_))
         ),
         "no late read is scheduled for a batch that keeps no late outcome"
@@ -3138,20 +3184,27 @@ impl NativeDelivery for ScriptedNative {
         batch: &Batch,
         _: &str,
         input_id: &str,
-    ) -> std::result::Result<Option<serde_json::Value>, NativeUnavailable> {
+    ) -> std::result::Result<Option<super::handling::InputReading>, NativeUnavailable> {
+        use super::handling::InputReading;
         self.ledger.lock().unwrap().input_reads += 1;
         if let Some(reading) = self.input_ids.lock().unwrap().get(input_id) {
-            return Ok(Some(reading.clone()));
+            return Ok(Some(InputReading::from_peer(reading.clone())));
         }
-        Ok(Some(
+        Ok(Some(InputReading::from_peer(
             self.inputs
                 .lock()
                 .unwrap()
                 .get(batch.id.as_str())
                 .cloned()
                 .or_else(|| self.input_default.lock().unwrap().clone())
-                .unwrap_or_else(|| serde_json::json!({ "phase": "consumed" })),
-        ))
+                .unwrap_or_else(|| {
+                    input_reading(
+                        "consumed",
+                        serde_json::json!({ "outcome_type": "consumed" }),
+                        serde_json::Value::Null,
+                    )
+                }),
+        )))
     }
 }
 
@@ -3563,9 +3616,14 @@ async fn a_burst_while_paused_is_delivered_once_on_resume() {
     assert_eq!(batch.state.tag(), BatchStateTag::Delivered);
     let observed = harness.service.observe_delivery(&batch.id).await.unwrap();
     assert!(matches!(observed.native, NativeObservation::Applied { .. }));
-    assert!(
-        observed.input.is_some(),
-        "the admitted input's own state is reported"
+    assert_eq!(
+        observed.input,
+        Some(input_reading(
+            "consumed",
+            serde_json::json!({ "outcome_type": "consumed" }),
+            serde_json::Value::Null,
+        )),
+        "delivery inspection projects the receipt-less native observation",
     );
 
     let again = harness.service.run_round().await.unwrap();
@@ -4389,6 +4447,45 @@ async fn a_committed_batch_is_blocked_by_evidence_about_another_delivery() {
 }
 
 #[test]
+fn a_stranding_as_first_evidence_can_transfer_only_while_still_owed() {
+    use super::BatchObligations;
+    let event = BatchEvent::NativeStranded {
+        receipt: receipt("first"),
+        successor: Some(SuccessorBatch {
+            id: batch_id("next"),
+            body: "carried".into(),
+            gaps: vec![],
+            deferred: vec![],
+        }),
+    };
+    for state in [
+        BatchState::Submitting { attempt: 1 },
+        BatchState::Committed {
+            receipt: receipt("first"),
+        },
+    ] {
+        assert!(matches!(
+            state.decide(&event, || Ok(true)).unwrap().items,
+            BatchObligations::Transfer(_)
+        ));
+        assert!(matches!(
+            state.decide(&event, || Ok(false)).unwrap().items,
+            BatchObligations::Settle(Settlement::Stranded)
+        ));
+    }
+    let other = BatchState::Committed {
+        receipt: receipt("other"),
+    };
+    let blocked = other
+        .decide(&event, || panic!("a conflict needs no subscription read"))
+        .unwrap();
+    assert!(matches!(
+        blocked.items,
+        BatchObligations::Settle(Settlement::Blocked)
+    ));
+}
+
+#[test]
 fn a_committed_batch_settles_only_from_its_own_receipt() {
     let committed = NativeReceipt {
         delivery_id: "continuation:mine".into(),
@@ -4829,13 +4926,17 @@ impl AnnouncementStore for FaultyStore {
         self.inner.remove_declaration_mark(kind, id, now_ms).await
     }
 
-    /// Held here when the test holds it.
     async fn role_children(&self) -> Result<Vec<super::store::RoleChild>> {
+        self.inner.role_children().await
+    }
+
+    /// Hold the actual bulk read that declarations use.
+    async fn role_child_registrations(&self) -> Result<Vec<super::store::RoleChildRegistration>> {
         let held = self.held_children.lock().unwrap().take();
         if let Some(held) = held {
             held.wait().await;
         }
-        self.inner.role_children().await
+        self.inner.role_child_registrations().await
     }
 
     /// The SQLite store's cursor when the test runs health passes on this
@@ -4956,13 +5057,13 @@ impl AnnouncementStore for FaultyStore {
         self.inner.newest_unsettled_batch().await
     }
 
-    async fn transition_batch(
+    async fn advance_batch(
         &self,
         id: &BatchId,
-        expected: BatchStateTag,
+        expected: BatchVersion,
         event: BatchEvent,
         now_ms: u64,
-    ) -> Result<Batch> {
+    ) -> Result<CommittedBatch> {
         if self
             .inner
             .batch(id)
@@ -4974,9 +5075,7 @@ impl AnnouncementStore for FaultyStore {
                 "injected transition failure".into(),
             ));
         }
-        self.inner
-            .transition_batch(id, expected, event, now_ms)
-            .await
+        self.inner.advance_batch(id, expected, event, now_ms).await
     }
 
     async fn late_reads_due(&self, now_ms: u64, limit: usize) -> Result<Vec<Batch>> {
@@ -4986,10 +5085,13 @@ impl AnnouncementStore for FaultyStore {
     async fn record_late_read(
         &self,
         id: &BatchId,
+        expected: BatchVersion,
         late: Option<LateOutcome>,
         next_read_at_ms: Option<u64>,
     ) -> Result<Batch> {
-        self.inner.record_late_read(id, late, next_read_at_ms).await
+        self.inner
+            .record_late_read(id, expected, late, next_read_at_ms)
+            .await
     }
 
     async fn expire(
@@ -10342,6 +10444,7 @@ async fn a_direct_status_read_of_a_contradicting_route_is_blocked() {
         &["- [ios] payments #1 key=k\n  one\n".to_string()],
     );
     let batch = Batch {
+        revision: 0,
         member: Member::new(mob("checkout"), MemberIdentity::new("agent:a").unwrap()),
         items: vec![BatchItem {
             subscription_id: sid("s1"),
@@ -11985,6 +12088,51 @@ fn a_version_two_store_unlike_the_frozen_one_is_refused() {
     );
 }
 
+/// A candidate launch makes no mob announcement store. Over a state
+/// directory that holds none it is given a store in memory, which answers
+/// as an empty store and leaves the directory as it was. The launch that
+/// speaks for its composition makes the database there, and a candidate
+/// then opens that database as every launch does.
+#[tokio::test]
+async fn a_candidate_launch_makes_no_announcement_store_where_the_directory_holds_none() {
+    use super::storage::{StateDirectoryStore, open_state_directory_store};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mob_announcements.sqlite3");
+    let names_in_the_directory = || -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+
+    let (candidate, kept) = open_state_directory_store(path.clone(), false).unwrap();
+    assert_eq!(kept, StateDirectoryStore::InMemoryOfACandidate);
+    assert!(candidate.known_mobs().await.unwrap().is_empty());
+    assert!(candidate.lineage().await.unwrap().is_empty());
+    assert!(candidate.backlogs(16).await.unwrap().is_empty());
+    drop(candidate);
+    assert_eq!(
+        names_in_the_directory(),
+        Vec::<String>::new(),
+        "a candidate launch made nothing in the directory"
+    );
+
+    // The control: the launch that speaks for its composition makes the
+    // database.
+    let (speaking, kept) = open_state_directory_store(path.clone(), true).unwrap();
+    assert_eq!(kept, StateDirectoryStore::Database);
+    drop(speaking);
+    assert!(path.exists(), "the launch that speaks made the database");
+
+    // A candidate opens a database that is there.
+    let (candidate, kept) = open_state_directory_store(path, false).unwrap();
+    assert_eq!(kept, StateDirectoryStore::Database);
+    assert!(candidate.known_mobs().await.unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Announcement sources through the store and the service.
 // ---------------------------------------------------------------------------
@@ -12905,6 +13053,7 @@ async fn cursor_tokens_principals_and_failure_details_never_reach_logs_lists_sta
         .with_max_level(tracing::Level::TRACE)
         .with_writer(move || writer.clone())
         .finish();
+    let _anchor = crate::test_diagnostics::capture_anchor();
     let _logging = tracing::subscriber::set_default(subscriber);
 
     const SUBJECT: &str = "subject-secret-7f3a";
@@ -12990,7 +13139,11 @@ async fn cursor_tokens_principals_and_failure_details_never_reach_logs_lists_sta
         .map(|(delivery, _, _)| delivery.clone())
         .collect();
     assert_eq!(delivered.len(), 1, "the item was delivered");
+    // An empty capture must not satisfy the secret-absence assertions.
+    const CAPTURE_PROBE: &str = "source secret-absence capture probe";
+    tracing::trace!("{CAPTURE_PROBE}");
     let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(logged.matches(CAPTURE_PROBE).count(), 1, "{logged}");
     let seen = [
         ("the list", listed.to_string()),
         ("a refusal message", refused.message.clone()),
@@ -18255,17 +18408,15 @@ async fn a_batch_holding_nothing_refuses_an_operator_remedy_as_not_held() {
 async fn a_superseded_input_is_classified_as_the_input_that_absorbed_it() {
     let harness = harness_with(ScriptedNative::new());
     let service = &harness.service;
-    harness
-        .native
-        .input_ids
-        .lock()
-        .unwrap()
-        .insert("input-2".to_string(), consumed_with("completed"));
+    harness.native.input_ids.lock().unwrap().insert(
+        "00000000-0000-0000-0000-000000000002".to_string(),
+        consumed_with("completed"),
+    );
     let batch = a_is_delivered_an_inbox_item(
         &harness,
         input_reading(
             "superseded",
-            serde_json::json!({ "outcome_type": "superseded", "superseded_by": "input-2" }),
+            serde_json::json!({ "outcome_type": "superseded", "superseded_by": "00000000-0000-0000-0000-000000000002" }),
             serde_json::Value::Null,
         ),
     )
@@ -19370,7 +19521,7 @@ async fn a_cancelled_subscriptions_row_does_not_vouch_for_its_item_at_the_last_c
     .unwrap();
     let check = harness
         .store
-        .check_before_submission(&batch.id, BatchStateTag::Sealed, None, true, 10_000_001)
+        .check_before_submission(&batch.id, batch.version(), None, true, 10_000_001)
         .await
         .unwrap();
     assert!(
@@ -19483,7 +19634,7 @@ async fn an_item_only_a_cancelled_subscription_brings_is_still_checked_at_the_la
     .unwrap();
     let check = harness
         .store
-        .check_before_submission(&batch.id, BatchStateTag::Sealed, None, true, 10_000_001)
+        .check_before_submission(&batch.id, batch.version(), None, true, 10_000_001)
         .await
         .unwrap();
     assert!(
@@ -23038,4 +23189,196 @@ async fn an_item_of_a_member_of_a_mob_that_is_not_loaded_stays_owed_and_loads_no
         "delivered once the announcer's mob is loaded: {all}"
     );
     assert!(harness.native.loads().is_empty());
+}
+
+async fn assert_receipt_conflicts(store: &SqliteAnnouncementStore) {
+    for sub in ["one", "two"] {
+        store
+            .put_subscription(
+                &op(sub),
+                put(sub, "agent:a", &["ios"], StartFrontier::Now),
+                1,
+            )
+            .await
+            .unwrap();
+    }
+    for (index, kind) in ["apply", "refuse", "transfer", "missing"]
+        .iter()
+        .enumerate()
+    {
+        let start = 1_000_000 * (index as u64 + 1);
+        let id = batch_id(kind);
+        store
+            .announce(
+                announce_request("payments", kind, &["ios"], "disputed"),
+                start,
+            )
+            .await
+            .unwrap();
+        let sealed = store
+            .seal_batch(&member("agent:a"), &id, &policy(), start + 100_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sealed.items.len(), 2);
+        let first = store
+            .advance_batch(
+                &id,
+                sealed.version(),
+                BatchEvent::BeginSubmit,
+                start + 100_001,
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.after, AfterCommit::Submit);
+        let second = store
+            .advance_batch(
+                &id,
+                first.batch.version(),
+                BatchEvent::RetryNotCommitted,
+                start + 100_002,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .advance_batch(
+                    &id,
+                    first.batch.version(),
+                    BatchEvent::CancelNotCommitted,
+                    start + 100_002
+                )
+                .await,
+            Err(AnnouncementStoreError::BatchMoved {
+                current: BatchStateTag::Submitting
+            })
+        ));
+        let committed = store
+            .advance_batch(
+                &id,
+                second.batch.version(),
+                BatchEvent::NativeCommitted {
+                    receipt: receipt(kind),
+                },
+                start + 100_003,
+            )
+            .await
+            .unwrap()
+            .batch;
+        let mut other = receipt(kind);
+        if index % 2 == 0 {
+            other.delivery_id = "another".into();
+        } else {
+            other.submission_digest = "other".into();
+        }
+        let candidate = batch_id("child");
+        let event = match *kind {
+            "apply" => BatchEvent::NativeApplied {
+                receipt: other,
+                session_id: "s".into(),
+                input_id: "i".into(),
+            },
+            "refuse" => BatchEvent::NativeRefused {
+                receipt: Some(other),
+                reason: "refused".into(),
+            },
+            "transfer" => BatchEvent::NativeStranded {
+                receipt: other,
+                successor: Some(SuccessorBatch {
+                    id: candidate.clone(),
+                    body: "must not be sent".into(),
+                    gaps: vec![],
+                    deferred: vec![],
+                }),
+            },
+            _ => BatchEvent::NativeRefused {
+                receipt: None,
+                reason: "no commit evidence".into(),
+            },
+        };
+        let result = store
+            .advance_batch(&id, committed.version(), event, start + 100_004)
+            .await
+            .unwrap();
+        assert_eq!(result.after, AfterCommit::Observe);
+        assert_eq!(result.batch.state.tag(), BatchStateTag::Blocked);
+        assert!(result.batch.successor.is_none());
+        assert!(store.batch(&candidate).await.unwrap().is_none());
+        assert!(store.handling(&id).await.unwrap().is_none());
+        assert_eq!(
+            store.obligations_for_test(&id).await.unwrap(),
+            [Some("blocked".into()), Some("blocked".into())]
+        );
+        assert!(
+            store
+                .advance_batch(
+                    &id,
+                    result.batch.version(),
+                    BatchEvent::RetryNotCommitted,
+                    start + 100_005
+                )
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn incompatible_receipts_cannot_admit_or_transfer_a_single_item() {
+    let (_dir, store) = temp_store();
+    assert_receipt_conflicts(&store).await;
+    let host = Arc::new(meerkat_store_conformance::InMemoryHostStore::new());
+    let process = super::host_store_tests::Process::open(&host).await;
+    assert_receipt_conflicts(&process.store).await;
+    super::host_store_tests::assert_restart_keeps_every_table(process, "incompatible receipts")
+        .await;
+}
+
+#[tokio::test]
+async fn a_registration_read_failure_cannot_suppress_a_declaration_as_cancelled() {
+    use super::registration::{Row, retirement};
+    let (_directory, store) = temp_store();
+    let mut row = store
+        .put_subscription(
+            &op("make-one"),
+            put("s1", "agent:a", &["ios"], StartFrontier::Now),
+            1,
+        )
+        .await
+        .unwrap();
+    assert!(retirement(&row).unwrap().is_none());
+    row.state = SubscriptionState::Paused;
+    assert!(row.state.is_live());
+    assert!(retirement(&row).unwrap().is_none());
+    row.state = SubscriptionState::Cancelled;
+    let cancelled = retirement(&row).unwrap().unwrap();
+    assert_eq!(cancelled.state(), SubscriptionState::Cancelled);
+    assert!(matches!(
+        cancelled.refusal(),
+        AnnouncementStoreError::SubscriptionCancelled
+    ));
+    row.state = SubscriptionState::Ended;
+    assert!(matches!(
+        retirement(&row),
+        Err(AnnouncementStoreError::Storage(_))
+    ));
+    assert!(matches!(
+        row.terminal_refusal(),
+        Some(AnnouncementStoreError::Storage(_))
+    ));
+    assert!(Row::Member(Some(&row)).is_live().is_err());
+    row.ended = Some(SubscriptionEnd::MobsEnded);
+    let ended = retirement(&row).unwrap().unwrap();
+    assert_eq!(ended.state(), SubscriptionState::Ended);
+    assert!(matches!(
+        ended.refusal(),
+        AnnouncementStoreError::SubscriptionEnded {
+            end: SubscriptionEnd::MobsEnded
+        }
+    ));
+    row.state = SubscriptionState::Active;
+    assert!(retirement(&row).is_err());
+    row.ended = None;
+    row.revision = 0;
+    assert!(retirement(&row).is_err());
 }

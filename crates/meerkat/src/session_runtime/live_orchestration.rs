@@ -928,9 +928,7 @@ mod orchestrator {
         LiveAdapterCommand, LiveAudioConfig, LiveContinuityMode, LiveInputChunk,
         LiveProjectionSnapshot, LiveResponseModality, LiveTransportBootstrap,
     };
-    use meerkat_core::service::{
-        CreateSessionRequest, InitialTurnPolicy, SessionError, SessionService,
-    };
+    use meerkat_core::service::{CreateSessionRequest, InitialTurnPolicy, SessionError};
     use meerkat_core::types::{ContentInput, SessionId};
     use meerkat_core::{
         DeferredPromptPolicy, RealtimeOpenProjectionAdmission, SessionLlmIdentity,
@@ -1138,8 +1136,8 @@ mod orchestrator {
     /// Settle a closed channel's pending assistant playback row once the
     /// member's turn boundary is free. Runs off the close path: `live/close`
     /// records its result first and this task follows. The whole settlement is
-    /// bounded by [`super::LIVE_CLOSE_DEFERRED_SETTLEMENT_BOUND`]; a session that is gone has
-    /// nothing left to settle and resolves the deferral as well.
+    /// bounded by [`super::LIVE_CLOSE_DEFERRED_SETTLEMENT_BOUND`]. Only the
+    /// last writer can establish that no target remains for this channel.
     ///
     /// Projections the transport deferred while the close was in flight
     /// (`deferred_projections`, in arrival order) are applied once the
@@ -1169,7 +1167,7 @@ mod orchestrator {
     /// `replay` is the custody of the replay this close detached (taken
     /// before the close was recorded): the settlement ends it when it has
     /// applied its rows, or hands it to the task that replays the rows it
-    /// still holds, which ends it when the last of them has landed.
+    /// still holds, which settles playback after the last row has landed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn settle_live_close_playback_deferred<B: SessionAgentBuilder + 'static>(
         service: Arc<PersistentSessionService<B>>,
@@ -1178,40 +1176,34 @@ mod orchestrator {
         deferred_projections: Vec<meerkat_core::live_adapter::LiveAdapterObservation>,
         session_id: SessionId,
         channel_id: LiveChannelId,
-        mut output_hold: Option<
-            meerkat_runtime::meerkat_machine::LiveAssistantOutputRetirementHold,
-        >,
+        output_hold: Option<meerkat_runtime::meerkat_machine::LiveAssistantOutputRetirementHold>,
         mut replay: meerkat_runtime::meerkat_machine::LiveCloseReplayCustody,
     ) -> DeferredCloseSettlementOutcome {
-        let mut retention = host
+        let retention = host
             .retain_channel_close_projection(&session_id, &channel_id)
             .await
             .ok();
         service.restore_live_projection_turn_boundary_wait(&session_id, &channel_id);
-        // A provider-managed unmeasured release carries the segment's observed
-        // text. The close's leftover settlement below resolves a still-active
-        // target as Unmeasured with no text, so such releases (and the output
-        // starts they commit against, in arrival order) land first. Lists
-        // without one keep the settlement-first order.
-        // Each row keeps its position in the close's list, so a row that is
-        // not recorded is named exactly.
-        let rows: std::collections::VecDeque<_> =
-            deferred_projections.into_iter().enumerate().collect();
-        let (mut transcript_first, deferred_projections) = if rows
-            .iter()
-            .any(|(_, observation)| is_unmeasured_playback_release(observation))
-        {
-            (rows, std::collections::VecDeque::new())
-        } else {
-            (std::collections::VecDeque::new(), rows)
-        };
-        // One documented hang guard bounds the whole settlement. The member
-        // turn may itself be waiting on this close, and a stopped turn commits
-        // no boundary, so a deferral that can never settle must not hold this
-        // task (and the closed channel's retention) forever.
+        // The ordinary preflight waits out the member turn's pending commit
+        // and settles any target already present. A provider-managed release
+        // carries observed speech for that target, so let it land first.
         let deadline = tokio::time::Instant::now() + super::LIVE_CLOSE_DEFERRED_SETTLEMENT_BOUND;
-        let mut give_up = None;
-        while let Some((index, observation)) = transcript_first.front() {
+        let preflight = !deferred_projections.is_empty()
+            && !deferred_projections
+                .iter()
+                .any(is_unmeasured_playback_release);
+        let mut rows: std::collections::VecDeque<_> =
+            deferred_projections.into_iter().enumerate().collect();
+        let mut give_up = if preflight {
+            settle_closed_channel_playback(&service, &session_id, &channel_id, deadline)
+                .await
+                .err()
+        } else {
+            None
+        };
+        while give_up.is_none()
+            && let Some((index, observation)) = rows.front()
+        {
             // Registered before the attempt: an advance that lands between a
             // refusal and the wait below is not lost.
             let advanced = service.live_authority_advanced();
@@ -1219,7 +1211,11 @@ mod orchestrator {
             advanced.as_mut().enable();
             match tokio::time::timeout_at(
                 deadline,
-                host.apply_observation(&channel_id, observation),
+                meerkat_live::traced_live_close_step(
+                    Some(&channel_id),
+                    "deferred_projection",
+                    host.apply_observation(&channel_id, observation),
+                ),
             )
             .await
             {
@@ -1262,7 +1258,7 @@ mod orchestrator {
                         ?outcome,
                         "deferred live projection applied before the close settlement"
                     );
-                    transcript_first.pop_front();
+                    rows.pop_front();
                 }
                 Ok(Err(error)) => {
                     if report_unrecorded_live_row(
@@ -1272,24 +1268,28 @@ mod orchestrator {
                         observation,
                         Some(*index),
                         &error,
-                        transcript_first.iter().skip(1).map(|(_, row)| row),
+                        rows.iter().skip(1).map(|(_, row)| row),
                     ) {
                         replay.mark_row_unrecorded();
                     }
-                    transcript_first.pop_front();
+                    rows.pop_front();
                 }
             }
         }
+        // A replayed output start can persist a fresh target even if binding
+        // its output handle then failed. Settle after *all* attempts, including
+        // refusals, while this close still owns the replay and output hold.
+        if give_up.is_none() {
+            give_up = settle_closed_channel_playback(&service, &session_id, &channel_id, deadline)
+                .await
+                .err();
+        }
         if let Some(reason) = give_up {
-            let rows: std::collections::VecDeque<_> = transcript_first
-                .into_iter()
-                .chain(deferred_projections)
-                .collect();
             tracing::warn!(
                 %channel_id,
                 ?reason,
                 deferred_projections = rows.len(),
-                "deferred live transcript projections gave up waiting for the member turn boundary; the deferral stays recorded and the rows land at the next boundary"
+                "deferred live close settlement stopped; the deferral stays recorded and replay owns any remaining rows and playback cleanup"
             );
             replay_deferred_rows_after_give_up(
                 service,
@@ -1305,139 +1305,6 @@ mod orchestrator {
             );
             return DeferredCloseSettlementOutcome::GaveUp(reason);
         }
-        loop {
-            let advanced = service.live_authority_advanced();
-            tokio::pin!(advanced);
-            advanced.as_mut().enable();
-            match meerkat_live::traced_live_close_step(
-                Some(&channel_id),
-                "deferred_settlement",
-                service.resolve_live_assistant_playback_on_channel_close_within(
-                    &session_id,
-                    channel_id.clone(),
-                    deadline.saturating_duration_since(tokio::time::Instant::now()),
-                ),
-            )
-            .await
-            {
-                // Either the turn boundary stayed held to the guard (the wait
-                // below then ends at once), or the member turn's boundary
-                // commit is still landing in the store: wait for it to land.
-                Err(SessionError::Busy { .. }) => {
-                    let reason = if service.live_transcript_awaits_no_boundary_commit(&session_id) {
-                        // The member turn ended with an error: no boundary
-                        // commit is coming for this image, so do not wait.
-                        Some(DeferredCloseSettlementGiveUp::BoundaryNotCommitted)
-                    } else {
-                        tracing::info!(
-                            target: meerkat_live::LIVE_CLOSE_TRACE_TARGET,
-                            channel = %channel_id,
-                            "deferred live close settlement waits for the member turn's commit to land"
-                        );
-                        tokio::time::timeout_at(deadline, advanced)
-                            .await
-                            .is_err()
-                            .then_some(DeferredCloseSettlementGiveUp::HangGuard)
-                    };
-                    if let Some(reason) = reason {
-                        tracing::warn!(
-                            %channel_id,
-                            ?reason,
-                            deferred_projections = deferred_projections.len(),
-                            "deferred live close settlement gave up waiting for the member turn boundary; the deferral stays recorded and the rows land at the next boundary"
-                        );
-                        replay_deferred_rows_after_give_up(
-                            Arc::clone(&service),
-                            host,
-                            DeferredRowsCustody {
-                                _retention: retention,
-                                _output_hold: output_hold,
-                            },
-                            deferred_projections,
-                            session_id.clone(),
-                            channel_id.clone(),
-                            replay,
-                        );
-                        return DeferredCloseSettlementOutcome::GaveUp(reason);
-                    }
-                }
-                Ok(_) => break,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        %channel_id,
-                        "deferred live close settlement found nothing to settle"
-                    );
-                    break;
-                }
-            }
-        }
-        let mut rows = deferred_projections;
-        // Ended here once the rows are applied, unless the rows left over
-        // take it with them to the replay.
-        let mut replay = Some(replay);
-        while let Some((index, observation)) = rows.front() {
-            match meerkat_live::traced_live_close_step(
-                Some(&channel_id),
-                "deferred_projection",
-                host.apply_observation(&channel_id, observation),
-            )
-            .await
-            {
-                Ok(outcome) => {
-                    tracing::info!(
-                        target: meerkat_live::LIVE_CLOSE_TRACE_TARGET,
-                        channel = %channel_id,
-                        ?observation,
-                        ?outcome,
-                        "deferred live projection applied at the member turn boundary"
-                    );
-                    rows.pop_front();
-                }
-                Err(meerkat_live::LiveAdapterHostError::ProjectionError(
-                    meerkat_live::LiveProjectionError::SessionBusy(_),
-                )) => {
-                    // The channel was released again while a member turn holds
-                    // the boundary (a later close of the channel). The rows
-                    // left wait for the boundary on the replay, which takes
-                    // over their custody; playback is settled already.
-                    tracing::info!(
-                        target: meerkat_live::LIVE_CLOSE_TRACE_TARGET,
-                        channel = %channel_id,
-                        deferred_projections = rows.len(),
-                        "deferred live projections wait for the member turn boundary after the close settlement"
-                    );
-                    replay_deferred_rows_after_give_up(
-                        Arc::clone(&service),
-                        host.owned_handle(),
-                        DeferredRowsCustody {
-                            _retention: retention.take(),
-                            _output_hold: output_hold.take(),
-                        },
-                        std::mem::take(&mut rows),
-                        session_id.clone(),
-                        channel_id.clone(),
-                        replay.take(),
-                    );
-                    break;
-                }
-                Err(error) => {
-                    if report_unrecorded_live_row(
-                        &service,
-                        &session_id,
-                        &channel_id,
-                        observation,
-                        Some(*index),
-                        &error,
-                        rows.iter().skip(1).map(|(_, row)| row),
-                    ) && let Some(replay) = replay.as_mut()
-                    {
-                        replay.mark_row_unrecorded();
-                    }
-                    rows.pop_front();
-                }
-            }
-        }
         drop(retention);
         drop(output_hold);
         if let Err(error) = runtime
@@ -1445,13 +1312,69 @@ mod orchestrator {
             .await
         {
             tracing::warn!(%error, %channel_id, "deferred live close settlement could not be resolved in the machine");
+            replay.finish_interrupted().await;
+            return DeferredCloseSettlementOutcome::GaveUp(
+                DeferredCloseSettlementGiveUp::SettlementFailed,
+            );
         }
-        // Every row this settlement held was applied or reported: the
-        // replay this close detached has ended.
-        if let Some(replay) = replay {
-            replay.finish().await;
-        }
+        replay.finish().await;
         DeferredCloseSettlementOutcome::Settled
+    }
+
+    /// Resolve only the closing channel's target. Register before attempting
+    /// the boundary so a commit between a busy answer and the wait wakes us.
+    async fn settle_closed_channel_playback<B: SessionAgentBuilder + 'static>(
+        service: &PersistentSessionService<B>,
+        session_id: &SessionId,
+        channel_id: &LiveChannelId,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), DeferredCloseSettlementGiveUp> {
+        loop {
+            let advanced = service.live_authority_advanced();
+            tokio::pin!(advanced);
+            advanced.as_mut().enable();
+            match meerkat_live::traced_live_close_step(
+                Some(channel_id),
+                "deferred_settlement",
+                service.resolve_live_assistant_playback_on_channel_close_within(
+                    session_id,
+                    channel_id.clone(),
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                ),
+            )
+            .await
+            {
+                Ok(_) => return Ok(()),
+                Err(SessionError::Busy { .. }) => {
+                    if service.live_transcript_awaits_no_boundary_commit(session_id) {
+                        return Err(DeferredCloseSettlementGiveUp::BoundaryNotCommitted);
+                    }
+                    tracing::info!(
+                        target: meerkat_live::LIVE_CLOSE_TRACE_TARGET,
+                        channel = %channel_id,
+                        "deferred live close settlement waits for the member turn's commit to land"
+                    );
+                    tokio::time::timeout_at(deadline, advanced)
+                        .await
+                        .map_err(|_| DeferredCloseSettlementGiveUp::HangGuard)?;
+                }
+                // An actor discarded while we waited can leave nothing to
+                // settle. Confirm that against the committed session. A
+                // missing actor alone says nothing about a durable target.
+                Err(SessionError::NotFound { .. })
+                    if matches!(
+                        service.load_authoritative_session(session_id).await,
+                        Ok(Some(session)) if session.live_assistant_playback_target_for_channel(channel_id).is_none()
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %channel_id, "could not settle the closed channel's playback target");
+                    return Err(DeferredCloseSettlementGiveUp::SettlementFailed);
+                }
+            }
+        }
     }
 
     /// How one deferred close settlement ended.
@@ -1473,6 +1396,8 @@ mod orchestrator {
         BoundaryNotCommitted,
         /// No signal arrived within [`super::LIVE_CLOSE_DEFERRED_SETTLEMENT_BOUND`].
         HangGuard,
+        /// The playback write or its machine acknowledgement failed.
+        SettlementFailed,
     }
 
     /// What keeps a closed channel's deferred rows applicable: the host's
@@ -1495,11 +1420,9 @@ mod orchestrator {
     /// continue. The GaveUp outcome and the recorded deferral are unchanged.
     ///
     /// This task is the replay a close detaches, and `replay` is its custody
-    /// in the session machine. Every caller hands one over (`Some`), or has
-    /// handed its own to an earlier call for the same close (`None` is never
-    /// passed with rows). The task ends the custody when the last row has
-    /// landed or was reported: cleanly, or as rows unrecorded when the
-    /// session refused one. A task that is cancelled or panics drops the
+    /// in the session machine. The task ends the custody only after its
+    /// final playback settlement, even when no rows remain in the queue.
+    /// A task that is cancelled or panics drops the
     /// custody, which reports the replay as interrupted.
     fn replay_deferred_rows_after_give_up<B: SessionAgentBuilder + 'static>(
         service: Arc<PersistentSessionService<B>>,
@@ -1514,15 +1437,6 @@ mod orchestrator {
         replay: impl Into<Option<meerkat_runtime::meerkat_machine::LiveCloseReplayCustody>>,
     ) {
         let mut replay = replay.into();
-        if rows.is_empty() {
-            // Nothing to replay: what kept the rows applicable ends now, as
-            // before, and the replay ends with nothing detached.
-            drop(custody);
-            if let Some(replay) = replay {
-                tokio::spawn(replay.finish());
-            }
-            return;
-        }
         tokio::spawn(async move {
             while let Some((index, observation)) = rows.front() {
                 let advanced = service.live_authority_advanced();
@@ -1571,9 +1485,19 @@ mod orchestrator {
                     }
                 }
             }
+            // The rows can outlive the original hang guard. Give the final
+            // channel-specific settlement its own bounded boundary wait.
+            let deadline =
+                tokio::time::Instant::now() + super::LIVE_CLOSE_DEFERRED_SETTLEMENT_BOUND;
+            let settled =
+                settle_closed_channel_playback(&service, &session_id, &channel_id, deadline).await;
             drop(custody);
-            // The one end of the replay this close detached.
-            if let Some(replay) = replay {
+            if let Err(reason) = settled {
+                tracing::warn!(%channel_id, ?reason, "detached live replay could not settle playback");
+                if let Some(replay) = replay {
+                    replay.finish_interrupted().await;
+                }
+            } else if let Some(replay) = replay {
                 replay.finish().await;
             }
         });
@@ -2256,6 +2180,15 @@ mod orchestrator {
                 return Ok(());
             }
 
+            // Member actors and their ingress are materialized together by
+            // MobMachine. If release raced the wake, local recovery would
+            // create an actor without the mob's ingress or runtime bindings.
+            if self.session_addressing == LiveSessionAddressing::MobMember {
+                return Err(SessionError::NotFound {
+                    id: session_id.clone(),
+                });
+            }
+
             if self.staged_sessions.contains(session_id).await {
                 Box::pin(self.materialize_staged_session_for_realtime_open(session_id)).await?;
                 return Ok(());
@@ -2268,10 +2201,13 @@ mod orchestrator {
                 .ok_or_else(|| SessionError::NotFound {
                     id: session_id.clone(),
                 })?;
+            let metadata = session.restored_metadata()?.ok_or_else(|| {
+                SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
+                    "session {session_id} is missing session metadata"
+                )))
+            })?;
             if self.session_addressing == LiveSessionAddressing::SessionScoped
-                && let Some(binding) = session
-                    .session_metadata()
-                    .and_then(|metadata| metadata.mob_member_binding)
+                && let Some(binding) = metadata.mob_member_binding
             {
                 return Err(SessionError::mob_member_session_addressed_by_id(
                     session_id,
@@ -2279,14 +2215,7 @@ mod orchestrator {
                     &binding.member,
                 ));
             }
-            let keep_alive = session
-                .session_metadata()
-                .ok_or_else(|| {
-                    SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
-                        "session {session_id} is missing session metadata"
-                    )))
-                })?
-                .keep_alive;
+            let keep_alive = metadata.keep_alive;
             let recovery_overrides = SurfaceSessionRecoveryOverrides {
                 keep_alive: Some(keep_alive),
                 ..Default::default()
@@ -3450,13 +3379,10 @@ mod orchestrator {
             {
                 return Ok(true);
             }
-            // `list()` instead of `read()`: non-blocking watch receivers, so
-            // presence never blocks on an in-flight turn.
-            let summaries = self.service.list(Default::default()).await?;
-            if summaries
-                .iter()
-                .any(|summary| summary.session_id == *session_id)
-            {
+            // The session's own summary instead of `read()` or a listing:
+            // presence never blocks on an in-flight turn, and reads no other
+            // session.
+            if self.service.session_summary(session_id).await?.is_some() {
                 return Ok(true);
             }
             Ok(self.staged_sessions.contains(session_id).await)
@@ -4614,11 +4540,33 @@ mod orchestrator {
             // generated admission through provider/transport materialization.
             // S1-S4 may recover a cold durable session, so the lease is
             // acquired only after that recovery and before S5's first effect.
-            let _live_lifecycle_lease = self
+            let live_lifecycle_lease = self
                 .runtime_adapter
                 .acquire_live_open_lifecycle_lease(session_id)
                 .await
                 .map_err(LiveOpenError::AdmissionAuthority)?;
+
+            // Recover an interrupted close before the new binding can hide
+            // the previous owner. A channel can have durable speech even
+            // when its process-local output handle did not survive restart.
+            // Never preempt a replay: its provider release may still carry
+            // text. The close operation verifies the owner again under the
+            // turn boundary and persists Unmeasured before this open proceeds.
+            if let Some(owner) = self
+                .service
+                .live_assistant_playback_owner(session_id)
+                .await
+                .map_err(LiveOpenError::SessionStateFault)?
+                && self
+                    .runtime_adapter
+                    .live_playback_owner_is_orphaned(&live_lifecycle_lease, &owner)
+                    .await
+            {
+                self.service
+                    .resolve_live_assistant_playback_on_channel_close(session_id, owner)
+                    .await
+                    .map_err(LiveOpenError::SessionStateFault)?;
+            }
 
             // S5 — generated machine open admission with a random candidate
             // channel id.
@@ -5832,7 +5780,7 @@ mod orchestrator {
                                     %error,
                                     %channel,
                                     deferred_projections = deferred_projections.len(),
-                                    "deferred live close settlement could not be recorded; its rows are applied at the boundary and the playback row settles at the next close"
+                                    "deferred live close settlement could not be recorded; replay will apply its rows and settle playback at the boundary"
                                 );
                                 replay_deferred_rows_after_give_up(
                                     Arc::clone(&service),
@@ -6045,6 +5993,48 @@ mod orchestrator {
             }
         }
 
+        async fn retire_ambiguous_playback(
+            &self,
+            host: &LiveAdapterHost,
+            channel_id: &LiveChannelId,
+            session_id: &SessionId,
+            reservation: meerkat_runtime::meerkat_machine::LiveAssistantOutputTerminalReservation,
+            primary: impl std::fmt::Display,
+        ) -> LiveChannelVerbError {
+            // Spend caller permission before releasing any waiter. Only the
+            // projection owner may retry evidence already accepted here.
+            let burn = self
+                .runtime_adapter
+                .retain_live_assistant_output_terminal(reservation)
+                .map_err(|error| error.to_string());
+            host.fail_playback_waiters_for_channel(
+                channel_id,
+                "playback terminal became ambiguous after command acceptance",
+            )
+            .await;
+            let close = match host
+                .retire_after_playback_failure(session_id, channel_id)
+                .await
+            {
+                Some(result) => result.map_err(|error| error.to_string()),
+                None => self
+                    .close_live_channel_for(
+                        host,
+                        channel_id,
+                        Some(session_id),
+                        meerkat_core::LiveChannelCloseReason::Error,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+            };
+            LiveChannelVerbError::ResultProjection {
+                message: format!(
+                    "{primary}; ambiguous terminal cleanup burn={burn:?}, close={close:?}"
+                ),
+            }
+        }
+
         #[allow(
             clippy::too_many_arguments,
             reason = "this exact authority boundary carries command, reservation, and canonical live identity"
@@ -6065,30 +6055,9 @@ mod orchestrator {
             {
                 Ok(accepted) => accepted,
                 Err(error @ LiveAdapterHostError::PlaybackTerminalAcceptedButReceiptFailed(_)) => {
-                    let burn = self
-                        .runtime_adapter
-                        .retain_live_assistant_output_terminal(reservation)
-                        .map_err(|commit| commit.to_string());
-                    host.fail_playback_waiters_for_channel(
-                        channel_id,
-                        "playback terminal receipt failed after adapter acceptance",
-                    )
-                    .await;
-                    let close = self
-                        .close_live_channel_for(
-                            host,
-                            channel_id,
-                            Some(session_id),
-                            meerkat_core::LiveChannelCloseReason::Error,
-                        )
-                        .await
-                        .map(|_| ())
-                        .map_err(|close| close.to_string());
-                    return Err(LiveChannelVerbError::ResultProjection {
-                        message: format!(
-                            "{error}; ambiguous terminal cleanup burn={burn:?}, close={close:?}"
-                        ),
-                    });
+                    return Err(self
+                        .retire_ambiguous_playback(host, channel_id, session_id, reservation, error)
+                        .await);
                 }
                 Err(error) => {
                     return Err(self
@@ -6133,32 +6102,9 @@ mod orchestrator {
                 Err(error) => Err(error),
             };
             if let Err(primary) = settlement_result {
-                // Spend caller permission but retain the exact target for
-                // projection-owner retry of already accepted evidence.
-                let burn = self
-                    .runtime_adapter
-                    .retain_live_assistant_output_terminal(reservation)
-                    .map_err(|error| error.to_string());
-                host.fail_playback_waiters_for_channel(
-                    channel_id,
-                    "playback terminal became ambiguous after command acceptance",
-                )
-                .await;
-                let close = self
-                    .close_live_channel_for(
-                        host,
-                        channel_id,
-                        Some(session_id),
-                        meerkat_core::LiveChannelCloseReason::Error,
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| error.to_string());
-                return Err(LiveChannelVerbError::ResultProjection {
-                    message: format!(
-                        "{primary}; ambiguous terminal cleanup burn={burn:?}, close={close:?}"
-                    ),
-                });
+                return Err(self
+                    .retire_ambiguous_playback(host, channel_id, session_id, reservation, primary)
+                    .await);
             }
             self.runtime_adapter
                 .commit_live_assistant_output_terminal(reservation)
@@ -6626,6 +6572,9 @@ mod orchestrator {
     ) -> SessionError {
         use crate::session_runtime::errors::RecoveryError;
         match error {
+            RecoveryError::Recovery(
+                meerkat_core::SurfaceSessionRecoveryError::RestoreRejected(record),
+            ) => SessionError::restore_rejected(record),
             RecoveryError::Recovery(error) => SessionError::Agent(
                 meerkat_core::error::AgentError::InternalError(error.to_string()),
             ),

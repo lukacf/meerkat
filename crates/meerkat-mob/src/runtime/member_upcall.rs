@@ -113,6 +113,12 @@ pub(crate) fn op_tool_name(op: &MemberOperatorOp) -> &'static str {
         MemberOperatorOp::MobRunFlow { .. } => TOOL_MOB_RUN_FLOW,
         MemberOperatorOp::MobFlowStatus { .. } => TOOL_MOB_FLOW_STATUS,
         MemberOperatorOp::MobCancelFlow { .. } => TOOL_MOB_CANCEL_FLOW,
+        // The four work order requests name the local work order tools
+        // (`member_work_order_upcall`).
+        MemberOperatorOp::WorkOrderPending { .. } => meerkat::WorkOrderToolContract::Pending.name(),
+        MemberOperatorOp::WorkOrderGet { .. } => meerkat::WorkOrderToolContract::Get.name(),
+        MemberOperatorOp::WorkOrderAccept { .. } => meerkat::WorkOrderToolContract::Accept.name(),
+        MemberOperatorOp::WorkOrderDecline { .. } => meerkat::WorkOrderToolContract::Decline.name(),
     }
 }
 
@@ -1010,6 +1016,12 @@ pub struct MemberUpcallToolDispatcher {
     /// source for child spawns: the controlling host resolved the parent
     /// realm; this host never guesses.
     requester_resolved_policy: Option<WireResolvedToolAccessPolicy>,
+    /// Whether the twelve operator tools are offered: the member's spec
+    /// resolves `tools.mob = true`.
+    operator_tools: bool,
+    /// Whether the four work order tools are offered: the member's spec
+    /// carries `overlay.work_orders`.
+    work_order_tools: bool,
     tools: Arc<[Arc<ToolDef>]>,
     forwarder: MemberOperatorForwarder,
 }
@@ -1025,6 +1037,8 @@ impl MemberUpcallToolDispatcher {
         Self {
             agent_identity,
             requester_resolved_policy,
+            operator_tools: true,
+            work_order_tools: false,
             tools: remote_operator_tool_defs().into(),
             forwarder: MemberOperatorForwarder::new(
                 supervisor,
@@ -1035,8 +1049,39 @@ impl MemberUpcallToolDispatcher {
         }
     }
 
+    /// The same dispatcher offering the tool families `operator_tools` and
+    /// `work_order_tools` name, and no other tool: the twelve operator
+    /// tools, the four work order tools
+    /// (`member_work_order_upcall::remote_work_order_tool_defs`), both or
+    /// neither. A call of a tool of a family that is not offered is
+    /// answered as a tool this dispatcher does not have, and nothing is
+    /// sent.
+    pub(crate) fn offering(mut self, operator_tools: bool, work_order_tools: bool) -> Self {
+        self.operator_tools = operator_tools;
+        self.work_order_tools = work_order_tools;
+        let mut tools: Vec<Arc<ToolDef>> = Vec::new();
+        if operator_tools {
+            tools.extend(remote_operator_tool_defs());
+        }
+        if work_order_tools {
+            tools.extend(super::member_work_order_upcall::remote_work_order_tool_defs());
+        }
+        self.tools = tools.into();
+        self
+    }
+
     /// Map (tool name, raw args) to exactly one op (T-2/T-3 rules).
     fn map_call(&self, call: ToolCallView<'_>) -> Result<MemberOperatorOp, ToolError> {
+        if let Some(op) = super::member_work_order_upcall::work_order_op_of_call(call) {
+            return if self.work_order_tools {
+                op
+            } else {
+                Err(ToolError::not_found(call.name))
+            };
+        }
+        if !self.operator_tools {
+            return Err(ToolError::not_found(call.name));
+        }
         let invalid =
             |error: serde_json::Error| ToolError::invalid_arguments(call.name, error.to_string());
         match call.name {
@@ -1340,6 +1385,8 @@ mod tests {
         MemberUpcallToolDispatcher {
             agent_identity: AgentIdentity::from("b2"),
             requester_resolved_policy: policy,
+            operator_tools: true,
+            work_order_tools: false,
             tools: remote_operator_tool_defs().into(),
             forwarder: MemberOperatorForwarder::new(
                 PeerRoute::new(meerkat_core::comms::PeerId::from_ed25519_pubkey(&[9u8; 32])),
@@ -1435,6 +1482,141 @@ mod tests {
         let op_names: std::collections::BTreeSet<&str> = ops.iter().map(op_tool_name).collect();
         assert_eq!(op_names.len(), 12, "twelve distinct tool names");
         assert_eq!(def_names, op_names, "defs ↔ ops name parity");
+    }
+
+    fn offered_names(dispatcher: &MemberUpcallToolDispatcher) -> Vec<String> {
+        dispatcher
+            .tools()
+            .iter()
+            .map(|def| def.name.as_str().to_string())
+            .collect()
+    }
+
+    /// The dispatcher offers the tool families it is told and no other
+    /// tool: the twelve operator tools, the four work order tools, both or
+    /// neither. As it is built for a member with mob tools and no work
+    /// order tools, it offers the twelve it always did.
+    #[tokio::test]
+    async fn the_dispatcher_offers_exactly_the_families_it_is_told() {
+        let operator: Vec<String> = remote_operator_tool_defs()
+            .iter()
+            .map(|def| def.name.as_str().to_string())
+            .collect();
+        let work_orders: Vec<String> =
+            super::super::member_work_order_upcall::remote_work_order_tool_defs()
+                .iter()
+                .map(|def| def.name.as_str().to_string())
+                .collect();
+        assert_eq!(operator.len(), 12);
+        assert_eq!(work_orders.len(), 4);
+
+        assert_eq!(offered_names(&dispatcher(None)), operator);
+        assert_eq!(
+            offered_names(&dispatcher(None).offering(true, false)),
+            operator
+        );
+        assert_eq!(
+            offered_names(&dispatcher(None).offering(false, true)),
+            work_orders
+        );
+        assert_eq!(
+            offered_names(&dispatcher(None).offering(true, true)),
+            [operator, work_orders].concat()
+        );
+        assert!(offered_names(&dispatcher(None).offering(false, false)).is_empty());
+    }
+
+    /// A call of a tool of a family that is not offered is answered as a
+    /// tool this dispatcher does not have, before anything is sent. The
+    /// tools no placed member has (the WorkGraph item tools and the other
+    /// order tools) are not found whatever is offered.
+    #[tokio::test]
+    async fn a_call_outside_the_offered_families_is_not_found() {
+        let empty = raw(json!({}));
+        let work_order_call = call("workgraph_order_pending", &empty);
+        let operator_call = call(TOOL_LIST_MEMBERS, &empty);
+
+        let operator_only = dispatcher(None).offering(true, false);
+        assert!(matches!(
+            operator_only.map_call(work_order_call),
+            Err(ToolError::NotFound { .. })
+        ));
+        assert_eq!(
+            operator_only.map_call(operator_call).unwrap(),
+            MemberOperatorOp::ListMembers
+        );
+
+        let work_orders_only = dispatcher(None).offering(false, true);
+        assert!(matches!(
+            work_orders_only.map_call(operator_call),
+            Err(ToolError::NotFound { .. })
+        ));
+        assert_eq!(
+            work_orders_only.map_call(work_order_call).unwrap(),
+            MemberOperatorOp::WorkOrderPending {
+                limit: None,
+                cursor: None,
+            }
+        );
+
+        for (operator, work_orders) in [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let offered = dispatcher(None).offering(operator, work_orders);
+            for name in [
+                "workgraph_create",
+                "workgraph_claim",
+                "workgraph_order_offer",
+                "workgraph_order_withdraw",
+                "workgraph_order_close",
+                "workgraph_order_sever",
+                "workgraph_order_list",
+            ] {
+                assert!(
+                    matches!(
+                        offered.map_call(call(name, &empty)),
+                        Err(ToolError::NotFound { .. })
+                    ),
+                    "{name} with operator tools {operator} and work order tools {work_orders}"
+                );
+            }
+        }
+    }
+
+    /// A work order call is sent as its own request: the tool's name is the
+    /// request's name in every typed error, and the request names nothing
+    /// but what the tool's arguments state.
+    #[tokio::test]
+    async fn a_work_order_call_maps_to_its_request() {
+        let offered = dispatcher(None).offering(false, true);
+        let arguments = raw(json!({
+            "order_id": "order_0001",
+            "expected_version": 3,
+            "input_key": "accept-1",
+        }));
+        let op = offered
+            .map_call(call("workgraph_order_accept", &arguments))
+            .unwrap();
+        assert_eq!(op_tool_name(&op), "workgraph_order_accept");
+        assert_eq!(
+            serde_json::to_value(&op).unwrap(),
+            json!({
+                "op": "work_order_accept",
+                "order_id": "order_0001",
+                "expected_version": 3,
+                "input_key": "accept-1",
+            })
+        );
+
+        let with_a_party = raw(json!({
+            "order_id": "order_0001",
+            "expected_version": 3,
+            "input_key": "accept-1",
+            "acceptor": "another-member",
+        }));
+        assert!(matches!(
+            offered.map_call(call("workgraph_order_accept", &with_a_party)),
+            Err(ToolError::InvalidArguments { .. })
+        ));
     }
 
     fn minimal_spawn_spec(member: &str) -> MemberOperatorSpawnSpec {
@@ -1601,6 +1783,48 @@ mod tests {
         };
         assert!(!spec.requested_tool_access_policy_present);
         assert_eq!(spec.resolved_tool_access_policy, None);
+    }
+
+    /// The upcall lane carries no kickoff-notices choice. A spawn's
+    /// `kickoff_notices` is a host's option and no agent-facing tool takes
+    /// it: this surface lists no such argument, and a placed member's
+    /// `spawn_member` or `spawn_many_members` call that states one is refused
+    /// as invalid arguments, like every argument the surface does not
+    /// define.
+    #[tokio::test]
+    async fn a_placed_members_spawn_call_that_states_kickoff_notices_is_refused() {
+        let d = dispatcher(None);
+        let listed: Vec<String> = d
+            .tools()
+            .iter()
+            .filter(|tool| tool.input_schema.to_string().contains("kickoff_notices"))
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert!(
+            listed.is_empty(),
+            "tools that list kickoff_notices: {listed:?}"
+        );
+
+        let args = raw(json!({
+            "profile": "worker", "member_id": "b21", "kickoff_notices": "off",
+        }));
+        assert!(matches!(
+            d.map_call(call(TOOL_SPAWN_MEMBER, &args)),
+            Err(ToolError::InvalidArguments { .. })
+        ));
+        let args = raw(json!({
+            "specs": [{"profile": "worker", "member_id": "b21", "kickoff_notices": "off"}],
+        }));
+        assert!(matches!(
+            d.map_call(call(TOOL_SPAWN_MANY_MEMBERS, &args)),
+            Err(ToolError::InvalidArguments { .. })
+        ));
+        // The same call without the argument is taken.
+        let args = raw(json!({"profile": "worker", "member_id": "b21"}));
+        assert!(matches!(
+            d.map_call(call(TOOL_SPAWN_MEMBER, &args)),
+            Ok(MemberOperatorOp::SpawnMember(_))
+        ));
     }
 
     /// T-4: `UpcallToolOutcome` roundtrip — Ok and every ToolError class

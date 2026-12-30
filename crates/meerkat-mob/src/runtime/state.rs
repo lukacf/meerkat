@@ -468,7 +468,26 @@ pub(super) struct SubmitWorkPayload {
 #[derive(Debug)]
 pub(super) struct AttentionContinuationDelivery {
     pub(super) input: meerkat_runtime::ContinuationInput,
-    pub(super) admission_tx: super::handle::MemberInputAdmissionSender,
+    pub(super) admission_tx: oneshot::Sender<AttentionAdmission>,
+}
+
+/// Only the actor can attest that its rejection preceded the ingress
+/// effect. A dropped sender is not evidence of a refusal.
+#[derive(Debug)]
+pub(super) enum AttentionAdmission {
+    RejectedBeforeIngress,
+    #[cfg(feature = "runtime-adapter")]
+    Admitted(super::handle::MemberInputAdmission),
+}
+
+impl AttentionContinuationDelivery {
+    pub(super) fn reject_before_ingress(delivery: Option<Box<Self>>) {
+        if let Some(delivery) = delivery {
+            let _ = delivery
+                .admission_tx
+                .send(AttentionAdmission::RejectedBeforeIngress);
+        }
+    }
 }
 
 /// Why a WorkGraph attention continuation is refused for a member that is
@@ -790,8 +809,8 @@ pub(super) struct MemberStatusSessionObservation {
     /// Set when the session view was not observed, so `output_preview` and
     /// `tokens_used` are not observations.
     pub(super) preview_unavailable: Option<super::handle::MemberPreviewUnavailable>,
-    /// The store's refusal of the session's read, when it refuses until its
-    /// realm is reopened (`preview_unavailable` is then `StoreRefused`).
+    /// The store's refusal of the session's read, when the store refuses it
+    /// now (`preview_unavailable` is then `StoreRefused`).
     pub(super) store_refusal: Option<meerkat_runtime::store::RuntimeStoreError>,
     pub(super) observed_at_ms: u64,
 }
@@ -862,8 +881,11 @@ pub(super) enum ScopeAdmissionSubject {
 }
 
 /// Which release of a member a [`MobCommand::ReleaseMember`] is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::runtime) enum MemberReleaseKind {
+    /// A committed store-owned edit may release only the registration it
+    /// observed. A wake can replace that registration on the same scope.
+    BuildUpdate(Arc<meerkat_runtime::RuntimeSessionRegistrationWitness>),
     /// The member is put to rest: its live materialization is released and
     /// nothing is recorded about the owner its dispatched work reports to.
     Resting,
@@ -1123,6 +1145,12 @@ pub(super) enum MobCommand {
     ClearOwnerArchiveCleanup {
         reply_tx: oneshot::Sender<Result<super::handle::OwnerArchiveCleanupClear, MobError>>,
     },
+    /// The host gives the mob the owner of its placed members' operations
+    /// ([`super::handle::MobHandle::ensure_owner_bridge_session`]).
+    EnsureOwnerBridgeSession {
+        offered: SessionId,
+        reply_tx: oneshot::Sender<Result<SessionId, MobError>>,
+    },
     /// Release a live member's materialization, keeping it seated
     /// ([`super::handle::MobHandle::release_member`]). With a scope
     /// ([`super::handle::MobHandle::release_member_at_scope`]) only the
@@ -1208,6 +1236,9 @@ pub(super) enum MobCommand {
     },
     ResumeLifecycleMemberReady {
         work: std::sync::Arc<super::actor::ExplicitResumeMemberWork>,
+        /// Only a provisioned migration applied its draft. Keeping an
+        /// existing actor authorizes no change to its retained inputs.
+        applied_migration: Option<super::fork_build::RetainedOverlayOrigin>,
         recovered_endpoint: Option<meerkat_core::comms::TrustedPeerDescriptor>,
         decision_tx: oneshot::Sender<super::actor::ExplicitResumeMemberDecision>,
     },
@@ -1366,6 +1397,7 @@ pub(super) enum MobCommand {
     },
     FlowStatus {
         run_id: RunId,
+        live_only: bool,
         reply_tx: oneshot::Sender<Result<Option<MobRun>, MobError>>,
     },
     CommitFlowRunCommand {
@@ -2677,6 +2709,7 @@ impl MobCommand {
             Self::ReleaseMemberRunStarts { .. } => ShutdownAnswerClass::CallerRequest,
             Self::ResolveMemberBuildPreparation { .. } => ShutdownAnswerClass::CallerRequest,
             Self::ClearOwnerArchiveCleanup { .. } => ShutdownAnswerClass::CallerRequest,
+            Self::EnsureOwnerBridgeSession { .. } => ShutdownAnswerClass::CallerRequest,
             Self::PlanDormantSeats { .. } => ShutdownAnswerClass::CallerRequest,
             Self::PlanMemberRotation { .. } => ShutdownAnswerClass::CallerRequest,
             Self::StartMemberRotation { .. } => ShutdownAnswerClass::CallerRequest,
@@ -2820,6 +2853,7 @@ impl MobCommand {
             Self::MarkMemberRefusedByEndedOwner { .. } => "MarkMemberRefusedByEndedOwner",
             Self::ReleaseMember { .. } => "ReleaseMember",
             Self::ClearOwnerArchiveCleanup { .. } => "ClearOwnerArchiveCleanup",
+            Self::EnsureOwnerBridgeSession { .. } => "EnsureOwnerBridgeSession",
             Self::StartupMemberRecovered { .. } => "StartupMemberRecovered",
             Self::ReloadMemberRegistration { .. } => "ReloadMemberRegistration",
             Self::ResumeLifecycleReadinessResolved { .. } => "ResumeLifecycleReadinessResolved",

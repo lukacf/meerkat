@@ -285,13 +285,22 @@ where
             Some(_) => runtime.ops_lifecycle_registry(session_id).await,
             None => None,
         };
-        let base: Arc<dyn JobDeliverySink> =
-            Arc::new(SessionServiceDeliverySink { service, runtime });
+        let base: Arc<dyn JobDeliverySink> = Arc::new(SessionServiceDeliverySink {
+            service,
+            runtime: Arc::clone(&runtime),
+        });
         let sink: Arc<dyn JobDeliverySink> = match (operations, &self.realm_id) {
-            (Some(operations), Some(realm_id)) => Arc::new(JobAwaitDeliverySink::new(
-                JobAwaitCoordinator::new(realm_id.clone(), self.jobs.clone(), operations),
-                base,
-            )),
+            // The registry is the one of the session's registration at this
+            // moment. A registration can leave the session before the
+            // delivery is applied, so the sink asks the runtime again when
+            // it meets a registry that is no longer the session's.
+            (Some(operations), Some(realm_id)) => {
+                Arc::new(JobAwaitDeliverySink::with_registration_now(
+                    JobAwaitCoordinator::new(realm_id.clone(), self.jobs.clone(), operations),
+                    runtime,
+                    base,
+                ))
+            }
             _ => base,
         };
         Some(match serving {

@@ -316,6 +316,45 @@ mod tests {
         Ok(())
     }
 
+    /// Nano Banana 3 is planned as the model the request names, on the native
+    /// route, with the image size a model that takes one is sent.
+    #[test]
+    fn profile_plans_nano_banana_3_as_the_named_model() -> Result<(), Box<dyn std::error::Error>> {
+        let request = generate_request(json!({}))?;
+        let profile = gemini_image_profile("gemini-nano-banana-3");
+
+        let resolution = GeminiImageGenerationProfile
+            .resolve_execution_plan(
+                operation_id()?,
+                &profile,
+                &request,
+                capabilities(),
+                NonZeroU32::MIN,
+            )
+            .map_err(|err| std::io::Error::other(format!("resolve plan: {err:?}")))?;
+
+        assert_eq!(
+            resolution.provider_call_model.as_str(),
+            "gemini-nano-banana-3"
+        );
+        assert_eq!(resolution.execution_plan.provider.0, "gemini");
+        assert_eq!(
+            resolution.execution_plan.backend,
+            ImageGenerationBackendKind::NativeModel
+        );
+        assert!(resolution.execution_plan.requires_scoped_override());
+        let plan: GeminiImageTurnPlan =
+            serde_json::from_value(resolution.execution_plan.provider_plan)?;
+        assert_eq!(
+            plan.output,
+            GeminiImageOutputOptions {
+                aspect_ratio: GeminiImageAspectRatio::Square1x1,
+                image_size: Some(GeminiImageSize::OneK),
+            }
+        );
+        Ok(())
+    }
+
     #[test]
     fn catalog_rejects_non_image_gemini_models() {
         assert!(image_generation_model(Provider::Gemini, "gemini-3.5-flash").is_none());

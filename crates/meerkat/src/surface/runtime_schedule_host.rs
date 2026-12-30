@@ -5,17 +5,16 @@ use async_trait::async_trait;
 #[cfg(feature = "comms")]
 use super::configure_peer_ingress;
 use super::schedule_host::{
-    ScheduleAdmissionFence, accept_fenced_schedule_runtime_input_with_reconciliation,
-    schedule_runtime_correlation_id, schedule_runtime_delivery_idempotency_key,
-    scheduled_turn_context,
+    ScheduleAdmissionFence, accept_scheduled_runtime_input, schedule_runtime_correlation_id,
+    schedule_runtime_delivery_idempotency_key, scheduled_turn_context,
 };
 use super::{
     NoopScheduleMobHost, PersistentRuntimeExecutor, ScheduleAdmissionOutcome,
     ScheduledEventDispatch, ScheduledPromptDispatch, SharedScheduleTargetAdapter,
     SurfaceScheduleMobHost, SurfaceScheduleSessionHost, SurfaceSessionRecoveryContext,
     SurfaceSessionRecoveryOverrides, build_recovered_session,
-    materialize_session_with_reserved_admission_and_actor_slot,
-    recover_mob_member_identity_from_session_target, schedule_host_supported, spawn_schedule_host,
+    materialize_session_with_reserved_admission_and_actor_slot, schedule_host_supported,
+    spawn_schedule_host, try_recover_mob_member_identity_from_session_target,
 };
 use crate::{
     Config, CreateSessionRequest, PersistentSessionService, ScheduleDomainError, ScheduleService,
@@ -113,11 +112,11 @@ pub fn spawn_runtime_backed_schedule_host<B: SessionAgentBuilder + 'static>(
 /// host stops. See [`spawn_schedule_host`].
 ///
 /// With a `workgraph_service`, the host also serves the waits of that
-/// service's store ([`SharedScheduleTargetAdapter::with_workgraph_waits`]):
-/// while it runs, `workgraph_wait` is offered by the tool surfaces over the
-/// same store handle, each deadline is a schedule of `schedule_service`, and
-/// each owed wake is delivered once through `service`. The surface writes
-/// nothing more for it.
+/// service's store. While it runs, tool surfaces over the same store handle
+/// offer `workgraph_wait` and each deadline is a schedule of `schedule_service`.
+/// The host judges each wake using the service's audience membership source
+/// and session resolver. Without a source, no recipient inherits an audience
+/// from the host.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_runtime_backed_schedule_host_with_mobs<B: SessionAgentBuilder + 'static>(
     service: Arc<PersistentSessionService<B>>,
@@ -130,7 +129,6 @@ pub fn spawn_runtime_backed_schedule_host_with_mobs<B: SessionAgentBuilder + 'st
     workgraph_service: Option<WorkGraphService>,
     owner_id: impl Into<String>,
 ) -> Option<super::ScheduleHostHandle> {
-    let workgraph_store = served_workgraph_store(workgraph_service.as_ref());
     spawn_schedule_session_host(
         RuntimeBackedScheduleSessionHost::new(
             service,
@@ -141,7 +139,6 @@ pub fn spawn_runtime_backed_schedule_host_with_mobs<B: SessionAgentBuilder + 'st
         schedule_service,
         mob_host,
         runnable_host,
-        workgraph_store,
         owner_id,
     )
 }
@@ -171,7 +168,6 @@ pub fn spawn_runtime_backed_schedule_host_with_mobs_and_continuations<
     continuations: Arc<crate::ContinuationHostBindings>,
     owner_id: impl Into<String>,
 ) -> Option<super::ScheduleHostHandle> {
-    let workgraph_store = served_workgraph_store(workgraph_service.as_ref());
     spawn_schedule_session_host(
         RuntimeBackedScheduleSessionHost::new(
             service,
@@ -183,16 +179,8 @@ pub fn spawn_runtime_backed_schedule_host_with_mobs_and_continuations<
         schedule_service,
         mob_host,
         runnable_host,
-        workgraph_store,
         owner_id,
     )
-}
-
-/// The WorkGraph store whose waits a host over `workgraph_service` serves.
-fn served_workgraph_store(
-    workgraph_service: Option<&WorkGraphService>,
-) -> Option<Arc<dyn meerkat_workgraph::WorkGraphStore>> {
-    workgraph_service.map(|service| Arc::clone(service.store()))
 }
 
 fn spawn_schedule_session_host<B: SessionAgentBuilder + 'static>(
@@ -200,7 +188,6 @@ fn spawn_schedule_session_host<B: SessionAgentBuilder + 'static>(
     schedule_service: ScheduleService,
     mob_host: Arc<dyn SurfaceScheduleMobHost>,
     runnable_host: Option<Arc<dyn ScheduleRunnableHost>>,
-    workgraph_store: Option<Arc<dyn meerkat_workgraph::WorkGraphStore>>,
     owner_id: impl Into<String>,
 ) -> Option<super::ScheduleHostHandle> {
     if !schedule_host_supported(schedule_service.store().kind()) {
@@ -212,7 +199,6 @@ fn spawn_schedule_session_host<B: SessionAgentBuilder + 'static>(
         schedule_service.clone(),
         mob_host,
         runnable_host,
-        workgraph_store,
     );
     Some(spawn_schedule_host(
         schedule_service,
@@ -231,46 +217,44 @@ fn compose_schedule_target_adapter<B: SessionAgentBuilder + 'static>(
     schedule_service: ScheduleService,
     mob_host: Arc<dyn SurfaceScheduleMobHost>,
     runnable_host: Option<Arc<dyn ScheduleRunnableHost>>,
-    workgraph_store: Option<Arc<dyn meerkat_workgraph::WorkGraphStore>>,
 ) -> SharedScheduleTargetAdapter {
-    let wake_reader = session_host.wake_reader();
-    compose_schedule_target_adapter_over(
-        Arc::new(session_host),
-        wake_reader,
+    let session_host = Arc::new(session_host);
+    let adapter = compose_schedule_target_adapter_over(
+        session_host.clone(),
+        session_host.wake_reader(),
         schedule_service,
         mob_host,
         runnable_host,
-        workgraph_store,
-    )
+    );
+    // Membership and the session resolver belong to the service, not its store.
+    #[cfg(not(target_arch = "wasm32"))]
+    let adapter = match session_host.workgraph_service.as_ref() {
+        Some(service) if service.audience_membership_installed() => {
+            adapter.with_workgraph_waits_judged_by(service)
+        }
+        Some(service) => adapter.with_workgraph_waits(Arc::clone(service.store())),
+        None => adapter,
+    };
+    adapter
 }
 
-/// [`compose_schedule_target_adapter`] over a session host and the reader
-/// that host made.
+/// Compose the session host and its wake reader before attaching any waits.
 fn compose_schedule_target_adapter_over(
     session_host: Arc<dyn SurfaceScheduleSessionHost>,
     wake_reader: Option<Arc<dyn meerkat_schedule::ScheduleWakeReader>>,
     schedule_service: ScheduleService,
     mob_host: Arc<dyn SurfaceScheduleMobHost>,
     runnable_host: Option<Arc<dyn ScheduleRunnableHost>>,
-    workgraph_store: Option<Arc<dyn meerkat_workgraph::WorkGraphStore>>,
 ) -> SharedScheduleTargetAdapter {
     let adapter = SharedScheduleTargetAdapter::new(schedule_service, session_host, mob_host);
     let adapter = match runnable_host {
         Some(runnable_host) => adapter.with_runnable_host(runnable_host),
         None => adapter,
     };
-    let adapter = match wake_reader {
+    match wake_reader {
         Some(wake_reader) => adapter.with_wake_reader(wake_reader),
         None => adapter,
-    };
-    #[cfg(not(target_arch = "wasm32"))]
-    let adapter = match workgraph_store {
-        Some(store) => adapter.with_workgraph_waits(store),
-        None => adapter,
-    };
-    #[cfg(target_arch = "wasm32")]
-    let _ = workgraph_store;
-    adapter
+    }
 }
 
 struct RuntimeBackedScheduleSessionHost<B: SessionAgentBuilder> {
@@ -442,8 +426,10 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
             .ok_or_else(|| {
                 ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}"))
             })?;
+        session.validate_for_resume().map_err(schedule_internal)?;
         let mob_member_binding = session
-            .session_metadata()
+            .restored_metadata()
+            .map_err(schedule_internal)?
             .and_then(|metadata| metadata.mob_member_binding);
         let admission = if let Some(binding) = mob_member_binding.as_ref() {
             // A mob member's executor and exact incarnation are owned by the
@@ -451,7 +437,7 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
             // already-serving attachment, but must never reconstruct or
             // replace it with ordinary runtime plumbing. A dormant member is
             // woken by its owner first, as a host delivery wakes it.
-            wake_session_owner_if_unserved(&self.runtime_adapter, session_id).await?;
+            let attachment = serving_mob_attachment(&self.runtime_adapter, session_id).await?;
             let incarnation = self.runtime_adapter.member_incarnation(session_id);
             if incarnation.as_ref().is_some_and(|incarnation| {
                 incarnation.mob_id != binding.mob_id
@@ -464,15 +450,6 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
                 ))
                 .into());
             }
-            let attachment = self
-                .runtime_adapter
-                .current_executor_attachment_witness(session_id)
-                .await
-                .ok_or_else(|| {
-                    ScheduleDomainError::Internal(format!(
-                        "mob-owned session {session_id} has no exact executor attachment"
-                    ))
-                })?;
             ScheduledSessionAdmission::MobOwned {
                 attachment,
                 // `None` deliberately means true PeerOnly at admission, not
@@ -641,7 +618,7 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
             meerkat_runtime::AcceptOutcome,
             Option<meerkat_runtime::CompletionHandle>,
         ),
-        ScheduleDomainError,
+        meerkat_runtime::RuntimeDriverError,
     > {
         match admission {
             ScheduledSessionAdmission::Ordinary => {
@@ -662,7 +639,6 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
                     .await
             }
         }
-        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))
     }
 
     /// [`Self::accept_scheduled_input`] for a scheduled event: the event is
@@ -679,7 +655,7 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
             meerkat_runtime::AcceptOutcome,
             Option<meerkat_runtime::CompletionHandle>,
         ),
-        ScheduleDomainError,
+        meerkat_runtime::RuntimeDriverError,
     > {
         match admission {
             ScheduledSessionAdmission::Ordinary => {
@@ -700,7 +676,6 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
                 )
                 .await,
         }
-        .map_err(|error| ScheduleDomainError::Internal(error.to_string()))
     }
 
     async fn ensure_schedule_peer_ingress(
@@ -763,7 +738,8 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
                 ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}"))
             })?;
         session
-            .session_metadata()
+            .restored_metadata()
+            .map_err(schedule_internal)?
             .map(|metadata| metadata.keep_alive)
             .ok_or_else(|| {
                 ScheduleDomainError::Internal(format!(
@@ -778,22 +754,7 @@ impl<B: SessionAgentBuilder + 'static> RuntimeBackedScheduleSessionHost<B> {
     ) -> Result<(), ScheduleDomainError> {
         #[cfg(feature = "comms")]
         {
-            let session = self
-                .service
-                .load_committed_session_tolerating_tail(session_id)
-                .await
-                .map_err(schedule_internal)?
-                .ok_or_else(|| {
-                    ScheduleDomainError::InvalidSchedule(format!("session not found: {session_id}"))
-                })?;
-            let keep_alive = session
-                .session_metadata()
-                .ok_or_else(|| {
-                    ScheduleDomainError::Internal(format!(
-                        "session {session_id} is missing session metadata"
-                    ))
-                })?
-                .keep_alive;
+            let keep_alive = self.session_keep_alive(session_id).await?;
             configure_peer_ingress(&self.runtime_adapter, &self.service, session_id, keep_alive)
                 .await
                 .map_err(schedule_internal)?;
@@ -862,7 +823,7 @@ impl<B: SessionAgentBuilder + 'static> SurfaceScheduleSessionHost
     for RuntimeBackedScheduleSessionHost<B>
 {
     /// Its prompt and event deliveries admit through
-    /// `accept_fenced_schedule_runtime_input_with_reconciliation` on the
+    /// `accept_scheduled_runtime_input` on the
     /// calling task, under the fence of their own admission.
     fn decides_existing_admission(&self) -> bool {
         true
@@ -915,10 +876,7 @@ impl<B: SessionAgentBuilder + 'static> SurfaceScheduleSessionHost
             return Ok(None);
         };
         let session = self.session_target_owner_identity(session_id).await?;
-        Ok(recover_mob_member_identity_from_session_target(
-            binding,
-            session.as_ref(),
-        ))
+        try_recover_mob_member_identity_from_session_target(binding, session.as_ref())
     }
 
     async fn materialize_session(
@@ -1022,7 +980,7 @@ impl<B: SessionAgentBuilder + 'static> SurfaceScheduleSessionHost
         ));
         prompt_input.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
 
-        accept_fenced_schedule_runtime_input_with_reconciliation(
+        accept_scheduled_runtime_input(
             self.runtime_adapter.as_ref(),
             session_id,
             occurrence,
@@ -1069,10 +1027,10 @@ impl<B: SessionAgentBuilder + 'static> SurfaceScheduleSessionHost
             .await
         {
             Ok(accepted) => accepted,
-            Err(_) => {
-                self.accept_scheduled_input(session_id, redrive, &admission)
-                    .await?
-            }
+            Err(_) => self
+                .accept_scheduled_input(session_id, redrive, &admission)
+                .await
+                .map_err(|error| ScheduleDomainError::Internal(error.to_string()))?,
         };
         match outcome {
             meerkat_runtime::AcceptOutcome::Accepted { .. } => Ok(
@@ -1134,7 +1092,7 @@ impl<B: SessionAgentBuilder + 'static> SurfaceScheduleSessionHost
             render_metadata: dispatch.render_metadata,
         });
 
-        accept_fenced_schedule_runtime_input_with_reconciliation(
+        accept_scheduled_runtime_input(
             self.runtime_adapter.as_ref(),
             session_id,
             occurrence,
@@ -1285,25 +1243,52 @@ impl ScheduledSessionUnready {
     }
 }
 
-/// A scheduled delivery to a session no runtime registration serves asks the
-/// session's owner first: a mob that holds the session's member dormant
-/// wakes it ([`meerkat_core::session_owner_wake`]), and the delivery then
-/// uses the attachment that wake published. A session no owner holds, or
-/// one its owner no longer binds, proceeds as before.
-async fn wake_session_owner_if_unserved(
-    runtime_adapter: &MeerkatMachine,
+/// Obtain the attachment from the same read that says this member is
+/// served. An owner wake is for an unregistered session only. A handoff
+/// already in progress leaves the occurrence for the scheduler to retry.
+async fn serving_mob_attachment(
+    runtime_adapter: &Arc<MeerkatMachine>,
     session_id: &SessionId,
-) -> Result<(), ScheduleDomainError> {
-    if runtime_adapter.contains_session(session_id).await {
-        return Ok(());
-    }
-    match meerkat_core::session_owner_wake::SessionOwnerWakeRegistry::global()
-        .wake(session_id)
-        .await
-    {
-        None | Some(Ok(_)) => Ok(()),
-        Some(Err(error)) => Err(session_owner_wake_schedule_error(session_id, error)),
-    }
+) -> Result<meerkat_runtime::RuntimeExecutorAttachmentWitness, ScheduleDomainError> {
+    use meerkat_core::session_owner_wake::{SessionOwnerWakeOutcome, SessionOwnerWakeRegistry};
+    use meerkat_runtime::{RuntimeDetachedUnregister, RuntimeSessionAttachmentState};
+
+    let registry = SessionOwnerWakeRegistry::global();
+    let retry = match runtime_adapter.session_attachment_state(session_id).await {
+        RuntimeSessionAttachmentState::Attached(attachment)
+        | RuntimeSessionAttachmentState::ReloadRequired {
+            attachment: Some(attachment),
+            ..
+        } => return Ok(attachment),
+        RuntimeSessionAttachmentState::Unregistered => {
+            let wake = registry
+                .wake(session_id)
+                .await
+                .transpose()
+                .map_err(|error| session_owner_wake_schedule_error(session_id, error))?;
+            if let Some(attachment) = runtime_adapter
+                .current_executor_attachment_witness(session_id)
+                .await
+            {
+                return Ok(attachment);
+            }
+            matches!(wake, Some(SessionOwnerWakeOutcome::Ready))
+        }
+        RuntimeSessionAttachmentState::Detached { unregister, .. } => match unregister {
+            RuntimeDetachedUnregister::InFlight => true,
+            RuntimeDetachedUnregister::NotStarted => registry.owned(session_id),
+            RuntimeDetachedUnregister::Failed(error) => return Err(schedule_internal(error)),
+        },
+        RuntimeSessionAttachmentState::ReloadRequired {
+            attachment: None, ..
+        } => false,
+    };
+    let detail = format!("mob-owned session {session_id} has no exact executor attachment");
+    Err(if retry {
+        ScheduleDomainError::DeliveryRepairDeferred { detail }
+    } else {
+        ScheduleDomainError::Internal(detail)
+    })
 }
 
 /// A refused owner wake, as a scheduled delivery reports it. A retryable
@@ -1589,7 +1574,6 @@ mod tests {
                     "mob targets unsupported in this test",
                 )),
                 None,
-                None,
             );
             assert_eq!(
                 adapter.has_wake_reader(),
@@ -1597,6 +1581,158 @@ mod tests {
                 "the adapter holds a wake reader exactly when the host has a WorkGraph service"
             );
         }
+    }
+
+    /// A host's own grant gives neither holder a wake. When the runtime host
+    /// is composed with a membership source over the same store, only the
+    /// holder in the audience is admitted, under the original wake key.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn runtime_waits_judge_each_holder_by_the_hosts_membership_source() {
+        use meerkat_workgraph::{
+            ClaimWorkItemRequest, MemoryWorkGraphStore, WorkAudience, WorkGraphAudienceGrant,
+            WorkGraphAudienceMembership, WorkGraphError, WorkGraphStore as _, WorkNamespace,
+            WorkOwner, WorkOwnerKey,
+        };
+        use serde_json::json;
+
+        struct OneMember(WorkOwnerKey, WorkAudience);
+
+        #[async_trait]
+        impl WorkGraphAudienceMembership for OneMember {
+            async fn grant_for(
+                &self,
+                caller: &WorkOwnerKey,
+            ) -> Result<WorkGraphAudienceGrant, WorkGraphError> {
+                Ok(if caller == &self.0 {
+                    WorkGraphAudienceGrant::member_of([self.1.clone()])
+                } else {
+                    WorkGraphAudienceGrant::outside_every_audience()
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (host, service, _continuations) = build_announcing_schedule_host(&temp);
+        let runtime = &host.runtime_adapter;
+        let mut create = sample_materialization_spec();
+        create.comms_name = None;
+        let session = || async {
+            host.materialize_session(&sample_occurrence(), &create)
+                .await
+                .expect("materialize a live session")
+        };
+        let waiter = session().await;
+        let inside = session().await;
+        let outside = session().await;
+        let owner = |id: &SessionId| WorkOwnerKey::session(id.to_string()).expect("session key");
+
+        let store = MemoryWorkGraphStore::new();
+        store.opt_into_named_audiences().await.expect("opt in");
+        let audience = WorkAudience::new("finance").expect("audience");
+        let writer =
+            WorkGraphService::with_scope(Arc::new(store), "realm-a", WorkNamespace::default())
+                .with_audience_grant(WorkGraphAudienceGrant::host().assigning([audience.clone()]));
+        let deadline = chrono::Utc::now() + chrono::Duration::hours(1);
+        let wait_for = |holder| async {
+            let item = writer
+                .create_with_audience(
+                    serde_json::from_value(json!({"title": "held report"}))
+                        .expect("create request"),
+                    audience.clone(),
+                )
+                .await
+                .expect("create an item in the audience");
+            writer
+                .claim(ClaimWorkItemRequest {
+                    id: item.id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: item.revision,
+                    owner: WorkOwner::new(holder),
+                    lease_seconds: None,
+                    lease_expires_at: None,
+                })
+                .await
+                .expect("claim the item for its holder");
+            let wait = writer
+                .open_wait(
+                    serde_json::from_value(json!({
+                        "id": item.id,
+                        "until": "closed",
+                        "deadline_at": deadline,
+                        "waiter": {"kind": "session", "session_id": waiter},
+                    }))
+                    .expect("wait request"),
+                )
+                .await
+                .expect("open the wait");
+            format!("workgraph-wait:{}:owner", wait.wait_id)
+        };
+        let inside_key = wait_for(owner(&inside)).await;
+        let outside_key = wait_for(owner(&outside)).await;
+        let schedules =
+            ScheduleService::new(Arc::new(meerkat_schedule::MemoryScheduleStore::new()));
+        let adapter_for = |workgraph: WorkGraphService| {
+            compose_schedule_target_adapter(
+                RuntimeBackedScheduleSessionHost::new(
+                    Arc::clone(&service),
+                    Arc::clone(runtime),
+                    SessionBuildOptions::default(),
+                    Some(workgraph),
+                ),
+                schedules.clone(),
+                Arc::new(NoopScheduleMobHost::new("session targets only")),
+                None,
+            )
+        };
+
+        // Observe the deadlines directly. The store-only path serves waits,
+        // but the writer's own standing is not a grant to either holder.
+        let first = adapter_for(writer.clone())
+            .observe_and_deliver_workgraph_wakes(deadline + chrono::Duration::seconds(1))
+            .await
+            .expect("a host without a membership source serves waits");
+        assert!(first.failures.is_empty(), "{first:?}");
+        for (holder, key) in [(&inside, &inside_key), (&outside, &outside_key)] {
+            assert!(
+                first.still_owed.iter().any(|owed| &owed.wake_key == key),
+                "{first:?}"
+            );
+            assert_eq!(durable_wake_admission(runtime, holder, key).await, None);
+        }
+
+        let judging =
+            writer.with_audience_membership(Arc::new(OneMember(owner(&inside), audience)));
+        let pass = adapter_for(judging)
+            .deliver_owed_workgraph_wakes()
+            .await
+            .expect("the recomposed runtime host serves waits");
+        assert!(pass.failures.is_empty(), "{pass:?}");
+        assert!(!pass.delivered.contains(&outside_key), "{pass:?}");
+        assert!(
+            pass.still_owed
+                .iter()
+                .any(|owed| owed.wake_key == outside_key),
+            "{pass:?}"
+        );
+        assert!(
+            runtime
+                .meerkat_machine_spine_snapshot(&outside)
+                .await
+                .expect("the outside session is registered")
+                .inputs
+                .admission_order
+                .is_empty(),
+            "the outside holder receives no input, not even a reduced notice"
+        );
+        assert!(
+            durable_wake_admission(runtime, &inside, &inside_key)
+                .await
+                .is_some(),
+            "the in-audience holder must be admitted under its wake key: {pass:?}"
+        );
+        assert!(pass.delivered.contains(&inside_key), "{pass:?}");
     }
 
     /// The stock composition attaches no expiry host of its own: no stock
@@ -1625,7 +1761,6 @@ mod tests {
             Arc::new(NoopScheduleMobHost::new(
                 "mob targets unsupported in this test",
             )),
-            None,
             None,
         );
         assert!(
@@ -1914,7 +2049,6 @@ mod tests {
             Arc::new(NoopScheduleMobHost::new(
                 "mob targets unsupported in this test",
             )),
-            None,
             None,
         );
         let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
@@ -2400,28 +2534,33 @@ mod tests {
             .await
             .expect("the event is admitted");
         // The dispatch answers once the event is admitted; its turn runs
-        // after. Wait until the model was asked and the session is at rest.
-        let mut history = String::new();
+        // after. Wait until the event is in the committed history and the
+        // session is at rest, then read the history the assertions use: a
+        // history read before the two conditions can be older than the
+        // turn's commit.
+        let holds_the_event = |history: &str| {
+            history.contains("the scheduled event body") || history.contains("schedule.fired")
+        };
         for _ in 0..600 {
-            history = committed_history(&service, &session_id).await;
-            let asked = requests.lock().expect("request capture").len() > before;
+            let committed = holds_the_event(&committed_history(&service, &session_id).await);
             let at_rest = !service
                 .read(&session_id)
                 .await
                 .expect("read the session")
                 .state
                 .is_active;
-            if asked && at_rest {
+            if committed && at_rest {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        let history = committed_history(&service, &session_id).await;
 
         let of_the_turn: Vec<String> = requests.lock().expect("request capture")[before..].to_vec();
         assert!(!of_the_turn.is_empty(), "the event's turn asked the model");
 
         assert!(
-            history.contains("the scheduled event body") || history.contains("schedule.fired"),
+            holds_the_event(&history),
             "the event's turn ran and the event is in the history: {history}"
         );
         // The occurrence's id alone is no sign of the line: the turn's
@@ -2879,6 +3018,224 @@ mod tests {
             .expect("discard fixture session");
     }
 
+    /// Whose member's session a stored session is, as the runtime host
+    /// answers it from the session's stored record. Asked with a resumable
+    /// session target, a session a mob seated a member in is answered with
+    /// that member's identity target and the binding's action. A session
+    /// whose record names no member, a session the service holds no record
+    /// of, and a session target of the exact form are answered nothing, and
+    /// none of them is an error.
+    #[cfg(all(
+        feature = "session-store",
+        feature = "comms",
+        feature = "jsonl-store",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn the_runtime_host_says_whose_members_session_a_stored_session_is() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service_runtime = Arc::new(
+            crate::CommsRuntime::inproc_only("schedule-member-session-recovery-runtime")
+                .expect("service comms runtime"),
+        );
+        let (service, runtime_adapter) =
+            build_comms_test_service(&temp, Arc::clone(&service_runtime)).await;
+
+        let mut of_a_member = make_runtime_backed_request("a-members-session", true);
+        of_a_member
+            .build
+            .as_mut()
+            .expect("fixture request carries build options")
+            .mob_member_binding = Some(meerkat_core::MobMemberBinding {
+            mob_id: "crew".to_string(),
+            role: "worker".to_string(),
+            member: "scout".to_string(),
+        });
+        let members = service
+            .create_session(of_a_member)
+            .await
+            .expect("persist the member's session")
+            .session_id;
+        let nobodys = service
+            .create_session(make_runtime_backed_request("a-session-of-its-own", true))
+            .await
+            .expect("persist a session of no member")
+            .session_id;
+
+        let host = RuntimeBackedScheduleSessionHost::new(
+            Arc::clone(&service),
+            Arc::clone(&runtime_adapter),
+            SessionBuildOptions::default(),
+            None,
+        );
+        let action = meerkat_schedule::ScheduledSessionAction::Prompt {
+            prompt: ContentInput::Text("a wake".to_string()),
+            system_prompt: None,
+            render_metadata: None,
+            skill_refs: Vec::new(),
+            additional_instructions: Vec::new(),
+        };
+        let resumable = |session_id: &SessionId| SessionTargetBinding::ResumableSession {
+            session_id: session_id.clone(),
+            action: action.clone(),
+        };
+
+        let recovered = host
+            .recover_session_target_identity(&resumable(&members))
+            .await
+            .expect("the record of the member's session is read")
+            .expect("the record names a member");
+        let member = crate::surface::parse_mob_member_schedule_identity(recovered.identity())
+            .expect("the identity the record names is a mob member's");
+        assert_eq!(
+            (member.mob_id.as_str(), member.member.as_str()),
+            ("crew", "scout"),
+            "the member the session's record names"
+        );
+        assert_eq!(recovered.action(), &action, "with the binding's action");
+
+        for (what, binding) in [
+            (
+                "a session whose record names no member",
+                resumable(&nobodys),
+            ),
+            (
+                "a session the service holds no record of",
+                resumable(&SessionId::new()),
+            ),
+            (
+                "a session target of the exact form",
+                SessionTargetBinding::ExactSession {
+                    session_id: members.clone(),
+                    action: action.clone(),
+                },
+            ),
+        ] {
+            let answered = host.recover_session_target_identity(&binding).await;
+            assert!(
+                matches!(answered, Ok(None)),
+                "{what} is answered nothing, without an error: {answered:?}"
+            );
+        }
+
+        for session_id in [&members, &nobodys] {
+            service
+                .discard_live_session(session_id)
+                .await
+                .expect("discard fixture session");
+        }
+    }
+
+    /// A member's session that was archived. As a session it has ended: the
+    /// runtime host states that it is durably gone. Its stored record still
+    /// says whose member's session it was: asked with a resumable session
+    /// target, the host answers the member, as it did before the archive.
+    #[cfg(all(
+        feature = "session-store",
+        feature = "comms",
+        feature = "jsonl-store",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn the_runtime_host_says_whose_members_session_an_archived_session_was() {
+        use crate::surface::WakeSessionStanding;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let service_runtime = Arc::new(
+            crate::CommsRuntime::inproc_only("schedule-archived-member-session-runtime")
+                .expect("service comms runtime"),
+        );
+        let (service, runtime_adapter) =
+            build_comms_test_service(&temp, Arc::clone(&service_runtime)).await;
+
+        let mut of_a_member = make_runtime_backed_request("an-archived-members-session", true);
+        of_a_member
+            .build
+            .as_mut()
+            .expect("fixture request carries build options")
+            .mob_member_binding = Some(meerkat_core::MobMemberBinding {
+            mob_id: "crew".to_string(),
+            role: "worker".to_string(),
+            member: "scout".to_string(),
+        });
+        let members = service
+            .create_session(of_a_member)
+            .await
+            .expect("persist the member's session")
+            .session_id;
+
+        let host = RuntimeBackedScheduleSessionHost::new(
+            Arc::clone(&service),
+            Arc::clone(&runtime_adapter),
+            SessionBuildOptions::default(),
+            None,
+        );
+        let resumable = SessionTargetBinding::ResumableSession {
+            session_id: members.clone(),
+            action: meerkat_schedule::ScheduledSessionAction::Prompt {
+                prompt: ContentInput::Text("a wake".to_string()),
+                system_prompt: None,
+                render_metadata: None,
+                skill_refs: Vec::new(),
+                additional_instructions: Vec::new(),
+            },
+        };
+        let whose = |recovered: Option<IdentityTargetBinding>| {
+            recovered
+                .as_ref()
+                .and_then(|identity| {
+                    crate::surface::parse_mob_member_schedule_identity(identity.identity())
+                })
+                .map(|member| (member.mob_id, member.member))
+        };
+        let the_member = Some(("crew".to_string(), "scout".to_string()));
+
+        let standing = host
+            .wake_session_standing(&members)
+            .await
+            .expect("the standing of the member's session is read");
+        assert!(
+            !matches!(standing, WakeSessionStanding::Ended { .. }),
+            "before its archive the session has not ended: {standing:?}"
+        );
+        assert_eq!(
+            whose(
+                host.recover_session_target_identity(&resumable)
+                    .await
+                    .expect("the record of the member's session is read")
+            ),
+            the_member,
+            "before its archive the record names the member"
+        );
+
+        service
+            .archive_with_machine_protocol(
+                &members,
+                meerkat_session::MachineSessionArchiveProtocol::from_machine(
+                    runtime_adapter.as_ref(),
+                ),
+            )
+            .await
+            .expect("archive the member's session through machine authority");
+
+        let standing = host
+            .wake_session_standing(&members)
+            .await
+            .expect("the standing of an archived session is read");
+        assert!(
+            matches!(standing, WakeSessionStanding::Ended { .. }),
+            "an archived session has ended as a session: {standing:?}"
+        );
+        assert_eq!(
+            whose(
+                host.recover_session_target_identity(&resumable)
+                    .await
+                    .expect("the record of an archived session is read")
+            ),
+            the_member,
+            "the record of an archived session still names the member"
+        );
+    }
+
     #[cfg(all(
         feature = "session-store",
         feature = "comms",
@@ -3160,15 +3517,19 @@ mod tests {
                 "attempt {attempt}: {refused:?}"
             );
         }
-        if let Err(error) = member_host
+        let missing = member_host
             .recover_live_session_for_realtime_open(&session_id)
             .await
-        {
-            assert!(
-                !error.is_mob_member_session_addressed_by_id(),
-                "the member live host is never refused as a session-scoped surface: {error:?}"
-            );
-        }
+            .expect_err("a cold member needs its mob to restore its actor and ingress");
+        assert!(
+            matches!(missing, meerkat_core::service::SessionError::NotFound { id } if id == session_id)
+        );
+        assert!(
+            !service
+                .live_session_present_for_realtime_open(&session_id)
+                .await
+                .expect("check actor after refused recovery")
+        );
 
         let _ = service.discard_live_session(&session_id).await;
         runtime_adapter
@@ -3326,7 +3687,7 @@ mod tests {
                 .await?,
             ));
             prompt.header.correlation_id = Some(schedule_runtime_correlation_id(identity)?);
-            accept_fenced_schedule_runtime_input_with_reconciliation(
+            accept_scheduled_runtime_input(
                 self.runtime.as_ref(),
                 session_id,
                 occurrence,
@@ -3360,6 +3721,108 @@ mod tests {
                 "this host delivers prompts only".to_string(),
             ))
         }
+    }
+
+    /// The member releases its attachment between capture and the first
+    /// admission. The same occurrence can still reach its successor once.
+    #[cfg(all(
+        feature = "session-store",
+        feature = "comms",
+        feature = "jsonl-store",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn build_release_defers_a_stale_fence_then_delivers_one_input_on_recovery() {
+        use meerkat_schedule::{RuntimeDeliveryOutcome, ScheduleTargetDelivery as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let (service, runtime, session) = live_peer_only_mob_session(&temp, "release-fence").await;
+        let stale_attachment = serving_mob_attachment(&runtime, &session).await.unwrap();
+        let occurrence = exact_session_occurrence(&session, 1);
+        let identity = ScheduleDeliveryIdentity::for_occurrence(&occurrence);
+        let targets = |host: Arc<dyn SurfaceScheduleSessionHost>| {
+            SharedScheduleTargetAdapter::new(
+                ScheduleService::new(Arc::new(meerkat_schedule::MemoryScheduleStore::new())),
+                host,
+                Arc::new(NoopScheduleMobHost::new("mob targets unused here")),
+            )
+        };
+        let stale = targets(Arc::new(StaleFenceHost {
+            runtime: Arc::clone(&runtime),
+            stale_attachment: stale_attachment.clone(),
+        }));
+
+        service.discard_live_session(&session).await.unwrap();
+        runtime.unregister_session(&session).await.unwrap();
+        assert!(matches!(
+            stale.deliver_occurrence(&occurrence, &identity).await,
+            Err(ScheduleDomainError::DeliveryRepairDeferred { .. })
+        ));
+        assert_eq!(
+            durable_admission(&runtime, &session, &occurrence).await,
+            None
+        );
+        assert!(
+            matches!(
+                serving_mob_attachment(&runtime, &session).await,
+                Err(ScheduleDomainError::Internal(_))
+            ),
+            "a missing owner cannot cause indefinite deferral"
+        );
+
+        let stored = service
+            .load_committed_session_tolerating_tail(&session)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut request = make_runtime_backed_request("release-fence-next", true);
+        request.build.as_mut().unwrap().mob_member_binding =
+            stored.session_metadata().unwrap().mob_member_binding;
+        Box::pin(materialize_session(&service, &runtime, stored, request, {
+            let service = Arc::clone(&service);
+            let runtime = Arc::clone(&runtime);
+            move |id| default_persistent_executor(service, runtime, id)
+        }))
+        .await
+        .unwrap();
+        let serving = serving_mob_attachment(&runtime, &session).await.unwrap();
+        assert_ne!(serving, stale_attachment);
+        let host = targets(Arc::new(RuntimeBackedScheduleSessionHost::new(
+            Arc::clone(&service),
+            Arc::clone(&runtime),
+            SessionBuildOptions::default(),
+            None,
+        )));
+        let first = host
+            .deliver_occurrence(&occurrence, &identity)
+            .await
+            .unwrap();
+        assert_eq!(
+            first.receipt.runtime_outcome,
+            Some(RuntimeDeliveryOutcome::AdmissionAccepted)
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(2), first.completion)
+            .await
+            .unwrap()
+            .unwrap();
+        let admitted = durable_admission(&runtime, &session, &occurrence)
+            .await
+            .unwrap();
+        let replay = host
+            .deliver_occurrence(&occurrence, &identity)
+            .await
+            .unwrap();
+        assert_eq!(
+            replay.receipt.runtime_outcome,
+            Some(RuntimeDeliveryOutcome::AdmissionDeduplicated)
+        );
+        assert_eq!(
+            durable_admission(&runtime, &session, &occurrence).await,
+            Some(admitted)
+        );
+
+        service.discard_live_session(&session).await.unwrap();
+        runtime.unregister_session(&session).await.unwrap();
     }
 
     /// A redelivery whose fence no longer holds admits nothing and answers
@@ -3831,6 +4294,144 @@ mod tests {
                 .expect("session read")
                 .is_none(),
             "no session is materialized for a refused fire"
+        );
+        host.shutdown().await;
+    }
+
+    /// THE SESSION A FIRE BUILDS IS BUILT UNDER THE FIRE'S OWN ID. A
+    /// schedule's fire builds its session under the id it derives from its
+    /// occurrence, and stores it with the peer metadata of the create spec.
+    /// A label named `session_id` in the spec, among its labels or among its
+    /// peer-metadata labels, is a label: it names no session, and no session
+    /// is built under the id it holds.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_fire_builds_its_session_under_its_own_id_whatever_a_label_names() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let persistence = crate::PersistenceBundle::new(
+            Arc::new(meerkat_store::MemoryStore::new()) as Arc<dyn crate::SessionStore>,
+            Arc::new(meerkat_runtime::InMemoryRuntimeStore::new())
+                as Arc<dyn meerkat_runtime::RuntimeStore>,
+            Arc::new(crate::MemoryBlobStore::new()),
+        )
+        .expect("construct runtime authority");
+        let mut builder = crate::FactoryAgentBuilder::new(
+            crate::AgentFactory::new(temp.path().join("sessions")),
+            crate::Config::default(),
+        );
+        builder.default_llm_client = Some(Arc::new(meerkat_client::TestClient::for_provider(
+            meerkat_core::Provider::OpenAI,
+        )));
+        let (service, runtime_adapter) =
+            crate::surface::build_runtime_backed_service(builder, 4, persistence)
+                .expect("compose the runtime-backed service");
+        let service = Arc::new(service);
+        let schedules =
+            ScheduleService::new(Arc::new(meerkat_schedule::MemoryScheduleStore::new())
+                as Arc<dyn meerkat_schedule::ScheduleStore>);
+        let host = spawn_runtime_backed_schedule_host_with_mobs(
+            Arc::clone(&service),
+            runtime_adapter,
+            crate::Config::default(),
+            schedules.clone(),
+            SessionBuildOptions::default(),
+            Arc::new(NoopScheduleMobHost::new("mob targets are not under test")),
+            None,
+            None,
+            "label-named-session",
+        )
+        .expect("a memory schedule store is hosted");
+
+        // The id a label of the spec holds: a well-formed session id, of no
+        // session.
+        let named = SessionId::new();
+        let peer_meta =
+            meerkat_core::PeerMeta::default().with_label("session_id", named.to_string());
+        let mut create = sample_materialization_spec();
+        create.comms_name = None;
+        create
+            .labels
+            .insert("session_id".to_string(), named.to_string());
+        create.peer_meta = Some(peer_meta.clone());
+        let schedule = schedules
+            .create(meerkat_schedule::CreateScheduleRequest {
+                name: Some("label-named-session".to_string()),
+                description: None,
+                trigger: meerkat_schedule::TriggerSpec::Once {
+                    due_at_utc: chrono::Utc::now() - chrono::Duration::seconds(1),
+                },
+                target: crate::TargetBinding::session(SessionTargetBinding::materialize_on_demand(
+                    create,
+                    meerkat_schedule::ScheduledSessionAction::Prompt {
+                        prompt: ContentInput::Text("scheduled check".to_string()),
+                        system_prompt: None,
+                        render_metadata: None,
+                        skill_refs: Vec::new(),
+                        additional_instructions: Vec::new(),
+                    },
+                )),
+                misfire_policy: meerkat_schedule::MisfirePolicy::Skip,
+                overlap_policy: meerkat_schedule::OverlapPolicy::AllowConcurrent,
+                missing_target_policy: meerkat_schedule::MissingTargetPolicy::Skip,
+                labels: Default::default(),
+                planning_horizon_days: Some(1),
+                planning_horizon_occurrences: Some(1),
+            })
+            .await
+            .expect("the schedule is created");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
+        let occurrence = loop {
+            let occurrence = schedules
+                .list_occurrences(&schedule.schedule_id)
+                .await
+                .expect("occurrences")
+                .into_iter()
+                .next()
+                .expect("the planned occurrence");
+            if !matches!(
+                occurrence.phase,
+                meerkat_schedule::OccurrencePhase::Pending
+                    | meerkat_schedule::OccurrencePhase::Claimed
+                    | meerkat_schedule::OccurrencePhase::Dispatching
+                    | meerkat_schedule::OccurrencePhase::AwaitingCompletion
+            ) {
+                break occurrence;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the fire never terminalized: {occurrence:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!(
+            occurrence.phase,
+            meerkat_schedule::OccurrencePhase::Completed,
+            "detail: {:?}",
+            occurrence.failure_detail
+        );
+
+        let own_id = occurrence.materialized_session_id();
+        assert_ne!(own_id, named, "the fire's id is its own");
+        let stored = service
+            .load_authoritative_session(&own_id)
+            .await
+            .expect("session read")
+            .expect("the fire's session is stored under the fire's own id");
+        assert_eq!(
+            stored
+                .session_metadata()
+                .and_then(|metadata| metadata.peer_meta),
+            Some(peer_meta),
+            "the session keeps the peer metadata of its create spec"
+        );
+        assert!(
+            service
+                .load_authoritative_session(&named)
+                .await
+                .expect("session read")
+                .is_none(),
+            "no session is built under the id the label holds"
         );
         host.shutdown().await;
     }

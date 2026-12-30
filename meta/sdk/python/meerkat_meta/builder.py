@@ -6,16 +6,19 @@ import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Literal, Mapping, Sequence
 
 from .agent_builder import _check_schedule_fire_registration
-from ._transport import PersistentTransport
+from ._transport import InitProgress, PersistentTransport, checked_init_progress_handler
 from .errors import GatewayStartupCleanupError, GatewayTransportConflictError, RpcError
 from .identity_first_models import IdentityBootstrapMode, RoleMigrationDeclaration
 from .live import ExperimentalLiveGatewayConfig, OpenAiLiveGatewayConfig
 from .models import AuthBindingRef, NativeRealm, ToolArtifactRef
 
 _log = logging.getLogger("meerkat_meta")
+
+# The shortest console log retention a gateway takes: one hour.
+CONSOLE_LOG_MIN_RETENTION_MS = 60 * 60 * 1_000
 
 if TYPE_CHECKING:
     # Named by the annotation of `MetaBuilder.build`, which imports it when
@@ -36,6 +39,7 @@ class MetaBuilderConfig:
     runtime_store: Any | None = None
     console_read_only: bool | None = None
     console_list_nested_mobs: bool | None = None
+    console_log_retention_ms: int | None = None
     console_fetch_timeout_ms: int | None = None
     console_require_app_auth: bool | None = None
     console_config_path: str | None = None
@@ -48,6 +52,8 @@ class MetaBuilderConfig:
     # ``runtime_options.member_comms_address``; ``None`` sends nothing.
     member_comms_address: str | None = None
     provider_credentials_root: str | None = None
+    # ``runtime_options.session_identity_config_root``; ``None`` sends nothing.
+    session_identity_config_root: str | None = None
     # ``runtime_options.native_realm``; ``None`` sends nothing.
     native_realm: NativeRealm | None = None
     # ``runtime_options.member_auth_binding``; ``None`` sends nothing.
@@ -102,6 +108,25 @@ class MetaBuilderConfig:
     experimental_live_config: ExperimentalLiveGatewayConfig | None = None
     openai_live_config: OpenAiLiveGatewayConfig | None = None
     console_voice_config: OpenAiLiveGatewayConfig | None = None
+    # Observer of the gateway's startup phases (``on_init_progress()``): a
+    # plain function given one InitProgress per meta/init_progress line.
+    # None observes nothing. After every earlier field, so that it moves
+    # none's place.
+    init_progress_handler: Callable[[InitProgress], None] | None = None
+    # ``runtime_options.console_allowed_origins``; None or empty sends
+    # nothing. After the handler, so that it moves no earlier field's place.
+    console_allowed_origins: list[str] | None = None
+    # ``runtime_options.console_mcp`` (``console_mcp()``); ``None`` sends
+    # nothing. After every earlier field too, for the same reason.
+    console_mcp: bool | None = None
+    # Each host registration opts in independently.
+    console_voice_webrtc_camera: bool = False
+    console_voice_instant_connect: bool | Literal["automatic"] = False
+    console_voice_external_live_session_instructions: str | None = None
+    openai_live_webrtc_camera: bool = False
+    openai_live_playback_policy: Literal[
+        "caller_confirmed_snapshots", "provider_managed_unmeasured"
+    ] = "caller_confirmed_snapshots"
 
 
 class MetaBuilder:
@@ -167,6 +192,7 @@ class MetaBuilder:
 
             from meerkat_meta.config import event_log
             Meta.builder().event_log(event_log.memory(batch_size=64))
+            Meta.builder().event_log(event_log.memory(max_events=20_000))
             Meta.builder().event_log(event_log.null())
 
         The gateway accepts only the declared ephemeral storage kinds
@@ -174,13 +200,23 @@ class MetaBuilder:
         events dropped) and rejects anything else at startup. Without this
         call no events are ingested at all.
 
+        The memory store keeps its newest events within ``max_events``
+        events and ``max_bytes`` bytes; a limit that is not named has the
+        gateway's default, and ``unbounded=True`` keeps every event. A
+        launch that names one of the three is refused with
+        :class:`CapabilityUnavailableError`, once ``meta/init`` has
+        settled, by a gateway without the ``event_log_retention`` feature
+        capability: such a gateway would ignore the key and keep every
+        event.
+
         Args:
             config: A typed config (``event_log.memory()`` / ``event_log.null()``)
                 or a raw wire dict.
             storage: Legacy keyword form: an EventLogStore implementation or
                 a storage string; mutually exclusive with ``config``.
             **kwargs: Additional wire fields for the keyword form
-                (batch_size, flush_interval_ms, filter).
+                (batch_size, flush_interval_ms, max_events, max_bytes,
+                unbounded, filter).
         """
         if config is not None and storage is not None:
             raise ValueError("event_log accepts either config or storage=..., not both")
@@ -372,6 +408,47 @@ class MetaBuilder:
         self._config.provider_credentials_root = text
         return self
 
+    def session_identity_config_root(self, path: str | Path) -> MetaBuilder:
+        """Keep the members' comms key pairs under ``path``.
+
+        Emitted as ``runtime_options.session_identity_config_root``. A member
+        on in-process comms has a key pair of its own, one directory per
+        session. With this root the gateway keeps them under
+        ``<path>/.rkat/session_comms_identity`` and looks nowhere else.
+        Without it they are under the per-user default of the account that
+        runs the gateway: ``$XDG_STATE_HOME/meerkat/session_comms_identity``
+        (else ``~/.local/state/meerkat/session_comms_identity``) on Linux,
+        ``~/Library/Application Support/meerkat/session_comms_identity`` on
+        macOS.
+
+        A restored member's comms endpoint must match the one its state
+        recorded, so a start that does not find the key pairs brings every
+        restored member up broken. Keep the root on storage that survives a
+        restart and moves with the state directory, and pass the same root on
+        every reopen: a start on another host with that state and that root
+        then recovers as a restart on the same host does. Turning the root
+        on, or changing it, for members whose key pairs are elsewhere marks
+        each of them broken at the next start: copy their per-session
+        directories into ``<path>/.rkat/session_comms_identity`` first.
+
+        The same root is the user-global convention root of the agents the
+        gateway builds, which Meerkat consults when it resolves skill
+        repositories. Pass an absolute path: the gateway takes the path as it
+        is given and does not check that the directory exists. A relative
+        path is not refused: it resolves against the working directory of
+        the gateway process, which is this host's own when the SDK starts
+        the gateway, so a host started from another directory looks for the
+        key pairs in another place. Opt-in: without this call the gateway
+        keeps the per-user default as before. Mirrors the TypeScript
+        builder's ``sessionIdentityConfigRoot`` and the Rust builder's
+        ``session_identity_config_root``.
+        """
+        text = str(path)
+        if not text.strip():
+            raise ValueError("session_identity_config_root path must not be empty")
+        self._config.session_identity_config_root = text
+        return self
+
     def native_realm(
         self,
         realm_id: str,
@@ -440,8 +517,22 @@ class MetaBuilder:
         self._config.member_auth_binding = binding
         return self
 
-    def openai_live(self, config: OpenAiLiveGatewayConfig) -> MetaBuilder:
-        """Install the public OpenAI Live (``gpt-live-1.1``) host registration.
+    def openai_live(
+        self,
+        config: OpenAiLiveGatewayConfig,
+        *,
+        webrtc_camera: bool = False,
+        playback_policy: Literal[
+            "caller_confirmed_snapshots", "provider_managed_unmeasured"
+        ] = "caller_confirmed_snapshots",
+    ) -> MetaBuilder:
+        """Install the public OpenAI Live stdio registration.
+
+        Set ``webrtc_camera=True`` to use GPT Live 1.2 for a WebRTC peer
+        with optional video. Voice alone defaults to GPT Live 1.1.
+        Set ``playback_policy="provider_managed_unmeasured"`` for continuous
+        media without exact speaker receipts. Transcript rows retain explicit
+        unmeasured provenance. Owner registration and activation still apply.
 
         Serialized as ``runtime_options.openai_live``. Disabled by default and
         requires a gateway binary compiled with ``openai-live``. It exposes
@@ -450,20 +541,52 @@ class MetaBuilder:
         """
         if not isinstance(config, OpenAiLiveGatewayConfig):
             raise TypeError("openai_live requires OpenAiLiveGatewayConfig")
-        config.to_dict()
+        config.to_dict(webrtc_camera=webrtc_camera)
+        if playback_policy not in (
+            "caller_confirmed_snapshots", "provider_managed_unmeasured"
+        ):
+            raise ValueError("invalid openai_live playback_policy")
+        self._config.openai_live_playback_policy = playback_policy
         self._config.openai_live_config = config
+        self._config.openai_live_webrtc_camera = webrtc_camera
         return self
 
-    def console_voice(self, config: OpenAiLiveGatewayConfig) -> MetaBuilder:
+    def console_voice(
+        self,
+        config: OpenAiLiveGatewayConfig,
+        *,
+        webrtc_camera: bool = False,
+        instant_connect: bool | Literal["automatic"] = False,
+        external_live_session_instructions: str | None = None,
+    ) -> MetaBuilder:
         """Register authenticated console voice via ``runtime_options.console_voice``.
 
         Requires persistent sessions, console auth, and an ``openai-live``
         gateway. The principal must match the authenticated console subject.
+        Set ``webrtc_camera=True`` to use GPT Live 1.2 and let the caller
+        choose when to share a camera. Voice alone defaults to GPT Live 1.1.
+        Instant Connect is off by default. Set ``instant_connect=True`` to
+        prepare a WebRTC ticket with a signed Live webhook, or use
+        ``instant_connect="automatic"`` to prepare without a webhook.
+        Preparation opens neither the microphone nor the camera.
+        Supplying ``external_live_session_instructions`` also enables strict
+        stdio Live under the same principal, binding and playback policy.
+        Only those external calls use the supplied trusted instructions.
+        The ordinary WebSocket route remains a separate opt-in.
         """
         if not isinstance(config, OpenAiLiveGatewayConfig):
             raise TypeError("console_voice requires OpenAiLiveGatewayConfig")
-        config.to_dict()
+        config.to_console_dict(
+            webrtc_camera=webrtc_camera,
+            instant_connect=instant_connect,
+            external_live_session_instructions=external_live_session_instructions,
+        )
+        self._config.console_voice_instant_connect = instant_connect
+        self._config.console_voice_external_live_session_instructions = (
+            external_live_session_instructions
+        )
         self._config.console_voice_config = config
+        self._config.console_voice_webrtc_camera = webrtc_camera
         return self
 
     def experimental_live(
@@ -560,6 +683,10 @@ class MetaBuilder:
                     "outcome": {"kind": "allow"},
                 }]},
             })
+
+        The optional ``model_choices`` policy member maps profile names to
+        lists of explicit model IDs. An absent or empty map permits only
+        inheritance. Listing IDs does not grant permission to create agents.
 
         The outcomes of this release are ``allow``, ``require_approval``
         (with an ``approver``) and ``deny``; a policy that names ``notify``
@@ -689,6 +816,15 @@ class MetaBuilder:
         agent is listed, not a boundary between tenants, and it takes effect
         at an agent's next new session. The gateway refuses the start when a
         listed name is no profile of the launch mob.
+
+        ``distiller`` and ``steward`` each take a ``guidance`` text: what
+        belongs in agent memory in this deployment and what belongs in
+        another system the deployment has (an order system, a wiki, a ticket
+        tracker). It is the last section of the stage's prompt. It holds at
+        most 4096 bytes of UTF-8; the gateway refuses a longer one whole at
+        init, and an empty one or one that is no string. A stage without
+        the key sends the prompt it always sent. A run under guidance names
+        it by a ``sha256:`` version of the text.
         """
         if kwargs:
             if config is not True:
@@ -824,6 +960,7 @@ class MetaBuilder:
                     set(distiller)
                     - {
                         "enabled",
+                        "guidance",
                         "runs_per_hour",
                         "runsPerHour",
                         "min_interactions",
@@ -842,10 +979,14 @@ class MetaBuilder:
                 distiller_wire: dict[str, Any] = {}
                 if "enabled" in distiller:
                     distiller_wire["enabled"] = distiller["enabled"]
-                if "max_output_tokens" in distiller:
-                    distiller_wire["max_output_tokens"] = distiller["max_output_tokens"]
-                elif "maxOutputTokens" in distiller:
-                    distiller_wire["max_output_tokens"] = distiller["maxOutputTokens"]
+                # What belongs in agent memory in this deployment and what
+                # belongs elsewhere, as the last section of the stage's
+                # prompt. Forwarded as given: the gateway validates it.
+                if "guidance" in distiller:
+                    distiller_wire["guidance"] = distiller["guidance"]
+                ceiling = _stage_max_output_tokens(distiller, "distiller")
+                if ceiling is not _ABSENT:
+                    distiller_wire["max_output_tokens"] = ceiling
                 if "runs_per_hour" in distiller:
                     distiller_wire["runs_per_hour"] = distiller["runs_per_hour"]
                 elif "runsPerHour" in distiller:
@@ -867,6 +1008,7 @@ class MetaBuilder:
                     - {
                         "enabled",
                         "cadence",
+                        "guidance",
                         "model",
                         "per_mob",
                         "perMob",
@@ -878,6 +1020,8 @@ class MetaBuilder:
                         "maxOutputTokens",
                         "write_scopes",
                         "writeScopes",
+                        "promotion_gate",
+                        "promotionGate",
                     }
                 )
                 if unknown:
@@ -890,6 +1034,10 @@ class MetaBuilder:
                     steward_wire["enabled"] = steward["enabled"]
                 if "cadence" in steward:
                     steward_wire["cadence"] = steward["cadence"]
+                # As the distiller's: the last section of the two prompts
+                # of a dream that decide what memory keeps.
+                if "guidance" in steward:
+                    steward_wire["guidance"] = steward["guidance"]
                 if "model" in steward:
                     steward_wire["model"] = steward["model"]
                 if "per_mob" in steward:
@@ -904,10 +1052,9 @@ class MetaBuilder:
                 # reasoning-model steward committing zero ops with no
                 # reachable knob. A field the SDK will not forward is
                 # unreachable no matter what Rust does.
-                if "max_output_tokens" in steward:
-                    steward_wire["max_output_tokens"] = steward["max_output_tokens"]
-                elif "maxOutputTokens" in steward:
-                    steward_wire["max_output_tokens"] = steward["maxOutputTokens"]
+                ceiling = _stage_max_output_tokens(steward, "steward")
+                if ceiling is not _ABSENT:
+                    steward_wire["max_output_tokens"] = ceiling
                 if "min_signals" in steward:
                     steward_wire["min_signals"] = steward["min_signals"]
                 elif "minSignals" in steward:
@@ -919,6 +1066,18 @@ class MetaBuilder:
                     steward_wire["write_scopes"] = steward["write_scopes"]
                 elif "writeScopes" in steward:
                     steward_wire["write_scopes"] = steward["writeScopes"]
+                # Who decides the steward's promotion gates and how long one
+                # stays open: the gate's `requested_approver` and
+                # `approval_timeout_ms`. The gateway validates both; a
+                # gateway older than the key refuses it.
+                if "promotion_gate" in steward:
+                    steward_wire["promotion_gate"] = _promotion_gate_wire(
+                        steward["promotion_gate"]
+                    )
+                elif "promotionGate" in steward:
+                    steward_wire["promotion_gate"] = _promotion_gate_wire(
+                        steward["promotionGate"]
+                    )
                 wire["steward"] = steward_wire
             else:
                 wire["steward"] = steward
@@ -951,10 +1110,9 @@ class MetaBuilder:
                 hygienist_wire: dict[str, Any] = {}
                 if "enabled" in hygienist:
                     hygienist_wire["enabled"] = hygienist["enabled"]
-                if "max_output_tokens" in hygienist:
-                    hygienist_wire["max_output_tokens"] = hygienist["max_output_tokens"]
-                elif "maxOutputTokens" in hygienist:
-                    hygienist_wire["max_output_tokens"] = hygienist["maxOutputTokens"]
+                ceiling = _stage_max_output_tokens(hygienist, "hygienist")
+                if ceiling is not _ABSENT:
+                    hygienist_wire["max_output_tokens"] = ceiling
                 if "runs_per_day" in hygienist:
                     hygienist_wire["runs_per_day"] = hygienist["runs_per_day"]
                 elif "runsPerDay" in hygienist:
@@ -995,6 +1153,51 @@ class MetaBuilder:
         self._config.console_list_nested_mobs = bool(listed)
         return self
 
+    def console_mcp(self, enabled: bool = True) -> MetaBuilder:
+        """Serve the Console's MCP door, ``POST /console/mcp``.
+
+        Emitted as ``runtime_options.console_mcp``. The gateway default
+        serves no such path. With the option on, the gateway checks
+        the caller's Console access and the credential's permissions.
+        Since Meta 0.9.26, a named personal token with the Decide
+        approvals permission can let a client decide approvals as the
+        signed-in user. Existing credentials keep their original tools.
+
+        The gateway then names ``"console_mcp"`` among its feature
+        capabilities (:func:`meerkat_meta.supports_console_mcp`), and
+        :attr:`MetaRuntime.console_mcp_url` is the door's address. A gateway
+        older than the option refuses the launch as an unsupported runtime
+        option. Mirrors the TypeScript builder's ``consoleMcp``.
+        """
+        self._config.console_mcp = bool(enabled)
+        return self
+
+    def console_log(self, *, retention_ms: int) -> MetaBuilder:
+        """Declare how long the console log keeps the frames retention removes.
+
+        Emitted as ``runtime_options.console_log = {"retention_ms": N}``, a
+        whole number of milliseconds, at least 3600000 (one hour). The
+        gateway then removes, at its start and every hour, the console log's
+        frames older than that from the old end of the log, and keeps the
+        frames a person looks back for however old they are: send records,
+        private replies, agent lifecycle records, app locators and the
+        record of each removal. Without this call nothing is sent and the
+        console log keeps every frame. A gateway older than the option
+        refuses the launch as an unsupported runtime option. Mirrors the
+        TypeScript builder's ``consoleLog``.
+        """
+        if isinstance(retention_ms, bool) or not isinstance(retention_ms, int):
+            raise ValueError(
+                "console_log retention_ms must be a whole number of milliseconds"
+            )
+        if retention_ms < CONSOLE_LOG_MIN_RETENTION_MS:
+            raise ValueError(
+                "console_log retention_ms must be at least "
+                f"{CONSOLE_LOG_MIN_RETENTION_MS} (one hour)"
+            )
+        self._config.console_log_retention_ms = retention_ms
+        return self
+
     def console_auth_required(self, required: bool) -> MetaBuilder:
         """Set whether console routes require app authentication.
 
@@ -1015,6 +1218,37 @@ class MetaBuilder:
         TypeScript builder's ``consoleConfig``.
         """
         self._config.console_config_path = str(path)
+        return self
+
+    def console_allowed_origins(self, origins: Iterable[str]) -> MetaBuilder:
+        """List the origins whose pages this gateway's console answers.
+
+        Emitted as ``runtime_options.console_allowed_origins``. A browser
+        page of a listed origin (another gateway's console that lists this
+        gateway, for one) may ask this console's routes with the credentials
+        the browser holds for this gateway. Listing an origin lets that
+        origin's pages act at this gateway as whoever is signed in here,
+        within its rules: the caller is whoever those credentials name here,
+        and this gateway's access rules decide every read and every write.
+        The answer is given only while access control is on; while it is off
+        a request from a listed origin is refused (403
+        ``remote_reach_refused``, reason ``access_control_off``).
+
+        Each origin is an ``http`` or ``https`` origin (scheme, host,
+        optional port) with no path, at most 32 of them. The gateway is the
+        one parser: this setter passes the strings on as they are, and the
+        gateway refuses the launch for a value outside the form. Without this
+        call, or with an empty list, nothing is sent and no origin is
+        listed. A gateway older than the option refuses the launch as an
+        unsupported runtime option. Mirrors the TypeScript builder's
+        ``consoleAllowedOrigins``.
+        """
+        if isinstance(origins, (str, bytes)):
+            raise ValueError("console_allowed_origins must be a list of origin strings")
+        listed = list(origins)
+        if any(not isinstance(origin, str) or not origin for origin in listed):
+            raise ValueError("console_allowed_origins must hold non-empty origin strings")
+        self._config.console_allowed_origins = listed
         return self
 
     def http_listen(self, listen: str) -> MetaBuilder:
@@ -1191,7 +1425,10 @@ class MetaBuilder:
         exiting, or the reader failing. Set a deadline only when the host has
         its own startup budget: running out raises
         ``InitOutcomeUnknownError``, because the gateway may already have
-        changed native state, and the gateway is asked to shut down.
+        changed native state, and the gateway is asked to shut down. The
+        deadline is noticed on the event loop that runs ``connect()``: if
+        that loop is busy when it passes, an init that has settled by the
+        time the loop is free again is reported as it settled.
         """
         if seconds is not None and (
             isinstance(seconds, bool)
@@ -1201,6 +1438,48 @@ class MetaBuilder:
         ):
             raise ValueError("init_deadline must be a positive finite number of seconds or None")
         self._config.init_deadline = None if seconds is None else float(seconds)
+        return self
+
+    def on_init_progress(
+        self, handler: Callable[[InitProgress], None] | None
+    ) -> MetaBuilder:
+        """Observe the gateway's startup phases while ``connect()`` waits.
+
+        A gateway that accepted ``meta/init`` names each startup phase as it
+        enters it (``storage`` ... ``restore`` ... ``serve``, and ``cleanup``
+        before a failed settlement). ``handler`` is called once per phase
+        with an :class:`InitProgress` (``init_id`` and ``phase``, as the
+        gateway sent them), in the gateway's order, on the event loop that
+        runs ``connect()``. Every call happens before ``connect()`` returns
+        or raises, and none after it::
+
+            def started(progress: InitProgress) -> None:
+                print(f"gateway: {progress.phase}")
+
+            rt = await Meta.builder().mob("mob.toml").on_init_progress(started).build()
+
+        If the wait ends with ``InitOutcomeUnknownError``, the error's
+        ``last_phase`` is the last phase the handler was given.
+
+        The handler only observes. Its return value is ignored; an exception
+        it raises is logged as a warning and dropped, and the init goes on.
+        It must be a plain function: a coroutine function, or an object whose
+        ``__call__`` is one, is refused, since nothing would await it, and a
+        coroutine that a plain function returns is closed without running,
+        with a warning. ``None`` removes it. An older gateway that answers
+        ``meta/init`` with one final response sends no phases, so the handler
+        is never called.
+
+        Keep it short. The gateway asks for no answer to a progress line, so
+        it never waits for the handler itself. A handler that blocks does
+        hold up the event loop it runs on, which also runs the provider
+        callbacks the gateway makes during startup (one that arrives
+        meanwhile starts only when the handler returns, while the gateway's
+        bound on it keeps running) and notices ``init_deadline`` (a deadline
+        that passes meanwhile is noticed when the handler returns, and an
+        init that has settled by then is reported as it settled).
+        """
+        self._config.init_progress_handler = checked_init_progress_handler(handler)
         return self
 
     def modules(self, module_specs: list[dict[str, Any]]) -> MetaBuilder:
@@ -1590,6 +1869,60 @@ def _entry_present(path: Path) -> bool:
     except OSError:
         return True
     return True
+
+
+_ABSENT: Any = object()
+
+
+def _stage_max_output_tokens(stage: Mapping[str, Any], name: str) -> Any:
+    """The output-token ceiling of one agent memory stage, under either spelling.
+
+    A stage's options take ``max_output_tokens`` and ``maxOutputTokens``.
+    Both spellings with different values are refused: neither is the
+    caller's word more than the other. ``_ABSENT`` when neither is given.
+    """
+    snake = stage.get("max_output_tokens", _ABSENT)
+    camel = stage.get("maxOutputTokens", _ABSENT)
+    if snake is not _ABSENT and camel is not _ABSENT and snake != camel:
+        raise ValueError(
+            f"agent_memory {name} got max_output_tokens and maxOutputTokens "
+            "with different values; give one of them"
+        )
+    return snake if snake is not _ABSENT else camel
+
+
+def _promotion_gate_wire(gate: Any) -> Any:
+    """The gateway's form of the steward's ``promotion_gate`` option.
+
+    A mapping is sent with the gateway's key names; a key it does not know is
+    refused here. Any other value is sent as given: the gateway refuses it.
+    """
+    if not isinstance(gate, Mapping):
+        return gate
+    unknown = sorted(
+        set(gate)
+        - {
+            "requested_approver",
+            "requestedApprover",
+            "approval_timeout_ms",
+            "approvalTimeoutMs",
+        }
+    )
+    if unknown:
+        raise ValueError(
+            "agent_memory steward promotion_gate got unsupported option(s): "
+            + ", ".join(unknown)
+        )
+    wire: dict[str, Any] = {}
+    if "requested_approver" in gate:
+        wire["requested_approver"] = gate["requested_approver"]
+    elif "requestedApprover" in gate:
+        wire["requested_approver"] = gate["requestedApprover"]
+    if "approval_timeout_ms" in gate:
+        wire["approval_timeout_ms"] = gate["approval_timeout_ms"]
+    elif "approvalTimeoutMs" in gate:
+        wire["approval_timeout_ms"] = gate["approvalTimeoutMs"]
+    return wire
 
 
 class Meta:

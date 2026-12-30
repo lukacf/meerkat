@@ -507,7 +507,7 @@ describe("mock family: a choice saved for one agent", () => {
       mark: "off",
       label: "Off",
       tone: "neutral",
-      lines: ["The agent does not have it now.", "Its next build includes it. Until then it keeps what it has now."],
+      lines: ["The agent does not have it now.", "Its next build includes it."],
     });
     of.buildAgent("scout");
     expect(rowOf(of, "scout", "shell").mark).toBe("on");
@@ -537,8 +537,8 @@ describe("mock family: a choice saved for one agent", () => {
       tone: "ok",
       lines: [
         "The agent has it now and can use it.",
-        "Its next build does not include it. Until then it keeps what it has now.",
-        "A saved choice is a setting for the agent's next build: it takes no grant back and stops nothing the agent is doing now.",
+        "Its next build does not include it.",
+        "Changing tools alone does not revoke grants or stop work in progress.",
       ],
     });
     // The model reads the stored disable, and relies on the read and the record all the same.

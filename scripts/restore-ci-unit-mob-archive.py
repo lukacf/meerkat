@@ -36,11 +36,22 @@ def candidate_runs(rows, repository, commit, current_run):
     ]
 
 
+def archive_members(commit, run_id):
+    # The main-unit producer keys its default Mob build by run, not SHA.
+    # Only that build and the original unit-mob layout are compatible.
+    # Feature suites such as mob-openai-live are separate archives.
+    return {
+        f"nextest-mob-{run_id}": "nextest-mob.tar.zst",
+        f"nextest-unit-mob-{commit}": "nextest-unit-mob.tar.zst",
+    }
+
+
 def select_artifact(rows, commit, run_id):
+    members = archive_members(commit, run_id)
     matches = [
         row
         for row in rows
-        if row.get("name") == f"nextest-unit-mob-{commit}"
+        if row.get("name") in members
         and row.get("expired") is False
         and type(row.get("id")) is int
         and row["id"] > 0
@@ -51,7 +62,7 @@ def select_artifact(rows, commit, run_id):
     return matches[0] if len(matches) == 1 else None
 
 
-def extract_verified_archive(download, digest, destination):
+def extract_verified_archive(download, digest, destination, member="nextest-unit-mob.tar.zst"):
     # Chunked rather than hashlib.file_digest (3.11+): same digest, on the
     # release scripts' Python >= 3.10 floor. Verified before any extraction.
     hasher = hashlib.sha256()
@@ -62,11 +73,11 @@ def extract_verified_archive(download, digest, destination):
     if f"sha256:{actual}" != digest:
         raise ValueError("CI artifact ZIP digest does not match GitHub metadata")
     with zipfile.ZipFile(download) as archive:
-        if archive.namelist() != ["nextest-unit-mob.tar.zst"]:
+        if archive.namelist() != [member]:
             raise ValueError("CI artifact must contain only the expected unit archive")
         with tempfile.TemporaryDirectory(dir=destination.parent) as directory:
             temporary = Path(directory) / "archive.tar.zst"
-            with archive.open("nextest-unit-mob.tar.zst") as source:
+            with archive.open(member) as source:
                 with temporary.open("wb") as target:
                     shutil.copyfileobj(source, target)
                     if target.tell() == 0:
@@ -74,9 +85,12 @@ def extract_verified_archive(download, digest, destination):
             os.replace(temporary, destination)
 
 
-def github_json(endpoint):
+def github_json(endpoint, *, paginate=False):
+    command = ["gh", "api", endpoint]
+    if paginate:
+        command.extend(["--paginate", "--slurp"])
     result = subprocess.run(
-        ["gh", "api", endpoint],
+        command,
         check=True,
         capture_output=True,
         text=True,
@@ -92,10 +106,14 @@ def restore(repository, commit, current_run, destination):
     for run_id in candidate_runs(
         runs["workflow_runs"], repository, commit, current_run
     ):
-        artifacts = github_json(
-            f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100"
+        # CI also uploads logs. The archive can land beyond the first
+        # hundred artifacts, and uniqueness must hold across all pages.
+        pages = github_json(
+            f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100",
+            paginate=True,
         )
-        artifact = select_artifact(artifacts["artifacts"], commit, run_id)
+        rows = (row for page in pages for row in page["artifacts"])
+        artifact = select_artifact(rows, commit, run_id)
         if artifact is None:
             continue
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -111,7 +129,8 @@ def restore(repository, commit, current_run, destination):
                     stdout=output,
                     check=True,
                 )
-            extract_verified_archive(download, artifact["digest"], destination)
+            member = archive_members(commit, run_id)[artifact["name"]]
+            extract_verified_archive(download, artifact["digest"], destination, member)
         print(f"Reusing exact-commit CI archive from run {run_id}", file=sys.stderr)
         print("reused=true")
         print(f"source_run_id={run_id}")

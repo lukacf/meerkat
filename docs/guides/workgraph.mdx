@@ -55,7 +55,7 @@ Use `workgraph_create` for a durable commitment.
 
 To an agent, every tool that writes an item (`workgraph_create`,
 `workgraph_claim`, `workgraph_release`, `workgraph_update`,
-`workgraph_policy_escalate`, `workgraph_block`, `workgraph_close`,
+`workgraph_policy_escalate`, `workgraph_block`, `workgraph_unblock`, `workgraph_close`,
 `workgraph_add_evidence`) answers a short receipt of the write, not the item:
 
 ```json
@@ -269,8 +269,8 @@ Use `workgraph_close` only when terminal truth exists.
 Use `workgraph_release` if you stop before terminal completion and another
 agent should be able to claim the item.
 
-A `blocked` item cannot be claimed and holds no claim. Close it directly, with
-no claim first: see
+If the work has reached a terminal outcome while `blocked`, close it
+directly without claiming or unblocking it first. See
 [Closing a blocked item](/reference/workgraph-reference#closing-a-blocked-item).
 
 A completion policy applies to a close as `completed` only: `cancelled` and
@@ -278,6 +278,52 @@ A completion policy applies to a close as `completed` only: `cancelled` and
 cannot impersonate the reserved host, principal, supervisor, or reviewer
 confirmation kinds. Those typed confirmations are stamped only by trusted
 goal-confirm authority.
+
+## Resume A Manually Blocked Item
+
+A claim can fail with `GuardRejected` even when the item has zero unresolved
+blockers. Read the item with `workgraph_get` and check its `status`. A manual
+`workgraph_block` drops the claim and leaves the item `blocked` until someone
+acts. Editing the item, resolving a dependency or waiting out the old lease
+cannot lift that block.
+
+When the reason for the stop has cleared, use `workgraph_unblock` on the
+original item. For example, if the blocked item is at revision 7, send
+
+```json
+{
+  "id": "work_review_route",
+  "expected_revision": 7
+}
+```
+
+The same authority that allows blocking allows unblocking. Omit `namespace`
+to use the granted namespace. The receipt reports `changed.kind` as
+`unblocked`, status `open` and revision 8. The item has no owner. Its
+history, evidence, metadata, dependencies and other readiness gates remain
+in place.
+
+Check `workgraph_ready` again. If the item appears, use its current revision
+for a separate `workgraph_claim`. Resume only when the result confirms
+you hold the claim. If another write won the race, reload the item before deciding
+what to do next. In a turn bound to an attention projection, the unblock
+invalidates that projection. Leave further calls for a fresh turn.
+
+Before repeating a publish, deployment or other external action, check the
+remote outcome and the evidence on the item. An unblock grants no permission
+to repeat a side effect. If the claim belonged to an accepted work order,
+check its standing. Reclaiming the item does not restore that order, even
+for the same worker. Obtain a new order if the work requires one.
+
+Choose the kind of pause that fits the work.
+
+| Intent | Action |
+|--------|--------|
+| Let another worker take over | Use `workgraph_release` on your claim. An expired lease also allows a new claim when the item is eligible. |
+| Defer eligibility until a time | Set `snoozed_until` or `not_before`. A future `due_at` also delays eligibility. |
+| Require another item to succeed | Link it as the source of a `blocks` edge. Only `completed` satisfies that edge. |
+| Get a notification about another item | Use [a wait with a deadline](#wait-with-a-deadline) where available. The wait leaves the item's status unchanged. |
+| Require a deliberate decision before work resumes | Use `workgraph_block`, then `workgraph_unblock` when the reason has cleared. |
 
 ## Wait With A Deadline
 
@@ -303,12 +349,15 @@ schedule that fires its deadline.
 
 **Version note for bare agent names.** In 0.9.21 a deadline wake owed to
 an item holder named only by an agent name stayed `owed`, even after a
-restart. On main after 0.9.21, the host can resolve that name to one eligible
+restart. In 0.9.22, the host can resolve that name to one eligible
 member in the mob that owns the realm, within seven days of the deadline.
 A host without a name resolver cannot deliver it. On upgrade, the same rule
 applies to wakes already owed: a recent one can arrive late. Check the
 current item before acting. The seven-day limit for a bare name is not a
-blanket deadline for session wakes or fully qualified member keys.
+blanket deadline for session wakes or fully qualified member keys: the wake
+of a member owner key ends at that time only where the mob host states that
+the key's id names no member it wakes as a holder, and the stock mob hosts
+state nothing of a key.
 
 What you receive when the wait ends:
 
@@ -328,10 +377,17 @@ What you receive when the wait ends:
   the host wakes the member of that mob the name names, if it can name it
   within seven days after the deadline. The claim decides who the holder
   is: the member the claim names is woken, not the member that made the
-  call. A name no member of that mob has, and a member of another mob, are
-  not woken: such a wake ends as `undeliverable` seven days after the
-  deadline. A holder that is a principal or a label is not woken either, and
-  its wake stays `owed`. If the work still matters when your deadline wake
+  call. A claim that names the session of a mob member names that member:
+  the host reads whose session it is from its own record of the session,
+  and wakes the member, in the realm of its mob, in the session the member
+  is in then. A name no member of that mob has, and a member of another
+  mob, are not woken: such a wake ends as `undeliverable` seven days after
+  the deadline. Where a mob host states which members it wakes as holders,
+  a name, a member owner key or the key of a member's session that names
+  none of them is not woken and ends in the same way. A holder that is a
+  principal or a label is not woken
+  either, and its wake stays `owed`. If the work still matters when your
+  deadline wake
   comes, read the wait with `workgraph_wait_status`, and ask the holder
   yourself unless its `owner_wake` is `delivered`.
 
@@ -517,9 +573,22 @@ the kind principal. When the mark names nobody, the caller above is recorded.
   carries the label when it closes has its close in that label's feed. An
   event with no item is in no label's feed.
 
-Both are kept by WorkGraph itself: it reads on until a page is full, so a
-page that says `truncated: true` is full, `next_after_seq` continues it, and
-a filtered read is never answered with an event outside its filters. The two
+Both are kept by WorkGraph itself, so a filtered read is never answered with
+an event outside its filters. One call of a filtered read examines a bounded
+stretch of the feed: at most 1,024 events, counted as the events the caller
+is given (an event an audience hides from the caller is passed over and is
+not counted). On the SQLite store a call also ends at 32 MiB of those events
+as the store holds them. That bound is soft: the call ends with the event
+that reaches it. The memory store, and a store of your own that does not
+override the bounded read (`read_public_event_records_for_reader` of
+`WorkGraphAttributedStore`), report no size, so a call on them is bounded by
+the 1,024 events alone. A page that says `truncated: true` is therefore
+either full, with its last event as `next_after_seq`, or it ended at that
+bound: then it holds the events the call kept, which may be fewer than
+`limit` or none, and its `next_after_seq` is the last event the call
+examined. Either way the call from `next_after_seq` reads on where this one
+ended, and a caller that follows it until `truncated` is false has read the
+whole filtered feed. The two
 filters are arguments of the `workgraph_events` tool (in Rust,
 `WorkGraphFeedFilter` with `WorkGraphService::events_page_in_feed`, which
 answers each event as a `WorkGraphEventRecord`: the event, its `actor` and

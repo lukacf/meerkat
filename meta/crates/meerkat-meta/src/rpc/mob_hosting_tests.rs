@@ -2499,6 +2499,59 @@ async fn a_caller_without_the_admin_grant_reads_the_withheld_standing_of_a_mob_i
     shut_down(&host, &[&second]).await;
 }
 
+/// The Console takes a fresh sample after the host read idle. As in Core's
+/// `idle_on_a_direct_ask`, evidence may move or a member read may be
+/// unavailable. Only the standing and its causes may differ in that case.
+fn transient_administrator_read(answer: &Value, idle: &Value) -> bool {
+    let allowed = [
+        json!(["unstable"]),
+        json!(["member_work_unvalidated"]),
+        json!(["unstable", "member_work_unvalidated"]),
+        json!(["member_work_unvalidated", "unstable"]),
+    ];
+    if !allowed.contains(&answer["causes"]) {
+        return false;
+    }
+    let mut expected = idle.clone();
+    expected["standing"] = json!("unknown");
+    expected["causes"] = answer["causes"].clone();
+    *answer == expected
+}
+
+#[test]
+fn only_an_unstable_or_unvalidated_read_of_the_same_quiet_mob_is_retried() {
+    let idle = json!({"mob_id": "m", "standing": "idle", "counts": zero_counts()});
+    let mut answer = json!({"mob_id": "m", "standing": "unknown", "counts": zero_counts()});
+    assert!(!transient_administrator_read(&answer, &idle));
+    for causes in [
+        json!([]),
+        json!(["unstable", "member_inbox_unread"]),
+        json!(["unstable", "unstable"]),
+    ] {
+        answer["causes"] = causes;
+        assert!(!transient_administrator_read(&answer, &idle), "{answer}");
+    }
+    for causes in [
+        json!(["unstable"]),
+        json!(["member_work_unvalidated"]),
+        json!(["unstable", "member_work_unvalidated"]),
+    ] {
+        answer["causes"] = causes;
+        assert!(transient_administrator_read(&answer, &idle), "{answer}");
+    }
+    for (field, value) in [
+        ("standing", json!("busy")),
+        ("mob_id", json!("other")),
+        ("members_standing", json!({})),
+    ] {
+        let mut changed = answer.clone();
+        changed[field] = value;
+        assert!(!transient_administrator_read(&changed, &idle), "{changed}");
+    }
+    answer["counts"]["runs"] = json!(1);
+    assert!(!transient_administrator_read(&answer, &idle));
+}
+
 /// What a caller reads of a loaded mob's standing follows what the caller
 /// is entitled to, and nothing the mob holds.
 ///
@@ -2563,6 +2616,24 @@ async fn a_loaded_mobs_standing_is_read_by_what_the_caller_is_entitled_to_alone(
         .await["result"]
             .clone()
     };
+    let assert_administrator_idle = async |idle: &Value, scene: &str| {
+        let mut last = Value::Null;
+        let waited = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let answer = to_the_administrator().await;
+                if !transient_administrator_read(&answer, idle) {
+                    assert_eq!(&answer, idle, "{scene}");
+                    break;
+                }
+                last = answer;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        waited.unwrap_or_else(|elapsed| {
+            panic!("{scene} ({elapsed}), expected {idle}, last administrator answer {last}")
+        });
+    };
     let to_the_other = || async {
         console_bytes_as(&app, VIEWER, "meta/mobs/standing", names_the_mob.clone()).await
     };
@@ -2599,7 +2670,7 @@ async fn a_loaded_mobs_standing_is_read_by_what_the_caller_is_entitled_to_alone(
     // One member, shown to the second person.
     seat(host.mob_handle(), "desk", None).await;
     let one_member = stood(&host, &launch_mob, "idle").await;
-    assert_eq!(to_the_administrator().await, one_member, "one member");
+    assert_administrator_idle(&one_member, "one member").await;
     assert!(
         one_member.get("members_standing").is_none(),
         "the host and the administrator are given no standing of members shown: {one_member}"
@@ -2619,7 +2690,7 @@ async fn a_loaded_mobs_standing_is_read_by_what_the_caller_is_entitled_to_alone(
     // A second member, private to a third person.
     seat(host.mob_handle(), "scout", Some(OWNER)).await;
     let two_members = stood(&host, &launch_mob, "idle").await;
-    assert_eq!(to_the_administrator().await, two_members, "a member kept");
+    assert_administrator_idle(&two_members, "a member kept").await;
     let shown = shown_to_the_other().await;
     assert!(
         matches!(shown.as_slice(), [only] if only.contains("desk")),
@@ -2656,7 +2727,7 @@ async fn a_loaded_mobs_standing_is_read_by_what_the_caller_is_entitled_to_alone(
     turns.let_go();
     ended(turn).await;
     let idle_again = stood(&host, &launch_mob, "idle").await;
-    assert_eq!(to_the_administrator().await, idle_again, "after the turn");
+    assert_administrator_idle(&idle_again, "after the turn").await;
     assert_eq!(
         to_the_other().await,
         withheld_at_first,

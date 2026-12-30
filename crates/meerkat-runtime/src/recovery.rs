@@ -3103,6 +3103,46 @@ pub async fn recover_durable_tail_for_run(
     }
 }
 
+/// [`recover_durable_tail_for_run`] for a run the caller ran in this process
+/// and whose failure it has just committed with the run's inputs,
+/// `ended_inputs`, ended: the runtime loop's settle of a failed run whose
+/// tail holds committed work.
+///
+/// The exit of such a run wrote its closing save without a run cursor, so
+/// its tail no longer names the run's inputs. A drive that reads the store
+/// alone then cannot tell an input queued beside the run from the tail's
+/// own, and holds the tail beside any such input. This caller can: it
+/// dispatched the run, and every input it bound to the run has ended in the
+/// commit before this call. `ended_inputs` therefore name the tail's inputs
+/// as an agreeing cursor's list does, and an input queued beside the run
+/// stays for redelivery (see `observe_candidate_run_inputs`). A tail that
+/// still carries an agreeing cursor is judged by that cursor, as always.
+///
+/// The caller holds the session's driver lock across the call, as for
+/// [`recover_durable_tail_for_run`].
+pub(crate) async fn recover_durable_tail_for_ended_run(
+    store: &dyn RuntimeStore,
+    session_id: &SessionId,
+    run_id: &RunId,
+    ended_inputs: &[InputId],
+) -> Result<Option<DurableTailRecoveryOutcome>, DurableTailRecoveryError> {
+    match recover_durable_tail_drive(
+        store,
+        session_id,
+        &mut None,
+        Some(run_id),
+        Some(ended_inputs),
+        DriveMode::Recovery,
+        mm_dsl::DurableRecoveryOwnership::NotProven,
+        &HashSet::new(),
+    )
+    .await?
+    {
+        DriveAnswer::OtherRun => Ok(None),
+        answer => answer.into_outcome().map(Some),
+    }
+}
+
 /// Resolve a session's held durable tail as an operator (`rkat session
 /// resolve-held-tail`), through the store traits alone, so a host store is
 /// served as a built-in one is.
@@ -3531,6 +3571,33 @@ async fn recover_durable_tail_capturing(
     ownership: mm_dsl::DurableRecoveryOwnership,
     discarded_cursor_inputs: &HashSet<InputId>,
 ) -> Result<DriveAnswer, DurableTailRecoveryError> {
+    recover_durable_tail_drive(
+        store,
+        session_id,
+        aligned_committed_whole_blob,
+        expected_run,
+        None,
+        mode,
+        ownership,
+        discarded_cursor_inputs,
+    )
+    .await
+}
+
+/// [`recover_durable_tail_capturing`], additionally told the inputs of the
+/// expected run that its caller has ended (`ended_run_inputs`, see
+/// [`recover_durable_tail_for_ended_run`]). `None` for every other drive.
+#[allow(clippy::too_many_arguments)]
+async fn recover_durable_tail_drive(
+    store: &dyn RuntimeStore,
+    session_id: &SessionId,
+    aligned_committed_whole_blob: &mut Option<crate::store::CommittedWholeBlobSnapshot>,
+    expected_run: Option<&RunId>,
+    ended_run_inputs: Option<&[InputId]>,
+    mode: DriveMode,
+    ownership: mm_dsl::DurableRecoveryOwnership,
+    discarded_cursor_inputs: &HashSet<InputId>,
+) -> Result<DriveAnswer, DurableTailRecoveryError> {
     let runtime_id = LogicalRuntimeId::for_session(session_id);
     // The inputs of the tail's run cursor that the caller's registration
     // discarded and this preparation left out of the cursor's binding rule.
@@ -3737,6 +3804,7 @@ async fn recover_durable_tail_capturing(
         &candidate.candidate_run_id,
         &prior.receipt_bound_inputs,
         candidate.cursor_bound_inputs.as_deref(),
+        ended_run_inputs,
     )
     .await?;
     // An operator's drive also resolves one held shape that is not
@@ -4297,13 +4365,26 @@ fn carries_redeliverable_content(input: Option<&crate::input::Input>) -> bool {
 /// is reported as `UnboundContentInput`. A store that cannot version input
 /// rows while blocking rows exist is reported as `Unfenceable`. The
 /// DISPOSITION for both belongs to the machine.
+///
+/// A tail without an agreeing cursor whose run the caller ended in this
+/// process is the one exception (`ended_run_inputs`, see
+/// [`recover_durable_tail_for_ended_run`]): the caller ran the run, so it
+/// knows the run's inputs, and it committed their end before it asked. Those
+/// inputs name the candidate's inputs as an agreeing cursor's list does, so
+/// a content row they do not list is not the tail's own: it stays for
+/// redelivery when it names no run or the candidate, and holds only when it
+/// names another run.
 async fn observe_candidate_run_inputs(
     store: &dyn RuntimeStore,
     runtime_id: &LogicalRuntimeId,
     candidate_run_id: &meerkat_core::RunId,
     receipt_bound_inputs: &BTreeSet<String>,
     cursor_bound_inputs: Option<&[InputId]>,
+    ended_run_inputs: Option<&[InputId]>,
 ) -> Result<CandidateInputObservation, DurableTailRecoveryError> {
+    // The list that names the candidate's inputs: the agreeing cursor's, or,
+    // for a tail without one, the inputs its caller ended with the run.
+    let cursor_bound_inputs = cursor_bound_inputs.or(ended_run_inputs);
     let snapshot = match store.load_input_states_with_versions(runtime_id).await {
         Ok(snapshot) => snapshot,
         // An unversioned row scan cannot be carried into the atomic recovery

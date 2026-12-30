@@ -246,7 +246,7 @@ active realm), `last`, `~`, `~0`, or `~N`.
 Defaults:
 
 - `--tools safe`
-- default model is OpenAI `gpt-6-astra` unless `-m`/`-p`, `--auth-binding` (the binding's `default_model`), `[agent] model` or `[models] <provider>` selects another; an Anthropic or Gemini env key alone does not change it. Catalog support does not imply access through Azure, Copilot, or custom backends
+- default model is OpenAI `gpt-6.3-astra` (`gpt-6-astra` on a Copilot, ChatGPT sign-in or Azure route) unless `-m`/`-p`, `--auth-binding` (the binding's `default_model`), `[agent] model` or `[models] <provider>` selects another; an Anthropic or Gemini env key alone does not change it. Catalog support does not imply access through Azure, Copilot, or custom backends
 - current default Gemini model is `gemini-4-neon` (paid Gemini API tiers only); `gemini-3.8-flash` is the recommended Flash model and the free-tier choice (`--model gemini-3.8-flash` or `[models] gemini = "gemini-3.8-flash"`), and `rkat auth login google` and Copilot Gemini route bindings start on it
 - CLI realm state is project-local by default: `<project-root>/.rkat/realms/<ws-...>/`, where the project root is the nearest ancestor containing `.rkat` and falls back to the context root outside a project; a realm that already exists (has its manifest) under a farther ancestor's `.rkat/realms` is used where it lies (a nearer `.rkat` directory, for example after `rkat init` in a subdirectory, does not leave it behind), and a realm found under more than one root is refused with both realm directories and the two ways out (`--state-root`, or `rkat storage migrate` with both roots and `--adopt-root`); that head realm's config composes over its parent chain and the HOME-rooted `global` doc (`~/.rkat/config.toml`)
 - `--verbose` also prints the active realm root
@@ -458,7 +458,8 @@ There is no root `rkat live` CLI group. Ordinary session live channels are contr
 `live/playback_complete`, `live/refresh`, `live/media_health`, and
 `live/webrtc/answer`. Start `rkat-rpc` with `--live-ws <ADDR>` for the
 WebSocket transport; WebRTC signaling needs an `rkat-rpc` built with the
-`live-webrtc` feature (not in the default build) and started with
+`live-webrtc` feature (not in the default build; the Linux and macOS release
+binaries have it, the Windows one does not) and started with
 `--live-webrtc`. Mob members, local or placed, have a separate identity-addressed
 surface under `rkat mob live` (WebSocket only), listed below.
 
@@ -481,7 +482,7 @@ rkat mob wait-kickoff <mob_id> [--member <agent_identity>...] [--timeout-ms N] [
 rkat mob grant <mob_id> <principal> --scope <scope>... [--expires-at-ms N | --expires-in DURATION]
 rkat mob revoke-grant <mob_id> <principal> [--scope <scope>...]
 rkat mob grants <mob_id> [--json]
-rkat mob host [--listen-tcp <ADDR>] [--advertise-tcp tcp://<HOST>:<PORT>] [--live-ws <ADDR> --live-ws-advertise <URL>] [--identity-dir <DIR>] [--descriptor-out <FILE>] [--allow-remote] [--pairing-password <SECRET> | --pairing-password-env <ENV> | --pairing-password-file <FILE>]
+rkat mob host [--listen-tcp <ADDR>] [--advertise-tcp tcp://<HOST>:<PORT>] [--live-ws <ADDR> --live-ws-advertise <URL>] [--identity-dir <DIR>] [--descriptor-out <FILE>] [--allow-remote] [--member-work-orders] [--pairing-password <SECRET> | --pairing-password-env <ENV> | --pairing-password-file <FILE>]
 rkat mob bind-host <mob_id> --descriptor <FILE>
 rkat mob revoke-host <mob_id> <host_id>
 rkat mob hosts <mob_id> [--json]
@@ -527,7 +528,10 @@ placed member's remote session through the controller.
 `admin_grants`; `revoke-grant` without `--scope` revokes the whole grant.
 `rkat mob host` uses the workspace-derived (or `--realm`) realm, rejects
 `--isolated`, and accepts pairing only on a loopback listener; pairing secrets
-must be at least 32 bytes. Typed mob errors exit with their own codes (scope
+must be at least 32 bytes. `--member-work-orders` (a flag only, off unless
+given, no `[mob_host]` key) makes the host declare the `member_work_orders`
+capability, which a placed member that requires member work orders needs on
+its host for as long as it is placed there. Typed mob errors exit with their own codes (scope
 denied 45, host unavailable 46, stale cursor 47, stale fence 48, stale delivery
 scope 56; since 0.9.1 also member reload required 49, supervisor protocol
 upgrade required 44, pending or timed-out lifecycle work 11, capability or

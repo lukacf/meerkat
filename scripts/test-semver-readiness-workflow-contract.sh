@@ -101,7 +101,7 @@ expect_violation "upload without the notes guard" \
   "$(check "$fixture" readiness-attestation)"
 
 fixture="$TEST_ROOT/condition-misspelled.yml"
-mutate "$READINESS" "$fixture" 2 "steps.notes.outputs.baseline ==" "steps.notes.outputs.baselin =="
+mutate "$READINESS" "$fixture" 3 "steps.notes.outputs.baseline ==" "steps.notes.outputs.baselin =="
 expect_violation "condition keyed on a misspelled output" \
   "context \`steps.notes.outputs.baselin\` is not modelled" \
   "$(check "$fixture" readiness-attestation)"

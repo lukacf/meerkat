@@ -3,10 +3,13 @@ pub mod approval_lifecycle;
 pub mod auth;
 pub mod detached_job;
 pub mod durable_decision;
+pub mod file_upload_lifecycle;
 pub mod forked_participant_lifecycle;
 pub mod grant_authority;
 pub mod host_store_writer_fence;
 pub mod meerkat;
+#[cfg(feature = "typed-records")]
+pub mod meerkat_typed;
 pub mod mob;
 pub mod mob_hosted_set_lifecycle;
 pub mod mob_store_restore_lifecycle;

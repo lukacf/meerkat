@@ -53,6 +53,7 @@ pub async fn host_store(factory: &dyn HostStoreFactory) -> Result<(), Conformanc
     let writer = token_order(&mut chapter, writer).await?;
     let writer = kill(&mut chapter, writer).await?;
     let writer = stale_fence(&mut chapter, writer).await?;
+    let writer = a_writer_supersedes_its_own_token(&mut chapter, writer).await?;
     let writer = takeover_unknown_commit(&mut chapter, writer).await?;
     let writer = an_acquire_decides_the_cut(&mut chapter, writer).await?;
     same_version_twice(&mut chapter, &writer).await?;
@@ -794,6 +795,160 @@ async fn stale_fence(chapter: &mut Chapter<'_>, a: Writer) -> Result<Writer, Con
         store: c_store,
         token: grant.token,
     })
+}
+
+/// A writer that acquires again on its own handle supersedes its own token:
+/// a batch it built under the lower token and never landed does not become
+/// visible afterwards, and what it landed before stays.
+///
+/// Core relies on this when a writer that stopped re-acquires: under its new
+/// token it reads a scope's head once and takes the answer as final for the
+/// batches it sent under the token before, without a restart.
+async fn a_writer_supersedes_its_own_token(
+    chapter: &mut Chapter<'_>,
+    a: Writer,
+) -> Result<Writer, ConformanceFailure> {
+    const STEP: &str = "a_writer_supersedes_its_own_token";
+    let steps = chapter.steps;
+    steps.wrap(STEP, a.store.renew_fence(a.token).await)?;
+    let f = scope_ref(&steps, STEP, ScopeKind::Session, "fence-own")?;
+    let first_id = chapter.mint(STEP)?;
+    chapter
+        .commit(
+            STEP,
+            &a,
+            first_id.clone(),
+            vec![create(&f, "a1", Vec::new())],
+        )
+        .await?;
+    let first = shown(ScopeVersion::FIRST, &first_id, "a1", Vec::new());
+    // A batch under the token the writer holds, not sent yet.
+    let unlanded_id = chapter.mint(STEP)?;
+    let unlanded = batch(
+        &steps,
+        STEP,
+        unlanded_id,
+        &a,
+        vec![update(&f, ScopeVersion::FIRST, Some("a2"), Vec::new())],
+    )?;
+
+    // The writer acquires again on the same handle, as a writer that stopped
+    // does: exclusive first, then a takeover of its own recorded lease when
+    // the store answers that its own token holds the fence.
+    let acquired = a.store.acquire_fence(AcquireMode::Exclusive).await;
+    steps.ensure(
+        STEP,
+        acquired.is_ok()
+            || matches!(&acquired, Err(HostStoreError::Held { holder, .. }) if *holder == a.token),
+        format!(
+            "an exclusive acquire on the holder's own handle must be granted or answer Held by its own token {}, got {acquired:?}",
+            a.token
+        ),
+    )?;
+    let grant = match acquired {
+        Ok(grant) => grant,
+        Err(_) => steps.wrap(STEP, a.store.acquire_fence(AcquireMode::Takeover).await)?,
+    };
+    steps.ensure(
+        STEP,
+        grant.token > a.token,
+        format!(
+            "a writer's new acquire must answer a token above the one it held, {}, got {grant:?}",
+            a.token
+        ),
+    )?;
+    let renewed = a.store.renew_fence(a.token).await;
+    steps.ensure(
+        STEP,
+        renewed
+            == Err(HostStoreError::FencedOut {
+                current: grant.token,
+            }),
+        format!(
+            "a renew of the writer's own superseded token must answer FencedOut with token {}, got {renewed:?}",
+            grant.token
+        ),
+    )?;
+    let witness = chapter.factory.open().await?;
+    for store in [a.store.as_ref(), witness.as_ref()] {
+        ensure_shows(
+            &steps,
+            STEP,
+            store,
+            &f,
+            &first,
+            "a load after a writer's new acquire shows every batch it acknowledged before",
+        )
+        .await?;
+    }
+
+    // The batch under the lower token is sent only now, after the acquire.
+    let answered = a.store.commit(&unlanded).await;
+    steps.ensure(
+        STEP,
+        matches!(answered, Ok(()) | Err(HostStoreError::FencedOut { .. })),
+        format!("a commit under the writer's own superseded token must answer FencedOut or land invisibly (the chapter's last row requires the refusal), got {answered:?}"),
+    )?;
+    for store in [a.store.as_ref(), witness.as_ref()] {
+        ensure_shows(
+            &steps,
+            STEP,
+            store,
+            &f,
+            &first,
+            "a batch under a writer's own superseded token never becomes visible",
+        )
+        .await?;
+    }
+    let b = Writer {
+        store: Arc::clone(&a.store),
+        token: grant.token,
+    };
+    let b_id = chapter.mint(STEP)?;
+    chapter
+        .commit(
+            STEP,
+            &b,
+            b_id.clone(),
+            vec![update(&f, ScopeVersion::FIRST, Some("b2"), Vec::new())],
+        )
+        .await?;
+    let second = shown(V2, &b_id, "b2", Vec::new());
+    for store in [b.store.as_ref(), witness.as_ref()] {
+        ensure_shows(
+            &steps,
+            STEP,
+            store,
+            &f,
+            &second,
+            "a writer's own lower token never beats its higher one at the same version",
+        )
+        .await?;
+    }
+    let again = a.store.commit(&unlanded).await;
+    steps.ensure(
+        STEP,
+        matches!(
+            again,
+            Ok(()) | Err(HostStoreError::FencedOut { .. } | HostStoreError::Conflict { .. })
+        ),
+        format!(
+            "a retry under the writer's own superseded token must be refused or land invisibly, got {again:?}"
+        ),
+    )?;
+    for store in [b.store.as_ref(), witness.as_ref()] {
+        ensure_shows(
+            &steps,
+            STEP,
+            store,
+            &f,
+            &second,
+            "a retried batch under a writer's own superseded token stays invisible",
+        )
+        .await?;
+    }
+    drop(a);
+    Ok(b)
 }
 
 /// A takeover lands while the old writer's commit is in flight: the commit
@@ -2224,7 +2379,8 @@ async fn an_acquire_dropped_part_way(
 }
 
 /// How often one pass of [`an_acquire_dropped_part_way`] takes an acquire
-/// that is held before its drop point for a late grant, and starts again. A
+/// that meets a late grant before its drop point (it is held by that grant,
+/// or the store voids that grant and grants above it), and starts again. A
 /// store that completes dropped acquires late needs one start for each such
 /// grant. A store that grants a token to nobody after every lapse would
 /// never let the pass reach its drop point. The bound is the row's own, not
@@ -2280,12 +2436,21 @@ const LATE_GRANTS_PER_PASS: usize = 4;
 /// acquire that an earlier pass dropped. The pass's own acquire then answers
 /// `Held` by that grant before its drop point; the holder takes the fence
 /// over, every lease lapses again, and the pass starts again at the same
-/// point. The row takes that answer for a late grant only once it has
+/// point. A store may answer that state itself: its acquire voids the grant
+/// the earlier call on this handle was not returned and grants above it,
+/// carrying what remained of the voided grant's lease, which is never
+/// longer than the lease the store declared. That grant is the
+/// holder's own: the token it held renews `FencedOut` naming it, every lease
+/// lapses again, and the pass starts again at the same point. The row
+/// cannot tell this from a grant that carries a lease no grant left, and
+/// takes both as long as the lease carried is no longer than the lease the
+/// store declared. It takes either answer for a late grant only once it has
 /// dropped an acquire, and at most [`LATE_GRANTS_PER_PASS`] times in one
-/// pass. Before it has dropped one, no call of the row is unanswered: the
-/// token was granted to nobody, and the answer fails, as it does wherever
-/// the chapter acquires once every lease lapsed. The row does not count
-/// the tokens a store names beyond that.
+/// pass, both counted together. Before it has dropped one, no call of the
+/// row is unanswered: the token was granted to nobody and the lease belongs
+/// to no grant, and the answer fails, as it does wherever the chapter
+/// acquires once every lease lapsed. The row does not count the tokens a
+/// store names beyond that.
 async fn an_acquire_dropped_at(
     chapter: &mut Chapter<'_>,
     writer: Writer,
@@ -2304,7 +2469,7 @@ async fn an_acquire_dropped_at(
     // The highest token the store named in this pass that no call was
     // returned.
     let mut named: Option<FenceToken> = None;
-    // How often this pass took the fence over from a late grant.
+    // How often this pass started again after a late grant.
     let mut late_grants = 0;
     // The pass's acquire, dropped at its point. Where a grant of an earlier
     // dropped acquire holds the fence first, the holder takes the fence
@@ -2372,6 +2537,63 @@ async fn an_acquire_dropped_at(
                 ));
                 note(format!(
                     "a renew of the superseded token {held} answered FencedOut naming the takeover's token {}",
+                    grant.token
+                ));
+                held = grant.token;
+            }
+            // The same state, answered by the store itself: in this acquire
+            // it voided the grant an earlier call on this handle was not
+            // returned, and granted above it, carrying what remained of the
+            // voided grant's lease. The grant is the holder's own, and the
+            // pass starts again as after a takeover. The row cannot tell
+            // this from a grant that carries a lease no grant left, and
+            // takes both as long as the lease carried is no longer than the
+            // lease the store declared. Before the row has dropped any
+            // acquire no grant exists that a call was not returned, and the
+            // answer fails in the arm below.
+            Some(Ok(grant))
+                if *dropped > 0 && grant.token > held && !grant.superseded_lease.is_zero() =>
+            {
+                steps.ensure(
+                    STEP,
+                    late_grants < LATE_GRANTS_PER_PASS,
+                    format!(
+                        "an exclusive acquire after every lease lapsed was granted token {} carrying a superseded lease, after the holder went on from {late_grants} late grants in one pass: the row takes no more. This bound is the row's own",
+                        grant.token
+                    ),
+                )?;
+                late_grants += 1;
+                // What a grant carries is what remained of a lease the
+                // store recorded, never more than it declares.
+                let declared = store.fence_timing().lease();
+                steps.ensure(
+                    STEP,
+                    grant.superseded_lease <= declared,
+                    format!(
+                        "an exclusive grant after every lease lapsed carried a superseded lease of {:?}, longer than the lease the store declared, {declared:?}",
+                        grant.superseded_lease
+                    ),
+                )?;
+                // The grant is above the holder's token, which is above
+                // every token the store named in this pass.
+                let renewed_after = store.renew_fence(held).await;
+                steps.ensure(
+                    STEP,
+                    renewed_after
+                        == Err(HostStoreError::FencedOut {
+                            current: grant.token,
+                        }),
+                    format!(
+                        "renewing token {held} after the store granted token {} over it must answer FencedOut with token {}, got {renewed_after:?}",
+                        grant.token, grant.token
+                    ),
+                )?;
+                note(format!(
+                    "the acquire answered before its drop {point}: the store voided a grant no call was returned and granted token {}, carrying a superseded lease",
+                    grant.token
+                ));
+                note(format!(
+                    "a renew of the superseded token {held} answered FencedOut naming the new grant's token {}",
                     grant.token
                 ));
                 held = grant.token;

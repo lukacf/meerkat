@@ -70,9 +70,9 @@ use crate::{
 };
 
 /// The WorkGraph service of a host over `store`, its realm's WorkGraph
-/// store, scoped to the realm `realm_id` and carrying what `attention`, the
-/// two keys of the host's configuration documents, states about the
-/// attention weighing ledger.
+/// store, scoped to the realm `realm_id`. The host document carries the
+/// attention ledger settings and any default claim lease and staleness
+/// threshold. The claim settings apply independently of the ledger.
 ///
 /// `state_root` is the realm's root directory: what a backup puts back.
 /// The continuity witness must lie outside it, which the store's entry
@@ -93,6 +93,7 @@ pub fn host_workgraph_service(
     let host = AttentionLedgerHost::new(AttentionLedgerOptIn::from_host_keys(attention))
         .with_continuity_witness_place(witness_place);
     WorkGraphService::with_scope(store, realm_id, WorkNamespace::default())
+        .with_operational_host_keys(attention)
         .with_attention_ledger_host(host)
 }
 
@@ -240,6 +241,31 @@ mod tests {
         RawValue::from_string(json!({ "title": "an item" }).to_string()).expect("arguments")
     }
 
+    #[test]
+    fn host_workgraph_intervals_reach_session_tools_without_enabling_the_ledger() {
+        let config = meerkat_core::WorkGraphAttentionHostKeys::from_toml_str(
+            "[tools]\nworkgraph_default_claim_lease_seconds = 300\nworkgraph_stale_after_seconds = 90\n",
+        )
+        .expect("host config");
+        let service = host_workgraph_service(
+            Arc::new(MemoryWorkGraphStore::new()),
+            "session-tools-realm",
+            &config,
+            None,
+        );
+        let tools = SessionOwnedWorkGraphTools::new(service);
+        let session = tools
+            .of_session(&meerkat_core::SessionId::new())
+            .expect("session tools");
+        let scoped = session.service();
+        assert_eq!(scoped.default_claim_lease_seconds(), Some(300));
+        assert_eq!(scoped.work_staleness_seconds(), Some(90));
+        assert_eq!(
+            scoped.attention_ledger_opt_in(),
+            AttentionLedgerOptIn::OptedOut
+        );
+    }
+
     /// A call that carries its session writes under that session's key; a
     /// second session writes under its own; a call that carries no session
     /// writes unattributed. The host's service keeps its own origin.
@@ -292,6 +318,113 @@ mod tests {
                 key(&second),
                 WorkGraphCommitOrigin::Unattributed
             ]
+        );
+    }
+
+    /// A member binding on a build is not what makes a WorkGraph call the
+    /// member's. The factory restores a stored binding at any resume, so a
+    /// session that was a mob member's can be built outside its mob, over
+    /// these tools. They state no caller: a mob states one only where its
+    /// provisioner builds the tool surface of a member it seats. So the
+    /// session's write is the session's, in its commit origin and in the
+    /// actor of its event, as any session's on this host, and the feed
+    /// without the caller's own events leaves it out for that session. That
+    /// the factory binds such a session's waits to the member is a separate
+    /// fact, untouched here.
+    #[tokio::test]
+    async fn a_stored_member_binding_on_these_tools_leaves_the_write_to_the_session() {
+        let origins = Arc::new(Origins::default());
+        let observer: Arc<dyn WorkGraphCommitObserver> = origins.clone();
+        let service = WorkGraphService::with_scope(
+            Arc::new(MemoryWorkGraphStore::new()),
+            "resumed-member-realm",
+            WorkNamespace::default(),
+        )
+        .with_commit_observer(observer);
+        let session = meerkat_core::SessionId::new();
+        let binding = meerkat_core::MobMemberBinding {
+            mob_id: "crew".to_string(),
+            role: "worker".to_string(),
+            member: "scout".to_string(),
+        };
+        // As the factory builds them for a session whose build carries the
+        // binding.
+        let tools = crate::factory::workgraph_tools_of_the_built_session(
+            session_workgraph_tools(service),
+            &session,
+            Some(&binding),
+        )
+        .expect("the tools of a member's stored session");
+        let context = ToolDispatchContext::default().with_runtime_identity(session.clone(), None);
+        let answer = |outcome: meerkat_core::ops::ToolDispatchOutcome| -> serde_json::Value {
+            serde_json::from_str(&outcome.result.text_content()).expect("tool result json")
+        };
+
+        let args = create_item_args();
+        tools
+            .dispatch_with_context(
+                ToolCallView {
+                    id: "create",
+                    name: "workgraph_create",
+                    args: &args,
+                },
+                &context,
+            )
+            .await
+            .expect("the session's create");
+
+        let sessions_key = WorkOwnerKey::session(session.to_string()).expect("session key");
+        assert_eq!(
+            *origins.0.lock().expect("origins"),
+            vec![WorkGraphCommitOrigin::Member(sessions_key.clone())],
+            "the write's origin is the session, not the member the binding names"
+        );
+
+        let whole = RawValue::from_string(json!({}).to_string()).expect("arguments");
+        let feed = answer(
+            tools
+                .dispatch_with_context(
+                    ToolCallView {
+                        id: "events",
+                        name: "workgraph_events",
+                        args: &whole,
+                    },
+                    &context,
+                )
+                .await
+                .expect("the feed"),
+        );
+        let actors: Vec<serde_json::Value> = feed["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .map(|event| event["actor"].clone())
+            .collect();
+        assert_eq!(
+            actors,
+            vec![serde_json::to_value(&sessions_key).expect("owner key json")],
+            "the event names the session as its actor, not the member: {feed}"
+        );
+
+        let without_own =
+            RawValue::from_string(json!({ "exclude_own": true }).to_string()).expect("arguments");
+        let left = answer(
+            tools
+                .dispatch_with_context(
+                    ToolCallView {
+                        id: "events",
+                        name: "workgraph_events",
+                        args: &without_own,
+                    },
+                    &context,
+                )
+                .await
+                .expect("the feed without the caller's own events"),
+        );
+        assert_eq!(
+            left["events"].as_array().map(Vec::len),
+            Some(0),
+            "the session's own write is left out of its feed: {left}"
         );
     }
 

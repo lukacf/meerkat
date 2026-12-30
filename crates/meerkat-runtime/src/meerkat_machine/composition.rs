@@ -2086,6 +2086,102 @@ mod tests {
         }
     }
 
+    /// A destroyed registration announces a destroyed runtime to its
+    /// composition only while it holds that runtime's id and its fence. A
+    /// registration that was never bound has no runtime to name, so its
+    /// destroy signals nothing.
+    #[tokio::test]
+    async fn destroying_a_composed_registration_with_no_runtime_binding_signals_nothing() {
+        use crate::traits::RuntimeControlPlane;
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let session_id = SessionId::new();
+        let surface = Arc::new(RecordingSignalSurface::default());
+        let dispatcher = recording_dispatcher(surface.clone());
+        let _prepared = prepare_composed_session(&machine, &session_id, &dispatcher).await;
+        let unbound = machine
+            .session_dsl_state(&session_id)
+            .await
+            .expect("the registered state");
+        assert_eq!(
+            unbound.active_runtime_id, None,
+            "precondition: the registration holds no runtime id"
+        );
+        assert_eq!(
+            unbound.active_fence_token, None,
+            "precondition: the registration holds no fence"
+        );
+
+        RuntimeControlPlane::destroy(
+            machine.as_ref(),
+            &MeerkatMachine::logical_runtime_id(&session_id),
+        )
+        .await
+        .expect("destroy the unbound registration");
+
+        let log = surface.log.lock().await;
+        assert!(
+            log.is_empty(),
+            "a registration with no runtime binding has no destroyed runtime to announce: {log:?}"
+        );
+    }
+
+    /// A reset keeps the registration's runtime id and drops its fence. The
+    /// destroy that follows cannot name the runtime's fence, so it announces
+    /// no destroyed runtime, as the retire of such a registration announces
+    /// no retired one.
+    #[tokio::test]
+    async fn destroying_a_composed_registration_after_a_reset_signals_no_destroyed_runtime() {
+        use crate::traits::RuntimeControlPlane;
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let session_id = SessionId::new();
+        let surface = Arc::new(RecordingSignalSurface::default());
+        let dispatcher = recording_dispatcher(surface.clone());
+        // A reset needs a registration with no materialization claim
+        // outstanding: commit the composition endpoint, then bind.
+        machine
+            .register_session(session_id.clone())
+            .await
+            .expect("register the session");
+        let mut prepared = machine
+            .prepare_local_session_materialization(session_id.clone())
+            .await
+            .expect("claim the registration");
+        prepared
+            .commit_unbound_composition_endpoint(dispatcher.clone())
+            .await
+            .expect("commit the composition endpoint");
+        bind_composed_session(&machine, &session_id, &dispatcher, "member:0").await;
+        let runtime_id = MeerkatMachine::logical_runtime_id(&session_id);
+        RuntimeControlPlane::reset(machine.as_ref(), &runtime_id)
+            .await
+            .expect("reset the bound registration");
+        let reset = machine
+            .session_dsl_state(&session_id)
+            .await
+            .expect("the reset state");
+        assert_eq!(
+            reset.active_runtime_id,
+            Some(mm_dsl::AgentRuntimeId::from("member:0")),
+            "precondition: a reset keeps the runtime id"
+        );
+        assert_eq!(
+            reset.active_fence_token, None,
+            "precondition: a reset drops the fence"
+        );
+
+        RuntimeControlPlane::destroy(machine.as_ref(), &runtime_id)
+            .await
+            .expect("destroy the reset registration");
+
+        let log = surface.log.lock().await;
+        let variants: Vec<_> = log.iter().map(|(variant, _)| variant.as_str()).collect();
+        assert_eq!(
+            variants,
+            ["ObserveRuntimeReady"],
+            "a registration that holds no fence has no destroyed runtime to announce: {log:?}"
+        );
+    }
+
     #[tokio::test]
     async fn staged_signal_keeps_old_endpoint_across_same_id_replacement() {
         let machine = Arc::new(MeerkatMachine::ephemeral());

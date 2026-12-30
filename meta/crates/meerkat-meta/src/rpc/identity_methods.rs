@@ -40,7 +40,7 @@ use serde_json::{Map, Value, json};
 use super::{JSONRPC_VERSION, JsonRpcError, JsonRpcResponse};
 use crate::access::AccessView;
 use crate::identity_creation::{
-    AgentRef, AgentSummary, ChangeRequester, ChangesHoldRequest, CreateAgents, GetAgent,
+    AgentRef, AgentSummary, ChangeRequester, ChangesHoldRequest, CreateWithModels, GetAgent,
     IdentityChangeCall, IdentityChangeSpec, IdentityFamily, IdentityOutcome, IdentityRead,
     IdentityReadAnswer, IdentityRefusal, IdentityRefusalKind, ListAgents, OperationId,
     OperationRef, OperationState, ReadDirectory, ReadTools, RequestProblem, ToolsChangeRefusal,
@@ -214,13 +214,11 @@ fn create_refused_for_its_tools(
         return None;
     };
     let change = match method {
-        IDENTITY_CREATE => IdentityChangeSpec::Create(parse::<CreateAgents>(params).ok()?),
+        IDENTITY_CREATE => IdentityChangeSpec::from(CreateWithModels::parse(params.clone()).ok()?),
         IDENTITY_PLAN => planned_change(params).ok()?,
         _ => return None,
     };
-    let IdentityChangeSpec::Create(create) = change else {
-        return None;
-    };
+    let create = change.create_agents()?;
     if !create
         .agents
         .iter()
@@ -523,13 +521,14 @@ impl CarriedToolOverrides {
 /// spelled.
 fn typed_tool_overrides(method: &str, params: &Value) -> Option<CarriedToolOverrides> {
     let change = match method {
-        IDENTITY_CREATE => IdentityChangeSpec::Create(parse::<CreateAgents>(params).ok()?),
+        IDENTITY_CREATE => IdentityChangeSpec::from(CreateWithModels::parse(params.clone()).ok()?),
         IDENTITY_UPDATE => IdentityChangeSpec::Update(parse::<UpdateAgent>(params).ok()?),
         IDENTITY_PLAN => planned_change(params).ok()?,
         _ => return None,
     };
     match change {
-        IdentityChangeSpec::Create(create) => create
+        IdentityChangeSpec::Create(create)
+        | IdentityChangeSpec::CreateWithModels(CreateWithModels { create, .. }) => create
             .agents
             .iter()
             .any(|agent| agent.tool_overrides.is_some())
@@ -765,7 +764,7 @@ pub(crate) async fn handle_identity_family_rpc(
         IDENTITY_GET => get(surface, params).await,
         IDENTITY_LIST => list(surface, params).await,
         IDENTITY_OPERATION => operation(surface, params).await,
-        IDENTITY_CREATE => change_of(surface, params, IdentityChangeSpec::Create).await,
+        IDENTITY_CREATE => create(surface, params).await,
         IDENTITY_UPDATE => change_of(surface, params, IdentityChangeSpec::Update).await,
         IDENTITY_ARCHIVE => {
             change_of(surface, params, |agent: AgentRef| {
@@ -929,6 +928,20 @@ fn outcome_answer(
     }
 }
 
+async fn create(
+    surface: &IdentityFamilySurface<'_>,
+    params: &Value,
+) -> Result<Value, IdentityRefusal> {
+    let call = change_call(surface, CreateWithModels::parse(params.clone())?.into())?;
+    outcome_answer(
+        surface,
+        surface
+            .family
+            .change(surface.mob, &surface.requester, call)
+            .await,
+    )
+}
+
 /// One change: `params` read as the change's request `T`, asked of the
 /// family as the requester's operation.
 async fn change_of<T: serde::de::DeserializeOwned>(
@@ -965,14 +978,40 @@ fn named_operation(
 
 impl IdentityFamilySurface<'_> {
     /// Whether the caller reads the operation `operation_id`: its own
-    /// always, and another requester's on the stdio gateway or as a Console
-    /// caller that administers the runtime. To every other caller another
-    /// requester's operation reads as one nobody asked.
+    /// always ([`Self::requesters_operations_are_the_callers`]), and
+    /// another requester's on the stdio gateway or as a Console caller that
+    /// administers the runtime. To every other caller another requester's
+    /// operation reads as one nobody asked.
     fn reads_operation(&self, operation_id: &OperationId) -> bool {
-        operation_id.is_of(&self.requester.recorded())
+        (operation_id.is_of(&self.requester.recorded())
+            && self.requesters_operations_are_the_callers())
             || self
                 .access
                 .is_none_or(|view| view.allows(crate::access::ACTION_RUNTIME_ADMIN))
+    }
+
+    /// Whether the operations of this surface's requester are this caller's
+    /// own. They are where the requester is the caller: a verified person,
+    /// and the stdio gateway's host. A Console caller that is no verified
+    /// person is the host on its console surface, as every such caller of
+    /// that Console is, so an operation asked there is no one caller's own.
+    /// Such a caller reads them where its rules give it `agent.view` with
+    /// no resource selector, which every caller the Console's door let
+    /// reach this read held before the door admitted a caller who views
+    /// some agents by a selector. To a caller admitted by a selector they
+    /// read as operations nobody asked: an outcome names the agents its
+    /// change made or changed, and one of them may be an agent that caller
+    /// may not view.
+    fn requesters_operations_are_the_callers(&self) -> bool {
+        !matches!(
+            &self.requester,
+            ChangeRequester::Host {
+                operator: false,
+                ..
+            }
+        ) || self
+            .access
+            .is_none_or(|view| view.allows(crate::access::ACTION_AGENT_VIEW))
     }
 
     /// `agent` with the open operations the caller reads
@@ -997,6 +1036,15 @@ impl IdentityFamilySurface<'_> {
     }
 }
 
+/// What a withdrawal answers a caller that is neither the verified
+/// requester that asked for the held change nor the host's operator.
+fn withdrawal_by_neither() -> IdentityRefusal {
+    IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound).with_detail(
+        "A held change is withdrawn by the signed-in person that asked for it, or by the host: \
+         this caller is neither, and nothing was withdrawn.",
+    )
+}
+
 async fn withdraw(
     surface: &IdentityFamilySurface<'_>,
     params: &Value,
@@ -1011,13 +1059,19 @@ async fn withdraw(
             ..
         }
     ) {
-        return Err(
-            IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound).with_detail(
-                "A held change is withdrawn by the signed-in person that asked for it, or by                  the host: this caller is neither, and nothing was withdrawn.",
-            ),
-        );
+        return Err(withdrawal_by_neither());
     }
     let operation_id = named_operation(surface, params)?;
+    // Another requester's change is none of this caller's to withdraw, and
+    // what became of it is none of this caller's to learn here. Where the
+    // caller does not read the operation (`reads_operation`, which the
+    // operation read asks too), the withdrawal answers what an operation
+    // no decision holds answers, before the family is asked and so before
+    // anything of the decision is read: a decision that has ended would
+    // otherwise say how it ended.
+    if !surface.reads_operation(&operation_id) {
+        return Err(IdentityRefusal::new(IdentityRefusalKind::DecisionNotFound));
+    }
     let withdrawn = surface
         .family
         .withdraw(
@@ -1078,13 +1132,21 @@ async fn get(
     params: &Value,
 ) -> Result<Value, IdentityRefusal> {
     let params: GetAgent = parse(params)?;
-    match read(surface, IdentityRead::Get(params)).await? {
-        IdentityReadAnswer::Get(mut record) => {
-            surface.shown_operations(&mut record.agent);
-            serialized(&record)
-        }
-        _ => Err(unexpected_answer()),
+    let mut agent = surface
+        .family
+        .get_with_model(surface.mob, &surface.requester, params)
+        .await?;
+    if let Some(view) = surface.access
+        && !view.allows_agent(
+            crate::access::ACTION_AGENT_IDENTITY_MANAGE,
+            &agent.record.agent.name,
+        )
+        && let Some(selection) = &mut agent.selection
+    {
+        selection.model_choices = None;
     }
+    surface.shown_operations(&mut agent.record.agent);
+    serialized(&agent)
 }
 
 async fn list(
@@ -1151,16 +1213,20 @@ async fn directory(
     params: &Value,
 ) -> Result<Value, IdentityRefusal> {
     let params: ReadDirectory = parse(params)?;
-    match read(surface, IdentityRead::Directory(params)).await? {
-        IdentityReadAnswer::Directory(mut page) => {
-            if let Some(view) = surface.access {
-                page.peers
-                    .retain(|peer| view.allows_agent(crate::access::ACTION_AGENT_VIEW, &peer.name));
-            }
-            serialized(&page)
+    let mut page = surface
+        .family
+        .directory_with_models(surface.mob, &surface.requester, params)
+        .await?;
+    if let Some(view) = surface.access {
+        page.peers
+            .retain(|peer| view.allows_agent(crate::access::ACTION_AGENT_VIEW, &peer.name));
+        // Profiles and their models travel together. A selector-only view
+        // sees just the agents selected by its rules, not the profiles.
+        if !view.allows(crate::access::ACTION_AGENT_VIEW) {
+            page.profiles.clear();
         }
-        _ => Err(unexpected_answer()),
     }
+    serialized(&page)
 }
 
 /// The read of an agent's tools, or of a profile's alone: `{name?,
@@ -1231,7 +1297,7 @@ fn planned_change(params: &Value) -> Result<IdentityChangeSpec, IdentityRefusal>
         .and_then(PlannedChange::named)
         .ok_or_else(unnamed)?;
     Ok(match change {
-        PlannedChange::Create => IdentityChangeSpec::Create(parse::<CreateAgents>(&body)?),
+        PlannedChange::Create => CreateWithModels::parse(body)?.into(),
         PlannedChange::Update => IdentityChangeSpec::Update(parse::<UpdateAgent>(&body)?),
         PlannedChange::Archive => IdentityChangeSpec::Archive(parse::<AgentRef>(&body)?),
         PlannedChange::Unarchive => IdentityChangeSpec::Unarchive(parse::<AgentRef>(&body)?),
@@ -1396,6 +1462,40 @@ pub(crate) async fn handle_identity_launch_preview(
     answered(Some(Value::Object(result)), None)
 }
 
+/// Exercise the same positional input at the Console access check and
+/// the typed RPC parser. The latter test checks it against the named form.
+#[cfg(test)]
+pub(crate) fn positional_tool_override_holders(overrides: &Value) -> (Value, Value) {
+    // AgentSet requires a non-null model if supplied, followed by clear_model.
+    let set = json!([
+        null,
+        null,
+        null,
+        null,
+        [],
+        null,
+        "model-a",
+        false,
+        null,
+        null,
+        overrides
+    ]);
+    let agent = json!([
+        "pilot",
+        "worker",
+        null,
+        [],
+        null,
+        {},
+        null,
+        [],
+        null,
+        null,
+        overrides
+    ]);
+    (set, agent)
+}
+
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
@@ -1473,20 +1573,7 @@ mod tests {
     #[test]
     fn however_a_request_spells_tool_overrides_the_params_say_no_less_than_the_typed_request() {
         let overrides = json!({ "families": { "shell": "enable" } });
-        let set_by_position = json!([null, null, null, null, [], null, null, null, overrides]);
-        let agent_by_position = json!([
-            "pilot",
-            "worker",
-            null,
-            [],
-            null,
-            {},
-            null,
-            [],
-            null,
-            null,
-            overrides
-        ]);
+        let (set_by_position, agent_by_position) = positional_tool_override_holders(&overrides);
         let update = |set: Value| {
             json!({
                 "name": "scout",
@@ -1499,6 +1586,11 @@ mod tests {
             params[PLAN_CHANGE_MEMBER] = json!(change);
             params
         };
+        let named = update(json!({ "model": "model-a", "tool_overrides": overrides }));
+        assert_eq!(
+            parse::<UpdateAgent>(&update(set_by_position.clone())).unwrap(),
+            parse::<UpdateAgent>(&named).unwrap()
+        );
         let scout = Some(CarriedToolOverrides::OfAgent("scout".to_owned()));
         let new_agent = Some(CarriedToolOverrides::OfNewAgent);
         // (method, params, what the typed request reads, where the family
@@ -1516,6 +1608,7 @@ mod tests {
                 scout.clone(),
                 None,
             ),
+            (IDENTITY_UPDATE, named, scout.clone(), None),
             (
                 IDENTITY_UPDATE,
                 update(set_by_position.clone()),
@@ -2410,5 +2503,20 @@ mod tests {
             done.to_json()
         );
         assert_eq!(done.to_json()["outcome"], json!("done"));
+    }
+
+    /// A caller that is neither the requester of a held change nor the
+    /// host's operator withdraws nothing, and is told so in a sentence with
+    /// single spaces between the words: a caller shows the sentence as it is
+    /// given.
+    #[test]
+    fn a_withdrawal_by_neither_says_its_sentence_with_single_spaces() {
+        let refusal = withdrawal_by_neither();
+        assert_eq!(refusal.kind_token(), "decision_not_found");
+        assert_eq!(
+            refusal.detail(),
+            "A held change is withdrawn by the signed-in person that asked for it, or by the \
+             host: this caller is neither, and nothing was withdrawn."
+        );
     }
 }

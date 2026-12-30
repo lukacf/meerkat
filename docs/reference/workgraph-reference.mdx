@@ -133,7 +133,7 @@ never shows an item beside the target of another revision, and never shows a
 created or updated item without the target that write gave it.
 
 The answer of a write that is no create and no update (a claim, a release, a
-block, a close, added evidence, a policy escalation, a goal's close request or
+block, an unblock, a close, added evidence, a policy escalation, a goal's close request or
 confirmation) is the item as that write left it, with its target read after
 the write. A set or a clear that lands between the two is the target that
 answer shows. A surface that answers such a write with the whole item (the
@@ -215,7 +215,7 @@ The Meta SDKs carry the target on their own `WorkGraphItem` (`finish_by`,
 |--------|---------|
 | `open` | Created and not currently claimed |
 | `in_progress` | Claimed or actively being worked |
-| `blocked` | Set by `workgraph_block`, or at creation with `status: "blocked"`. Not ready and not claimable. There is currently no transition back to `open`: an update keeps the item `blocked`. It leaves `blocked` only by closing: through `workgraph_close` (see [Closing a blocked item](#closing-a-blocked-item)), or automatically when it is a parent whose `failed_child_join_policy` or `cancelled_child_join_policy` is `propagate` and a child has failed or been cancelled. Then the next claim attempt or trusted readiness observation on the parent closes it as `failed` or `cancelled` (child-join propagation). A dependency (a `blocks` edge) does not set this status; see below |
+| `blocked` | Manually stopped, with no claim. Use [`workgraph_unblock`](#unblocking-an-item) to return it to `open`, or [close it directly](#closing-a-blocked-item) for a terminal outcome. |
 | `completed` | Terminal success |
 | `cancelled` | Terminal cancellation |
 | `failed` | Terminal failure |
@@ -238,13 +238,63 @@ and `terminal_items_cannot_be_claimed` in `crates/meerkat-workgraph/src/machine.
 `ClaimExpiredInProgress` guards in
 `crates/meerkat-machine-schema/src/catalog/dsl/workgraph_lifecycle.rs`.
 
+### Reading a work set
+
+`WorkGraphMachine::terminal_outcome` reports a live item, the witnessed
+end of an item, or a classification error. `close_target` checks a
+requested status. A valid close request tells you nothing about whether
+an item has already ended.
+
+Counts and cursors describe an exact selection. A candidate whose
+lifecycle cannot be classified prevents the service from issuing a
+live-work page, ready page or filtered snapshot that would rely on that
+classification. A worker searching for claims needs that distinction
+before treating an empty result as permission to resume. Rows outside
+the requested labels have no effect on membership. When a parent depends
+on a child, that child's end still matters to the join. A missing child
+cannot count as completed. An independent work order can record its own
+standing as `not_classified` while its neighbors remain readable.
+
+A worker checks its claims with
+`WorkGraphService::open_items_claimed_by`. The call reads one complete
+selection in the service's namespace, including lapsed leases, and
+returns matches in item ID order. A sequence of list pages can miss a
+claim that moves across the cursor between reads. After the observation,
+expiry still requires the regular revision-checked operation.
+
+### Unblocking an item
+
+`workgraph_unblock` accepts the item's `id`, current `expected_revision` and
+optional granted `namespace`. The same authority as `workgraph_block` applies.
+Only `blocked` can transition this way, including an item created in that
+state. A stale revision or any other status requires a fresh read before
+deciding what to do.
+
+Success changes the status to `open`, increments the revision once and
+appends an `unblocked` event. The item keeps its identity, history, evidence,
+metadata and edges. It has no owner or lease. Updates and elapsed time alone
+leave a manual block in place.
+
+A new claim records its starting item revision in `claim.claim_revision`.
+That revision stays fixed through edits and evidence writes. A work order
+that accepted the previous claim stays lapsed even when the same owner
+claims again. Claims written by older versions omit the field.
+
+Check `workgraph_ready` before making a separate `workgraph_claim` with the
+current revision. Unresolved `blocks` edges, child joins and future
+`due_at`, `not_before` or `snoozed_until` values still apply. See
+[Resume a manually blocked item](/guides/workgraph#resume-a-manually-blocked-item).
+
 ### Closing a blocked item
 
-A `blocked` item holds no claim and cannot take one: blocking an item releases
-its claim, and a claim is admitted only from `open`, or from `in_progress`
-whose lease has expired. It is closed directly from `blocked`, with
-`workgraph_close` and any terminal status. No claim and no reopen step comes
-first. Three separate things decide the call:
+A parent can also close through child-join propagation. If its
+`failed_child_join_policy` or `cancelled_child_join_policy` is `propagate`
+and a child has the corresponding terminal status, the next claim attempt
+or trusted readiness observation closes the parent with that status.
+
+For a terminal outcome, call `workgraph_close` directly on the `blocked`
+item with an explicit terminal status. You can skip unblocking and claiming.
+Three conditions govern the call.
 
 - **The lifecycle.** The item is `blocked` and `expected_revision` is its
   current revision.
@@ -303,8 +353,10 @@ agent may only tighten a policy monotonically through the injected
 | `supersedes` | Source replaces target |
 | `derived_from` | Source was derived from target |
 
-WorkGraph rejects invalid endpoints, self edges, duplicate edges, and cycles for
-`blocks` and `parent`.
+WorkGraph rejects invalid endpoints, self edges, duplicate edges and dependency
+cycles, including paths that combine `blocks` and `parent`. For example, if a
+child points to its parent with `parent`, the parent cannot also block that
+child. Each would be waiting for the other. Existing links are preserved.
 
 For `blocks`, the source satisfies the edge only in `completed`; failed or
 cancelled blockers remain unsatisfied. A `parent` edge points from direct child
@@ -538,7 +590,38 @@ timestamp. An owner receives a wake only on timeout, so an owner wake implies
 the condition was unmet at the deadline. A waiter notified before the
 deadline knows its condition was met or the item closed first, no later than
 receipt; delivery may be delayed. A recipient whose membership cannot be
-read is judged as belonging to no audience. The reason is decided at each read and stored
+read is judged as belonging to no audience.
+
+An owner that is not given the item is told less than the reduced form:
+nothing. A waiter named the item itself when it opened its wait. An owner
+did not: the claim that names it can be another caller's, so the item's id,
+the fact that an item is held under the owner's name, and the wait's id and
+deadline are facts of an item the owner may not read. The host that delivers
+wakes delivers such a wake to nobody and hands no session host and no mob
+host anything of it, so none of that text is written into a member's history
+or leaves the host for a member placed on another one
+([Who a host wakes](#who-a-host-wakes)). The owner that decides is the party
+that is told. An owner that is a session no member has, or a member named by
+its member owner key, is the recorded key: it is told nothing where it is
+judged `item_not_readable`. For an owner named by a name alone, and for an
+owner named by the key of a session that is a mob member's, the party is
+that member, judged by its member owner key as its own tool calls are bound:
+a member that is not given the item is told nothing, whatever the name or
+the key of its session is given, and a member that is given the item keeps
+the reduced form where that name or key is not given it. An owner judged
+`details_not_readable` keeps
+the reduced form where it is given the item, and so does every waiter. The
+same reason is what a judgment that could not be decided reads (a store that
+could not say whether it keeps audiences, a failed read of the item), so the
+host judges the party it would tell alone before it tells it anything: an
+owner whose standing cannot be decided is told nothing, its wake stays owed,
+and a later pass that can decide delivers it or leaves it. An embedder's own
+host that reads `owed_wakes` is handed such a wake with its reason and its
+recipient: what it delivers of it is its own decision, and
+`WorkWaitHost::owed_wake_item_is_given_to` answers it whether an owner,
+judged alone, is given the wake's item.
+
+The reason is decided at each read and stored
 nowhere, so a wake that is read again after the item's audience or the
 recipient's membership changed is judged again. A host that installs a
 membership source hands its service value to its wait host
@@ -547,12 +630,13 @@ membership source hands its service value to its wait host
 host); a wait host without one judges every recipient as belonging to no
 audience. A store that keeps no audiences hands every wake whole and asks
 nobody; a store that could not say whether it keeps them hands every wake
-reduced.
+reduced, and the host that delivers wakes tells an owner nothing of such a
+wake.
 
 ## Events And Durable Facts
 
 `WorkGraphEventKind` is one of `created`, `updated`, `readiness_observed`,
-`claimed`, `released`, `blocked`, `closed`, `linked`, `evidence_added`,
+`claimed`, `released`, `blocked`, `unblocked`, `closed`, `linked`, `evidence_added`,
 `attention_created`, `attention_updated`, `execution_bound`, or
 `execution_transitioned`.
 
@@ -565,6 +649,32 @@ An event may carry typed facts committed with the same mutation:
 | `namespace_terminal` | The namespace was observed to have no nonterminal work |
 
 These are ledger facts, not wake instructions. WorkGraph owns no timer.
+
+A write checks readiness against the item's incoming edges, its blockers
+and its children. Closing an item also checks each direct parent and each
+item it blocks. For example, finishing the last blocker can produce
+`item_ready` for a dependent in the blocker's close event. This happens
+only if the dependent meets every readiness condition. A parent that is
+also a dependent appears once. The dependent keeps its current revision,
+so a revision alone cannot distinguish separate readiness observations.
+
+SQLite reads these records in the write transaction. A single pass over
+the namespace's edge keys finds incoming edges. On a close, a lookup by
+edge kind and start adds the parents and dependents to that pass. SQLite
+decodes only the matching edges and reads the joined items by key. A
+stored record that the build cannot decode fails a write only where the
+write is joined to it or would end the work of the namespace.
+`namespace_terminal` is asked only by a write that makes its own item
+terminal and is joined to no open item: a child closed under a parent that is
+still open does not ask. The store then reads the items of the namespace from
+the most recently updated back until it finds one that is not terminal: every
+item when the write ends the work of the namespace, and otherwise every item
+finished since the newest open one was last written. A record it cannot read
+is passed over; where no open item is found behind it the write fails,
+because the answer would stand on that record.
+Two writes are judged by what can be reached from the ends of a link and read
+their whole namespace: a new link, and an order step that makes an item under
+a parent. The Memory store reads what it holds.
 
 Snapshots are single-namespace atomic observations containing captured store
 time, event high-water mark, bounded items, included edges/attention bindings,
@@ -590,24 +700,44 @@ WorkGraph tools are wrapped in when the session is built
 another session do not wait for it, and neither do the other tools of the
 response. The time recorded for a WorkGraph call, and its deadline, run from
 the response's dispatch, so they include the call's wait for the WorkGraph
-calls before it. A call cut by its deadline lets the next one start while
-its write may still complete behind it. An agent that is handed the bare
-tool surface (`WorkGraphToolSurface`) without that adapter has the store
-work of a response's calls run at the same time.
+calls before it. A WorkGraph call that waits for its place keeps one of the
+places a round gives its calls at a time (`tools.max_concurrent`, ten by
+default): behind ten or more WorkGraph calls of one response, another tool
+of that response waits for a place too. A call that is cut by its deadline
+while a write of it is under way in the store keeps its place until that
+write has been made and told, so the session's next WorkGraph call is
+applied after it. A call cut at any other point lets the next one start at
+once. An agent that is handed the bare tool surface (`WorkGraphToolSurface`)
+without that adapter has the store work of a response's calls run at the
+same time.
 
 - A transaction is not interrupted. A caller that is dropped while its call
   runs (a tool call past its deadline, an aborted task) does not stop it:
   the transaction runs to its end on its blocking thread.
+- The notice a store gives its host's wait timer after a commit
+  (`WorkWaitTimer::wakes_may_be_owed`) is given on the blocking thread that
+  ran the write.
 - With no tokio runtime in its context, a call runs on the caller's thread.
+
+A work order input that stands on an answer of the host is committed inside
+the host's hold, and is handed over with it. On a host of mob members (the
+mob crate's work order host, a Meerkat Meta gateway) that is every offer,
+accept, decline, withdrawal, closure and sever between members or exchange
+counterparts. The store begins its write, and so waits for the file's write
+lock, before it asks the hold; the hold
+(`WorkOrderHostFacts::commit_while_current`) is asked once, on the blocking
+thread that runs the write. A hold must not lean on the calling task (a
+task-local value, a guard the task already holds) or on being on a worker
+thread of the runtime. A store
+is handed such a step through `WorkGraphStore::commit_order_step_held`,
+which takes a hold the caller owns. Its provided body calls
+`commit_order_step_while` on the caller's thread, so a store that wraps
+another and forwards the borrowed form answers as before.
 
 Some calls still run their store work on the caller's thread, the wait for
 the file's write lock included. Such a call can hold a runtime worker, and
 the other calls of its tool batch, for that long:
 
-- A work order input that stands on an answer of the host: its commit runs
-  inside the host's hold. On a host of mob members (the mob crate's work
-  order host, a Meerkat Meta gateway) that is every offer, accept, decline,
-  withdrawal, closure and sever between members or exchange counterparts.
 - A keyed create under an admission fence of the host.
 - The responsibility register's tools (`workgraph_register_*`): the
   register's store is not handed over.
@@ -625,6 +755,29 @@ transaction runs:
   claim is held and an order step is recorded although nobody read the
   answer. A tool call past its deadline is answered to the model as a
   timeout, whether or not its write was made by then.
+- The host is told of the write as of any other. A service write and its
+  notices are one unit: the notice to the commit observer for each item and
+  attention binding the write advanced, and for an order step the notice to
+  the host of each exchange that carries the order
+  (`WorkOrderHostFacts::exchange_order_moved`). When the caller is dropped,
+  the rest of the unit is moved to a task of its own on the runtime the
+  call began on, takes the store's answer there and gives the notices,
+  once, after the commit. It keeps the call's place among its session's
+  calls until then. Nothing is told for a write that was not made. A caller
+  dropped before its store write (while the call still reads, or asks its
+  host) leaves nothing running and writes nothing.
+- The same holds on every store. Where a store call can be dropped while it
+  waits without having begun its write (the Memory store waiting for its
+  own lock), the write of a cut call is now made and told, where it was not
+  made before.
+- A notice can be given after the caller is gone, and so after a host that
+  stopped by dropping its callers without waiting for their store work
+  owner. An observer is told identifiers and reads the rest from the store.
+- A unit that is dropped where nothing can run it on is dropped whole: one
+  that began with no tokio runtime in its context, or whose runtime is
+  shutting down. A transaction that had begun still runs to its end, and
+  nothing is told of it; the host's next start asks again, as after a
+  crash.
 - A repeat meets what the first write recorded. A write that names the
   revision it read (an update, a claim, a release, a close, added evidence)
   is refused as stale. An order step repeated under its input key writes
@@ -634,8 +787,9 @@ transaction runs:
 - The host can wait for the write. The store work of a task is counted by
   the store work owner the task chose
   (`meerkat_core::store_work::with_store_work_owner`) until the transaction
-  has returned, so a host that dropped the task awaits the owner's
-  `settled()` before it removes, restores or reopens the file.
+  has returned, and the rest of a write's unit is counted until its notices
+  are given, so a host that dropped the task awaits the owner's `settled()`
+  before it removes, restores or reopens the file.
 - When the runtime shuts down, a transaction that has begun runs to its end
   where the runtime waits for its blocking threads. A call whose work no
   blocking thread had begun is not run, and a caller still there is answered
@@ -699,11 +853,12 @@ A wait leaves `waiting` once, for one of three states:
 - `item_closed`: it waited for evidence (on the item or on a checklist) and
   the item closed first, with no evidence above the count the wait was
   opened at. The wait ended, and its condition was not met.
-- `timed_out`: a host observed the deadline first. `owner` is the owner who
-  held the item then, or `null` when nobody held it.
+- `timed_out`: its deadline was observed first, by a host or by the call
+  that opened the wait. `owner` is the owner who held the item then, or
+  `null` when nobody held it.
 
 There is no cancel: a wait ends when its condition is met, when its item
-closes or when a host observes its deadline.
+closes or when its deadline is observed.
 
 ### What a wait waits for
 
@@ -772,6 +927,17 @@ armed: a wait on an item that is already closed; a wait on the checklist of
 an item without entries; a wait for the close of a checklist that is already
 complete.
 
+The call that opens a wait judges its deadline too. `workgraph_wait` arms
+the wait's timer, stores the wait and then reads the store's clock once
+more. A wait whose deadline has passed by then (a `deadline_at` only
+milliseconds ahead, or a stall between the two steps) is observed at once,
+because its timer may have run before the wait was stored and a timer has
+one run. The receipt then holds the wait as that observation left it:
+`timed_out`, unless its condition was met meanwhile. Its wakes are owed from
+then on, and a host delivers them as it delivers any owed wake. A wait
+counts as due from its deadline in whole milliseconds, rounded up, and its
+timer is due at that instant.
+
 On a store that keeps named audiences, a wait on a checklist is opened by,
 and its status row answered to, a reader of every audience of the namespace
 only; any other caller is refused the open, does not see the row, and can
@@ -795,6 +961,23 @@ keeps no audience answers every caller.
 A session confined to one work item (an attention-scoped session) cannot
 open a wait of any kind: its tools are the ones its attention authority
 names, and no authority names `workgraph_wait` or `workgraph_wait_status`.
+
+### Choose whom to notify separately from who can read
+
+For example, give the analyst and the reviewer access to the same finance
+item and notify only the analyst when it closes. In a Rust host with named
+audiences enabled, create the item with `create_with_audience`, grant both
+readers membership in the finance audience and open one wait with
+`WorkGraphService::open_wait`. Set `until` to `closed`, choose a future
+deadline and set `waiter` to the analyst. The reviewer can read the item
+without receiving a completion wake. To notify both, open a wait for each.
+
+Use the host's membership source when delivering the wakes. Selecting a
+recipient grants no access to the item. If the analyst loses access before
+delivery, the wake tells the analyst only that the wait ended. The holder
+can also receive a separate timeout wake under the rules below. On the
+Console, only an access administrator can prune attention bindings when
+the launch uses named audiences.
 
 ### Which wakes a wait owes
 
@@ -820,7 +1003,9 @@ an end where no host does.
 A wake's recipient is the wait's waiter, or the owner that held the item
 when the deadline passed. A host wakes three kinds of recipient:
 
-- **A session**: a session target, or an owner key of kind `session`.
+- **A session**: a session target, or an owner key of kind `session`. A
+  holder such a key names is woken as a mob member where the session is a
+  member's, as said below.
 - **A mob member named by its member owner key**: kind `agent`, id
   `mob/<mob_id>/agent/<agent_identity>`, where `<agent_identity>` is the
   member's id as its mob's roster holds it. The waiter of a member's own
@@ -847,7 +1032,38 @@ In a mob's realm a holder is woken only when its key names a member of that
 mob: by its member owner key, or by a name alone that is the member's roster
 id or its name. A holder named by a member owner key is not woken in any
 other realm: the wait is told, and the wake ends as undeliverable seven days
-after the deadline. A holder that is a session is woken in every realm.
+after the deadline.
+
+A holder named by an owner key of kind `session` is a mob member where the
+host's own stored record of that session says the session is a member's. The
+record decides: the key, and who wrote it, do not. Such a holder is woken as
+that member and not as a session, by the rule of a member owner key: only in
+the realm of the member's own mob, by that mob's host, in the session the
+member is in when the wake arrives, which need not be the session the claim
+names. In any other realm, and where the mob's host wakes no member as a
+holder under that member's id, nobody is woken: the wait is told, and the
+wake ends as undeliverable seven days after the deadline. While the record
+cannot be read no member is woken and the session is not woken in a member's
+place: the wake stays owed and is asked for again, unless the session has
+ended, which ends the wake. A holder that is a session whose record names no
+member is woken as a session, in every realm, and so is every waiter that is
+a session.
+
+A holder that is not given the item is woken by nobody. Where an item has an
+audience and the holder a host would wake is not given it (a session, or a
+member named by its member owner key, that is judged `item_not_readable`; or
+the member a name alone names, or the member a holder's session is, where
+that member is not given the item, whatever the name or the key of the
+session is given:
+[Named Audiences And Stores](#named-audiences-and-stores)), the host
+delivers nothing and hands no session host and no mob host anything of the
+wake: neither the item's id, nor that an item is held under the holder's
+name, nor the wait's id or deadline reaches the holder. The wait is told,
+and the wake ends as undeliverable seven days after the deadline, unless the
+holder is given the item before then: it is then woken as a holder that is
+given the item is ([How a wake ends](#how-a-wake-ends)). A holder of whom it
+cannot be decided at a pass whether it is given the item is treated the same
+way at that pass: it is woken by nobody until a pass can decide.
 
 A holder named by a name alone is woken only if the host can name it within
 seven days after the deadline; a member named by its member owner key has no
@@ -873,10 +1089,10 @@ delivered, so the woken member reads the item before it acts on it.
 
 A wake is a prompt: `Your wait on work item <id> ended: the item closed.`,
 `Your wait on work item <id> ended: its deadline passed and the item was
-still open then.`, or for the owner `A wait on work item <id>, which you
-held then, ended: <the same ending>.` A wait on a checklist reads `the
-checklist of work item <id>` in place of `work item <id>`. The ending is
-worded from the wake's reason and from what the wait waited for:
+still open then.`, or for the owner `A wait on work item <id>, which was
+held under your name then, ended: <the same ending>.` A wait on a checklist
+reads `the checklist of work item <id>` in place of `work item <id>`. The
+ending is worded from the wake's reason and from what the wait waited for:
 
 | Wait | `condition_met` | `item_closed_first` | `deadline_passed` |
 |------|-----------------|---------------------|-------------------|
@@ -886,8 +1102,10 @@ worded from the wake's reason and from what the wait waited for:
 | `evidence` on a checklist | an entry gained evidence | no entry gained evidence before the item itself was closed | its deadline passed and no entry had gained evidence then |
 
 A deadline's ending is in the past tense: it says how the item stood when
-the deadline passed, and `which you held then` says who held it at that
-time. A wake can be delivered long after its deadline, and its words do not
+the deadline passed, and `which was held under your name then` says under
+whose name it was held at that time. The claim names the holder, so the
+words are true of a member seated under that name after the deadline too.
+A wake can be delivered long after its deadline, and its words do not
 change with what happened to the item since.
 
 `the item closed` is said only to a wait for the close of the item itself.
@@ -923,7 +1141,7 @@ A wake that is owed ends in one of three ways, each recorded in the wait's
 | End | When |
 |-----|------|
 | Delivered | A host admitted the wake to its recipient and recorded it |
-| Undeliverable | One of three ways. A host positively states that the recipient is gone: an archived session, a retired member, a mob the host's own record says was destroyed. Ends once, at once; nobody is woken. Or the session host that holds a session states that it will never deliver a wake to it. Or the recipient is named as a member and the host wakes no member for it ([Who a host wakes](#who-a-host-wakes)). In the second and third way the wake waits, owed, for another host that serves the store, and ends at the stating host's first pass at or after the wait's deadline plus seven days |
+| Undeliverable | One of four ways. A host positively states that the recipient is gone: an archived session, a retired member, a mob the host's own record says was destroyed. Ends once, at once; nobody is woken. Or the session host that holds a session states that it will never deliver a wake to it. Or the recipient is named as a member and the host wakes no member for it ([Who a host wakes](#who-a-host-wakes)). Or the recipient is the holder of the item and is not given the item. In the second, third and fourth way the wake waits, owed, for another host that serves the store, and ends at the stating host's first pass at or after the wait's deadline plus seven days |
 | Owner not found | No host could find the owner at all (a session the session host has no record of; a member of a mob no mob host of the surface holds). Ends at the first pass, at or after the wait's deadline plus seven days, in which a host still does not find the owner. Nothing says the owner ended, so this is not undeliverable |
 
 Otherwise the wake stays owed and the host delivers it again, under the same
@@ -936,7 +1154,9 @@ deadline, as [Who a host wakes](#who-a-host-wakes) says). A wake for a
 recipient of a kind the host delivers no wake to (an owner key of kind
 `principal`, `label` or `mob`) stays owed too. A wake for a recipient that
 is named as a member, and for which the host wakes no member, does not stay
-owed for ever: it takes the third way into the undeliverable end. The
+owed for ever: it takes the third way into the undeliverable end. Neither
+does the wake of a holder the host would wake and that is not given the
+item: it takes the fourth. The
 receipt of `workgraph_wait` reads the form of the waiter's key alone: for a
 waiter that is neither a session nor named by a member owner key it says
 `waiter_wake: "owed_only"`, also where the waiter is named by a name alone
@@ -1011,7 +1231,15 @@ told nothing, and its wake stays owed. Who states it differs:
   the occurrences of other waits: answering can load a mob that is stored
   and not loaded, and a mob is not loaded again and again for a name it does
   not hold. A member seated under the name before the wake ends is woken by
-  the next of those occurrences.
+  the next of those occurrences. A mob host can say the same of the id of
+  a holder's member owner key, in the realm of the key's own mob
+  (`SurfaceScheduleMobHost::member_keyed`): asked inside the fired
+  occurrence, before the delivery, it states which member the id names
+  among the members it wakes as holders. Where it states none, the wait is
+  told and the wake is treated exactly as that of a name that names no
+  member. The stock mob hosts state nothing of a member owner key, and its
+  delivery decides as before; a host with a lane of its own for a mob can
+  state it.
 - **The time says it**: a name is resolved only while the wait's deadline
   plus seven days has not passed. From then on no mob host is asked whom a
   name names, in any pass, and the first pass ends the wake as
@@ -1032,6 +1260,71 @@ is armed for it. Either way it ends as undeliverable once the seven days
 have passed. A host with no mob host at all answers that the name names no
 member. A host whose schedule mandate gate refuses the wake tells the wait
 nothing, and there the wake stays owed for the refusal.
+
+The fourth way is a statement about the item, not about the recipient: the
+holder a host would wake is not given the item, as the item's audience and
+the host's word for the holder stand at that pass
+([Named Audiences And Stores](#named-audiences-and-stores)). It is treated
+as the third way is: nothing is delivered, the wake stays owed, the wait is
+told with the time the pass observes, the wait's carrier is armed for the
+wait's deadline plus seven days, and the first pass at or after that time
+that judges it so again ends the wake as undeliverable. Who is asked
+differs:
+
+- **A session, and a member named by its member owner key**: the holder is
+  judged when the pass reads the wakes the store owes. A holder that is not
+  given the item is resolved to nobody: no session host is asked how the
+  session stands, no mob host is asked to deliver, and no prompt is written.
+  A holder whose judgment could not be decided there (the store could not
+  say whether it keeps audiences, or its read of the item failed) is judged
+  once more, alone, and is resolved to nobody unless that judgment gives it
+  the item.
+  Every pass judges again, so a holder that is given the item before the
+  wake ends is woken as any holder is by the first pass that judges it so
+  (a member inside a fired occurrence, as always). A change of an audience
+  or of a membership starts no pass by itself.
+  One question comes first for a holder named by a session owner key: the
+  session host is asked whose member's session it is, because the answer
+  says which party would be told, the session or a member (below). While
+  that record cannot be read nobody is judged and nobody is told: the
+  session host is then asked how the session stands, the wake stays owed,
+  and a session that has ended ends it. Neither question holds anything of
+  the wake.
+- **A member named by a name alone**: the name routes, and the member it
+  names decides whether anything is said. Whatever the name is given, the
+  mob host is asked inside the fired occurrence which member the name
+  names, as for every such holder, and nothing of the item is in that
+  question, nor in the question whether it holds the mob, which a mob host
+  that states no fact about the name is asked next. The member is then
+  judged by its member owner key, as its own
+  tool calls are bound. Where it is not given the item, its mob host is
+  handed nothing of the wake, the wait is told, and the wake is treated
+  exactly as that of a name that names no member: until it ends the name is
+  asked for again only by an occurrence of the wait's own timer or carrier.
+  Where it is given the item, it is told what both are given, as before: the
+  whole wake where the name is given the item too, and the reduced form
+  where the name is not. Where it cannot be decided whether the member is
+  given the item, it is decided against the member, whatever the name is
+  given.
+- **A member a holder's session is**: the session host's record of the
+  session routes, and the member it names decides whether anything is said.
+  The member is judged by its member owner key, inside the fired occurrence
+  and before its mob host is asked anything. Where it is not given the
+  item, whatever the key of its session is given, its mob host is asked
+  nothing and handed nothing of the wake, the wait is told, and until the
+  wake ends the member is judged again only by an occurrence of the wait's
+  own timer or carrier. Where it is given the item, it is told what both are
+  given: the whole wake where the key of its session is given the item too,
+  and the reduced form where that key is not. Where it cannot be decided
+  whether the member is given the item, it is decided against the member.
+
+A holder the host wakes in no case keeps its answer: an owner of kind
+`principal`, `label` or `mob` stays owed and its wait is told nothing, and a
+holder whose key, realm or time already says that no member is woken takes
+the third way. A waiter that is not given the item is not among them: it
+named the item itself and keeps the reduced wake. A host whose schedule
+mandate gate refuses the wake tells the wait nothing, and there the wake
+stays owed for the refusal.
 
 Every host answers a wake's delivery by one rule. A cause that no later pass
 of that host mends is answered as above: the wait is told and the wake ends
@@ -1126,7 +1419,7 @@ promised to stay the same in a later release.
 
 | Schedule | Name | Host runnable | A caller's schedule tools |
 |----------|------|---------------|---------------------------|
-| The timer: one per wait, a one-off due at the deadline | `workgraph wait <wait id>` | `meerkat.workgraph.wait.v1` | Not listed; its id reads as an id that names nothing; cannot be updated, paused, resumed or deleted |
+| The timer: one per wait, a one-off due at the deadline, rounded up to the millisecond | `workgraph wait <wait id>` | `meerkat.workgraph.wait.v1` | Not listed; its id reads as an id that names nothing; cannot be updated, paused, resumed or deleted |
 | The carrier: at most one per wait, armed only when needed | `workgraph wait wake <wait id>` | `meerkat.workgraph.wait.carrier.v1` | Not listed; its id reads as an id that names nothing; cannot be updated, paused, resumed or deleted |
 
 Both are schedules of the host's own. The id of the timer is in the wait's
@@ -1263,9 +1556,12 @@ schedule on it or retarget one to it`.
   more by the audiences the host gives that member under its member owner
   key, as the member's own tool calls are bound, and the member is told what
   both are given: the member lends the name nothing, and the name lends the
-  member nothing. Where the host gives either of them no audience, the wake
-  for an item that has one says that a wait on the item ended, without the
-  cause.
+  member nothing. Where the host gives the name no audience of an item that
+  has one and gives the member one, the wake says that a wait on the item
+  ended, without the cause. Where it gives the member none, the member is
+  told nothing ([Who a host wakes](#who-a-host-wakes)). The same holds for
+  the member a holder's session is, with the key of that session in the
+  name's place.
 - **A mob host that does not say which member a name names.** A host that
   wraps a mob host and does not pass that question on states no fact about
   the name. Such a wake is told to no wait and stays owed until the wait's
@@ -1297,10 +1593,26 @@ schedule on it or retarget one to it`.
 - **A store without hosting claims.** It stops none of `rkat-rpc`,
   `rkat-rest` and `rkat-mcp`: they deliver there; only the host of an `rkat`
   run refuses such a store, and states it.
+- **A caller that goes away while its wait is being stored.**
+  `workgraph_wait` arms the wait's timer, stores the wait and then judges
+  the deadline once more, so that a wait whose timer ran before the wait
+  was stored is timed out by the call itself. A caller that is dropped
+  while the wait is being stored (a tool call that reaches its time limit,
+  for one) gets no receipt, and the SQLite store completes a write whose
+  caller is gone: the wait is then stored without that last step. Its timer
+  fires its deadline as for any wait. Where the timer had already run, the
+  wait stays `waiting` past its deadline, with no wake owed, until a host
+  starts or another wait schedule of the same store runs, and is timed out
+  then.
 - **A timer that is gone, on a host that binds an agent.** A caller's door
   deletes no timer, and the host's own pass deletes one only when its wait
-  owes no wake any more; a host's own call on its schedule service can
-  delete one earlier. A host
+  owes no wake any more or, for a timer that has run, when the store holds
+  no wait under its name; a host's own call on its schedule service can
+  delete one earlier. The second case is a wait whose timer became due
+  before the wait was stored (a `deadline_at` only milliseconds ahead, or a
+  stall between the two steps of `workgraph_wait`): the timer ran, found no
+  wait and was deleted, and the wait stored after that, which its own call
+  times out, has no timer. A host
   whose session
   host binds an agent onto its scheduled sessions judges a session's wake by
   the wait's timer schedule; a wait whose timer was deleted has no schedule
@@ -1404,6 +1716,15 @@ every further WorkGraph call of the turn is refused with
 `<tool> cannot use stale or inactive WorkGraph attention projection`,
 `workgraph_get` included.
 
+The projection of a session's turn is read as that session, as the session's
+own tool calls are answered, wherever the host said anything of audiences on
+the WorkGraph value its surface holds (a membership source, or a grant it
+set by hand): the host's own reach is not the session's, and a membership
+source answers for a bound caller only. A session that is not given the
+bound item is given no projection of it, and a session in the item's
+audience is given it. Where the host said nothing of audiences the value is
+read as it is, and nothing more is asked of anybody.
+
 That refusal is a stale projection, not a revision conflict. A revision
 conflict is a write whose `expected_revision` is no longer the item's, and
 reading the item and retrying cures it. A stale projection is not cured
@@ -1485,6 +1806,35 @@ committed start whose completion was never recorded starts no second turn: a
 host that stopped between the start and the completion does not start that
 turn again when it comes back. Nothing is replayed or queued again
 automatically.
+
+**When a dependency clears.** Suppose a member has already considered a
+goal and the last blocker closes. The goal can become ready without a change
+to its revision. On an opted-in host, a close by a distinct, identified
+member or authenticated operator records the closing event's sequence on
+the goal's existing `pursue` binding in the same transaction. A close by the
+pursuer, an unknown writer or a session with ambiguous ownership supplies
+no such evidence. Automatic parent closure without a named writer follows
+the same rule.
+
+The host checks the binding after commit and at startup. Before starting a
+turn the store checks current readiness, the claim and the ledger. A paused
+binding waits. Repeated notifications about the same close cannot create
+additional starts. Completion covers only the sequence captured when the
+turn started. If more dependencies cleared while it ran, the host checks
+once for the newer work. A withdrawal or a receipt proving no request was
+staged preserves the pending release. A new blocker keeps that release
+waiting. An attempt whose effects are unknown follows the existing
+incomplete-end rules.
+
+**Rolling back a host.** Older ledger rows load without dependency
+progress. Once an opted-in host records a qualifying close, that binding's
+row carries a `dependency` field, even after the turn has completed. A
+0.9.29 reader rejects that row and cannot resume the binding. Preserve a
+consistent pre-upgrade backup of the store. Keep the continuity witness
+independent and current. With the host stopped, use the
+documented restore and reconciliation procedure before resuming. Review
+any work performed since the backup. Removing the field by
+hand can lose a pending wake or repeat a completed turn.
 
 **What closed means.** A closed binding is one the host starts no attention
 turn for. That is every binding with no record, with a record the ledger's
@@ -1627,8 +1977,8 @@ anything is committed (the tool error `attention_mark_not_made`), and the
 ledger stays open. A host that did not opt in is not touched by this, and
 neither is a write over a store that holds no ledger yet. From 0.9.20 this
 refuses, on an opted-in realm whose store holds a ledger, the WorkGraph tool
-writes of a command-line run's own session (`rkat run`, `rkat resume`; the
-members of a mob that run's mob host hosts write through the store object
+writes of a command-line run's own session (`rkat run`, also with `--resume`;
+the members of a mob that run's mob host hosts write through the store object
 that holds the witness) and the CLI's own WorkGraph write commands
 (`rkat workgraph goal-create` and the other writers): each goes through a
 store object of its own. The sessions and mob members of a running
@@ -2052,7 +2402,8 @@ launched under an older binding digest.
 | `workgraph_claim` | Claim an item with CAS revision |
 | `workgraph_release` | Release an active claim |
 | `workgraph_update` | Update mutable item fields |
-| `workgraph_block` | Put an item into blocked state (there is no unblock; see Statuses) |
+| `workgraph_block` | Block an item and drop its claim |
+| `workgraph_unblock` | [Return a blocked item to open](#unblocking-an-item) without claiming it |
 | `workgraph_close` | Close as `completed`, `cancelled`, or `failed` |
 | `workgraph_link` | Add a graph edge |
 | `workgraph_add_evidence` | Add an evidence reference |
@@ -2125,7 +2476,7 @@ deadline.
 Access is checked on every page before the paging options are read. The opaque
 cursor is validated, not authenticated, and binds an item, its realm and
 namespace, revision and append position. A continuation is refused after any
-item change: an append, withdrawal, update, claim, release or close changes the
+item change. An append, withdrawal, update, claim, release, block, unblock or close changes the
 revision. On an often-written item a walk past the first page may not finish;
 restart without the cursor or omit both options to read the whole item.
 
@@ -2138,7 +2489,7 @@ REST, generated schema files or SDKs.
 
 A tool that writes an item (`workgraph_create`, `workgraph_claim`,
 `workgraph_release`, `workgraph_update`, `workgraph_policy_escalate`,
-`workgraph_block`, `workgraph_close` and `workgraph_add_evidence`) answers one
+`workgraph_block`, `workgraph_unblock`, `workgraph_close` and `workgraph_add_evidence`) answers one
 of two things, and its `answer` argument names which: `receipt`, a receipt of
 the write, or `full`, the whole item as `workgraph_get` returns it
 (`{"item": ...}`). A call that names no `answer` gets the answer of its
@@ -2170,7 +2521,7 @@ refused and nothing is written. The receipt:
 | `id` | The item's id |
 | `revision` | The item's revision after the write: pass it as the next write's `expected_revision` |
 | `status` | The item's status after the write |
-| `owner` | Who holds the item after the write, by key (`kind`, `id`) and `display_name`. Absent when nobody holds it: a release, a block and a close leave the item without an owner |
+| `owner` | Who holds the item after the write, by key (`kind`, `id`) and `display_name`. Absent after release, block, unblock or close |
 | `updated_at` | When the write happened. For a create it is the item's `created_at` |
 | `changed` | What the write changed, tagged by `kind` (below) |
 | `seq` | The sequence of the event the write appended. `workgraph_events` with `after_seq` set to it reads what happened since. Absent when the store could not say which event the committed write appended (it looks only among the newest events) |
@@ -2183,6 +2534,7 @@ refused and nothing is written. The receipt:
 | `updated` | `workgraph_update` | `fields`, the names of the arguments the update set, and `title`, `priority` and `due_at` when the update set them. An update that set or cleared the finish-by target names `finish_by` in `fields`; `finish_by` is the target after an update that set it, and is absent after one that cleared it |
 | `policy_escalated` | `workgraph_policy_escalate` | |
 | `blocked` | `workgraph_block` | |
+| `unblocked` | `workgraph_unblock` | |
 | `closed` | `workgraph_close`, and a `workgraph_claim` of a parent that its failed or cancelled child closes under the parent's child join policy (nothing is claimed) | |
 | `evidence_added` | `workgraph_add_evidence` | `evidence_id`, `evidence_kind`, and `evidence_count`, the item's references after the write, withdrawn ones included |
 
@@ -2221,7 +2573,7 @@ no targets.
 
 On a host that opted in to attention turn starts, an agent's call of a
 WorkGraph tool that changes an item (claim, release, update, policy
-escalation, block, close, add evidence) can also end as a tool error and
+escalation, block, unblock, close, add evidence) can also end as a tool error and
 answer no receipt: `attention_mark_not_made` (the write was not made and may
 be asked again) or `commit_not_known` (whether the write was committed is not
 known: read the item with `workgraph_get` before asking again).
@@ -2287,7 +2639,7 @@ operation.
 The Memory store and the SQLite store serve orders. A store that does not
 answers every order tool `capability_unavailable`.
 
-On main after 0.9.21, a SQLite list that names a party filters candidate
+In 0.9.22, a SQLite list that names a party filters candidate
 orders before decoding them. The decoded parties still decide which orders
 match; visibility and stored data are unchanged. An incompatible order
 that the filter excludes cannot break the list. Errors in candidate rows,
@@ -2316,12 +2668,56 @@ of the other WorkGraph tools; a scope other than the graph's own is refused.
 | `workgraph_order_list` | optional `mine` (`acceptor`, `offerer`, `holder`), `acceptor`, `offerer`, `item_id`, `parent_item_id`, `exchange`, `counterpart_order`, `states`, `limit`, `cursor`, `answer` |
 | `workgraph_order_pending` | optional `limit`, `cursor`, `answer` |
 
-- `acceptor` designates the other party and grants nothing:
-  `{"kind": "local", "key": {"kind": ..., "id": ...}}` for an owner of this
-  graph by its owner key (a mob member's key is kind `agent`, id
-  `mob/<mob id>/agent/<member name>`), or
-  `{"kind": "counterpart", "exchange": ..., "party_ref": ...}` for the
-  declared other side of a host-declared exchange.
+**Offer work to a member of your own mob.**
+
+The `member_id` and `identity` forms of `workgraph_order_offer` require
+0.9.26 or later. In 0.9.25, use the full `local` key. For member ID
+`intake` in mob `ops`, set `acceptor` to
+`{"kind":"local","key":{"kind":"agent","id":"mob/ops/agent/intake"}}`.
+The older `member` form belongs to Meta RPC, not to the agent tool.
+
+For `assign` and `transfer`,
+choose the `acceptor` form that matches the source of the address.
+Core supplies the mob from the acting member’s binding.
+
+| Source available to the agent | `acceptor` |
+|---|---|
+| Exact `agent_identity` from the native `list_members` tool | `{"kind":"member_id","member_id":"intake"}` |
+| Durable `name` from Meta’s `identity_list` tool | `{"kind":"identity","identity":"ops:reviewer"}` |
+
+For example, to offer a check to the member whose roster ID is `intake`,
+call `workgraph_order_offer` with these arguments.
+
+```json
+{
+  "kind": "assign",
+  "acceptor": {"kind": "member_id", "member_id": "intake"},
+  "subject": {"proposed": {"title": "Check the March invoices"}},
+  "input_key": "march-invoices-1"
+}
+```
+
+Core uses a `member_id` exactly as written. It encodes an `identity`
+once, even if the name starts with `mk--`. The same text can identify
+different members in the two forms. Copy the value from a roster you
+may read. A profile, role, display slug or communications `peer_id`
+cannot select a recipient. The tool grants no additional roster access.
+
+If the member tool returns `authority_not_live`, the offer created no
+assignment. The same refusal can concern either party. It does not tell
+you whether the recipient exists or indicate a host outage.
+Check the recipient against the roster you may read. **Do not offer
+again this turn.** For `authority_not_known`, retry the same request
+with the same `input_key`.
+
+- Only an offer’s `acceptor` takes `member_id` or `identity`.
+  These forms cannot be used in `workgraph_order_list` filters.
+  An explicit local owner key remains valid, for example
+  `{"kind":"local","key":{"kind":"agent","id":"mob/ops/agent/intake"}}`
+  for member ID `intake` in mob `ops`. For new work across a declared
+  exchange, use `{"kind":"counterpart","exchange":"desk-to-intake","party_ref":"intake"}`
+  with the exchange ID and recipient from the declaration.
+  Choosing a recipient grants no access.
 - `subject` is `{"item": {"item_id": ..., "item_revision": ...}}` for a
   transfer (an item you hold, at the revision you read) or
   `{"proposed": {"title": ..., "description": ...}}` for an assign.
@@ -2763,6 +3159,9 @@ unstable while it is built: its names and shapes may change in any release.
 | Record the decider | The responsible party | Only on the host's answer that the party holds a decision grant for that scope and work |
 | Propose, answer | Every party that takes part | A proposal affects the responsibility's work or work delegated under it |
 | Rule | The decider the host bound, nobody else | Within the scope it is bound for, on the host's answer, held across the commit, that it still holds a grant |
+| Revoke | Original decider with a current binding and grant | Withdraw a local ruling without a replacement |
+| Spend | Original decider with a current binding and grant | Record one action against a current, unconditional one-time approval |
+| Delete | Original decider with a current binding and grant | Soft-delete a local ruling and keep the audit history |
 | Take over | The member the host seated on the responsibility | On the host's answer that it succeeds; at the version it read; and only after the host wrote, in its own record, that the succession is used |
 | Read | A party that takes part | Anybody else is answered as if there were no responsibility |
 
@@ -2771,6 +3170,23 @@ can be told and can answer; they cannot rule (`not_the_decider`). No right
 comes from a name: a later seat of the same member name is another party
 and has no role by its name, and a decider is whoever the host grants, not
 whoever a request names.
+
+**Export a responsibility’s history**
+
+Call `WorkRegisterService::audit_page(&id, 0, 50)` as a participant.
+The last argument accepts 1 to 256 events. Each event names the bound actor,
+action, timestamp and local version. A ruling event also includes the current
+record with its original grant and reason, subsequent changes and a separate
+`lapsed` flag. The event describes what happened then. The attached ruling
+shows what stands at read time. Reading an original message still requires
+separate permission from its archive.
+
+Pass `next_after_version` as the next cursor while present. After the last
+page, poll from `current_version` for later events. For a consistent export,
+restart if that version changes between pages. Each page checks current
+access again. A delegated responsibility starts at version one on its
+parent’s delegation. Its own feed begins with the first local change and
+omits the parent’s event. An export has no authority to launch work.
 
 **Readback for a successor.** A member the host seated later on a
 responsibility was in none of its inputs. It reads what its take-over must
@@ -2867,23 +3283,28 @@ nothing.
 | `workgraph_register_take_over` | Take over a responsibility the host seated you on |
 | `workgraph_register_succession` | Read what a take-over must name |
 | `workgraph_register_read` | Read a responsibility you take part in |
+| `workgraph_register_revoke` | Withdraw an operative ruling without replacing it |
+| `workgraph_register_spend` | Record the single use of a current one-time approval |
+| `workgraph_register_delete` | Soft-delete a ruling while retaining its history |
 
 A tool surface offers these tools only where its host asked for them. A Rust
 host that serves the register calls
 `WorkGraphToolSurface::with_register_tools(service)` with that agent's own
 register service, on which it bound the agent as the acting party and
 installed its answers about seats, decision grants and successions; the
-surface then lists the ten after the tools it had and dispatches each to
+surface then lists the thirteen after the tools it had and dispatches each to
 that service. A surface that was not asked lists none and answers a call of
 one as an unknown tool, and a surface scoped to an attention projection
-offers none, asked or not. The ten names are part of the WorkGraph family's
+offers none, asked or not. The thirteen names are part of the WorkGraph family's
 vocabulary, after the item tools and the work order tools, so a tool
 restriction can name each. No stock binary asks for them yet: `rkat` and the
 RPC, REST and MCP servers offer no register tool, and the tools are not on
 the public MCP surface. A mob's member surfaces offer them only where the
 Rust host that builds the mob asked ([mob host answers](#mob-host-answers)).
 A host can also
-dispatch the ten names itself with `handle_work_register_tools_call`.
+dispatch the thirteen names itself with `handle_work_register_tools_call`.
+In an adaptive catalog the register tools are deferred. Find a tool with
+`tool_catalog_search`, then stage it with `tool_catalog_load`.
 
 **The acting party is never an argument.** Every register tool acts as the
 party the host bound on the register service. No tool has a field for it,
@@ -2899,12 +3320,15 @@ the host bound nobody, every register tool answers `actor_required`.
 | `workgraph_register_delegate` | `responsibility_id`, `expected_version`, `child_work_id`, `to`, `input_key` |
 | `workgraph_register_name` | `responsibility_id`, `expected_version`, `participant`, `role` (`consulted` or `informed`), `input_key` |
 | `workgraph_register_bind_decider` | `responsibility_id`, `expected_version`, `decider`, `scope`, `input_key` |
-| `workgraph_register_propose` | `responsibility_id`, `expected_version`, `scope`, `question`, `input_key`; optional `affects` |
-| `workgraph_register_answer` | `responsibility_id`, `expected_version`, `proposal_id`, `text`, `input_key` |
-| `workgraph_register_rule` | `responsibility_id`, `expected_version`, `proposal_id`, `verdict` (`approved` or `rejected`), `statement`, `input_key`; optional `exceptions`, `supersedes` |
+| `workgraph_register_propose` | `responsibility_id`, `expected_version`, `scope`, `input_key` and either `question` with optional `affects` or a [host-issued `source_handle`](#nominate-an-exact-instruction-as-a-member) |
+| `workgraph_register_answer` | `responsibility_id`, `expected_version`, `proposal_id`, `text`, `input_key` plus optional `interpretation` |
+| `workgraph_register_rule` | `responsibility_id`, `expected_version`, `proposal_id`, `verdict` (`approved` or `rejected`), `statement`, `input_key` plus optional `reason`, `exceptions`, `supersedes` |
 | `workgraph_register_take_over` | `work_id`, `expected_version`, `input_key` |
 | `workgraph_register_succession` | `work_id` |
-| `workgraph_register_read` | exactly one of `responsibility_id` and `work_id` |
+| `workgraph_register_read` | exactly one of `responsibility_id` and `work_id`, optionally filtered by either `ruling_id` or `topic` |
+| `workgraph_register_revoke` | `responsibility_id`, `expected_version`, `ruling_id`, `reason`, `input_key` |
+| `workgraph_register_spend` | `responsibility_id`, `expected_version`, `ruling_id`, `action_id`, `input_key` |
+| `workgraph_register_delete` | `responsibility_id`, `expected_version`, `ruling_id`, `reason`, `input_key` |
 
 - `to`, `participant` and `decider` designate a party and grant nothing:
   `{"kind": "local", "key": {"kind": ..., "id": ...}}` for an owner of this
@@ -2923,6 +3347,17 @@ the host bound nobody, every register tool answers `actor_required`.
   responsibility. The proposal must cover that ruling's scope and affected
   work (`replacement_too_narrow` otherwise): a replacement takes nothing
   out of force that it does not decide.
+- To revoke, spend or delete, name the exact `ruling_id` and the
+  responsibility where the ruling was made. The original decider must
+  still hold that seat, the binding and a live grant covering the ruling.
+  A new occupant of the seat cannot act as the earlier decider.
+- Give a nonblank `reason` when revoking or deleting. Deletion also accepts
+  superseded, revoked or spent rulings. The history stays readable. Neither
+  step brings a previous ruling back into force.
+- For a spend, supply the stable `action_id` of the action consuming the
+  approval, without surrounding whitespace. The register records the use.
+  It does not run that action. A retry of the same spend must keep the same
+  `action_id` and `input_key`.
 - `expected_version` is the responsibility's `version` as you last read it.
 - `input_key` is a key you choose for one input. Retrying a recorded key
   never repeats the write. You get the first receipt for the same arguments,
@@ -2931,10 +3366,10 @@ the host bound nobody, every register tool answers `actor_required`.
   hold the seat that made the input. Losing access does not free the key.
   The same text chosen by another caller or by a later seat is a new key
   for that caller.
-- `answer`, optional on each of the eight tools that make an input, names
+- `answer`, optional on each of the eleven tools that make an input, names
   what the call answers with: `receipt` (the default) or `full` (below).
 
-**Answers.** The eight tools that make an input answer its outcome:
+**Answers.** The eleven tools that make an input answer its outcome:
 `{"outcome": "committed", "receipt": {...}}` when the input was written,
 `{"outcome": "replayed", "receipt": {...}}` when the same key and arguments
 had already been written (the first receipt, unchanged), and
@@ -2958,7 +3393,22 @@ invalid and writes nothing. If the input itself is refused, `answer` does
 not change that refusal. `workgraph_register_succession` answers
 `{"responsibility": ..., "work": ..., "version": ...}`.
 `workgraph_register_read` answers the readback: `responsibility`,
-`reader_role`, `delegated`, `operative`, `superseded` and `proposals`.
+`reader_role`, `delegated`, `operative`, `superseded`, `lapsed`, `revoked`,
+`spent`, `deleted` and `proposals`. Empty lists may be omitted.
+
+To check a citation without bringing the whole history into context, add
+`ruling_id`. The tool returns `{ruling_id, trace}`. A missing or ambiguous ID
+gives a null trace. Inspect `trace.decision.ruling` for the original decider,
+grant, reason when recorded, and any replacement ID. The tool never follows
+a replacement automatically. The separate `trace.proposal` holds the linked
+question and attributed answers when the local record links both ways. It
+is null for inherited rulings or missing, duplicate or inconsistent links.
+
+To check what stands now, pass `topic` instead. For example,
+`{"work_id":"work_417","topic":"release.cut"}` returns `work_id`, `topic`
+and an `operative` list for that exact work and topic. Inspect every verdict
+and exception, including inherited rejections. An empty list grants nothing.
+Both filters use the same access checks as a full read.
 
 **Refusals.** A refused call writes nothing: no record, no key, no ledger
 entry. The tool error's text ends in the refusal's `code`, and its data
@@ -2980,7 +3430,7 @@ version also carries `expected` and `current`).
 | `not_the_decider` | You are not the decider the host bound for this responsibility: a consulted or an informed participant and the responsible party can answer, not rule |
 | `outside_decider_scope` | The proposal is about more than the decider's bound scope covers |
 | `work_not_under_responsibility` | A named work item is neither the responsibility's own nor delegated under it; for a ruling's exception, not work the proposal affects |
-| `ruling_not_operative` | The ruling to replace is not an operative ruling of this responsibility |
+| `ruling_not_operative` | The ruling is missing on this responsibility or unavailable for this step. A spend requires a current one-time approval without exceptions. |
 | `replacement_too_narrow` | The replacement does not cover the replaced ruling's scope and affected work |
 | `stale_register_version` | The responsibility changed since you read it; read it again and pass its current `version` |
 | `not_the_successor` | The host did not seat you on this responsibility, or the succession it seated you by was used by a take-over that was made. The answer is the same whether or not one stands for the work, with one limit: while the host can read its roster and cannot read its record of successions, a take-over and the succession read answer `authority_not_known` where a responsibility stands and `not_the_successor` (the read: `responsibility_not_found`) where none does, so for that time the answer tells a caller with no part that one stands, and nothing else of it |
@@ -3005,21 +3455,705 @@ that stands on a host answer. A tool call is run with
 `WorkRegisterToolError` (`Refused(WorkRegisterRefusal)` or the WorkGraph
 tool error).
 
-The public RPC has one register method, the readback:
-[`workgraph/register/read`](/api/rpc#register-readback) answers the
-party the host bound on the server the document `workgraph_register_read`
-answers it, with the same two ways to name the responsibility, and the
-Python and TypeScript SDKs wrap it. A server reads for the party its host
-bound (`SessionRuntime::set_work_register_service` in `meerkat-rpc`, host
-code only); a server whose host bound none, which is every stock
-`rkat-rpc`, answers `actor_required` and reads nothing. A binding for a mob
-member is for one seat, as for every read (above): a server bound for a
-seat its member has left answers every read as it answers a party with no
-part, until the host binds the member's present seat
-(`WorkRegisterService::readback_in_seat` and `readback_for_work_in_seat`
-are the server's names for the same reads). No RPC method, REST
-route or SDK wrapper makes a register input, lists responsibilities or
-reads a succession.
+The Python and TypeScript SDKs expose the same two reads as RPC.
+[`workgraph/register/read`](/api/rpc#register-readback) returns the
+same history as `workgraph_register_read` for the participant the host
+bound. [`workgraph/register/cite`](/api/rpc#workgraph/register/cite)
+also requires the source owner's authorization. Each read rechecks a
+member's current seat. A former seat reads as a party with no part.
+
+A Rust host may bind one reader for a single-party runtime through
+`SessionRuntime::set_work_register_service`. For several parties sharing
+a runtime, use `meerkat_rpc::serve_tcp_connection_with_register` with a
+resolver for each authenticated connection. The resolver can refuse a
+call, allow reads only or authorize participant inputs. The shared
+reader never authorizes a write. Stock `rkat-rpc` binds no party and
+returns `actor_required`.
+
+For a keyed input, use
+[`workgraph/register/input`](/api/rpc#workgraph/register/input),
+`submit_workgraph_register_input` in Python or
+`submitWorkGraphRegisterInput` in TypeScript. A host can also authorize
+[`POST /workgraph/register/input`](/api/rest) per request. The same
+service checks the participant's role, expected version and host grants
+on each transport. Neither transport lets a caller create a host grant,
+list responsibilities or read a succession.
+
+### Record an interpretation
+
+The model reads the words of a person or another agent in context and
+decides whether a passage is worth recording. It can supply a structured
+interpretation in the same `workgraph_register_answer` call it uses to
+answer an open proposal. The register does not scan messages or classify
+prose. The host identifies the participant who supplied the reading.
+
+Suppose the proposal contains “For this initiative, send me a summary on
+Fridays.” A participant could send the following arguments.
+
+```json
+{
+  "responsibility_id": "resp_example",
+  "expected_version": 3,
+  "proposal_id": "proposal_example",
+  "input_key": "summary-reading-1",
+  "text": "Send this initiative’s weekly summary on Friday.",
+  "interpretation": {
+    "quote": "For this initiative, send me a summary on Fridays.",
+    "strength": "request",
+    "certainty": "high",
+    "duration": "standing",
+    "context": "The recipient was asking about the weekly project report."
+  }
+}
+```
+
+All five fields are required when `interpretation` is present. The quote
+must be an exact passage in the proposal. That check verifies the words
+only. A proposal can itself be an agent's paraphrase. Use the
+[original message](/reference/workgraph-reference#verify-who-wrote-the-instruction)
+to verify authorship when available.
+
+- `strength` accepts `preference`, `request`, `requirement`, `prohibition`,
+  `permission` or `uncertain`.
+- `certainty` is the participant's confidence in that reading, one of
+  `high`, `medium` or `low`.
+- `duration` accepts `once`, `standing` or `unspecified`. Record conditions
+  and limits in `context`. These fields do not schedule work or change
+  permissions.
+
+An agent who infers “never send updates on other days” owns that inference.
+Silence leaves the answer an answer. Only the bound decider can use
+`workgraph_register_rule` to make a ruling. It can include its own short
+`reason` alongside the verdict and statement. The register records that
+reason with the deciding actor and the grant at the time. A grantor does
+not become the author of an agent's decision.
+
+### Give a ruling a lasting subject and a deadline
+
+A Rust host can attach `WorkDecisionTerms` to its answer to
+`WorkRegisterHostFacts::decision_grant`. The host checks the complete grant
+again when committing. The following example limits a seated delegate to
+one approval for a named roster identity.
+
+```rust
+let terms = WorkDecisionTerms {
+    authority: WorkDecisionAuthority::DelegatedAgent { grant_ends_at },
+    subject: WorkDecisionSubject::Agent(WorkDecisionSubjectId::new("office/editor")?),
+    duration: WorkDecisionDuration::Once,
+    expires_at: None,
+    review_at: Some(review_at),
+};
+let answer = WorkDecisionGrantAnswer::Granted(grant.with_terms(terms));
+```
+
+Use a stable host ID for an agent, profile, mob or household, or a
+`WorkDecisionTopic` for a topic. A new session can still refer to the same
+subject. The responsibility, work, audience and seat checks still apply.
+On an authorized readback, `operative_for_subject(&subject, &topic)`
+matches both values exactly. Recheck the verdict and any exceptions.
+
+A personal ruling requires a qualified human who matches the acting
+principal. The host can use `WorkDecisionIdentity::from_authenticated`
+for a person it has authenticated directly. For separate identities, it can
+supply a `WorkDecisionIdentityMap` to `WorkDecisionIdentity::resolve`.
+The host checks the gateway, mob, channel and authenticated speaker and
+returns one qualified person. A missing or ambiguous link fails. That
+association grants no private source access. A host declaration carries
+no personal attribution. A provisional agent convention requires a
+deadline. A nondeciding source cannot issue a ruling.
+
+The earliest of review, expiry and delegation end removes the ruling
+from current results at that instant. Renew or ratify with a fresh ruling.
+A replacement must cover the same subject. An agent cannot replace a
+person's ruling. A new grant with no terms cannot strip the old terms.
+Inspect `ruling.grant.terms()` for the recorded conditions.
+
+An explicit `WorkRegisterInput::spend` records one action ID against an
+unconditional one-time approval. Reading a citation consumes nothing.
+The original decider needs a current grant and responsibility version.
+Retry the same input key after a lost response. The receipt records use
+of the decision. It does not execute the action or grant permission.
+Use `Standing` for repeated applicability. A participant's interpretation
+of duration has no effect on either case.
+
+A readback keeps expired decisions in `lapsed` with their original stored
+state. An exact ID lookup marks a lapsed decision with `trace.lapsed`.
+The readback lists withdrawn, used and soft-deleted decisions in `revoked`,
+`spent` and `deleted`. Use `ruling_by_id` for the historical record.
+Older grants without terms keep their stored shape. Grants carrying terms
+use the distinct source tags `principal_with_terms` and
+`host_declaration_with_terms` so an older reader cannot discard a
+deadline and treat the decision as unrestricted.
+
+### Replace, revoke or delete a ruling
+
+To change a decision, submit a new proposal and use
+`WorkRegisterInput::rule(...).superseding(previous_id)`. The replacement
+must cover the previous scope and all affected work. Its commit marks the
+earlier ruling `superseded` and links both records.
+
+To withdraw a decision without replacing it, use the original decider's
+bound register and the version from a fresh readback.
+
+```rust
+let owner = &snapshot.responsibility;
+let revoke = WorkRegisterInput::revoke(
+    owner.id.clone(),
+    owner.version,
+    ruling_id,
+    "The release window has closed.",
+);
+let outcome = register.input(WorkRegisterRequest::new(input_key, revoke)).await?;
+```
+
+Use `WorkRegisterInput::delete` with the same arguments and a new key to
+soft-delete a record. Both operations require a nonblank reason of at most
+4,096 bytes. The host checks the current grant for the original scope and
+holds it through the write. A new decider or a new seat with the same name
+cannot withdraw a predecessor's decision. Use the original responsibility
+for an inherited ruling.
+
+Revocation and deletion each advance the responsibility version once.
+A retry with the same key and identical input returns the original receipt.
+A competing edit at the previous version fails with
+`stale_register_version`. The original proposal stays closed. Neither
+operation restores a ruling that the decision replaced.
+
+Soft deletion moves a decision into the `deleted` history. It can follow
+a revocation, spend or replacement and retains that earlier record.
+Authorized readers can inspect `ruling.revocation`, `ruling.spend` and
+`ruling.deletion` for the actor, grant, time and responsibility version.
+A revocation or deletion also records the reason. A spend records the
+action ID. No further change is possible after deletion.
+
+### Find rulings for an action in Rust
+
+Read through the register service bound to the authorized party. Supply
+the work item and exact topic of the action.
+
+```rust
+let snapshot = service.readback_for_work(&work).await?;
+let rulings = snapshot.operative_for_action(&work, &topic);
+```
+
+The iterator borrows matching rows in readback order, oldest first.
+It includes inherited rulings that affect the work and preserves their
+`inherited_from` and all exceptions. Check each verdict and exception.
+A match can be a rejection. An empty result gives no permission to act.
+Read again through the service before relying on a previous result.
+
+At run start or after compaction, a Rust host can build a short reference
+from a fresh readback for the intended reader.
+
+```rust
+let snapshot = service.readback_for_work(&work).await?;
+let digest = snapshot.decision_digest_for_action(&work, &topic)?;
+```
+
+The host decides whether that audience may see the metadata. The method
+returns a `TurnRequestContext` without adding it to a turn. Its JSON uses at
+most 2,048 UTF-8 bytes. Each reference identifies the ruling, the decider,
+the grant at that time, any parent responsibility and the proposer when
+the snapshot has an exact local link. The original speaker stays unknown.
+Source words, interpretations, statements, reasons and exception text
+stay out of the digest.
+
+The digest lists whole references in readback order. If the next one
+would exceed the limit, `omitted` counts it and every later match.
+`matched`, `rejected` and `with_exceptions` count all matching rulings,
+including omitted ones. To review all decisions, use `operative_for_action`
+on a fresh authorized readback and inspect the exceptions. The digest
+grants no permission, even when every visible verdict is an approval.
+
+### Look up a past decision
+
+If you have a ruling ID, use `snapshot.ruling_by_id(&ruling_id)` on a fresh
+readback. It returns the original row even when another ruling has replaced
+it. A missing or repeated ID returns `None`.
+
+For example, one agent declined a migration on Friday and its successor
+approved it on Monday. Look up Friday's ID to see who declined
+(`ruling.decider`), when (`ruled_at`), the grant recorded at that time
+(`grant`), the exact statement and any exceptions. Follow `superseded_by`
+separately to inspect Monday's approval. For an inherited ruling, the
+proposal belongs to the parent responsibility and may be absent from this
+readback.
+
+Use `snapshot.decision_trace_by_id(&ruling_id)` to inspect the ruling
+alongside its proposal. The trace keeps the participant's interpretation
+in `proposal.answers` and the decider's verdict in `decision.ruling`.
+If the local record cannot uniquely link the two, the ruling remains
+visible with `proposal: None`. A missing or repeated ruling ID gives no trace.
+
+Read `ruling.reason` for the decider's stated rationale. If absent, leave
+the separate rationale unknown and preserve the statement as written.
+The decision alone cannot establish who executed the migration or which
+ruling they relied on. Looking up history grants no permission to act.
+
+### Trace one Flow attempt to the decision it cited
+
+Suppose Rowan approves the Friday migration after a restore test passes.
+Iona launches it. On Monday a different agent changes the plan. To inspect
+Friday's attempt, start with its binding ID. The latest decision for the
+migration might have a different author, scope and reason.
+
+A Rust host can record the explicit ruling and topic when it launches a
+Flow. Bind the register to the current party and use the same graph store,
+realm and namespace as the execution bridge.
+
+```rust
+let citation = WorkExecutionCitation {
+    register: &register,
+    topic: &topic,
+    ruling: &friday_ruling,
+};
+let launched = bridge.launch_workgraph_flow_citing(request, citation).await?;
+let decision = register.execution_decision(&launched.binding.binding_id).await?;
+```
+
+The host must still check the operation, authority and exceptions. For a
+new attempt, the register checks that the named approval was operative
+for this work and exact topic when read. The binding records the reference
+in its private creation event before the Flow runs. The read and the bind
+are separate operations. A citation cannot lock an approval or grant
+access. The built-in Memory and SQLite stores support the lookup.
+
+On an authorized read, inspect `decision.ruling.ruling` inside `Some`
+for the original decider, statement, reason, grant and any replacement.
+The original citation remains readable after revocation, spend or soft
+deletion. A new attempt cannot cite a ruling in any of those states.
+Use `decision.binding` to identify the admitted attempt, then check
+the runtime for its outcome. A binding alone cannot establish success.
+
+An ordinary launch has no citation. A missing link stays unknown even if
+one ruling looks like an obvious match. An explicit replay must match the
+original link. A new attempt needs its own citation. A reader who loses
+access cannot use an old binding ID to retrieve the decision.
+
+### Check a resumed Flow against current rulings
+
+Suppose Friday's migration paused. On Monday the decider rejects the
+migration after a restore test fails. Before resuming, a Rust host can
+look up both the attempt's original citation and the rulings that now
+apply to the proposed action in one authorized register read.
+
+```rust
+let review = register.review_execution_action(&binding_id, &next_topic).await?;
+```
+
+Supply the exact topic of the next action. The binding identifies the work.
+In this example, `review.cited` retains Friday's approval and
+`review.operative` contains Monday's rejection for the migration.
+If the next action is a different operation, such as collecting logs,
+changing the topic filters only the current rulings. An uncited attempt
+keeps `cited` set to `None` even when a current approval matches.
+
+Check all verdicts, inherited rulings and exceptions. An empty list grants
+no permission. The result describes the register when read. Recheck access
+and current rulings before acting.
+
+### Nominate an exact instruction as a member
+
+A Rust host can let a member file an authenticated message as a proposal.
+For example, Mira asks the release team to check labels. The host gives
+the liaison a handle for the exact revision she authorized for publication.
+The liaison calls `workgraph_register_propose` with these arguments.
+
+```json
+{
+  "responsibility_id": "resp_example",
+  "expected_version": 4,
+  "scope": ["release.cut"],
+  "source_handle": "selection-17",
+  "input_key": "nominate-417"
+}
+```
+
+Omit `question` and `affects` in this form. The proposal concerns only
+the responsibility's own work. Keep the handle opaque and free of personal
+details. It can appear in tool arguments. It grants no access by itself.
+
+**Host setup.** Bind the actual member and install the host's seat answers
+on the register. Supply an `Arc<dyn WorkMemberInstructionPublisher>` when
+constructing the service for that member's tool surface.
+
+```rust
+let register = register.bound_to(member)
+    .with_host_facts(facts)
+    .with_member_instruction_publisher(publisher);
+let tools = meerkat::WorkGraphToolSurface::new(graph).with_register_tools(register);
+```
+
+The same service exposes `propose_member_instruction` directly. No publisher
+is installed by default. Enabling the register tools or a private archive
+alone leaves this path closed. The publisher has two separate duties.
+
+1. In `resolve`, check the handle against the member and seat, realm,
+   namespace, responsibility, work, topic scope and intended operation in
+   `WorkMemberInstructionRequest`. Reopen the authenticated source and
+   confirm the current session and applied slot. Return its complete
+   `WorkInstructionOrigin`, with the host's principal for the speaker,
+   channel, message ID, revision, author time and original words. The
+   register checks the byte count and digest against the instruction.
+   The whole message must match, including whitespace. Rendered text
+   with an added preamble does not qualify.
+2. In `publication_hold`, independently authorize the exact words for
+   durable publication to **all current and future readers** of that
+   responsibility. Private permission to view the original or deliver it
+   to a member and its forks does not authorize publication. Return
+   `None` on doubt. The returned `WorkRegisterCommitHold` must keep the
+   source and publication permission current through the write. It runs
+   inside the store transaction and member seat check. Do not reenter
+   the store or roster from this callback.
+
+A missing publisher, unverified source or denied publication returns
+`authority_not_live`. A stale seat or lost participation can return
+`responsibility_not_found`. A refusal consumes no key. Retrying checks
+the source and permission again. Changing the message revision under the
+same key conflicts even if the words match. Repeating the words as an
+ordinary question cannot establish the link.
+
+The proposal records the member as filer and preserves the words verbatim.
+The receipt commits to the source metadata by digest. Keep the independent
+source record with the returned proposal ID for an authorized
+`historical_instruction_origin` lookup. Withdrawing access to that record
+cannot erase the published words. Submit interpretations separately with
+`workgraph_register_answer`. A decision still requires the bound decider
+and a current grant. An unanswered proposal grants nothing.
+
+### Cite the instruction behind a decision
+
+A Rust host can propose a current, applied session instruction using
+`WorkRegisterService::propose_operator_instruction`. The source owner
+implements `WorkInstructionSource`. Its `for_proposal` decision must
+authorize sharing the words with all readers of that responsibility.
+Those words stay in ordinary proposal history even if the owner later
+withdraws permission to read the source.
+
+Keep the responsibility, proposal and ruling IDs with the work, topic and
+instruction slot. To recheck them, use
+[`workgraph/register/cite`](/api/rpc#workgraph/register/cite). A server
+binds a single authenticated principal and installs a
+`WorkInstructionReader` on that register service. Its `open` method must
+resolve the current committed session for each read and keep it current
+until the operation finishes. The source owner's `for_citation` decision
+separately authorizes reading that session for this citation. A register
+role alone cannot provide that access.
+
+For example, a Rust host with an authenticated `principal`, an existing
+`register` and a source owner `reader` can bind one server as follows.
+Every caller of this server must be that principal.
+
+```rust
+let actor = meerkat::WorkActor::host_principal(principal)?;
+let service = register.bound_to(actor).with_instruction_reader(reader);
+runtime.set_work_register_service(Some(service));
+```
+
+A Rust caller with the same service can use
+`cite_current_operator_instruction(&slot, &responsibility_id, &proposal_id)`.
+Check the returned approval's ID, affected work and scope against the
+decision you intended to cite. The RPC performs those checks for its caller.
+For the proposal time and participants’ interpretations, look up that
+proposal ID in the register history. The proposal time records when the
+proposer filed those words. An ordinary citation leaves the original
+speaker and time of authorship unknown.
+
+The register checks the exact source commitment and an operative approval
+without exceptions. It rejects ordinary proposals with matching prose,
+answers without approval and instructions with pending replacements or
+revocations. The register and session have separate stores. A citation
+describes one point in time and confers no authority. It neither identifies
+the original speaker nor automatically delivers a decision to an agent.
+
+### Verify who wrote the instruction
+
+A Rust host that keeps the original message can implement
+`WorkInstructionSource::original_message`. When recording an instruction,
+keep an independent link from the session and applied instruction revision
+to the exact source message revision. The link must come from a verified
+direct author. A turn requester, a forwarded quote or identical wording
+cannot establish that link.
+
+On proposal, the host checks the principal and scope, then returns a
+`WorkInstructionOrigin` with the session ID, active instruction reference,
+authenticated speaker, channel, message ID, message revision, send time and
+verbatim text. The entire message must equal the instruction. The register
+binds those facts to the proposal with a digest. The words remain visible
+in the proposal. The host keeps the separate source record.
+
+With a `WorkInstructionReader` installed, ask for the citation and its
+origin together. The service reopens the committed session and holds the
+same guard for both checks. After compaction or restart, make a fresh call.
+
+```rust
+let (citation, origin) = service.cite_current_operator_instruction_with_origin(
+    &slot, &responsibility_id, &proposal_id,
+).await?;
+```
+
+A host already holding a current guard can call
+`service.cite_operator_instruction_with_origin(&source, &slot, &responsibility_id, &proposal_id)`.
+
+The host checks the current reader's access to the original on every read.
+If a committed source disappears or changes, citation fails. An older
+proposal without an origin returns `None` for the origin even if the same
+words appear in an authenticated message later. An older server cannot
+verify a citation with the new digest. Existing SDKs can use an upgraded
+server without changing how they read citations.
+
+For example, Mira wrote “Wait for the restore test on build 417.” A release
+coordinator filed the proposal and an agent approved the condition.
+The source identifies Mira as the author of the condition. It gives no
+evidence that she approved shipping the build. The ordinary citation and
+RPC response include the exact words. They omit the original author,
+channel, message ID, message revision and send time. The model reference
+also omits the words.
+
+### Check the source after withdrawal
+
+If Mira later withdraws that instruction, a current citation fails. A
+Rust host that independently retains the original can still investigate
+who wrote it. Implement `WorkInstructionHistory::original_for_history` to
+check the current reader's right to see that exact archived revision.
+Return `None` if the record is gone or the host cannot authorize the read.
+
+```rust
+let message = service.historical_instruction_origin(
+    &archive, &responsibility_id, &proposal_id,
+).await?;
+```
+
+The register checks the caller's access to the responsibility and verifies
+the returned message against the original proposal commitment. It rejects
+a changed message, an unlinked proposal or a missing source. A successful
+read establishes authorship only. It can apply to an unanswered proposal
+and cannot supply a current instruction or approval to a model. The host
+chooses whether to retain messages and who can read them.
+
+### Check an instruction’s deadline after restart
+
+A team lead asks an agent to send the daily report to a temporary
+reviewer until Friday at noon UTC. The host records the cutoff against
+the exact applied revision. On Monday the session still contains the
+instruction and the approval still stands. A fresh citation can tell
+the host that the instruction has expired.
+
+For a host with such records, implement
+`WorkInstructionSource::citation_validity`. Check the authorized reader,
+proposal, session and revision in the supplied request each time.
+Use the host’s retained record, including after a restart. An answer
+that interprets a deadline cannot establish it.
+
+| Host result | Result of a fresh Rust citation |
+| --- | --- |
+| `Current` | The verified entry has no additional deadline. This is the default for hosts that rely on the session alone. |
+| `Until(deadline)` | Before the cutoff, `citation.expires_at()` returns the deadline. At or after it, the register returns `Expired` using its UTC clock. |
+| `Withdrawn` | The host expressly withdrew this revision. The register returns `Withdrawn`. |
+| `Unavailable` | The host cannot verify or disclose validity. The register returns `Unavailable`. |
+
+The host supplies this answer only after the current entry and its
+approval pass verification. A missing or removed entry still fails the
+session check. Absence alone cannot establish withdrawal. RPC keeps its
+existing generic refusal for an unavailable citation.
+
+These checks affect live citations and model references. They leave the
+session text, ruling and separately authorized archive intact. To remove
+the instruction itself, use the normal session update controls.
+
+### Reference a ruling in a model request
+
+A Rust host can give an agent the ruling ID behind an instruction already
+in its session, even when the agent has no register tools. First check that
+the model may see the identifiers. Use the actual destination session and
+the work and topic of the proposed action. With a `WorkInstructionReader`
+installed on the participating principal's register service, open a fresh
+source for the exact decision on each turn.
+
+```rust
+use meerkat::{PromptInput, WorkInstructionContextRequest};
+use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata;
+
+let request = WorkInstructionContextRequest {
+    session: &session_id,
+    slot: &slot,
+    responsibility: &responsibility_id,
+    proposal: &proposal_id,
+    ruling: &ruling_id,
+    work: &work_id,
+    topic: &topic,
+};
+let reference = service.current_operator_instruction_context(&request).await?;
+let mut metadata = RuntimeTurnMetadata::default();
+metadata.request_only_context.push(reference);
+let input = PromptInput::new(prompt, Some(metadata));
+```
+
+The service holds the reader's guard through validation. A host that
+already holds a current `WorkInstructionSource` guard can instead call
+`service.operator_instruction_context(&source, &request).await?`.
+Submit the input only to `session_id`.
+A different session, work item, topic outside the approval, or ruling ID
+fails the read. The host gets a complete JSON reference of at most 2048
+UTF-8 bytes. It identifies the session operator entry by slot, revision,
+digest and byte count. It marks the original speaker as unavailable and
+omits the source words, answers and ruling statement.
+
+When the host supplies a deadline, the reference includes `expires_at` in
+UTC. An expired or withdrawn source yields no fresh reference.
+
+The reference accompanies foreground requests for this turn, including
+after compaction. The runtime leaves it out of the stored input and
+transcript. Rebuild it from a fresh read for each new turn or after a
+restart. A change during the turn does not refresh a reference already
+sent. Recheck before acting and apply the host's usual permission checks.
+
+### Select an instruction when the run starts
+
+Suppose Mira asks a coordinator to wait for the restore test on build
+417. The coordinator assigns a reviewer to check that build. A Rust
+host can show the reviewer the approval behind Mira’s instruction even
+when the reviewer has no register tools. The host must already have
+applied that instruction to the reviewer’s session.
+
+With the `session-store` feature, install a selector when you construct
+the persistent executor. Associate the exact session and input ID of the
+review with the action. Only return a selection when the model may see
+its identifiers. Use a participant’s bound register service with a
+`WorkInstructionReader` that opens the current session.
+
+```rust
+use meerkat::surface::{PersistentRuntimeExecutor, WorkInstructionSelection};
+
+let selection = WorkInstructionSelection {
+    register, slot, responsibility, proposal, ruling, work, topic,
+};
+let review_input_id = input.id().clone();
+let executor = PersistentRuntimeExecutor::new(service, machine, session_id.clone())
+    .with_instruction_selector(move |session, input_id| {
+        (session == &session_id && input_id == &review_input_id)
+            .then(|| selection.clone())
+    });
+```
+
+The executor asks the selector on a fresh content turn with a single
+input. It skips retries, resumed runs, checkpoints and batches. Keep
+the lookup local and quick. Reinstall the selector when rebuilding an
+executor and use current host records to match new inputs.
+
+The executor checks the selected approval and instruction at dispatch,
+so a withdrawal while the review was queued can prevent delivery.
+A failed check leaves the reference out and the turn proceeds. A
+successful check attaches the same request-only reference described
+above. It remains available after compaction within this turn. Supply
+it through just one path and check the decision again before acting.
+
+### Find the ruling for an action
+
+The reviewer may know the build, the topic of the review and the
+instruction slot without knowing any decision IDs. In that case a Rust
+host can let the register look up the ruling at dispatch. Only do this
+when the host permits the model to see the identifiers for that action.
+The host still supplies the exact destination and checks access to each
+source proposal.
+
+```rust
+use meerkat::surface::{PersistentRuntimeExecutor, WorkInstructionAction};
+
+let action = WorkInstructionAction { register, slot, work, topic };
+let review_input_id = input.id().clone();
+let executor = PersistentRuntimeExecutor::new(service, machine, session_id.clone())
+    .with_instruction_action_selector(move |session, input_id| {
+        (session == &session_id && input_id == &review_input_id)
+            .then(|| action.clone())
+    });
+```
+
+Only the last selector installed applies. For a direct read, use
+`register.current_operator_instruction_context_for_action(&session_id, &slot, &work, &topic).await`.
+
+The register looks for exactly one operative ruling for the work and
+topic. It checks again when reading the proposal with the source open.
+The ruling must be a local approval without exceptions, for this work
+alone, and the original instruction must still verify in this session.
+Automatic lookup by action requires a host-principal proposal. A member's
+nomination does not opt a session into automatic citation.
+
+For example, if the release chair approves the restore check and a
+second decision rejects the same action, the agent gets no automatic
+reference. Even two approvals with identical wording make the choice
+ambiguous. A host can still verify a particular ruling by ID. An absent
+reference gives the agent no permission to proceed.
+
+### Find decisions after replacing a session
+
+Suppose the same reviewer returns in a new session. The old session’s
+instruction cannot serve as a current citation there. The reviewer may
+still have a seat on the same review and need to find both the chair’s
+ruling and any objections that still apply.
+
+With `session-store`, the host can select a decision digest for a fresh
+input. First authorize the new session and the model to see the ruling
+metadata for that work and topic. Supply the reviewer’s bound register.
+This works without giving the reviewer register tools.
+
+```rust
+use meerkat::surface::{PersistentRuntimeExecutor, WorkDecisionDigestSelection};
+
+let review = WorkDecisionDigestSelection { register, work, topic };
+let review_input_id = input.id().clone();
+let executor = PersistentRuntimeExecutor::new(service, machine, session_id.clone())
+    .with_decision_digest_selector(move |session, input_id| {
+        (session == &session_id && input_id == &review_input_id)
+            .then(|| review.clone())
+    });
+```
+
+The executor checks the participant’s current access and reads the
+register at dispatch. A failed read, a lost seat or no matching ruling
+leaves the digest out. This selector replaces any instruction selector.
+It never runs as a fallback for a failed citation.
+
+The request-only digest stays available through compaction during the
+turn. A later input needs its own selection and fresh read. The digest
+identifies the decider and counts rejections, exceptions and omitted
+rulings within the 2,048-byte limit. The original speaker remains unknown
+and the source words stay private. Recheck the full rulings and current
+authority before acting. The digest gives no permission to proceed.
+
+A Rust mob host can enable the same bounded digest independently of
+register tool access. With `runtime-adapter`, call
+`MobBuilder::with_member_decision_digest_selector(store, select)` using
+the mob's paired register store. The selector receives the member's
+owner key, local session ID and fresh input ID. Return a work ID and
+topic only when that model may see this metadata for that exact input.
+Return `None` for any other destination. Keep the selector nonblocking
+and repeatable. A changed selection after the register read suppresses
+the digest. Install it again when resuming the mob.
+
+### Check the original message as an operator
+
+A Rust host can use the same action lookup for an authenticated principal
+with access to the source. No proposal or ruling ID is needed.
+
+```rust
+let (citation, original) = register
+    .cite_current_operator_instruction_for_action_with_origin(
+        &session_id, &slot, &work, &topic,
+    )
+    .await?;
+let decision = citation.approval();
+let speaker = original.as_ref().map(|message| &message.speaker);
+```
+
+Show the authorized operator the exact `citation.words()`, the ruling ID
+and the decider. Only `original` supplies the speaker, channel, message
+revision and author time. A proposal filed without an original returns
+`None` for that evidence. If a committed original is missing or access
+has ended, the read fails. Never substitute the proposer or decider.
+
+Keep this evidence with the operator. Use the request-only reference
+above for the model. Neither read grants permission to act.
 
 ### Mob host answers
 
@@ -3096,13 +4230,49 @@ away with its generation standing (a rebind or a rotation under way) the
 mob answers no seat for it, and the same declaration can be made again once
 the binding is back.
 
-A grant names exactly one work item. A delegated part has a responsibility
-and a work item of its own, so its decider is declared for that item. Where
-several grants cover one question, the first in the order of their names is
-answered. A grant declared again under its name with other topics while
-its seat stands is refused (`NameInUse`): a host narrows a grant in two
-steps, a withdrawal and a declaration, and the narrowed grant is another
-reference.
+A grant names one work item. A delegated part has its own responsibility
+and work item, so declare its decider for that item. Where several grants
+without terms cover one question, the mob answers the first by name.
+Changing a live grant's topics or terms under the same name returns
+`NameInUse`. Withdraw it and declare again to get a new reference.
+
+**Limit a member grant.** Use the host's existing declaration and seat.
+Only a finite delegation or a provisional agent convention is valid here.
+Choose `Once` or `Standing` and supply a deadline. A member cannot act as
+a person or as the host. See [ruling subjects and deadlines](#give-a-ruling-a-lasting-subject-and-a-deadline).
+
+```rust
+let declaration = WorkDeclaration::grant(name, member, work, scope)?
+    .with_terms(terms)?;
+```
+
+Persist `WorkDeclaredGrant::terms()` with the grant. Restore it with
+`WorkDeclaredGrant::with_terms` even after a deadline passes. Check
+`WorkDeclaredGrant::conflicts_with` before accepting another named grant.
+If either grant has terms, their topics must be disjoint for the same
+member seat and work. The mob answers an overlap as unknown, including
+when a broader grant would otherwise come first.
+
+Meta's host method `meta/workgraph/register/grants/declare` takes an
+object in `scope` for these grants. For example, use the following value
+for `scope`.
+
+```json
+{
+  "topics": ["release.cut"],
+  "terms": {
+    "authority": {"kind": "delegated_agent", "grant_ends_at": "2031-01-01T00:00:00Z"},
+    "subject": {"kind": "agent", "id": "office/editor"},
+    "duration": "once"
+  }
+}
+```
+
+Use an array of topics for a grant without terms. The method rejects
+top-level `terms` because older gateways silently ignore that field.
+They reject the object form of `scope`, protecting the restriction.
+Upgrade all readers first. Older Meta readers refuse a declaration
+record containing any grant with terms.
 
 **A succession rests on one of two bases**, which the host states in its
 declaration (`WorkDeclaredSuccessionBasis`). For one that rests on the
@@ -3193,6 +4363,8 @@ first line that applies is the answer.
 | not in force, `SeatEnded` | The mob's record says the row's seat ended, or the mob seats the member in a seat of another incarnation of the mob; whatever the table holds |
 | not known | No image was brought to this load |
 | not in force, `Used` | The image names the row as used by a take-over |
+| not known | Two grants for the current seat and work overlap and at least one has terms |
+| not in force, `Expired` | A grant in the image for the current seat has reached its review, expiry or delegation deadline |
 | in force | The row's seat is the seat the mob seats the member in now, and the image holds the row |
 | not known | The row's seat is the member's seat and the image leaves the row out (a write of the record is open over it, or its release is owed) or does not name it |
 | not known | The roster is being changed; or the image leaves the row out and its seat is not known to have ended |
@@ -3221,8 +4393,8 @@ image at every load, and a host that declares nothing says so the same
 way: a record of no row gives an image of no row, from which the mob
 answers "not granted" and "does not succeed". A mob that was never brought
 one answers "not known". A restart is not a grant, and it takes none away:
-once the image is brought, a row whose seat still stands is in force as
-before, under the same reference, and nothing is declared again. A seat
+once the image is brought, a row with a current seat and valid terms
+remains in force under the same reference, and nothing is declared again. A seat
 that is known to have ended holds nothing whatever the record holds, with
 or without an image. A mob that is stopped and lifted again inside one
 load keeps its table: that is the same load. The mob writes no event for a
@@ -3244,7 +4416,7 @@ the input is answered `authority_not_known`, writes nothing, and the same
 input under the same key is admitted on the next try.
 
 **Register tools on member surfaces.**
-`MobBuilder::with_member_work_register_tools(store)` offers the ten register
+`MobBuilder::with_member_work_register_tools(store)` offers the thirteen register
 tools on every member tool surface the mob builds, over `store`. Each
 member's tools act through that member's own register service: bound to the
 member in its seat, and admitted and held on the mob's answers, or on the
@@ -3275,7 +4447,7 @@ or REST route reaches it.
 
 A row is one declaration pinned to a seat: a grant (`WorkDeclaredGrant`:
 its name, the member that holds it in the seat the host declared it for,
-one work item and the topics) or a succession (`WorkDeclaredSuccession`:
+one work item, the topics and any decision terms) or a succession (`WorkDeclaredSuccession`:
 one work item, the earlier party, the later member in its seat, and what
 the succession rests on). A row stands in a slot (`WorkDeclaredSlot`): for a
 grant its mob and its name, for a succession its mob, its work, its earlier
@@ -3457,13 +4629,46 @@ get, pending, accept, decline, close and list for orders, plus
 is not enough. A host callback with the same name as a missing native tool
 does not substitute for it.
 
-Version 5 of the skill (on main after 0.9.21) bounds repeated reads. An offerer reads its
+In 0.9.22 the model must also be shown at least one of the nine
+order tools. Two facts of the build are read for that:
+
+- **The build's own tool policy.** A profile's `tools.deny` or a launch's
+  deny list that names all nine, or an allow list that names none, leaves
+  the model none of them.
+- **The tool filter a spawned member inherits.** A spawner can hand a
+  member the set of tools it may be shown: an agent's `delegate` does, and
+  so does its `mob_spawn_member` with a `tooling` (at most the tools the
+  spawner was shown, less what the `tooling` leaves out). The member is
+  shown no tool outside that set for as long as its session lives. A set
+  without the nine leaves the model none of them, whatever the member's own
+  profile allows.
+
+A build that these leave none of the nine is not matched, and its session is
+told nothing: the text tells an agent how to use tools, and such an agent
+has none of them. A build that mounts the eight tools named above and shows
+the model at least one of the nine is matched as before, and its session is
+told as the rest of this section says.
+
+Version 5 of the skill (in 0.9.22) bounds repeated reads. An offerer reads its
 order again when it is told of it or asked about it. An acceptor reads the
 offers made to it (`workgraph_order_pending`) once when its turn begins and
 when a party tells it of an order. Neither read is made in a loop: an offer
 and a closure wake nobody, and the text tells each party to tell the other
 in a message. A host whose own instructions name these tools should keep to
 the same occasions.
+
+Version 6 groups notices that are ready for the same recipient. A message
+can name several order ids. Required reports, approvals and each order's
+decision and receipt still apply.
+
+One pending read at turn start covers the notices already present. A new
+notice later calls for a fresh read. When reviewing a batch of whole
+offers, use `{"answer":"full","limit":8}` to read up to eight in one
+call. Use the returned `orders` for the ids you need. For a single missing
+or stale order use `workgraph_order_get`. If you need the rest of a
+truncated page, pass its `next_cursor` as `cursor`. Absence from the first
+page tells you nothing about an order's state. Each decision still names
+the version you read. On `stale_order_version`, read the order again.
 
 - **A new session** reads the text in its first prompt, as a preloaded skill,
   and its build records `work-orders` among the session's active skills. A
@@ -3472,7 +4677,8 @@ the same occasions.
   one skill-context block, on a governed runtime too: that run is the
   session's birth.
 - **A session that already exists** (one an earlier release created, or one
-  whose tools did not include the order tools before) is given the text
+  whose tools did not include the order tools, or whose builds showed it
+  none of them, before) is given the text
   once, at its next fresh run: one typed skill-context block at the head of
   that run's input, announced by a `skills_resolved` event that names the
   skill. Its first prompt is not rewritten. Nothing is added inside a run,
@@ -3480,8 +4686,15 @@ the same occasions.
   that a runtime-authored turn starts, with no user row of its own, carries
   the block in a user row added after the turn's rows.
 - **A compaction** that folds that block away returns the session to
-  deferred, and its next fresh run gives the text once more. So does a new
-  version of the text.
+  deferred, and its next fresh run gives the text once more.
+- **Another version of the text** is given once, in the same way. The
+  session's record holds one version and one digest. A build by a release
+  whose text has another digest moves the record to its own version, and the
+  session's next fresh run gives that text once, beside the blocks the
+  transcript already holds. So an upgrade across a change of the text gives
+  every such session the new version once (0.9.21 holds version 4, 0.9.22
+  version 5). A start of an earlier release is such a build too, and so is
+  the return from it: each gives its release's text once more.
 - **A fork** carries its source's guidance state with the rows it copies. A
   fork whose rows hold what gave the text (the first prompt, or the run's
   skill-context block) stands as given and is not given the text a second
@@ -3513,14 +4726,18 @@ Rust reports these statuses:
 | `unavailable` | `governed_host` | The session existed before the text was due and its runtime is governed |
 | `unavailable` | `skills_unavailable` | The build has no skill engine (skills are off) |
 | `unavailable` | `unresolved` | The skill engine did not resolve the text at the run start |
-| `not_applicable` | | The session was owed the text, never given it, and its latest build does not compose all the tools the text requires |
+| `not_applicable` | | The session was owed the text, never given it, and its latest build does not compose all the tools the text requires, or shows the model none of the order tools |
 
 A session whose builds never matched the guidance has no record.
 
 **Limits.** A governed runtime adds nothing to a turn of a session that
 already exists, because nobody authorized that content: such a session reads
 `unavailable` with `governed_host`, its turns and its policy are untouched,
-and it is not told about work orders by the product. The same holds for a
+and it is not told about work orders by the product. A session that was
+created while it was shown none of the order tools is such a session too:
+when a later build shows it the tools (a deny list that was lifted, for
+one), it has them and reads `unavailable` with `governed_host`, until it is
+created anew or its host gives it the text itself. The same holds for a
 text that came due later: after a compaction folded the block away, or
 after a host replaced the first prompt, the next fresh run on a governed
 runtime gives nothing and the session reads `unavailable` with
@@ -3529,9 +4746,14 @@ the governed runtime creates is given the text: in its first prompt, or at
 its first fresh run when its first prompt is pinned. A text that cannot be
 resolved never fails a build or a run: the run goes on without it and the
 session reads `unavailable`; the next build of the session owes it again.
-The match uses the tools the host kept in the construction. It does not
-predict later visibility or grant permission: a member whose tools are
-mounted but hidden or denied by policy can still be given the text.
+The match uses the tools the host kept in the construction, the build's own
+tool policy and the tool filter the session inherited, which are fixed for
+the build. It does not predict later visibility or grant permission: a
+member whose order tools are closed by a tool grant gate, hidden by a
+filter staged for its session, or refused by a read-only declaration can
+still be given the text. In 0.9.21 the match read neither the tool policy
+nor the inherited filter: a member that is shown none of the nine order
+tools is still given the text there.
 
 ## RPC
 
@@ -3547,6 +4769,9 @@ mounted but hidden or denied by policy can still be given the text.
 | `workgraph/waits` | Read how waits and their wakes stand |
 | `workgraph/orders/get` | Read one work order of the party the host bound |
 | `workgraph/orders/list` | List the work orders of the party the host bound |
+| `workgraph/register/read` | Read a responsibility by ID or work item |
+| `workgraph/register/cite` | Recheck an approved instruction against its source |
+| `workgraph/register/input` | Submit a keyed register input on an authorized connection |
 
 General WorkGraph item mutation remains tool-owned. Attention reassignment and
 policy escalation are authority-bearing WorkGraph tool operations injected into
@@ -3573,6 +4798,7 @@ methods. See [Work order reads](/api/rpc#work-order-reads).
 | `GET` | `/workgraph/events` | Read event history |
 | `POST` | `/workgraph/goal/status` | Read goal and attention status |
 | `POST` | `/workgraph/attention/list` | List attention bindings |
+| `POST` | `/workgraph/register/input` | Submit a keyed register input with per-request authorization |
 
 The `GET` routes use query parameters such as `realm_id`, `namespace`,
 `all_namespaces`, `statuses`, `labels`, `include_terminal`, `limit`, `cursor`
@@ -3616,8 +4842,12 @@ pass back as `cursor`. Every page also reports `anchor_event_seq`, the event
 ledger's high-water mark when the walk began (read before the first page's
 rows; a snapshot uses its own `event_high_water_mark`), and
 `changed_since_anchor`, true when the ledger has moved past it. Events
-results carry `truncated`, `next_after_seq` (the last returned `seq`, present
-exactly when `truncated` is true) and the ledger's `event_high_water_mark`. A
+results carry `truncated`, `next_after_seq` (present exactly when `truncated`
+is true) and the ledger's `event_high_water_mark`. `next_after_seq` is the
+last returned `seq`, but for a `workgraph_events` call with `exclude_own` or
+`labels`: such a call examines a bounded stretch of the feed, and where it
+ends there with its page not full, `next_after_seq` is the last event it
+examined and the page may hold fewer events than `limit`, or none. A
 result without these fields comes from an older server and may still have
 been cut.
 
@@ -3695,6 +4925,8 @@ not pass `--all-namespaces`.
 
 `workgraph-workflow` is an embedded builtin companion skill gated by the
 `work_graph` capability. It teaches agents how to use the WorkGraph tool family.
-Mob members whose profile sets `tools.workgraph = true` receive it preloaded;
+Mob members that hold a WorkGraph tool (their profile sets `tools.workgraph =
+true` and their allow and deny lists and any inherited tool filter leave at
+least one WorkGraph tool) receive it preloaded;
 on other surfaces it is discoverable through the normal skills inventory and is
 not automatically preloaded.

@@ -1,0 +1,33 @@
+{
+  "schema": "release-upload-receipt-check/pins/3",
+  "targets": {
+    "linux-x86_64": {
+      "names": [
+        "meerkat-connect-forge-<version>-linux-x86_64.tar.gz",
+        "meerkat-connect-forge-<version>-linux-x86_64-index.json",
+        "meerkat-connect-forge-<version>-linux-x86_64.tar.gz.sha256"
+      ],
+      "detector_current_default_rules_sha256": "e163e53b9e7e8a8511e77271e2b323ed057759542a6d988258afe3a1fa329caf",
+      "detector_current_sha256": "88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509",
+      "detector_pinned_default_rules_sha256": "b94aad1d0f105e4d7cb230872461705a4b04a7743c656836144ae6853cb33e1b",
+      "detector_pinned_sha256": "46a05260e7cce527f132cb618de59d22262b8b5eb47f66c288447b95c7a98b7e",
+      "name_list_sha256": "f1f61fb50c9eb8a6c14ad7157d9344fe1ba6d4c76b01f109f7f653d6a5f968ab",
+      "non_published_list_sha256": "ae8a9aab3d81e95c4289a98a65c87f52c3de7407692961cfd3d0490823056f38",
+      "rules_sha256": "76203cdd703b551334aaa9c0cbdf8f082dacc73b200e3659d0d195444b958e72"
+    },
+    "macos-arm64": {
+      "names": [
+        "meerkat-connect-forge-<version>-macos-arm64.tar.gz",
+        "meerkat-connect-forge-<version>-macos-arm64-index.json",
+        "meerkat-connect-forge-<version>-macos-arm64.tar.gz.sha256"
+      ],
+      "detector_current_default_rules_sha256": "e163e53b9e7e8a8511e77271e2b323ed057759542a6d988258afe3a1fa329caf",
+      "detector_current_sha256": "88f91962aa2f93ac6ab281d553b9e125f5197bbbce38f9f2437f7299c32e5509",
+      "detector_pinned_default_rules_sha256": "b94aad1d0f105e4d7cb230872461705a4b04a7743c656836144ae6853cb33e1b",
+      "detector_pinned_sha256": "46a05260e7cce527f132cb618de59d22262b8b5eb47f66c288447b95c7a98b7e",
+      "name_list_sha256": "f1f61fb50c9eb8a6c14ad7157d9344fe1ba6d4c76b01f109f7f653d6a5f968ab",
+      "non_published_list_sha256": "ae8a9aab3d81e95c4289a98a65c87f52c3de7407692961cfd3d0490823056f38",
+      "rules_sha256": "76203cdd703b551334aaa9c0cbdf8f082dacc73b200e3659d0d195444b958e72"
+    }
+  }
+}

@@ -9,6 +9,8 @@ Meta is the companion composition and product layer around the Meerkat multi-age
 
 Apps own desired roster and product policy. Meerkat machines admit member and session transitions. Meta translates app intent into those authorities, supervises its own operational modules, and owns product-facing projection, streaming, inspection, and console composition.
 
+For team creation or roster updates, use the [team provisioning skill](https://github.com/lukacf/meerkat/blob/main/.claude/skills/meerkat-team-provisioning/SKILL.md): preview the changes, apply with the current spec digest, then check effective state and Console placement.
+
 ## Current Baseline
 
 Source: `meta/` in the `lukacf/meerkat` repository, beside Core and Connect in
@@ -673,6 +675,14 @@ command as verification. Tag
 the exact merged main commit only after the release PR and push-to-main CI on
 that exact commit are green, and the candidate has been accepted as described
 below.
+
+In the repository that holds Meta beside the other products, the hook also
+runs the in-repo pin check on the bumped tree before it stages. When that check
+does not pass, or the version bump itself ends with an error, the hook stages
+nothing and ends with that status; the other products' manifests it had moved
+are named in `meta/.release-hook-moved-pins`, and the same command, run again
+for the same version after the repair, stages them and removes that file (see
+"In-repo products" in the top-level `docs/guides/cd-and-distribution.md`).
 
 When updating Meerkat dependencies, update the family's exact requirements in
 both `crates/meerkat-meta/Cargo.toml` and `crates/meta-store-conformance/Cargo.toml`,

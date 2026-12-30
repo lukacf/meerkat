@@ -405,8 +405,72 @@ fn files_below(directory: &Path, found: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// The table that holds the schedule executor's lease: one row, claimed by
+/// the schedule firing host of the launch that fires the store's schedules.
+const SCHEDULE_EXECUTOR_LEASE: &str = "schedule_executor_lease";
+
+/// Whether `column` of `table` is one its holder moves on a cadence of its
+/// own: the expiry of the schedule executor's lease, which a running
+/// launch's schedule firing host renews at every tick of its own, at the
+/// latest every half lease. A reading leaves the value out, so two readings
+/// of a running launch's stores differ only by what something else wrote.
+/// Who holds the lease, under which token and since when, is still read.
+fn renewed_by_its_holder(table: &str, column: &str) -> bool {
+    table == SCHEDULE_EXECUTOR_LEASE && column == "expires_at_ms"
+}
+
+/// Whether the file at `path` is a SQLite database, by its header.
+fn is_sqlite_database(path: &Path) -> bool {
+    let mut head = [0_u8; 16];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut head))
+        .is_ok()
+        && &head == b"SQLite format 3\0"
+}
+
+/// Whether a launch holds the schedule executor's lease in a store below
+/// `root`.
+fn schedule_executor_lease_is_held(root: &Path) -> bool {
+    let mut files = Vec::new();
+    files_below(root, &mut files);
+    files.iter().any(|path| {
+        if !is_sqlite_database(path) {
+            return false;
+        }
+        let conn =
+            rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap_or_else(|error| panic!("open {} read-only: {error}", path.display()));
+        conn.busy_timeout(Duration::from_secs(30))
+            .expect("a busy timeout");
+        let holds_the_table: bool = conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                [SCHEDULE_EXECUTOR_LEASE],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|error| panic!("read the catalog of {}: {error}", path.display()));
+        holds_the_table
+            && conn
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM \"{SCHEDULE_EXECUTOR_LEASE}\" WHERE owner_id IS NOT NULL"
+                    ),
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "read the executor lease of {}: {error}",
+                        path.display()
+                    )
+                })
+                > 0
+    })
+}
+
 /// Every catalog object and every row of every table of the SQLite file at
-/// `path`, read through a read-only connection, sorted.
+/// `path`, read through a read-only connection, sorted. A value its holder
+/// renews on its own cadence ([`renewed_by_its_holder`]) is left out.
 fn sqlite_content(path: &Path) -> Vec<String> {
     let conn =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -435,11 +499,21 @@ fn sqlite_content(path: &Path) -> Vec<String> {
         let mut statement = conn
             .prepare(&format!("SELECT * FROM \"{table}\""))
             .unwrap_or_else(|error| panic!("read {table} of {}: {error}", path.display()));
-        let columns = statement.column_count();
+        let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
         let mut rows = statement.query([]).expect("rows");
         while let Some(row) = rows.next().expect("row") {
-            let values = (0..columns)
-                .map(|column| row.get::<_, rusqlite::types::Value>(column).expect("value"))
+            let values = names
+                .iter()
+                .enumerate()
+                .map(|(column, name)| {
+                    let value = row.get::<_, rusqlite::types::Value>(column).expect("value");
+                    if renewed_by_its_holder(&table, name) && value != rusqlite::types::Value::Null
+                    {
+                        rusqlite::types::Value::Text("(renewed by its holder)".to_owned())
+                    } else {
+                        value
+                    }
+                })
                 .collect::<Vec<_>>();
             content.push(format!("row|{table}|{values:?}"));
         }
@@ -465,12 +539,7 @@ fn stores_as_read(root: &Path) -> BTreeMap<String, Vec<String>> {
         if is_sqlite_sidecar(&name) {
             continue;
         }
-        let mut head = [0_u8; 16];
-        let is_sqlite = std::fs::File::open(&path)
-            .and_then(|mut file| file.read_exact(&mut head))
-            .is_ok()
-            && &head == b"SQLite format 3\0";
-        let content = if is_sqlite {
+        let content = if is_sqlite_database(&path) {
             sqlite_content(&path)
         } else {
             let bytes = std::fs::read(&path)
@@ -822,6 +891,13 @@ fn a_candidate_previews_a_stopped_mobs_next_start_and_writes_nothing() {
 /// store file below the scratch directory reads the same before and after
 /// the preview, no agent is built by it, and the mob keeps running.
 ///
+/// A running launch also writes on its own. Its schedule firing host claims
+/// the schedule executor's lease at its first tick, a moment after the
+/// launch starts and whatever the launch is asked, and renews it at its
+/// later ticks. The row waits for that claim before its first reading, and
+/// a reading leaves the lease's expiry out ([`renewed_by_its_holder`]): the
+/// two readings then differ only by what the preview wrote.
+///
 /// RED: before the method existed the launch answers it `-32601`.
 #[test]
 fn an_authoritative_launch_previews_its_running_mob_and_writes_nothing() {
@@ -842,6 +918,20 @@ fn an_authoritative_launch_previews_its_running_mob_and_writes_nothing() {
         [KEPT, MOVED, MIGRATED, DROPPED].map(|identity| gateway.status(identity))
     };
     let seated = statuses(&mut gateway);
+
+    // The launch's own claim of the schedule executor's lease, before the
+    // first reading: landing between the two readings it would read as a
+    // write of the preview. No preview has been asked for yet, so a claim
+    // that only a preview brought about would never come, and the row would
+    // fail here.
+    let deadline = Instant::now() + RPC_TIMEOUT;
+    while !schedule_executor_lease_is_held(scratch.path()) {
+        assert!(
+            Instant::now() < deadline,
+            "the launch's schedule firing host claimed no executor lease within {RPC_TIMEOUT:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 
     let before = stores_as_read(scratch.path());
     let tables = sqlite_rows(&before);

@@ -2,12 +2,12 @@
 """Install the pinned runtime and native maintenance tools from verified releases."""
 import gzip
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import signal
 import stat
 import tarfile
 import tempfile
@@ -15,6 +15,13 @@ import time
 import urllib.error
 from urllib.parse import urlsplit
 import urllib.request
+
+try:
+    # Every system this installer has a release for has it. Without it the
+    # refusal of an unsupported system below is still what is said.
+    import fcntl
+except ImportError:
+    fcntl = None
 
 ROOT = Path(__file__).resolve().parent
 VERSION = json.loads((ROOT / "deployment.json").read_text())["mobkitVersion"]
@@ -68,7 +75,12 @@ def platform_target():
     return f"{architecture}-{suffix}"
 
 
-def download(url, limit=MAX_ARCHIVE_BYTES, missing=None):
+def receive(url, limit, missing=None):
+    """Yield a release asset's bytes as they arrive, never more than `limit` in all.
+
+    Nothing of the asset is kept here: what its caller does with each piece
+    decides how much of it is ever in memory.
+    """
     request = urllib.request.Request(url, headers={"User-Agent": "Meta-Forge/1", "Accept": "application/octet-stream"})
     # Display only the requested asset name, never URLs, redirects or auth data.
     asset = re.sub(r"[^A-Za-z0-9_.-]", "_", urlsplit(url).path.rsplit("/", 1)[-1])[:200] or "release asset"
@@ -83,7 +95,6 @@ def download(url, limit=MAX_ARCHIVE_BYTES, missing=None):
                 total = None
             if total is not None and total <= 0:
                 total = None
-            chunks = []
             size = 0
             reported_size, reported_at = 0, time.monotonic()
             expected = f"Content-Length: {total:,} bytes" if total is not None else "Content-Length not provided"
@@ -92,7 +103,7 @@ def download(url, limit=MAX_ARCHIVE_BYTES, missing=None):
                 size += len(chunk)
                 if size > limit:
                     raise SystemExit("The release download exceeded its size limit.")
-                chunks.append(chunk)
+                yield chunk
                 timestamp = time.monotonic()
                 if timestamp - reported_at >= PROGRESS_SECONDS or size - reported_size >= PROGRESS_BYTES:
                     declared = f" / {total:,} declared bytes" if total is not None else " bytes"
@@ -101,7 +112,6 @@ def download(url, limit=MAX_ARCHIVE_BYTES, missing=None):
             print(f"Received {asset}: {size:,} bytes.", flush=True)
             if total is not None and size != total:
                 raise SystemExit("The release download was incomplete. Retry installation; no binary was installed.")
-            return b"".join(chunks)
     except urllib.error.HTTPError as error:
         if missing and error.code == 404:
             raise SystemExit(missing) from error
@@ -110,51 +120,260 @@ def download(url, limit=MAX_ARCHIVE_BYTES, missing=None):
         raise SystemExit("Could not download the official release. Check network access and try again.") from error
 
 
-def verified_binary(name, target, manifest):
+def download(url, limit=MAX_MANIFEST_BYTES, missing=None):
+    """A small release asset, whole: the checksum manifest. Archives are staged, not held."""
+    return b"".join(receive(url, limit, missing))
+
+
+NOT_STORED = ("The release download could not be stored. Check free disk space and try again. "
+              "No binary was installed.")
+# What an install has received and not yet put in place lives in a folder of
+# its own in the private .bin, named with this prefix. The install holds an
+# exclusive lock on OWNER_LOCK in its folder for as long as it runs. Making a
+# folder and removing folders happen under a short lock on .bin itself, so an
+# install leaves nothing in .bin but what it installed.
+STAGING_PREFIX = ".staging-"
+OWNER_LOCK = ".lock"
+
+
+def locked(path, *, wait, folder=False):
+    """Take the exclusive lock of a lock file, or of a folder itself; None when it cannot be taken.
+
+    A lock file is opened for writing and made if it is missing; a folder can
+    only be opened for reading. A file system may grant an exclusive lock only
+    on a descriptor that is open for writing (the Linux flock(2) page says so
+    of NFS clients) and would then refuse a folder's lock. That is unverified:
+    no such file system was tried. The descriptor is not inheritable (Python's
+    default). A child that inherited it would hold the lock for as long as it
+    lived, and keep a dead install's folder alive.
+    """
+    if fcntl is None:
+        return None
+    flags = os.O_RDONLY | os.O_DIRECTORY if folder else os.O_WRONLY | os.O_CREAT
+    try:
+        descriptor = os.open(path, flags | os.O_NOFOLLOW, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
+def remove_staging(folder):
+    """Remove one staging folder and the files in it, as far as they can be removed."""
+    try:
+        for entry in folder.iterdir():
+            entry.unlink(missing_ok=True)
+        folder.rmdir()
+    except OSError:
+        pass
+
+
+def claim_staging(directory):
+    """This install's own staging folder in the private .bin, and the descriptor that holds its lock.
+
+    The kernel drops an install's lock when its process ends, however it
+    ends. So a folder whose lock can be taken belongs to an install that is
+    gone, and it is removed here, before this install stages anything. A
+    folder whose install still runs is never touched: two installs in one
+    package each keep their own. Removing happens only under the short lock on
+    .bin, which another install holds while it makes its folder and takes its
+    lock: without it a folder just made and not yet locked would look like a
+    dead one. Where that lock is refused, or the system has no advisory locks,
+    nothing can be proven gone and nothing is removed.
+    """
+    gate = locked(directory, wait=True, folder=True)
+    try:
+        if gate is not None:
+            for folder in sorted(directory.glob(STAGING_PREFIX + "*")):
+                if folder.is_symlink() or not folder.is_dir():
+                    continue
+                owner = locked(folder / OWNER_LOCK, wait=False)
+                if owner is not None:
+                    try:
+                        remove_staging(folder)
+                    finally:
+                        os.close(owner)
+        try:
+            folder = Path(tempfile.mkdtemp(prefix=STAGING_PREFIX, dir=directory))
+        except OSError as error:
+            raise SystemExit(NOT_STORED) from error
+        return folder, locked(folder / OWNER_LOCK, wait=True)
+    finally:
+        if gate is not None:
+            os.close(gate)
+
+
+def release_staging(folder, held):
+    """Remove this install's own staging folder, then let its lock go."""
+    remove_staging(folder)
+    if held is not None:
+        os.close(held)
+
+
+def staged(directory, name, mode):
+    """A new private file in this install's staging folder, to be renamed into place once it is verified.
+
+    It is unbuffered: every piece goes straight to the file, so a write that
+    fails fails in store(), with its message, and closing the file afterwards
+    has nothing left to write and cannot fail in its place.
+    """
+    handle = None
+    try:
+        handle = tempfile.NamedTemporaryFile(prefix=f".{name}-", dir=directory, delete=False, buffering=0)
+        os.fchmod(handle.fileno(), mode)
+        return handle
+    except BaseException as error:
+        if handle is not None:
+            handle.close()
+            Path(handle.name).unlink(missing_ok=True)
+        if isinstance(error, OSError):
+            raise SystemExit(NOT_STORED) from error
+        raise
+
+
+def store(handle, chunk):
+    view = memoryview(chunk)
+    try:
+        # An unbuffered write may take only a part of what it is given.
+        while view:
+            view = view[handle.write(view):]
+    except OSError as error:
+        raise SystemExit(NOT_STORED) from error
+
+
+def settle(handle):
+    try:
+        handle.flush()
+        os.fsync(handle.fileno())
+    except OSError as error:
+        raise SystemExit(NOT_STORED) from error
+
+
+class Bounded:
+    """A decompressed stream read through a limit: more than `limit` bytes of it is refused."""
+
+    def __init__(self, source, limit):
+        self.source, self.limit, self.size = source, limit, 0
+
+    def read(self, count):
+        chunk = self.source.read(count)
+        self.size += len(chunk)
+        if self.size > self.limit:
+            raise SystemExit("The release archive exceeded its decompressed size limit. No binary was installed.")
+        return chunk
+
+
+def manifest_entry(name, target, manifest):
+    """The archive a binary comes from and the SHA-256 the release's manifest pins for it."""
     archive_name = f"{BINARIES[name]}-{VERSION}-{target}.tar.gz"
     matching = [row[0] for row in manifest if len(row) == 2 and row[1].lstrip("*") == archive_name]
     if len(matching) != 1 or not HEX_DIGEST.fullmatch(matching[0]):
         raise SystemExit(f"The release checksum manifest must name {archive_name} exactly once.")
-    archive_bytes = download(f"{RELEASE_URL}/{archive_name}", MAX_ARCHIVE_BYTES)
-    if len(archive_bytes) > MAX_ARCHIVE_BYTES:
-        raise SystemExit("The release archive exceeded its size limit. No binary was installed.")
-    print(f"Verifying SHA-256 for {archive_name}...", flush=True)
-    digest = hashlib.sha256(archive_bytes).hexdigest()
-    if digest != matching[0]:
-        raise SystemExit(f"{name} download checksum mismatch. No binary was installed.")
-    print(f"Verified SHA-256 for {archive_name}.", flush=True)
+    return archive_name, matching[0]
+
+
+def verified_binary(name, archive_name, expected, directory):
+    """Stage one verified binary in `directory`; return its staged path, its size and its receipt.
+
+    The archive goes to a staged file as it is received, with its digest and
+    its size kept as it goes, and the binary goes from that file to a second
+    staged one the same way. Neither is ever in memory whole. The staged
+    archive is removed here; the staged binary is the caller's to rename or
+    remove.
+    """
+    archive_path = binary_path = None
     try:
-        # Bound decompression as well as the HTTP response, including tar padding.
-        with gzip.GzipFile(fileobj=io.BytesIO(archive_bytes)) as compressed:
-            tar_bytes = compressed.read(MAX_BINARY_BYTES + MAX_TAR_OVERHEAD + 1)
-        if len(tar_bytes) > MAX_BINARY_BYTES + MAX_TAR_OVERHEAD:
-            raise SystemExit("The release archive exceeded its decompressed size limit. No binary was installed.")
-        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as archive:
-            member = archive.next()
-            if (member is None or member.name != name or not member.isfile()
-                    or member.sparse is not None or not 0 < member.size <= MAX_BINARY_BYTES):
-                raise SystemExit("Unexpected gateway archive structure or binary size. No binary was installed.")
-            source = archive.extractfile(member)
-            if source is None:
-                raise SystemExit("Gateway binary is missing from archive. No binary was installed.")
-            binary = source.read(MAX_BINARY_BYTES + 1)
-            if len(binary) != member.size:
-                raise SystemExit("The release archive is incomplete. No binary was installed.")
-            if archive.next() is not None:
-                raise SystemExit("Unexpected gateway archive structure. No binary was installed.")
-    except (tarfile.TarError, EOFError, OSError) as error:
-        raise SystemExit("The release archive could not be read. No binary was installed.") from error
+        digest, size = hashlib.sha256(), 0
+        with staged(directory, archive_name, 0o600) as handle:
+            archive_path = Path(handle.name)
+            for chunk in receive(f"{RELEASE_URL}/{archive_name}", MAX_ARCHIVE_BYTES):
+                size += len(chunk)
+                if size > MAX_ARCHIVE_BYTES:
+                    raise SystemExit("The release archive exceeded its size limit. No binary was installed.")
+                digest.update(chunk)
+                store(handle, chunk)
+            settle(handle)
+        print(f"Verifying SHA-256 for {archive_name}...", flush=True)
+        if digest.hexdigest() != expected:
+            raise SystemExit(f"{name} download checksum mismatch. No binary was installed.")
+        print(f"Verified SHA-256 for {archive_name}.", flush=True)
+        binary_digest, binary_size = hashlib.sha256(), 0
+        try:
+            with archive_path.open("rb") as received, gzip.GzipFile(fileobj=received) as compressed:
+                # Bound decompression as well as the HTTP response, including tar padding.
+                bounded = Bounded(compressed, MAX_BINARY_BYTES + MAX_TAR_OVERHEAD)
+                with tarfile.open(fileobj=bounded, mode="r|") as archive:
+                    member = archive.next()
+                    if (member is None or member.name != name or not member.isfile()
+                            or member.sparse is not None or not 0 < member.size <= MAX_BINARY_BYTES):
+                        raise SystemExit("Unexpected gateway archive structure or binary size. No binary was installed.")
+                    source = archive.extractfile(member)
+                    if source is None:
+                        raise SystemExit("Gateway binary is missing from archive. No binary was installed.")
+                    with staged(directory, name, 0o700) as handle:
+                        binary_path = Path(handle.name)
+                        while chunk := source.read(1024 * 1024):
+                            binary_size += len(chunk)
+                            binary_digest.update(chunk)
+                            store(handle, chunk)
+                        settle(handle)
+                    if binary_size != member.size:
+                        raise SystemExit("The release archive is incomplete. No binary was installed.")
+                    if archive.next() is not None:
+                        raise SystemExit("Unexpected gateway archive structure. No binary was installed.")
+                # To the end of the compressed stream: what follows the binary
+                # counts toward the same bound, and the stream's own length and
+                # checksum are verified only at its end.
+                while bounded.read(1024 * 1024):
+                    pass
+        except (tarfile.TarError, EOFError, OSError) as error:
+            raise SystemExit("The release archive could not be read. No binary was installed.") from error
+    except BaseException:
+        if binary_path is not None:
+            binary_path.unlink(missing_ok=True)
+        raise
+    finally:
+        if archive_path is not None:
+            archive_path.unlink(missing_ok=True)
     receipt = {
         "version": VERSION, "archive": archive_name, "release_url": RELEASE_URL,
-        "archive_sha256": digest, "binary_sha256": hashlib.sha256(binary).hexdigest(),
+        "archive_sha256": digest.hexdigest(), "binary_sha256": binary_digest.hexdigest(),
     }
-    return binary, receipt
+    return binary_path, binary_size, receipt
 
 
-def atomic_write(destination, payload, mode):
+def selected_binary(source, directory):
+    """Stage a copy of the explicitly selected gateway; return its staged path, size and receipt."""
+    binary_path = None
+    try:
+        digest, size = hashlib.sha256(), 0
+        with source.open("rb") as selected, staged(directory, "rpc_gateway", 0o700) as handle:
+            binary_path = Path(handle.name)
+            while chunk := selected.read(min(1024 * 1024, MAX_BINARY_BYTES + 1 - size)):
+                size += len(chunk)
+                if size > MAX_BINARY_BYTES:
+                    break
+                digest.update(chunk)
+                store(handle, chunk)
+            settle(handle)
+        if not 0 < size <= MAX_BINARY_BYTES:
+            raise SystemExit("The explicitly selected gateway has an invalid size.")
+    except BaseException:
+        if binary_path is not None:
+            binary_path.unlink(missing_ok=True)
+        raise
+    return binary_path, size, {"version": VERSION, "source": "explicit_override", "binary_sha256": digest.hexdigest()}
+
+
+def atomic_write(destination, payload, mode, staging):
+    """Write a small file in the staging folder and put it in place by one rename."""
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(prefix=f".{destination.name}-", dir=destination.parent, delete=False) as handle:
+        with tempfile.NamedTemporaryFile(prefix=f".{destination.name}-", dir=staging, delete=False) as handle:
             temporary = Path(handle.name)
             os.fchmod(handle.fileno(), mode)
             handle.write(payload)
@@ -206,30 +425,27 @@ def verified_cache(directory, name, target):
         return False
 
 
-def main():
+def install():
     target = platform_target()
     directory = ROOT / ".bin"
     if directory.is_symlink() or directory.exists() and not directory.is_dir():
         raise SystemExit("The local .bin directory must be an ordinary directory, not a symbolic link.")
     override = os.environ.get("MOBKIT_RPC_GATEWAY_BIN")
-    pending, reused = {}, set()
+    selected, reused = None, set()
     if override:
-        source = Path(override).expanduser().resolve(strict=True)
-        if not source.is_file() or not os.access(source, os.X_OK):
+        selected = Path(override).expanduser().resolve(strict=True)
+        if not selected.is_file() or not os.access(selected, os.X_OK):
             raise SystemExit("The explicitly selected gateway must be an executable file.")
-        with source.open("rb") as handle:
-            binary = handle.read(MAX_BINARY_BYTES + 1)
-        if not 0 < len(binary) <= MAX_BINARY_BYTES:
+        # Said before anything is requested; the copy below counts its bytes again.
+        if not 0 < selected.stat().st_size <= MAX_BINARY_BYTES:
             raise SystemExit("The explicitly selected gateway has an invalid size.")
-        pending["rpc_gateway"] = (binary, {
-            "version": VERSION, "source": "explicit_override",
-            "binary_sha256": hashlib.sha256(binary).hexdigest(),
-        })
     for name in BINARIES:
-        if name not in pending and verified_cache(directory, name, target):
+        if not (selected is not None and name == "rpc_gateway") and verified_cache(directory, name, target):
             reused.add(name)
             print(f"Reusing verified official {RUNTIME} {VERSION} .bin/{name}; binary SHA-256 checked.", flush=True)
-    required = [name for name in BINARIES if name not in pending and name not in reused]
+    required = [name for name in BINARIES
+                if not (selected is not None and name == "rpc_gateway") and name not in reused]
+    archives = {}
     if required:
         print(f"Downloading {RUNTIME} {VERSION} runtime and maintenance tools for {target}...", flush=True)
         manifest_name = checksum_manifest(target)
@@ -245,21 +461,62 @@ def main():
             manifest = [line.split() for line in checksum_bytes.decode("ascii").splitlines()]
         except UnicodeDecodeError as error:
             raise SystemExit("The release checksum manifest is invalid.") from error
-    # Verify every required binary before replacing any installed executable.
-    for name in required:
-        pending[name] = verified_binary(name, target, manifest)
-    print("All required native binaries passed verification. Preparing local writes.", flush=True)
+        # Every archive's pin is read before anything is received or written.
+        archives = {name: manifest_entry(name, target, manifest) for name in required}
+    # Staged files live in a folder of this install's own in the private .bin,
+    # where nobody else can touch them: received, verified, and not yet in
+    # place. Each is renamed into place below or removed with the folder.
     directory.mkdir(mode=0o700, exist_ok=True)
     os.chmod(directory, 0o700)
-    for name, (binary, receipt) in pending.items():
-        print(f"Writing native executable .bin/{name} ({len(binary):,} bytes)...", flush=True)
-        atomic_write(directory / name, binary, 0o700)
-        atomic_write(directory / (name + ".receipt.json"), (json.dumps(receipt, indent=2) + "\n").encode(), 0o600)
-        print(f"Wrote .bin/{name} and its verification receipt.", flush=True)
-        if receipt.get("source") == "explicit_override":
-            print("Using explicitly selected local rpc_gateway. Verify its version matches requirements.txt.", flush=True)
-        else:
-            print(f"{name} installed. Archive SHA-256: {receipt['archive_sha256']}", flush=True)
+    staging, held = claim_staging(directory)
+    pending = {}
+    try:
+        if selected is not None:
+            pending["rpc_gateway"] = selected_binary(selected, staging)
+        # Verify every required binary before replacing any installed executable.
+        for name in required:
+            pending[name] = verified_binary(name, *archives[name], staging)
+        print("All required native binaries passed verification. Preparing local writes.", flush=True)
+        for name in list(pending):
+            binary, size, receipt = pending[name]
+            print(f"Writing native executable .bin/{name} ({size:,} bytes)...", flush=True)
+            binary.replace(directory / name)
+            del pending[name]
+            atomic_write(directory / (name + ".receipt.json"), (json.dumps(receipt, indent=2) + "\n").encode(), 0o600,
+                         staging)
+            print(f"Wrote .bin/{name} and its verification receipt.", flush=True)
+            if receipt.get("source") == "explicit_override":
+                print("Using explicitly selected local rpc_gateway. Verify its version matches requirements.txt.", flush=True)
+            else:
+                print(f"{name} installed. Archive SHA-256: {receipt['archive_sha256']}", flush=True)
+    finally:
+        release_staging(staging, held)
+
+
+def ended(number, frame):
+    """A request to end is an ordinary exit: what is staged is removed on the way out."""
+    raise SystemExit(128 + number)
+
+
+def main():
+    previous = {}
+    try:
+        # A system without SIGHUP has no release either; install() says so.
+        for number in (signal.SIGTERM, getattr(signal, "SIGHUP", None)):
+            # A request the caller chose to ignore stays ignored, as under
+            # nohup; so does a handler that was not set from Python, which
+            # could not be put back.
+            if number is None or signal.getsignal(number) in (signal.SIG_IGN, None):
+                continue
+            previous[number] = signal.signal(number, ended)
+    except ValueError:
+        # Not the main thread: its caller owns the process's signals.
+        pass
+    try:
+        install()
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 if __name__ == "__main__":

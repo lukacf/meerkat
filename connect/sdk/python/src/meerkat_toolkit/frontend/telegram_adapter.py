@@ -7,12 +7,15 @@ This module imports no host or agent runtime. PTB is lazy and optional.
 
 from __future__ import annotations
 
+import hashlib
 import mimetypes
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
+from .attachments import AttachmentPart, AttachmentReceipt, AttachmentSource, Observation
 from .telegram import (
     ProviderResponse,
     TelegramMediaTooLarge,
@@ -22,6 +25,9 @@ from .telegram import (
     _validate_message_thread_id,
     classify_send_response,
 )
+
+if TYPE_CHECKING:
+    from .file_ingress import FileIngress, IngressTarget
 
 JsonObject = dict[str, Any]
 _PROVIDER_REF_LIMIT_BYTES = 4096
@@ -39,11 +45,13 @@ class TelegramAdapterError(ValueError):
         message: str,
         *,
         retryable: bool = False,
+        limit_bytes: int | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.retryable = retryable
+        self.limit_bytes = limit_bytes
 
 
 def _adapter_error(
@@ -85,6 +93,7 @@ class TelegramUnsupportedEvent:
     update_id: int
     reason: Literal["service_message", "content_type", "unknown_fields", "sender_kind", "message_edit"]
     facts: JsonObject
+    unsupported_attachment: bool = False
 
 
 @dataclass(frozen=True)
@@ -496,7 +505,21 @@ def normalize_update(payload: JsonObject) -> TelegramEvent | TelegramUnsupported
             reason = "message_edit" if human else "sender_kind"
         return TelegramUnsupportedEvent(update_id, reason, envelope)
     if reason is not None:
-        return TelegramUnsupportedEvent(update_id, reason, envelope)
+        # Never salvage a downloadable body from an unsupported event. A
+        # known attachment from a human may still warrant a host explanation.
+        attachment = (
+            reason in {"content_type", "unknown_fields"}
+            and user is not None and not user.is_bot
+            and not any(raw_message.get(k) for k in (
+                "sender_chat", "business_connection_id", "sender_business_bot",
+                "direct_messages_topic", "is_automatic_forward", "is_from_offline",
+            ))
+            and any(raw_message.get(k) is not None for k in (
+                "animation", "audio", "document", "live_photo", "paid_media", "photo",
+                "sticker", "video", "video_note", "voice",
+            ))
+        )
+        return TelegramUnsupportedEvent(update_id, reason, envelope, attachment)
     media = _telegram_media(message)
     if (not text or raw_message.get("text") is None) and not media:
         raise _adapter_error("invalid_request", "Telegram message content is absent")
@@ -505,6 +528,118 @@ def normalize_update(payload: JsonObject) -> TelegramEvent | TelegramUnsupported
         envelope=envelope,
         media=media,
     )
+
+
+def attachment_source(event: TelegramEvent | TelegramUnsupportedEvent) -> AttachmentSource:
+    """Retain a bounded file id for pending fetch, never an authorized URL."""
+    if isinstance(event, TelegramUnsupportedEvent):
+        if not event.unsupported_attachment:
+            raise ValueError("not a Telegram attachment event")
+        facts = event.facts
+        parts = (AttachmentPart("0", fetch_supported=False),)
+    else:
+        facts = event.envelope
+        parts = tuple(
+            AttachmentPart(str(ref.part_index), ref.claimed_mime_type, ref.claimed_size_bytes,
+                           source_fingerprint=hashlib.sha256(ref.provider_ref.encode()).hexdigest(),
+                           fetch_id=ref.provider_ref, filename=ref.filename)
+            for ref in event.media
+        )
+    return AttachmentSource(
+        "telegram", str(event.update_id), facts["sender_id"], facts["recipient_or_chat_id"],
+        facts["thread_id"], facts["text"], parts, facts["group_id"],
+    )
+
+
+class TelegramFileTransport(Protocol):
+    async def get_file(self, file_id: str) -> dict[str, Any]: ...
+
+    def stream_file(self, file_path: str, max_bytes: int) -> AsyncGenerator[bytes, None]: ...
+
+
+async def ingest_attachment(
+    ingress: FileIngress,
+    target: IngressTarget,
+    event: TelegramEvent | None,
+    transport: TelegramFileTransport,
+    *,
+    max_bytes: int,
+    upload_url: Callable[[str], str] | None = None,
+    expires_at_ms: int | None = None,
+    restart: bool = False,
+) -> AttachmentReceipt:
+    """Fetch an already admitted document. The host selects limits and fallback.
+
+    Storage errors with an unknown outcome stay pending for reconciliation by
+    the file owner. Only typed provider failures classify a missing download.
+    """
+    from .file_ingress import FileStream
+
+    owner = ingress.attachments
+    part = ingress.authorize_channel(target)
+    receipt = owner.get(target.key)
+    if receipt.source.provider != "telegram":
+        raise ValueError("expected a Telegram attachment")
+    if event is not None:
+        observed = replace(attachment_source(event), caption=receipt.source.caption)
+        if observed.without_fetch_ids() != receipt.source.without_fetch_ids():
+            raise ValueError("Telegram attachment source changed")
+    if part.reason not in (Observation.FETCH, Observation.RETRY):
+        return receipt
+    source = next(p for p in receipt.source.parts if p.part_id == part.part_id)
+    if (not source.fetch_id or hashlib.sha256(source.fetch_id.encode()).hexdigest()
+            != source.source_fingerprint):
+        raise ValueError("Telegram fetch reference unavailable")
+    ref = TelegramMediaRef(int(source.part_id), source.fetch_id, source.size_bytes,
+                           source.media_type, source.filename)
+    validate_media_request(ref, max_bytes)
+    limit = owner.transport_limit(target.key, part.part_id)
+    if limit is not None:
+        max_bytes = min(limit, max_bytes)
+
+    try:
+        if not max_bytes or (ref.claimed_size_bytes or 0) > max_bytes:
+            raise TelegramMediaTooLarge("Telegram download exceeds the channel limit")
+        info = await transport.get_file(ref.provider_ref)
+        size = info.get("file_size", ref.claimed_size_bytes)
+        if type(size) is not int or size < 0:
+            raise TelegramTransportError("Telegram download has no verified size")
+        if size > max_bytes:
+            raise TelegramMediaTooLarge("Telegram download exceeds the channel limit")
+        path = info.get("file_path")
+        if not isinstance(path, str) or not path:
+            raise TelegramTransportError("Telegram download unavailable")
+        async with aclosing(transport.stream_file(path, max_bytes)) as chunks:
+            async def checked_chunks():
+                total = 0
+                async for chunk in chunks:
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise TelegramMediaTooLarge("Telegram download exceeds the channel limit")
+                    if total > size:
+                        raise TelegramTransportError("Telegram download size changed")
+                    yield chunk
+                if total != size:
+                    raise TelegramTransportError("Telegram download ended early")
+
+            stream = FileStream(
+                ref.filename or "attachment", ref.claimed_mime_type or "application/octet-stream",
+                size, checked_chunks(),
+            )
+            return await ingress.channel(target, stream, restart=restart)
+    except TelegramMediaTooLarge:
+        if upload_url is not None and expires_at_ms is not None and receipt.reply_sender:
+            try:
+                offer = ingress.offer(target, expires_at_ms=expires_at_ms, upload_url=upload_url)
+            except (ValueError, PermissionError):
+                # A denied or invalid fallback must never become a promised link.
+                pass
+            else:
+                return owner.settle(target.key, part, Observation.UPLOAD,
+                                    limit_bytes=max_bytes, upload_url=offer.url)
+        return owner.settle(target.key, part, Observation.TRANSPORT_LIMIT, limit_bytes=max_bytes)
+    except TelegramTransportError:
+        return owner.settle(target.key, part, Observation.DOWNLOAD_FAILED)
 
 
 def normalize_mime_type(value: object, *, default: str | None = None) -> str | None:
@@ -588,8 +723,8 @@ async def fetch_media(
     except passthrough_errors:
         raise
     except TelegramMediaTooLarge:
-        failure = _adapter_error(
-            "invalid_request", "Telegram media exceeds the configured byte limit"
+        failure = TelegramAdapterError(
+            "invalid_request", "Telegram media exceeds the configured byte limit", limit_bytes=max_bytes
         )
     except Exception:
         failure = _adapter_error("provider_error", "Telegram media fetch failed", retryable=True)

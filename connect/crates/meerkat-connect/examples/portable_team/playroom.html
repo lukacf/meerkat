@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data:; font-src data:; frame-src about:; worker-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Playroom · Private game test</title>
+<style>
+  :root {
+    --ink: #192044;
+    --muted: #505977;
+    --line: #d3d7e0;
+    --blue: #3936ca;
+    --paper: #faf9f4;
+    color: var(--ink);
+    background: var(--paper);
+    font: 100%/1.5 system-ui, sans-serif;
+  }
+  * { box-sizing: border-box }
+  [hidden] { display: none !important }
+  body { margin: 0; padding: 0 }
+  main { width: min(100% - 36px, 790px); margin-inline: auto; padding: 26px 0 40px }
+  header, .row, .brand, .tag, button, .choose { display: flex; align-items: center; gap: 10px }
+  header, .row { justify-content: space-between }
+  header { padding-bottom: 19px; border-bottom: 1px solid var(--line) }
+  .brand { font-size: 1.3rem; font-weight: 800; letter-spacing: -.04em }
+  .tag { font-size: .82rem; color: var(--muted); gap: 7px }
+  .tag::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: #067a5f }
+  h1 { font: 500 clamp(2.3rem, 7.3vw, 4.1rem)/1.06 Georgia, serif; letter-spacing: -.052em; margin: 32px 0 12px }
+  h1 em { color: var(--blue) }
+  h2 { font-size: 1.12rem; margin: 0 0 8px }
+  p { margin: 0 0 16px; color: var(--muted); max-width: 68ch }
+  small { display: block; font-size: .84rem; color: var(--muted) }
+  .games { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 24px 0 12px }
+  .card { min-width: 0; background: white; border: 1px solid var(--line); border-radius: 18px; padding: 18px }
+  .card strong { display: flex; align-items: center; gap: 10px; font-size: 1.08rem }
+  .tile {
+    display: inline-grid; place-items: center; width: 38px; height: 38px; border-radius: 12px;
+    transform: rotate(-7deg); background: #beeedd; font-size: 1.22rem; font-weight: 800;
+  }
+  .tile.b { background: #ffd3af; transform: rotate(7deg) }
+  .filename { display: block; overflow-wrap: anywhere; margin: 12px 0 4px; font-size: .9rem; color: var(--muted) }
+  code { font: .8rem/1.45 ui-monospace, monospace; overflow-wrap: anywhere }
+  .pin::before { content: "SHA-256 "; color: var(--muted) }
+  button, .choose {
+    position: relative; border: 1px solid var(--line); border-radius: 12px; padding: 10px 16px;
+    font: 650 .94rem/1.3 system-ui, sans-serif; cursor: pointer; background: white; color: var(--ink);
+    min-height: 46px; justify-content: center;
+  }
+  button:hover, .choose:hover { background: #f1f2fb }
+  button.primary { color: white; background: var(--blue); border-color: var(--blue) }
+  button.primary:hover { background: #29269f }
+  button:disabled { cursor: default; background: #e1e3eb; border-color: transparent; color: #616983 }
+  button:focus-visible, input:focus-visible, textarea:focus-visible, .choose:focus-within {
+    outline: 3px solid #7069ee; outline-offset: 3px;
+  }
+  .choose input { position: absolute; inset: 0; opacity: 0; width: 100%; cursor: pointer }
+  .notice { margin: 22px 0; border-radius: 14px; padding: 16px 18px; background: #fff0d5; color: #543818 }
+  .notice p { color: inherit; margin-bottom: 12px; font-size: .93rem }
+  .notice label { display: flex; gap: 10px; font-weight: 650; cursor: pointer }
+  #trust { margin: .16em 0 0; width: 20px; height: 20px; flex: none; accent-color: var(--blue) }
+  #file-error { font-weight: 600; color: #9b2f22; margin: 8px 0 }
+  #file-error:empty { margin: 0 }
+  .actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-top: 20px }
+  .actions small { flex: 1 1 220px }
+  #player { display: grid; grid-template-rows: minmax(0, 1fr) auto; height: 100vh; height: 100dvh; background: var(--ink) }
+  #stage { min-height: 0; width: min(100%, 480px); justify-self: center; background: white }
+  #game { display: block; width: 100%; height: 100%; border: 0 }
+  .controls { padding: 12px 10px max(12px, env(safe-area-inset-bottom)); display: flex; justify-content: center; gap: 10px }
+  .controls button { flex: 1 1 auto; max-width: 225px }
+  #again { background: #beeedd; border-color: transparent }
+  #again:disabled { opacity: .65 }
+  #report { margin-top: 22px }
+  table { width: 100%; border-collapse: collapse; text-align: right; font-variant-numeric: tabular-nums }
+  th, td { padding: 10px 0; border-bottom: 1px solid var(--line) }
+  th:first-child { text-align: left }
+  thead th { font-size: .84rem; font-weight: 550; color: var(--muted) }
+  #report label { display: block; font-size: .88rem; margin-top: 18px; font-weight: 650 }
+  textarea { display: block; width: 100%; resize: vertical; background: #f6f7fb; border: 1px solid var(--line);
+    color: inherit; padding: 10px; font: .82rem/1.4 ui-monospace, monospace; border-radius: 8px; margin: 6px 0 10px }
+  #copy-status { font-size: .84rem }
+  @media (max-width: 630px) {
+    main { padding-top: 15px }
+    header { padding-bottom: 12px }
+    h1 { margin-top: 22px }
+    .games { grid-template-columns: 1fr; gap: 10px; margin-top: 16px }
+    .card { padding: 12px }
+    .notice { margin: 16px 0 }
+    .actions button { flex: 1 1 auto }
+    .tag { font-size: .75rem }
+    .brand { font-size: 1.12rem }
+    .choose { padding-inline: 10px }
+  }
+</style>
+</head>
+<body>
+<main id="desk">
+  <header>
+    <div class="brand">
+      <svg width="42" height="36" viewBox="0 0 42 36" aria-hidden="true">
+        <rect x="2" y="6" width="25" height="27" rx="7" fill="#ff9259" transform="rotate(-12 15 20)"/>
+        <g transform="rotate(9 25 16)">
+          <rect x="10" y="3" width="30" height="28" rx="8" fill="#3936ca"/>
+          <path d="M16 17h9m-4.5-4.5v9" stroke="#fff" stroke-width="3" stroke-linecap="round"/>
+          <circle cx="30" cy="19" r="2" fill="#beeedd"/><circle cx="34" cy="14" r="2" fill="#ffd3af"/>
+        </g>
+      </svg>
+      Playroom
+    </div>
+    <span class="tag">Private · In person</span>
+  </header>
+  <section id="setup">
+    <h1 tabindex="-1">Would you play <em>again?</em></h1>
+    <p>For each pair of players, the first gets a random game and the second gets the other one.
+      Offer each player another round. Only their first replay counts.</p>
+    <div class="games">
+      <div class="card">
+        <div class="row">
+          <strong><span class="tile" aria-hidden="true">A</span> Game A</strong>
+          <label class="choose">Choose file<input type="file" accept=".html,.htm,text/html" id="game-a" aria-label="Choose game A"></label>
+        </div>
+        <span class="filename" id="name-a" role="status">No game chosen</span>
+        <code class="pin" id="pin-a" hidden></code>
+      </div>
+      <div class="card">
+        <div class="row">
+          <strong><span class="tile b" aria-hidden="true">B</span> Game B</strong>
+          <label class="choose">Choose file<input type="file" accept=".html,.htm,text/html" id="game-b" aria-label="Choose game B"></label>
+        </div>
+        <span class="filename" id="name-b" role="status">No game chosen</span>
+        <code class="pin" id="pin-b" hidden></code>
+      </div>
+    </div>
+    <small>Each game must be a single UTF-8 HTML file up to 128 KiB. Check both file fingerprints before starting.</small>
+    <p id="file-error" role="alert"></p>
+    <div class="notice">
+      <p><strong>Games run code on this device.</strong> Only open games you have reviewed and trust.
+        Use an offline, disposable test environment. Browser restrictions alone cannot make unknown games safe.</p>
+      <label><input type="checkbox" id="trust" autocomplete="off" disabled>I have reviewed both games and trust them to run here.</label>
+    </div>
+    <div class="actions">
+      <button class="primary" id="start" disabled>Start first visit</button>
+      <small>Start before showing the screen to a player. Each start counts as a visit.
+        No names are collected. Closing or refreshing clears the test.</small>
+    </div>
+  </section>
+  <section id="return" hidden>
+    <h1 tabindex="-1">Thanks for playing<em>!</em></h1>
+    <p>Please hand the device back to the host.</p>
+    <button id="continue">Continue as host</button>
+  </section>
+  <section id="host" hidden>
+    <h1 tabindex="-1">Visit complete</h1>
+    <p id="progress"></p>
+    <section id="report" class="card" hidden>
+      <h2>Replay results</h2>
+      <table aria-label="Replay results in file selection order">
+        <thead><tr><th scope="col">Game</th><th scope="col">Visits</th><th scope="col">Replays</th><th scope="col">Rate</th></tr></thead>
+        <tbody id="totals"></tbody>
+      </table>
+      <label for="results">Results in file order, A then B</label>
+      <textarea id="results" rows="4" readonly spellcheck="false" autocomplete="off"></textarea>
+      <div class="row">
+        <button id="copy">Copy results</button>
+        <span role="status" id="copy-status"></span>
+      </div>
+    </section>
+    <div class="actions">
+      <button id="next" class="primary">Start next visit</button>
+      <button id="reset">Reset test</button>
+    </div>
+    <small>Start each visit before handing over the device. Resetting clears both games and all results.</small>
+  </section>
+</main>
+<section id="player" aria-label="Game visit" hidden>
+  <div id="stage"></div>
+  <div class="controls" role="group" aria-label="Host controls">
+    <button id="again" disabled>Play again</button>
+    <button id="finish">Finish visit</button>
+  </div>
+</section>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const arms = ['a', 'b'].map(id => ({
+  id, input: el('game-' + id), name: el('name-' + id), pin: el('pin-' + id),
+  game: null, error: '', visits: 0, replays: 0,
+}));
+let visit = null;
+
+function validate() {
+  const duplicate = arms[0].game && arms[0].game.digest === arms[1].game?.digest;
+  const error = duplicate ? 'Choose two different games. These files have identical contents.'
+    : arms[0].error || arms[1].error;
+  el('file-error').textContent = error;
+  el('trust').disabled = !!error || !arms.every(arm => arm.game);
+  el('start').disabled = el('trust').disabled || !el('trust').checked;
+}
+
+function clearFile(arm) {
+  arm.game = null;
+  arm.error = '';
+  arm.name.textContent = 'No game chosen';
+  arm.pin.textContent = '';
+  arm.pin.hidden = true;
+  el('trust').checked = false;
+  validate();
+}
+
+async function readGame(file) {
+  if (file.size > 128 * 1024) throw new Error('must be 128 KiB or smaller.');
+  const bytes = await file.arrayBuffer();
+  let html;
+  try {
+    // Keep any leading byte order mark visible to the exact start check.
+    html = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    throw new Error('must be a UTF-8 file.');
+  }
+  if (!html.startsWith('<!doctype html>') || !html.endsWith('</html>'))
+    throw new Error('must start with <!doctype html> and end with </html>.');
+  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  const digest = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+  return { html, digest };
+}
+
+for (const arm of arms) {
+  arm.input.addEventListener('change', async () => {
+    clearFile(arm);
+    const [file] = arm.input.files;
+    if (!file) return;
+    arm.name.textContent = 'Checking file…';
+    try {
+      const game = await readGame(file);
+      if (file !== arm.input.files[0]) return;
+      arm.game = game;
+      arm.name.textContent = file.name;
+      arm.pin.textContent = game.digest;
+      arm.pin.hidden = false;
+    } catch (error) {
+      if (file !== arm.input.files[0]) return;
+      arm.name.textContent = 'Choose another file';
+      arm.error = 'Game ' + arm.id.toUpperCase() + ' ' +
+        (error.message?.startsWith('must ') ? error.message : 'could not be verified in this browser.');
+    }
+    validate();
+  });
+}
+el('trust').addEventListener('change', validate);
+
+function clearReport() {
+  el('report').hidden = true;
+  el('totals').replaceChildren();
+  el('results').value = '';
+  el('copy-status').textContent = '';
+}
+
+function showGame() {
+  el('again').disabled = true;
+  const frame = document.createElement('iframe');
+  frame.id = 'game';
+  frame.title = 'Game';
+  frame.setAttribute('sandbox', 'allow-scripts');
+  frame.referrerPolicy = 'no-referrer';
+  frame.allow = "camera 'none'; microphone 'none'; geolocation 'none'; clipboard-read 'none'; clipboard-write 'none'";
+  frame.addEventListener('load', () => {
+    if (frame !== el('game')) return;
+    el('again').disabled = false;
+    frame.focus();
+  }, { once: true });
+  // The frame inherits the outer policy. Tighten it before any game content
+  // so the game cannot embed another frame. Hash only the original file.
+  const policy = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; ' +
+    'script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data:; font-src data:; media-src data:; ' +
+    'frame-src \'none\'; connect-src \'none\'; worker-src \'none\'; base-uri \'none\'; form-action \'none\'">';
+  frame.srcdoc = '<!doctype html>' + policy + visit.arm.game.html.slice('<!doctype html>'.length);
+  el('stage').replaceChildren(frame);
+}
+
+function startVisit() {
+  if (visit || el('start').disabled) return;
+  const [a, b] = arms;
+  const arm = a.visits === b.visits
+    ? arms[crypto.getRandomValues(new Uint8Array(1))[0] & 1]
+    : a.visits < b.visits ? a : b;
+  arm.visits++;
+  visit = { arm, replayed: false };
+  for (const item of arms) item.input.disabled = true;
+  clearReport();
+  el('setup').hidden = true;
+  el('host').hidden = true;
+  el('desk').hidden = true;
+  el('player').hidden = false;
+  showGame();
+}
+
+function showReport() {
+  const scores = arms.map(arm => ({
+    content_sha256: arm.game.digest, visits: arm.visits, replays: arm.replays,
+  }));
+  for (const arm of arms) {
+    const row = el('totals').insertRow();
+    const label = document.createElement('th');
+    label.scope = 'row';
+    label.textContent = arm.id.toUpperCase();
+    row.append(label);
+    row.insertCell().textContent = arm.visits;
+    row.insertCell().textContent = arm.replays;
+    row.insertCell().textContent = Math.round(100 * arm.replays / arm.visits) + '%';
+  }
+  el('results').value = JSON.stringify({ version: 1, metric: 'replay', arms: scores });
+  el('report').hidden = false;
+}
+
+el('start').addEventListener('click', startVisit);
+el('next').addEventListener('click', startVisit);
+el('again').addEventListener('click', () => {
+  if (!visit || el('again').disabled) return;
+  if (!visit.replayed) visit.arm.replays++;
+  visit.replayed = true;
+  showGame();
+});
+el('finish').addEventListener('click', () => {
+  if (!visit) return;
+  visit = null;
+  el('stage').replaceChildren();
+  el('player').hidden = true;
+  el('desk').hidden = false;
+  el('return').hidden = false;
+  el('return').querySelector('h1').focus();
+});
+el('continue').addEventListener('click', () => {
+  if (el('return').hidden || visit) return;
+  el('return').hidden = true;
+  el('host').hidden = false;
+  const complete = arms[0].visits === arms[1].visits;
+  el('progress').textContent = complete
+    ? 'Both games have the same number of visits. Copy the results now or start another pair.'
+    : 'Invite one more player to complete this pair and see the results.';
+  if (complete) showReport();
+  el('host').querySelector('h1').focus();
+});
+el('results').addEventListener('focus', event => event.target.select());
+el('copy').addEventListener('click', async () => {
+  const json = el('results').value;
+  if (!json || visit) return;
+  try {
+    await navigator.clipboard.writeText(json);
+    if (el('results').value === json) el('copy-status').textContent = 'Results copied.';
+  } catch {
+    if (el('results').value !== json) return;
+    el('results').select();
+    el('copy-status').textContent = 'Select Copy on your device.';
+  }
+});
+
+function reset() {
+  visit = null;
+  el('stage').replaceChildren();
+  clearReport();
+  for (const arm of arms) {
+    arm.visits = arm.replays = 0;
+    arm.input.disabled = false;
+    arm.input.value = '';
+    clearFile(arm);
+  }
+  el('player').hidden = true;
+  el('desk').hidden = false;
+  el('host').hidden = true;
+  el('return').hidden = true;
+  el('setup').hidden = false;
+}
+el('reset').addEventListener('click', () => {
+  reset();
+  el('setup').querySelector('h1').focus();
+});
+window.addEventListener('pageshow', event => { if (event.persisted) reset(); });
+reset();
+</script>
+</body>
+</html>

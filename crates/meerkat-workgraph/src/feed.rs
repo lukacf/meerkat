@@ -95,13 +95,17 @@ impl From<WorkGraphEvent> for WorkGraphEventRecord {
 #[non_exhaustive]
 pub struct WorkGraphFeedPage {
     pub events: Vec<WorkGraphEventRecord>,
-    /// Matching events exist after the last event returned. Absent only from
-    /// a server that predates the field, which does not mean the page is
-    /// complete.
+    /// More of the feed may follow this page: matching events exist after
+    /// the last event returned, or, for a feed that asks a label or leaves
+    /// out the caller's own events, the read ended at the bound of one call
+    /// before the ledger did. Absent only from a server that predates the
+    /// field, which does not mean the page is complete.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
     /// Pass back as `after_seq` for the next page: the `seq` of the last
-    /// event returned. Present exactly when `truncated` is true, except on a
+    /// event returned, or, where a filtered feed ended at the bound of one
+    /// call, of the last event that call examined, which no event returned
+    /// follows. Present exactly when `truncated` is true, except on a full
     /// `limit: 0` page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_after_seq: Option<i64>,
@@ -129,8 +133,10 @@ impl WorkGraphFeedPage {
 
 /// What a reader of the event feed asks beside the scope and paging of
 /// [`WorkGraphEventFilter`](crate::WorkGraphEventFilter). The service keeps
-/// both filters itself: it reads on until a page is full, so a page that
-/// says more follow is full. Both read what a store records beside an event,
+/// both filters itself: it reads on until a page is full or one call has
+/// examined its bound of the ledger, so a page that says more follow is
+/// full or ended at that bound, and its `next_after_seq` reads on either
+/// way. Both read what a store records beside an event,
 /// so on a store with no attributed face either one is refused.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]

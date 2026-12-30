@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "vitest";
 
 import { buildGraph, type TopoAgent } from "./data";
+import { topologyNowLine } from "./topology-drawer";
 import type { ConsoleAgent, ConsoleTopologyLink, ConsoleTopologyNode } from "./types";
 import {
   buildTopologyView,
@@ -154,6 +155,51 @@ describe("topology view model", () => {
     assert.equal(byId.get("billing")?.statusLabel, "Idle");
   });
 
+  test("a repair hold overrides a stale phase on the map, in the drawer and in the problem list", () => {
+    const held = ["delivery", "billing"];
+    const graph = buildGraph(
+      [...held, "dispatch"].map(id => node(id)),
+      [...held.map(id => agent(id, { state: "needs_repair", response_phase: "generating" })), agent("dispatch", { state: "retiring" })],
+      { links: [] },
+    );
+    const view = buildTopologyView(graph, options({ statusOf: entry => fallbackTopologyStatus(entry, true) }));
+    assert.equal(view.counts.working, 0);
+    assert.equal(view.nodes.find(n => n.id === "delivery")?.statusLabel, "Needs repair");
+    assert.equal(view.nodes.find(n => n.id === "dispatch")?.statusLabel, "Retiring");
+    const now = (id: string) => topologyNowLine(graph.byId.get(id)!, view.statusById.get(id), { name: "stale", startedAtMs: 1 }, 5000);
+    assert.deepEqual(now("delivery"), { text: "Its saved session needs repair", live: false });
+    assert.deepEqual(now("dispatch"), { text: "Retiring", live: false });
+    assert.deepEqual(view.problems.map(p => p.text).sort(), ["Billing needs repair", "Delivery needs repair"]);
+    assert.equal(topologySummaryFacts(view).at(-1)?.text, "2 need repair");
+  });
+
+  test("degraded agents keep their warning while their phase reports progress", () => {
+    const graph = team();
+    const view = buildTopologyView(graph, options());
+    const entry = graph.byId.get("delivery")!;
+    const degraded = view.statusById.get(entry.id)!;
+    assert.equal(topologyNowLine(entry, degraded, null, 5000).text, "Degraded");
+    const active = buildTopologyView(graph, options({ statusOf: item => item === entry
+      ? { ...degraded, working: true } : fallbackTopologyStatus(item, false) }));
+    const node = active.nodes.find(row => row.id === entry.id)!;
+    assert.equal(node.statusLabel, "Degraded");
+    assert.equal(node.live, true);
+    assert.equal(topologyNowLine(entry, active.statusById.get(entry.id), null, 5000).live, true);
+  });
+
+  test("counts failed deliveries across channels separately from affected routes", () => {
+    const graph = buildGraph([node("billing"), node("delivery")], [], {
+      routes: [
+        { key: "billing", channel: "email", recipient: "billing", deliveries: { sent: 5, failed: 4 } },
+        { key: "mail", channel: "email", recipient: "delivery", deliveries: { sent: 8, failed: 9 } },
+        { key: "alerts", channel: "alerts", recipient: "billing", deliveries: { sent: 0, failed: 1 } },
+      ],
+    });
+    const view = buildTopologyView(graph, options());
+    assert.equal(view.problems.length, 3);
+    assert.deepEqual(topologySummaryFacts(view).map(f => f.text), ["2 agents", "14 deliveries failed"]);
+  });
+
   test("every relation kind is drawn, a roster channel's fan only on demand", () => {
     const relations = (view: ReturnType<typeof buildTopologyView>) =>
       view.edges.map((edge) => `${edge.relation}:${edge.from}>${edge.to}:${edge.state}`);
@@ -209,6 +255,7 @@ describe("topology view model", () => {
       longLived: 6,
       helpers: 1,
       working: 1,
+      workingHelpers: 0,
       otherTeams: 1,
       wired: 3,
       cross: 1,

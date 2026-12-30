@@ -2,10 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_MODELS, newClass } from "./state.mjs";
 
-test("OpenAI provider changes use the new target preference and retain other defaults", () => {
+test("New classes use the selected provider’s default model", () => {
   assert.deepEqual(DEFAULT_MODELS, {
     openai: "gpt-6.1-sol",
-    anthropic: "claude-sonnet-4-6",
+    anthropic: "claude-opus-5-6",
     gemini: "gemini-3.1-pro-preview",
   });
   for (const provider of ["openai", "anthropic", "gemini"]) {

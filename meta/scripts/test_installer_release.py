@@ -465,9 +465,9 @@ class WorkflowShapeTests(unittest.TestCase):
         shard recorded."""
         source = text(FORGE_CI)
         self.assertEqual(re.findall(r"(?m)^  ([A-Za-z_][A-Za-z0-9_-]*):$", source.split("\njobs:\n", 1)[1]),
-                         ["frontend", "agent-team-live", "backend-shard", "backend"])
+                         ["frontend", "agent-team-live", "cli-team-live", "backend-shard", "backend"])
         shard, backend = job_block("backend-shard", FORGE_CI), job_block("backend", FORGE_CI)
-        self.assertIn("\n    needs: [backend-shard, agent-team-live]\n", backend)
+        self.assertIn("\n    needs: [backend-shard, agent-team-live, cli-team-live]\n", backend)
         self.assertNotRegex(backend, r"(?m)^    if:")
         legs = [int(leg) for leg in re.search(r"(?m)^        shard: \[([0-9, ]+)\]$", shard).group(1).split(", ")]
         self.assertEqual(legs, list(range(len(legs))))
@@ -593,14 +593,15 @@ class WorkflowShapeTests(unittest.TestCase):
         success. This row fails when the graph stops saying so."""
         source = text(FORGE_CI)
         self.assertEqual(self.job_graph_faults(source), [])
-        self.assertIn("\n    needs: [backend-shard, agent-team-live]\n", job_block("backend", FORGE_CI))
+        self.assertIn("\n    needs: [backend-shard, agent-team-live, cli-team-live]\n", job_block("backend", FORGE_CI))
         self.assertNotIn("continue-on-error", source)
         changes = {
             "backend has a condition of its own": (
-                "\n    needs: [backend-shard, agent-team-live]\n",
-                "\n    needs: [backend-shard, agent-team-live]\n    if: ${{ !cancelled() }}\n"),
+                "\n    needs: [backend-shard, agent-team-live, cli-team-live]\n",
+                "\n    needs: [backend-shard, agent-team-live, cli-team-live]\n    if: ${{ !cancelled() }}\n"),
             "backend does not need backend-shard": (
-                "\n    needs: [backend-shard, agent-team-live]\n", "\n    needs: [agent-team-live]\n"),
+                "\n    needs: [backend-shard, agent-team-live, cli-team-live]\n",
+                "\n    needs: [agent-team-live, cli-team-live]\n"),
             "a shard, or a step of it, may fail without failing the job": (
                 "      - name: Backend regression tests\n",
                 "      - name: Backend regression tests\n        continue-on-error: true\n"),
@@ -1808,29 +1809,39 @@ def package_zip(path, members=None, *, mode=0o644, link=False):
 
 
 class CheckPackageTests(unittest.TestCase):
-    def check(self, archive, target="linux-x86_64", native="linux-x86_64"):
+    PAIRING = {"forge": VERSION, "guide": {"version": GUIDE_VERSION}, "trailing": ["application"]}
+
+    def check(self, archive, target="linux-x86_64", native="linux-x86_64", printed=None):
         seen = []
+        pairing = self.PAIRING
 
         class Distribution:
             @staticmethod
             def verify(root):
                 seen.append(sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()))
-                return {"support": {"native_target": native}}
+                return {"support": {"native_target": native}, "pairing": pairing}
 
+        output = io.StringIO()
         with mock.patch.object(forge, "launchkit_module", lambda name: Distribution), \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(output):
             forge.check_package(forge.parse_args(["check-package", "--target", target, "--version", VERSION,
                                                   str(archive)]))
+        if printed is not None:
+            printed.extend(output.getvalue().splitlines())
         return seen
 
     def test_a_verified_package_gets_its_checksum_file(self):
         with fixture_directory() as directory:
             archive = package_zip(directory / forge.package_name(VERSION, "linux-x86_64"))
-            seen = self.check(archive)
+            printed = []
+            seen = self.check(archive, printed=printed)
             self.assertEqual(seen, [["checker-dependencies/node_modules/x/.npmignore", "start.sh"]])
             checksum = archive.with_name(archive.name + ".sha256").read_text()
             self.assertEqual(checksum, f"{sha256(archive.read_bytes())}  {archive.name}\n")
             self.assertFalse(archive.with_name(archive.name + ".verify").exists())
+            # The run's log shows what the package pairs, as its manifest records it.
+            self.assertEqual(printed[1:], ["pairing " + json.dumps(self.PAIRING, sort_keys=True)])
+            self.assertTrue(printed[0].startswith(f"verified {archive.name} "))
 
     def test_unsafe_or_foreign_packages_are_refused(self):
         name = forge.package_name(VERSION, "linux-x86_64")
@@ -1951,10 +1962,22 @@ M = forge.META_DIR
 # The Guide's Meta release commit the inputs name: its sdk/python is the
 # source of the published client wheel a package carries.
 GUIDE_RELEASE = "9" * 40
+# Installer tests read these files outside the Meta source directories.
+BACKEND_FIXTURES = (
+    ".github/workflows/meta-installer-record.yml",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/briefing.json",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/paired.json",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/studio.json",
+    "connect/crates/meerkat-connect/tests/fixtures/portable/team.json",
+    "connect/crates/meerkat-connect/tests/provisioning/studio.json",
+)
 BASE_TREE = {
+    **{path: "backend fixture" for path in BACKEND_FIXTURES},
     forge.INSTALLER_CI: "python-version: '3.12'\nnode-version: '22'\n"
                         "        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]\n",
     ".github/workflows/ci.yml": "ci",
+    forge.WORKBOOK_ENCODER: "Excel writer",
+    M + "scripts/colony-macos-live.py": "colony launcher",
     M + "console/package-lock.json": "console lock",
     M + "console/src/app.ts": "console",
     M + "crates/meerkat-meta/src/lib.rs": "rust",
@@ -2107,12 +2130,15 @@ class EvidenceTests(unittest.TestCase):
             f"trees:{M}packages/console-components": (M + "packages/console-components/index.ts", "changed components"),
             f"trees:{M}sdk/python": (M + "sdk/python/meerkat_meta/__init__.py", "changed sdk"),
             f"files:{forge.INSTALLER_CI}": (forge.INSTALLER_CI, BASE_TREE[forge.INSTALLER_CI] + "# changed\n"),
+            f"files:{forge.WORKBOOK_ENCODER}": (forge.WORKBOOK_ENCODER, "new Excel writer"),
+            f"files:{M}scripts/colony-macos-live.py": (M + "scripts/colony-macos-live.py", "new launcher"),
             f"files:{M}console/package-lock.json": (M + "console/package-lock.json", "changed console lock"),
             f"files:{M}installer/web/package-lock.json": (M + "installer/web/package-lock.json", "changed web lock"),
             f"files:{M}installer/requirements-standalone.txt": (M + "installer/requirements-standalone.txt", "changed"),
             f"files:{M}installer/vendor/guide/meerkat_meta-0.9.2-py3-none-any.whl": (
                 M + "installer/vendor/guide/meerkat_meta-0.9.2-py3-none-any.whl", "changed wheel"),
         }
+        members.update({f"files:{path}": (path, "changed fixture") for path in BACKEND_FIXTURES})
         for member, (path, content) in members.items():
             with self.subTest(member):
                 github = self.github(run_files={**BASE_TREE, path: content})
@@ -2158,7 +2184,8 @@ class EvidenceTests(unittest.TestCase):
         request's gate. A release binds the backend shards, the frontend and
         the backend job of one attempt: every backend shard the workflow
         declares must have planned in the attempt the evidence binds. (The
-        attempt of the agent-team-live job is not read, here or before.)"""
+        attempt of the agent-team-live job is not read, here or before, and
+        neither is the cli-team-live job's.)"""
         one_attempt = "; a release binds the backend shards, the frontend and the backend job of one attempt"
         retried = [(shard, 1) for shard in range(12) if shard != 5] + [(5, 2)]
         with self.assertRaises(forge.ProtocolError) as refusal:
@@ -2242,6 +2269,27 @@ class EvidenceTests(unittest.TestCase):
                 github.forge_run(FORGE_RUN, head, event="pull_request")
                 with self.assertRaisesRegex(forge.ProtocolError, "no green dispatched Forge run"):
                     self.evidence(github)
+
+    def test_dispatch_without_a_required_input_cannot_hide_an_older_complete_match(self):
+        for path in BACKEND_FIXTURES:
+            with self.subTest(path):
+                github = self.github(run_files={p: v for p, v in BASE_TREE.items() if p != path})
+                github.commit(THIRD, BASE_TREE)
+                github.forge_run(FORGE_RUN - 1, THIRD)
+                record = self.evidence(github)
+                self.assertEqual((record["run_id"], record["head_sha"]), (FORGE_RUN - 1, THIRD))
+                self.assertEqual(len(github.listings), 1)
+
+    def test_missing_bound_input_or_incomplete_manifest_still_refuses_publication(self):
+        github = self.github()
+        record = self.evidence(github)
+        manifest = {"source_sha": SHA, "forge_ci": record}
+        github.commit(OTHER, {p: v for p, v in BASE_TREE.items() if p != BACKEND_FIXTURES[0]})
+        with github.installed(), self.assertRaisesRegex(forge.ProtocolError, "is not a file at " + OTHER):
+            forge.recheck_forge_ci(manifest)
+        del record["tuple"]["files"][BACKEND_FIXTURES[0]]
+        with self.assertRaisesRegex(forge.ProtocolError, "incomplete Forge inputs tuple"):
+            forge.validate_forge_ci(record)
 
     def test_publication_rechecks_the_bound_run(self):
         github = self.github()
@@ -2645,6 +2693,55 @@ class RereadTests(unittest.TestCase):
         self.assertEqual(len(objects), len(set(objects)))
         self.assertEqual(objects.count(f"git/commits/{THIRD}"), 1)
 
+    def test_dispatch_before_a_required_input_existed_cannot_mask_a_late_match(self):
+        for path in (forge.WORKBOOK_ENCODER, M + "console/"):
+            with self.subTest(path):
+                github = self.evidence_github()
+                github.commit(THIRD, {p: v for p, v in BASE_TREE.items() if not p.startswith(path)})
+                github.hidden = {FORGE_RUN: 1}
+                result, sleeps, _ = self.evidence(github)
+                self.assertEqual(sleeps, [15])
+                self.assertEqual((result["run_id"], result["head_sha"]), (FORGE_RUN, OTHER))
+
+    def test_missing_input_at_the_release_commit_still_refuses_before_listing(self):
+        github = self.evidence_github()
+        github.commit(SHA, {p: v for p, v in BASE_TREE.items() if p != forge.WORKBOOK_ENCODER})
+        result, sleeps, _ = self.evidence(github)
+        self.assertIsInstance(result, forge.ProtocolError)
+        self.assertIn(f"{forge.WORKBOOK_ENCODER} is not a file at {SHA}", str(result))
+        self.assertEqual((len(github.listings), sleeps), (0, []))
+
+    def test_failed_historical_tree_read_cannot_be_treated_as_an_absent_input(self):
+        for failure in ("listing truncated", "access denied"):
+            with self.subTest(failure):
+                github = self.evidence_github()
+                github.hidden = {FORGE_RUN: 1}
+                tree = f"git/trees/{github.commits[THIRD]}"
+                original = github.api
+
+                def api(endpoint, **kwargs):
+                    if endpoint.endswith(tree):
+                        if failure == "access denied":
+                            raise forge.ProtocolError(failure)
+                        return {"tree": [], "truncated": True}
+                    return original(endpoint, **kwargs)
+
+                with mock.patch.object(github, "api", api):
+                    result, sleeps, _ = self.evidence(github)
+                self.assertIsInstance(result, forge.ProtocolError)
+                self.assertIn(failure, str(result))
+                self.assertEqual((len(github.listings), sleeps), (1, []))
+
+    def test_incomplete_history_never_counts_as_green_evidence(self):
+        github = self.evidence_github()
+        github.commit(THIRD, {p: v for p, v in BASE_TREE.items() if p != forge.WORKBOOK_ENCODER})
+        github.hidden = {FORGE_RUN: 1000}
+        result, sleeps, _ = self.evidence(github)
+        self.assertIsInstance(result, forge.ProtocolError)
+        self.assertIn(f"files:{forge.WORKBOOK_ENCODER}", str(result))
+        self.assertIn("Dispatch meta-installer.yml", str(result))
+        self.assertEqual(len(sleeps), 39)
+
     def test_forge_evidence_never_listed_refuses_after_the_budget_with_the_text_of_one_read(self):
         github = self.evidence_github()
         github.hidden = {FORGE_RUN: 1000}
@@ -2992,6 +3089,7 @@ class NativeProgramInputTests(unittest.TestCase):
             "runtime_candidates": SimpleNamespace(ArtifactFile=artifact_type),
             "connect_installer_caller": SimpleNamespace(ExactFile=exact_type),
             "bootstrap": SimpleNamespace(SelectedGuideRuntime=lambda **kwargs: SimpleNamespace(**kwargs)),
+            "guide_sdk": SimpleNamespace(SELECTED_VERSION=GUIDE_VERSION),
             "packaged_runtime": SimpleNamespace(relocate_selection=lambda *_: object()),
             "product_distribution": SimpleNamespace(package=packager)}
         with tempfile.TemporaryDirectory() as directory:
@@ -3013,6 +3111,29 @@ class NativeProgramInputTests(unittest.TestCase):
             client = entry["files"][entry["guide_sdk"]]
             self.assertEqual(packager.call_args.kwargs["guide_wheel"],
                              artifact_type(root / entry["guide_sdk"], client["size"], client["sha256"]))
+
+    def test_package_command_refuses_inputs_of_another_release_with_both_releases_named(self):
+        from types import SimpleNamespace
+        value = inputs()
+
+        def unused(name):
+            self.assertEqual(name, "guide_sdk", "inputs of another release are refused before anything is selected")
+            return SimpleNamespace(SELECTED_VERSION="0.9.1")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            args = SimpleNamespace(target="linux-x86_64", inputs_dir=root,
+                output=root / forge.package_name("0.3.0", "linux-x86_64"))
+            with mock.patch.object(forge, "load_inputs", return_value=value), \
+                    mock.patch.object(forge, "forge_version", return_value="0.3.0"), \
+                    mock.patch.object(forge, "launchkit_module", side_effect=unused), \
+                    self.assertRaises(forge.ProtocolError) as refused:
+                forge.package(args)
+            self.assertEqual(str(refused.exception),
+                f"Forge 0.3.0 runs its guide on Meta 0.9.1; the release inputs select the guide of Meta "
+                f"{GUIDE_VERSION}. Record Meta 0.9.1's pins in installer/release/forge-release-inputs.json before "
+                "packaging.")
+            self.assertEqual(list(root.iterdir()), [])
 
     def test_fetch_preserves_native_bytes_and_separate_modes(self):
         value = inputs()

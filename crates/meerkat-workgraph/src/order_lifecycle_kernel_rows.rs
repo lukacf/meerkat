@@ -2056,6 +2056,28 @@ fn kernel_standing(state: &KState, facts: (Item, Claim, Option<u64>), now_utc_ms
 const NOT_READ: (Item, Claim, Option<u64>) = (Item::NotRead, Claim::NoClaim, None);
 
 #[test]
+fn an_unreadable_subject_is_not_a_current_order_or_a_lapse_witness() {
+    let now = at_ms(1_800_000_000_000);
+    let holder = key_of(Kind::Member, "acceptor").unwrap();
+    let mut item = subject_item(Subject::Held, &holder, now, now + Duration::hours(1));
+    let state = kernel_state(Phase::Accepted, Kind::Principal, Kind::Member, None);
+    let order = record(
+        &state,
+        WorkOrderSubject::item(item.id.clone(), item.revision),
+    );
+    assert_eq!(
+        standing_at(&order, Some(&item), now),
+        crate::WorkOrderStanding::Current
+    );
+    item.revision += 1;
+    assert_eq!(
+        standing_at(&order, Some(&item), now),
+        crate::WorkOrderStanding::NotClassified
+    );
+    assert!(crate::order_read::try_standing_at(&order, Some(&item), now).is_err());
+}
+
+#[test]
 fn a_holders_hold_and_a_read_s_standing_are_classified_alike_at_every_instant() {
     // A whole millisecond, so that every instant of this row is one.
     let made_at = at_ms(1_800_000_000_000);

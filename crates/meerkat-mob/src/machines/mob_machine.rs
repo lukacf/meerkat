@@ -2970,6 +2970,7 @@ mod tests {
                 effective_model_override_present: false,
                 entry_custody,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("BeginSpawnExec should open the spawn-exec phase");
@@ -6160,6 +6161,7 @@ mod tests {
                     effective_model_override_present: false,
                     entry_custody: false,
                     created_custody: false,
+                    member_work_orders_required: false,
                 },
             )
             .expect("begin peer-only spawn execution");
@@ -6581,6 +6583,7 @@ mod tests {
                 external_addressable: true,
                 provision_operation_id: "ascending-operation-id".to_string(),
                 operation_owner_session_id: owner.clone(),
+                member_work_orders: false,
             };
         let mut seeded = MobMachineAuthority::new();
         seeded
@@ -6608,6 +6611,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover bound host before committed placed carrier");
@@ -6923,6 +6927,7 @@ mod tests {
             effective_model_override_present: false,
             entry_custody: false,
             created_custody: false,
+            member_work_orders_required: false,
         };
         assert!(
             MobMachineMutator::apply(&mut spawn_authority, begin(Generation(0))).is_err(),
@@ -7318,6 +7323,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover the placed member's host");
@@ -7342,6 +7348,7 @@ mod tests {
                 external_addressable: true,
                 provision_operation_id: "scoped-retire-placed-operation".to_string(),
                 operation_owner_session_id: owner_session_id,
+                member_work_orders: false,
             })
             .expect("recover the placed member");
         MobMachineMutator::apply(
@@ -7880,6 +7887,7 @@ mod tests {
                     effective_model_override_present: false,
                     entry_custody: false,
                     created_custody: false,
+                    member_work_orders_required: false,
                 },
             )
             .expect("open the spawn execution");
@@ -8047,6 +8055,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover bound host");
@@ -8072,6 +8081,7 @@ mod tests {
                 external_addressable: true,
                 provision_operation_id: "placed-health-operation".to_string(),
                 operation_owner_session_id: SessionId("owner-session".to_string()),
+                member_work_orders: false,
             })
             .expect("recover the committed placed member");
         assert_fresh_execution_health(&mut authority, &identity, "placed recovery");
@@ -8338,6 +8348,7 @@ mod tests {
                         "anthropic".to_string()
                     ]),
                     approval_forwarding: false,
+                    member_work_orders: false,
                     live_endpoint: None,
                 })
                 .expect("recover placed-spawn host binding");
@@ -8412,6 +8423,7 @@ mod tests {
             effective_model_override_present: true,
             entry_custody: false,
             created_custody: false,
+            member_work_orders_required: false,
         }
     }
 
@@ -8452,6 +8464,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover host before Pending carrier");
@@ -8594,6 +8607,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover bound host");
@@ -8618,6 +8632,7 @@ mod tests {
                 external_addressable: true,
                 provision_operation_id: "placed-ext-operation".to_string(),
                 operation_owner_session_id: SessionId("owner-session".to_string()),
+                member_work_orders: false,
             })
             .expect("recover committed placed member");
         let edge = external_peer_edge_for_test("placed-ext-worker", "remote-peer");
@@ -8782,6 +8797,7 @@ mod tests {
             external_addressable: true,
             provision_operation_id: "committed-operation-id".to_string(),
             operation_owner_session_id: SessionId("owner-session".to_string()),
+            member_work_orders: false,
         };
         assert!(
             MobMachineAuthority::new()
@@ -8819,6 +8835,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover bound host before committed placed carrier");
@@ -8892,6 +8909,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover host");
@@ -8913,6 +8931,7 @@ mod tests {
                 external_addressable: true,
                 provision_operation_id: format!("operation-{name}"),
                 operation_owner_session_id: owner.clone(),
+                member_work_orders: false,
             }
         };
         let first = AgentIdentity::from("placed-first");
@@ -8952,6 +8971,7 @@ mod tests {
                     external_addressable: true,
                     provision_operation_id: "operation-host-collision".to_string(),
                     operation_owner_session_id: owner,
+                    member_work_orders: false,
                 })
                 .is_err(),
             "a member ACK must not claim a bound host's peer id"
@@ -9650,6 +9670,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover placed kickoff host");
@@ -9674,6 +9695,7 @@ mod tests {
                 external_addressable: true,
                 provision_operation_id: "placed-kickoff-operation".to_string(),
                 operation_owner_session_id: owner_session_id,
+                member_work_orders: false,
             })
             .expect("recover autonomous placed member");
         MobMachineMutator::apply(
@@ -10181,6 +10203,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("bind a host");
@@ -11532,6 +11555,7 @@ mod tests {
                     scope_agent_runtime_id: None,
                     scope_fence_token: None,
                     scope_session_id: None,
+                    has_dependents_for_edit: false,
                 },
             )
             .expect("the release verdict answers in every phase");
@@ -11643,6 +11667,7 @@ mod tests {
                 scope_agent_runtime_id: None,
                 scope_fence_token: None,
                 scope_session_id: None,
+                has_dependents_for_edit: false,
             },
         )
         .expect("the release verdict answers")
@@ -12062,6 +12087,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("the host's binding is recovered");
@@ -12092,6 +12118,7 @@ mod tests {
                 external_addressable: true,
                 provision_operation_id: format!("{name}-operation"),
                 operation_owner_session_id: owner_session,
+                member_work_orders: false,
             })
             .expect("the committed placed member is recovered");
         assert!(
@@ -12116,6 +12143,7 @@ mod tests {
                 scope_agent_runtime_id: None,
                 scope_fence_token: None,
                 scope_session_id: None,
+                has_dependents_for_edit: false,
             },
         )
         .expect("the release verdict answers")
@@ -13588,6 +13616,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_the_live_registration_named_by_a_build_edit_fences_delivery() {
+        let mut authority = MobMachineAuthority::new();
+        let member = seat_live_member_with_endpoint(&mut authority, "build-delivery", 39);
+        let before = authority.state().clone();
+        for build_release_owed in [false, true] {
+            for registered in [false, true] {
+                let verdict = MobMachineMutator::apply(
+                    &mut authority,
+                    MobMachineInput::ClassifyMemberBuildDelivery {
+                        agent_identity: member.identity.clone(),
+                        build_release_owed,
+                        registered,
+                    },
+                )
+                .expect("build delivery answers every registration observation");
+                assert!(matches!(
+                    verdict.effects(),
+                    [MobMachineEffect::MemberBuildDeliveryClassified {
+                        agent_identity,
+                        release_pending,
+                    }] if agent_identity == &member.identity
+                        && *release_pending == (build_release_owed && registered)
+                ));
+                assert_eq!(authority.state(), &before);
+            }
+        }
+    }
+
     /// A scoped release names the incarnation it means: a scope that is the
     /// member's current incarnation on its current session gets the member's
     /// release verdict, and any other (a retired incarnation's, a stale
@@ -13596,44 +13653,50 @@ mod tests {
     fn a_scoped_release_of_another_incarnation_is_stale() {
         let mut authority = MobMachineAuthority::new();
         let member = seat_live_member_with_endpoint(&mut authority, "scoped-release", 38);
-        let verdict =
-            |authority: &mut MobMachineAuthority,
-             scope: Option<(AgentRuntimeId, FenceToken, SessionId)>| {
-                let (runtime_id, fence_token, session_id) = match scope {
-                    Some((runtime_id, fence_token, session_id)) => {
-                        (Some(runtime_id), Some(fence_token), Some(session_id))
-                    }
-                    None => (None, None, None),
-                };
-                MobMachineMutator::apply(
-                    authority,
-                    MobMachineInput::ClassifyMemberRelease {
-                        agent_identity: member.identity.clone(),
-                        scope_agent_runtime_id: runtime_id,
-                        scope_fence_token: fence_token,
-                        scope_session_id: session_id,
-                    },
-                )
-                .expect("the release verdict answers every scope")
-                .effects()
-                .iter()
-                .find_map(|effect| match effect {
-                    MobMachineEffect::MemberReleaseClassified { verdict, .. } => Some(*verdict),
-                    _ => None,
-                })
-                .expect("the verdict is emitted")
+        let verdict = |authority: &mut MobMachineAuthority,
+                       scope: Option<(AgentRuntimeId, FenceToken, SessionId)>,
+                       has_dependents_for_edit| {
+            let (runtime_id, fence_token, session_id) = match scope {
+                Some((runtime_id, fence_token, session_id)) => {
+                    (Some(runtime_id), Some(fence_token), Some(session_id))
+                }
+                None => (None, None, None),
             };
-        let unscoped = verdict(&mut authority, None);
+            MobMachineMutator::apply(
+                authority,
+                MobMachineInput::ClassifyMemberRelease {
+                    agent_identity: member.identity.clone(),
+                    scope_agent_runtime_id: runtime_id,
+                    scope_fence_token: fence_token,
+                    scope_session_id: session_id,
+                    has_dependents_for_edit,
+                },
+            )
+            .expect("the release verdict answers every scope")
+            .effects()
+            .iter()
+            .find_map(|effect| match effect {
+                MobMachineEffect::MemberReleaseClassified { verdict, .. } => Some(*verdict),
+                _ => None,
+            })
+            .expect("the verdict is emitted")
+        };
+        let unscoped = verdict(&mut authority, None, false);
         assert_ne!(unscoped, MemberReleaseVerdict::Stale);
+        let current = (
+            member.runtime_id.clone(),
+            member.fence_token,
+            member.session_id.clone(),
+        );
+        let before = authority.state().clone();
         assert_eq!(
-            verdict(
-                &mut authority,
-                Some((
-                    member.runtime_id.clone(),
-                    member.fence_token,
-                    member.session_id.clone()
-                ))
-            ),
+            verdict(&mut authority, Some(current.clone()), true),
+            MemberReleaseVerdict::OperationOwnerInUse,
+            "a live edit cannot end other members' operation owner"
+        );
+        assert_eq!(authority.state(), &before);
+        assert_eq!(
+            verdict(&mut authority, Some(current), false),
             unscoped,
             "the current incarnation's scope gets the member's own verdict"
         );
@@ -13654,10 +13717,13 @@ mod tests {
                 SessionId::from("scoped-release-other-session"),
             ),
         ] {
-            assert_eq!(
-                verdict(&mut authority, Some((runtime_id, fence_token, session_id))),
-                MemberReleaseVerdict::Stale
-            );
+            for dependents in [false, true] {
+                let scope = (runtime_id.clone(), fence_token, session_id.clone());
+                assert_eq!(
+                    verdict(&mut authority, Some(scope), dependents),
+                    MemberReleaseVerdict::Stale
+                );
+            }
         }
     }
 
@@ -13719,6 +13785,7 @@ mod tests {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("the seat opens the spawn ladder");
@@ -14187,6 +14254,7 @@ mod tests {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("the seat opens the spawn ladder");
@@ -14820,6 +14888,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover the placed member's host");
@@ -14844,6 +14913,7 @@ mod tests {
                 external_addressable: true,
                 provision_operation_id: "exempt-placed-operation".to_string(),
                 operation_owner_session_id: owner_session_id,
+                member_work_orders: false,
             })
             .expect("recover the placed member");
         assert!(
@@ -15368,6 +15438,7 @@ mod tests {
                             "anthropic".to_string()
                         ]),
                         approval_forwarding: false,
+                        member_work_orders: false,
                         live_endpoint: None,
                     })
                     .expect("recover the placed member's host");
@@ -15392,6 +15463,7 @@ mod tests {
                         external_addressable: true,
                         provision_operation_id: format!("{name}-operation"),
                         operation_owner_session_id: owner_session_id,
+                        member_work_orders: false,
                     })
                     .expect("recover the placed member");
             }
@@ -16014,6 +16086,7 @@ mod tests {
                 effective_model_override_present: false,
                 entry_custody: true,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .expect("the seat opens its ladder with entry custody");
@@ -17928,6 +18001,7 @@ mod tests {
                 effective_model_override_present: false,
                 entry_custody,
                 created_custody,
+                member_work_orders_required: false,
             },
         )
         .map(|_| ())
@@ -18143,6 +18217,7 @@ mod tests {
                 mcp: true,
                 resolvable_providers: std::collections::BTreeSet::from(["anthropic".to_string()]),
                 approval_forwarding: false,
+                member_work_orders: false,
                 live_endpoint: None,
             })
             .expect("recover the placed members' host");
@@ -18175,6 +18250,7 @@ mod tests {
             external_addressable: true,
             provision_operation_id: format!("{name}-operation"),
             operation_owner_session_id: owner_session_id.clone(),
+            member_work_orders: false,
         };
         // The roster rows of names with no entry replay into seats.
         authority
@@ -18850,6 +18926,7 @@ mod tests {
                 effective_model_override_present,
                 entry_custody: false,
                 created_custody: true,
+                member_work_orders_required: false,
             },
             other => panic!("the placed spawn opens with BeginSpawnExec, got {other:?}"),
         };
@@ -19447,6 +19524,7 @@ mod tests {
                 effective_model_override_present: false,
                 entry_custody,
                 created_custody,
+                member_work_orders_required: false,
             },
         )
         .is_ok()
@@ -22967,6 +23045,7 @@ mod tests {
                 scope_agent_runtime_id: None,
                 scope_fence_token: None,
                 scope_session_id: None,
+                has_dependents_for_edit: false,
             },
         )
         .expect("the release verdict answers")
@@ -24226,6 +24305,7 @@ mod tests {
                 effective_model_override_present: false,
                 entry_custody: false,
                 created_custody: false,
+                member_work_orders_required: false,
             },
         )
         .err()

@@ -33,9 +33,10 @@ scripts/release-rust-crates.sh lists.
       One step of NAME's census: PHASE is package (the packaging and
       unpacking the census starts with, and no command of the check), then
       one command each: naive-build, test, list-standalone, list-workspace.
-      The five, run in that order with the same DIR, do the work of the
-      census of NAME in its order: the same packaging, then the same four
-      commands. Each writes its part to DIR/parts; the last reads
+      The isolated job inserts test-build before test to record the
+      declared-feature build separately. It runs no tests and contributes
+      no verdict to census.json. Run the five required steps in order
+      with the same DIR. Each writes its part to DIR/parts. The last reads
       the parts and writes the census.json the unphased census of NAME
       writes, so that file exists only when every part does. The packaging
       fails as it fails in the unphased census (2 when `cargo package`
@@ -115,6 +116,32 @@ scripts/release-rust-crates.sh lists.
       stage (package, unpack, cargo metadata) and builds nothing: it only
       verifies that the declared versions resolve, and to which lock; like
       every stage it publishes nothing and writes its files only under --out.
+
+  published_crates_standalone.py floor-needs --product NAME [--root DIR]
+      [--covers-report FLOOR_JSON]
+
+      The in-repo crates outside the product that the product's own crates
+      depend on, one name a line, sorted: the crates its floor check
+      resolves from crates.io, known before any of them is published.
+      Cargo's dependency tree of the checkout names them (`cargo tree
+      --locked --all-features --target all --edges normal,build,dev` of the
+      product's publishing crates, or of all its crates when it publishes
+      none): a floor check resolves the unpacked crates as workspace
+      members, so for every target, with their optional and their
+      development dependencies, and it takes a dependency's own optional
+      dependency only where a feature turns it on. One kind of crate the
+      resolution takes is not in the tree: a dependency's optional
+      dependency that only a weak dependency feature (`dep?/feature`)
+      refers to. The lock holds it; the tree shows what the features turn
+      on. --root reads another checkout than this script's (a release
+      workflow runs its own copy of the script on the release commit).
+      With --covers-report it prints a verdict instead of the list and
+      exits 1 when the resolution that floor.json records
+      (`registry_dependencies`) lists a crate the tree does not name. A
+      crate only the tree names fails nothing: the record is the
+      resolution of the default features, which leaves out a product
+      crate's own optional dependency that no default feature enables,
+      and the lock holds that crate.
 
   published_crates_standalone.py package-size --product NAME --package-dir DIR
 
@@ -1374,12 +1401,16 @@ CENSUS_PACKAGING = "package"
 # The steps of a phased census, in the order the unphased census does the
 # same work.
 CENSUS_STEPS = (CENSUS_PACKAGING, *CENSUS_PHASES)
+# Keep the original five-step CLI and the unphased commands unchanged.
+# Only the isolated workflow requests the extra build receipt.
+ISOLATED_STEPS = (CENSUS_PACKAGING, "naive-build", "test-build", "test", "list-standalone", "list-workspace")
 # What each step's part holds beside `crate` and `phase`: for the packaging
 # the crate's unpacked directory in OUT/ws, which the commands build in; for
 # a command its exit code and what the row reads of its output.
 CENSUS_PART_MEMBERS = {
     CENSUS_PACKAGING: {"package": str},
     "naive-build": {"rc": int},
+    "test-build": {"rc": int},
     "test": {"rc": int, "results": list},
     "list-standalone": {"rc": int, "listing": str},
     "list-workspace": {"rc": int, "listing": str},
@@ -1397,9 +1428,13 @@ def census_phase(phase: str, crate: str, features: list[str], workspace_features
         rc, _ = run([cargo(), "test", "-p", crate, "--no-run"], ws, standalone_env, logs / f"{crate}.naive.log",
                     echo=echo)
         return {"rc": rc}
-    if phase == "test":
-        rc, output = run([cargo(), "test", "-p", crate, *feature_args, "--no-fail-fast"], ws, standalone_env,
-                         logs / f"{crate}.test.log", echo=echo)
+    if phase in ("test-build", "test"):
+        command = [cargo(), "test", "-p", crate, *feature_args, "--no-fail-fast"]
+        if phase == "test-build":
+            command.append("--no-run")
+        rc, output = run(command, ws, standalone_env, logs / f"{crate}.{phase}.log", echo=echo)
+        if phase == "test-build":
+            return {"rc": rc}
         results = re.findall(r"test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ignored", output)
         return {"rc": rc, "results": results}
     if phase == "list-standalone":
@@ -1411,7 +1446,7 @@ def census_phase(phase: str, crate: str, features: list[str], workspace_features
         rc, output = run([cargo(), "test", "-p", crate, *workspace_feature_args, "--", "--list", "--format", "terse"],
                          root, workspace_env, logs / f"{crate}.list-workspace.log", echo=echo)
         return {"rc": rc, "listing": output}
-    raise UsageError(f"--phase must be one of {', '.join(CENSUS_PHASES)}, got {phase!r}")
+    raise UsageError(f"--phase must be one of {', '.join(ISOLATED_STEPS[1:])}, got {phase!r}")
 
 
 def census_row(crate: str, features: list[str], stack: str, entry: dict, parts: dict[str, dict],
@@ -1467,6 +1502,26 @@ def read_census_part(out: pathlib.Path, crate: str, phase: str) -> dict:
     return part
 
 
+def discard_standalone_debug(out: pathlib.Path) -> None:
+    """Free only this job's compiled tests and dependencies, keeping packages and evidence."""
+    runner = pathlib.Path(os.environ.get("RUNNER_TEMP", ""))
+    if not runner.is_absolute() or out != runner / "standalone-census":
+        raise UsageError("standalone cleanup requires the runner's temporary census directory")
+    target = out / "target-standalone"
+    debug = target / "debug"
+    if any(path.is_symlink() for path in (out, target, debug)):
+        raise UsageError("refusing a symlink in the standalone build path")
+    try:
+        before = shutil.disk_usage(out).free
+        if debug.exists():
+            shutil.rmtree(debug)
+        after = shutil.disk_usage(out).free
+    except OSError as err:
+        raise UsageError(f"could not reclaim the standalone build: {err}") from err
+    print(f"  standalone cleanup: disk_free_mib_before={before // 2**20} "
+          f"disk_free_mib_after={after // 2**20}", flush=True)
+
+
 def census(root: pathlib.Path, crates: list[str], out: pathlib.Path, stack: str, allow_dirty: bool,
            phase: str | None = None) -> int:
     manifest = load_manifest(root)
@@ -1511,7 +1566,12 @@ def census(root: pathlib.Path, crates: list[str], out: pathlib.Path, stack: str,
         # reads every earlier part before it runs its command, so a phase out
         # of order stops here and not after the command's build.
         (crate,) = crates
-        earlier = {name: read_census_part(out, crate, name) for name in CENSUS_STEPS[: CENSUS_STEPS.index(phase)]}
+        # The checkpoint needs the same inputs as the test. A missing
+        # checkpoint must never prevent the actual test command from running.
+        before = "test" if phase == "test-build" else phase
+        earlier = {name: read_census_part(out, crate, name) for name in CENSUS_STEPS[: CENSUS_STEPS.index(before)]}
+        if phase == "test-build" and census_part_path(out, crate, "test").exists():
+            raise UsageError("test-build must precede test")
         if census_part_path(out, crate, phase).exists():
             raise UsageError(
                 f"the census of {crate} in {out} already has the part of phase `{phase}`: "
@@ -1538,6 +1598,10 @@ def census(root: pathlib.Path, crates: list[str], out: pathlib.Path, stack: str,
             # never ends still shows how far its command came. The command,
             # its log and its part are the ones of a census that prints
             # nothing while it runs.
+            # All prior parts and the unpacked manifest are readable. Only
+            # the workspace build remains, with its own target directory.
+            if phase == "list-workspace" and os.environ.get("STANDALONE_CENSUS_DISCARD_DEBUG") == "1":
+                discard_standalone_debug(out)
             part = census_phase(phase, *shared, echo=True)
             write_census_part(out, crate, phase, part)
             print(f"  {crate:<36}{phase}: exit code {part['rc']}", flush=True)
@@ -1738,6 +1802,162 @@ def repository_env(root: pathlib.Path) -> str:
     return "[env]\n" + "".join(f"{json.dumps(key)} = {toml_value(value)}\n" for key, value in env.items())
 
 
+# A package line of `cargo tree --prefix none`: the name, `v` and the version,
+# then the source of a path or git package and `(*)` for a repeated subtree.
+TREE_PACKAGE = re.compile(r"^([A-Za-z0-9_-]+) v[0-9]")
+
+
+def floor_needs(root: pathlib.Path, product_name: str) -> list[str]:
+    """The in-repo crates outside the product that the product's own crates
+    depend on, sorted: what its floor check resolves from crates.io, read
+    from the checkout alone, so before any of those crates is published.
+
+    Cargo's dependency tree names them, asked the way a floor check
+    resolves: for the crates the scratch workspace holds as members (a
+    product's publishing crates, or all of its crates when it publishes
+    none), with every feature of those and their development dependencies
+    (a lock holds a member's optional and development dependencies), for
+    every target (a lock is not cut to one platform), and a dependency's own
+    optional dependency only where a feature turns it on. The tree may name
+    a crate the resolution does not need (a development dependency declared
+    by path alone is not packaged).
+
+    It names every crate the resolution does, with one exception: an
+    optional dependency of a dependency that only a weak dependency feature
+    (`dep?/feature`) refers to. The lock holds such a crate, so a floor
+    check resolves it, while the tree shows only what the features turn on.
+    A wait that reads this list does not read that crate. It is a
+    dependency of the crate that declares it, so the release publishes it
+    in an earlier level, and a level starts only once the levels before it
+    are in the index (scripts/release_crate_levels.py): the wait leans on
+    that order for it, and a floor check that still finds it missing stops
+    at its resolve stage. The verdict of floor_needs_command names such a
+    crate once a floor check has resolved it."""
+    product = load_product(root, product_name)
+    product_root = (root / product["root"]).resolve()
+    try:
+        members = workspace_members(root)
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as err:
+        raise UsageError(f"cannot list the workspace members of {root}: {err}") from err
+    own = [pkg["name"] for pkg in members if under(pathlib.Path(pkg["manifest_path"]).parent, product_root)]
+    if not own:
+        raise UsageError(f"no workspace member lies under {product['root']}/")
+    order = product.get("publish_order")
+    roots = list(order) if isinstance(order, list) and order else own
+    unknown = [name for name in roots if name not in own]
+    if unknown:
+        raise UsageError(f"{PRODUCTS}: {product_name} publishes crates that are not its own: {', '.join(unknown)}")
+    command = [cargo(), "tree", "--locked", "--all-features", "--target", "all",
+               "--edges", "normal,build,dev", "--prefix", "none"]
+    for name in roots:
+        command += ["-p", name]
+    env = dict(os.environ)
+    env["CARGO_TERM_COLOR"] = "never"
+    rust_toolchain = toolchain(root)
+    if rust_toolchain:
+        env["RUSTUP_TOOLCHAIN"] = rust_toolchain
+    try:
+        proc = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True)
+    except OSError as err:
+        raise UsageError(f"cannot run {command[0]}: {err}") from err
+    if proc.returncode != 0:
+        raise UsageError(f"`{' '.join(command[1:])}` fails: {resolve_problem(proc.stderr)}")
+    named = {match.group(1) for match in map(TREE_PACKAGE.match, proc.stdout.splitlines()) if match}
+    needs = sorted((named & {pkg["name"] for pkg in members}) - set(own))
+    if not needs:
+        raise UsageError(f"the dependency tree of {', '.join(roots)} names no in-repo crate outside {product['root']}/")
+    return needs
+
+
+def floor_needs_command(root: pathlib.Path, product_name: str, report: pathlib.Path | None) -> int:
+    """Print floor_needs' crates, one a line. With `report` (a floor.json)
+    print a verdict instead: 0 when the tree names every crate the
+    resolution it records lists, 1 when that resolution lists a crate the
+    tree does not name, which a wait that reads the tree did not read.
+
+    A crate only the tree names fails nothing and is printed: the record
+    is `cargo metadata` of the scratch workspace with its default features,
+    which leaves out a product crate's own optional dependency that no
+    default feature enables, while the lock holds that crate and the wait
+    is right to read it."""
+    needs = floor_needs(root, product_name)
+    if report is None:
+        print("\n".join(needs))
+        return 0
+    try:
+        listed = sorted({item.split(" ")[0] for item in json.loads(report.read_text())["registry_dependencies"]})
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
+        raise UsageError(f"cannot read the resolution {report} records: {err}") from err
+    unnamed = sorted(set(listed) - set(needs))
+    tree_only = sorted(set(needs) - set(listed))
+    if unnamed:
+        print(f"{product_name}: the floor resolution lists crates the dependency tree does not name")
+        print(f"  only the floor resolution lists: {' '.join(unnamed)}")
+    elif tree_only:
+        print(f"{product_name}: the dependency tree names the {len(listed)} crates the floor resolution lists, "
+              f"and {len(tree_only)} it does not list")
+    else:
+        print(f"{product_name}: the dependency tree names the {len(needs)} crates the floor resolution lists")
+    if tree_only:
+        print(f"  only the dependency tree names: {' '.join(tree_only)}")
+    return 1 if unnamed else 0
+
+
+def floor_cpu_usage(html: str) -> list:
+    """Cargo's host-wide samples, independent of the unit data and optional."""
+    marker = re.search(r"\bconst\s+CPU_USAGE\s*=\s*", html)
+    if marker:
+        try:
+            samples, _ = json.JSONDecoder().raw_decode(html, marker.end())
+            if isinstance(samples, list) and all(
+                isinstance(pair, list) and len(pair) == 2
+                and type(pair[0]) in (int, float) and pair[0] >= 0
+                and type(pair[1]) in (int, float) and 0 <= pair[1] <= 100
+                for pair in samples
+            ):
+                return samples
+        except (ValueError, RecursionError):
+            pass
+    return []
+
+
+def report_floor_timings(target: pathlib.Path, in_repo: set[str]) -> None:
+    """Log each in-repo unit and slow dependency separately, even for repeated crates.
+
+    Cargo's HTML is diagnostic only. A change to its format must not change
+    the build verdict or the floor record used for candidate reuse.
+    """
+    try:
+        html = (target / "cargo-timings" / "cargo-timing.html").read_text(encoding="utf-8")
+        marker = re.search(r"\bconst\s+UNIT_DATA\s*=\s*", html)
+        if not marker:
+            raise ValueError("missing Cargo unit data")
+        units, _ = json.JSONDecoder().raw_decode(html, marker.end())
+        if not isinstance(units, list):
+            raise ValueError("unexpected Cargo unit data")
+        fields = ("name", "version", "target", "start", "duration", "sections")
+        cpu = floor_cpu_usage(html)
+        limits = re.search(r"\(jobs=([0-9]{1,6}) ncpu=([0-9]{1,6})\)", html)
+        for unit in units:
+            if not isinstance(unit, dict):
+                continue
+            if unit["name"] in in_repo or unit["duration"] >= 30:
+                row = {key: unit.get(key) for key in fields}
+                if limits:
+                    row.update(jobs=int(limits[1]), ncpu=int(limits[2]))
+                # Concurrent units share these observations. Never sum them
+                # or interpret the host's CPU load as this rustc's usage.
+                start, duration = row["start"], row["duration"]
+                if cpu and type(start) in (float, int) and type(duration) in (float, int) and duration >= 30:
+                    end = start + duration
+                    values = [pct for t, pct in cpu if start <= t < end]
+                    if values:
+                        row["host_cpu"] = {"samples": len(values), "mean_pct": round(sum(values) / len(values), 2)}
+                print("floor cargo unit (seconds) " + json.dumps(row))
+    except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
+        print("floor cargo timings unavailable")
+
+
 def floor(root: pathlib.Path, product_name: str, out: pathlib.Path, mode: str, allow_dirty: bool,
           resolve_only: bool = False) -> int:
     product = load_product(root, product_name)
@@ -1841,7 +2061,12 @@ def floor(root: pathlib.Path, product_name: str, out: pathlib.Path, mode: str, a
         return finish("resolve", [])
 
     command = [cargo(), "check" if mode == "pr" else "build", "--workspace", *surface_flags(resolved, floor_members)]
+    timed = product_name == "meta" and mode == "release"
+    if timed:
+        command.append("--timings")
     rc, output = run(command, ws, env, logs / "build.log")
+    if timed:
+        report_floor_timings(out / "target", set(in_repo))
     if rc != 0:
         errors = [line for line in output.splitlines() if line.startswith("error")][:10]
         return finish("build", [f"`{' '.join(command[1:])}` against the published dependencies fails", *errors])
@@ -1860,7 +2085,7 @@ def main(argv: list[str]) -> int:
     census_parser.add_argument("--stack", choices=("mirror", "default"), default="mirror")
     census_parser.add_argument("--allow-dirty", action="store_true")
     census_parser.add_argument("--shard", default="1/1", help="K/N: test every Nth crate starting at the Kth")
-    census_parser.add_argument("--phase", choices=CENSUS_STEPS,
+    census_parser.add_argument("--phase", choices=ISOLATED_STEPS,
                                help="run this one step of the one selected crate's census")
     guard_parser = sub.add_parser("guard")
     guard_parser.add_argument("--crate", action="append", default=[])
@@ -1871,6 +2096,13 @@ def main(argv: list[str]) -> int:
     floor_parser.add_argument("--allow-dirty", action="store_true")
     floor_parser.add_argument("--no-build", action="store_true",
                               help="stop after resolution: package, unpack and resolve, build nothing")
+    needs_parser = sub.add_parser("floor-needs")
+    needs_parser.add_argument("--product", required=True)
+    needs_parser.add_argument("--root", type=pathlib.Path, default=ROOT,
+                              help="the checkout whose dependency tree is read (default: this script's)")
+    needs_parser.add_argument("--covers-report", type=pathlib.Path,
+                              help="a floor.json: print a verdict, exit 1 when its resolution lists a crate "
+                                   "the tree does not name")
     size_parser = sub.add_parser("package-size")
     size_parser.add_argument("--product", required=True)
     size_parser.add_argument("--package-dir", required=True, type=pathlib.Path,
@@ -1879,6 +2111,8 @@ def main(argv: list[str]) -> int:
     try:
         if args.command == "floor":
             return floor(ROOT, args.product, args.out, args.mode, args.allow_dirty, resolve_only=args.no_build)
+        if args.command == "floor-needs":
+            return floor_needs_command(args.root.resolve(), args.product, args.covers_report)
         if args.command == "package-size":
             return package_size(ROOT, args.product, args.package_dir)
         crates = release_crates(ROOT)

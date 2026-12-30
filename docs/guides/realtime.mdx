@@ -8,6 +8,10 @@ Live channels in Meerkat provide low-latency audio and text streaming plus model
 
 This guide covers how to open live channels, send input, and observe channel state.
 
+**Examples** · [Talk to a mob member from Python](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/036-realtime-audio-py) or [test WebRTC in a browser](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/037-live-webrtc-web).
+For a live conversation, use a microphone, audio output and an OpenAI API key.
+The browser example also includes offline checks with synthetic media.
+
 ## What this guide is for
 
 Use this guide when you want to:
@@ -54,7 +58,7 @@ Key invariants:
 `ModelCapabilities.realtime: bool` is set per model in the curated catalog (`meerkat-models`; the `ModelCapabilities` type lives in `meerkat_core::model_profile`). Capability is catalog data, not prefix inference:
 
 - **OpenAI Realtime**: `gpt-realtime-2` — the model for the ordinary shipped Realtime adapter, with still-image input advertised as `capabilities.image_in == true`.
-- **Public GPT Live**: `gpt-live-1.1` (the default in Meerkat 0.9.20) and `gpt-live-1` (the default in Meerkat 0.9.19) also advertise `realtime == true`, but require the host-composed `openai-live` / execution-identity / WebRTC path described in [GPT Live](#gpt-live-public-openai-live-api), not the Realtime WebSocket factory.
+- **Public GPT Live** models `gpt-live-1.2` (opt-in), `gpt-live-1.1` (default) and `gpt-live-1` also advertise `realtime == true`. They require the host-composed `openai-live` WebRTC path described in [GPT Live](#gpt-live-public-openai-live-api).
 - **Private experimental GPT Live**: `gpt-live-1-codex` is a separate experimental catalog row on the deprecated `experimental-gpt-live` path, not an ordinary Realtime model.
 - **Gemini**: reserved for future `*-live*` endpoints — no production models today.
 - **Anthropic**: no realtime-capable models today.
@@ -644,48 +648,81 @@ methods do not proxy a placed member's host-local session in multi-host v1.
 
 ## GPT Live (public OpenAI Live API)
 
-`gpt-live-1.1` is OpenAI's continuous voice model on the public Live API, and
-the default in Meerkat 0.9.20. Meerkat 0.9.19 defaults to `gpt-live-1`; a Rust host
-on 0.9.20 can still pin that model. The Live API is a
-different protocol from Realtime: audio runs continuously with provider-owned
-speech scheduling, and the voice model does not run tools. Instead the session is
-started with a *client delegation*: when the voice model decides a request
-needs tools, files, or reasoning, Meerkat runs the work through the channel's
-ordinary durable executor and returns the result as commentary that the voice
-model speaks from. The canonical conversation persists through Meerkat's normal
-transcript authority.
+A Rust host can opt in to [`gpt-live-1.2`](https://developers.openai.com/api/docs/models/gpt-live-1.2)
+for continuous voice over WebRTC. Meerkat's public Live path still defaults to
+`gpt-live-1.1`, and hosts can keep a `gpt-live-1` pin. With 1.2, a browser can also share a camera over the same WebRTC connection.
+
+OpenAI's Live API schedules speech continuously. When a request needs tools,
+files, or reasoning, the voice model delegates it to Meerkat. The channel's
+ordinary durable executor performs the work and returns the result as commentary
+for the voice model to speak from. Meerkat persists the canonical conversation
+through its normal transcript authority.
 
 <Warning>
 Known issue, noted 2026-11-14: in Meerkat 0.8.38 through 0.9.14, after a text turn is sent to a GPT Live voice session during a call, if the voice model then delegates without the user having said anything new, the last spoken request that was delegated can be delegated a second time, so its action can run twice. See the [known issue on the 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/v0.9.14) for when it happens and what to do.
 </Warning>
 
-The path is compiled with the `openai-live` feature (`meerkat`, `meerkat-rpc`,
-`meerkat-mob`, `meerkat-mob-mcp`; `meerkat-openai/live`). The host composes
+Build with the `openai-live` feature in `meerkat`, `meerkat-rpc`, `meerkat-mob`
+and `meerkat-mob-mcp` (`meerkat-openai/live` in the adapter). The host composes
 `ExperimentalGptLiveOpenAuthority::new_public(PublicGptLiveOpenAuthorityConfig)`
-with an OpenAI API-key binding in the realm, the model, a voice, and optional
-trusted session instructions. The model is `gpt-live-1.1`
-(`meerkat::GPT_LIVE_PUBLIC_MODEL`); the host identity may name any released
-`gpt-live` catalog row instead, so a host keeps the original model by naming
-`gpt-live-1`. No operator, Gate0, or realm admission applies: the catalog row
-and the configured binding are the admission. The `gpt-live` model family
-never selects the Realtime WebSocket factory.
+with an OpenAI API-key binding in the realm, a voice and optional trusted
+session instructions. The catalog row and configured binding determine
+admission. The public path requires no operator or Gate0 approval and never
+uses the Realtime WebSocket factory.
 
-The execution profile id below, `openai.gpt-live-1.client-context.v1`, is the
-same for both models. It names the client-context profile, not the model
-revision: the host identity owns the model, so a consumer's `live/open` does
-not change when the host moves to `gpt-live-1.1`.
+To opt in, set `PublicGptLiveOpenAuthorityConfig.execution_identity.model` to
+`"gpt-live-1.2"` before composing the authority. Hosts using
+`meerkat::GPT_LIVE_PUBLIC_MODEL` stay on `gpt-live-1.1`. Consumers keep the same
+`live/open` request across all three revisions. The profile ID
+`openai.gpt-live-1.client-context.v1` selects client delegation, and the host
+owns the model choice.
 
-Known released public Live voice choices include `alloy`, `ash`, `ballad`,
-`beacon`, `bossa`, `brise`, `calandria`, `cedar`, `cinder`, `compas`, `coral`,
-`delta`, `destello`, `echo`, `flitz`, `gleam`, `halo`, `harema`, `hornero`,
-`juni`, `luciernaga`, `marin`, `meridian`, `nira`, `noeul`, `nuri`, `pearl`,
-`quartz`, `ripple`, `sage`, `shida`, `shimmer`, `sillage`, `stone`, `tempo`,
-`verse`, `vesper`, `willow`. This is not a closed set enforced by Meerkat:
-the broker warns for other nonempty names and forwards them to the provider.
-Acceptance still depends on the service and account; the warning does not
-prove that a custom voice is available. For HTTP 403 "Voice session access
-denied", check both the selected voice and the organization's Live access
-rather than ruling out an entitlement failure.
+**Optional camera sharing on 1.2.** Have the host tell the browser which model
+it selected for this channel. Use the TypeScript SDK's
+`answerGptLiveVideoOffer` on a fresh peer with the microphone and event
+channel already attached. Register the channel's readiness listener before
+creating the offer. The helper negotiates a send-only H.264 video transceiver
+alongside audio. It waits for the application's `waitUntilReady` callback
+to confirm that this session has started. An audio-only offer requires a
+new call to add video.
+
+Enable the share button only when the returned controller is `available`.
+Call `startCamera(navigator.mediaDevices)` from a user action and
+`stopCamera()` to end capture. If permission is denied or the peer declines
+video, voice remains available. Abort the supplied signal on hangup,
+connection loss or channel replacement, even during setup. Stopping capture
+cannot retract images already shared with the provider.
+
+Applications can also provide a dedicated WebRTC video track from an
+authorized device with `controller.startVideo(acquireTrack)`. The application
+callback receives an abort signal and returns a promise for one live video
+track. Use the signal to cancel the subscription at its source. For example,
+a robot application can attach its own incoming camera track to the call.
+A headless application needs a WebRTC endpoint that can send H.264 alongside
+the call audio. The SDK does not open a robot camera or transcode a device
+feed. Keep the device's access policy and credentials with its owner.
+
+Camera media travels to Live over WebRTC. The broker discards sampled
+image fragments from the sideband and continues to send text delegations
+to the durable executor. The `video_in` flag remains false because it
+describes frames uploaded through `live/send_input`. See the
+[WebRTC video guide](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live#share-video).
+
+Set `PublicGptLiveOpenAuthorityConfig.voice` before opening the session. The
+broker recognizes the new [Live voice names](https://developers.openai.com/api/docs/guides/live-conversations#voice-options)
+`aabha`, `bailin`, `lino`, `nader`, `orkun`, `sandeul`, `senda`, `tanyang`,
+`yaz` and `yomna`. Start a new session to change voices.
+
+Existing recognized names include `alloy`, `ash`, `ballad`, `beacon`, `bossa`,
+`brise`, `calandria`, `cedar`, `cinder`, `compas`, `coral`, `delta`, `destello`,
+`echo`, `flitz`, `gleam`, `halo`, `harema`, `hornero`, `juni`, `luciernaga`,
+`marin`, `meridian`, `nira`, `noeul`, `nuri`, `pearl`, `quartz`, `ripple`, `sage`,
+`shida`, `shimmer`, `sillage`, `stone`, `tempo`, `verse`, `vesper` and `willow`.
+
+The broker rejects blank names and forwards unknown nonempty names unchanged
+with a warning. Availability depends on the service and account. For HTTP 403
+"Voice session access denied", check both the selected voice and the
+organization's Live access.
 
 Consumers open the channel through the existing execution-identity seam:
 
@@ -731,6 +768,44 @@ alternation and joins each delegation to the open or most recent user turn,
 frozen to the transcript prefix observed before the delegation offset; the
 resulting delegated transcript is a Meerkat-derived fact. Transcript
 boundaries never prove playback completed.
+
+A channel records one user turn as open at a time, and it stays open across a
+stop of the member's runtime. The end of a turn that arrives while the runtime
+is stopped is refused and is not sent again. When a new user turn then starts
+on a channel that still records an earlier turn as open, the new turn takes
+its place: the earlier turn is abandoned, its end is refused if it still
+arrives, and one warning in the log names the channel. An earlier turn that
+had already handed off a request is not replaced: the new turn's start is
+refused instead.
+
+The voice model can delegate at a pause in the middle of the user's sentence.
+The rest of that sentence then joins the delegated request: it is passed to
+the request's work while that runs, or held for work that has not started.
+Only the same sentence does, and the measure is the provider's transcript: it
+gives each piece of the user's speech a position, in steps of 0.2 s, that in
+recordings marks where the piece ends, and a piece positioned more than 2.2 s
+after the previous one is a new turn, which the voice model answers or
+delegates as a request of its own; nothing of it reaches the earlier
+request's work. The ends of two such pieces are about 2.5 s apart: room for
+an audible pause of up to about 1.6 s before words that take up to about
+0.8 s to say. Two requests spoken less than that apart are therefore joined
+into one, and a longer pause inside one request splits it. A turn joins a
+request whole or not at all: when the voice model has said nothing since the
+rest of the sentence and the user then speaks again after such a gap, both
+parts are one turn, and neither joins the request.
+
+A delegation the voice model creates with nothing spoken since its previous
+one is handed the previous spoken request again, which is right while the
+conversation is still about that request. A turn typed in the text chat ends
+that: the spoken request before it was asked once, so a delegation created
+after the typed turn is refused when the user has spoken nothing since the
+previous delegation, like one on a channel that has heard no request (nothing
+runs for it and the call continues), and a request spoken after the typed
+turn is delegated once, as always. The typed turn retires the earlier request
+only, not the words spoken since it: words the user spoke after the previous
+delegation and before the typed turn are still the request of a delegation
+created after the typed turn, whether the voice model answered them itself or
+they joined the earlier request as the rest of its sentence.
 
 Assistant output may begin on a fresh channel from startup context or later
 canonical updates, without microphone input. Generated runtime authority keeps
@@ -1389,7 +1464,7 @@ least one release.
 
 ## Limitations and known gaps
 
-- **Ordinary/default composition uses OpenAI Realtime.** Its provider integration is OpenAI's Realtime API (`gpt-realtime-2`), not Azure OpenAI (`azure_openai`) or other providers. Public GPT Live (`gpt-live-1.1`, `gpt-live-1`) uses the separate host-composed `openai-live` / execution-identity / WebRTC path above; the private experimental path is deprecated.
+- **Ordinary/default composition uses OpenAI Realtime.** Its provider integration is OpenAI's Realtime API (`gpt-realtime-2`), not Azure OpenAI (`azure_openai`) or other providers. Public GPT Live (`gpt-live-1.2`, `gpt-live-1.1`, `gpt-live-1`) uses the separate host-composed `openai-live` / execution-identity / WebRTC path above; the private experimental path is deprecated.
 - **One live channel per session.** A session has at most one live channel at a time. For per-member live channels in mobs, open channels against individual member sessions.
 - **Deferred sessions are model-gated.** `live/open` may materialize a deferred session whose resolved model is realtime-capable; a deferred non-realtime session is rejected before channel creation. When the open materializes a deferred session, or opens one whose create-time prompt is still staged, the prompt reaches the realtime model as the session's first user row: the run-start hooks admit it once, and a later text turn does not deliver it again. A hook that refuses it keeps it staged for the first text turn; the open goes ahead without it and reports `staged_prompt_refused` in the result's `advisories`.
 - **Live rows wait for a running member turn.** Transcript rows commit in arrival order behind a running turn of the member, so the persisted transcript can lag the conversation by that turn's length (on a WebSocket or WebRTC channel, by each member turn queued behind it while turns run back to back; that channel's voice and events keep flowing meanwhile); rows handed to a channel close are held in memory until they commit and are lost if the process exits first, and a row released mid-close can commit ahead of an earlier held row (see [Transcript rows while the member's turn runs](#transcript-rows-while-the-member%E2%80%99s-turn-runs)).

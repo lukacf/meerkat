@@ -42,6 +42,8 @@ mod error;
 mod exchange_lifecycle;
 #[cfg(test)]
 mod exchange_lifecycle_rows;
+#[cfg(test)]
+mod execution_decision_tests;
 mod execution_machine;
 mod feed;
 mod generated;
@@ -76,6 +78,7 @@ mod read_page;
 // UNSTABLE: exported while it is built; see the note at the head of
 // register.rs.
 // Every public item of the three is exported at the crate root below.
+mod decision_terms;
 mod register;
 mod register_lifecycle;
 #[cfg(test)]
@@ -100,6 +103,7 @@ mod wait;
 mod wait_host;
 mod wait_machine;
 mod wait_status;
+mod write_unit;
 
 pub use attention_ledger_opt_in::{
     AttentionContinuityWitnessPlace, AttentionLedgerHost, AttentionLedgerOptIn,
@@ -171,11 +175,16 @@ pub use guidance::{
 };
 pub use machine::{
     ChildJoinDisposition, WorkAttentionMachine, WorkGraphMachine, WorkGraphPublicErrorClass,
+    WorkItemEnd,
 };
 #[cfg(test)]
 mod admission_tests;
 #[cfg(test)]
 mod blocked_close_rows;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod cut_caller_rows;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod event_read_rows;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod feed_actor_tests;
 #[cfg(test)]
@@ -185,8 +194,11 @@ mod order_store_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod session_order_rows;
 #[cfg(all(test, not(target_arch = "wasm32")))]
+mod store_neighbourhood_rows;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod store_worker_rows;
 
+pub use decision_terms::*;
 pub use order::*;
 pub use order_hold::{WorkOrderCommitHold, WorkOrderHeldStepOutcome};
 pub use order_read::WorkOrderCarriedHalf;
@@ -203,10 +215,23 @@ pub use order_store::{
     WorkOrderStepOutcome,
 };
 pub use register::*;
-pub use register_service::{WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterService};
+#[cfg(not(target_arch = "wasm32"))]
+pub use register_service::revision_bindings::*;
+pub use register_service::{
+    WorkExecutionCitation, WorkExecutionDecision, WorkExecutionReview, WorkInstructionCitation,
+    WorkInstructionCitationError, WorkInstructionContextRequest, WorkInstructionOrigin,
+    WorkInstructionOriginRequest, WorkInstructionReader, WorkInstructionSource,
+    WorkInstructionSpeaker, WorkInstructionValidity, WorkRegisterHostAnswer, WorkRegisterHostFacts,
+    WorkRegisterService,
+};
+pub use register_service::{
+    WorkInstructionHistory, WorkMemberInstructionPublisher, WorkMemberInstructionRequest,
+};
+pub use register_service::{WorkRegisterAuditEntry, WorkRegisterAuditPage};
 pub use register_store::{
-    MemoryWorkRegisterStore, WorkRegisterCommitHold, WorkRegisterHeldStepOutcome,
-    WorkRegisterHeldWork, WorkRegisterStepCommit, WorkRegisterStepOutcome, WorkRegisterStore,
+    MemoryWorkRegisterStore, WorkProposalCommitment, WorkRegisterCommitHold,
+    WorkRegisterHeldStepOutcome, WorkRegisterHeldWork, WorkRegisterStepCommit,
+    WorkRegisterStepOutcome, WorkRegisterStore,
 };
 
 pub use feed::{WorkGraphEventRecord, WorkGraphFeedFilter, WorkGraphFeedPage};
@@ -215,17 +240,28 @@ pub use rest_contract::{
     WorkGraphRestRoute, workgraph_rest_path_catalog, workgraph_rest_request_response_schema,
     workgraph_rest_response_schema,
 };
+pub use service::disposition::{
+    WorkDispositionAction, WorkDispositionPin, WorkDispositionReceipt, WorkDispositionRequest,
+    WorkDispositionResult,
+};
+pub use service::operational::{
+    WorkClaimState, WorkOperationalPage, WorkOperationalRow, WorkOperationalState,
+    WorkRunObservation, WorkRuntimeObservation, WorkRuntimeReader, WorkWaitReason,
+};
 pub use service::{
     AttentionTargetRealmResolver, AttentionTurnResolvedNotice, WorkExecutionBridge,
-    WorkGraphCommitNotice, WorkGraphCommitObserver, WorkGraphCommitOrigin, WorkGraphService,
+    WorkGraphCommitNotice, WorkGraphCommitObserver, WorkGraphCommitOrigin,
+    WorkGraphDependenciesReady, WorkGraphService,
 };
+#[doc(hidden)]
+pub use store::disposition::WorkDispositionOperation;
 pub use store::{
     AttentionBindingCreator, AttentionItemWriteMark, AttentionLedgerHostStart,
     AttentionLedgerHostStartOutcome, AttentionMarkedWriteError, AttentionTurnsClosed,
     AttentionWitnessPlace, DisabledWorkGraphStore, MemoryWorkGraphStore, WorkGraphAdmissionFence,
     WorkGraphAttributedStore, WorkGraphAudienceHistory, WorkGraphAudienceKeeping,
-    WorkGraphEventFilter, WorkGraphNamespaceRead, WorkGraphStore, WorkGraphStoreKind,
-    WorkItemAdmissionInsert,
+    WorkGraphEventFilter, WorkGraphEventRecordsRead, WorkGraphNamespaceRead, WorkGraphStore,
+    WorkGraphStoreKind, WorkItemAdmissionInsert,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{
@@ -243,7 +279,8 @@ pub use surface::wire_workgraph_tools;
 pub use targets::{
     CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
     UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
-    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
+    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView, WorkWaitNote,
+    WorkWaitNoteUpdate,
 };
 pub use tool_surface::{
     AttentionProjectionCurrency, WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY, WorkGraphToolSurface,
@@ -255,20 +292,22 @@ pub use tools::{
     WorkGraphHostedToolContract, WorkGraphToolCapability, WorkGraphToolContract,
     WorkGraphToolError, WorkGraphToolErrorCode, WorkGraphToolRefusal, WorkGraphToolSource,
     WorkOrderAcceptArgs, WorkOrderCloseArgs, WorkOrderDeclineArgs, WorkOrderGetArgs,
-    WorkOrderListAnswer, WorkOrderOfferArgs, WorkOrderPageResult, WorkOrderPendingArgs,
-    WorkOrderReadResult, WorkOrderRow, WorkOrderRowsResult, WorkOrderSeverArgs,
-    WorkOrderToolContract, WorkOrderToolError, WorkOrderWithdrawArgs, WorkOrderWriteAnswer,
-    answer_unscoped_workgraph_tools_call, handle_unscoped_workgraph_tools_call,
-    handle_work_order_tools_call, offered_unscoped_workgraph_tools_list,
-    offered_workgraph_tools_list, unscoped_workgraph_tools_list, work_order_tool_names,
-    work_order_tools_list, workgraph_hosted_tool_names, workgraph_platform_capability_manifest,
-    workgraph_tool_names, workgraph_tools_list,
+    WorkOrderListAnswer, WorkOrderMemberAcceptor, WorkOrderOfferArgs, WorkOrderPageResult,
+    WorkOrderPendingArgs, WorkOrderReadResult, WorkOrderRow, WorkOrderRowsResult,
+    WorkOrderSeverArgs, WorkOrderToolContract, WorkOrderToolError, WorkOrderWithdrawArgs,
+    WorkOrderWriteAnswer, answer_unscoped_workgraph_tools_call,
+    handle_unscoped_workgraph_tools_call, handle_work_order_tools_call,
+    offered_unscoped_workgraph_tools_list, offered_workgraph_tools_list,
+    unscoped_workgraph_tools_list, work_order_tool_names, work_order_tools_list,
+    workgraph_hosted_tool_names, workgraph_platform_capability_manifest, workgraph_tool_names,
+    workgraph_tools_list,
 };
 // The register's agent tools (tools/register.rs): UNSTABLE, as the register is.
 pub use tools::{
     WorkRegisterAnswerArgs, WorkRegisterBindDeciderArgs, WorkRegisterDelegateArgs,
-    WorkRegisterExceptionArg, WorkRegisterNameArgs, WorkRegisterOpenArgs, WorkRegisterProposeArgs,
-    WorkRegisterReadArgs, WorkRegisterRuleArgs, WorkRegisterSuccessionArgs,
+    WorkRegisterDeleteArgs, WorkRegisterExceptionArg, WorkRegisterNameArgs, WorkRegisterOpenArgs,
+    WorkRegisterProposeArgs, WorkRegisterReadArgs, WorkRegisterRevokeArgs, WorkRegisterRuleArgs,
+    WorkRegisterSourceProposalArgs, WorkRegisterSpendArgs, WorkRegisterSuccessionArgs,
     WorkRegisterTakeOverArgs, WorkRegisterToolContract, WorkRegisterToolError,
     WorkRegisterWriteAnswer, handle_work_register_tools_call, work_register_tool_names,
     work_register_tools_list,
@@ -678,6 +717,101 @@ mod workgraph_workflow_skill_tests {
         assert!(
             text.contains("close it directly with `workgraph_close` and an explicit `status`"),
             "skill must say how a blocked item is closed"
+        );
+    }
+
+    /// The words the skill puts in backticks, in the order it uses them.
+    fn backticked() -> Vec<&'static str> {
+        SKILL_BODY.split('`').skip(1).step_by(2).collect()
+    }
+
+    #[test]
+    fn skill_names_only_workgraph_tools_this_crate_provides() {
+        // The text held against the crate's own name lists: a tool that was
+        // renamed, or a `workgraph_` name no list holds, fails here and not
+        // in a member's turn.
+        let provided: std::collections::BTreeSet<&str> = crate::workgraph_tool_names()
+            .into_iter()
+            .chain(crate::workgraph_hosted_tool_names())
+            .collect();
+        let named: std::collections::BTreeSet<&str> = backticked()
+            .into_iter()
+            .filter(|word| word.starts_with("workgraph_"))
+            .collect();
+        assert!(
+            named.contains("workgraph_claim"),
+            "the skill names WorkGraph tools in backticks: {named:?}"
+        );
+        let unknown: Vec<&str> = named.difference(&provided).copied().collect();
+        assert!(
+            unknown.is_empty(),
+            "the skill names WorkGraph tools this crate does not provide: {unknown:?}"
+        );
+    }
+
+    // The three rules of the Boundaries section that name another family's
+    // tools, each beginning with its condition. A member that holds WorkGraph
+    // tools is given this skill whatever else it holds, and never the task
+    // workflow, so each rule must hold for a member without the tools it
+    // names. This crate cannot see the other families' name lists: the
+    // facade holds the names against them, these rows hold the sentences.
+    const TASK_RULE: &str = "If your tools include the builtin `task_*` tools, use them for \
+         private, local, lightweight scratch tracking.";
+    const SCHEDULE_RULE: &str = "If your tools include the `meerkat_schedule_*` tools, use them \
+         for time-based wakeups and recurrence.";
+    const MEMORY_RULE: &str = "If your tools include `memory_search`, use it for knowledge \
+         retrieval and historical context.";
+
+    #[test]
+    fn skill_names_the_builtin_task_tools_only_for_a_session_that_has_them() {
+        let text = skill_text();
+        assert!(
+            text.contains(TASK_RULE),
+            "skill must name the builtin task tools under a condition"
+        );
+        assert!(
+            !text.contains("Use builtin `task_*` tools"),
+            "skill must not tell every reader to use the builtin task tools"
+        );
+        assert!(
+            !text.replace(TASK_RULE, "").contains("task_"),
+            "skill must name the task tools in their conditional rule and nowhere else"
+        );
+    }
+
+    #[test]
+    fn skill_names_the_schedule_tools_only_for_a_session_that_has_them() {
+        let text = skill_text();
+        assert!(
+            text.contains(SCHEDULE_RULE),
+            "skill must name the schedule tools under a condition"
+        );
+        assert!(
+            !text.contains("Use Schedule for"),
+            "skill must not tell every reader to use Schedule"
+        );
+        assert!(
+            !text
+                .replace(SCHEDULE_RULE, "")
+                .contains("meerkat_schedule_"),
+            "skill must name the schedule tools in their conditional rule and nowhere else"
+        );
+    }
+
+    #[test]
+    fn skill_names_the_memory_tool_only_for_a_session_that_has_it() {
+        let text = skill_text();
+        assert!(
+            text.contains(MEMORY_RULE),
+            "skill must name the memory tool under a condition"
+        );
+        assert!(
+            !text.contains("Use memory for"),
+            "skill must not tell every reader to use memory"
+        );
+        assert!(
+            !text.replace(MEMORY_RULE, "").contains("memory_search"),
+            "skill must name the memory tool in its conditional rule and nowhere else"
         );
     }
 }

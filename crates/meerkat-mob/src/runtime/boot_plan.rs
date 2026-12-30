@@ -218,6 +218,19 @@ pub(crate) struct MemberResidencyConfig {
     /// order tools (`MobBuilder::with_member_work_order_tools`). Off unless
     /// the host asked.
     pub(crate) member_work_order_tools: bool,
+    /// The profiles the host's builder names for the work order tools of
+    /// members placed on another host
+    /// (`MobBuilder::with_placed_member_work_order_tools`). Empty unless the
+    /// host declared some. A role's profile gives its placed members the
+    /// tools as well, with its `placed_work_orders` key; with neither, no
+    /// placed member's spec carries them.
+    pub(crate) placed_member_work_order_profiles:
+        std::sync::Arc<std::collections::BTreeSet<crate::ids::ProfileName>>,
+    /// Whether this load of the mob holds a WorkGraph service, scoped to
+    /// the mob (`MobBuilder::with_workgraph_service`). A placed member that
+    /// the host's declaration would give the work order tools is refused
+    /// without one, as a local member's build with the WorkGraph tools is.
+    pub(crate) workgraph_service_present: bool,
     /// The host facts of the responsibility register this load of the mob
     /// holds: the decision grants its host declared and the successions it
     /// recorded. A builder starts with an empty one, so a created or
@@ -228,10 +241,12 @@ pub(crate) struct MemberResidencyConfig {
     /// service asks (`MobBuilder::with_work_register_host_facts`). Without
     /// one the mob installs its own answers.
     pub(crate) work_register_host_facts: Option<crate::WorkRegisterHostFactsSupply>,
-    /// The store of the register whose tools every member tool surface
-    /// this mob builds offers (`MobBuilder::with_member_work_register_tools`).
-    /// `None` unless the host asked: no member is offered a register tool.
-    pub(crate) member_work_register_tools: Option<std::sync::Arc<dyn meerkat::WorkRegisterStore>>,
+    /// The host's register beside this mob's graph. Tool access and model
+    /// disclosure are independent opt-ins over the same register.
+    pub(crate) member_register_store: Option<std::sync::Arc<dyn meerkat::WorkRegisterStore>>,
+    pub(crate) member_work_register_tools: bool,
+    #[cfg(feature = "runtime-adapter")]
+    pub(crate) member_decision_selector: Option<crate::work_register_host::MemberDecisionSelector>,
 }
 
 impl Default for MemberResidencyConfig {
@@ -257,9 +272,14 @@ impl Default for MemberResidencyConfig {
             member_tool_audience: None,
             work_order_host_facts: None,
             member_work_order_tools: false,
+            placed_member_work_order_profiles: std::sync::Arc::default(),
+            workgraph_service_present: false,
             work_register_records: std::sync::Arc::default(),
             work_register_host_facts: None,
-            member_work_register_tools: None,
+            member_register_store: None,
+            member_work_register_tools: false,
+            #[cfg(feature = "runtime-adapter")]
+            member_decision_selector: None,
         }
     }
 }
@@ -294,10 +314,15 @@ impl std::fmt::Debug for MemberResidencyConfig {
             )
             .field(
                 "member_work_register_tools",
-                &self.member_work_register_tools.is_some(),
+                &self.member_work_register_tools,
             );
         #[cfg(feature = "runtime-adapter")]
-        debug.field("build_preparer", &self.build_preparer.is_some());
+        debug
+            .field("build_preparer", &self.build_preparer.is_some())
+            .field(
+                "member_decision_selector",
+                &self.member_decision_selector.is_some(),
+            );
         debug.finish()
     }
 }

@@ -113,6 +113,17 @@ impl UnifiedRuntime {
         &self,
         desired_specs: Vec<SpawnMemberSpec>,
     ) -> Result<UnifiedRuntimeReconcileReport, UnifiedRuntimeReconcileError> {
+        // A candidate launch certifies a composition without acting for it:
+        // a whole-mob reconcile spawns the members its list names and
+        // retires the stored ones it does not, so a candidate refuses it
+        // before the member step. `reconcile_edges` stays a dry run.
+        if !self.speaks_for_composition() {
+            return Err(UnifiedRuntimeReconcileError::Mob(
+                crate::mob_handle_runtime::MobRuntimeError::candidate_launch_refusal(
+                    crate::mob_handle_runtime::CANDIDATE_LAUNCH_RECONCILES_NO_MOB,
+                ),
+            ));
+        }
         if self.identity_runtime_ref().is_some() {
             return Err(UnifiedRuntimeReconcileError::Mob(
                 crate::mob_handle_runtime::MobRuntimeError::InvalidConfig(
@@ -149,10 +160,7 @@ impl UnifiedRuntime {
             decoded_specs.push(spec);
         }
         let desired_specs = decoded_specs;
-        self.default_mob()
-            .mob_runtime
-            .set_baseline_member_specs(desired_specs.clone())
-            .await;
+        let baseline_specs = desired_specs.clone();
         // Spec member ids arrive in the public alias space (identity-first
         // identities like `domain:billing` contain `:`); encode them into
         // comms-safe roster ids at the meta→meerkat-mob boundary (meerkat
@@ -173,6 +181,13 @@ impl UnifiedRuntime {
             .reconcile(desired_specs, ReconcileOptions { retire_stale: true })
             .await
             .map_err(|err| UnifiedRuntimeReconcileError::Mob(err.into()))?;
+        // The baseline is recorded only once the mob took the member step: a
+        // reconcile the mob refuses (one that does not run) leaves the last
+        // admitted baseline as it was.
+        self.default_mob()
+            .mob_runtime
+            .set_baseline_member_specs(baseline_specs)
+            .await;
         let mob = meerkat_reconcile_report_to_wire(&mob_id, meerkat_report);
         // 2. Refresh active members. Roster ids are comms-safe encodings; the
         // agent-event ingest decodes them back to the alias space, so console
@@ -792,7 +807,9 @@ pub(crate) async fn reconcile_edges_over_members(
 /// the counts, with `skipped` counting the edges skipped beside the
 /// failures. An edge skipped because an endpoint is not a member yet failed
 /// nothing: it stays pending until both endpoints are members.
-fn reconcile_incomplete_alert(report: &UnifiedRuntimeReconcileEdgesReport) -> Option<ErrorEvent> {
+pub(crate) fn reconcile_incomplete_alert(
+    report: &UnifiedRuntimeReconcileEdgesReport,
+) -> Option<ErrorEvent> {
     if report.failures.is_empty() {
         return None;
     }
@@ -817,7 +834,7 @@ const LOGGED_RECONCILE_FAILURES: usize = 5;
 /// edge endpoints and error, for the first [`LOGGED_RECONCILE_FAILURES`], then
 /// one line counting the rest. They use the alert line's target, so a filter
 /// that shows the alert shows them too.
-fn log_reconcile_failures(failures: &[EdgeReconcileFailure]) {
+pub(crate) fn log_reconcile_failures(failures: &[EdgeReconcileFailure]) {
     for failure in failures.iter().take(LOGGED_RECONCILE_FAILURES) {
         let (edge_a, edge_b) = failure.edge.endpoints();
         tracing::error!(

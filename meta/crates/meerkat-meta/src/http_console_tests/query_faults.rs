@@ -232,6 +232,7 @@ async fn timeline_faults_preserve_class_across_rest_sse_and_both_rpc_paths()
                     false,
                     None,
                     None,
+                    None,
                     &crate::console_aggregator::ConsoleSendScope::Anonymous,
                     None,
                 )
@@ -475,6 +476,7 @@ async fn member_keyed_timeline_rpc_takes_no_mob_from_its_caller()
                     request,
                     true,
                     false,
+                    None,
                     None,
                     None,
                     &crate::console_aggregator::ConsoleSendScope::Anonymous,

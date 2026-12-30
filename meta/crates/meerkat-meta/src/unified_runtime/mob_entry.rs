@@ -3075,6 +3075,20 @@ mod tests {
         temp: &tempfile::TempDir,
         tag: &str,
     ) -> super::super::UnifiedRuntimeBuilder {
+        builder_of_one_mob_with_comms_as(
+            temp,
+            tag,
+            crate::mob_composition_manifest::CompositionAuthority::Authoritative,
+        )
+    }
+
+    /// [`builder_of_one_mob_with_comms`] for a launch of the composition
+    /// authority `authority`: a candidate launch with `NonAuthoritative`.
+    fn builder_of_one_mob_with_comms_as(
+        temp: &tempfile::TempDir,
+        tag: &str,
+        authority: crate::mob_composition_manifest::CompositionAuthority,
+    ) -> super::super::UnifiedRuntimeBuilder {
         let session_path = temp.path().join("sessions");
         std::fs::create_dir_all(&session_path).expect("session directory");
         let factory = meerkat::AgentFactory::new(&session_path).comms(true);
@@ -3098,7 +3112,8 @@ mod tests {
             allow_ephemeral_sessions: true,
             notify_orchestrator_on_resume: true,
             default_llm_client: Some(Arc::new(meerkat_client::TestClient::default())),
-        });
+        })
+        .with_composition_authority(authority);
         UnifiedRuntime::builder()
             .mob_spec(spec)
             .module_config(crate::MetaConfig {
@@ -3346,6 +3361,166 @@ mod tests {
         );
         shut_down(&host).await;
         shut_down(&second).await;
+    }
+
+    /// A runtime of one mob whose launch is a candidate: it does not speak
+    /// for the composition of its mob storage. With `discovers`, its builder
+    /// is given [`OneScout`].
+    async fn candidate_runtime_of_one_mob(
+        temp: &tempfile::TempDir,
+        discovers: bool,
+    ) -> UnifiedRuntime {
+        let builder = builder_of_one_mob_with_comms_as(
+            temp,
+            "candidate",
+            crate::mob_composition_manifest::CompositionAuthority::NonAuthoritative,
+        );
+        let builder = if discovers {
+            builder.discovery(OneScout)
+        } else {
+            builder
+        };
+        let runtime = Box::pin(builder.build())
+            .await
+            .expect("a candidate launch builds");
+        assert!(!runtime.speaks_for_composition());
+        runtime
+    }
+
+    /// A spawn through a resolved mob whose launch is a candidate is refused
+    /// with the candidate launch's refusal, and nothing of the member
+    /// exists: a candidate launch spawns no member, through this form as
+    /// through the runtime's own. The same spawn through a mob whose launch
+    /// speaks for its composition seats the member
+    /// ([`a_resolved_mob_spawns_into_its_own_roster`]).
+    #[tokio::test]
+    async fn a_spawn_through_a_candidates_resolved_mob_is_refused() {
+        let (temp_host, temp_second) = (
+            tempfile::tempdir().expect("tempdir"),
+            tempfile::tempdir().expect("tempdir"),
+        );
+        let host = runtime_of_one_mob_with_comms(&temp_host, "host").await;
+        let second = candidate_runtime_of_one_mob(&temp_second, false).await;
+        let mob = super::MobEntryRef::second_entry_for_tests(&host, &second);
+
+        let spawned =
+            Box::pin(mob.spawn(meerkat_mob::SpawnMemberSpec::new("worker", "desk"))).await;
+        assert!(
+            matches!(&spawned, Err(refused) if refused.is_candidate_launch_refusal()),
+            "the spawn through the candidate's resolved mob: {:?}",
+            spawned.as_ref().map(|_| "spawned")
+        );
+        assert!(
+            spawned.is_err_and(|refused| refused
+                .to_string()
+                .contains(crate::mob_handle_runtime::CANDIDATE_LAUNCH_SPAWNS_NO_MEMBER)),
+            "the refusal says that a candidate launch spawns no member"
+        );
+        assert!(
+            roster(&second).await.is_empty(),
+            "nothing of the member exists in the candidate's mob"
+        );
+        shut_down(&host).await;
+        shut_down(&second).await;
+    }
+
+    /// A candidate launch with a discovery does not ask it at its start,
+    /// and a rediscover through its resolved mob is refused with the
+    /// candidate launch's refusal before the mob is reset: its roster is
+    /// empty before and after. The same launch that speaks for its
+    /// composition seats what its discovery names
+    /// ([`a_resolved_mob_rediscovers_its_own_members`]).
+    #[tokio::test]
+    async fn a_rediscover_through_a_candidates_resolved_mob_is_refused() {
+        let (temp_host, temp_second) = (
+            tempfile::tempdir().expect("tempdir"),
+            tempfile::tempdir().expect("tempdir"),
+        );
+        let host = runtime_of_one_mob_with_comms(&temp_host, "host").await;
+        let second = candidate_runtime_of_one_mob(&temp_second, true).await;
+        assert!(
+            roster(&second).await.is_empty(),
+            "a candidate launch's start seats nothing its discovery names"
+        );
+        let mob = super::MobEntryRef::second_entry_for_tests(&host, &second);
+
+        let rediscovered = tokio::time::timeout(
+            std::time::Duration::from_mins(1),
+            Box::pin(mob.rediscover()),
+        )
+        .await;
+        assert!(
+            matches!(
+                &rediscovered,
+                Ok(Err(refused)) if refused.is_candidate_launch_refusal()
+                    && refused.to_string().contains(
+                        crate::mob_handle_runtime::CANDIDATE_LAUNCH_REDISCOVERS_NO_MOB
+                    )
+            ),
+            "the rediscover through the candidate's resolved mob: {:?}",
+            rediscovered
+                .as_ref()
+                .map(|answered| answered.as_ref().map(|_| "rediscovered"))
+        );
+        assert!(
+            roster(&second).await.is_empty(),
+            "the candidate's mob is as it was"
+        );
+        shut_down(&host).await;
+        shut_down(&second).await;
+    }
+
+    /// The refusal a candidate launch answers below the RPC surface is told
+    /// from every other error by its predicate: the session failure whose
+    /// structured data carries the kind `candidate_launch`. The mob tools'
+    /// refused create, which has the same carrier and another kind, is not
+    /// one, nor is a session failure of another kind or another runtime
+    /// error that happens to hold the word.
+    #[test]
+    fn a_candidate_launch_refusal_is_told_from_other_errors() {
+        use crate::mob_handle_runtime::MobRuntimeError;
+        use meerkat_core::service::SessionError;
+        use meerkat_mob::MobError;
+
+        let refusal = MobRuntimeError::candidate_launch_refusal("a reason");
+        assert!(refusal.is_candidate_launch_refusal());
+        assert_eq!(refusal.to_string(), "session error: a reason");
+
+        let of_the_same_carrier = |data: serde_json::Value| {
+            MobRuntimeError::Mob(MobError::SessionError(SessionError::FailedWithData {
+                message: "a reason".to_string(),
+                data,
+            }))
+        };
+        for (other, error) in [
+            (
+                "a refused create",
+                of_the_same_carrier(serde_json::json!({ "kind": "mob_create_refused" })),
+            ),
+            (
+                "structured data without a kind",
+                of_the_same_carrier(serde_json::json!({ "reason": "candidate_launch" })),
+            ),
+            (
+                "a kind that is no string",
+                of_the_same_carrier(serde_json::json!({ "kind": ["candidate_launch"] })),
+            ),
+            (
+                "a session failure of another kind",
+                MobRuntimeError::Mob(MobError::SessionError(SessionError::Unsupported(
+                    "candidate_launch".to_string(),
+                ))),
+            ),
+            (
+                "a configuration error that names a candidate launch",
+                MobRuntimeError::InvalidConfig("candidate_launch".to_string()),
+            ),
+        ] {
+            assert!(
+                !error.is_candidate_launch_refusal(),
+                "{other} is no candidate launch refusal: {error}"
+            );
+        }
     }
 
     /// The second mob of the rediscover rows: a discovery that answers

@@ -1939,6 +1939,53 @@ pub trait MobProvisioner: Send + Sync {
     ) -> Result<(), MobError> {
         Ok(())
     }
+    /// What the release of the member's `ToolsNotPublished` hold finds of
+    /// the member's build under that hold, in one step with what that
+    /// release does where nothing is left to it
+    /// ([`super::member_grant_gate::HeldBuildGateAtRelease`]). A held build
+    /// leaves the tool names of its own grant gate to the release
+    /// ([`super::member_grant_gate::HeldBuildGate`]), which judges them.
+    ///
+    /// A build reads the hold staged for its registration and keeps what it
+    /// found in one step, and this is the release's side of that step. A
+    /// build that found the hold staged and left names has them read here
+    /// by every release after it. Where no build left anything (a member
+    /// built under no such hold, one whose own gate names no tool, one
+    /// whose runtime this process does not host), the hold staged for the
+    /// member's next registration is cancelled before this answers
+    /// `NothingLeft`, so a build that reads after it finds no hold and
+    /// judges its own gate itself: no build finds the hold staged and then
+    /// registers under none. The one case it cancels nothing in is
+    /// `waking`, with the hold staged and no build of the session having
+    /// read it yet: the wake's build is about to, so this answers
+    /// `BuildNotRead` and the release is refused.
+    ///
+    /// Two stretches lie outside this step. The release that goes on after
+    /// `NothingLeft` removes the staged reason once more where it releases
+    /// the hold (the runtime's `release_run_starts` unstages first), after
+    /// this step and under no lock of it: a hold staged in between, for a
+    /// wake that had none staged when this answered, is cancelled there,
+    /// and that wake's build then judges its own gate. And what an earlier
+    /// build of the session kept answers until the next build of it reads:
+    /// names it left refuse a release that comes during the next wake, and
+    /// where it left none such a release cancels the hold staged for that
+    /// wake before its build has read it, which matters only if the
+    /// member's gate gained a tool name between the two builds.
+    ///
+    /// The default holds nothing and cancels nothing: `NothingLeft`.
+    #[cfg(feature = "runtime-adapter")]
+    fn held_build_gate_at_release(
+        &self,
+        _member_ref: &MemberRef,
+        _waking: bool,
+    ) -> super::member_grant_gate::HeldBuildGateAtRelease {
+        super::member_grant_gate::HeldBuildGateAtRelease::NothingLeft
+    }
+    /// Forget what [`Self::held_build_gate_at_release`] reads for the
+    /// member: its release judged it and released the hold, or the build
+    /// that left it was rolled back. The default forgets nothing.
+    #[cfg(feature = "runtime-adapter")]
+    fn forget_held_build_gate(&self, _member_ref: &MemberRef) {}
     async fn hard_cancel_member(
         &self,
         member_ref: &MemberRef,
@@ -2626,6 +2673,20 @@ pub struct SessionBackend {
     // provisions, shared by its clones: each member build carries a receiver
     // for its session (see `provision_member_until_created`).
     member_session_authorities: Arc<super::member_session_authority::MemberSessionAuthorities>,
+    // What each member build this backend made under its host's
+    // `ToolsNotPublished` hold found where it read that hold staged, by the
+    // build's session and shared by the backend's clones (see
+    // `HeldBuildRead`): the tool names it left to the release of the hold,
+    // or that it left none. A build reads the hold and writes this under
+    // this lock, and the release reads it and cancels a staged hold under
+    // it too (`held_build_gate_at_release`). Process-local, as the hold is:
+    // a restart builds the member again.
+    #[cfg(feature = "runtime-adapter")]
+    held_build_gates: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<SessionId, super::member_grant_gate::HeldBuildRead>,
+        >,
+    >,
     // The shared work guard of the mob actor this backend provisions for
     // (see `work_guard`), shared by its clones: every owner task this
     // backend detaches on that actor's side holds a guard from it. A backend
@@ -3227,9 +3288,11 @@ async fn run_pre_boundary_step_test_gate(session_id: &SessionId) {
     }
 }
 
-/// Test hook: the next durability reload the turn-finalization boundary of a
-/// session's disposal asks for answers the runtime's repair-blocked refusal,
-/// once.
+/// Test hooks for the durability reload the turn-finalization boundary of a
+/// session's disposal asks for: the next one answers the runtime's
+/// repair-blocked refusal, once; or its answer is replaced, once, by the
+/// runtime's refusal to keep the session's operation, for the reason the
+/// row names.
 #[cfg(test)]
 pub(crate) mod disposal_reload_test_hooks {
     use meerkat_core::types::SessionId;
@@ -3250,6 +3313,16 @@ pub(crate) mod disposal_reload_test_hooks {
             .push(session.clone());
     }
 
+    /// Whether the refusal [`refuse_next_boundary_reload`] armed for
+    /// `session` is still waiting: the session's disposal has asked for no
+    /// reload at its turn-finalization boundary since.
+    pub(crate) fn boundary_reload_refusal_is_armed(session: &SessionId) -> bool {
+        REFUSED_BOUNDARY_RELOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(session)
+    }
+
     pub(super) fn take_boundary_reload_refusal(session: &SessionId) -> bool {
         let mut armed = REFUSED_BOUNDARY_RELOADS
             .lock()
@@ -3261,6 +3334,56 @@ pub(crate) mod disposal_reload_test_hooks {
             }
             None => false,
         }
+    }
+
+    pub(super) struct BoundaryReply {
+        pub(super) operation_id: meerkat_core::ops_lifecycle::OperationId,
+        pub(super) refusal: meerkat_runtime::ReloadOperationRefusal,
+    }
+
+    static ANSWERED_BOUNDARY_RELOADS: Mutex<Vec<(SessionId, BoundaryReply)>> =
+        Mutex::new(Vec::new());
+
+    /// The next reload the disposal of `session` asks for at its
+    /// turn-finalization boundary is answered, once, as the runtime's
+    /// refusal to keep `operation_id` for `refusal`, whatever the
+    /// runtime answered. The boundary's second asking is the runtime's own.
+    pub(crate) fn answer_next_boundary_reload_as(
+        session: &SessionId,
+        operation_id: meerkat_core::ops_lifecycle::OperationId,
+        refusal: meerkat_runtime::ReloadOperationRefusal,
+    ) {
+        ANSWERED_BOUNDARY_RELOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((
+                session.clone(),
+                BoundaryReply {
+                    operation_id,
+                    refusal,
+                },
+            ));
+    }
+
+    /// Whether the answer [`answer_next_boundary_reload_as`] armed for
+    /// `session` is still waiting: the session's disposal has asked for no
+    /// reload at its turn-finalization boundary since.
+    pub(crate) fn boundary_reload_answer_is_armed(session: &SessionId) -> bool {
+        ANSWERED_BOUNDARY_RELOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(candidate, _)| candidate == session)
+    }
+
+    pub(super) fn take_boundary_reload_answer(session: &SessionId) -> Option<BoundaryReply> {
+        let mut armed = ANSWERED_BOUNDARY_RELOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let index = armed
+            .iter()
+            .position(|(candidate, _)| candidate == session)?;
+        Some(armed.remove(index).1)
     }
 }
 
@@ -3382,6 +3505,106 @@ pub(super) enum DegradedUnregisterStep {
     TimedOut,
     /// The discard failed.
     Failed(String),
+}
+
+/// Whether the runtime refused a reload because the operation it was asked
+/// to keep has ended
+/// ([`meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept`] with
+/// [`meerkat_runtime::ReloadOperationRefusal::Ended`]).
+///
+/// A teardown takes that as the word on the member's operation: it has
+/// ended, in the store or in the registration itself, so the teardown has
+/// nothing of it to keep. It asks the same reload once more without the
+/// operation and goes on. The member's binding then follows the successor
+/// as it does after any reload: the successor's registry holds the
+/// operation as the store holds it, ended, which a retirement takes as it
+/// takes an operation that a hard cancel ended first. An end the
+/// registration itself holds is in the store too: a registry keeps an end
+/// only once its write landed, and takes back one the store refused. A
+/// reload that is not part of a teardown is not asked again: the refusal is
+/// its answer.
+///
+/// A different epoch is also handled (`reload_refused_for_another_epoch`).
+/// A mismatch in owner session, kind or source leaves the member bound
+/// and stops teardown. A refusal about another operation does as well.
+#[cfg(feature = "runtime-adapter")]
+fn reload_refused_for_an_ended_operation(error: &meerkat_runtime::RuntimeDriverError) -> bool {
+    matches!(
+        error,
+        meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept {
+            refusal: meerkat_runtime::ReloadOperationRefusal::Ended,
+            ..
+        }
+    )
+}
+
+/// Whether the runtime refused a reload because the stored operations row is
+/// another registration's
+/// ([`meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept`] with
+/// [`meerkat_runtime::ReloadOperationRefusal::AnotherEpoch`]): the row
+/// carries an epoch the registration the reload replaces never had.
+///
+/// On a store that keeps writer generations this is answered only once this
+/// writer holds the realm's fence again, and a re-acquire that lists a batch
+/// of another writer loses the realm instead. The row is therefore this
+/// writer's own, as a restart of the process would find it, and a teardown
+/// takes it as a restart would. It asks the same reload once more without
+/// the operation, which adopts the stored row, and goes on to its normal
+/// end, whose exact unregister retires the adopted row's epoch.
+///
+/// The registration built from that row does not hold the member's
+/// operation. The runtime records that on the registry of the registration
+/// it replaced, which the member's binding names, before the new
+/// registration can be read; the mob reads it there and writes nothing of
+/// its own (`ReloadRequiredSessionBindingCapture::OperationLeftAtReload`):
+/// nothing is rebound, and the member's retirement clears the binding. A
+/// reload that is not part of a teardown is not asked again: the refusal is
+/// its answer.
+#[cfg(feature = "runtime-adapter")]
+fn reload_refused_for_another_epoch(error: &meerkat_runtime::RuntimeDriverError) -> bool {
+    matches!(
+        error,
+        meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept {
+            refusal: meerkat_runtime::ReloadOperationRefusal::AnotherEpoch,
+            ..
+        }
+    )
+}
+
+/// A joining teardown receives the leader's result. It may retry without
+/// the member's operation only if the refusal was for that exact request.
+/// An unbound caller has already asked for a reload without an operation.
+#[cfg(feature = "runtime-adapter")]
+fn teardown_reloads_without_the_operation(
+    error: &meerkat_runtime::RuntimeDriverError,
+    session_id: &SessionId,
+    requested: Option<&super::ops_adapter::ReloadRequiredSessionOpsBindingWitness>,
+) -> bool {
+    matches!(
+        error,
+        meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept {
+            session_id: refused_session,
+            operation_id,
+            ..
+        } if refused_session == session_id
+            && requested.is_some_and(|binding| binding.operation_id() == operation_id)
+    ) && (reload_refused_for_an_ended_operation(error) || reload_refused_for_another_epoch(error))
+}
+
+/// The line a teardown writes when it goes on without an operation the
+/// runtime refused to keep: the refusal names the session and the operation,
+/// so that a host can read why a registration that held the operation
+/// running was replaced without it.
+#[cfg(feature = "runtime-adapter")]
+fn note_teardown_reload_without_operation<T>(
+    refused: &Result<T, meerkat_runtime::RuntimeDriverError>,
+) {
+    if let Err(refusal) = refused {
+        tracing::warn!(
+            %refusal,
+            "a teardown reloads the member's registration without its operation, which the reload cannot keep"
+        );
+    }
 }
 
 /// Why a durability reload
@@ -4466,6 +4689,21 @@ impl MemberSessionDisposalArc {
     /// operation: an intentionally retired recovered binding stays observable
     /// as a terminal-operation receipt until its successor registration is
     /// unregistered, so retry always recaptures it as `Witnessed`.
+    ///
+    /// A member seated under another session's owner context carries none
+    /// either. Its operation stands in that session's registry, not in the
+    /// registry of the runtime this flow reloads, discards or retires
+    /// ([`super::ops_adapter::ReloadRequiredSessionOpsBindingWitness::is_parent_owned`]),
+    /// so there is nothing of the binding to preserve in that runtime and no
+    /// registry for the binding to follow: the flow sends no preservation
+    /// request and makes no rebind, the binding stays with the owner's
+    /// registry, and the member's operation stands there untouched.
+    ///
+    /// A binding whose operation a reload left carries none either
+    /// ([`super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationLeftAtReload`]):
+    /// nothing continues the operation, so the flow sends no preservation
+    /// request and makes no rebind, and the member's retirement clears the
+    /// binding.
     fn recoverable_ops_binding_witness(
         ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
         session_id: &SessionId,
@@ -4479,11 +4717,31 @@ impl MemberSessionDisposalArc {
             .map_err(|error| Self::runtime_archive_error(error.to_string()))?
         {
             super::ops_adapter::ReloadRequiredSessionBindingCapture::Witnessed(witness) => {
-                Ok(Some(witness))
+                Ok((!witness.is_parent_owned(session_id)).then_some(witness))
             }
             super::ops_adapter::ReloadRequiredSessionBindingCapture::NeverBound
-            | super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationFree => Ok(None),
+            | super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationFree
+            | super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationLeftAtReload => {
+                Ok(None)
+            }
         }
+    }
+
+    /// Whether the member's binding holds an operation that a reload left
+    /// ([`super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationLeftAtReload`]).
+    fn ops_binding_left_at_reload(
+        ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
+        session_id: &SessionId,
+    ) -> Result<bool, SessionError> {
+        let Some(ops_adapter) = ops_adapter else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            ops_adapter
+                .capture_reload_required_session_binding_witness(session_id)
+                .map_err(|error| Self::runtime_archive_error(error.to_string()))?,
+            super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationLeftAtReload
+        ))
     }
 
     async fn acquire_quiescent_runtime_turn_finalization_boundary(
@@ -4522,45 +4780,40 @@ impl MemberSessionDisposalArc {
                         self.ops_adapter.as_ref(),
                         session_id,
                     )?;
-                    let remaining = Self::retirement_remaining(
-                        session_id,
+                    let settlement = Self::reload_with_captured_operation_until(
+                        adapter,
+                        &registration,
+                        prior_ops_binding.as_ref(),
                         deadline,
-                        "durability_reload_discard",
-                    )?;
-                    let disposition = tokio::time::timeout(
-                        remaining,
-                        adapter.recover_or_discard_reload_required_registration_with_operation_if_current(
-                            &registration,
-                            prior_ops_binding
-                                .as_ref()
-                                .map(|witness| witness.retention_request()),
-                        ),
+                        #[cfg(test)]
+                        disposal_reload_test_hooks::take_boundary_reload_answer(session_id),
                     )
                     .await
-                    .map_err(|_| {
-                        Self::runtime_retirement_in_progress(
+                    .map_err(|failure| failure.into_retire_error(session_id))?;
+                    if let meerkat_runtime::ReloadRequiredRegistrationSettlement::Discarded {
+                        successor,
+                    } = settlement
+                    {
+                        // The reload has published its successor. Its answer
+                        // can be that of a reload another caller started,
+                        // with or without the operation, so what the
+                        // member's binding holds is read again here: the
+                        // runtime recorded an operation the successor does
+                        // not hold before the successor could be read. Such
+                        // a binding is not carried, and the boundary has
+                        // nothing to rebind. Any other binding is carried as
+                        // it was witnessed before the reload, and the
+                        // rebind's exact compare still refuses one that
+                        // changed since.
+                        let carried_ops_binding = if Self::ops_binding_left_at_reload(
+                            self.ops_adapter.as_ref(),
                             session_id,
-                            "durability_reload_discard",
-                        )
-                    })?
-                    .map_err(|error| {
-                        DurabilityReloadFailure::Refused(error).into_retire_error(session_id)
-                    })?;
-                    if matches!(
-                        disposition,
-                        meerkat_runtime::ReloadRequiredRegistrationDisposition::Discarded
-                    ) {
-                        recovered_cold_successor = Some((
-                            adapter
-                                .current_session_registration_witness(session_id)
-                                .await
-                                .ok_or_else(|| {
-                                    Self::runtime_archive_error(format!(
-                                        "durability-reload cold successor registration for {session_id} published no exact registration witness"
-                                    ))
-                                })?,
-                            prior_ops_binding,
-                        ));
+                        )? {
+                            None
+                        } else {
+                            prior_ops_binding
+                        };
+                        recovered_cold_successor = Some((successor, carried_ops_binding));
                     }
                 }
             }
@@ -4581,6 +4834,7 @@ impl MemberSessionDisposalArc {
             };
             if let Some((expected_successor, prior_ops_binding)) = recovered_cold_successor.as_ref()
             {
+                Self::require_current_reload_successor(adapter, expected_successor).await?;
                 if let Some(prior_ops_binding) = prior_ops_binding {
                     let successor_registry = adapter
                         .ops_lifecycle_registry_if_current_registration(expected_successor)
@@ -4690,6 +4944,27 @@ impl MemberSessionDisposalArc {
         }
     }
 
+    // A cold successor may be gone by the time the reload returns. A
+    // different ownerless registration must never inherit its exemption
+    // from cancellation or become the target of an old disposal.
+    async fn require_current_reload_successor(
+        adapter: &MeerkatMachine,
+        successor: &RuntimeSessionRegistrationWitness,
+    ) -> Result<(), SessionError> {
+        let session_id = successor.session_id();
+        if adapter
+            .current_session_registration_witness(session_id)
+            .await
+            .as_ref()
+            != Some(successor)
+        {
+            return Err(Self::runtime_archive_error(format!(
+                "durability-reload successor registration for {session_id} changed before teardown"
+            )));
+        }
+        Ok(())
+    }
+
     async fn cancel_active_runtime_turn_before_retire(
         &self,
         session_id: &SessionId,
@@ -4743,7 +5018,11 @@ impl MemberSessionDisposalArc {
     /// retirement that follows records its fate instead of losing it with
     /// the in-memory run. A registration that is not degraded, or no longer
     /// current, is left untouched (`NotDegraded`, `NotCurrent`). A refusal
-    /// from the runtime stays typed ([`DurabilityReloadFailure::Refused`]).
+    /// from the runtime stays typed ([`DurabilityReloadFailure::Refused`]),
+    /// except the refusal to keep a bound operation that has ended, or to
+    /// keep one on a stored operations row of another registration: the
+    /// reload is then asked once more without the operation
+    /// (`teardown_reloads_without_the_operation`).
     pub(super) async fn reload_durability_degraded_registration_until(
         adapter: &Arc<MeerkatMachine>,
         ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
@@ -4776,31 +5055,83 @@ impl MemberSessionDisposalArc {
         deadline: Instant,
     ) -> Result<meerkat_runtime::ReloadRequiredRegistrationSettlement, DurabilityReloadFailure>
     {
-        use meerkat_runtime::{
-            ReloadRequiredRegistrationSettlement as Settlement,
-            ReloadRequiredRegistrationUseSettlement as UseSettlement,
-        };
         // A reload-required discard atomically replaces the registration
         // with a cold successor. The exact bound operation identity must
         // ride that replacement as a durable retention request so the
         // later finalization-boundary rebind finds it in the successor
         // registry instead of failing closed on a stripped operation.
         let prior_ops_binding = Self::recoverable_ops_binding_witness(ops_adapter, session_id)?;
+        Self::reload_with_captured_operation_until(
+            adapter,
+            registration,
+            prior_ops_binding.as_ref(),
+            deadline,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    async fn reload_with_captured_operation_until(
+        adapter: &MeerkatMachine,
+        registration: &RuntimeSessionRegistrationWitness,
+        prior_ops_binding: Option<&super::ops_adapter::ReloadRequiredSessionOpsBindingWitness>,
+        deadline: Instant,
+        #[cfg(test)] boundary_reply: Option<disposal_reload_test_hooks::BoundaryReply>,
+    ) -> Result<meerkat_runtime::ReloadRequiredRegistrationSettlement, DurabilityReloadFailure>
+    {
+        use meerkat_runtime::{
+            ReloadRequiredRegistrationSettlement as Settlement,
+            ReloadRequiredRegistrationUseSettlement as UseSettlement,
+        };
+        let session_id = registration.session_id();
         let remaining =
             Self::retirement_remaining(session_id, deadline, "durability_reload_discard")?;
-        let settlement = tokio::time::timeout(
+        let mut reloaded = tokio::time::timeout(
             remaining,
             adapter.reload_required_registration_settlement_if_current(
                 registration,
                 None,
-                prior_ops_binding
-                    .as_ref()
-                    .map(|witness| witness.retention_request()),
+                prior_ops_binding.map(|witness| witness.retention_request()),
             ),
         )
         .await
-        .map_err(|_| Self::runtime_retirement_in_progress(session_id, "durability_reload_discard"))?
-        .map_err(DurabilityReloadFailure::Refused)?;
+        .map_err(|_| {
+            Self::runtime_retirement_in_progress(session_id, "durability_reload_discard")
+        })?;
+        #[cfg(test)]
+        if let Some(reply) = boundary_reply {
+            reloaded = Err(
+                meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept {
+                    session_id: session_id.clone(),
+                    operation_id: reply.operation_id,
+                    refusal: reply.refusal,
+                },
+            );
+        }
+        if reloaded.as_ref().is_err_and(|error| {
+            teardown_reloads_without_the_operation(error, session_id, prior_ops_binding)
+        }) {
+            // The member's operation has ended, or the stored operations
+            // row is another registration's: the teardown keeps nothing of
+            // the operation, and asks the reload again without it.
+            note_teardown_reload_without_operation(&reloaded);
+            let remaining =
+                Self::retirement_remaining(session_id, deadline, "durability_reload_discard")?;
+            reloaded = tokio::time::timeout(
+                remaining,
+                adapter.reload_required_registration_settlement_if_current(
+                    registration,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                Self::runtime_retirement_in_progress(session_id, "durability_reload_discard")
+            })?;
+        }
+        let settlement = reloaded.map_err(DurabilityReloadFailure::Refused)?;
         match settlement {
             UseSettlement::NotCurrent => Ok(Settlement::NotCurrent),
             UseSettlement::NotDegraded => Ok(Settlement::NotDegraded),
@@ -4826,7 +5157,11 @@ impl MemberSessionDisposalArc {
     /// operation as retire's discard does, and the caller unregisters that
     /// successor: the exact registration the discard returns as published,
     /// never the session's registration read after the discard returned,
-    /// which can already be a later owner's.
+    /// which can already be a later owner's. A bound operation that has
+    /// ended is not kept, and none is kept on a stored operations row of
+    /// another registration: when the runtime refuses the discard for either,
+    /// the discard is asked once more without the operation
+    /// (`teardown_reloads_without_the_operation`).
     ///
     /// With `expected_use`, the discard runs only while the registration's
     /// use is still that one: a caller that handed the registration back
@@ -4857,7 +5192,7 @@ impl MemberSessionDisposalArc {
                 ));
             }
         };
-        let discarded = tokio::time::timeout(
+        let mut discarded = tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
             adapter.reload_required_registration_settlement_if_current(
                 registration,
@@ -4868,6 +5203,26 @@ impl MemberSessionDisposalArc {
             ),
         )
         .await;
+        if matches!(
+            &discarded,
+            Ok(Err(error)) if teardown_reloads_without_the_operation(error, session_id, prior_ops_binding.as_ref())
+        ) {
+            // The member's operation has ended, or the stored operations
+            // row is another registration's: the teardown keeps nothing of
+            // the operation, and asks the discard again without it.
+            if let Ok(refused) = &discarded {
+                note_teardown_reload_without_operation(refused);
+            }
+            discarded = tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                adapter.reload_required_registration_settlement_if_current(
+                    registration,
+                    expected_use,
+                    None,
+                ),
+            )
+            .await;
+        }
         match discarded {
             Err(_) => DegradedUnregisterStep::TimedOut,
             Ok(Ok(meerkat_runtime::ReloadRequiredRegistrationUseSettlement::Discarded {
@@ -4919,7 +5274,7 @@ impl MemberSessionDisposalArc {
             {
                 return Ok(());
             }
-            let disposition = Self::reload_durability_degraded_registration_until(
+            let settlement = Self::reload_durability_degraded_registration_settlement_until(
                 adapter,
                 ops_adapter,
                 &registration,
@@ -4928,24 +5283,16 @@ impl MemberSessionDisposalArc {
             )
             .await
             .map_err(|failure| failure.into_retire_error(session_id))?;
-            if matches!(
-                disposition,
-                meerkat_runtime::ReloadRequiredRegistrationDisposition::Discarded
-            ) {
-                let successor = adapter
-                    .current_session_registration_witness(session_id)
-                    .await
-                    .ok_or_else(|| {
-                        Self::runtime_archive_error(format!(
-                            "durability-reload replacement for {session_id} published no exact successor witness"
-                        ))
-                    })?;
+            if let meerkat_runtime::ReloadRequiredRegistrationSettlement::Discarded { successor } =
+                settlement
+            {
                 if adapter
                     .registration_is_current_without_runtime_owner(&successor)
                     .await
                 {
                     return Ok(());
                 }
+                Self::require_current_reload_successor(adapter, &successor).await?;
             }
         }
         let cleanup_spawner = meerkat_runtime::RuntimeCleanupTaskSpawner::acquire()
@@ -6759,6 +7106,8 @@ impl SessionBackend {
             member_surface_gate_routes: Default::default(),
             durable_resume: None,
             member_session_authorities: Arc::default(),
+            #[cfg(feature = "runtime-adapter")]
+            held_build_gates: Arc::default(),
             work_guards: super::work_guard::WorkGuardCounter::new(),
             work_order_host_facts: Arc::default(),
             member_work_order_tools: Arc::default(),
@@ -6804,11 +7153,15 @@ impl SessionBackend {
     /// resume installs them from its preview handle before it restores any
     /// member, and the runtime's start asks again with the launched handle,
     /// which reads the same roster and the same published state.
+    ///
+    /// It answers the installed answers, so that whatever else serves this
+    /// mob's work orders (the responder for placed members' requests) asks
+    /// the same ones and the host is asked for them once.
     pub(super) fn ensure_work_order_host_facts(
         &self,
         facts: impl FnOnce() -> Arc<dyn meerkat::WorkOrderHostFacts>,
-    ) {
-        let _ = self.work_order_host_facts.get_or_init(facts);
+    ) -> Arc<dyn meerkat::WorkOrderHostFacts> {
+        Arc::clone(self.work_order_host_facts.get_or_init(facts))
     }
 
     /// Whether this backend still holds an operation binding for `session_id`.
@@ -6963,6 +7316,13 @@ impl SessionBackend {
                 ));
             }
         };
+        // What a held build of the session left to the release of its hold
+        // goes with the session: nothing releases a disposed session.
+        #[cfg(feature = "runtime-adapter")]
+        self.held_build_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&session_id);
         if !matches!(
             disposal,
             MemberSessionDisposalVerdict::ArchivedWithRecoveredOpsRetired
@@ -7687,6 +8047,7 @@ impl SessionBackend {
                         // The native owner's admission verdict on this input
                         // stays typed.
                         error @ (meerkat_runtime::RuntimeDriverError::InputRefused { .. }
+                        | meerkat_runtime::RuntimeDriverError::BuildReleasePending { .. }
                         | meerkat_runtime::RuntimeDriverError::ControllerReadinessUnavailable {
                             ..
                         }
@@ -9896,7 +10257,7 @@ impl PreparedServiceActorTransaction {
     pub(super) async fn prepare_and_commit_runtime_attachment_and_operation_owned(
         self,
         adapter: Arc<MeerkatMachine>,
-        workgraph_service: Option<meerkat::WorkGraphService>,
+        workgraph_service: Option<MemberTurnWorkGraph>,
         runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
         missing_live_revival: bool,
         prepared_operation: super::ops_adapter::PreparedMemberProvisionOperation,
@@ -11364,7 +11725,7 @@ pub(super) async fn prepare_prepared_runtime_session_state(
     actor_witness: meerkat_session::LiveSessionActorWitness,
     session_service: Arc<dyn MobSessionService>,
     adapter: Arc<MeerkatMachine>,
-    workgraph_service: Option<meerkat::WorkGraphService>,
+    workgraph_service: Option<MemberTurnWorkGraph>,
     runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
     boundary: &mut RuntimeTurnFinalizationBoundaryLease,
     teardowns: &mut PendingAttachmentTeardowns,
@@ -14157,11 +14518,19 @@ impl meerkat_core::lifecycle::CoreExecutorTranscriptNoticeHandle for MobTranscri
     }
 }
 
+/// Local executor wiring. Only the member's own attachment receives its
+/// selector. Host sessions and replacement attachments inherit no selection.
+#[cfg(feature = "runtime-adapter")]
+pub(super) struct MemberTurnWorkGraph {
+    service: meerkat::WorkGraphService,
+    digest: Option<Box<crate::work_register_host::MemberDecisionDigest>>,
+}
+
 #[cfg(feature = "runtime-adapter")]
 pub(super) struct MobSessionRuntimeExecutor {
     session_service: Arc<dyn MobSessionService>,
     runtime_adapter: Arc<MeerkatMachine>,
-    workgraph_service: Option<meerkat::WorkGraphService>,
+    workgraph_service: Option<MemberTurnWorkGraph>,
     bridge_session_id: SessionId,
     state: Arc<RuntimeSessionState>,
     runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
@@ -14174,7 +14543,7 @@ impl MobSessionRuntimeExecutor {
     pub(super) fn new(
         session_service: Arc<dyn MobSessionService>,
         runtime_adapter: Arc<MeerkatMachine>,
-        workgraph_service: Option<meerkat::WorkGraphService>,
+        workgraph_service: Option<MemberTurnWorkGraph>,
         bridge_session_id: SessionId,
         state: Arc<RuntimeSessionState>,
         runtime_sessions: Arc<RwLock<HashMap<SessionId, Arc<RuntimeSessionState>>>>,
@@ -14836,7 +15205,8 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
         let first_dispatch = self.stated_first_dispatch.take_for(&run_id);
         // Re-read membership at dispatch from the executor's own session,
         // not from the queued projection or the writer that triggered it.
-        let member_reader = match self.workgraph_service.as_ref() {
+        let scoped_graph = self.workgraph_service.as_ref().map(|g| &g.service);
+        let member_reader = match scoped_graph {
             Some(service) if service.audience_membership_installed() => Some(
                 service
                     .for_session_caller(&self.bridge_session_id)
@@ -14847,7 +15217,7 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
             ),
             _ => None,
         };
-        let workgraph = member_reader.as_ref().or(self.workgraph_service.as_ref());
+        let workgraph = member_reader.as_ref().or(scoped_graph);
         let attention_checked = meerkat::surface::validate_workgraph_attention_turn_overlay(
             workgraph,
             primitive
@@ -14929,6 +15299,27 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
             llm_identity_application.resolve_success(Some(report.new_identity));
         } else {
             llm_identity_application.resolve_success(None);
+        }
+
+        // Select at receipt, after any queued wait and reconfiguration.
+        // The turn's foreground requests keep the digest across compaction.
+        // No input, session, summary or replacement attachment stores it.
+        if let Some(graph) = &self.workgraph_service
+            && let Some(digest) = &graph.digest
+            && let Some(input) =
+                meerkat::surface::fresh_instruction_input(first_dispatch, &primitive)
+            && let Some(reference) = digest
+                .current(&graph.service, &self.bridge_session_id, input)
+                .await
+        {
+            let contexts = &mut req
+                .runtime
+                .turn_metadata
+                .get_or_insert_with(Default::default)
+                .request_only_context;
+            if !contexts.contains(&reference) {
+                contexts.push(reference);
+            }
         }
 
         let applied = self
@@ -15089,6 +15480,52 @@ impl CoreExecutor for MobSessionRuntimeExecutor {
 
 #[cfg(feature = "runtime-adapter")]
 impl SessionBackend {
+    /// A build's read of its host's `ToolsNotPublished` hold, in one step
+    /// with what it keeps of it for the release of that hold.
+    ///
+    /// A build its host holds for tools it has not published yet comes
+    /// before those tools: the tool names of its own grant gate are left to
+    /// the release of the hold (`HeldBuildGate`), which judges them once the
+    /// host says the tools are published. The hold is read where it stands
+    /// staged for the registration of `session_id`, so every build under it
+    /// is covered: a wake's, a start's restore, an explicit resume's rebuild
+    /// and a spawn's. A build under no such hold judges its own gate itself,
+    /// and forgets what an earlier build of the session kept.
+    ///
+    /// The hold is read and what the build found is kept under one lock,
+    /// the lock the release reads it under
+    /// ([`MobProvisioner::held_build_gate_at_release`]). A release that
+    /// finds nothing kept cancels the staged hold in that same step. So a
+    /// build that found the hold staged has what it left read by every
+    /// release after it, and a build that reads after such a release finds
+    /// no hold: no build finds the hold staged and then registers under
+    /// none with its names judged by nobody.
+    pub(super) fn read_held_build_hold(
+        &self,
+        session_id: &SessionId,
+        build: &mut meerkat_core::service::SessionBuildOptions,
+    ) {
+        let mut gates = self
+            .held_build_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = self.runtime_adapter.as_ref().is_some_and(|adapter| {
+            adapter.registration_run_start_hold_staged(
+                session_id,
+                meerkat_runtime::RunStartHoldReason::ToolsNotPublished,
+            )
+        });
+        if held {
+            let read = match super::member_grant_gate::HeldBuildGate::leave_to_the_release(build) {
+                Some(left) => super::member_grant_gate::HeldBuildRead::Left(left),
+                None => super::member_grant_gate::HeldBuildRead::NothingLeft,
+            };
+            gates.insert(session_id.clone(), read);
+        } else {
+            gates.remove(session_id);
+        }
+    }
+
     /// Provision a member up to (not including) its publication: the
     /// saga of [`MobProvisioner::provision_member`] through actor creation
     /// and final built-surface verification. The returned owner finishes
@@ -15118,6 +15555,31 @@ impl SessionBackend {
         // A held setup's bound, checked after each unbounded step below and
         // before the next effect.
         let held_bound = req.held_bound.take();
+        // The provision owns the seat witness even when the member has
+        // no WorkGraph tools. A build without a complete witness selects
+        // nothing, regardless of any actor on the host's graph.
+        #[cfg(feature = "runtime-adapter")]
+        let digest = backend
+            .member_work_register_tools
+            .get()
+            .and_then(|register| {
+                register.select.as_ref()?;
+                let build = req.create_session.build.as_ref()?;
+                let binding = build.mob_member_binding.as_ref()?;
+                let key = crate::lower_agent_identity_owner_key(
+                    &crate::MobId::from(binding.mob_id.as_str()),
+                    &crate::AgentIdentity::from(binding.member.as_str()),
+                )
+                .ok()?;
+                let seat = meerkat::WorkMemberSeat::new(
+                    build.mob_incarnation?.incarnation(),
+                    req.member_generation?.get(),
+                );
+                Some(Box::new(crate::work_register_host::MemberDecisionDigest {
+                    actor: meerkat::WorkActor::mob_member(key, seat).ok()?,
+                    register: register.clone(),
+                }))
+            });
         // Members build in the mob realm, and the factory refuses WorkGraph
         // tools whose namespace grant names any other realm. The host's
         // default dispatcher is scoped to the host realm, so every member
@@ -15160,7 +15622,10 @@ impl SessionBackend {
                 backend
                     .member_work_order_tools
                     .load(std::sync::atomic::Ordering::Acquire),
-                backend.member_work_register_tools.get(),
+                backend
+                    .member_work_register_tools
+                    .get()
+                    .filter(|r| r.offer_tools),
             ));
         }
         // Every member build carries its external tools inside this runtime's
@@ -15182,6 +15647,18 @@ impl SessionBackend {
                 .member_session_authorities
                 .receiver(session_id, build.external_tools.take());
             build.external_tools = Some(Arc::new(receiver));
+        }
+        // A build its host holds for tools it has not published yet leaves
+        // the tool names of its own grant gate to the release of that hold;
+        // it reads the hold and keeps what it found in one step
+        // (`read_held_build_hold`).
+        if let Some(build) = req.create_session.build.as_mut()
+            && let Some(session_id) = build
+                .resume_session
+                .as_ref()
+                .map(|session| session.id().clone())
+        {
+            backend.read_held_build_hold(&session_id, build);
         }
         let session_origin = req.session_origin;
         let mut requested_materialization = match session_origin {
@@ -15810,6 +16287,7 @@ impl SessionBackend {
         }
         Ok(ProvisionFinish {
             backend: backend.clone(),
+            digest,
             created_bridge_session_id,
             pre_registered: pre_registered_bridge_session_id.is_some(),
             reviving_retired_session,
@@ -15860,6 +16338,7 @@ impl SessionBackend {
 #[cfg(feature = "runtime-adapter")]
 struct ProvisionFinish {
     backend: SessionBackend,
+    digest: Option<Box<crate::work_register_host::MemberDecisionDigest>>,
     created_bridge_session_id: SessionId,
     pre_registered: bool,
     reviving_retired_session: bool,
@@ -15891,6 +16370,7 @@ impl ProvisionFinish {
     async fn finish(self) -> Result<MemberSpawnReceipt, MobError> {
         let ProvisionFinish {
             backend,
+            digest,
             created_bridge_session_id,
             pre_registered,
             reviving_retired_session,
@@ -16097,7 +16577,10 @@ impl ProvisionFinish {
                 let (committed_state, exact_committed_operation, transaction) = transaction
                     .prepare_and_commit_runtime_attachment_and_operation_owned(
                         Arc::clone(adapter),
-                        backend.workgraph_service.clone(),
+                        backend.workgraph_service.clone().map(|service| MemberTurnWorkGraph {
+                            service,
+                            digest,
+                        }),
                         Arc::clone(&backend.runtime_sessions),
                         missing_live_revival,
                         prepared_operation,
@@ -17223,6 +17706,60 @@ impl MobProvisioner for SessionBackend {
         Ok(())
     }
 
+    #[cfg(feature = "runtime-adapter")]
+    fn forget_held_build_gate(&self, member_ref: &MemberRef) {
+        if let Some(session_id) = member_ref.bridge_session_id() {
+            self.held_build_gates
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(session_id);
+        }
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    fn held_build_gate_at_release(
+        &self,
+        member_ref: &MemberRef,
+        waking: bool,
+    ) -> super::member_grant_gate::HeldBuildGateAtRelease {
+        use super::member_grant_gate::{HeldBuildGateAtRelease, HeldBuildRead};
+        const REASON: meerkat_runtime::RunStartHoldReason =
+            meerkat_runtime::RunStartHoldReason::ToolsNotPublished;
+        let Some(session_id) = member_ref.bridge_session_id() else {
+            return HeldBuildGateAtRelease::NothingLeft;
+        };
+        // Held until this returns: a build reads the staged hold and keeps
+        // what it found under the same lock.
+        let gates = self
+            .held_build_gates
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match gates.get(session_id) {
+            Some(HeldBuildRead::Left(left)) => return HeldBuildGateAtRelease::Left(left.clone()),
+            Some(HeldBuildRead::NothingLeft) => {}
+            None => {
+                // No build of the session has read a staged hold. While the
+                // mob is waking the member under one, the wake's build is
+                // about to: the hold is left for it.
+                if waking
+                    && self.runtime_adapter.as_ref().is_some_and(|adapter| {
+                        adapter.registration_run_start_hold_staged(session_id, REASON)
+                    })
+                {
+                    return HeldBuildGateAtRelease::BuildNotRead;
+                }
+            }
+        }
+        // Nothing is left to judge, so the release goes on. What it does
+        // first is done here, under the lock: the hold staged for the
+        // member's next registration is cancelled, and a build that reads
+        // after this finds none.
+        if let Some(adapter) = &self.runtime_adapter {
+            adapter.unstage_registration_run_start_hold(session_id, REASON);
+        }
+        HeldBuildGateAtRelease::NothingLeft
+    }
+
     async fn hard_cancel_member(
         &self,
         member_ref: &MemberRef,
@@ -17707,11 +18244,15 @@ impl MobProvisioner for SessionBackend {
     ) -> Result<(), MobError> {
         let session_id = Self::require_session(member_ref, "start flow step")?;
         if self.runtime_adapter.is_some() {
+            // A step has the same progress guard and terminal boundary as
+            // any other turn dispatched through this session.
+            self.ops_adapter
+                .report_member_progress(member_ref, "turn dispatched")
+                .await?;
             let input = Self::flow_step_input_from_turn_request(&req, run_id, step_id);
             return self
-                .admit_runtime_input(&session_id, input, req.event_tx, None, None)
-                .await
-                .map(drop);
+                .execute_runtime_input(&session_id, input, req.event_tx)
+                .await;
         }
 
         self.start_turn(member_ref, req).await
@@ -17989,10 +18530,23 @@ impl MobProvisioner for SessionBackend {
                             .map(|witness| witness.retention_request()),
                     )
                     .await
-                    .map_err(|error| {
-                        MobError::Internal(format!(
+                    .map_err(|error| match error {
+                        // The reload cannot keep the member's operation, and
+                        // the same request answers the same: told apart by
+                        // type from an internal failure and from a refusal
+                        // a later call can clear.
+                        meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept {
+                            operation_id,
+                            refusal,
+                            ..
+                        } => MobError::MemberReloadOperationNotKept {
+                            session_id: session_id.clone(),
+                            operation_id,
+                            refusal,
+                        },
+                        error => MobError::Internal(format!(
                             "durability-reload disposal failed for {session_id}: {error}"
-                        ))
+                        )),
                     })?;
                 match settlement {
                     meerkat_runtime::ReloadRequiredRegistrationSettlement::Discarded {
@@ -18317,6 +18871,30 @@ type PeerOnlyBindingParts<'a> = (&'a str, &'a str, Option<&'a str>, [u8; 32]);
 
 #[cfg(feature = "runtime-adapter")]
 impl MultiBackendProvisioner {
+    /// The operation source and the display name under which a start binds
+    /// a peer-only member's operation.
+    fn peer_only_operation_identity(
+        peer_id: &str,
+        address: &str,
+    ) -> Result<(OperationSource, String), MobError> {
+        let operation_source = OperationSource::backend_peer(
+            meerkat_core::comms::PeerId::parse(peer_id).map_err(|error| {
+                MobError::Internal(format!(
+                    "peer-only member operation source has invalid peer id '{peer_id}': {error}"
+                ))
+            })?,
+            meerkat_core::comms::PeerAddress::parse(address).map_err(|error| {
+                MobError::Internal(format!(
+                    "peer-only member operation source has invalid address '{address}': {error}"
+                ))
+            })?,
+        );
+        Ok((
+            operation_source,
+            format!("mob_member/backend_peer/{peer_id}@{address}"),
+        ))
+    }
+
     /// Whether a remote command failed because the peer is not bound to this
     /// supervisor right now (it rebinds later).
     fn peer_not_bound(error: &MobError) -> bool {
@@ -18523,11 +19101,12 @@ impl MultiBackendProvisioner {
     /// they are installed: each member's bound WorkGraph service asks them
     /// (see [`crate::MobWorkOrderHostFacts`]). The mob's builder calls this
     /// as soon as a handle of the mob exists, before any member is built.
+    /// It answers the installed answers.
     pub(super) fn ensure_work_order_host_facts(
         &self,
         facts: impl FnOnce() -> Arc<dyn meerkat::WorkOrderHostFacts>,
-    ) {
-        self.session.ensure_work_order_host_facts(facts);
+    ) -> Arc<dyn meerkat::WorkOrderHostFacts> {
+        self.session.ensure_work_order_host_facts(facts)
     }
 
     /// Offer the work order tools on every member tool surface the session
@@ -20242,19 +20821,24 @@ impl MobProvisioner for MultiBackendProvisioner {
                             ));
                         }
                     };
-                self.external_member_ref(
-                    req.create_session,
-                    owner_bridge_session_id,
-                    ops_registry,
-                    ExternalBindingTarget {
-                        peer_name: req.peer_name,
-                        peer_id,
-                        address,
-                        bootstrap_token,
-                        pubkey,
-                        direct_member_incarnation,
-                    },
-                )
+                // Built in a frame of its own, as the session arm is. Awaited
+                // in place, this arm's future was held by value in a frame
+                // that lies beneath every session-bound provision too.
+                meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                    self.external_member_ref(
+                        req.create_session,
+                        owner_bridge_session_id,
+                        ops_registry,
+                        ExternalBindingTarget {
+                            peer_name: req.peer_name,
+                            peer_id,
+                            address,
+                            bootstrap_token,
+                            pubkey,
+                            direct_member_incarnation,
+                        },
+                    )
+                })
                 .await
             }
             RuntimeBinding::HostMaterialized { host } => Err(MobError::Internal(format!(
@@ -21364,6 +21948,22 @@ impl MobProvisioner for MultiBackendProvisioner {
         }
     }
 
+    // A remote member is built on its host, which holds no build of it for
+    // this mob's host: only the session backend answers.
+    #[cfg(feature = "runtime-adapter")]
+    fn forget_held_build_gate(&self, member_ref: &MemberRef) {
+        self.session.forget_held_build_gate(member_ref);
+    }
+
+    #[cfg(feature = "runtime-adapter")]
+    fn held_build_gate_at_release(
+        &self,
+        member_ref: &MemberRef,
+        waking: bool,
+    ) -> super::member_grant_gate::HeldBuildGateAtRelease {
+        self.session.held_build_gate_at_release(member_ref, waking)
+    }
+
     async fn hard_cancel_member(
         &self,
         member_ref: &MemberRef,
@@ -22293,6 +22893,27 @@ impl MobProvisioner for MultiBackendProvisioner {
         }
     }
 
+    async fn start_flow_step(
+        &self,
+        member_ref: &MemberRef,
+        run_id: &RunId,
+        step_id: &crate::StepId,
+        req: StartTurnRequest,
+    ) -> Result<(), MobError> {
+        // Keep flow provenance at session admission. Only a peer without a
+        // local session uses the existing bridge delivery path.
+        match member_ref {
+            MemberRef::BackendPeer {
+                session_id: None, ..
+            } => self.start_turn(member_ref, req).await,
+            _ => {
+                self.session
+                    .start_flow_step(member_ref, run_id, step_id, req)
+                    .await
+            }
+        }
+    }
+
     async fn reconcile_peer_only_trust(
         &self,
         member_ref: &MemberRef,
@@ -22653,19 +23274,8 @@ impl MobProvisioner for MultiBackendProvisioner {
                 session_id: None,
                 ..
             } => {
-                let operation_source = OperationSource::backend_peer(
-                    meerkat_core::comms::PeerId::parse(peer_id).map_err(|error| {
-                        MobError::Internal(format!(
-                            "peer-only member operation source has invalid peer id '{peer_id}': {error}"
-                        ))
-                    })?,
-                    meerkat_core::comms::PeerAddress::parse(address).map_err(|error| {
-                        MobError::Internal(format!(
-                            "peer-only member operation source has invalid address '{address}': {error}"
-                        ))
-                    })?,
-                );
-                let display_name = format!("mob_member/backend_peer/{peer_id}@{address}");
+                let (operation_source, display_name) =
+                    Self::peer_only_operation_identity(peer_id, address)?;
                 self.session.ops_adapter.bind_member_registry(
                     member_ref,
                     owner_bridge_session_id,
@@ -22708,13 +23318,41 @@ impl MobProvisioner for MultiBackendProvisioner {
         ops_registry: Arc<dyn OpsLifecycleRegistry>,
     ) -> Result<(), MobError> {
         match member_ref {
-            // Peer-only members have no local session binding to retain;
-            // they keep the exact peer-only bind path.
+            // A peer-only member has no local session binding to retain. It
+            // keeps the operation binding its spawn reserved: a same-handle
+            // stop and resume ended neither that binding nor its operation,
+            // and a peer has one live binding. A member without one (a
+            // start bound none, or the generated one) is bound and marked
+            // provisioned as a start binds it.
             MemberRef::BackendPeer {
-                session_id: None, ..
+                peer_id,
+                address,
+                session_id: None,
+                ..
             } => {
-                self.bind_member_owner_context(member_ref, owner_bridge_session_id, ops_registry)
-                    .await
+                let (operation_source, display_name) =
+                    Self::peer_only_operation_identity(peer_id, address)?;
+                if let super::ops_adapter::ExplicitResumePeerBindingRestore::Retained {
+                    owner_bridge_session_id,
+                } = self
+                    .session
+                    .ops_adapter
+                    .restore_peer_binding_for_explicit_resume(
+                        member_ref,
+                        owner_bridge_session_id,
+                        ops_registry,
+                        display_name,
+                        operation_source,
+                    )
+                    .await?
+                {
+                    tracing::debug!(
+                        peer_id = %peer_id,
+                        owner_bridge_session_id = %owner_bridge_session_id,
+                        "explicit resume kept the operation binding a peer-only member's spawn reserved"
+                    );
+                }
+                Ok(())
             }
             _ => {
                 self.session

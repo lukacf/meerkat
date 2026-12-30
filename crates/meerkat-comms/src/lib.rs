@@ -76,10 +76,10 @@ pub(crate) mod signed_extras;
 pub use event_injector::CommsEventInjector;
 #[cfg(not(target_arch = "wasm32"))]
 pub use host_acceptor::{
-    HostAcceptorBounds, HostAcceptorConfig, HostAcceptorError, HostAcceptorHandle,
-    HostAcceptorIdentityRegistry, HostAcceptorIdentityReplacementReservation,
-    HostAcceptorRegistrationMaterial, HostPairingConfig, PairingRateLimit, spawn_host_acceptor,
-    validate_advertised_tcp_address,
+    BoundHostAcceptor, HostAcceptorBounds, HostAcceptorConfig, HostAcceptorError,
+    HostAcceptorHandle, HostAcceptorIdentityRegistry, HostAcceptorIdentityReplacementReservation,
+    HostAcceptorRegistrationMaterial, HostPairingConfig, PairingRateLimit, bind_host_acceptor,
+    spawn_host_acceptor, validate_advertised_tcp_address,
 };
 pub use identity::{IdentityError, Keypair, PubKey, Signature};
 pub use inbox::{AdmissionOutcome, DropReason, Inbox, InboxError, InboxSender};
@@ -168,6 +168,21 @@ inventory::submit! {
         scope: meerkat_core::skills::SkillScope::Builtin,
         requires_capabilities: &["comms"],
         body: include_str!("../skills/mob-communication/SKILL.md"),
+        extensions: &[],
+    }
+}
+
+// The mob communication text for a member that holds no WorkGraph tool: the
+// text above without its WorkGraph passages (tests/embedded_skill_registration.rs
+// holds the two files together). The member's build chooses between them.
+inventory::submit! {
+    meerkat_skills::SkillRegistration {
+        id: "mob-communication-core",
+        name: "Mob Communication",
+        description: "How to communicate with peers in a collaborative mob (comms only)",
+        scope: meerkat_core::skills::SkillScope::Builtin,
+        requires_capabilities: &["comms"],
+        body: include_str!("../skills/mob-communication-core/SKILL.md"),
         extensions: &[],
     }
 }

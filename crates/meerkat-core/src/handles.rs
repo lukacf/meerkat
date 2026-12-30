@@ -742,6 +742,28 @@ pub enum StoredPublicationAdoption {
     Keep,
 }
 
+/// Machine-owned verdict on the next request of a session that already runs
+/// on its model fallback target.
+///
+/// Decided by the per-credential AuthMachine's fallback-resume admission
+/// classifier from its own phase and whether it holds a credential. The
+/// agent loop asks before each such request and mirrors the verdict; it
+/// never decides it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FallbackResumeAdmission {
+    /// The lease holds a credential that is usable as it stands or that a
+    /// refresh can settle: the request goes on, and its own credential
+    /// resolution uses or refreshes the credential.
+    Admit,
+    /// The lease requires a new sign-in: the turn ends before any request
+    /// and names the binding to sign in to.
+    HoldNewSignInRequired,
+    /// No usable lease, or a lease that holds no credential: the turn is
+    /// held before any request.
+    HoldNoCredential,
+}
+
 /// Pure provider-runtime observations fed to the AuthMachine's OAuth-login
 /// cached-vs-refresh disposition classifier.
 ///
@@ -1815,6 +1837,17 @@ pub trait ExternalToolSurfaceHandle: Send + Sync {
 
     fn stage_add(&self, surface_id: String, now_ms: u64) -> Result<(), DslTransitionError>;
 
+    /// Hold this registration against an implicit release for a model or
+    /// tool edit. A live attachment cannot be reconstructed by its name,
+    /// so its router keeps the hold from staging through removal. The
+    /// default refuses on a surface with no registration fence.
+    fn try_hold_live_attachment(&self) -> Result<Box<dyn Send + Sync>, DslTransitionError> {
+        Err(DslTransitionError::no_matching(
+            "try_hold_live_attachment",
+            "no registration fence for a live attachment",
+        ))
+    }
+
     /// Stage `surface_id` as a grant-time live attach of a gated MCP server
     /// stages it (`SurfaceStageGatedAdd`): the ordinary add stage, admitted
     /// only for a server the build's scoped tool grant gate gates. It is the
@@ -1835,6 +1868,23 @@ pub trait ExternalToolSurfaceHandle: Send + Sync {
         Err(DslTransitionError::no_matching(
             "stage_gated_add",
             "this surface handle has no tool grant gate",
+        ))
+    }
+
+    /// Stage and apply one removal of the exact active lineage in a
+    /// single authority transaction. A refusal leaves no staged work. The
+    /// returned sequence is also the removal's applied turn, as in a normal
+    /// router boundary. Handles without an atomic operation must refuse.
+    fn retire_installed_surface(
+        &self,
+        surface_id: String,
+        lineage: u64,
+        now_ms: u64,
+    ) -> Result<(u64, ExternalToolSurfaceTransition), DslTransitionError> {
+        let _ = (surface_id, lineage, now_ms);
+        Err(DslTransitionError::no_matching(
+            "retire_installed_surface",
+            "this surface handle cannot retire an installed lineage atomically",
         ))
     }
 
@@ -2909,6 +2959,32 @@ pub trait AuthLeaseHandle: Send + Sync + std::any::Any {
         Err(DslTransitionError::no_matching(
             "AuthLeaseHandle::take_stored_publication",
             "taking a stored publication requires generated AuthMachine authority",
+        ))
+    }
+
+    /// Classify the next request of a session that already runs on its model
+    /// fallback target, for the lease of the target's credential.
+    ///
+    /// Drives the per-credential AuthMachine's read-only
+    /// `ResolveFallbackResumeAdmission` classifier over the live machine and
+    /// mirrors the emitted `FallbackResumeAdmissionResolved` verdict. The
+    /// AuthMachine owns the complete policy: a lease that holds a credential
+    /// and requires no new sign-in is admitted in every phase a refresh can
+    /// settle (valid, expiring, expired, refreshing), so the request's own
+    /// credential resolution uses or refreshes it; a lease that requires a
+    /// new sign-in and a lease without a credential are held.
+    ///
+    /// Production handles must implement this through generated AuthMachine
+    /// authority. The default fails closed so a handwritten handle cannot
+    /// decide which requests a fallback target admits.
+    fn resolve_fallback_resume_admission(
+        &self,
+        lease_key: &LeaseKey,
+    ) -> Result<FallbackResumeAdmission, DslTransitionError> {
+        let _ = lease_key;
+        Err(DslTransitionError::no_matching(
+            "AuthLeaseHandle::resolve_fallback_resume_admission",
+            "classifying a fallback resume requires generated AuthMachine authority",
         ))
     }
 

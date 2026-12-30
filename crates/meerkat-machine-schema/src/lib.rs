@@ -4,7 +4,12 @@ pub mod identity;
 mod machine;
 mod seam;
 mod tlc_model;
+mod typed;
 pub use tlc_model::{MachineTlcModel, MachineTlcProfile, MachineTlcStateLimits, TlcValue};
+pub use typed::{
+    ResolvedNamedTypeBinding, TypedMachineCatalog, TypedMachineSchema, TypedMachineView,
+    TypedRecordBinding, TypedRecordField, TypedRecordMetadata, TypedSchemaError,
+};
 pub mod types;
 
 pub use identity::{
@@ -19,7 +24,8 @@ pub use catalog::{
     ScenarioCoverage, SemanticCoverageEntry, SymbolRef, SymbolRefError,
     canonical_composition_coverage_manifests, canonical_composition_schemas,
     canonical_machine_coverage_manifests, canonical_machine_production_owner_relations,
-    canonical_machine_schemas, meerkat_mob_seam_composition, scheduler_rule_coverage_name,
+    canonical_machine_schemas, canonical_typed_machine_catalog, canonical_typed_machine_schemas,
+    meerkat_mob_seam_composition, scheduler_rule_coverage_name,
 };
 pub use catalog::{
     CoverageValidationError, CoverageValidationMode, validate_composition_anchor_target,

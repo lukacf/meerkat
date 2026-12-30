@@ -550,6 +550,26 @@ impl ToolVisibilityOwner for MachineToolVisibilityOwner {
         Ok(())
     }
 
+    /// The machine's own deferred tool authority catalog, read under the
+    /// authority's lock: the state `ReplaceDeferredToolAuthorityCatalog`
+    /// writes and the guard of `RequestDeferredTools` holds a request
+    /// against. It is not part of the mirrored visibility projection, which
+    /// a session stores.
+    fn deferred_tool_authority_catalog(
+        &self,
+    ) -> Result<
+        Option<std::collections::BTreeMap<ToolName, ToolVisibilityWitness>>,
+        ToolScopeApplyError,
+    > {
+        let authority = self.dsl_authority_for_apply()?;
+        let guard = authority
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(Some(core_witnesses(
+            &guard.state().deferred_visibility_authority_catalog,
+        )))
+    }
+
     fn set_turn_overlay(
         &self,
         allow: Option<std::collections::BTreeSet<ToolName>>,

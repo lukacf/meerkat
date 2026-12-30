@@ -7,23 +7,82 @@
 /* ── Frame ──────────────────────────────────────────────────── */
 .roster__measure { height: 0; flex: none; }
 .roster__filters { flex: none; }
+.roster__group-picker.cc-btn { max-width: min(100%, 260px); }
+.roster__group-picker svg { flex: none; }
 .roster__groups .cc-count { color: var(--_cc-foreground-meta); }
-/* In a narrow pane the group pills scroll sideways instead of overflowing. */
-.roster__groups { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
-.roster__groups::-webkit-scrollbar { display: none; }
+/* Keep all groups visible without a second, hidden horizontal scroll area. */
+.roster__groups { max-width: 100%; }
 .roster__groups .cc-seg__btn { flex: none; }
+@container cc-panel (max-width: 479px) {
+  .roster__groups {
+    flex-wrap: wrap;
+    width: 100%;
+    gap: 1px;
+    background: var(--_cc-border-soft);
+  }
+  .roster__groups .cc-seg__btn {
+    flex: 1 1 27%;
+    border: 0;
+    padding-inline: 7px;
+    background: var(--_cc-surface-card);
+  }
+  .roster__groups .cc-seg__btn:is(:hover, [aria-pressed="true"]) { background: var(--_cc-surface-soft); }
+}
+.roster__refine { display: none; }
+/* Keep a result in view in landscape and short dock splits. Search, the
+   count and the disclosure share a row even when several facets are on. */
+@container cc-pane (max-height: 460px) {
+  .roster__filters.cc-filterbar { gap: 6px; padding-block: 6px; }
+  .roster__refine {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    color: var(--_cc-foreground-meta);
+    font-variant-numeric: tabular-nums;
+  }
+  .roster__refine .is-active { background: var(--_cc-surface-soft); border-color: var(--_cc-member-accent); }
+  .roster__filters:has(.roster__refine) .cc-filterbar__search {
+    flex: 1 1 0;
+    min-width: 0;
+    max-width: 340px;
+    padding-right: 0;
+  }
+  .roster__filters .cc-filterbar__search :is(.cc-search__box, .cc-search__input) { width: 100%; }
+  .roster__filters:not(.is-expanded):has(.roster__refine) > :not(.cc-filterbar__search, .roster__refine, .cc-filterbar__clear) { display: none; }
+  .roster__filters .cc-filterbar__search ~ .cc-filterbar__clear { position: static; flex: none; }
+  .roster__filters.is-expanded:has(.roster__refine) .cc-filterbar__search { flex-basis: calc(100% - 200px); }
+}
+@container cc-pane (max-height: 460px) and (max-width: 490px) {
+  .roster__refine > span, .roster__filters .cc-search__key { display: none; }
+  .roster__filters.is-expanded:has(.roster__refine) .cc-filterbar__search { flex-basis: calc(100% - 106px); }
+}
+@container cc-pane (max-height: 460px) and (max-width: 340px) {
+  .roster__filters:not(.is-expanded):has(.roster__refine) > .cc-filterbar__clear { display: none; }
+}
+@container cc-pane (max-width: 600px) and (max-height: 600px) {
+  .roster .cc-glance-toggle { display: flex; }
+  .roster .cc-glance-toggle[aria-expanded="false"] + .cc-glance { display: none; }
+}
 .roster__layout { flex: 1 1 auto; min-height: 0; }
 .roster__main { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; min-height: 0; }
 .roster__main > .cc-panel-empty { margin: auto 0; }
 
 /* ── Cards (720 px and up) ─────────────────────────────────── */
-.roster__cards {
-  display: flex;
-  flex-direction: column;
-  gap: var(--_cc-sp-7);
-  padding: var(--_cc-sp-6) var(--_cc-panel-pad-x) var(--_cc-sp-8);
+/* The card grid and list share one measured window. Include vertical
+   gaps in each row's own height so the scroll range stays accurate. */
+.roster__cards,
+.roster__list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: 8px;
 }
-.roster__group { display: flex; flex-direction: column; gap: var(--_cc-sp-4); min-width: 0; }
+.roster__cards { padding: var(--_cc-sp-6) var(--_cc-panel-pad-x) var(--_cc-sp-5); }
+.roster__cards .roster__band { padding-bottom: var(--_cc-sp-5); }
+.roster__cards .roster__group-head { padding-block: 8px; margin: 0; }
+.roster__cards .roster__band:has([data-roster-index="0"]) > .roster__group-head { padding-top: 0; }
 .roster__group-head {
   display: flex;
   align-items: baseline;
@@ -37,7 +96,6 @@
 .roster__group-head .cc-count { letter-spacing: 0; text-transform: none; }
 .roster__grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
   gap: var(--_cc-sp-5);
   margin: 0;
   padding: 0;
@@ -45,6 +103,23 @@
 }
 .roster__cell { display: flex; min-width: 0; }
 .roster__cell > .cc-entity { flex: 1 1 auto; }
+/* Give repeated worker names and their numbers the entire title line.
+   The smaller status pill shares the baseline of the secondary label. */
+.roster__card.cc-entity { gap: 9px; }
+.roster__card .cc-entity__head {
+  display: grid;
+  grid-template: "avatar title title" auto "avatar role status" auto / 28px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 8px;
+}
+.roster__card .cc-entity__main { display: contents; }
+.roster__card .cc-entity__mark { grid-area: avatar; }
+.roster__card .cc-entity__hit { grid-area: title; }
+.roster__card .cc-entity__sub { grid-area: role; }
+.roster__card .cc-entity__status { grid-area: status; }
+.roster__parent { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.roster__parent-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.roster__parent .cc-glyph { width: 12px; height: 12px; flex: none; }
 .roster__card .cc-entity__now { min-height: 1.4em; }
 .roster__card .cc-entity__now-text {
   display: -webkit-box;
@@ -56,23 +131,18 @@
 .roster__row.is-retired { opacity: 0.62; }
 .roster__card.is-retired:hover,
 .roster__card.is-retired:focus-within { opacity: 1; }
-.roster__more {
-  align-self: flex-start;
-  padding: 2px 0;
-  border: 0;
-  background: transparent;
-  color: var(--_cc-link-ink, var(--_cc-link));
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-.roster__more:hover { text-decoration: underline; }
-.roster__more:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 2px; border-radius: var(--_cc-radius-xs); }
-
 /* Wired peers on a card: names that open the agent, then "+N". */
-.roster__relations { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
+.roster__relations { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.roster__relations > svg, .roster__relation-more { flex: none; }
+.roster__relation + .roster__relation::before {
+  content: "";
+  flex: none;
+  height: 10px;
+  border-left: 1px solid var(--_cc-border-soft);
+}
 .roster__relations-mark { width: 12px; height: 12px; color: var(--_cc-foreground-meta); }
 .roster__relation { font-size: var(--_cc-panel-fs-meta); }
+.roster__relation.is-parent { flex-shrink: 4; }
 .roster__relation .cc-agent__name { color: var(--_cc-foreground-muted); }
 .roster__relation-more { color: var(--_cc-foreground-meta); font-variant-numeric: tabular-nums; }
 
@@ -81,12 +151,38 @@
 .roster__attention-foot > span { display: inline-flex; align-items: center; gap: 5px; }
 
 /* ── List (under 720 px, or chosen) ────────────────────────── */
-.roster__list { flex: 1 1 auto; min-height: 0; overflow: auto; }
-.roster__list[data-windowed="true"] .roster__row { height: 48px; }
-.roster__id {
-  font-family: var(--_cc-font-mono);
-  font-size: var(--_cc-panel-fs-mono);
-  color: var(--_cc-foreground-meta);
+.roster__row { min-height: 48px; }
+/* Show a copyable tail for long or nested identities without pushing
+   the agent name and status offscreen. Use the space left by the drawer. */
+.roster__list { container: roster-list / inline-size; }
+.roster__row .cc-entity__figures { display: flex; max-width: 32%; min-width: 0; }
+.roster__row .cc-entity__figure { min-width: 0; max-width: 100%; }
+@container roster-list (max-width: 720px) {
+  .roster__row .cc-entity__trend { display: none; }
+  .roster__row:where(:has(.roster__id)) {
+    display: grid;
+    grid-template: "mark main status time" auto ". meta meta meta" auto / 22px minmax(0, 1fr) auto auto;
+    row-gap: 2px;
+  }
+  .roster__row .cc-entity__mark { grid-area: mark; }
+  .roster__row .cc-entity__main { grid-area: main; }
+  .roster__row .cc-entity__status { grid-area: status; }
+  .roster__row .cc-entity__time { grid-area: time; }
+  .roster__row .cc-entity__figures { grid-area: meta; max-width: 100%; }
+}
+
+/* Small lists put recency and status in one column so the headline can
+   use the width occupied by the second badge on larger screens. */
+@container roster-list (max-width: 420px) {
+  .roster__row.cc-entity--row {
+    display: grid;
+    grid-template: "mark name time" auto "mark role status" auto ". meta meta" auto / 22px minmax(0, 1fr) auto;
+    gap: 1px 8px;
+  }
+  .roster__row .cc-entity__main { display: contents; }
+  .roster__row .cc-entity__hit { grid-area: name; }
+  .roster__row .cc-entity__sub { grid-area: role; }
+  .roster__row .cc-entity__status { justify-self: end; }
 }
 
 /* ── Drawer ─────────────────────────────────────────────────── */
@@ -101,20 +197,5 @@
   color: var(--_cc-foreground);
 }
 .roster__now > .cc-mark { margin-top: 4.5px; }
-.roster__peers { gap: 6px; }
-.roster__peer {
-  display: inline-flex; align-items: center;
-  max-width: 100%; min-width: 0;
-  height: 24px; padding: 0 8px 0 3px;
-  border: 1px solid var(--_cc-border-soft); border-radius: var(--_cc-radius-pill);
-  background: transparent; color: var(--_cc-foreground);
-  font: inherit; font-size: 12px;
-  cursor: pointer;
-}
-.roster__peer:hover { border-color: var(--_cc-border-strong); background: var(--_cc-surface-hover); }
-.roster__peer:focus-visible { outline: 2px solid var(--_cc-focus-ring); outline-offset: 2px; }
-.roster__peer.is-static { padding-left: 8px; color: var(--_cc-foreground-muted); cursor: default; }
-.roster__peer.is-static:hover { border-color: var(--_cc-border-soft); background: transparent; }
-.roster__drawer .cc-heat { max-width: 100%; overflow-x: auto; }
 /* Four short rows in the drawer: labels a step smaller than the cells' pitch. */
 .roster__drawer .cc-heat__label { font-size: 9.5px; }

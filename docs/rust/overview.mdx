@@ -48,11 +48,27 @@ adapter types remain owned by `meerkat-live`.
 
 ## Installation
 
+### Choose a published version
+
+The examples follow `main`. During publication, Cargo may not yet find
+all the crates at the version shown. Use one [published release](https://github.com/lukacf/meerkat/releases)
+for the whole Meerkat crate family, its examples and any binaries you run.
+
+If Cargo reports that no candidate matches an exact pin, check the
+release you want on crates.io. For example, run
+`cargo info --registry crates-io meerkat@0.9.35`. Repeat for each Meerkat
+crate you need, keeping the version the same.
+For a new project, use the examples from that release tag. For instance,
+the [0.9.35 Rust examples](https://github.com/lukacf/meerkat/blob/v0.9.35/docs/rust/overview.mdx)
+use `=0.9.35` throughout. For an existing project, keep your working pins
+until the full set is available. Do not loosen one requirement to resolve
+a mixed set.
+
 <Steps>
   <Step title="Add the dependency">
     ```toml
     [dependencies]
-    meerkat = "=0.9.21"
+    meerkat = "=0.9.41"
     tokio = { version = "1", features = ["full"] }
     ```
   </Step>
@@ -62,17 +78,17 @@ adapter types remain owned by `meerkat-live`.
     <CodeGroup>
     ```toml Default (all providers, no storage)
     [dependencies]
-    meerkat = "=0.9.21"
+    meerkat = "=0.9.41"
     ```
 
     ```toml Add persistence
     [dependencies]
-    meerkat = { version = "=0.9.21", features = ["sqlite-store", "session-store"] }
+    meerkat = { version = "=0.9.41", features = ["sqlite-store", "session-store"] }
     ```
 
     ```toml Full native harness
     [dependencies]
-    meerkat = { version = "=0.9.21", features = [
+    meerkat = { version = "=0.9.41", features = [
         "sqlite-store", "session-store", "session-compaction",
         "memory-store-session", "atif", "comms", "mcp", "skills",
         "schedule", "workgraph", "openai-realtime", "live",
@@ -82,7 +98,7 @@ adapter types remain owned by `meerkat-live`.
 
     ```toml Minimal (single provider)
     [dependencies]
-    meerkat = { version = "=0.9.21", default-features = false, features = ["anthropic"] }
+    meerkat = { version = "=0.9.41", default-features = false, features = ["anthropic"] }
     ```
     </CodeGroup>
   </Step>
@@ -142,8 +158,8 @@ transitive dependencies are not available as direct crate imports.
 
 ```toml
 [dependencies]
-meerkat = { version = "=0.9.21", features = ["sqlite-store", "session-store"] }
-meerkat-store = "=0.9.21"
+meerkat = { version = "=0.9.41", features = ["sqlite-store", "session-store"] }
+meerkat-store = "=0.9.41"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -176,7 +192,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config,
         64,
         persistence,
-    );
+    )?;
 
     // A host now materializes actors through meerkat::surface helpers and
     // admits work through `machine`. Keep both values for the host lifetime.
@@ -341,6 +357,22 @@ match service.start_turn(&id, req).await {
 }
 ```
 
+### Migrating exhaustive matches on restore errors
+
+**Changed in 0.9.34.** If you match either error enum
+exhaustively, add an arm for its new variant:
+
+- In `meerkat-core`, handle `SurfaceSessionRecoveryError::RestoreRejected(record)`
+  when recovering a stored session.
+- In `meerkat`, handle `BuildAgentError::SessionRestore(record)` when
+  building the agent.
+
+Both carry a `meerkat_core::service::SessionRestoreRecord`. When returning
+a session error, use `SessionError::restore_rejected(record)` to preserve
+the record category without exposing the stored value. Callers can check
+`is_restore_rejected()` on the session error. Do not substitute defaults
+or retry the unchanged session.
+
 ---
 
 ## Direct agent APIs
@@ -449,8 +481,8 @@ direct crate imports. The `meerkat_core` imports under
 
 ```toml
 [dependencies]
-meerkat = "=0.9.21"
-meerkat-core = "=0.9.21"
+meerkat = "=0.9.41"
+meerkat-core = "=0.9.41"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -489,6 +521,13 @@ no `TextComplete` and no `TurnCompleted` follow them.
 ---
 
 ## Events
+
+In the match below, `event` is a `meerkat::AgentEvent`. Keep the wildcard
+arm: the enum is non-exhaustive. To see which reasoning effort a request
+used, inspect `RequestReasoningEffortResolved` after the request settles.
+`RunStarted` and `RunResumed` describe the initial route, which can change.
+A request refused before sending or made without a level produces no
+`RequestReasoningEffortResolved` event.
 
 <Accordion title="All event types">
 ```rust

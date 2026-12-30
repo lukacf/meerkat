@@ -4,7 +4,9 @@
 //! attachment travels as a typed fact, never as bytes: a reference to a
 //! stored blob, which the receiver reads from the blob store it has, or the
 //! fact that an attachment was larger than the transport to the receiver
-//! carries and was left out of the message.
+//! carries and was left out of the message. A required file pin is a
+//! separate kind of reference: both peers must already have read access.
+//! The receiver looks up metadata again and never opens the blob.
 //!
 //! The receiving agent is shown one line for each attachment. The host
 //! derives that line from the typed fact ([`peer_attachment_notice_lines`]);
@@ -16,6 +18,8 @@
 //! ([`check_peer_attachments`]), and what a receiver shows of a message that
 //! is over them all the same is bounded by the same numbers.
 
+use super::PeerId;
+use crate::artifact::{FileRevision, FileRight};
 use crate::blob::BlobId;
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +29,95 @@ pub const MAX_PEER_ATTACHMENTS: usize = 16;
 /// The most bytes of an attachment's name, of its media type and of its blob
 /// id.
 pub const MAX_PEER_ATTACHMENT_TEXT_BYTES: usize = 255;
+
+/// A projection from the receiver's current file authority. This value is
+/// never a delivery mark. Rights are checked again by each file operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PeerFileMetadata {
+    pub filename: String,
+    pub media_type: String,
+    pub size_bytes: u64,
+    pub rights: Vec<FileRight>,
+}
+
+/// Why a required revision cannot accompany a message. No private file or
+/// audience details are included in either the refusal or a receiver notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PeerFileRefusal {
+    Unsupported,
+    NotReadable,
+    Invalid,
+}
+
+impl PeerFileRefusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Unsupported => "peer_files_unsupported",
+            Self::NotReadable => "peer_file_not_readable",
+            Self::Invalid => "invalid_peer_files",
+        }
+    }
+}
+
+impl std::fmt::Display for PeerFileRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let detail = match self {
+            Self::Unsupported => "this route cannot carry required file revisions",
+            Self::NotReadable => "both peers need existing read access to the exact revision",
+            Self::Invalid => "use a queued message with bounded revision references",
+        };
+        write!(f, "{}: {detail}; nothing was sent", self.code())
+    }
+}
+impl std::error::Error for PeerFileRefusal {}
+
+/// Host lookup by authenticated routing identity, never by agent-supplied
+/// name. Only compatible local members may resolve. The implementation must
+/// check the current grant without granting access or fetching content.
+#[async_trait::async_trait]
+pub trait PeerFileAccess: Send + Sync {
+    async fn stat(
+        &self,
+        peer: &PeerId,
+        file: &FileRevision,
+    ) -> Result<PeerFileMetadata, PeerFileRefusal>;
+}
+
+/// Validate the exact pins before resolving them. A file and a legacy blob
+/// both count against the same limit.
+pub fn check_peer_files(files: &[FileRevision], other: usize) -> Result<(), PeerFileRefusal> {
+    if files.is_empty()
+        || files.len().saturating_add(other) > MAX_PEER_ATTACHMENTS
+        || files.iter().any(|file| {
+            file.artifact_id.as_str().len() > MAX_PEER_ATTACHMENT_TEXT_BYTES
+                || file.realm.as_str().len() > MAX_PEER_ATTACHMENT_TEXT_BYTES
+                || file.revision.get() > (1_u64 << 53) - 1
+        })
+    {
+        return Err(PeerFileRefusal::Invalid);
+    }
+    Ok(())
+}
+
+/// Confirm both sides of a handoff through the same host, returning only
+/// the receiver's projection. An authorization can change in the queue.
+pub async fn resolve_peer_file(
+    host: &dyn PeerFileAccess,
+    sender: &PeerId,
+    recipient: &PeerId,
+    file: &FileRevision,
+) -> Result<PeerFileMetadata, PeerFileRefusal> {
+    let sender_view = host.stat(sender, file).await?;
+    if !sender_view.rights.contains(&FileRight::Read) {
+        return Err(PeerFileRefusal::NotReadable);
+    }
+    let recipient_view = host.stat(recipient, file).await?;
+    if !recipient_view.rights.contains(&FileRight::Read) {
+        return Err(PeerFileRefusal::NotReadable);
+    }
+    Ok(recipient_view)
+}
 
 /// One attachment a peer message names. Built with [`Self::blob`] or
 /// [`Self::too_large`]; a later release may add members.

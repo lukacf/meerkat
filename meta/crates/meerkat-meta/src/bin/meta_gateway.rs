@@ -52,15 +52,14 @@ type ScheduleHostInputs = (
 /// WorkGraph wiring from a durable attach: the realm-scoped service, the
 /// tool-plane admission slot the bootstrap spec must register, the state
 /// dir for the cross-process admission sidecar (the store file is shareable
-/// across processes), the launch pursuit, and the register store of that graph
-/// (the launch hands it on only where its host asked for the register's
-/// member tools).
+/// across processes), the launch pursuit, and the pair of stores from
+/// which an authoritative gateway may take its register.
 type WorkGraphParts = (
     meerkat::WorkGraphService,
     meerkat_meta::workgraph_admission::WorkGraphAdmissionSlot,
     PathBuf,
     meerkat_mob::WorkGraphPursuit,
-    Arc<dyn meerkat::WorkRegisterStore>,
+    meerkat_meta::workgraph_wiring::WorkGraphStores,
 );
 
 /// The launch's pursuit of WorkGraph work over `service`, the launch's
@@ -128,6 +127,30 @@ struct InitParams {
     /// its own mob, with the name and meaning of `rpc_gateway`'s
     /// `runtime_options.console_list_nested_mobs`. Absent, it does.
     console_list_nested_mobs: Option<bool>,
+    /// Whether the console this gateway serves mounts its MCP door,
+    /// `POST /console/mcp`, with the name and meaning of `rpc_gateway`'s
+    /// `runtime_options.console_mcp`. Absent, it does not.
+    console_mcp: Option<bool>,
+    /// How long the console log keeps the frames retention removes: the
+    /// object `rpc_gateway` takes as `runtime_options.console_log`
+    /// (`{retention_ms?}`), through the same parser and the same refusals.
+    /// Absent, or an object without `retention_ms`, the log keeps every
+    /// frame. It is this launch's own choice and joins no resume key: a
+    /// launch that is answered from the registry (`--resume-from-registry`)
+    /// starts nothing, and the runtime that answers it keeps the retention
+    /// its own launch declared.
+    #[serde(default)]
+    console_log: Option<Value>,
+    /// The origins of other gateways' Console pages that may read this
+    /// gateway's Console routes: the list `rpc_gateway` takes as
+    /// `runtime_options.console_allowed_origins`, through the same parser
+    /// and the same refusals. Absent, `null` or empty, the gateway answers
+    /// no origin but its own page's, as before the option. A launch with
+    /// `--resume-from-registry` is answered only by a live runtime that
+    /// lists the same origins; the launch's fingerprint and the default
+    /// mob's id do not follow the list.
+    #[serde(default)]
+    console_allowed_origins: Option<Value>,
     /// Run this gateway identity-first (downstream ask K0): durable
     /// identities with continuity records, lease-fenced embodiment, and the
     /// tolerant identity lifecycle paths — instead of the session-owned
@@ -1236,7 +1259,7 @@ fn build_persistent_session_service(
                         admission_slot,
                         workgraph_state_dir,
                         pursuit,
-                        stores.register(),
+                        stores,
                     )),
                     meerkat_meta::storage_health::StorageSlotSummary::persistent(
                         "workgraph",
@@ -1399,6 +1422,64 @@ fn resume_key_with_console_listing(
     }
 }
 
+/// The resume key of a launch whose console answers the origins of other
+/// gateways' Console pages: the key itself while the launch lists none, as
+/// a launch without the option has it, and a key of its own for each set of
+/// origins otherwise, whatever order the launch names them in. The console
+/// is built once, at launch, so a launch that lists an origin must not
+/// resume a runtime that does not answer it, nor the other way round.
+fn resume_key_with_console_allowed_origins(
+    key: String,
+    origins: &meerkat_meta::ConsoleAllowedOrigins,
+) -> String {
+    if origins.is_empty() {
+        return key;
+    }
+    let mut listed: Vec<&str> = origins.iter().collect();
+    listed.sort_unstable();
+    format!(
+        "{:x}",
+        Sha256::digest(format!(
+            "{key}\nconsole_allowed_origins={}",
+            listed.join(",")
+        ))
+    )
+}
+
+/// The environment twin of the init param `console_mcp`.
+const CONSOLE_MCP_ENV: &str = "META_CONSOLE_MCP";
+
+/// Whether the console mounts its MCP door: the init param `console_mcp`,
+/// else `META_CONSOLE_MCP` (`env_value`, the variable's raw value), else it
+/// does not. The precedence and the values are those of `console_read_only`
+/// and `META_CONSOLE_READ_ONLY`: the init param wins and the variable is
+/// then not read at all, an empty value counts as unset, and a value that
+/// is no boolean refuses the launch. Pure, so the precedence is testable
+/// without touching the process environment.
+fn resolve_console_mcp(init_param: Option<bool>, env_value: Option<&str>) -> anyhow::Result<bool> {
+    Ok(match init_param {
+        Some(enabled) => enabled,
+        None => match env_value {
+            Some(value) => parse_env_bool(CONSOLE_MCP_ENV, value)?.unwrap_or(false),
+            None => false,
+        },
+    })
+}
+
+/// The registry's resume key of a launch whose console mounts its MCP door
+/// or not: the key itself while it does not, as a launch without the option
+/// has it, and a key of its own otherwise. The console is built once, at
+/// launch, so a launch that asks for the door must not be answered by a
+/// runtime that serves none, nor the other way round. The discovery
+/// namespace and the default mob's id do not follow it.
+fn resume_key_with_console_mcp(key: String, console_mcp: bool) -> String {
+    if console_mcp {
+        format!("{:x}", Sha256::digest(format!("{key}\nconsole-mcp")))
+    } else {
+        key
+    }
+}
+
 /// The console app this gateway serves: the runtime's reference router with
 /// the stock console's visibility policy, listing nested mobs or not as
 /// `nested_mobs` says.
@@ -1466,6 +1547,16 @@ impl std::fmt::Display for InitRefusal {
 impl std::error::Error for InitRefusal {}
 
 fn parse_init_request(line: &str) -> Result<(Value, InitParams), InitRefusal> {
+    // The init line is the first JSON this gateway takes from outside. A
+    // line in which an object uses a key the JSON layer reserves for itself,
+    // or whose arrays and objects nest deeper than a value is kept, is
+    // refused before it is parsed, under its own id when that can be read.
+    if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(line) {
+        return Err(InitRefusal {
+            request_id: refused.id().cloned().unwrap_or(Value::Null),
+            error: anyhow!(refused.message()),
+        });
+    }
     parse_init_line(line).map_err(|error| InitRefusal {
         request_id: serde_json::from_str::<Value>(line)
             .ok()
@@ -1494,6 +1585,13 @@ fn parse_init_line(line: &str) -> anyhow::Result<(Value, InitParams)> {
     if let Some(rows) = params.get("identity_roster") {
         meerkat_meta::identity_first::refuse_roster_rows_naming_tool_overrides(rows)
             .map_err(|refusal| anyhow!("identity_roster: {refusal}"))?;
+    }
+    // The same parser and refusals as rpc_gateway's
+    // runtime_options.console_log, on the value as it was sent: a null is
+    // refused there, and is refused here.
+    if let Some(value) = params.get("console_log") {
+        meerkat_meta::ConsoleLogRetention::from_launch_options(value, "console_log")
+            .map_err(|refusal| anyhow!("{refusal}"))?;
     }
     let parsed: InitParams = serde_json::from_value(params).context("invalid init params")?;
     if parsed.runtime_options.is_some() {
@@ -1576,7 +1674,7 @@ fn parse_init_line(line: &str) -> anyhow::Result<(Value, InitParams)> {
                 "console_voice requires persistent_sessions and auth_config"
             ));
         }
-        meerkat_meta::public_live_config::PublicLiveRegistration::parse(voice)
+        meerkat_meta::public_live_config::PublicLiveRegistration::parse_console(voice)
             .map_err(|error| anyhow!("console_voice: {error}"))?;
     }
     Ok((raw.get("id").cloned().unwrap_or(Value::Null), parsed))
@@ -2310,11 +2408,16 @@ const IDENTITY_CENSUS_USAGE: &str = "usage: meta_gateway identity-census --state
      a directory no gateway uses (a copy is fine): a directory a runtime \
      holds is refused, and so is one that is not in the native layout \
      (migrate it with storage-migrate-native first). It writes nothing in \
-     the directory: it reads copies of its top-level files, taken into a \
-     temporary directory (or under --scratch-dir) and removed when the run \
-     ends. That location needs free space for those files, runtime.sqlite \
-     included; the registered backups, the quarantined files and the -shm \
-     indexes are not copied.\n\
+     the directory: it works on copies of the top-level files it reads, taken \
+     into a temporary directory (or under --scratch-dir) and removed when \
+     the run ends. A run that is killed leaves that directory behind \
+     (meta-identity-census-* in the temporary directory, \
+     .meta-identity-census-* under --scratch-dir). The location needs free \
+     space for the copies: runtime.sqlite, the mob store, the continuity and \
+     sessions databases and the directory's other files. Not copied: the \
+     stores the census never opens (the Console log, the metadata, schedule, \
+     WorkGraph, council, mob announcement and extension-state stores), the \
+     registered backups, the quarantined files and the -shm indexes.\n\
      --json prints the report as JSON (format meerkat-meta.identity-census, \
      version 1).\n\
      Exit codes: 0 read, 1 refused, 2 usage error.";
@@ -2642,7 +2745,8 @@ const STORAGE_MIGRATE_NATIVE_USAGE: &str = "usage: meta_gateway storage-migrate-
      a new census before that.\n\
      The scratch copies go in a temporary directory beside the state \
      directory (in its parent), or under --scratch-dir, and are removed \
-     when the run ends.\n\
+     when the run ends. A run that is killed leaves that directory behind \
+     (.meta-storage-migrate-native-*).\n\
      The mob store is <dir>/event_log.sqlite3 when present. An application \
      that kept its durable mob store under another name or elsewhere names it \
      with --mob-store; a directory holding another store's composition \
@@ -3510,6 +3614,13 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         }
     }
     let persistent_sessions = params.persistent_sessions.unwrap_or(false);
+    // Whether this state directory was in use before this start: the durable
+    // mob store's file is there now, before any store opens. Read here,
+    // because every later moment finds the file this start itself made. A
+    // launch without persistent sessions keeps its mob in memory, and the
+    // question has no such answer. It is read for the report of the trust
+    // this start is missing and decides nothing.
+    let mob_store_was_there = persistent_sessions && layout.event_log_db().exists();
     let provider_credentials_root = params.provider_credentials_root.clone();
     // Host-level compaction policy: validated once here so a typo or a zero
     // threshold is an init error, not a dead knob or a compaction storm.
@@ -3533,6 +3644,27 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         "tool_grants",
     )
     .map_err(|error| refuse_init_with_data(&request_id, -32602, error.to_string(), error.data()))?;
+    // The console log's retention, checked at parse; the runtime takes it
+    // once its console log store is installed.
+    let console_log_retention = params
+        .console_log
+        .as_ref()
+        .map(|value| meerkat_meta::ConsoleLogRetention::from_launch_options(value, "console_log"))
+        .transpose()
+        .map_err(|refusal| refuse_init(&request_id, -32602, format!("init params: {refusal}")))?
+        .flatten();
+    // The origins of other gateways' Console pages that may read this
+    // gateway's Console routes, checked at parse; the runtime takes the list
+    // before its console routers are built.
+    let console_allowed_origins =
+        meerkat_meta::ConsoleAllowedOrigins::from_json(params.console_allowed_origins.as_ref())
+            .map_err(|refusal| {
+                refuse_init(
+                    &request_id,
+                    -32602,
+                    format!("init params: console_allowed_origins: {refusal}"),
+                )
+            })?;
     // Doctrine default: the identity substrate is ON. `identity_first: false`
     // remains as a one-release opt-out for deployments that need the pure
     // mob-plane console back (changelog-flagged).
@@ -3571,6 +3703,10 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     let console_nested_mobs = resolve_console_nested_mob_listing(
         params.console_list_nested_mobs,
         std::env::var(CONSOLE_LIST_NESTED_MOBS_ENV).ok().as_deref(),
+    )?;
+    let console_mcp = resolve_console_mcp(
+        params.console_mcp,
+        std::env::var(CONSOLE_MCP_ENV).ok().as_deref(),
     )?;
     // HTTP listener: init param > --http-listen > META_HTTP_LISTEN_ADDR >
     // loopback on an ephemeral port. Resolved before the resume lookup so the
@@ -3753,6 +3889,42 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         work_register_tools,
         params.work_order_exchange_toml.as_deref(),
     );
+    // A resumed process retains its grant declarations. Revoking, adding
+    // or replacing a declaration must never select the previous process.
+    // This affects only registry selection, never the mob id or graph.
+    let resume_key = match std::env::var_os("META_CONSOLE_WORK_GRANTS") {
+        Some(rows) => {
+            let mut digest = Sha256::new();
+            digest.update(resume_key.as_bytes());
+            digest.update(b"\nconsole-work-grants\n");
+            digest.update(rows.as_encoded_bytes());
+            format!("{:x}", digest.finalize())
+        }
+        None => resume_key,
+    };
+    // A changed witness location must be checked at startup. Reusing the
+    // old gateway would continue serving under its earlier writer claim.
+    let resume_key = match std::env::var_os("META_WORK_REGISTER_WITNESS_DIR") {
+        Some(directory) if persistent_sessions => {
+            let mut digest = Sha256::new();
+            digest.update(resume_key.as_bytes());
+            digest.update(b"\nwork-register-witness\n");
+            digest.update(directory.as_encoded_bytes());
+            format!("{:x}", digest.finalize())
+        }
+        _ => resume_key,
+    };
+    // The origins the console answers cross-origin join the registry's
+    // resume key alone, and only where the launch lists one: a launch with
+    // `--resume-from-registry` is never answered by a runtime whose console
+    // answers other origins than it asked for. The fingerprint, the
+    // discovery namespace and the default mob's id do not follow the list.
+    let resume_key = resume_key_with_console_allowed_origins(resume_key, &console_allowed_origins);
+    // The console's MCP door joins the registry's resume key alone, and only
+    // where the launch asked for it: a launch answered from the registry
+    // builds no console, so it is answered only by a runtime whose own
+    // launch chose the same.
+    let resume_key = resume_key_with_console_mcp(resume_key, console_mcp);
     let registry_file = layout
         .registry_file()
         .ok_or_else(|| anyhow!("gateway storage layout carries no gateway home"))?;
@@ -3873,6 +4045,26 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         Some(path) => load_console_ui_config_from_path_for_realm(path, realm)
             .with_context(|| format!("failed to load {}", path.display()))?,
         None => ConsoleUiConfig::default(),
+    };
+    // The same file's `[[gateways]]` tables: the other gateways this
+    // gateway's Console page reads. A list outside its form, or one that
+    // names this gateway itself (a loopback name with the listener's port,
+    // the address it is bound to, or its public base URL), refuses the
+    // launch on the request id, with the file and the reason.
+    let console_listed_gateways = match &paths.console_toml {
+        Some(path) => meerkat_meta::ConsoleListedGateways::from_console_config_path(path)
+            .and_then(|gateways| {
+                gateways
+                    .refusing_own_origin(http_binding.local_addr(), http_public_base_url.as_deref())
+            })
+            .map_err(|refusal| {
+                refuse_init(
+                    &request_id,
+                    -32602,
+                    format!("{} is invalid: {refusal}", path.display()),
+                )
+            })?,
+        None => meerkat_meta::ConsoleListedGateways::none(),
     };
     let escalation_routes = match &paths.gating_toml {
         Some(path) => load_gating_escalation_routes(path)
@@ -4040,17 +4232,14 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
                 .with_workgraph_admission_sidecar(state_dir)
                 .with_workgraph_pursuit(pursuit.clone());
         }
-        // The register's tools on the members' surfaces, only where the host
-        // turned them on. A launch whose WorkGraph store did not open has no
-        // register store to hand on, and says so by the option's name.
-        spec = spec.with_member_work_register_tools(
-            meerkat_meta::workgraph_wiring::member_work_register_store(
+        let register = workgraph.as_ref().and_then(|(.., stores)| {
+            stores.gateway_register(
+                spec.composition_authority,
                 work_register_tools,
-                workgraph
-                    .as_ref()
-                    .map(|(.., register_store)| Arc::clone(register_store)),
-            ),
-        );
+                layout.state_dir(),
+            )
+        });
+        spec = spec.with_gateway_work_register(register, work_register_tools);
         spec.runtime_adapter = Some(adapter);
         spec.binary_blob_store = Some(binary_blob_store);
         spec = spec.with_host_blob_stores(host_blob_stores);
@@ -4218,12 +4407,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         .with_workgraph_service(workgraph_service.clone())
         .with_workgraph_pursuit(workgraph_pursuit)
         .with_workgraph_admission_slot(workgraph_admission_slot)
-        .with_member_work_register_tools(
-            meerkat_meta::workgraph_wiring::member_work_register_store(
-                work_register_tools,
-                Some(workgraph_stores.register()),
-            ),
-        )
+        .with_gateway_work_register(Some(workgraph_stores.register()), work_register_tools)
         .with_runtime_delivery(runtime_delivery)
         .with_agent_mob_tools(agent_mob_tools_slot)
         .context("failed to install ephemeral gateway agent mob tools")?;
@@ -4328,6 +4512,12 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         Some(stores) => bootstrap_plan.with_persistent_metadata(Arc::clone(&stores.metadata)),
         None => bootstrap_plan,
     };
+    // The origins of other gateways' Console pages that this gateway
+    // answers, and the other gateways its own Console page reads: the
+    // runtime holds both from its bootstrap on.
+    let bootstrap_plan = bootstrap_plan
+        .with_console_allowed_origins(console_allowed_origins)
+        .with_console_listed_gateways(console_listed_gateways);
     let mut composition = meerkat_meta::gateway_composition::GatewayComposition::prepare(
         meerkat_meta::gateway_composition::GatewayCompatibilityProfile::ConsoleHttp,
         bootstrap_plan,
@@ -4340,6 +4530,19 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     // right after the bootstrap, as rpc_gateway installs it.
     if let Some(stores) = console_stores {
         runtime.set_console_log_store(stores.console_log);
+    }
+    // The console log's retention, declared over the store the runtime
+    // holds now.
+    if let Some(retention) = console_log_retention {
+        runtime
+            .set_console_log_retention(retention)
+            .map_err(|error| {
+                refuse_init(
+                    &request_id,
+                    -32602,
+                    format!("init params: console_log.retention_ms: {error}"),
+                )
+            })?;
     }
 
     // Load contacts.toml if present. This enables meta/cross_mob/directory
@@ -4391,6 +4594,9 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         );
         runtime.allow_flow_editor_host_deploy(true);
     }
+    // The console this gateway serves mounts its MCP door only where the
+    // launch asked for it (`console_mcp`, else `META_CONSOLE_MCP`).
+    runtime.serve_console_mcp(console_mcp);
     // A host deploy's `rkat` process could not carry this launch's provider
     // credential store, so the runtime refuses one typed.
     if provider_auth_persistence.is_some() {
@@ -4402,12 +4608,21 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     // already survives across runs. Cross-process peers fetch the
     // resulting pubkey via `meta/peer_pubkey`; inproc-only deployments
     // never use it but it's cheap to keep one ready.
+    //
+    // Whether the key is there is read before the load, which mints one when
+    // it finds none: a key minted over a state directory that was already in
+    // use replaces one that peers may have pinned, and the start's report
+    // says so.
+    let peer_key_path = gateway_home.join(meerkat_meta::GATEWAY_PEER_KEY_FILE);
+    let peer_key_was_there = peer_key_path.exists();
     let peer_keys = GatewayPeerKeys::load_or_create(&gateway_home).with_context(|| {
         format!(
             "failed to load or mint gateway peer key under {}",
             gateway_home.display()
         )
     })?;
+    let minted_key_over_used_state =
+        (!peer_key_was_there && mob_store_was_there).then_some(peer_key_path);
     runtime.set_gateway_peer_keys(peer_keys);
 
     // The work order exchange declaration the launch carries is taken
@@ -4679,7 +4894,7 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
             machine,
             factory,
             config,
-            meerkat_meta::public_live_config::PublicLiveRegistration::parse(registration)
+            meerkat_meta::public_live_config::PublicLiveRegistration::parse_console(registration)
                 .map_err(|error| anyhow!("console_voice: {error}"))?,
         )
         .map_err(|error| anyhow!("console voice composition failed: {error}"))?
@@ -4701,20 +4916,33 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     // Before anything is served: console sends a previous process accepted
     // and did not see settle are settled from the runtime's evidence.
     runtime.reconcile_interrupted_console_sends().await;
+    // The trust this start is missing: a signing key minted over a state
+    // directory in use, a file of paired runtime hosts that did not load,
+    // recorded links to other gateways this build cannot read. The
+    // observations, the warnings and the members are the stdio gateway's,
+    // by the same call. A report only: it refuses nothing and repairs
+    // nothing, and a start that misses nothing answers what it always did.
+    let missing_trust = runtime
+        .report_start_missing_trust(minted_key_over_used_state.as_deref())
+        .await;
     // Listen for SIGINT and SIGTERM before the init response announces the
     // gateway: a stop signal from then on, also one that lands before the run
     // loop below first waits, runs the graceful shutdown. Registered by that
     // first wait instead, a signal in between found no handler installed and
     // its default action ended the process with the executor lease held.
     let shutdown = meerkat_meta::shutdown_signal::shutdown_signal();
-    print_json_line(&init_response(
+    let mut init_answer = init_response(
         request_id,
         &runtime_id,
         &http_base_url,
         "created",
         control_listen_address.as_deref(),
         http_public_base_url.as_deref(),
-    ));
+    );
+    if let Some(result) = init_answer.get_mut("result").and_then(Value::as_object_mut) {
+        result.extend(missing_trust);
+    }
+    print_json_line(&init_answer);
     let mut http_server = http_binding.serve(app);
 
     // `meta_gateway` serves the console/admin API over HTTP. It is NOT the
@@ -4872,18 +5100,65 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     }
     // The closing bookend to the "run loop ended" line: if this one is
     // missing from a log that has the first, the shutdown sequence wedged.
-    tracing::info!(
-        reason = %exit_reason,
-        signal = exit_signal.map(tracing::field::display),
-        "meta_gateway shutdown complete; exiting"
-    );
+    // It says "complete" only when the runtime's report attests its cleanup;
+    // otherwise it says what the report does not attest. The exit status is
+    // the same in every case.
+    match shutdown.runtime.closing() {
+        meerkat_meta::gateway_composition::GatewayRuntimeClosing::CleanupCompleted => {
+            tracing::info!(
+                reason = %exit_reason,
+                signal = exit_signal.map(tracing::field::display),
+                "meta_gateway shutdown complete; exiting"
+            );
+        }
+        meerkat_meta::gateway_composition::GatewayRuntimeClosing::CleanupRetainedUntilProcessExit => {
+            tracing::info!(
+                reason = %exit_reason,
+                signal = exit_signal.map(tracing::field::display),
+                "meta_gateway shutdown ran to its end; its durable child mobs are held until \
+                 this process exits; exiting"
+            );
+        }
+        meerkat_meta::gateway_composition::GatewayRuntimeClosing::CleanupNotCompleted {
+            not_completed,
+        } => {
+            tracing::warn!(
+                reason = %exit_reason,
+                signal = exit_signal.map(tracing::field::display),
+                runtime_shutdown_report = "present",
+                not_completed = %not_completed.join(","),
+                "meta_gateway shutdown ran to its end, but the runtime's cleanup did not \
+                 complete; exiting"
+            );
+        }
+        meerkat_meta::gateway_composition::GatewayRuntimeClosing::ReportAbsent => {
+            tracing::warn!(
+                reason = %exit_reason,
+                signal = exit_signal.map(tracing::field::display),
+                runtime_shutdown_report = "absent",
+                "meta_gateway shutdown ran to its end, but the runtime gave no report of its \
+                 own shutdown, so its cleanup is not attested; exiting"
+            );
+        }
+        // The enum may grow: an outcome this binary does not know attests
+        // nothing either.
+        _ => {
+            tracing::warn!(
+                reason = %exit_reason,
+                signal = exit_signal.map(tracing::field::display),
+                "meta_gateway shutdown ran to its end, but the runtime's cleanup is not \
+                 attested; exiting"
+            );
+        }
+    }
     if exit_signal.is_some() {
         // Tokio's stdin adapter performs a blocking read that cannot be
         // cancelled by dropping its future; on the signal path stdin may still
         // be open (a terminal, or a parent holding the pipe), so the runtime
         // destructor would wait forever for that helper thread and the process
-        // would log "exiting" and then never exit. All Meta/runtime/registry
-        // cleanup is complete above; exit explicitly, as rpc_gateway does.
+        // would log "exiting" and then never exit. The shutdown sequence above
+        // has run to its end, and the closing line says what it attests; exit
+        // explicitly, as rpc_gateway does.
         std::process::exit(0);
     }
     Ok(())
@@ -5095,6 +5370,8 @@ command = "files-server"
             )
         };
         assert_eq!(parse(&params).is_ok(), cfg!(feature = "openai-live"));
+        params["console_voice"]["webrtc_camera"] = json!(true);
+        assert_eq!(parse(&params).is_ok(), cfg!(feature = "openai-live"));
         params["persistent_sessions"] = json!(false);
         assert!(parse(&params).is_err());
         params["persistent_sessions"] = json!(true);
@@ -5230,6 +5507,48 @@ command = "files-server"
                 .map(|refusal| refusal.request_id),
             Some(Value::Null)
         );
+    }
+
+    /// An init line in which an object uses a key that begins with
+    /// `$serde_json::private::` is refused before it is parsed, under its own
+    /// id when that can be read, with the namespace named and nothing of the
+    /// line.
+    #[test]
+    #[allow(clippy::panic)]
+    fn init_refuses_a_line_with_a_reserved_key_before_it_is_parsed() {
+        let object = r#"{"item":"private-notes","$serde_json::private::RawValue":"{}"}"#;
+        for (line, id) in [
+            (
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":7,"method":"meta/init","params":{{"metadata":{object}}}}}"#
+                ),
+                serde_json::json!(7),
+            ),
+            (
+                format!(
+                    r#"{{"jsonrpc":"2.0","id":"init-1","method":"meta/init","params":{object}}}"#
+                ),
+                serde_json::json!("init-1"),
+            ),
+            (
+                format!(r#"{{"jsonrpc":"2.0","id":{object},"method":"meta/init"}}"#),
+                Value::Null,
+            ),
+        ] {
+            let Some(refusal) = parse_init_request(&line).err() else {
+                panic!("{line}: the init line is refused");
+            };
+            assert_eq!(refusal.request_id, id, "{line}");
+            let said = refusal.to_string();
+            assert!(
+                said.contains("a key that begins with `$serde_json::private::`"),
+                "{line}: {said}"
+            );
+            assert!(
+                !said.contains("private-notes") && !said.contains("RawValue"),
+                "{line}: {said}"
+            );
+        }
     }
 
     #[test]
@@ -5635,6 +5954,69 @@ command = "files-server"
         Ok(())
     }
 
+    /// `console_log` is an init param of this gateway, with the name and
+    /// meaning of `rpc_gateway`'s `runtime_options.console_log`: the object
+    /// goes through the same parser, and what that parser refuses refuses
+    /// the init on its id, in words that name this gateway's parameter.
+    /// Absent, the launch declares no retention.
+    #[test]
+    fn init_params_take_console_log_through_the_shared_parser() -> anyhow::Result<()> {
+        let init = |params: serde_json::Value| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "meta/init",
+                "params": params,
+            })
+            .to_string()
+        };
+        let (_id, declared) = parse_init_request(&init(serde_json::json!({
+            "console_log": { "retention_ms": 2_592_000_000_u64 }
+        })))?;
+        assert_eq!(
+            declared.console_log,
+            Some(serde_json::json!({ "retention_ms": 2_592_000_000_u64 }))
+        );
+        let (_id, absent) = parse_init_request(&init(serde_json::json!({})))?;
+        assert_eq!(absent.console_log, None);
+        for (console_log, words) in [
+            (
+                serde_json::json!({ "retention_ms": 3_599_999 }),
+                "console_log.retention_ms must be at least 3600000",
+            ),
+            (
+                serde_json::json!({ "retention_ms": "30d" }),
+                "console_log.retention_ms must be a whole number of milliseconds",
+            ),
+            (
+                serde_json::json!(2_592_000_000_u64),
+                "console_log must be a JSON object",
+            ),
+            (serde_json::Value::Null, "console_log must be a JSON object"),
+            (
+                serde_json::json!({ "retention_ms": 3_600_000, "max_frames": 100 }),
+                "unsupported console_log fields: max_frames",
+            ),
+        ] {
+            let refused = parse_init_request(&init(serde_json::json!({
+                "console_log": console_log
+            })))
+            .err();
+            assert_eq!(
+                refused.as_ref().map(|refusal| refusal.request_id.clone()),
+                Some(serde_json::json!(9)),
+                "{console_log} refuses the init on its id"
+            );
+            assert!(
+                refused
+                    .as_ref()
+                    .is_some_and(|refusal| refusal.to_string().contains(words)),
+                "{console_log}: {refused:?}"
+            );
+        }
+        Ok(())
+    }
+
     /// `console_list_nested_mobs` is an init param of this gateway, with the
     /// name and meaning of `rpc_gateway`'s runtime option: the launch that
     /// sets it to `false` is read as asking for the listing off.
@@ -5676,6 +6058,116 @@ command = "files-server"
             resume_key_with_console_listing(key, Hidden),
             "the key of a launch with the listing off is stable"
         );
+    }
+
+    /// `console_allowed_origins` is an init param of this gateway, with the
+    /// name and the parser of `rpc_gateway`'s runtime option: a list of
+    /// origins is taken and kept in the serialized form, an absent value,
+    /// `null` and an empty list name none, and a value outside the form of
+    /// an origin is refused with its reason.
+    #[test]
+    fn init_params_take_console_allowed_origins() -> anyhow::Result<()> {
+        let origins_of = |params: Value| -> anyhow::Result<Result<Vec<String>, String>> {
+            let line = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "meta/init",
+                "params": params,
+            })
+            .to_string();
+            let (_id, params) = parse_init_request(&line)?;
+            Ok(meerkat_meta::ConsoleAllowedOrigins::from_json(
+                params.console_allowed_origins.as_ref(),
+            )
+            .map(|origins| origins.iter().map(str::to_string).collect())
+            .map_err(|refusal| refusal.to_string()))
+        };
+
+        assert_eq!(
+            origins_of(serde_json::json!({
+                "console_allowed_origins": [
+                    "https://console.example.com",
+                    "HTTP://127.0.0.1:8080"
+                ]
+            }))?,
+            Ok(vec![
+                "https://console.example.com".to_string(),
+                "http://127.0.0.1:8080".to_string(),
+            ])
+        );
+        for none in [
+            serde_json::json!({}),
+            serde_json::json!({ "console_allowed_origins": null }),
+            serde_json::json!({ "console_allowed_origins": [] }),
+        ] {
+            assert_eq!(origins_of(none.clone())?, Ok(Vec::new()), "{none}");
+        }
+        for (refused, words) in [
+            (serde_json::json!(["*"]), "wildcard"),
+            (serde_json::json!(["null"]), "`null` is not an origin"),
+            (
+                serde_json::json!(["https://console.example.com/"]),
+                "carries a path",
+            ),
+            (
+                serde_json::json!(["https://person@console.example.com"]),
+                "carries credentials",
+            ),
+            (
+                serde_json::json!("https://console.example.com"),
+                "must be a list of origin strings",
+            ),
+        ] {
+            let refusal = origins_of(serde_json::json!({
+                "console_allowed_origins": refused.clone()
+            }))?
+            .err()
+            .unwrap_or_default();
+            assert!(refusal.contains(words), "{refused}: {refusal}");
+        }
+        Ok(())
+    }
+
+    /// The resume key follows the option: a launch that lists no origin
+    /// keeps the key a launch without the option has, a launch that lists
+    /// origins gets a key of its own, whatever order it names them in, and
+    /// another list gets another key. The option joins the resume key
+    /// alone: it is no input of `config_fingerprint`, whose form without the
+    /// release version seeds the default mob's id, so no launch's
+    /// fingerprint and no mob's id moves with it.
+    #[test]
+    fn resume_key_changes_with_console_allowed_origins() -> anyhow::Result<()> {
+        let key = "a-resume-key".to_string();
+        let origins =
+            |listed: &[&str]| meerkat_meta::ConsoleAllowedOrigins::parse(listed.iter().copied());
+
+        assert_eq!(
+            resume_key_with_console_allowed_origins(
+                key.clone(),
+                &meerkat_meta::ConsoleAllowedOrigins::none()
+            ),
+            key,
+            "a launch that lists no origin keeps the key"
+        );
+        let two = resume_key_with_console_allowed_origins(
+            key.clone(),
+            &origins(&["https://west.example.com", "https://east.example.com"])?,
+        );
+        assert_ne!(two, key);
+        assert_eq!(
+            two,
+            resume_key_with_console_allowed_origins(
+                key.clone(),
+                &origins(&["https://east.example.com", "https://west.example.com"])?,
+            ),
+            "the order the launch names its origins in does not change the key"
+        );
+        assert_ne!(
+            two,
+            resume_key_with_console_allowed_origins(key, &origins(&["https://west.example.com"])?),
+            "another list is another key"
+        );
+        Ok(())
     }
 
     /// `META_CONSOLE_LIST_NESTED_MOBS` is the environment twin of the init
@@ -5744,6 +6236,97 @@ command = "files-server"
             resolve_console_nested_mob_listing(Some(false), Some("sometimes"))?,
             Hidden
         );
+        Ok(())
+    }
+
+    /// `console_mcp` is an init param of this gateway, with the name and
+    /// meaning of `rpc_gateway`'s runtime option: the launch that sets it is
+    /// read as asking for the console's MCP door.
+    #[test]
+    fn init_params_take_console_mcp() -> anyhow::Result<()> {
+        let line = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "meta/init",
+            "params": {
+                "console_mcp": true
+            }
+        })
+        .to_string();
+
+        let (_id, params) = parse_init_request(&line)?;
+
+        let read = format!("{params:?}");
+        assert!(
+            read.contains("console_mcp: Some(true)"),
+            "the init params hold the option as given: {read}"
+        );
+        Ok(())
+    }
+
+    /// The registry's resume key follows the option: a launch without the
+    /// door keeps the key a launch without the option has, and one that
+    /// asks for the door gets a key of its own, so neither is answered by
+    /// the other's runtime. Two launches that differ in anything else keep
+    /// different keys with the door too.
+    #[test]
+    fn resume_key_changes_with_console_mcp() {
+        let key = "a-resume-key".to_string();
+
+        assert_eq!(resume_key_with_console_mcp(key.clone(), false), key);
+        let on = resume_key_with_console_mcp(key.clone(), true);
+        assert_ne!(on, key);
+        assert_eq!(
+            on,
+            resume_key_with_console_mcp(key, true),
+            "the key of a launch with the door is stable"
+        );
+        assert_ne!(
+            on,
+            resume_key_with_console_mcp("another-resume-key".to_string(), true),
+            "two launches with the door are still two launches"
+        );
+    }
+
+    /// `META_CONSOLE_MCP` is the environment twin of the init param: with no
+    /// init param the variable decides, read as `META_CONSOLE_READ_ONLY` is.
+    /// Unset or empty, the console mounts no door.
+    #[test]
+    fn console_mcp_follows_its_variable_when_the_init_param_is_absent() -> anyhow::Result<()> {
+        for unset in [None, Some(""), Some("  ")] {
+            assert!(!resolve_console_mcp(None, unset)?, "{unset:?}");
+        }
+        for on in ["1", "true", "yes", "on", "TRUE", " On "] {
+            assert!(resolve_console_mcp(None, Some(on))?, "{on:?}");
+        }
+        for off in ["0", "false", "no", "off", "False", " OFF "] {
+            assert!(!resolve_console_mcp(None, Some(off))?, "{off:?}");
+        }
+        Ok(())
+    }
+
+    /// A value of the variable that is no boolean refuses the launch and
+    /// names the variable.
+    #[test]
+    fn a_console_mcp_variable_that_is_no_boolean_refuses_the_launch() {
+        let refused = resolve_console_mcp(None, Some("sometimes"))
+            .err()
+            .map(|error| error.to_string());
+
+        assert_eq!(
+            refused.as_deref(),
+            Some("META_CONSOLE_MCP must be a boolean value")
+        );
+    }
+
+    /// The init param wins over the variable, either way round, and the
+    /// variable is then not read: a value of it that is no boolean does not
+    /// refuse a launch whose init param says which it is.
+    #[test]
+    fn the_init_param_wins_over_the_console_mcp_variable() -> anyhow::Result<()> {
+        assert!(resolve_console_mcp(Some(true), Some("false"))?);
+        assert!(!resolve_console_mcp(Some(false), Some("true"))?);
+        assert!(!resolve_console_mcp(Some(false), Some("sometimes"))?);
         Ok(())
     }
 

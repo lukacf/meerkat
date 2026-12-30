@@ -8,7 +8,7 @@ import { act, fireEvent, render, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SchedulesPanel, type SchedulesPanelProps } from "./SchedulesPanel";
-import { DEMO_SCHEDULE_AGENTS, createDemoScheduleTransport } from "./schedule-fixtures";
+import { DEMO_SCHEDULE_AGENTS, createDemoScheduleTransport, demoScheduleRows } from "./schedule-fixtures";
 import { agentDirectoryEntry } from "../lib/agents";
 import type { ConsoleAgent } from "../types";
 import type { ConsoleScheduleCommand } from "../lib/schedules";
@@ -105,6 +105,124 @@ describe("SchedulesPanel", () => {
     expect(run.mock.calls.every((call) => call[1] === "listSchedules")).toBe(true);
   });
 
+  it("keeps both refresh controls from repeating a partial colony read", async () => {
+    const agents = Array.from({ length: 120 }, (_, index) => ({
+      ...DEMO_SCHEDULE_AGENTS[0], identity: `agent-${index}`, member_id: `agent-${index}`,
+    }));
+    let finish!: () => void;
+    const slow = new Promise<void>(resolve => { finish = resolve; });
+    const run = vi.fn(async (identity: string) => {
+      if (identity === "agent-119") await slow;
+      return { identity, schedules: [] };
+    });
+    const view = render(panel({ run }, agents));
+    await waitFor(() => expect(run.mock.calls.length).toBe(agents.length));
+    const refresh = view.getByTestId("schedules-refresh");
+    refresh.focus();
+    await act(async () => { fireEvent.click(refresh); });
+    expect(run.mock.calls.length).toBe(agents.length);
+    expect(document.activeElement === refresh).toBe(true);
+    expect(refresh.getAttribute("aria-busy")).toBe("true");
+    fireEvent.click(view.getByTestId("schedules-menu"));
+    const action = view.getByTestId("schedules-menu:refresh");
+    expect(action.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(action);
+    await act(async () => { finish(); });
+    expect(run.mock.calls.length).toBe(agents.length);
+    expect(refresh.hasAttribute("aria-busy")).toBe(false);
+    fireEvent.click(view.getByTestId("schedules-menu:refresh"));
+    await waitFor(() => expect(run.mock.calls.length).toBe(2 * agents.length));
+  });
+
+  it("shares the four read slots across roster changes and skips queued workers that leave", async () => {
+    const agents = Array.from({ length: 10 }, (_, index) => ({
+      ...DEMO_SCHEDULE_AGENTS[0], identity: `worker-${index}`, label: `Worker ${index}`,
+    }));
+    const pending: Array<() => void> = [];
+    const run = vi.fn((identity: string) => new Promise(resolve => {
+      pending.push(() => resolve({ identity, schedules: [] }));
+    }));
+    const view = render(panel({ run }, agents.slice(0, 6)));
+    expect(run.mock.calls.length).toBe(4);
+    view.rerender(panel({ run }, [...agents.slice(0, 4), ...agents.slice(6)]));
+    expect(run.mock.calls.length).toBe(4);
+    await act(async () => { pending.shift()?.(); });
+    expect(run.mock.calls.map(([id]) => id)).toEqual(["worker-0", "worker-1", "worker-2", "worker-3", "worker-6"]);
+    expect(pending.length).toBe(4);
+    view.unmount();
+    await act(async () => { for (const resolve of pending.splice(0)) resolve(); });
+    expect(run.mock.calls.length).toBe(5);
+  });
+
+  it("keeps every schedule selectable when one agent owns many simultaneous repeats", async () => {
+    const agent = DEMO_SCHEDULE_AGENTS[0];
+    const template = demoScheduleRows(NOW).find(row => row.schedule_id === "sch_heartbeat");
+    const run = async (identity: string) => ({
+      identity,
+      schedules: Array.from({ length: 52 }, (_, index) => ({
+        ...template, identity, schedule_id: `check_${index}`, name: `Check ${index}`,
+      })),
+    });
+    const view = render(panel({ run }, [agent]));
+    await loaded(view);
+    const agenda = view.getByTestId("schedules-agenda");
+    expect(agenda.querySelectorAll(".cc-agenda__row:not(.cc-agenda__row--axis)").length).toBe(24);
+    expect(agenda.querySelectorAll(".cc-agenda__group").length).toBe(1);
+    expect(agenda.querySelectorAll(".cc-agenda__band").length).toBe(24);
+    expect(agenda.textContent?.includes("1–24 of 52")).toBe(true);
+    fireEvent.change(view.getByLabelText("Select range of schedules"), { target: { value: "2" } });
+    expect(agenda.querySelectorAll(".cc-agenda__band").length).toBe(4);
+    fireEvent.change(view.getByTestId("schedules-search"), { target: { value: "51 Check" } });
+    expect(agenda.querySelectorAll(".cc-agenda__band").length).toBe(1);
+    const band = view.getByTestId("schedules-agenda-run:check_51:band");
+    fireEvent.click(band.querySelector("text")!);
+    expect(view.getByTestId("schedules-detail:check_51").textContent?.includes("Check 51")).toBe(true);
+  });
+
+  it("scopes details and delete confirmation to the owner even when IDs coincide", async () => {
+    const agents = DEMO_SCHEDULE_AGENTS.slice(0, 2);
+    const run = vi.fn(async (identity: string, _command: ConsoleScheduleCommand) => ({
+      identity,
+      schedules: [{ ...demoScheduleRows(NOW)[0], identity, schedule_id: "shared", name: `On ${identity}` }],
+    }));
+    const identity = agents[1].identity!;
+    const view = render(panel({ run }, agents));
+    await loaded(view);
+    fireEvent.click(view.getByRole("button", { name: new RegExp(`Open On ${identity} for`) }));
+    expect(view.getByTestId("schedules-detail:shared").textContent?.includes(`On ${identity}`)).toBe(true);
+    fireEvent.click(view.getByTestId("schedules-drawer-close"));
+    fireEvent.click(view.getByTestId("schedules-view:list"));
+    const group = within(view.getByTestId(`schedules-group:${identity}`));
+    const button = group.getByTestId("schedules-delete:shared");
+    fireEvent.click(button);
+    expect(document.activeElement === group.getByTestId("schedules-delete-cancel:shared")).toBe(true);
+    expect(view.getAllByTestId("schedules-delete-confirm:shared").length).toBe(1);
+    fireEvent.keyDown(group.getByTestId("schedules-delete-confirm:shared"), { key: "Escape" });
+    expect(document.activeElement === group.getByTestId("schedules-delete:shared")).toBe(true);
+    expect(run.mock.calls.every(([, command]) => command === "listSchedules")).toBe(true);
+    fireEvent.click(button);
+    fireEvent.click(group.getByTestId("schedules-delete-confirm:shared"));
+    await waitFor(() => expect(run.mock.calls.filter(([, command]) => command === "deleteSchedule")).toHaveLength(1));
+    expect(run.mock.calls.find(([, command]) => command === "deleteSchedule")?.[0]).toBe(identity);
+  });
+
+  it("preserves a draft but never retargets it when its worker disappears", async () => {
+    const { run, calls } = demo();
+    const [first, other] = DEMO_SCHEDULE_AGENTS;
+    const view = render(panel({ run }, [first, other]));
+    await loaded(view);
+    fireEvent.click(view.getByTestId("schedules-new-tool"));
+    fireEvent.change(view.getByTestId("schedule-form-content"), { target: { value: "Keep my draft" } });
+    view.rerender(panel({ run }, [other]));
+    expect((view.getByTestId("schedule-form-save") as HTMLButtonElement).disabled).toBe(true);
+    expect(view.getByTestId("schedule-form-error").textContent?.includes("Choose another agent")).toBe(true);
+    fireEvent.submit(view.getByTestId(`schedule-form:${first.identity}`));
+    expect(calls.some(call => call.command === "createSchedule")).toBe(false);
+    fireEvent.change(view.getByTestId("schedule-form-agent"), { target: { value: other.identity } });
+    expect((view.getByTestId("schedule-form-content") as HTMLTextAreaElement).value).toBe("Keep my draft");
+    expect((view.getByTestId("schedule-form-save") as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("leads with the next run and counts active and paused schedules", async () => {
     const { run } = demo();
     const view = render(panel({ run }));
@@ -158,7 +276,44 @@ describe("SchedulesPanel", () => {
     fireEvent.click(view.getByTestId("schedules-view:week"));
     const week = view.getByTestId("schedules-week");
     expect(week.querySelectorAll("tbody tr").length).toBe(7);
-    expect((week.querySelector("svg")?.getAttribute("aria-label") || "").includes("planned runs over the next 7 days, busiest")).toBe(true);
+    expect((week.querySelector("svg")?.getAttribute("aria-label") || "").includes("planned runs from now through")).toBe(true);
+  });
+
+  it("shows a busy hour eight jobs at a time and keeps it distinct from the preview", async () => {
+    const due = new Date(NOW.getTime() + 3_600_000).toISOString();
+    const run = async (identity: string) => ({
+      identity,
+      schedules: Array.from({ length: 520 }, (_, index) => ({
+        identity, schedule_id: `check_${index}`, name: `Check ${index}`,
+        phase: "active", content: "Check the queue", revision: 1,
+        trigger: { type: "once", due_at_utc: due }, next_due_at_utc: due,
+      })),
+    });
+    const view = render(panel({ run }, [DEMO_SCHEDULE_AGENTS[0]]));
+    await loaded(view);
+    fireEvent.click(view.getByTestId("schedules-view:week"));
+    const hour = view.getByTestId("schedules-hour");
+    const jobs = () => within(hour).getAllByTestId(/^schedules-hour-job:/);
+    expect(jobs().length).toBe(8);
+    expect(hour.textContent).toContain("520 runs · 520 schedules");
+    fireEvent.change(view.getByLabelText("Select range of schedules in this hour"), { target: { value: "64" } });
+    expect(hour.textContent).toContain("513–520 of 520");
+    const last = jobs().at(-1)!;
+    const job = last.dataset.testid!.split(":")[1];
+    fireEvent.click(last);
+    expect(present(view, `schedules-detail:${job}`)).toBe(true);
+    expect(last.getAttribute("aria-current")).toBe("true");
+    fireEvent.click(view.getByTestId("schedules-drawer-close"));
+    const chart = view.getByTestId("schedules-week").querySelector("svg")!;
+    fireEvent.focus(chart);
+    fireEvent.keyDown(chart, { key: "ArrowRight" });
+    expect(jobs().at(-1) === last).toBe(true);
+    fireEvent.keyDown(chart, { key: "Enter" });
+    expect(hour.textContent).toContain("No runs planned for this hour.");
+    fireEvent.change(view.getByTestId("schedules-search"), { target: { value: "Check 519" } });
+    expect(jobs().length).toBe(1);
+    expect(hour.textContent).toContain("1 run · 1 schedule");
+    expect(present(view, "schedules-hour-job:check_519")).toBe(true);
   });
 
   it("lists schedules by agent with the viewer's actions, and confirms a delete", async () => {
@@ -212,6 +367,31 @@ describe("SchedulesPanel", () => {
     await waitFor(() => expect(view.getByTestId("schedules-group:billing").textContent?.includes("Ledger check")).toBe(true));
   });
 
+  it("focuses the invalid field even on a repeated submit and clears the error after editing", async () => {
+    const { run, calls } = demo();
+    const view = render(panel({ run }));
+    await loaded(view);
+    fireEvent.click(view.getByTestId("schedules-new-tool"));
+    const form = view.getByTestId(/^schedule-form:/);
+    const at = within(form).getByTestId("schedule-form-at");
+    fireEvent.change(within(form).getByTestId("schedule-form-content"), { target: { value: "Check the ledger" } });
+    fireEvent.change(at, { target: { value: "2010-02-02T12:30" } });
+    for (let i = 0; i < 2; i++) {
+      view.getByTestId("schedule-form-save").focus();
+      fireEvent.submit(form);
+      expect(at).toHaveFocus();
+      expect(at).toHaveAccessibleDescription("Pick a time in the future.");
+    }
+    fireEvent.change(within(form).getByTestId("schedule-form-timing"), { target: { value: "daily" } });
+    expect(view.queryByTestId("schedule-form-error")).toBeNull();
+    const zone = within(form).getByTestId("schedule-form-timezone");
+    fireEvent.change(zone, { target: { value: " " } });
+    fireEvent.submit(form);
+    expect(zone).toHaveFocus();
+    expect(zone).toHaveAccessibleDescription(/Name the time zone/);
+    expect(calls.some(call => call.command === "createSchedule")).toBe(false);
+  });
+
   it("keeps the form with the refusal when the gateway refuses a write", async () => {
     const { run } = demo();
     const refusing = vi.fn(async (identity: string, command: ConsoleScheduleCommand, params: Record<string, unknown>) => {
@@ -233,6 +413,40 @@ describe("SchedulesPanel", () => {
     expect(present(view, "schedules-drawer")).toBe(true);
   });
 
+  it.each(["saved", "takeover", "refused"])("isolates a late %s response from a newer draft", async outcome => {
+    const { run } = demo();
+    let finish!: () => void;
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    const view = render(panel({ run: async (identity, command, params) => {
+      if (command === "updateSchedule") {
+        await wait;
+        if (outcome !== "saved") throw Object.assign(new Error("refused"), {
+          rpcError: { code: -32009, message: "refused", data: {
+            kind: outcome === "takeover" ? "sender_takeover_required" : "schedule_revision_conflict", sender: "ops@example.test",
+          } },
+        });
+      }
+      return run(identity, command, params);
+    } }));
+    await loaded(view);
+    fireEvent.click(view.getByTestId("schedules-view:list"));
+    fireEvent.click(view.getByTestId("schedules-edit:sch_inbox_sweep"));
+    fireEvent.change(view.getByTestId("schedule-form-content"), { target: { value: "First draft" } });
+    fireEvent.submit(view.getByTestId("schedule-form:support"));
+    expect(view.getByTestId("schedule-form-save")).toHaveTextContent("Saving");
+    expect(view.getByTestId("schedule-form-content")).toBeDisabled();
+    fireEvent.click(view.getByTestId("schedules-drawer-close"));
+    fireEvent.click(view.getByTestId("schedules-new-tool"));
+    expect(view.getByTestId("schedule-form-content")).toBeEnabled();
+    expect(view.getByTestId("schedule-form-save")).not.toHaveTextContent("Saving");
+    fireEvent.change(view.getByTestId("schedule-form-content"), { target: { value: "Second draft" } });
+    await act(async () => { finish(); });
+    await waitFor(() => expect(view.getByTestId("schedule-form-save")).toBeEnabled());
+    expect(view.getByTestId("schedule-form-content")).toHaveValue("Second draft");
+    expect(view.queryByTestId("schedule-form-error")).toBeNull();
+    expect(view.queryByTestId("schedules-takeover")).toBeNull();
+  });
+
   it("asks before a resume or an edit takes a schedule over from its sender", async () => {
     const { run } = demo();
     const takeover = Object.assign(new Error("takeover"), {
@@ -252,6 +466,10 @@ describe("SchedulesPanel", () => {
     await waitFor(() => expect(present(view, "schedules-takeover")).toBe(true));
     expect(view.getByTestId("schedules-takeover").textContent?.includes("ops@example.test")).toBe(true);
     expect(view.getByTestId("schedules-phase:sch_weekend_handover").textContent).toBe("Paused");
+    // The server did not mutate anything. The prompt must be actionable
+    // immediately even if a follow-up list request would be very slow.
+    expect(calls.at(-1)?.command).toBe("resumeSchedule");
+    expect(view.getByTestId("schedules-takeover-confirm")).toBeEnabled();
     fireEvent.click(view.getByTestId("schedules-takeover-confirm"));
     await waitFor(() => expect(view.getByTestId("schedules-phase:sch_weekend_handover").textContent).toBe("Active"));
     const resumes = calls.filter((call) => call.command === "resumeSchedule");
@@ -268,6 +486,8 @@ describe("SchedulesPanel", () => {
     await waitFor(() => expect(present(view, "schedules-takeover")).toBe(true));
     // The edit's question sits in its form.
     expect(within(view.getByTestId("schedules-drawer")).queryByTestId("schedules-takeover") !== null).toBe(true);
+    expect(calls.at(-1)?.command).toBe("updateSchedule");
+    expect(view.getByTestId("schedules-takeover-confirm")).toBeEnabled();
     fireEvent.click(view.getByTestId("schedules-takeover-confirm"));
     await waitFor(() => expect(present(view, "schedules-drawer")).toBe(false));
     const updates = calls.filter((call) => call.command === "updateSchedule");

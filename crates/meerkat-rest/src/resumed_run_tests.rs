@@ -288,7 +288,7 @@ async fn rest_resumed_run_child_incarnation() {
         .await,
     )
     .expect("create the session and run its first turn");
-    let session_id = created.0.session_id.to_string();
+    let session_id = created.0.result.session_id.to_string();
     std::fs::write(root.join("session-id"), &session_id).expect("record the session");
     let _held = Box::pin(continue_session_inner(
         &state,

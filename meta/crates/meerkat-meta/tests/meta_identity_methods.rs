@@ -139,6 +139,14 @@ impl Gateway {
     }
 
     fn start_with(scratch: &Path, placeholder_key: Option<&str>) -> Self {
+        Self::start_with_archive(scratch, placeholder_key, None)
+    }
+
+    fn start_with_archive(
+        scratch: &Path,
+        placeholder_key: Option<&str>,
+        archive: Option<&Path>,
+    ) -> Self {
         let stderr = File::create(scratch.join(format!(
             "gateway-{}.stderr",
             SystemTime::now()
@@ -149,6 +157,12 @@ impl Gateway {
         .expect("gateway stderr file");
         let mut command = Command::new(env!("CARGO_BIN_EXE_rpc_gateway"));
         command.arg("--persistent");
+        if let Some(directory) = archive {
+            command
+                .arg("--instruction-archive-dir")
+                .arg(directory)
+                .args(["--instruction-archive-ttl-seconds", "3600"]);
+        }
         match placeholder_key {
             Some(key) => {
                 command.env("OPENAI_API_KEY", key);
@@ -1028,6 +1042,115 @@ impl Gateway {
     }
 }
 
+/// The stock process must install this capability only on its embedded
+/// Console, and only with both arguments. Exercise the real HTTP listener
+/// with the same token for both launches. No custom host or model is used.
+#[test]
+fn instruction_archive_is_only_on_the_opted_in_stock_console() {
+    const SECRET: &str = "instruction-archive-test-key-for-local-fixture";
+    const PERSON: &str = "author@example.com";
+    const SAVE: &str = "meta/identity/instruction_original/save";
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &json!({
+            "iss": "http://127.0.0.1/meta-gateway", "aud": "persistent-gateway",
+            "sub": "fixture-author", "email": PERSON, "exp": chrono::Utc::now().timestamp() + 300,
+        }),
+        &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+    )
+    .unwrap();
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    for enabled in [false, true] {
+        let scratch = tempfile::tempdir().unwrap();
+        let private = scratch.path().join("private");
+        let access = scratch.path().join("access.toml");
+        std::fs::write(
+            &access,
+            format!("enabled = true\nadmins = [\"{PERSON}\"]\n"),
+        )
+        .unwrap();
+        let mut gateway = Gateway::start_with_archive(
+            scratch.path(),
+            Some("sk-regression-test"),
+            enabled.then_some(private.as_path()),
+        );
+        let mut policy = worker_policy();
+        policy["approval"]["rules"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "change": ["descriptive", "capability"], "requester": {"kind": "human"},
+                "target": {"profile": ["worker"]}, "outcome": {"kind": "allow"},
+            }));
+        let state = scratch.path().join("workspace/state");
+        let init = gateway.init_with(
+            &state,
+            MOB_CONFIG,
+            json!({
+                "demo_llm": true, "identity_creation": policy, "access_config_path": access,
+                "auth_config": {
+                    "provider":"jwt", "shared_secret": SECRET, "accounts":"personal",
+                    "email_allowlist": [PERSON]
+                }
+            }),
+        );
+        assert!(init["error"].is_null(), "{init}");
+        let base = init["result"]["http_base_url"]
+            .as_str()
+            .unwrap()
+            .trim_end_matches('/');
+        assert!(base.starts_with("http://127.0.0.1:"));
+        let call = |method: &str, params: &Value| -> Value {
+            client
+                .post(format!("{base}/console/rpc"))
+                .bearer_auth(&token)
+                .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .unwrap()
+        };
+        gateway.create("create", json!([{"name": KEEPER, "profile":"worker"}]));
+        gateway.turn(KEEPER, "First turn");
+        let digest = gateway.digest(KEEPER);
+        let edit = json!({
+            "name":KEEPER, "expected_spec_digest":digest, "words":"Keep the draft private.",
+            "request_id":"save", "include_forks":true,
+        });
+        let stdio = gateway.rpc(SAVE, edit.clone());
+        assert!(stdio["error"].is_object(), "{stdio}");
+        assert_eq!(gateway.digest(KEEPER), digest);
+        let saved = call(SAVE, &edit);
+        if !enabled {
+            assert_eq!(
+                saved["error"]["data"]["kind"], "instruction_original_unavailable",
+                "{saved}"
+            );
+            assert_eq!(gateway.digest(KEEPER), digest);
+            assert!(!private.exists());
+            continue;
+        }
+        assert_eq!(saved["result"]["change"]["outcome"], "done", "{saved}");
+        assert_eq!(saved["result"]["original"]["retained"], true, "{saved}");
+        let id = saved["result"]["original"]["message_id"].as_str().unwrap();
+        gateway.turn(KEEPER, "Apply the instruction");
+        let read = call(
+            "meta/identity/instruction_original/read",
+            &json!({
+                "name":KEEPER, "message_id":id
+            }),
+        );
+        assert_eq!(read["result"]["words"], edit["words"], "{read}");
+        assert_eq!(read["result"]["source"]["message_id"], id);
+    }
+}
+
 fn outcome_agent<'a>(outcome: &'a Value, name: &str) -> &'a Value {
     outcome["agents"]
         .as_array()
@@ -1611,23 +1734,16 @@ fn an_archive_keeps_an_agent_an_unarchive_restores_it_and_a_removal_retires_its_
         json!("identity_archived"),
         "a message to an archived agent is refused: {refused_send:#}"
     );
-    // A retry replays the outcome. What became of the agent's schedules is
-    // said on the first answer only: this launch has no schedule that
-    // targets the agent, and says so there.
+    // A retry follows the schedules again. There are none on either pass.
     assert_eq!(
         archived["agents"][0]["schedules"],
         json!({"effect": "paused", "count": 0, "schedules": []}),
         "{archived:#}"
     );
-    let mut first = archived;
-    first["agents"][0]
-        .as_object_mut()
-        .expect("an agent")
-        .remove("schedules");
     assert_eq!(
         gateway.ok("meta/identity/archive", named_scout("archive-1")),
-        first,
-        "a retry replays"
+        archived,
+        "a retry reports the current schedule result"
     );
 
     let restored = gateway.ok("meta/identity/unarchive", named_scout("unarchive-1"));
@@ -1916,6 +2032,875 @@ fn a_plan_answers_the_outcome_and_the_rendering_and_writes_nothing() {
     );
     assert_eq!(unnamed["kind"], json!("invalid_request"), "{unnamed:#}");
     assert_eq!(unnamed["field"], json!("change"), "{unnamed:#}");
+}
+
+/// Permission to create an agent does not let the caller choose a model
+/// merely because the gateway knows it. The plan and the write must name
+/// the same refused field and neither may reserve the identity or request.
+#[test]
+fn new_agent_model_not_permitted_by_the_host_is_refused_before_any_write() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(worker_policy()));
+    let create = json!({
+        "request_id": "unpermitted-model",
+        "agents": [{"name": "scout", "profile": "worker", "model": "gpt-5.4-mini"}],
+    });
+    let mut plan = create.clone();
+    plan["change"] = json!("create");
+    let preview = gateway.refused("meta/identity/plan", plan);
+    let refused = gateway.refused("meta/identity/create", create);
+    for refusal in [&preview, &refused] {
+        assert_eq!(refusal["kind"], "change_denied", "{refusal:#}");
+        assert_eq!(refusal["field"], "agents[0].model", "{refusal:#}");
+    }
+    assert_eq!(
+        gateway.refused("meta/identity/get", json!({"name": "scout"}))["kind"],
+        "identity_unknown"
+    );
+    assert_eq!(
+        gateway.ok(
+            "meta/identity/operation",
+            json!({"request_id": "unpermitted-model"})
+        )["outcome"],
+        "unknown"
+    );
+}
+
+#[test]
+fn new_agent_model_policy_is_opt_in_and_part_of_the_host_revision() {
+    let mut config = worker_policy();
+    let inherited = IdentityCreationPolicy::parse(&config).unwrap().unwrap();
+    assert!(inherited.model_choices("worker").is_empty());
+    let typed: meerkat_meta::identity_creation::IdentityCreationConfig =
+        serde_json::from_value(config.clone()).unwrap();
+    let mut old = json!({"format": "meerkat.identity.policy.v1", "policy": typed});
+    old.sort_all_objects();
+    assert_eq!(
+        inherited.revision(),
+        &Sha256Digest::of(&serde_json::to_vec(&old).unwrap())
+    );
+    config["model_choices"] = json!({});
+    assert_eq!(
+        IdentityCreationPolicy::parse(&config).unwrap().unwrap(),
+        inherited
+    );
+    config["model_choices"] = json!({"worker": ["gpt-5.4-mini"]});
+    let selected = IdentityCreationPolicy::parse(&config).unwrap().unwrap();
+    assert_ne!(selected.revision(), inherited.revision());
+    assert_eq!(selected.model_choices("worker")[0].as_str(), "gpt-5.4-mini");
+    assert!(selected.model_choices("reviewer").is_empty());
+    assert_eq!(
+        selected
+            .check_mob_profiles(&Default::default())
+            .unwrap_err()
+            .path,
+        "model_choices.worker"
+    );
+    for invalid in [
+        json!(null),
+        json!([]),
+        json!({"worker": [null]}),
+        json!({"worker": [""]}),
+        json!({"worker": [" padded"]}),
+        json!({"worker": ["gpt-5.4-mini", "gpt-5.4-mini"]}),
+    ] {
+        config["model_choices"] = invalid;
+        assert!(
+            IdentityCreationPolicy::parse(&config)
+                .unwrap_err()
+                .path
+                .starts_with("model_choices")
+        );
+    }
+    let scratch = tempfile::tempdir().unwrap();
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(worker_policy()));
+    gateway.create("plain", json!([{"name": "scout", "profile": "worker"}]));
+    let record = gateway.get("scout");
+    assert_eq!(record["model"], "gpt-5.5");
+    assert!(record.get("model_override").is_none());
+    assert!(record.get("tool_overrides").is_none());
+}
+
+#[test]
+fn existing_agent_model_changes_and_resets_on_the_same_session_without_a_profile_move() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut policy = worker_policy();
+    policy["model_choices"] =
+        json!({"worker": ["gpt-5.4-mini", "gpt-5.4", "gemini-3.8-flash", "unknown"]});
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy.clone()));
+    gateway.create("create", json!([
+        {"name": "scout", "profile": "worker", "instructions": ["Keep this."], "labels": {"team":"ops"}, "peers": ["ledger"]},
+        {"name": "ledger", "profile": "worker"}
+    ]));
+    let configured = gateway.get(HOST_A);
+    assert!(configured.get("model_choices").is_none());
+    assert!(configured.get("build_release_owed").is_none());
+    let before = gateway.get("scout");
+    assert_eq!(before["build_release_owed"], false);
+    assert_eq!(before["model_choices"], json!(["gpt-5.4-mini", "gpt-5.4"]));
+    assert_eq!(before["profile_model"], "gpt-5.5");
+    gateway.turn("scout", "remember the number 42");
+    let routing = |gateway: &mut Gateway| {
+        gateway.ok("meta/identity/routing_status", json!({"identity":"scout"}))
+    };
+    let initial = routing(&mut gateway);
+    assert_eq!(initial["effective_model"], "gpt-5.5", "{initial:#}");
+    assert!(initial["session_id"].is_string());
+    let update = json!({
+        "request_id":"pin", "name":"scout",
+        "expected_spec_digest":before["spec_digest"], "set":{"model":"gpt-5.4-mini"}
+    });
+    let mut plan = update.clone();
+    plan["change"] = json!("update");
+    let preview = gateway.ok("meta/identity/plan", plan.clone());
+    assert_eq!(preview["change"], "capability");
+    assert_eq!(preview["outcome"], "allow");
+    assert!(
+        preview["rendering"]
+            .as_str()
+            .unwrap()
+            .contains("gpt-5.4-mini")
+    );
+    plan["set"]["model"] = json!("gpt-5.4");
+    let other = gateway.ok("meta/identity/plan", plan.clone());
+    for digest in ["request_digest", "subject_digest"] {
+        assert_ne!(preview[digest], other[digest]);
+    }
+    assert_eq!(gateway.digest("scout"), before["spec_digest"]);
+    let outcome = gateway.ok("meta/identity/update", update.clone());
+    assert_eq!(outcome["outcome"], "done", "{outcome:#}");
+    assert_eq!(gateway.ok("meta/identity/update", update.clone()), outcome);
+    let mut different = update;
+    different["set"]["model"] = json!("gpt-5.4");
+    assert_eq!(
+        gateway.refused("meta/identity/update", different)["kind"],
+        "operation_reused"
+    );
+    let after = gateway.get("scout");
+    assert_ne!(after["spec_digest"], before["spec_digest"]);
+    assert_eq!(after["model"], "gpt-5.4-mini");
+    assert_eq!(after["model_override"], "gpt-5.4-mini");
+    for field in [
+        "profile",
+        "profile_model",
+        "instructions",
+        "labels",
+        "peers",
+    ] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    assert_eq!(gateway.get("ledger")["model"], "gpt-5.5");
+    assert_eq!(gateway.get("ledger")["readiness"], "dormant");
+    plan["request_id"] = json!("stale");
+    assert_eq!(
+        gateway.refused("meta/identity/plan", plan.clone())["kind"],
+        "stale_spec"
+    );
+    plan.as_object_mut().unwrap().remove("change");
+    assert_eq!(
+        gateway.refused("meta/identity/update", plan)["kind"],
+        "stale_spec"
+    );
+    gateway.turn("scout", "continue here");
+    let pinned = routing(&mut gateway);
+    assert_eq!(pinned["session_id"], initial["session_id"]);
+    assert_eq!(pinned["effective_model"], "gpt-5.4-mini", "{pinned:#}");
+    drop(gateway);
+    // Removing the host offer never prevents the return to inheritance.
+    policy.as_object_mut().unwrap().remove("model_choices");
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy));
+    let restarted = gateway.get("scout");
+    assert_eq!(restarted["model_choices"], json!([]));
+    assert_eq!(restarted["model_override"], "gpt-5.4-mini");
+    let mut clear = json!({
+        "request_id":"clear", "change":"update", "name":"scout",
+        "expected_spec_digest":after["spec_digest"], "set":{"clear_model":true}
+    });
+    let preview = gateway.ok("meta/identity/plan", clear.clone());
+    assert!(
+        preview["rendering"]
+            .as_str()
+            .unwrap()
+            .contains("profile default")
+    );
+    clear.as_object_mut().unwrap().remove("change");
+    assert_eq!(gateway.ok("meta/identity/update", clear)["outcome"], "done");
+    let reset = gateway.get("scout");
+    assert!(reset.get("model_override").is_none());
+    assert_eq!(reset["model"], "gpt-5.5");
+    assert_eq!(reset["readiness"], restarted["readiness"]);
+    gateway.turn("scout", "continue on the profile model");
+    let resumed = routing(&mut gateway);
+    assert_eq!(resumed["session_id"], initial["session_id"]);
+    assert_eq!(resumed["effective_model"], "gpt-5.5", "{resumed:#}");
+}
+
+#[test]
+fn existing_agent_model_requires_an_allowed_capability_and_an_explicit_valid_choice() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut policy = worker_policy();
+    policy["model_choices"] = json!({"worker": ["gpt-5.4-mini", "gemini-3.8-flash"]});
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy.clone()));
+    gateway.create("create", json!([{"name":"scout","profile":"worker"}]));
+    let digest = gateway.digest("scout");
+    let refused = |gateway: &mut Gateway, set: Value, kind: &str| {
+        let update = json!({"request_id":"rejected", "name":"scout", "expected_spec_digest":digest, "set":set});
+        let mut plan = update.clone();
+        plan["change"] = json!("update");
+        for refusal in [
+            gateway.refused("meta/identity/plan", plan),
+            gateway.refused("meta/identity/update", update),
+        ] {
+            assert_eq!(refusal["kind"], kind, "{refusal:#}");
+        }
+    };
+    for set in [
+        json!({"model":null, "display_name":"Do not write"}),
+        json!({"model":" padded"}),
+        json!({"model":false}),
+        json!({"model":""}),
+        json!({"model":"gpt-5.4-mini", "clear_model":true}),
+        json!({"model":"gpt-5.4-mini", "profile":"reviewer"}),
+        json!({"clear_model":true, "profile":"reviewer"}),
+        json!({"clear_model":true}),
+    ] {
+        refused(&mut gateway, set, "invalid_request");
+    }
+    for model in ["gpt-5.4", "gemini-3.8-flash"] {
+        refused(&mut gateway, json!({"model":model}), "change_denied");
+    }
+    assert_eq!(gateway.digest("scout"), digest);
+    assert_eq!(gateway.get("scout")["readiness"], "dormant");
+    drop(gateway);
+    policy["approval"]["rules"][0]["change"] = json!(["create", "descriptive", "profile"]);
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy));
+    assert!(gateway.get("scout").get("model_choices").is_none());
+    refused(
+        &mut gateway,
+        json!({"model":"gpt-5.4-mini", "display_name":"Do not write"}),
+        "change_denied",
+    );
+    assert_eq!(gateway.digest("scout"), digest);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_agent_model_is_bound_to_approval_and_rechecked_after_restart() {
+    for withdrawn in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mob_id = fresh_mob_id();
+        let (runtime, _asked, _fail) = launch_with(temp.path(), &mob_id, false, true).await;
+        let mut config = worker_policy();
+        config["model_choices"] = json!({"worker":["gpt-5.4-mini"]});
+        config["approval"]["rules"][0]["change"] = json!(["create"]);
+        config["approval"]["rules"].as_array_mut().unwrap().push(json!({
+            "change":["capability"],"requester":{"kind":"host","surface":"rpc"},
+            "target":{"profile":["worker"]},"outcome":{"kind":"require_approval","approver":{"id":APPROVERS}}
+        }));
+        let attach = |runtime: &UnifiedRuntime, config: &Value| {
+            assert!(runtime.attach_identity_policy(
+                Arc::new(IdentityCreationPolicy::parse(config).unwrap().unwrap()),
+                IdentityFamilyOptions::new()
+            ));
+        };
+        attach(&runtime, &config);
+        let host = ChangeRequester::host("rpc");
+        let created = family_change(
+            &runtime,
+            &host,
+            "create",
+            create_of(json!([{"name":"scout", "profile":"worker"}])),
+        )
+        .await;
+        assert_eq!(created.token(), "done", "{created:?}");
+        let family = runtime.identity_family().unwrap();
+        let mob = runtime.mob_handle();
+        let before = family
+            .get_with_model(&mob, &host, GetAgent::new("scout"))
+            .await
+            .unwrap();
+        let operation = OperationId::for_request(&host.recorded(), "change-model").unwrap();
+        let update = IdentityChangeSpec::Update(
+            serde_json::from_value(json!({
+                "name": "scout",
+                "expected_spec_digest": before.record.agent.spec_digest,
+                "set": {"model": "gpt-5.4-mini"},
+            }))
+            .unwrap(),
+        );
+        let call = IdentityChangeCall::new(operation, update);
+        let IdentityReadAnswer::Plan(preview) = family
+            .read(&mob, &host, IdentityRead::Plan(Box::new(call.clone())))
+            .await
+            .unwrap()
+        else {
+            panic!("missing plan")
+        };
+        let decision = decision_of(&family.change(&mob, &host, call).await);
+        let row = runtime
+            .durable_decisions()
+            .owner()
+            .get(&meerkat_core::approval::decision::DecisionId::new(decision.as_str()).unwrap())
+            .unwrap();
+        assert_eq!(
+            row.descriptor.subject_digest.as_str(),
+            preview.subject_digest.as_str()
+        );
+        assert_eq!(
+            row.descriptor.request_digest.as_str(),
+            preview.request_digest.as_str()
+        );
+        let current = family
+            .get_with_model(&mob, &host, GetAgent::new("scout"))
+            .await
+            .unwrap();
+        assert_eq!(
+            before.record.agent.spec_digest,
+            current.record.agent.spec_digest
+        );
+        drop(family);
+        drop(mob);
+        let runtime = if withdrawn {
+            ended_for_a_reopen(runtime, temp.path()).await;
+            let (runtime, _asked, _fail) = launch_with(temp.path(), &mob_id, false, true).await;
+            config.as_object_mut().unwrap().remove("model_choices");
+            attach(&runtime, &config);
+            runtime
+        } else {
+            runtime
+        };
+        approve(&runtime, &decision).await;
+        let outcome = tokio::time::timeout(TURN_BOUND, async {
+            loop {
+                if let OperationState::Outcome(outcome) =
+                    operation_state(&runtime, &host, "change-model").await
+                    && outcome.token() != "pending_decision"
+                {
+                    break outcome;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the approved update settles");
+        let read = runtime
+            .identity_family()
+            .unwrap()
+            .get_with_model(&runtime.mob_handle(), &host, GetAgent::new("scout"))
+            .await
+            .unwrap();
+        if withdrawn {
+            assert_eq!(
+                refusal_of(&outcome),
+                ("change_denied".into(), Some("set.model".into()))
+            );
+            assert_eq!(
+                read.record.agent.spec_digest,
+                before.record.agent.spec_digest
+            );
+        } else {
+            assert_eq!(outcome.token(), "done", "{outcome:?}");
+            assert_eq!(read.selection.unwrap().model.unwrap(), "gpt-5.4-mini");
+        }
+        let _ = runtime.shutdown().await;
+    }
+}
+
+#[test]
+fn new_agent_model_survives_a_turn_and_tool_edits_but_does_not_follow_a_profile_move() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut policy = worker_policy();
+    policy["approval"]["rules"][0]["target"]["profile"] = json!(["worker", "reviewer"]);
+    tools_ruled_as_the_first_rule(&mut policy);
+    policy["model_choices"] = json!({"worker": ["gpt-5.4-mini"]});
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy.clone()));
+    gateway.create(
+        "create-model",
+        json!([{"name": "scout", "profile": "worker", "model": "gpt-5.4-mini"}]),
+    );
+    gateway.turn("scout", "first turn");
+    let edit = |gateway: &mut Gateway, id: &str, set: Value| {
+        let digest = gateway.digest("scout");
+        let updated = gateway.ok(
+            "meta/identity/update",
+            json!({
+                "request_id": id, "name": "scout", "expected_spec_digest": digest, "set": set,
+            }),
+        );
+        assert_eq!(updated["outcome"], "done", "{updated:#}");
+        gateway.get("scout")
+    };
+    let named = edit(&mut gateway, "rename", json!({"display_name": "New name"}));
+    assert_eq!(named["model_override"], "gpt-5.4-mini");
+    let tools = edit(
+        &mut gateway,
+        "add",
+        json!({"tool_overrides": {"tools": ["datetime"]}}),
+    );
+    assert_eq!(tools["model_override"], "gpt-5.4-mini");
+    assert_eq!(tools["tool_overrides"], json!({"tools": ["datetime"]}));
+    let cleared = edit(&mut gateway, "clear", json!({"tool_overrides": {}}));
+    assert!(cleared.get("tool_overrides").is_none());
+    assert_eq!(cleared["model_override"], "gpt-5.4-mini");
+    drop(gateway);
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy));
+    gateway.turn("scout", "after restart");
+    assert_eq!(gateway.get("scout")["model_override"], "gpt-5.4-mini");
+    let moved = edit(&mut gateway, "move", json!({"profile": "reviewer"}));
+    assert_eq!(moved["profile"], "reviewer");
+    assert_eq!(moved["model"], "gpt-5.5");
+    assert!(moved.get("model_override").is_none());
+
+    // Before the first wake, a return would resume the explicitly selected
+    // model with no role transition to consume the reset. Both surfaces
+    // refuse it, and the same operation can still run once the move builds.
+    let back = json!({"request_id": "back", "name": "scout",
+        "expected_spec_digest": moved["spec_digest"], "set": {"profile":"worker"}});
+    let mut plan = back.clone();
+    plan["change"] = json!("update");
+    for refusal in [
+        gateway.refused("meta/identity/plan", plan),
+        gateway.refused("meta/identity/update", back.clone()),
+    ] {
+        assert_eq!(refusal["kind"], "unsupported", "{refusal:#}");
+    }
+    assert_eq!(gateway.digest("scout"), moved["spec_digest"]);
+    gateway.turn("scout", "first turn on reviewer");
+    assert_eq!(gateway.ok("meta/identity/update", back)["outcome"], "done");
+    gateway.turn("scout", "back on worker");
+    let returned = gateway.get("scout");
+    assert_eq!(returned["profile"], "worker");
+    assert!(returned.get("model_override").is_none());
+}
+
+/// Two agents of one profile, in reverse name order: the choice belongs to
+/// the agent, not to the profile, its sibling or a position after sorting.
+#[test]
+fn new_agent_model_is_part_of_the_plan_and_only_its_own_durable_record() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut policy = worker_policy();
+    policy["model_choices"] = json!({"worker": ["gpt-5.4-mini"]});
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy.clone()));
+    let directory = gateway.ok("meta/identity/directory", json!({}));
+    let profiles = directory["profiles"].as_array().unwrap();
+    let worker = profiles.iter().find(|p| p["profile"] == "worker").unwrap();
+    assert_eq!(worker["model"], "gpt-5.5");
+    assert_eq!(worker["model_choices"], json!(["gpt-5.4-mini"]));
+    let mut agents = json!([
+        {"name": "scout", "profile": "worker", "model": "gpt-5.4-mini"},
+        {"name": "ledger", "profile": "worker"},
+    ]);
+    let plan = gateway.ok(
+        "meta/identity/plan",
+        json!({"change": "create", "request_id": "model-pair", "agents": agents}),
+    );
+    assert_eq!(plan["outcome"], "allow");
+    assert!(plan["rendering"].as_str().unwrap().contains("gpt-5.4-mini"));
+    let saved = gateway.create("model-pair", agents.clone());
+    assert_eq!(gateway.create("model-pair", agents.clone()), saved);
+    let reversed = json!([agents[1], agents[0]]);
+    assert_eq!(gateway.create("model-pair", reversed), saved);
+    agents[0].as_object_mut().unwrap().remove("model");
+    let inherited = gateway.ok(
+        "meta/identity/plan",
+        json!({"change": "create", "request_id": "model-pair", "agents": agents}),
+    );
+    for digest in ["request_digest", "subject_digest"] {
+        assert_ne!(inherited[digest], plan[digest]);
+    }
+    let reused = gateway.refused(
+        "meta/identity/create",
+        json!({"request_id": "model-pair", "agents": agents}),
+    );
+    assert_eq!(reused["kind"], "operation_reused");
+    let check = |gateway: &mut Gateway| {
+        let scout = gateway.get("scout");
+        assert_eq!(scout["profile"], "worker");
+        assert_eq!(scout["model"], "gpt-5.4-mini");
+        assert_eq!(scout["model_override"], "gpt-5.4-mini");
+        assert_eq!(
+            scout["spec_digest"],
+            outcome_agent(&saved, "scout")["spec_digest"]
+        );
+        assert_eq!(scout["labels"], json!({}));
+        let ledger = gateway.get("ledger");
+        assert_eq!(ledger["profile"], "worker");
+        assert_eq!(ledger["model"], "gpt-5.5");
+        assert!(ledger.get("model_override").is_none());
+    };
+    check(&mut gateway);
+    drop(gateway);
+    let mut reopened = Gateway::launched_keyless(scratch.path(), Some(policy));
+    check(&mut reopened);
+}
+
+#[test]
+fn new_agent_model_never_turns_invalid_or_unrelated_input_into_inheritance() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut policy = worker_policy();
+    policy["model_choices"] = json!({"worker": ["gpt-5.4-mini"]});
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy));
+    for model in [
+        json!(null),
+        json!(""),
+        json!("  "),
+        json!("gpt-5.4-mini "),
+        json!("gpt\n5"),
+        json!(false),
+        json!({}),
+    ] {
+        let create = json!({
+            "request_id": "bad-choice",
+            "agents": [{"name": "ledger", "profile": "worker"}, {"name": "scout", "profile": "worker", "model": model}],
+        });
+        let mut plan = create.clone();
+        plan["change"] = json!("create");
+        for refusal in [
+            gateway.refused("meta/identity/plan", plan),
+            gateway.refused("meta/identity/create", create),
+        ] {
+            assert_eq!(refusal["kind"], "invalid_request", "{refusal:#}");
+            assert_eq!(refusal["field"], "agents[1].model", "{refusal:#}");
+        }
+    }
+    let refusal = gateway.refused("meta/identity/create", json!({
+        "request_id": "bad-field",
+        "agents": [{"name": "scout", "profile": "worker", "model": "gpt-5.4-mini", "provider": "openai"}],
+    }));
+    assert_eq!(refusal["kind"], "invalid_request", "{refusal:#}");
+    for name in ["ledger", "scout"] {
+        assert_eq!(
+            gateway.refused("meta/identity/get", json!({"name": name}))["kind"],
+            "identity_unknown"
+        );
+    }
+}
+
+#[test]
+fn new_agent_model_choices_narrow_but_never_grant_a_profile_or_a_route() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut policy = worker_policy();
+    policy["model_choices"] = json!({
+        "worker": ["gpt-5.4-mini", "gemini-3.8-flash", "no-such-route"],
+        "reviewer": ["gpt-5.4-mini"],
+    });
+    let mut gateway = Gateway::launched_keyless(scratch.path(), Some(policy));
+    let page = gateway.ok("meta/identity/directory", json!({}));
+    let profiles = page["profiles"].as_array().unwrap();
+    let worker = profiles
+        .iter()
+        .find(|row| row["profile"] == "worker")
+        .unwrap();
+    assert_eq!(worker["model_choices"], json!(["gpt-5.4-mini"]));
+    let reviewer = profiles
+        .iter()
+        .find(|row| row["profile"] == "reviewer")
+        .unwrap();
+    assert_eq!(reviewer["model_choices"], json!([]));
+    for (profile, model) in [
+        ("worker", "gemini-3.8-flash"),
+        ("worker", "no-such-route"),
+        ("worker", "gpt-5.4"),
+        ("reviewer", "gpt-5.4-mini"),
+    ] {
+        let create = json!({
+            "request_id": "no-route",
+            "agents": [{"name": "ledger", "profile": "worker"}, {"name": "scout", "profile": profile, "model": model}],
+        });
+        let mut plan = create.clone();
+        plan["change"] = json!("create");
+        for refusal in [
+            gateway.refused("meta/identity/plan", plan),
+            gateway.refused("meta/identity/create", create),
+        ] {
+            assert_eq!(refusal["kind"], "change_denied", "{refusal:#}");
+            if profile == "worker" {
+                assert_eq!(refusal["field"], "agents[1].model", "{refusal:#}");
+            }
+        }
+    }
+    for name in ["ledger", "scout"] {
+        assert_eq!(
+            gateway.refused("meta/identity/get", json!({"name": name}))["kind"],
+            "identity_unknown"
+        );
+    }
+}
+
+/// A downstream consumer may freely replace the public tool value without
+/// using a setter. The model belongs to the identity, never to that value.
+#[test]
+fn new_agent_model_does_not_travel_with_public_tool_assignment() {
+    use meerkat_mob::CreatedIdentitySpec;
+
+    fn retains_auto_traits<T: Send + Sync + std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+    retains_auto_traits::<CreatedIdentitySpec>();
+    let inherited = CreatedIdentitySpec::new("alpha", "worker");
+    let mut alpha = inherited.clone().with_model_override("gpt-5.4-mini");
+    let mut beta = CreatedIdentitySpec::new("beta", "worker");
+    let selected = alpha.clone();
+    assert_ne!(alpha, inherited);
+    assert_ne!(
+        alpha.spec_digest().unwrap(),
+        inherited.spec_digest().unwrap()
+    );
+    assert!(alpha.tool_overrides.is_inherit() && beta.tool_overrides.is_inherit());
+    let same_tools = alpha.tool_overrides == beta.tool_overrides;
+    beta.tool_overrides = alpha.tool_overrides.clone();
+    alpha.tool_overrides = Default::default();
+    assert_eq!(
+        (same_tools, alpha.model_override(), beta.model_override()),
+        (true, Some("gpt-5.4-mini"), None),
+    );
+    assert_eq!(alpha, selected);
+    assert_eq!(
+        alpha.spec_digest().unwrap(),
+        selected.spec_digest().unwrap()
+    );
+    let CreatedIdentitySpec {
+        profile,
+        tool_overrides,
+        ..
+    } = beta;
+    assert_eq!(profile.as_str(), "worker");
+    assert!(tool_overrides.is_inherit());
+}
+
+/// A failed normalization must not match by just the set of names and
+/// the number of submitted choices. A duplicated alpha cannot stand in
+/// for beta's different choice, even when each alpha agrees with the hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_agent_model_duplicate_pending_retry_never_matches_the_held_batch() {
+    use meerkat_meta::identity_creation::CreateWithModels;
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, _asked, _fail) = launch_with(temp.path(), &fresh_mob_id(), false, true).await;
+    let mut config = worker_policy();
+    config["model_choices"] = json!({"worker": ["gpt-5.4-mini", "gpt-5.4"]});
+    config["approval"]["rules"][0]["outcome"] =
+        json!({"kind": "require_approval", "approver": {"id": APPROVERS}});
+    let policy = IdentityCreationPolicy::parse(&config).unwrap().unwrap();
+    assert!(runtime.attach_identity_policy(Arc::new(policy), IdentityFamilyOptions::new()));
+    let family = runtime.identity_family().unwrap();
+    let mob = runtime.mob_handle();
+    let host = ChangeRequester::host("rpc");
+    let operation = OperationId::for_request(&host.recorded(), "held-models").unwrap();
+    let call = |agents: Value| {
+        let request = CreateWithModels::parse(json!({"agents": agents})).unwrap();
+        IdentityChangeCall::create_with_models(operation.clone(), request)
+    };
+    let alpha = json!({"name": "alpha", "profile": "worker", "model": "gpt-5.4-mini"});
+    let beta = json!({"name": "beta", "profile": "worker", "model": "gpt-5.4"});
+    let held = family.change(&mob, &host, call(json!([alpha, beta]))).await;
+    let decision = decision_of(&held);
+    let retry = call(json!([alpha, alpha, {"name": "beta", "profile": "worker"}]));
+    let answer = family.change(&mob, &host, retry).await;
+    let IdentityOutcome::Refused(refusal) = answer else {
+        panic!("a different selection was mistaken for the pending request: {answer:?}")
+    };
+    assert_eq!(refusal.kind_token(), "operation_reused");
+    let replay = family.change(&mob, &host, call(json!([beta, alpha]))).await;
+    assert_eq!(decision_of(&replay), decision);
+    approve(&runtime, &decision).await;
+    assert_eq!(
+        model_choice_outcome(&runtime, &operation).await.token(),
+        "done"
+    );
+    for (name, model) in [("alpha", "gpt-5.4-mini"), ("beta", "gpt-5.4")] {
+        let read = family
+            .get_with_model(&mob, &host, GetAgent::new(name))
+            .await
+            .unwrap();
+        assert_eq!(
+            read.selection.unwrap().model_override.unwrap().as_str(),
+            model
+        );
+    }
+    let _ = runtime.shutdown().await;
+}
+
+fn held_model_policy() -> Arc<IdentityCreationPolicy> {
+    let mut config = worker_policy();
+    config["model_choices"] = json!({"worker": ["gpt-5.4-mini"]});
+    config["approval"]["rules"][0]["outcome"] =
+        json!({"kind": "require_approval", "approver": {"id": APPROVERS}});
+    Arc::new(IdentityCreationPolicy::parse(&config).unwrap().unwrap())
+}
+
+async fn hold_model_choice(runtime: &UnifiedRuntime, operation: &OperationId) -> String {
+    use meerkat_core::approval::decision::DecisionId;
+    use meerkat_meta::identity_creation::CreateWithModels;
+    assert!(runtime.attach_identity_policy(held_model_policy(), IdentityFamilyOptions::new()));
+    let family = runtime.identity_family().unwrap();
+    let mob = runtime.mob_handle();
+    let host = ChangeRequester::host("rpc");
+    let request = CreateWithModels::parse(json!({"agents": [
+        {"name": "scout", "profile": "worker", "model": "gpt-5.4-mini"},
+        {"name": "ledger", "profile": "worker"},
+    ]}))
+    .unwrap();
+    let call = IdentityChangeCall::create_with_models(operation.clone(), request);
+    let preview = family
+        .read(&mob, &host, IdentityRead::Plan(Box::new(call.clone())))
+        .await
+        .unwrap();
+    let IdentityReadAnswer::Plan(preview) = preview else {
+        panic!("not a create preview")
+    };
+    assert!(preview.rendering.contains("gpt-5.4-mini"));
+    let held = family.change(&mob, &host, call.clone()).await;
+    let decision_id = decision_of(&held);
+    assert_eq!(
+        decision_of(&family.change(&mob, &host, call).await),
+        decision_id
+    );
+    let row = runtime
+        .durable_decisions()
+        .owner()
+        .get(&DecisionId::new(decision_id.as_str()).unwrap())
+        .unwrap();
+    assert_eq!(
+        row.descriptor.subject_digest.as_str(),
+        preview.subject_digest.as_str()
+    );
+    // The two 0.9.23 consequence tags. An older executor must reject the
+    // saved body rather than drop the model and commit an unreviewed create.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum PriorEffect {
+        PeerNeedsApproval,
+        AuthorityField,
+    }
+    let held_body = meerkat_meta::identity_creation::HeldIdentityChange::of(&row).unwrap();
+    let selected = held_body
+        .request
+        .consequences
+        .iter()
+        .find(|item| {
+            matches!(
+                item.effect,
+                meerkat_meta::identity_creation::ConsequenceEffect::ModelSelection { .. }
+            )
+        })
+        .expect("the decision saves the selected model");
+    let effect = serde_json::to_value(&selected.effect).unwrap();
+    assert_eq!(effect["kind"], "model_selection");
+    assert!(serde_json::from_value::<PriorEffect>(effect).is_err());
+    let other = IdentityChangeCall::new(
+        operation.clone(),
+        create_of(json!([
+            {"name": "scout", "profile": "worker"}, {"name": "ledger", "profile": "worker"},
+        ])),
+    );
+    let outcome = family.change(&mob, &host, other).await;
+    assert!(
+        outcome.to_json().to_string().contains("operation_reused"),
+        "{outcome:?}"
+    );
+    assert!(
+        family
+            .get_with_model(&mob, &host, GetAgent::new("scout"))
+            .await
+            .is_err()
+    );
+    decision_id
+}
+
+async fn model_choice_outcome(
+    runtime: &UnifiedRuntime,
+    operation: &OperationId,
+) -> IdentityOutcome {
+    let family = runtime.identity_family().unwrap();
+    let mob = runtime.mob_handle();
+    let host = ChangeRequester::host("rpc");
+    let deadline = std::time::Instant::now() + TURN_BOUND;
+    loop {
+        if let IdentityReadAnswer::Operation(OperationState::Outcome(outcome)) = family
+            .read(&mob, &host, IdentityRead::Operation(operation.clone()))
+            .await
+            .unwrap()
+            && outcome.token() != "pending_decision"
+            // Approval can commit the receipt just before the actor publishes
+            // its entries. Wait for every created agent to be visible before
+            // reading their model choices. A refusal has no entries to await.
+            && !matches!(&outcome, IdentityOutcome::Done { agents, .. }
+                if agents.iter().any(|agent| agent.seat.is_none()))
+        {
+            return outcome;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the decision never settled or its created agents never became visible"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_agent_model_approved_choice_reaches_just_the_selected_member() {
+    use meerkat_meta::identity_creation::core_member_name;
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, _asked, _fail) = launch_with(temp.path(), &fresh_mob_id(), false, true).await;
+    let host = ChangeRequester::host("rpc");
+    let operation = OperationId::for_request(&host.recorded(), "approve-model").unwrap();
+    let decision = hold_model_choice(&runtime, &operation).await;
+    approve(&runtime, &decision).await;
+    let outcome = model_choice_outcome(&runtime, &operation).await;
+    assert_eq!(outcome.token(), "done", "{outcome:?}");
+    let mob = runtime.mob_handle();
+    let family = runtime.identity_family().unwrap();
+    for (agent, expected) in [("scout", "gpt-5.4-mini"), ("ledger", "gpt-5.5")] {
+        let read = family
+            .get_with_model(&mob, &host, GetAgent::new(agent))
+            .await
+            .unwrap();
+        let selection = read.selection.unwrap();
+        assert_eq!(selection.model.as_deref(), Some(expected));
+        assert_eq!(selection.model_override.is_some(), agent == "scout");
+        let member = core_member_name(agent).unwrap();
+        let profile = mob.effective_member_profile(&member).await.unwrap();
+        assert_eq!(profile.model, expected, "{agent}");
+    }
+    assert_eq!(
+        mob.definition()
+            .resolve_inline_profile(&ProfileName::from("worker"))
+            .unwrap()
+            .model,
+        "gpt-5.5"
+    );
+    let _ = runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_agent_model_withdrawn_while_held_refuses_the_whole_approved_batch() {
+    let temp = tempfile::tempdir().unwrap();
+    let mob_id = fresh_mob_id();
+    let host = ChangeRequester::host("rpc");
+    let operation = OperationId::for_request(&host.recorded(), "withdraw-model").unwrap();
+    let (runtime, _asked, _fail) = launch_with(temp.path(), &mob_id, false, true).await;
+    let decision = hold_model_choice(&runtime, &operation).await;
+    ended_for_a_reopen(runtime, temp.path()).await;
+    let (runtime, _asked, _fail) = launch_with(temp.path(), &mob_id, false, true).await;
+    let current = IdentityCreationPolicy::parse(&worker_policy())
+        .unwrap()
+        .unwrap();
+    assert!(runtime.attach_identity_policy(Arc::new(current), IdentityFamilyOptions::new()));
+    approve(&runtime, &decision).await;
+    let outcome = model_choice_outcome(&runtime, &operation).await;
+    assert_eq!(outcome.token(), "refused", "{outcome:?}");
+    let IdentityOutcome::Refused(refusal) = outcome else {
+        panic!("the decision was not refused")
+    };
+    assert_eq!(refusal.kind_token(), "change_denied");
+    assert_eq!(refusal.field.as_deref(), Some("agents[0].model"));
+    let family = runtime.identity_family().unwrap();
+    for name in ["scout", "ledger"] {
+        assert!(
+            family
+                .get_with_model(&runtime.mob_handle(), &host, GetAgent::new(name))
+                .await
+                .is_err()
+        );
+    }
+    let _ = runtime.shutdown().await;
 }
 
 /// The plan of every change shows, through the launch's own family, the
@@ -6847,16 +7832,16 @@ async fn the_schedules_that_target_an_agent_follow_its_archive_unarchive_and_rem
     assert_eq!(state(&held).await, (Paused, false), "a pause by name stays");
     assert_eq!(state(&other).await, (Active, false), "another agent's");
 
-    // The same archive asked again: its outcome again, no schedules said,
-    // nothing changed.
+    // A retry reports the schedules still paused for this agent.
     let again = ask(
         "r-2",
         IdentityChangeSpec::Archive(agent_ref("scout", &scout)),
     )
     .await;
     assert_eq!(again.token(), "done", "{again:?}");
-    assert!(
-        again.to_json()["agents"][0].get("schedules").is_none(),
+    assert_eq!(
+        said(&again.to_json()["agents"][0]["schedules"]),
+        ("paused".to_owned(), 2, names(&["daily", "weekly"])),
         "{again:?}"
     );
     assert_eq!(state(&daily).await, (Paused, true));
@@ -6899,6 +7884,7 @@ async fn the_schedules_that_target_an_agent_follow_its_archive_unarchive_and_rem
     )
     .await;
     assert_eq!(stale.token(), "done", "{stale:?}");
+    assert!(stale.to_json()["agents"][0].get("schedules").is_none());
     assert_eq!(state(&daily).await, (Active, false));
 
     // A removal ends every schedule that targets the agent.
@@ -6923,6 +7909,16 @@ async fn the_schedules_that_target_an_agent_follow_its_archive_unarchive_and_rem
     for ended in [&daily, &weekly, &held] {
         assert_eq!(state(ended).await.0, Deleted);
     }
+    let retry = ask(
+        "r-4",
+        IdentityChangeSpec::Remove(agent_ref("scout", &scout)),
+    )
+    .await;
+    assert_eq!(
+        said(&retry.to_json()["agents"][0]["schedules"]),
+        ("ended".to_owned(), 0, vec![]),
+        "a removal retry counts only schedules ended on this pass"
+    );
     assert_eq!(state(&other).await, (Active, false), "another agent's");
 
     // A change that stops nobody says nothing of schedules.
@@ -11682,10 +12678,30 @@ fn the_host_reads_an_agents_tools_and_wakes_nothing() {
             .unwrap_or_else(|| panic!("no entry of {tool}: {page:#}"))
             .clone()
     };
+    // The same native summaries on a profile and a dormant agent, regardless
+    // of who can edit the entries. No patch grammar or model instructions.
+    let assert_descriptions = |page: &Value| {
+        for (name, summary) in [
+            ("task_create", "Create a new task in the project task list"),
+            ("datetime", "Get the current date and time."),
+            (
+                "apply_patch",
+                "Apply a patch that adds, deletes, updates, or moves files.",
+            ),
+            ("no_action", "End this turn without acting."),
+        ] {
+            assert_eq!(
+                entry_in(page, name)["description"].as_str(),
+                Some(summary),
+                "{name}"
+            );
+        }
+    };
     let refused = json!({"allowed": false, "reason": "access_denied"});
     let allowed = json!({"allowed": true});
 
     let of_the_profile = gateway.ok("meta/identity/tools", json!({"profile": "worker"}));
+    assert_descriptions(&of_the_profile);
     assert_eq!(of_the_profile["profile"], json!("worker"));
     assert!(
         of_the_profile.get("spec_digest").is_none(),
@@ -11766,7 +12782,15 @@ fn the_host_reads_an_agents_tools_and_wakes_nothing() {
             assert_eq!(entry["title"], entry["name"], "{family}: {entry:#}");
             assert_eq!(entry["profile"], unit["preset"], "{family}: {entry:#}");
             assert!(entry.get("stored").is_none(), "{family}: {entry:#}");
-            assert!(entry.get("description").is_none(), "{family}: {entry:#}");
+            if family == "builtins" {
+                assert!(
+                    entry["description"].as_str().is_some_and(|s| !s.is_empty()),
+                    "missing native description for {}",
+                    entry["name"]
+                );
+            } else {
+                assert!(entry.get("description").is_none(), "{family}: {entry:#}");
+            }
             assert_eq!(entry["add"], refused, "{family}: {entry:#}");
             assert_eq!(entry["hand_back"], refused, "{family}: {entry:#}");
         }
@@ -11798,6 +12822,7 @@ fn the_host_reads_an_agents_tools_and_wakes_nothing() {
     // An agent its host configures.
     let record = gateway.get(HOST_A);
     let of_the_agent = gateway.ok("meta/identity/tools", json!({"name": HOST_A}));
+    assert_descriptions(&of_the_agent);
     assert_eq!(of_the_agent["profile"], json!("worker"));
     assert_eq!(
         of_the_agent["spec_digest"], record["spec_digest"],
@@ -11876,6 +12901,7 @@ fn the_host_reads_an_agents_tools_and_wakes_nothing() {
     let second = tempfile::tempdir().unwrap();
     let mut gateway = Gateway::launched_keyless(second.path(), Some(policy));
     let admitted = gateway.ok("meta/identity/tools", json!({"profile": "worker"}));
+    assert_descriptions(&admitted);
     assert_eq!(admitted["can_change"], json!(true), "{admitted:#}");
     assert!(admitted.get("change_refusal").is_none(), "{admitted:#}");
     assert_eq!(admitted["access_configured"], json!(true), "{admitted:#}");
@@ -11928,19 +12954,10 @@ fn the_host_reads_an_agents_tools_and_wakes_nothing() {
     }
 }
 
-/// One agent's single added tool reaches that agent's next build without
-/// the rest of its family, and never its sibling, through the real gateway
-/// process with no provider key. Two agents of one profile that has no
-/// built-in tools, a target and a sibling. One tool of the built-in family
-/// is added to the target: stored at once as that tool alone (the family's
-/// own switch stays as the profile has it), its running member unchanged;
-/// after an archive, an unarchive and a turn its new member has that tool
-/// and no other tool of the family. The sibling is then built anew too:
-/// its new member has none of the family, the added tool included. The
-/// tool is handed back: stored at once, the target's running member still
-/// with it; after the same again its member has none of the family, as
-/// before. The sibling's record and the family's read of it are the same
-/// at every step.
+/// One agent's single added tool reaches its next turn in the same
+/// session, without the rest of its family. The hand-back takes it
+/// away on the next turn. Neither save sends work. A sibling on the
+/// same profile keeps its own tools through both changes.
 ///
 /// The reads are those of the row before this one: READBACK, the family's
 /// read of each agent's tools (`meta/identity/tools`), here with the
@@ -12152,7 +13169,10 @@ fn a_single_added_tool_reaches_the_targets_next_build_without_its_family_and_nev
         json!({
             "name": ADDED,
             "title": ADDED,
+            "description": "Get the current date and time.",
             "profile": "off",
+            "active": live("off"),
+            "usable": {"state":"no"},
             "add": {"allowed": true},
             "hand_back": {"allowed": true},
         }),
@@ -12170,8 +13190,9 @@ fn a_single_added_tool_reaches_the_targets_next_build_without_its_family_and_nev
     let state = scratch.path().join("state");
     assert_saved_choices(&mut gateway, &state, 0);
 
-    // ADD: stored at once, as that tool alone; the running member keeps
-    // what it has.
+    let session = gateway.status(TARGET)["session_id"].clone();
+    assert!(session.is_string());
+    // The save records the one tool and leaves the idle member dormant.
     change(
         &mut gateway,
         TARGET,
@@ -12198,14 +13219,14 @@ fn a_single_added_tool_reaches_the_targets_next_build_without_its_family_and_nev
             "{tool} is not stored: {added:#}"
         );
     }
-    assert_eq!(added["active"], live("off"), "{added:#}");
-    assert!(none_of_the_family(&offered(&mut gateway, TARGET)));
+    assert_ne!(added["active"]["source"], "live", "{added:#}");
+    assert_eq!(gateway.status(TARGET)["session_id"], session);
     assert_eq!(sibling_record(&mut gateway), sibling, "after the add");
     assert_saved_choices(&mut gateway, &state, 1);
 
-    // THE NEXT BUILD: the target's new member has the added tool, and no
-    // other tool of its family.
-    built_anew(&mut gateway, TARGET, "after-add");
+    // Normal delivery takes the choice. No archive, reload or explicit wake.
+    gateway.turn(TARGET, "after add");
+    assert_eq!(gateway.status(TARGET)["session_id"], session);
     let on = unit(&mut gateway, TARGET);
     assert_eq!(on["active"], live("on"), "{on:#}");
     assert_eq!(on["usable"]["state"], json!("yes"), "{on:#}");
@@ -12255,7 +13276,7 @@ fn a_single_added_tool_reaches_the_targets_next_build_without_its_family_and_nev
             .any(|tool| tool == ADDED)
     );
 
-    // HAND BACK: stored at once; the running member still has the tool.
+    // Returning the tool leaves the session in place.
     change(
         &mut gateway,
         TARGET,
@@ -12272,17 +13293,12 @@ fn a_single_added_tool_reaches_the_targets_next_build_without_its_family_and_nev
         entry(&handed_back, ADDED).get("stored").is_none(),
         "{handed_back:#}"
     );
-    assert_eq!(handed_back["active"], live("on"), "{handed_back:#}");
-    assert!(
-        offered(&mut gateway, TARGET)
-            .iter()
-            .any(|tool| tool == ADDED)
-    );
-
+    assert_ne!(handed_back["active"]["source"], "live", "{handed_back:#}");
+    assert_eq!(gateway.status(TARGET)["session_id"], session);
     assert_saved_choices(&mut gateway, &state, 0);
 
-    // THE NEXT BUILD AGAIN: the target has none of the family, as before.
-    built_anew(&mut gateway, TARGET, "after-hand-back");
+    gateway.turn(TARGET, "after hand-back");
+    assert_eq!(gateway.status(TARGET)["session_id"], session);
     let back = unit(&mut gateway, TARGET);
     assert_eq!(back, before, "the target is as it was before the add");
     assert!(none_of_the_family(&offered(&mut gateway, TARGET)));
@@ -12614,15 +13630,16 @@ fn observe_isolation(row: &str) {
 ///
 /// Target and sibling of one profile, which has no built-in tools. One
 /// tool of the built-in family ([`OUTCOME_TOOL`], read-only) is added to
-/// the target's record, and the target is built anew. Then, a marked turn
-/// each: the target calls the added tool, which is offered and answers
+/// the running target's record. Its next ordinary turn uses the tool on
+/// the original session. In successive marked turns,
+/// the target calls the added tool, which is offered and answers
 /// with its own result; the target calls another tool of the family
 /// ([`OUTCOME_OTHER_TOOL`]), which is not offered, and the call is refused
 /// with the typed code `access_denied` (the build holds the rest of the
 /// family back from the member); the sibling calls the added tool and the
 /// other one, neither offered, both answered `tool_not_found` (it has
-/// none of the family). The tool is handed back and the target built
-/// anew: its call of the tool is answered as not there again, as before
+/// none of the family). The tool is handed back and the next turn
+/// again receives the missing-tool response, as before
 /// the add. Beside the outcomes stands the family's read of the same
 /// agent.
 #[test]
@@ -12653,22 +13670,6 @@ fn a_member_calls_the_single_tool_added_for_it_and_no_other_of_its_family_nor_do
         let answer = gateway.ok(method, params);
         let outcome = answer["outcome"].clone();
         assert_eq!(outcome, json!("done"), "{method} {request_id}: {answer:#}");
-    }
-    // The target's next build: archived and unarchived; its next turn
-    // builds its member.
-    fn rebuilt(gateway: &mut Gateway, step: &str) {
-        change(
-            gateway,
-            "meta/identity/archive",
-            &format!("{step}-archive"),
-            None,
-        );
-        change(
-            gateway,
-            "meta/identity/unarchive",
-            &format!("{step}-unarchive"),
-            None,
-        );
     }
     // One marked turn of an agent, and what its call came to. The tag
     // says which tool the scripted model calls ([`outcome_tool`]).
@@ -12776,8 +13777,10 @@ fn a_member_calls_the_single_tool_added_for_it_and_no_other_of_its_family_nor_do
     assert_eq!(sibling_before, not_there);
     assert_eq!(unit(&mut gateway, TARGET)["active"], live("off"));
 
-    // THE ADD AND THE TARGET'S NEXT BUILD: the record holds the one tool
-    // and no family.
+    let session = gateway.status(TARGET)["session_id"].clone();
+    assert!(session.is_string());
+    let sibling_session = gateway.status(SIBLING)["session_id"].clone();
+    // The record holds the one tool and no family.
     change(
         &mut gateway,
         "meta/identity/update",
@@ -12789,7 +13792,7 @@ fn a_member_calls_the_single_tool_added_for_it_and_no_other_of_its_family_nor_do
         json!({"tools": [OUTCOME_TOOL]}),
         "the record holds the one tool and no family"
     );
-    rebuilt(&mut gateway, "add");
+    assert_eq!(model.requests().len(), 4, "the save sent no work");
     // The target calls the added tool: it runs and answers.
     let target_added = called(&mut gateway, &model, TARGET, "added-target");
     // The target calls another tool of the same family: refused.
@@ -12820,16 +13823,20 @@ fn a_member_calls_the_single_tool_added_for_it_and_no_other_of_its_family_nor_do
         "the sibling's record holds no tool"
     );
 
-    // THE HAND-BACK AND THE TARGET'S NEXT BUILD: not there again.
+    assert_eq!(gateway.status(TARGET)["session_id"], session);
+    assert_eq!(gateway.status(SIBLING)["session_id"], sibling_session);
+    // The hand-back also takes effect on a normal delivery.
     change(
         &mut gateway,
         "meta/identity/update",
         "hand-back-1",
         Some(json!({"tool_overrides": {}})),
     );
-    rebuilt(&mut gateway, "hand-back");
+    assert_eq!(model.requests().len(), 12, "the hand-back sent no work");
     let target_back = called(&mut gateway, &model, TARGET, "back-target");
     assert_eq!(target_back, not_there);
+    assert_eq!(gateway.status(TARGET)["session_id"], session);
+    assert_eq!(gateway.status(SIBLING)["session_id"], sibling_session);
     assert_eq!(unit(&mut gateway, TARGET)["active"], live("off"));
 
     // Two requests a call, seven calls. Each carries exactly the headers
@@ -12837,6 +13844,18 @@ fn a_member_calls_the_single_tool_added_for_it_and_no_other_of_its_family_nor_do
     // target is the one path with no query.
     let requests = model.requests();
     assert_eq!(requests.len(), 14);
+    // The same transcript crosses both release boundaries. The sibling's
+    // marked prompts never enter this member's context.
+    let contains = |index: usize, tag: &str| {
+        requests[index].body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .any(|message| chat_text(message).contains(&format!("{OUTCOME_MARK}{tag}")))
+    };
+    assert!(contains(4, "before-target"));
+    assert!(contains(12, "before-target") && contains(12, "added-target"));
+    assert!(!contains(12, "before-sibling") && !contains(12, "added-sibling"));
     for request in &requests {
         assert_eq!(
             request.header_names, MODEL_REQUEST_HEADERS,

@@ -681,7 +681,37 @@ async fn a_frame_with_no_member_witness_is_shown_to_an_administrator_only() {
             .contains(&made)
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // A pass writes the frames of a session's messages in the messages'
+    // order, and the passes of one session run one at a time. The reply to
+    // the last spawn turn stands after every call in the side chat's
+    // history: once it is on the page from that history, a pass has gone
+    // through every call. A pass writes nothing under another member's
+    // name: what a spawn call says to the member it makes is that member's
+    // kickoff, written when the spawn's own console event is projected, and
+    // the turn's live terminal follows every console event of the turn. So
+    // the page is read until it holds both. No fixed wait stands for
+    // either: a pass may wait five seconds behind the one before it.
+    let last_reply = format!("spawned-{UNSEATED}");
+    eventually(
+        "the side chat's page holds its reply to the last spawn turn, saved and live",
+        || async {
+            let frames =
+                serde_json::from_str::<Value>(&window(&app, Some(&root), Some(SIDE)).await)
+                    .ok()
+                    .and_then(|page| page["frames"].as_array().cloned())
+                    .unwrap_or_default();
+            let saved = frames.iter().any(|frame| {
+                frame["payload"]["source_event_type"] == json!("session_history")
+                    && frame.to_string().contains(&last_reply)
+            });
+            let live_terminal = frames.iter().any(|frame| {
+                frame["kind"] == json!("interaction_complete")
+                    && frame.to_string().contains(&last_reply)
+            });
+            saved && live_terminal
+        },
+    )
+    .await;
 
     // The spawn that ran: the outcome of `mob_spawn_member` names no
     // session, so no kickoff record is written. The member it made shows its
@@ -747,19 +777,33 @@ async fn a_frame_with_no_member_witness_is_shown_to_an_administrator_only() {
         .await
         .expect("a shared member takes the helper's name");
     send_as(&app, &alice, SIDE, "again", "TAG|again|").await;
-    eventually("the side chat's history is read again", || async {
-        serde_json::from_str::<Value>(&window(&app, Some(&root), Some(SIDE)).await)
-            .ok()
-            .and_then(|page| page["frames"].as_array().cloned())
-            .unwrap_or_default()
-            .iter()
-            .any(|frame| {
+    eventually(
+        "the side chat's history is read again, and its turn has ended",
+        || async {
+            let frames =
+                serde_json::from_str::<Value>(&window(&app, Some(&root), Some(SIDE)).await)
+                    .ok()
+                    .and_then(|page| page["frames"].as_array().cloned())
+                    .unwrap_or_default();
+            let saved = frames.iter().any(|frame| {
                 frame["payload"]["source_event_type"] == json!("session_history")
                     && frame.to_string().contains("reply-again")
-            })
-    })
+            });
+            let live_terminal = frames.iter().any(|frame| {
+                frame["kind"] == json!("interaction_complete")
+                    && frame.to_string().contains("reply-again")
+            });
+            saved && live_terminal
+        },
+    )
     .await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The saved reply stands last in the side chat's history, and a pass
+    // goes through the messages in their order: the pass that wrote the
+    // reply had by then gone through the spawn calls it read again, and a
+    // frame it had written under the helper's name would stand before the
+    // reply. This turn holds no spawn call, so none of its console events
+    // writes a kickoff; its live terminal, the last of them, is waited for
+    // all the same.
     let kickoffs = serde_json::from_str::<Value>(&window(&app, Some(&root), Some(HELPER)).await)
         .ok()
         .and_then(|page| page["frames"].as_array().cloned())

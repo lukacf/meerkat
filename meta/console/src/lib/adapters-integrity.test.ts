@@ -133,6 +133,20 @@ for (const [name, mapper] of [["stock", stock], ["shared", shared]] as const) {
     assert.equal(delivered.length, 1);
   });
 
+  test(`${name}: an unreadable send status calls for inspection without declaring failure`, () => {
+    const entries = mapper(null, [
+      frame("input", "user_input", { content: "Leave the request intact" }, { status: "unrecognized", interactionId: "future-run" }),
+    ], options);
+    const user = entries.find(entry => entry.identity.role === "user");
+    assert(user);
+    assert.equal(conversationEntryText(user), "Leave the request intact");
+    const status = entries.find(entry => entry.kind === "message" && entry.identity.role === "system");
+    assert(status && status.kind === "message");
+    assert.match(status.text ?? "", /Check the runtime before sending it again/);
+    assert.equal(status.interactionId, "future-run");
+    assert.equal(entries.length, 2);
+  });
+
   test(`${name}: failure-looking input text does not invent a delivery failure`, () => {
     for (const status of [undefined, "accepted", "delivered", "completed", "pending", "unknown"]) {
       const entries = mapper(null, [frame("input", "user_input", { content: "Message delivery failed. delivery_failed" }, { status })], options);

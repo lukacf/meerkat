@@ -237,8 +237,11 @@ pub struct DeclaredEntry {
     /// which are no lifecycle fact: a change of them alone is no new life
     /// and no restamp (a store-owned identity's label change excepted: its
     /// update restamps its member with its row's labels, see
-    /// [`super::MobHandle::update_store_owned_identity`]). The spec's launch
-    /// mode is not read: the apply decides the session.
+    /// [`super::MobHandle::update_store_owned_identity`]; and the labels a
+    /// roster-owned identity's declaration names are the declaration's
+    /// wherever the apply seats its member or leaves it on its seat, see
+    /// [`Self::declared_labels`]). The spec's launch mode is not read: the
+    /// apply decides the session.
     pub spec: SpawnMemberSpec,
     /// Whether the host holds the identity's creation for its held protocol
     /// ([`super::MobHandle::spawn_held_until`]): an identity never created
@@ -257,6 +260,47 @@ pub struct DeclaredEntry {
     /// host composed, or the identity's lifecycle facts only. No member is
     /// built from facts only ([`DeclaredBuild::FactsOnly`]).
     pub build: DeclaredBuild,
+    /// The labels the host's declaration of a roster-owned identity names,
+    /// as the host states them, whatever the declaration carries of the
+    /// member build ([`Self::with_declared_labels`]). The declaration is
+    /// the authority for the keys it names, at every step of the apply that
+    /// seats the identity's member or leaves it on its seat:
+    ///
+    /// - A member the apply seats from the spec (an owed seat, a rotation, a
+    ///   fresh life) is seated with them: they are set over the labels of
+    ///   the build the spec carries, so a label the host's build step gave
+    ///   another value reads as declared from the seat on.
+    /// - A member the apply keeps ([`DeclaredEntryOutcome::Kept`]) takes
+    ///   them on its roster entry: a key the entry lacks is added and a key
+    ///   it holds under another value takes the declared one. Nothing else
+    ///   changes: no seat row, no successor, nothing built or woken, and a
+    ///   live member's own session keeps the labels it was built with until
+    ///   its next build. The journal keeps the labels of the member's last
+    ///   seat row, so every start's declaration is followed again.
+    /// - A member the apply restamps ([`DeclaredEntryOutcome::Restamped`],
+    ///   [`DeclaredEntryOutcome::RoleMigrated`]) takes them on its roster
+    ///   entry in the same step, and its successor's seat row carries them.
+    /// - A member whose step waits or is held takes them on its roster
+    ///   entry all the same, since a label is no part of that step: a
+    ///   restamp or a rotation that waits for its member's work
+    ///   ([`DeclaredEntryOutcome::Deferred`]), and a role move the apply
+    ///   holds because no migration is declared for it
+    ///   ([`DeclaredEntryOutcome::RoleMigrationHeld`]).
+    ///
+    /// A member its host seats itself, outside the apply (an identity
+    /// hosted on its first use, a successor the host respawns or rotates
+    /// in), carries the labels of that spawn: the host states the declared
+    /// ones on it with [`SpawnMemberSpec::seat_declared_labels`], and
+    /// without that call the member takes them at the next apply that
+    /// keeps it.
+    ///
+    /// Every other key of the member is left as its seat has it: a label
+    /// only the host's build step sets, and a label the declaration stops
+    /// naming. A restamp carries such a label over, and it goes when the
+    /// member is seated again from a spec. `None` declares nothing about
+    /// labels; a candidate composition follows none; and a store-owned
+    /// identity's labels are its row's.
+    pub declared_labels: Option<BTreeMap<String, String>>,
 }
 
 impl DeclaredEntry {
@@ -269,6 +313,42 @@ impl DeclaredEntry {
             held_creation: false,
             preparation: crate::identity::IdentityPreparationMode::None,
             build: DeclaredBuild::Composed,
+            declared_labels: None,
+        }
+    }
+
+    /// The labels the host's declaration names for the identity
+    /// ([`Self::declared_labels`]).
+    #[must_use]
+    pub fn with_declared_labels(mut self, labels: BTreeMap<String, String>) -> Self {
+        self.declared_labels = Some(labels);
+        self
+    }
+
+    /// What the labels a declaration names do where the apply collects its
+    /// entries ([`Self::declared_labels`]).
+    ///
+    /// A declaration under created custody states none, whatever its host
+    /// wrote: a store-owned identity's labels are its row's, so they are
+    /// dropped here, before a seat or a kept member could take them. This
+    /// is the one place that custody is asked about them.
+    ///
+    /// A roster-owned identity's are set over the labels of the member
+    /// build its spec carries, by the one seat rule
+    /// ([`SpawnMemberSpec::seat_declared_labels`]): every member the apply
+    /// builds from the spec is then seated with them. A declaration of
+    /// lifecycle facts only builds no member; its labels go on to the
+    /// declaration step, which sets them on a member it leaves on its seat.
+    fn seat_declared_labels(&mut self) {
+        if self.spec.created_custody {
+            self.declared_labels = None;
+            return;
+        }
+        if !self.build.carries_member_build() {
+            return;
+        }
+        if let Some(named) = self.declared_labels.as_ref() {
+            self.spec.seat_declared_labels(named);
         }
     }
 
@@ -480,7 +560,9 @@ pub enum DeclaredEntryOutcome {
         history_unavailable: Option<HistoryUnavailable>,
     },
     /// The identity's member keeps its seat: nothing was written. A change
-    /// of descriptive facets alone answers this, and so does a change of
+    /// of descriptive facets alone answers this (the labels a roster-owned
+    /// declaration states are set on the member's roster entry,
+    /// [`DeclaredEntry::declared_labels`]), and so does a change of
     /// placement alone (placement is read only for an identity no member
     /// holds). A store-owned identity's label change answers this too: no
     /// successor is seated for a label, and its idle member is released so
@@ -735,6 +817,11 @@ pub(in crate::runtime) struct IdentityDeclaration {
     /// an authoritative composition would give on the basis that
     /// composition's adoption of the member gives.
     pub(in crate::runtime) legacy: Option<super::identity_entry::ObservedLegacyMember>,
+    /// The labels the host's declaration names
+    /// ([`DeclaredEntry::declared_labels`]). No machine input carries them
+    /// and no verdict reads them: the step that decided the declaration
+    /// follows them on the roster entry of a roster-owned identity it kept.
+    pub(in crate::runtime) declared_labels: Option<BTreeMap<String, String>>,
 }
 
 impl IdentityDeclaration {
@@ -820,6 +907,7 @@ impl DeclarationObservations<'_> {
             preparation_required: !entry.spec.created_custody
                 && super::identity_preparation::preparation_required(entry.preparation),
             legacy: self.legacy_observed.get(identity).copied(),
+            declared_labels: entry.declared_labels.clone(),
         }
     }
 }
@@ -872,6 +960,10 @@ pub(in crate::runtime) struct DeclarationStep {
 /// verdict MobMachine's candidate refusal reports an authoritative
 /// composition would give ([`DeclaredEntryRefusal::NonAuthoritative`]).
 pub(in crate::runtime) struct DecidedDeclaration {
+    /// A committed build edit hands its release to the actor before the
+    /// caller can disappear. This receiver conveys its first result only.
+    pub(in crate::runtime) build_release:
+        Option<crate::tokio::sync::oneshot::Receiver<Result<(), MobError>>>,
     pub(in crate::runtime) verdict: mob_dsl::IdentityEntryVerdict,
     pub(in crate::runtime) runtime_mode: crate::MobRuntimeMode,
     pub(in crate::runtime) archived_session: Option<SessionId>,
@@ -1147,8 +1239,11 @@ impl super::MobHandle {
     ///   the host's, and the apply stores none of them. The member's next
     ///   build applies the host's current ones only through the host's build
     ///   preparer or spawn customizer; the build inputs a seat recorded stay
-    ///   as it recorded them. A change of placement alone keeps the seat too:
-    ///   placement is read only for an identity no member holds.
+    ///   as it recorded them. The labels a roster-owned declaration states
+    ///   ([`DeclaredEntry::declared_labels`]) are the declaration's all the
+    ///   same: the member's roster entry reads them from this apply on, and
+    ///   only the entry changes. A change of placement alone keeps the seat
+    ///   too: placement is read only for an identity no member holds.
     /// - An identity no member holds is seated Dormant: on the session its
     ///   member was last bound to when the identity entry's retirement
     ///   archived it (it comes back as the same identity, history kept, at
@@ -1704,10 +1799,13 @@ impl super::MobHandle {
             }
         }
         let mut declared: BTreeMap<AgentIdentity, DeclaredEntry> = BTreeMap::new();
-        for entry in entries {
+        for mut entry in entries {
             if duplicated.contains(&entry.spec.identity) {
                 continue;
             }
+            // The labels a roster-owned declaration names are the
+            // declaration's on every member the apply builds from its spec.
+            entry.seat_declared_labels();
             declared.insert(entry.spec.identity.clone(), entry);
         }
         for identity in &duplicated {
@@ -1877,6 +1975,7 @@ impl super::MobHandle {
             };
             let request = first_boot_requests.get(&agent_identity);
             let DecidedDeclaration {
+                build_release,
                 verdict,
                 runtime_mode,
                 archived_session,
@@ -1890,6 +1989,17 @@ impl super::MobHandle {
                     continue;
                 }
             };
+            if let Some(release) = build_release {
+                let answer = match release.await {
+                    Ok(Ok(())) => DeclaredEntryOutcome::Kept,
+                    Ok(Err(error)) => failure_outcome(error),
+                    Err(_) => failure_outcome(MobError::LifecycleOperationPending {
+                        intent: format!("release of member '{agent_identity}' after a build edit"),
+                    }),
+                };
+                outcome.entries.insert(agent_identity, answer);
+                continue;
+            }
             match (verdict, request) {
                 // A store-owned update of an archived or pending identity:
                 // its row is the whole change, and no member is acted on.
@@ -2552,9 +2662,9 @@ impl super::MobHandle {
     }
 
     /// Release the idle member of a kept store-owned identity whose row
-    /// records an owed label restamp
-    /// (`CreatedIdentityRecord::label_restamp_owed`), so that its next build
-    /// takes the row's labels. No successor is seated for a label: the
+    /// records an owed label restamp or a build release. The next delivery
+    /// builds from the latest row, including its model and tools.
+    /// No successor is seated for a label or a build change: the
     /// member keeps its session, generation and fence, and with them
     /// whatever is bound to its generation, and no seat row is written.
     /// `None` (the identity is kept as it is) when the declaration is not a
@@ -2600,7 +2710,7 @@ impl super::MobHandle {
     /// Broken member whose row records the owed restamp, whatever broke it
     /// and whichever field the declaration moved: its labels were updated
     /// since its last seat, and its next declaration seats it again.
-    async fn release_for_owed_store_owned_labels(
+    async fn release_for_store_owned_build(
         &self,
         entry: &DeclaredEntry,
     ) -> Option<DeclaredEntryOutcome> {
@@ -2609,21 +2719,26 @@ impl super::MobHandle {
         }
         let identity = &entry.spec.identity;
         let store = self.identity_member.as_ref()?;
-        let labels = match super::identity_change::store_owned_seat_row(
-            store.as_ref(),
-            self.mob_id(),
-            identity,
-        )
-        .await
-        {
-            Ok(super::identity_change::StoreOwnedSeatRow::Row {
-                labels,
-                label_restamp_owed: true,
-                ..
-            }) => labels,
-            Ok(_) => return None,
-            Err(error) => return Some(failure_outcome(error)),
-        };
+        let (labels, build_release_owed, expected) =
+            match super::identity_change::store_owned_seat_row(
+                store.as_ref(),
+                self.mob_id(),
+                identity,
+            )
+            .await
+            {
+                Ok(super::identity_change::StoreOwnedSeatRow::Row {
+                    labels,
+                    label_restamp_owed,
+                    build_release_owed,
+                    build_release_registration,
+                    ..
+                }) if label_restamp_owed || build_release_owed => {
+                    (labels, build_release_owed, build_release_registration)
+                }
+                Ok(_) => return None,
+                Err(error) => return Some(failure_outcome(error)),
+            };
         // MobMachine's fact, read before the release: a Broken member
         // serves nothing, and only its next incarnation is built again.
         // Between the read and the respawn only a host's own respawn of
@@ -2638,8 +2753,16 @@ impl super::MobHandle {
         // member holds work): a label change never interrupts a turn. It
         // keeps the member's session, generation and fence, and no
         // successor follows it for a member that serves.
-        let answered = match self.release_member(identity).await {
-            Ok(()) if broken => self
+        // An edit replay also uses the gated release. Never apply a
+        // resting release to a build edit whose release is still owed.
+        let release = if build_release_owed {
+            self.release_member_for_build_update(identity, expected?)
+                .await
+        } else {
+            self.release_member(identity).await
+        };
+        let answered = match release {
+            Ok(()) if broken && !build_release_owed => self
                 .respawn_member(
                     identity.clone(),
                     super::MemberRespawn::new().with_labels(labels),
@@ -2655,7 +2778,7 @@ impl super::MobHandle {
         };
         match answered {
             Ok(answer) => answer,
-            Err(MobError::UnsupportedForMode { .. }) => None,
+            Err(MobError::UnsupportedForMode { .. }) if !build_release_owed => None,
             Err(error) => Some(failure_outcome(error)),
         }
     }
@@ -2698,7 +2821,7 @@ impl super::MobHandle {
             // the row's labels. No successor is seated for a label (a
             // Broken member alone is seated again).
             mob_dsl::IdentityEntryVerdict::Kept => self
-                .release_for_owed_store_owned_labels(entry)
+                .release_for_store_owned_build(entry)
                 .await
                 .unwrap_or(DeclaredEntryOutcome::Kept),
             mob_dsl::IdentityEntryVerdict::HostedOnFirstUse => {
@@ -2736,7 +2859,12 @@ impl super::MobHandle {
                 // A store-owned identity's restamp seats its row's labels:
                 // the update wrote them into the row, and the seat takes
                 // them in the same rotation. A roster-owned seat keeps its
-                // labels, as the declared apply stores none.
+                // labels, as the declared apply stores none: the ones its
+                // declaration names were set on the member's roster entry
+                // in the declaration step
+                // ([`DeclaredEntry::declared_labels`]), and the successor
+                // is seated with the labels the roster reads, so its seat
+                // row carries them.
                 if entry.spec.created_custody {
                     request = request.with_labels(entry.spec.labels.clone().unwrap_or_default());
                 }

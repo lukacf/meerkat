@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { SeverityStrip, severityBinWords, severityBins } from "./severity-strip";
-import { Swimlanes, type SwimlaneLane, type SwimlaneLink, type SwimlaneMark, type SwimlaneSpan } from "./swimlanes";
+import { Swimlanes, type SwimlaneItem, type SwimlaneLane, type SwimlaneLink, type SwimlaneMark, type SwimlaneSpan } from "./swimlanes";
 
 afterEach(() => {
   cleanup();
@@ -87,6 +87,115 @@ describe("Swimlanes", () => {
     expect(view.queryByTestId("t-link:m-lost")).toBeNull();
     expect(view.getByTestId("t-mark:a-1").getAttribute("data-shape")).toBe("hollow-diamond");
     expect(view.getByTestId("t-problem:p-1").getAttribute("data-tone")).toBe("crit");
+  });
+
+  it("surfaces failures inside a burst and opens the complete group from its single mark", () => {
+    const grouped = vi.fn();
+    const turns: SwimlaneSpan[] = Array.from({ length: 60 }, (_, index) => ({
+      id: "turn-" + index, label: "Turn " + index, lane: "triage", state: index === 22 ? "failed" : "done",
+      start: at(30) + index, end: at(30) + index + 1,
+    }));
+    const view = render(<Swimlanes lanes={LANES} spans={turns} start={T0} end={T1}
+      defaultWidth={856} label="Reviewers" onSelect={vi.fn()} onSelectGroup={grouped} testIdPrefix="d" />);
+    expect(view.container.querySelectorAll("[data-item]")).toHaveLength(1);
+    const mark = view.getByTestId("d-span:turn-0");
+    expect(mark.getAttribute("aria-label")).toContain("60 turns here, 1 failed");
+    expect(mark.querySelector(".cc-lanes__failure")).toBeTruthy();
+    fireEvent.click(mark);
+    expect(grouped.mock.calls[0][1].map((item: SwimlaneItem) => item.id)).toEqual(turns.map(turn => turn.id));
+  });
+
+  it("draws overlapping short turns once per state and lets the keyboard inspect every turn", () => {
+    const onSelect = vi.fn();
+    const turns: SwimlaneSpan[] = Array.from({ length: 200 }, (_, index) => ({
+      id: "turn-" + index, label: "Turn " + index, lane: "triage", state: "done",
+      start: at(30) + index, end: at(30) + index + 1,
+    }));
+    const failed = { ...turns[120], state: "failed" as const, id: "failed" };
+    const view = render(<Swimlanes lanes={LANES} spans={[...turns, failed]} start={T0} end={T1}
+      defaultWidth={856} label="Reviewers" onSelect={onSelect} testIdPrefix="d" />);
+    const svg = view.container.querySelector("svg")!;
+    expect(svg.querySelectorAll("[data-item]")).toHaveLength(2);
+    const failedBar = view.getByTestId("d-span:failed").querySelector("rect")!;
+    expect(failedBar).toBeTruthy();
+    expect(view.getByTestId("d-span:turn-0").getAttribute("aria-label")).toContain("200 turns");
+    for (const [key, index] of [["ArrowRight", 1], ["ArrowRight", 2], ["End", 199], ["Home", 0]] as const) {
+      fireEvent.keyDown(svg, { key });
+      expect(document.activeElement).toBe(view.getByTestId("d-span:turn-" + index));
+      expect(svg.querySelectorAll('[data-item][tabindex="0"]')).toHaveLength(1);
+      expect(svg.querySelectorAll("[data-item]").length).toBeLessThanOrEqual(3);
+      fireEvent.keyDown(svg, { key: "Enter" });
+      expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ id: "turn-" + index }));
+    }
+    // A direct click on the failed bar must win over the completed bar
+    // underneath it, even when both fill the exact same pixels.
+    fireEvent.click(failedBar, { clientX: x(30) + 1, clientY: 34 });
+    expect(onSelect).toHaveBeenLastCalledWith(expect.objectContaining({ id: "failed" }));
+  });
+
+  it("keeps a short turn solid and leaves ink between neighbouring tool ticks", () => {
+    const spans = [2, 60].map((seconds, i) => ({
+      ...SPANS[0], id: String(i), start: at(100), end: at(100 + seconds),
+      ticks: Array.from({ length: 200 }, (_, j) => at(100 + j * 0.3)),
+    }));
+    const view = render(<Swimlanes lanes={LANES} spans={spans} start={T0} end={T1}
+      defaultWidth={856} label="Reviewers" testIdPrefix="d" />);
+    expect(view.getByTestId("d-span:0").querySelectorAll(".cc-lanes__tick")).toHaveLength(0);
+    const ticks = Array.from(view.getByTestId("d-span:1").querySelectorAll(".cc-lanes__tick"), el => Number(el.getAttribute("x1")));
+    expect(ticks.length).toBeGreaterThan(1);
+    expect(ticks.every((value, i) => value >= x(100) + 3 && value <= x(160) - 3 && (!i || value - ticks[i - 1] >= 4))).toBe(true);
+  });
+
+  it("shows dense messages in time buckets and traces exactly the keyboard-selected route", () => {
+    const links = Array.from({ length: 100 }, (_, i) => ({
+      ...LINKS[0], id: `msg-${i}`, at: at(200) + i, label: `Handoff ${i}`,
+    }));
+    const grouped = vi.fn();
+    const view = render(<Swimlanes lanes={LANES} links={links} start={T0} end={T1}
+      defaultWidth={856} label="Reviewers" onSelect={vi.fn()} onSelectGroup={grouped} testIdPrefix="d" />);
+    const svg = view.container.querySelector("svg")!;
+    expect(view.getByTestId("d-lane:messages").textContent).toBe("Messages");
+    expect(svg.querySelectorAll(".cc-lanes__volume")).toHaveLength(1);
+    expect(svg.querySelectorAll(".cc-lanes__link")).toHaveLength(0);
+    fireEvent.keyDown(svg, { key: "End" });
+    expect(svg.querySelectorAll(".cc-lanes__link")).toHaveLength(1);
+    expect(view.container.querySelector(".cc-chart-tip")?.textContent).toContain("Handoff 99");
+    fireEvent.keyDown(svg, { key: "Enter" });
+    expect(grouped.mock.calls[0][0].id).toBe("msg-99");
+    expect(grouped.mock.calls[0][1].length).toBe(100);
+    fireEvent.keyDown(svg, { key: "Escape" });
+    expect(svg.querySelectorAll(".cc-lanes__link")).toHaveLength(0);
+  });
+
+  it("traces a handoff for a mouse that only emits compatibility events", () => {
+    const links = Array.from({ length: 100 }, (_, i) => ({
+      ...LINKS[0], id: `msg-${i}`, at: at(200) + i, label: `Handoff ${i}`,
+    }));
+    const view = render(<Swimlanes lanes={LANES} links={links} start={T0} end={T1}
+      defaultWidth={856} label="Reviewers" onSelect={vi.fn()} />);
+    const mark = view.container.querySelector(".cc-lanes__volume")!;
+    expect(mark).toBeTruthy();
+    fireEvent.mouseMove(mark);
+    expect(view.container.querySelectorAll(".cc-lanes__trace")).toHaveLength(1);
+    fireEvent.mouseLeave(mark.closest("svg")!);
+    expect(view.container.querySelector(".cc-lanes__trace")).toBeNull();
+  });
+
+  it("isolates a local burst even on an otherwise empty axis, but keeps disjoint routes direct", () => {
+    const lanes = [...LANES, { id: "accounts", label: "Accounts" }];
+    const shared = { ...LINKS[0], id: "cross", to: "quiet", at: at(403) };
+    const chart = (second: SwimlaneLink) => (
+      <Swimlanes lanes={lanes} spans={[]} links={[LINKS[0], second]} start={T0} end={T1}
+        defaultWidth={856} label="Handoffs" testIdPrefix="routes" />
+    );
+    const view = render(chart(shared));
+    expect(view.getByTestId("routes-lane:messages")).toBeTruthy();
+    expect(view.container.querySelector(".cc-lanes__link")).toBeNull();
+    view.rerender(chart({ ...shared, from: "accounts" }));
+    expect(view.queryByTestId("routes-lane:messages")).toBeNull();
+    expect(view.container.querySelectorAll(".cc-lanes__link")).toHaveLength(2);
+    view.rerender(chart({ ...shared, at: at(424) }));
+    expect(view.queryByTestId("routes-lane:messages")).toBeNull();
   });
 
   it("shows no problems lane without problems", () => {
@@ -187,6 +296,16 @@ describe("SeverityStrip", () => {
     const svg = view.getByTestId("s-severity-strip").querySelector("svg")!;
     svg.getBoundingClientRect = box(600, 40);
     expect(view.getByTestId("s-strip-bin:0").getAttribute("data-crit")).toBe("1");
+
+    // A touch scroll cancels the gesture. A second pointer cannot commit it.
+    fireEvent.pointerDown(svg, { clientX: 60, button: 0, pointerId: 1 });
+    fireEvent.pointerMove(svg, { clientX: 260, pointerId: 1 });
+    fireEvent.pointerUp(svg, { clientX: 280, pointerId: 2 });
+    expect(svg.querySelector(".cc-sevstrip__band")).toBeTruthy();
+    fireEvent.pointerCancel(svg, { pointerId: 1 });
+    expect(svg.querySelector(".cc-sevstrip__band")).toBeNull();
+    expect(onRange).not.toHaveBeenCalled();
+    expect(onBin).not.toHaveBeenCalled();
 
     // A drag from 60 px to 300 px: a tenth to a half of the window.
     fireEvent.pointerDown(svg, { clientX: 60, button: 0, pointerId: 1 });

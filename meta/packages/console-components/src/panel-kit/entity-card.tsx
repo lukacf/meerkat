@@ -182,9 +182,13 @@ export function EntityCard({
           ) : null}
         </span>
         {status ? <span className="cc-entity__status">{status}</span> : null}
-        {actionsNode}
       </div>
-      {nowNode}
+      {actionsNode ? (
+        <div className="cc-entity__activity">
+          {nowNode}
+          {actionsNode}
+        </div>
+      ) : nowNode}
       {trendNode || figuresNode || time ? (
         <div className="cc-entity__facts">
           {trendNode}

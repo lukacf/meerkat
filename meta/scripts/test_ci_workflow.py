@@ -84,6 +84,11 @@ UNIT_PARTS = [1, 2, 3]
 UNIT_PART_ENV = "${{ matrix.part }}"
 UNIT_PART_FEATURES = "unit-split,unit-part-${PART}"
 UNIT_PART_SELECTION = f"unit part {UNIT_PART_ENV} of {len(UNIT_PARTS)}"
+VOICE_PARTS = """${{ fromJSON(needs.changes.outputs.voice_eligible == 'true' && '["voice"]' || '[1,2,3]') }}"""
+VOICE_FEATURE = "${{ matrix.part == 'voice' && 'unit-voice' || format('unit-part-{0}', matrix.part) }}"
+VOICE_PART_NAME = " (part ${{ matrix.part == 'voice' && 'voice' || format('{0}/3', matrix.part) }})"
+VOICE_PART_SELECTION = "unit part ${{ matrix.part == 'voice' && 'voice' || format('{0} of 3', matrix.part) }}"
+VOICE_CASES = "test(console_voice) | test(gateway_openai_live_registration)"
 COMPILE_PATHS = {
     "rust-unit-build": (
         "Build the lib test archive",
@@ -98,9 +103,9 @@ COMPILE_PATHS = {
     ),
     "rust-voice-lib": (
         "Build the voice lib tests",
-        f'./scripts/repo-cargo test -p meerkat-meta --features "openai-live,{UNIT_PART_FEATURES}" --lib --timings --no-run',
+        './scripts/repo-cargo test -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --lib --timings --no-run',
         "meerkat-meta lib test, features openai-live, filters console_voice and gateway_openai_live_registration, "
-        f"{UNIT_PART_SELECTION}",
+        f"{VOICE_PART_SELECTION}",
     ),
     "console-backends": (
         "Build console acceptance backends",
@@ -118,7 +123,7 @@ def _lib_cases(features, cases):
         'own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"\n'
         'if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi\n'
         f'./scripts/repo-cargo nextest run -p meerkat-meta --features "{features},{UNIT_PART_FEATURES}" --lib '
-        '-E "${cases}" --no-tests=pass --no-fail-fast'
+        '-E "${cases}" --no-tests=fail --no-fail-fast'
     )
 
 
@@ -129,7 +134,24 @@ LIB_TEST_STEPS = {
     ),
     "rust-voice-lib": (
         "Voice lib cases",
-        _lib_cases("openai-live", "test(console_voice) | test(gateway_openai_live_registration)"),
+        f"cases='{VOICE_CASES}'\n"
+        'inventory="${RUNNER_TEMP}/voice-nextest-list.json"\n'
+        'list_voice() {\n'
+        '  ./scripts/repo-cargo nextest list -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --message-format json --lib -E "${cases}" > "${inventory}"\n'
+        '}\n'
+        'if [[ "${PART}" == voice ]]; then\n'
+        '  list_voice\n'
+        '  python3 -I scripts/unit-test-parts.py voice-verify "${inventory}"\n'
+        'else\n'
+        '  own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"\n'
+        '  if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi\n'
+        '  report="${CARGO_TARGET_DIR}/cargo-timings/voice-${GITHUB_SHA}-part${PART}.json"\n'
+        '  if ! list_voice || ! test -s "${inventory}" || ! mv "${inventory}" "${report}"; then\n'
+        '    echo "::warning::Could not retain voice inventory for part ${PART}"\n'
+        '  fi\n'
+        'fi\n'
+        './scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" '
+        '--lib -E "${cases}" --no-tests=fail --no-fail-fast',
     ),
 }
 # The one implementation of the 30-second resource readings and of the
@@ -254,7 +276,15 @@ RELEASE_BUILD_MATRIX = "${{ fromJSON(needs.resolve_release.outputs.build_matrix)
 PUSH_RUNNER_RUNS_ON = ("${{ github.event_name != 'pull_request' && "
                        "fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}")
 PUSH_RUNNER_FALLBACK = "ubuntu-24.04"
-# The jobs of meta-ci.yml that carry it: every job that compiles Rust on a
+# Only the two change classifiers share this narrower selector. A manual
+# dispatch never depends on a pool that starts for a paired main push.
+PAIRED_CLASSIFIER = (
+    "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+    "startsWith(github.event.head_commit.message, 'Release Core and Meta ') && "
+    "contains(github.event.head_commit.message, 'CI-Plan: workspace') && "
+    "fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '\"ubuntu-24.04\"') || 'ubuntu-24.04' }}"
+)
+# The jobs of meta-ci.yml that carry the push runner expression: every job that compiles Rust on a
 # push or a dispatch. The jobs a pull request alone runs keep the hosted
 # image, since a pull request never reads the variable.
 PUSH_RUNNER_JOBS = ["console-backends", "console-fixtures", "flow-editor", "rust-examples",
@@ -299,6 +329,8 @@ def runner_problems(root: Path) -> tuple[list[str], list[str]]:
                                if isinstance(entry, dict) and "runs-on" in entry]
                 if not values:
                     problems.append(f"{where}: runs-on {value} names no matrix label this check can read")
+            elif path == CI_WORKFLOW and name == "changes" and value == PAIRED_CLASSIFIER:
+                values = [PUSH_RUNNER_FALLBACK]
             elif value == PUSH_RUNNER_RUNS_ON:
                 values = [PUSH_RUNNER_FALLBACK]
             elif "${{" in value:
@@ -505,6 +537,21 @@ class CiWorkflowTests(unittest.TestCase):
         live = load(E2E_LIVE_WORKFLOW)["jobs"]["e2e-live"]
         self.assertIn(SETUP_RUST, [uses_of(step) for step in steps_of(live)])
 
+    def test_every_nextest_run_fails_an_empty_selection(self):
+        runs = []
+        for job, spec in load(CI_WORKFLOW)["jobs"].items():
+            for step in steps_of(spec):
+                script = step.get("run", "").replace("\\\n", "")
+                for line in script.splitlines():
+                    if not re.match(r"\s*(?:\./scripts/repo-cargo|cargo-nextest) nextest run\b", line):
+                        continue
+                    runs.append(job)
+                    policy = [word for word in shlex.split(line, comments=True) if word.startswith("--no-tests")]
+                    self.assertEqual(policy, ["--no-tests=fail"], line)
+        self.assertCountEqual(runs, ["test-python", "rust-unit", "rust-examples", "rust-examples",
+                                     "rust-conformance", "rust-integration", "rust-extension-state-lib",
+                                     "rust-voice-lib"])
+
     def test_cargo_runs_one_package_from_the_root_wrapper(self):
         """Cargo runs from the repository's root through ./scripts/repo-cargo,
         for Meta's packages alone: a step in meta/ reaches it through make
@@ -541,8 +588,9 @@ class CiWorkflowTests(unittest.TestCase):
         # Two more than before the lib jobs' builds became steps of their
         # own (each of the two jobs gained one build command), one fewer
         # since the voice lib job runs its two cases in one nextest command,
-        # and one more for the SDK productization row that ends test-python.
-        self.assertEqual(len(commands), 26, commands)
+        # one more for the SDK productization row that ends test-python,
+        # and one inventory command shared by the voice harnesses.
+        self.assertEqual(len(commands), 27, commands)
         self.assertNotIn("repo-cargo", INSTALLER_WORKFLOW.read_text())
 
     def test_the_no_workspace_rule_passes_only_the_archive_remap_flag(self):
@@ -614,6 +662,14 @@ class CiWorkflowTests(unittest.TestCase):
         labels, problems = runner_problems(ROOT)
         self.assertEqual(problems, [])
         self.assertGreater(len(labels), 20)
+
+    def test_paired_classifiers_use_the_same_push_condition(self):
+        for workflow in (ROOT_CI_WORKFLOW, CI_WORKFLOW):
+            with self.subTest(workflow=workflow.name):
+                jobs = load(workflow)["jobs"]
+                self.assertEqual(jobs["changes"]["runs-on"], PAIRED_CLASSIFIER)
+                self.assertEqual([key for key, job in jobs.items()
+                                  if job.get("runs-on") == PAIRED_CLASSIFIER], ["changes"])
 
     def test_the_jobs_that_compile_rust_on_a_push_take_the_named_runner(self):
         """The jobs of meta-ci.yml that compile Rust on a push or a dispatch
@@ -735,6 +791,9 @@ class CiWorkflowTests(unittest.TestCase):
             "a runner expression of its own": (".github/workflows/own-runner.yml",
                                                "jobs:\n  a:\n    runs-on: ${{ vars.ANY_RUNNER || 'ubuntu-24.04' }}\n"
                                                "    steps: []\n"),
+            "a paired classifier on a different workflow": (
+                ".github/workflows/other.yml",
+                f"jobs:\n  changes:\n    runs-on: {json.dumps(PAIRED_CLASSIFIER)}\n    steps: []\n"),
             "an unreadable container expression": (".github/workflows/expr.yml",
                                                    "jobs:\n  a:\n    runs-on: ubuntu-24.04\n"
                                                    "    container: ${{ inputs.image }}\n    steps: []\n"),
@@ -1196,11 +1255,16 @@ class CiWorkflowTests(unittest.TestCase):
         # The record's adapter is the module's answer, and the example's
         # start fails on a delivery its modules do not serve.
         delivery = (ROOT / "crates/meerkat-meta/src/runtime/delivery.rs").read_text()
-        self.assertIn('payload.get("adapter").and_then(Value::as_str)', delivery)
-        self.assertIn("outcome.sink_adapter = Some(adapter.to_string());", delivery)
+        self.assertIn("Ok(blocks) => Ok(AdapterReply::Received(decode_receipt(&blocks)))", delivery)
+        self.assertIn("sink_adapter: receipt.adapter,", delivery)
+        self.assertIn("receipt_contract: DeliveryReceiptContract::AdapterReceiptV1,", delivery)
+        self.assertIn('assert.equal(record.receipt_contract, "adapter_receipt_v1")', check)
+        self.assertIn('assert.equal(record.status, "sent",', check)
+        self.assertIn('assert.deepEqual(record.attempts, [{ attempt: 1, status: "sent", backoff_ms: 0 }])', check)
         example = (pack / "incident_command_center.rs").read_text()
         seed = example[example.index("pub async fn seed_runtime("):example.index("async fn wait_for_scenario_wiring(")]
         self.assertIn('.with_context(|| format!("seed delivery {}", delivery.idempotency_key))?;', seed)
+        self.assertIn("if record.status != DeliveryStatus::Sent {", seed)
 
     def test_the_acceptance_job_refuses_a_binary_console_backends_did_not_build(self):
         """The pack and digest steps of console-backends and the unpack step
@@ -1391,6 +1455,82 @@ class CiWorkflowTests(unittest.TestCase):
         # The step passes one --test per pattern, without letting the shell
         # expand them against the checkout.
         self.assertIn('read -r -a patterns <<< "${TESTS}"\n', job_block("rust-integration"))
+
+    def test_each_integration_shard_keeps_its_cargo_timing_report(self):
+        jobs = load(CI_WORKFLOW)["jobs"]
+        job = jobs["rust-integration"]
+        self.assertEqual(len(job["strategy"]["matrix"]["include"]), 6)
+        steps = steps_of(job)
+        (build,) = [step for step in steps if step.get("name") == "Integration tests"]
+        self.assertEqual(build["env"]["TESTS"], "${{ matrix.tests }}")
+        self.assertEqual(build["run"].splitlines(), [
+            'read -r -a patterns <<< "${TESTS}"',
+            'tests=()',
+            'for pattern in "${patterns[@]}"; do tests+=(--test "${pattern}"); done',
+            './scripts/repo-cargo nextest run -p meerkat-meta "${tests[@]}" --timings '
+            "-E 'not test(converged_idle_gateway_consumes_near_zero_cpu)' --no-tests=fail --no-fail-fast",
+        ])
+        self.assertNotIn("continue-on-error", build)
+        self.assertNotIn("if", build)
+        stage, upload = steps[-2:]
+        self.assertEqual(stage["id"], "timings")
+        self.assertEqual(stage["if"], "${{ !cancelled() }}")
+        self.assertEqual(upload["if"], "${{ !cancelled() && steps.timings.outputs.ready == 'true' }}")
+        for step in (stage, upload):
+            self.assertIs(step["continue-on-error"], True)
+        self.assertEqual(upload["uses"], steps_of(jobs["rust-unit-build"])[-1]["uses"])
+        self.assertEqual(upload["with"], {
+            "name": "meta-ci-timings-${{ github.job }}-shard${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": "${{ runner.temp }}/cargo-timing.html",
+            "if-no-files-found": "ignore",
+            "retention-days": 7,
+        })
+
+        # The upload must never see a directory of arbitrary test outputs.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            report = target / "cargo-timings" / "cargo-timing.html"
+            staged = root / report.name
+            output = root / "output"
+            env = {**os.environ, "RUNNER_TEMP": tmp, "CARGO_TARGET_DIR": str(target),
+                   "SCCACHE_GCS_BUCKET_NAME": FIXTURE_LOCATION_NAME, "GITHUB_OUTPUT": str(output)}
+
+            def collect():
+                result = subprocess.run(["bash", "-e", "-c", stage["run"]], env=env,
+                                        capture_output=True, text=True, check=True)
+                self.assertNotIn(FIXTURE_LOCATION_NAME, result.stdout + result.stderr)
+
+            collect()
+            report.parent.mkdir(parents=True)
+            other = report.with_name("unrelated.html")
+            other.write_text("unrelated")
+            report.symlink_to(other)
+            collect()
+            report.unlink()
+            report.write_text(f"<html>{FIXTURE_LOCATION_NAME}</html>")
+            collect()
+            self.assertFalse(staged.exists())
+            self.assertFalse(output.exists())
+            report.write_text("<html>timings</html>")
+            collect()
+            self.assertEqual(staged.read_bytes(), report.read_bytes())
+            self.assertEqual(output.read_text(), "ready=true\n")
+
+    def test_the_machine_shard_installs_the_pinned_checker_and_runs_it(self):
+        job = load(CI_WORKFLOW)["jobs"]["rust-integration"]
+        holders = [row["shard"] for row in job["strategy"]["matrix"]["include"]
+                   if any(fnmatch.fnmatchcase("meta_machines", pattern) for pattern in row["tests"].split())]
+        self.assertEqual(len(holders), 1, holders)
+        steps = steps_of(job)
+        installers = [step for step in steps if step.get("uses") == "./.github/actions/setup-tlc-ci"]
+        self.assertEqual(len(installers), 1)
+        installer = installers[0]
+        self.assertEqual(installer.get("if"), f"matrix.shard == {holders[0]}")
+        self.assertFalse(installer.get("with"), "use the repository action's pinned defaults")
+        build = next(step for step in steps if step.get("name") == "Integration tests")
+        self.assertLess(steps.index(installer), steps.index(build))
+        self.assertEqual(build["env"].get("META_MACHINE_TLC"), "1")
 
     def test_the_sdk_held_question_rows_run_in_the_shard_that_builds_their_seed(self):
         """The held-question rows of the two SDKs need a question set that
@@ -1591,7 +1731,11 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(upload["with"]["retention-days"], 1)
         self.assertEqual([compile_at, record_at, check_at, upload_at],
                          sorted([compile_at, record_at, check_at, upload_at]))
-        self.assertEqual(build["timeout-minutes"], job["timeout-minutes"])
+        # The build compiles the part's harness and has the limit of the jobs
+        # that do
+        # (test_the_three_jobs_that_build_a_lib_harness_on_a_pull_request_have_150_minutes);
+        # a leg compiles nothing and keeps the limit the lane had.
+        self.assertEqual((build["timeout-minutes"], job["timeout-minutes"]), (150, 90))
 
         # The legs: the checkout, Rust, nextest and the run's own archive,
         # fetched by name alone (no token, run or repository: the action then
@@ -1870,6 +2014,9 @@ class CiWorkflowTests(unittest.TestCase):
                            "CARGO_TARGET_DIR": str(Path(tmp) / "target"), "STAND_IN_ARGUMENTS": str(arguments),
                            "STAND_IN_SECONDS": "2", "STAND_IN_STATUS": str(status), "PART": str(UNIT_PARTS[-1])}
                     self.assertEqual(step["env"]["PART"], UNIT_PART_ENV)
+                    if job_name == "rust-voice-lib":
+                        self.assertEqual(workflow["jobs"][job_name]["env"]["VOICE_FEATURE"], VOICE_FEATURE)
+                        env["VOICE_FEATURE"] = f"unit-part-{env['PART']}"
                     sink = open(output, "w") if output else None
                     try:
                         result = subprocess.run([shutil.which("bash"), "-e", str(script)], cwd=tmp, env=env, text=True,
@@ -1880,7 +2027,8 @@ class CiWorkflowTests(unittest.TestCase):
                     self.assertEqual(result.returncode, status, result.stderr)
                     self.assertEqual(arguments.read_text().split("\n"),
                                      shlex.split(command.replace("${RUNNER_TEMP}", str(runner_temp))
-                                                 .replace("${PART}", str(UNIT_PARTS[-1])))[1:])
+                                                 .replace("${PART}", str(UNIT_PARTS[-1]))
+                                                 .replace("${VOICE_FEATURE}", f"unit-part-{UNIT_PARTS[-1]}"))[1:])
                     if output is None:
                         readings = result.stdout.splitlines()
                         self.assertEqual(len(readings), 1, result.stdout)
@@ -2007,10 +2155,12 @@ class CiWorkflowTests(unittest.TestCase):
         for name, (test_name, tests) in LIB_TEST_STEPS.items():
             with self.subTest(job=name):
                 job = workflow["jobs"][name]
-                self.assertEqual((job["runs-on"], job["timeout-minutes"]), ("ubuntu-24.04", 90))
+                self.assertEqual((job["runs-on"], job["timeout-minutes"]), ("ubuntu-24.04", 150))
                 self.assertNotIn("continue-on-error", job)
-                self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"part": UNIT_PARTS}})
-                self.assertEqual(job["name"], f"{name} (part {UNIT_PART_ENV}/{len(UNIT_PARTS)})")
+                voice = name == "rust-voice-lib"
+                parts = VOICE_PARTS if voice else UNIT_PARTS
+                self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"part": parts}})
+                self.assertEqual(job["name"], name + (VOICE_PART_NAME if voice else f" (part {UNIT_PART_ENV}/{len(UNIT_PARTS)})"))
                 steps = steps_of(job)
                 names = [step.get("name") for step in steps]
                 build_name, build, _ = COMPILE_PATHS[name]
@@ -2031,13 +2181,14 @@ class CiWorkflowTests(unittest.TestCase):
                 selection = build.removesuffix(" --timings --no-run")
                 self.assertNotEqual(selection, build)
                 match = re.fullmatch(r'\./scripts/repo-cargo test -p meerkat-meta --features "([a-z,-]+),'
-                                     + re.escape(UNIT_PART_FEATURES) + r'" --lib', selection)
+                                     + re.escape("unit-split,${VOICE_FEATURE}" if voice else UNIT_PART_FEATURES)
+                                     + r'" --lib', selection)
                 self.assertIsNotNone(match, selection)
                 lines = tests.splitlines()
                 self.assertRegex(lines[0], r"^cases='test\([a-z_]+\)( \| test\([a-z_]+\))*'$")
                 self.assertEqual(lines[-1], selection.replace("repo-cargo test ", "repo-cargo nextest run ", 1)
-                                 + ' -E "${cases}" --no-tests=pass --no-fail-fast')
-                self.assertEqual(sum("repo-cargo" in line for line in lines), 1)
+                                 + ' -E "${cases}" --no-tests=fail --no-fail-fast')
+                self.assertEqual(sum("repo-cargo" in line for line in lines), 2 if voice else 1)
                 for line in lines:
                     self.assertNotIn("--timings", line)
                     self.assertNotIn("--no-run", line)
@@ -2050,6 +2201,54 @@ class CiWorkflowTests(unittest.TestCase):
                 for step in steps:
                     self.assertIsNone(re.search(r"swapon -|mkswap|fallocate|CARGO_BUILD_JOBS|--test-threads|RUST_TEST_THREADS",
                                                 str(step.get("run") or "") + str(step.get("env") or "")), step.get("name"))
+
+    def test_only_a_successful_voice_check_selects_the_dedicated_harness(self):
+        jobs = load(CI_WORKFLOW)["jobs"]
+        changes = jobs["changes"]
+        self.assertEqual(changes["outputs"]["voice_eligible"], "${{ steps.voice.outputs.eligible }}")
+        step, = [s for s in steps_of(changes) if s.get("id") == "voice"]
+        self.assertEqual(step["working-directory"], ".")
+        self.assertEqual(step["env"], {"EVENT": "${{ github.event_name }}", "VOICE": "${{ steps.classify.outputs.voice }}"})
+        self.assertEqual(jobs["rust-voice-lib"]["strategy"]["matrix"]["part"], VOICE_PARTS)
+        for status, event, lane, changed, expected in (
+            (0, "pull_request", "true", None, "true"),
+            (1, "pull_request", "true", None, "false"),
+            (2, "pull_request", "true", None, "false"),
+            (None, "pull_request", "true", None, "false"),
+            (0, "pull_request", "false", None, "false"),
+            (0, "push", "true", None, "false"),
+            (0, "pull_request", "true", "unit-test-parts.py", "false"),
+            (0, "pull_request", "true", "unit-voice-tests.json", "false"),
+        ):
+            with self.subTest(status=status, event=event, lane=lane, changed=changed), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / "out"
+                scripts = Path(tmp) / "scripts"
+                scripts.mkdir()
+                (scripts / "unit-voice-tests.json").write_text("{}")
+                if status is not None:
+                    (scripts / "unit-test-parts.py").write_text(
+                        "import sys\nassert sys.flags.isolated and sys.argv[1:] == ['voice-eligible']\n"
+                        f"open('ran', 'w').close()\nprint('eligible=true')\nsys.exit({status})\n")
+                env = dict(PATH=os.environ["PATH"], EVENT=event, VOICE=lane, GITHUB_OUTPUT=str(output),
+                           GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                           GIT_AUTHOR_NAME="ci", GIT_AUTHOR_EMAIL="ci@example.invalid",
+                           GIT_COMMITTER_NAME="ci", GIT_COMMITTER_EMAIL="ci@example.invalid")
+
+                def git(*args):
+                    subprocess.run(["git", *args], cwd=tmp, env=env, check=True, capture_output=True)
+
+                git("init", "-q")
+                git("add", "-A")
+                git("commit", "--allow-empty", "-q", "-m", "base")
+                if changed:
+                    with (scripts / changed).open("a") as handle:
+                        handle.write("\n")
+                git("add", "-A")
+                git("commit", "--allow-empty", "-q", "-m", "head")
+                subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp, check=True, capture_output=True, env=env)
+                self.assertEqual(output.read_text(), f"eligible={expected}\n")
+                if changed:
+                    self.assertFalse((Path(tmp) / "ran").exists())
 
     def test_the_unit_build_adds_swap_before_its_compile(self):
         """rust-unit-build compiles the lib test harness once for the whole
@@ -2217,8 +2416,8 @@ class CiWorkflowTests(unittest.TestCase):
         tests = steps[names.index("Bin tests and meta-extension-state's suite")]
         self.assertLess(names.index("Build every example"), names.index("Bin tests and meta-extension-state's suite"))
         self.assertEqual(tests["run"].strip().splitlines(), [
-            "./scripts/repo-cargo nextest run -p meerkat-meta --bins --no-fail-fast",
-            "./scripts/repo-cargo nextest run -p meta-extension-state --no-fail-fast",
+            "./scripts/repo-cargo nextest run -p meerkat-meta --bins --no-tests=fail --no-fail-fast",
+            "./scripts/repo-cargo nextest run -p meta-extension-state --no-tests=fail --no-fail-fast",
         ])
         self.assertEqual(tests["working-directory"], ".")
         self.assertEqual(tests["env"], {"RUST_MIN_STACK": "16777216"})
@@ -2293,8 +2492,10 @@ class CiWorkflowTests(unittest.TestCase):
                 # it, which the report's selection states too.
                 split = name in WITH_READINGS
                 part_name = f" (part {UNIT_PART_ENV}/{len(UNIT_PARTS)})" if split else ""
-                self.assertEqual(workflow["jobs"][name]["name"], name + part_name)
-                self.assertEqual(selection.endswith(f", {UNIT_PART_SELECTION}"), split, selection)
+                voice = name == "rust-voice-lib"
+                self.assertEqual(workflow["jobs"][name]["name"], name + (VOICE_PART_NAME if voice else part_name))
+                part_selection = VOICE_PART_SELECTION if voice else UNIT_PART_SELECTION
+                self.assertEqual(selection.endswith(f", {part_selection}"), split, selection)
                 before_runs.add(before["run"])
                 after_runs.add(after["run"])
                 upload = steps[-1]
@@ -2314,7 +2515,7 @@ class CiWorkflowTests(unittest.TestCase):
                 })
                 if split:
                     self.assertEqual(workflow["jobs"][name]["strategy"],
-                                     {"fail-fast": False, "matrix": {"part": UNIT_PARTS}})
+                                     {"fail-fast": False, "matrix": {"part": VOICE_PARTS if voice else UNIT_PARTS}})
                 else:
                     self.assertNotIn("strategy", workflow["jobs"][name])
         # One text for each added step, whichever job it stands in.
@@ -2680,13 +2881,57 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertEqual(result.stdout, expected)
                 self.assertNotIn(FIXTURE_LOCATION_NAME, result.stdout + result.stderr)
 
+    def test_the_six_jobs_that_build_the_library_on_a_push_have_150_minutes(self):
+        """On a push that moved Core, six jobs build Meta's library before
+        their own tests, and most of that build is one compiler thread. They
+        had 90 minutes; on two consecutive such pushes they took 76 to 88.5,
+        and in the second rust-voice was cut at 90 while it was still
+        building, with no test started. Which of the six is slowest depends
+        on the runner, so they share one limit: a change of one that leaves
+        another behind fails here."""
+        jobs = load(CI_WORKFLOW)["jobs"]
+        names = (
+            "rust-examples",
+            "rust-extension-state",
+            "rust-voice",
+            "console-backends",
+            "console-fixtures",
+            "flow-editor",
+        )
+        self.assertEqual({name: jobs[name]["timeout-minutes"] for name in names}, dict.fromkeys(names, 150))
+
+    def test_the_three_jobs_that_build_a_lib_harness_on_a_pull_request_have_150_minutes(self):
+        """On a pull request three jobs build a part of Meta's lib test
+        harness in each leg: rust-unit-build for the unit rows, and the
+        extension-state and voice lib jobs with their feature. A leg compiles
+        this workspace's own crates and then its part of the harness, and
+        reads neither from the compile cache. They had 90 minutes. On a pull
+        request whose external crates all came from the cache (run
+        48753255540, 11 December 2026) the legs that finished took 61 to 87
+        minutes, and two legs of rust-voice-lib were cut at 90 with their
+        part of the harness still compiling after 54 minutes and no test
+        started. A version bump's pull request is the same build. Which leg
+        is slowest depends on the runner, so the three share one limit, the
+        150 minutes of the six jobs that build the library on a push: a
+        change of one that leaves another behind fails here. The three run
+        on a pull request alone; a job that came to run on a push would
+        build on that event's runner and need its measurements again."""
+        jobs = load(CI_WORKFLOW)["jobs"]
+        names = ("rust-unit-build", "rust-extension-state-lib", "rust-voice-lib")
+        self.assertEqual({name: jobs[name]["timeout-minutes"] for name in names}, dict.fromkeys(names, 150))
+        for name in names:
+            with self.subTest(job=name):
+                self.assertTrue(jobs[name]["if"].endswith(" && github.event_name == 'pull_request'"), jobs[name]["if"])
+
     def test_the_flow_editor_job_builds_under_a_limit_of_its_own_and_prints_the_cache_counters(self):
         """flow-editor builds the meta_flow_editor host, and a push that moved
         Meta's crates or the Core crates under them gives them new keys in
         the compiler cache. Measured on main pushes, that build alone
         then took up to 58 min 33 s, and the job was cut at the 60 minute
-        limit it had, inside its last browser check. Its limit is the 90
-        minutes Meta's other compile lanes have. The build has a limit of its
+        limit it had, inside its last browser check. Its limit is the 150
+        minutes of the six jobs that build Meta's library on a push
+        (test_the_six_jobs_that_build_the_library_on_a_push_have_150_minutes).
+        The build has a limit of its
         own below the job's: a step cut at the job's limit ends the job with
         no later step run, and the step directly after the build prints the
         compiler cache's counters. That step is the warm-cache job's, text
@@ -2707,7 +2952,7 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(build["run"].strip(), "./scripts/repo-cargo build -p meerkat-meta --bin meta_flow_editor")
         for key in ("continue-on-error", "if", "shell"):
             self.assertNotIn(key, build)
-        self.assertEqual((job["timeout-minutes"], build["timeout-minutes"]), (90, 85))
+        self.assertEqual((job["timeout-minutes"], build["timeout-minutes"]), (150, 145))
         self.assertLess(build["timeout-minutes"], job["timeout-minutes"])
         # After a failed or cut build too, and never the job's failure.
         self.assertEqual(counters["if"], "${{ always() }}")
@@ -2878,6 +3123,31 @@ class CiWorkflowTests(unittest.TestCase):
         result = self.run_gate({"rust-unit": "failure"}, every, "push")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
 
+    def test_each_release_candidate_triggers_both_semver_measurements(self):
+        # A replacement candidate can leave both manifests and changelogs
+        # untouched. Its push still needs both products' own attestations.
+        for ci, name in (
+            (ROOT_CI_WORKFLOW, "release-semver-readiness.yml"),
+            (CI_WORKFLOW, "meta-semver-readiness.yml"),
+        ):
+            # Root CI runs on every PR and classifies changes inside
+            # the workflow. Its push filter names the candidate files.
+            candidates = triggers(load(ci))
+            markers = set(candidates["push"]["paths"])
+            on = triggers(load(WORKFLOWS / name))
+            self.assertIn("main", on["push"]["branches"])
+            self.assertLessEqual(
+                set(candidates["pull_request"]["types"]),
+                set(on["pull_request"]["types"]),
+            )
+            for event in ("push", "pull_request"):
+                with self.subTest(workflow=name, event=event):
+                    self.assertLessEqual(
+                        markers,
+                        set(on[event]["paths"]),
+                        f"{name} misses a release candidate on {event}",
+                    )
+
     def test_every_job_builds_the_commit_its_event_names(self):
         """No dispatch input and no checkout ref can point a job at another
         commit, and no step fetches or moves to one: reading the base
@@ -3036,9 +3306,21 @@ class InstallerWorkflowTests(unittest.TestCase):
         on = triggers(workflow)
         self.assertEqual(sorted(on), ["pull_request", "workflow_dispatch"])
         paths = on["pull_request"]["paths"]
-        self.assertIn(".github/workflows/meta-installer.yml", paths)
-        self.assertEqual([path for path in paths if not path.startswith(ci_changes.MONOREPO_ROOT)],
-                         [".github/workflows/meta-installer.yml"])
+        # Forge imports the workbook encoder. Its tests check the recording
+        # workflow and read Connect fixtures. Changes outside meta/ count too.
+        self.assertCountEqual(
+            [path for path in paths if not path.startswith(ci_changes.MONOREPO_ROOT)],
+            [
+                "connect/crates/meerkat-connect/examples/workbook/xlsx.mjs",
+                "connect/crates/meerkat-connect/tests/fixtures/portable/briefing.json",
+                "connect/crates/meerkat-connect/tests/fixtures/portable/paired.json",
+                "connect/crates/meerkat-connect/tests/fixtures/portable/studio.json",
+                "connect/crates/meerkat-connect/tests/fixtures/portable/team.json",
+                "connect/crates/meerkat-connect/tests/provisioning/studio.json",
+                ".github/workflows/meta-installer-record.yml",
+                ".github/workflows/meta-installer.yml",
+            ],
+        )
         self.assertEqual(workflow["defaults"]["run"]["working-directory"], "meta")
         self.assertEqual(workflow["permissions"], {"contents": "read"})
 
@@ -3051,7 +3333,7 @@ class InstallerWorkflowTests(unittest.TestCase):
         spec.loader.exec_module(release)
         workflow = load(INSTALLER_WORKFLOW)
         self.assertLessEqual(set(release.EVIDENCE_JOBS), set(workflow["jobs"]))
-        self.assertEqual(workflow["jobs"]["backend"]["needs"], ["backend-shard", "agent-team-live"])
+        self.assertEqual(workflow["jobs"]["backend"]["needs"], ["backend-shard", "agent-team-live", "cli-team-live"])
         source = INSTALLER_WORKFLOW.read_text()
         self.assertEqual(source.count("name: installer-toolchain-${{ github.job }}-"), 3)
         self.assertEqual(release.INSTALLER_CI, ".github/workflows/meta-installer.yml")
@@ -3063,6 +3345,48 @@ class InstallerWorkflowTests(unittest.TestCase):
                     with self.subTest(job=name, step=step.get("name")):
                         for path in str(step["with"]["path"]).splitlines():
                             self.assertRegex(path, r"^(meta/|\$\{\{ runner\.temp \}\})")
+
+    def test_installer_shards_use_only_ubuntu_for_the_isolation_packages(self):
+        """A third-party feed on the runner can fail even when Ubuntu is healthy."""
+        job = load(INSTALLER_WORKFLOW)["jobs"]["backend-shard"]
+        step, = (s for s in job["steps"] if s.get("name") == "Prepare Linux acceptance isolation")
+        source = "/etc/apt/sources.list.d/ubuntu.sources"
+        with tempfile.TemporaryDirectory() as tmp:
+            ubuntu = Path(tmp) / "ubuntu.sources"
+            ubuntu.write_text("fixture\n")
+            # Exercise the actual commands without root, a network or an
+            # installed profile. Stop after recording apt's second invocation.
+            script = """sudo() {
+              printf '%s\\n' "$*"
+              if [[ " $* " == *' install '* ]]; then exit 0; fi
+            }
+            """ + step["run"].replace(source, str(ubuntu))
+            result = subprocess.run(["/bin/bash", "-eu", "-c", script], env={"PATH": tmp},
+                                    text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            refresh, install = result.stdout.splitlines()
+            for command, action in ((refresh, "update"), (install, "install")):
+                args = command.split()
+                self.assertIn("apt-get", args)
+                self.assertIn(action, args)
+                self.assertIn(f"Dir::Etc::sourcelist={ubuntu}", args)
+                self.assertIn("Dir::Etc::sourceparts=-", args)
+
+    def test_every_job_that_installs_the_installer_installs_this_commits_meta_sdk_first(self):
+        """The installer pins meerkat-meta at Meta's own version, and a release
+        bump moves that pin before the wheel of that version is published. A
+        job that installed the installer alone would then find no such wheel,
+        and until then it would run a published wheel, not this commit's SDK."""
+        workflow = load(INSTALLER_WORKFLOW)
+        installing = []
+        for name, job in workflow["jobs"].items():
+            runs = [str(step.get("run", "")) for step in steps_of(job)]
+            installer = [index for index, run in enumerate(runs) if re.search(r"pip install -e '?\./installer", run)]
+            if installer:
+                installing.append(name)
+                with self.subTest(job=name):
+                    self.assertIn("python -m pip install ./sdk/python", runs[:installer[0]])
+        self.assertEqual(installing, ["agent-team-live", "cli-team-live", "backend-shard"])
 
     def test_the_root_installer_workflows_use_neutral_names_and_workspace_paths(self):
         """Both installer workflows run from the repository root: their file,

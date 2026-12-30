@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""What one run of the live gate's row job proved.
+
+usage: scripts/catalog-rows-verdict <rows> <log> <exit-status>
+
+<rows> is the list the job answers for, `<provider>:<model id>` joined by
+commas, as scripts/catalog-rows-changed --to-send prints it and as the
+per-model lane reads it from MEERKAT_E2E_MODELS_ROWS. <log> is the output of
+the lane's chat roundtrip over those rows
+(tests/integration/tests/e2e_models_lane.rs), which prints one line per row:
+
+    SENT model=<model id> provider=<provider> result=passed|failed
+    NOT SENT model=<model id> provider=<provider> reason=<why>
+
+<exit-status> is the exit status of that run, or any text that is no number
+when the run left none (it never started, or a timeout cut it).
+
+Verdicts:
+  GREEN - the run exited 0 and every row of the list was sent once and
+          passed: the log holds its `SENT ... result=passed` line once, and
+          no line that says otherwise.
+  RED   - anything else: a row failed, a row was not sent, a row has no line
+          in the log, a row was sent more than once, a row outside the list
+          was sent, the run exited with another status or left none, or the
+          list is empty or cannot be read. Not proven. A run that sent
+          nothing is never green.
+
+Prints one line per row of the list, then the verdict. Exit 0 for GREEN, 1
+for RED, 2 on a usage error.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+
+ROW_LINE = re.compile(r"(SENT|NOT SENT) model=(\S+) provider=(\S+) (result|reason)=(\S+)")
+
+
+def read_rows(raw: str) -> list[tuple[str, str]] | None:
+    """The rows of the list as (provider, model id), or None when the list
+    is empty or malformed: it never means every row."""
+    rows: list[tuple[str, str]] = []
+    for item in raw.split(","):
+        provider, colon, model = item.partition(":")
+        if not colon or not provider or not model or any(char.isspace() for char in item):
+            return None
+        if (provider, model) in rows:
+            return None
+        rows.append((provider, model))
+    return rows
+
+
+def read_log(path: str) -> list[tuple[str, str, str, str]] | None:
+    """Every row line of the log as (provider, model id, SENT|NOT SENT, what
+    it says), or None when there is no log."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as log:
+            lines = log.read().splitlines()
+    except OSError:
+        return None
+    said: list[tuple[str, str, str, str]] = []
+    for line in lines:
+        row = ROW_LINE.fullmatch(line.strip())
+        if row:
+            said.append((row.group(3), row.group(2), row.group(1), f"{row.group(4)}={row.group(5)}"))
+    return said
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 4:
+        print(__doc__.split("\n\n")[1], file=sys.stderr)
+        return 2
+    rows = read_rows(argv[1])
+    said = read_log(argv[2])
+    status = argv[3].strip()
+    reasons: list[str] = []
+    if rows is None:
+        reasons.append("the row list is empty or malformed, and it never means every row")
+        rows = []
+    if said is None:
+        reasons.append("the run left no log")
+        said = []
+    if not status.isdigit():
+        reasons.append(f"the run left no exit status ({status or 'none'}): it never started, or it was cut")
+    elif int(status) != 0:
+        reasons.append(f"the run exited {int(status)}")
+
+    not_proven = 0
+    for provider, model in rows:
+        lines = [(verb, what) for said_provider, said_model, verb, what in said
+                 if (said_provider, said_model) == (provider, model)]
+        if lines == [("SENT", "result=passed")]:
+            print(f"GREEN {provider}:{model} sent once and passed")
+            continue
+        not_proven += 1
+        if not lines:
+            print(f"RED   {provider}:{model} no line in the log: the run was cut, or it never reached the row")
+        elif any(verb == "NOT SENT" for verb, _ in lines):
+            why = ", ".join(what for verb, what in lines if verb == "NOT SENT")
+            print(f"RED   {provider}:{model} not sent ({why})")
+        elif len(lines) > 1:
+            print(f"RED   {provider}:{model} sent {len(lines)} times: each row gets one request")
+        else:
+            print(f"RED   {provider}:{model} sent and did not pass ({lines[0][1]})")
+    if not_proven:
+        reasons.append(f"{not_proven} of {len(rows)} rows not proven")
+    outside = sorted({f"{provider}:{model}" for provider, model, verb, _ in said
+                      if verb == "SENT" and (provider, model) not in rows})
+    if outside:
+        reasons.append(f"a row outside the list was sent ({', '.join(outside)})")
+
+    if reasons:
+        print(f"RED - not proven: {'; '.join(reasons)}.")
+        return 1
+    print(f"GREEN - each of the {len(rows)} rows the job answers for was sent one live request and passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

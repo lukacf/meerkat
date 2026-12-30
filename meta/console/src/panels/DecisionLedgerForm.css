@@ -1,0 +1,102 @@
+.console-confirm.decision-form {
+  box-sizing: border-box;
+  width: min(550px, 100vw - 24px);
+  padding-bottom: 0;
+  scroll-padding-bottom: 95px;
+  font-size: var(--_cc-panel-fs-body);
+}
+.decision-form h3:focus { outline: none; }
+.decision-form form,
+.decision-form__exception,
+.decision-form__field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.decision-form form > p { margin: 0; }
+.decision-form__field { gap: 5px; }
+.decision-form__field label,
+.decision-form .cc-field__label {
+  color: var(--_cc-foreground);
+  font-size: var(--_cc-panel-fs-body);
+  font-weight: 550;
+}
+.decision-form__field label span,
+.decision-form__field small {
+  color: var(--_cc-foreground-muted);
+  font-size: var(--_cc-panel-fs-meta);
+  font-weight: 400;
+}
+.decision-form .cc-input {
+  width: 100%;
+  font-size: var(--_cc-panel-fs-body);
+  min-height: 32px;
+}
+.decision-form .cc-seg,
+.decision-form__add { justify-self: start; }
+.decision-form__pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(105px, 25%);
+  align-items: end;
+  gap: 10px;
+}
+.decision-form__context,
+.decision-form__exception {
+  padding: 12px;
+  background: var(--_cc-surface-soft);
+  border-radius: var(--_cc-radius-sm);
+}
+.decision-form .cc-kv dd { white-space: pre-wrap; }
+.decision-form .decision-form__error {
+  display: block;
+  color: var(--_cc-negative);
+  font-size: var(--_cc-panel-fs-meta);
+}
+.decision-form [aria-invalid="true"] { border-color: var(--_cc-negative); }
+.decision-form .cc-btn-row {
+  border-top: 1px solid var(--_cc-border-soft);
+  position: sticky;
+  bottom: 0;
+  background: var(--_cc-surface-card);
+  padding-block: 14px 18px;
+}
+@media (max-width: 420px) {
+  .console-confirm.decision-form { padding: 14px 14px 0; }
+  .decision-form__pair { grid-template-columns: minmax(0, 1fr); }
+  .decision-form .cc-kv { grid-template-columns: minmax(0, 1fr); }
+}
+.decision-form__claims {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.decision-form__picker.cc-field,
+.decision-form__terms {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+.decision-form__picker .cc-select__control {
+  width: 100%;
+  min-height: 32px;
+  text-overflow: ellipsis;
+}
+.decision-form__terms {
+  margin-block: 4px;
+  border-inline-start: 2px solid var(--_cc-member-accent);
+  padding: 8px 12px;
+  background: var(--_cc-surface-soft);
+}
+.decision-form__ack {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  min-height: 32px;
+}
+.decision-form__ack input {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: var(--_cc-member-accent);
+}

@@ -1,0 +1,12 @@
+# Workflow lint fixture: a step written in flow style uses a local action the
+# tree does not hold. What the step uses is taken from the linter's own
+# reading of the file, so the way the step is written makes no difference.
+# Expected finding: is no local action of this tree.
+name: Missing local action, flow style
+on:
+  workflow_dispatch: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - {uses: ./scripts/tests/fixtures/workflow-lint/support/no-such-action, with: {component: clippy}}

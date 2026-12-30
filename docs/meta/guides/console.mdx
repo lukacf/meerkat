@@ -4,7 +4,7 @@ description: "Embedded Meta console with configurable branding, grouped roster, 
 icon: "desktop"
 ---
 
-*Mirrored from Meerkat Meta main at [b4deac11b6cb](https://github.com/lukacf/meerkat/commit/b4deac11b6cb9a7c851b42464e40d9e86f8b8c67) on 2026-12-08; Meta version 0.9.21 at that commit.*
+*Mirrored from Meerkat Meta main at [1404cbceca73](https://github.com/lukacf/meerkat/commit/1404cbceca73dc686921e5fed831edb9a54597f1) on 2026-12-29; Meta version 0.9.40 at that commit.*
 
 <Note>
 Folded Q&A history and the chat-only reasoning-notice filter are available starting in Meta 0.9.19. In Meta 0.9.18, neither feature is available.
@@ -282,34 +282,101 @@ the gating state follow the metadata store the same way: durable for
 `meta_gateway` with persistent sessions, kept for the process otherwise.
 Both reads report it as `retention`.
 
+### Session history during an active run
+
+A message or notice delivered during a run can be appended at a round
+boundary. In 0.9.21, background history reads asked the runtime store about
+every recorded append again. In 0.9.22, only unresolved appends
+need that lookup. Once a read sees a terminal input whose completion is
+finalized, its notice stays settled while the runtime remains registered
+and the member holds that session. A later failed lookup does not make it
+provisional again.
+
+Background reads for one session run one at a time, with at most one more
+pass queued. After a pass, the normal delay before another is four times the
+duration of the last pass, capped at five seconds. Consecutive retries because
+the Console log changed back off up to thirty seconds. These are delays
+between reads, not a deadline for a message to appear or for a tool round
+to finish. A restart still needs a first scan, evicted histories can be
+scanned again, and each pass that reads its session still assembles the
+settled entries for its notice snapshots.
+
+A background read that a request for a member's newest timeline page or the
+end of a run asks for ends early when the session is unchanged: its
+committed boundary, its notices and answers in the Console log and the
+outcomes of its appends are what the last complete read saw, and the member
+is settled. Such a read asks for the member's status and reads neither the
+session's document nor a page of the member's stored frames. Anything that
+moved, an append that can still settle, or a member that is not settled
+makes it read the session as before.
+
+A commit to the SQLite Console log by another connection (a checkpoint,
+ANALYZE, a write from outside) no longer makes the next read scan the
+member's stored frames from the first, or fail to be run again. The read
+asks the log to count the member's frames up to where it had read, and
+scans from the first only when one of them is gone.
+
+### An agent placed on a member host
+
+An agent that its mob places on a
+[member host](/meta/api/rpc#an-agent-placed-on-a-member-host) runs in another
+process, and the Console does not yet show it as it shows a local agent. It
+is listed, and its timeline holds the frames of its turns. The Console
+does not show that the agent is placed, it does not load the agent's earlier
+conversation, and it shows no inline app of the agent's tools. The gateway
+does not replay its earlier history: the first read of its identity record
+(the identity listing, or the Details pane) writes one frame of kind
+`replay_unavailable` into its timeline in place of it. The identity listing
+(`meta/console/list_identities`) holds it
+twice in this release, once by its member's row and once by its
+registration; the Console's own page shows it once. A chat
+message to it is refused: the Console
+does not deliver a person's message to a placed agent yet. A schedule
+defined from its details is refused the same way each time it fires, and a
+side chat of it is refused. A host sends to it with `meta/send`. A wire
+between it and a local agent shows in the topology like any other, and the
+two cannot message each other yet. These are limits of this release, not
+the design.
+
 ## Layout
 
-The console uses a configurable workbench layout built on the shared `ConsoleWorkbench` component:
+Choose an agent in the left sidebar to open a chat in the dock. **Workbench**
+in the same sidebar opens other views as tabs. The **Signals** rail on the
+right follows activity across agents. On a small screen, use the buttons at
+the ends of the top bar to open either side.
 
-```
-┌─────────────┬──────────────────────────┬────────────────┐
-│  Sidebar    │  Dock (chat panels)      │  Activity Rail │
-│  (agents)   │  ┌────┐ ┌────┐          │  (events)      │
-│             │  │tab1│ │tab2│  +        │                │
-│  + Spawn    │  ├────┴─┴────┴──────────┤│  Events        │
-│  ↻ Reconcile│  │                      ││  • text_delta  │
-│             │  │   Conversation        ││  • run_started │
-│  Agents + ≡ │  │                      ││  • ...         │
-│  ┌ Domain 3 │  │   [Message Billing]  ││                │
-│  │ Billing  │  │   ↑                  ││                │
-│  │ Delivery │  │                      ││                │
-│  │ Support  │  │  To: Billing  lead   ││                │
-│  ├ Internal │  └──────────────────────┘│                │
-│  │ Gate     │                          │                │
-│  └ Coord. 2 │                          │                │
-│    Router   │                          │                │
-│    Triage   │                          │                │
-└─────────────┴──────────────────────────┴────────────────┘
-```
+| What you want to do | Where to start |
+| --- | --- |
+| Answer a request | Open **Needs you** for the [Approvals inbox](#approvals). Choose **Review** on a signal to jump straight to that request. |
+| Check or change a ruling | Open [Decision Ledger](#decision-ledger) and search for the work ID. |
+| Find a temporary worker | In **Roster**, select **Helpers** and choose the parent agent. Use **Topology** to follow the worker’s connections. |
+| Find what’s holding up other work | In **WorkGraph**, open [Graph](#graph) and choose **Impact**. Select a bar to trace the dependencies. |
+| Investigate a burst of activity | Select a mark in [Today](#today-and-logs-in-a-large-colony) for the events behind it. Use **Logs** to search the loaded events. |
+| Check delivery failures | Open [Routing](#routing-in-a-large-colony) and choose **Failing** to see routes with recent failures. |
+| Inspect overlapping jobs | Open [Schedules](#schedules) and select an hour in **Week** to see the jobs behind the count. |
+
+When the gateway supplies a shared list of teams, **WorkGraph**, **Memory**
+and **Work orders** follow the same **Team** selection. Open the picker to
+read a full team name. If only **Work orders** lists hosted teams, switching
+teams there affects just that panel.
 
 ### Sidebar - controls and roster
 
-The left column is navigation. It can show stock controls such as topology, roster, logs, health, and approvals, plus app-defined buttons. Clicking an agent opens chat; details and profile-style data belong in roster surfaces.
+The **Workbench** in the left sidebar lists views such as Topology, Roster, Logs, Health and Approvals, plus any views your app adds. When space is tight, use the arrows beside **Workbench** to page through the views. With a view focused, use the arrow keys to move, **Home** or **End** to jump to either end and **Enter** to open it. Collapse **Workbench** to leave more room for agents.
+
+Select an agent in the sidebar to chat. Open **Roster** in the Workbench to inspect its details.
+
+Search the sidebar or Roster using any combination of words from an agent's name, role, group or ID. For example, `transfer 519` finds Transfer worker 519. The Roster header shows the match count alongside the team totals. If the group buttons would take up too much space, open **All groups** and type part of a group name.
+
+In the sidebar, open **Roster view options** (the three dots beside **Roster** or the search field). When the team includes helpers or retired agents, **Agent type** lets you show just **Long-lived** agents, **Helpers** (including side chats), or **Retired** agents. Combine it with **Working** to jump to a busy helper. If your search only matches agents hidden by these filters, you can reveal the matches without retyping the search.
+
+In the Roster panel, choose **Long-lived** to see the core team during a burst of work. To follow one agent’s temporary workers or side chats, choose **Helpers** and select the **Parent agent** by name or ID. On a narrow screen both choices are under **All agents**. In a short pane, open **Filters** first. Combine them with a group, a search or a status like **Working**. **Clear** restores the full roster.
+
+Helper cards show the parent below the name. Open the card for the full role and connections. In **List**, turn on **Show technical IDs** from the Roster menu to copy a complete identity, including any part shortened on screen.
+
+Both **Cards** and **List** let you scroll through the whole roster. With an agent name focused, use the arrow keys to move between agents, **Home** or **End** to jump to the first or last match, **Enter** to inspect an agent and **Escape** to return to that agent.
+
+To follow a connection, choose a name under **Connected to** in the roster drawer or **Connections** in agent details. Search longer lists by name, group, role or ID. For more than 16 peers, choose a range or search across all pages, then use the map button in agent details to see just those results.
 
 Agents can be grouped by configured selectors. The default useful pattern is labels first, then structural fallbacks:
 
@@ -323,6 +390,64 @@ fallback_subgroup = "Other"
 default_pinned_agent_ids = ["identity:ops-lead"]
 collapse_single_subgroup = true
 ```
+
+#### Finding people in Topology
+
+**Find agent** searches names, roles, groups and IDs. In **Clusters**, **Lanes** or **List**, choosing a result shows its connections in the inspector. In **Roles**, it expands the role and focuses the matching agent without starting a chat. Large roles have Previous and Next buttons.
+
+A crowded map opens in **Clusters**. Each ring groups the members of a section. Hover over a member or select it to trace its connections.
+
+When there are many groups or links between groups, **Clusters** opens a searchable overview. Choose a group to see its members or follow a connection to the individual links. Search by agent name to go straight to matching members. **Esc** takes you back one level. Use **Full map** and **Browse groups** to switch between views. On a busy map, select a group name or use **Focus group** to trace just its links. Choose **Inspect group** to see the connections in detail, or turn on **All links** to see every linked pair on the map.
+
+Switch to **Lanes** for the individual relationships, or **List** for a table you can sort by name, group or connection count. In the list, use **Home**, **End** and the up and down arrows to move between names. On a phone, the default is **List** and **Sort by** appears above the names.
+
+#### Checking a large team's health
+
+Health lists the agents most in need of attention first. Choose a status to
+filter the cards, then choose it again to see every status. For teams with
+more than eight agents, press **/** in the panel to search by name, identity,
+role or status. **Clear** removes both filters.
+
+Above 24 agents the cards and **By hour** have separate views. Select the
+range between the arrows to jump to any page. **By hour** ranks matching
+agents by activity over the last 24 hours and uses the same color scale
+across pages. Select a name to open details where available. With the chart
+focused, use the arrow keys to inspect cells, Home or End to reach the
+first or last hour, and Enter to open the focused agent.
+
+#### Which section an agent is listed in
+
+The sidebar, the roster panel and the topology use one rule, so an agent is listed in the same section in all three:
+
+1. **Selectors.** When `agent_list.group_by` names any selectors, the first value they find wins. The selectors are searched from the top of the agent's spawn chain down to the agent.
+2. **Explicit group.** If no selector matches, the console uses the first nonempty value from the host’s `console_group` label, the agent’s **Group** field (`presentation_group`), and the legacy `group` label. A group whose name contains one of these words, in any case, is listed in that word's section:
+   - `coordinator`: Coordinators;
+   - `personal`: Personal;
+   - `internal`: Internal;
+   - `domain`, `specialist`, `responder` or `communication`: Domains.
+
+   So `Internal audit` is listed under Internal and `Specialists` under Domains. A group named exactly `Other` or `Others`, in any case, is listed under Other. Any other group is listed as a section of its own name; two groups that differ only by case are two sections. The role's name is never read when a group is explicit. Empty values and values containing only spaces are skipped.
+3. **Missing.** An agent without an explicit group is listed as before:
+   - in the configuration's `fallback_group` (default `Agents`) when the console names selectors;
+   - otherwise in the section the role's words suggest, `Domains` when they suggest none.
+
+A helper is listed in the section of the agent that started it. Its own display group is ignored.
+
+<Warning>
+**Before saving a presentation group in 0.9.25**, stop all writers and back
+up the store and configuration together. A 0.9.24 gateway cannot read an
+identity record containing `presentation_group`. To roll back, restore both
+from that same backup. Leaving the field unset keeps the earlier record format.
+</Warning>
+
+In 0.9.23 and 0.9.24 the **Group** field wrote the `group` label. From
+0.9.25 it sets a presentation group instead, as do `presentation_group` in
+Python and `presentationGroup` in TypeScript. The older SDK helpers
+`display_group` and `displayGroup` still change the label.
+
+When you have permission to create or edit an agent, use **Group** in **New agent** or **Edit** to choose a section or type a name. Clear **Group** to return to the other grouping rules. The field changes only `presentation_group`. It leaves labels, permissions and caller memberships unchanged.
+
+The `group` label remains editable under **Labels**. Changing that label can affect which host [access rule](/meta/concepts/access-control) matches through `match_labels`. Configured selectors still read their original inputs. For example, `labels.group` reads the label and `group` reads the gateway’s group value, which defaults to the role.
 
 A sidebar button can open a stock `control`, link to an `href`, or dock an operator `panel`. A `panel` is a same-origin path (one leading `/`, at most 2048 UTF-8 bytes, no whitespace, control characters or backslashes, and no `.` or `..` segment in any spelling, `%2e` included) that the console shows in a docked frame. The path is used exactly as written; surrounding whitespace is refused, not trimmed. It cannot be combined with `control` or `href`; an invalid button is dropped.
 
@@ -345,10 +470,13 @@ Each agent row shows:
 - A second line with what the agent is (its role, else its group) and what it
   is doing in words, or how long ago it was last active, for example
   `Router · working` or `Router · active 3 min ago`
-- A pin action on hover, and beside it, when you point at the pin or reach the
-  row with the keyboard, a copy action: pinned agents move to a Pinned section
-  at the top, and the copy action copies the agent's identity, which the row's
-  tooltip also shows
+- A pin button on hover. Point at the pin or focus the row with the keyboard
+  to reveal **Copy identity**. On a touchscreen both controls are visible.
+  Narrow rosters put both actions in the **…** menu. Focus follows the
+  agent into **Pinned** and back to its original group when you unpin it.
+- A chart of recent activity when events are available. In a narrow row,
+  the current status takes priority over the role, and the worker number
+  stays visible even when the name is shortened.
 
 #### Ordering and grouping the roster
 
@@ -483,8 +611,32 @@ does not say whether the mob runs; a stopped mob's dot is red.
 ### Approvals
 
 Open **Approvals** from the sidebar or **Needs you** to inspect current requests.
+The earliest approval deadlines come first. When several queues are busy,
+use the links below **Pending** to jump to alerts, questions, approvals,
+decisions, private replies or host requests. Each long list has its own search. Select the numbered
+range to jump to a page. Searching one list leaves the others in place.
+On a narrow screen, **Jump to section** gives you the same shortcuts
+when there are too many to fit.
+
+Search approval requests by agent, action, risk level or request ID.
+**Review** in Signals opens the page containing that request and highlights
+its card, even after a search. **Audit** and **Auto** each search the records
+already loaded for that tab.
+
+The update time and **Refresh approvals** button refer to the current tab.
+On **Pending**, refresh checks for outstanding requests. On **Auto** and
+**Audit**, it reads the decision history. If the connection drops, the
+console keeps the records already on screen. Use **Retry** to check again.
+If the gateway denies access or no longer offers the history, the console
+clears the records.
+
+When a chat turn has more than three approval requests, the chat shows a
+searchable list with the earliest deadlines first. Select **Review** to see
+the full card. **Back to requests** or **Esc** returns to the same result.
+Opening or leaving a card sends no decision.
+
 **Needs you** also counts host-provided attention items when the console configuration
-names `[[attention.sources]]`. The inbox lists them after the approvals, as cards with one
+names `[[attention.sources]]`. You can search by source, title or the details shown on the card. The inbox lists them after the approvals, as cards with one
 **Open** link to the host's page, which owns the decision. A source that cannot be read is
 named and hides nothing else (see [host-provided attention items](/meta/reference/configuration#host-provided-attention-items)).
 A source with a `decide_href` gives a read-only console a **Decide in** link on each pending approval, in the inbox and in an agent's chat, to the host page that decides it.
@@ -542,7 +694,7 @@ the console offers them only to a signed-in person. A WorkGraph claim is owned
 by the caller who makes it, so the WorkGraph panel offers Claim only to a
 caller with a token, and Release on the caller's own claims and, to an access
 admin, on anyone's: the work graph records an admin's release with the admin
-and the claim released. Claims the stock console makes carry no lease, so
+and the claim released. Claims made with **Claim** in the WorkGraph panel carry no lease, so
 someone else's claim ends when an access admin releases it, when the host
 releases it on its stdio RPC gateway (`rpc_gateway`; `meta_gateway` serves
 none), or when its item is closed.
@@ -552,6 +704,13 @@ stdio gateways, see [`gating_config_path`](/meta/reference/configuration#sdk-and
 That option does not configure unrelated HTTP or library entrypoints.
 
 ### Decisions held for a person
+
+For a long list, use **Decisions** under **Pending**. Search the loaded
+decisions by kind, ID, requester or approver. Each page shows up to five
+cards. **Load more decisions** extends your search to the next set from the
+gateway. The console reads the contents of a decision only when it shows
+the card and you have access. Searching uses the details on the list and
+skips the contents.
 
 A change that a host rule holds for a person's decision shows under
 **Approvals** as a card of its own kind: a created agent under a
@@ -636,6 +795,12 @@ once the approvals were read, never beside approvals that were not. The
 those of a list that was read. A list that may be out of date keeps its
 cards on the tab and is not counted until it is read again.
 
+In a long list, search by agent, title, prompt, choice or request ID.
+Search skips your draft answers. Changing pages or checking another
+Approvals tab keeps an unfinished reply in that pane while the request
+stays open. The chat and the inbox keep separate drafts. Closing the pane
+or switching viewers discards the draft.
+
 The card names the set (its title, or "Questions from" the agent), who asked,
 its status and its deadline, and says what to do: "Pick one choice per
 question, then send. Your answers go to" the agent, "which continues with
@@ -659,15 +824,39 @@ calls a set timed out by the browser's clock.
 | The card says | When |
 |---------------|------|
 | **Answer needed** | The set is open and you can answer it |
-| **Sending** | Your answers, or your dismissal, are on their way; both buttons are disabled |
+| **Sending** | Your answers, or your dismissal, are on their way; both buttons are disabled. Where the gateway refused them, or its answer was lost, the card stays so until the Console has tried to read the questions again, and while another reply from this page is on its way, until that one is over too; on a slow read that takes as long as the read. If the set is still listed the card then says **Not confirmed** where the answer was lost, and **Not accepted** where the reply was refused (after a read that failed, **May be out of date** first, until the questions are read again). Three refusals are shown at once: a set that was already answered, closed or timed out (its card leaves), a part of the reply that the gateway named, and what the gateway said of you ("only a signed-in person can answer", "you no longer have permission") |
 | **Answered** ("Your answers were sent to" the agent, "which continues with them.") | The gateway confirmed your answers; the card lists what was chosen for each question |
 | **Dismissed** ("Dismissed: no answer is coming, and" the agent "was told so.") | The gateway confirmed your dismissal |
-| **Not accepted**, with one sentence that says why and what to do | The reply did not reach the agent and the set is still listed. You can change the answers and send again as soon as the card offers Send: at once, except after "only a signed-in person can answer" and "you no longer have permission", when every card stays locked until the Console has read the questions again (its next successful read; it reads every 15 seconds while the page is visible). The sentences: the questions changed after you opened them (read them again, then answer); you are not one of the people who can answer this question; only a signed-in person can answer (sign in as yourself, then send again); you no longer have permission to answer questions here (ask an administrator for the permission to decide); this browser is now signed in as someone else, or your sign-in ended (nothing was changed); the reply was not accepted and nothing was changed (the request was stopped before the gateway took it up: sign in again if you are asked to, then send again); the gateway did not accept the reply (its own sentence is under **Details**) or did not take it (the kind of its refusal is under **Details**) |
-| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your answer, or your dismissal, arrived. If the question is still listed after the next refresh, send or dismiss it again. A retry that is stopped before the gateway takes it up leaves the card as it is: it says nothing about the first reply, which may have arrived. A caller who can no longer reply on the card is told why instead |
+| **Not accepted**, with one sentence that says why and what to do | The reply did not reach the agent and the set is still listed. You can change the answers and send again as soon as the card offers Send: at once, except after "only a signed-in person can answer" and "you no longer have permission", when every card stays locked until the Console has read the questions again (its next successful read; it reads every 15 seconds while the page is visible). The sentences: part of the reply was not accepted (the gateway named the part at fault: [correct it and send again](#correcting-an-answer)); the questions changed after you opened them (read them again, then answer); you are not one of the people who can answer this question; only a signed-in person can answer (sign in as yourself, then send again); you no longer have permission to answer questions here (ask an administrator for the permission to decide); this browser is now signed in as someone else, or your sign-in ended (nothing was changed); the reply was not accepted and nothing was changed (the request was stopped before the gateway took it up: sign in again if you are asked to, then send again); the gateway did not accept the reply (its own sentence is under **Details**) or did not take it (the kind of its refusal is under **Details**) |
+| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your answer, or your dismissal, arrived. The card says so once the Console has tried to read the questions again and no other reply from this page is on its way. If the question is still listed after the next refresh, send or dismiss it again: the buttons work as soon as the questions have been read, and are disabled while they cannot be read, since nothing is sent on a list that may be out of date. A retry that is stopped before the gateway takes it up puts the card back to **Not confirmed**: it says nothing about the first reply, which may have arrived. A caller who can no longer reply on the card is told why instead |
 | **May be out of date** | The list is not current. Either a read failed ("The Console could not read the questions again just now ... It keeps trying"), or no list was read for a while, as while a reply is on its way or when the tab just came back ("The Console has not read the questions for a while ... It is reading them again"). A caller who can answer is told they can once it has |
 | **Sign in to answer** | The caller is not a signed-in person: the questions are shown and nothing can be sent. Sign in as yourself |
 | **No permission** | The gateway said you may no longer decide: no card offers Send until the Console has read the questions again. Ask an administrator for the permission to decide |
 | **Read only** | Your access to this Console is read-only: you can read the questions but not answer them |
+
+#### Correcting an answer
+
+A reply the gateway does not take because of one answer does not end the
+question set, and there is nothing to start again. The gateway names the
+answer at fault, and the card marks that question: what to correct stands
+under its prompt (for example "This choice is not one of the question's
+choices. Pick one of them, then send again." or "The written reply is too
+long: it may hold at most 280 bytes. Shorten it, then send again."), the
+question's choices are outlined, and the focus moves to the answer.
+Everything you picked and wrote stays on the card. Changing the marked
+answer removes the mark, and **Send answers** sends the corrected reply for
+the same request. The agent is told once, with the answers the gateway took.
+
+The mark is on the card the reply was sent from, and on any other card of
+the same set that holds the same answer. When the gateway names a part of
+the reply that is not the answer to a question the card shows, no question
+is marked: the card says that part of the reply was not accepted, and the
+gateway's own sentence is under **Details**. A part or a rule this Console
+does not know by name, as a later gateway may write, is shown as a reply
+the gateway did not accept, with its sentence under **Details**: no question
+is marked, and you can change the answers and send again. A set that closed
+or timed out while you were answering is never shown this way: its card
+leaves, with the line that says so (below).
 
 A set the gateway no longer lists leaves the screen with everything of it,
 whatever the reason: the Console keeps none of its text. Where its card was,
@@ -679,12 +868,11 @@ not confirm, it says that too. If the focus was inside a card that left, it
 moves to the line; when several cards leave at once the list shows one line,
 and the focus moves there whichever card held it. Only a set you answered or
 dismissed here is kept. On the Pending tab it keeps its card, as **Answered**
-or **Dismissed**. In the asking agent's chat its card leaves the place below
-the newest turn, which holds only what still needs you, and one line stays
-after the turn it was answered after ("Answered" or "Dismissed", the set's
-title and its number of questions), so later turns come below it; the line
-opens to the questions with the answers you gave. The line is placed by the
-time the gateway decided. A message you type is first shown with your
+or **Dismissed**. In the asking agent's chat, the card becomes one line
+where you answered or dismissed it. Open the line to review the questions
+and your answers. Later messages and tool calls appear below it, even when
+the agent continues working on the same turn. The Console places the line
+using the gateway's decision time. A message you type is first shown with your
 browser's time: where the browser's clock and the gateway's differ, a message
 sent right after an answer can stand on the other side of the line. The line
 is drawn with its turn: a long chat draws its newest turns and brings older
@@ -718,6 +906,9 @@ alerts, 1 question set"); with an alert waiting, **Needs you** opens the
 Pending list. As for question sets, only the alerts of a list that was read
 are counted.
 
+When many alerts arrive, search their text, the agent or the alert ID
+across pages. Opening a result leaves the alert pending.
+
 The card is titled "Alert from" the agent, names who raised it, its status
 and its deadline, and shows the alert's words as plain text with their line
 breaks. It has one button, **Acknowledge**, and says what pressing it does:
@@ -731,10 +922,10 @@ the presented digest are under **Technical details**.
 | The card says | When |
 |---------------|------|
 | **Needs acknowledgement** | The alert is open and you can acknowledge it |
-| **Sending** | Your acknowledgement is on its way; the button is disabled |
+| **Sending** | Your acknowledgement is on its way; the button is disabled. Where the gateway refused it, or its answer was lost, the card stays so until the Console has tried to read the alerts again, and while another acknowledgement from this page is on its way, until that one is over too; on a slow read that takes as long as the read. If the alert is still listed the card then says **Not confirmed** where the answer was lost, and **Not accepted** where the acknowledgement was refused (after a read that failed, **May be out of date** first, until the alerts are read again). Two refusals are shown at once: an alert that was already acknowledged, closed or timed out (its card leaves), and what the gateway said of you ("only a signed-in person can acknowledge", "you no longer have permission") |
 | **Acknowledged** ("You acknowledged this alert at" the time) | The gateway confirmed your acknowledgement, with its own time |
 | **Not accepted**, with one sentence that says why and what to do | The acknowledgement was not taken and the alert is still listed: the alert changed after you opened it; you are not one of the people who can acknowledge it; only a signed-in person can acknowledge; you no longer have permission; this browser is now signed in as someone else, or your sign-in ended; the request was stopped before the gateway took it up. The gateway's own sentence, where it gave one, is under **Details** |
-| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your acknowledgement arrived. If the alert is still listed after the next refresh, acknowledge it again |
+| **Not confirmed** | The gateway's answer was lost: the Console could not confirm that your acknowledgement arrived. The card says so once the Console has tried to read the alerts again and no other acknowledgement from this page is on its way. If the alert is still listed after the next refresh, acknowledge it again: the button works as soon as the alerts have been read, and is disabled while they cannot be read, since nothing is sent on a list that may be out of date |
 | **May be out of date** | The list of alerts is not current; the button is disabled until the Console has read it again |
 | **Sign in to acknowledge** | The caller is not a signed-in person: the alert is shown and nothing can be sent |
 | **No permission** | The gateway said you may no longer decide. Ask an administrator for the permission to decide |
@@ -744,28 +935,241 @@ An alert the gateway no longer lists leaves the screen with everything of
 it; where its card was, one line stays for about a minute ("This alert is no
 longer listed here."), and says so when the gateway refused your
 acknowledgement because the alert had just been acknowledged, withdrawn or
-timed out. An alert you acknowledged here keeps its card as **Acknowledged**,
-on the Pending tab and in the agent's chat, until the page is reloaded (the
-20 most recent). The console reads the open alerts every 15 seconds while
+timed out.
+
+Once the gateway confirms your acknowledgement, the card in the agent's
+chat becomes an **Acknowledged** line with the agent's name and time.
+New messages and tool calls appear below it. Click the line or press
+**Enter** on it to read the original alert. The **Pending** tab keeps the
+full acknowledged card. Both views keep the 20 most recent acknowledgements
+across agents until you reload the page.
+
+The console reads the open alerts every 15 seconds while
 the page is visible and again after each acknowledgement. A person who may
 not view the raising agent is shown no alert of it and no count. A gateway
 older than alerts (no `meta/gating/alerts`) shows no cards and no error.
 
+### Routing in a large colony
+
+Expand a channel to see individual routes, or enter words from a route,
+channel or recipient in **Filter routes**. Searching includes folded
+channels and every page. **Failing** limits the list to routes with a
+recent failure. The number beside it counts routes, so it can be smaller
+than the number of failed deliveries in the header.
+
+Choose a dot to inspect that delivery. The details open on the right page
+and highlight the matching entry. Use the range selector to jump to
+another page or narrow the history to failed deliveries. When the gateway
+can only match by recipient, the details tell you that the list may
+include deliveries from other routes.
+
+### Memory in a large colony
+
+Open **Memory** and look under **Holdings** for **Where memory lives**.
+Search a long list by agent, team, space or ID. Enter `near limit` to see
+scopes close to their storage limit. The bars keep the same scale across
+pages. Choose a scope to see its **Records** in that space. Returning to
+**Holdings** keeps the search and page.
+
+**Needs review** takes you to the first review queue in **Pipeline**.
+When the gateway supplies totals, the quarantine count covers the records
+you can read across all scopes. The queue lists recent entries. Choose
+**Browse all in Records** to work through older quarantined records with the
+status filter already applied.
+
+In **Records**, the agent, scope, status and space filters query the
+gateway. The text field, record kinds and trust levels search records
+already read by the console. Use the range selector to move among loaded
+results, or **Search more records** to extend that search. **Refresh**
+starts the current query again from its first page.
+
+### Today and Logs in a large colony
+
+**Today** opens on the current day. Choose **3h** or **1h** for a rolling
+window. The activity chart puts the busiest agents first. In a long list,
+use the page arrows or **Find agent** to bring an agent to the first row.
+The last row combines the agents on other pages. A handoff can show a
+recipient before that agent acts. These quiet recipients don’t increase
+the active count. The working count covers the whole list. Collapse
+**Agent activity** to leave more room for the story.
+
+Open **Coordination** from the tool summary or the Today menu and choose
+an agent. Compare the two halves of the window or split at a recorded
+instruction change. The share divides recognized coordination calls by
+all observed tool calls. Mixed and unattributed calls stay in the total.
+With no observed calls, the share is unavailable. A share of 49% means
+49 out of every 100 observed calls were coordination. It tells you
+nothing about the fraction of time or money spent on those calls.
+The comparison counts identifiable provider tool calls once, even
+when a provider reports several phases of the same call. Citations
+alone do not establish a call.
+
+The comparison uses only activity and history already visible to you.
+Gaps can hide calls and instruction changes. A possible stall means an
+observed run was still open after at least five quiet minutes. Missing
+events can produce the same pattern. Duration and token counts appear
+only where measured. Check how many calls and turns contributed to
+each total before comparing intervals. Changes in the numbers cannot
+establish cause or performance.
+
+**Est. token cost (USD)** estimates the selected agent’s model tokens
+across all visible turns with matching rates and complete counters.
+The count under each estimate shows how many observed turns it covers.
+A missing price stays unavailable. A turn with zero reported usage and
+a matching rate contributes zero. The Console never assigns a percentage
+of the cost to coordination based on its share of calls.
+
+Both intervals use the same reference rates. The OpenAI rates were checked
+on 15 December 2026 and the Anthropic rates on 21 December 2026.
+The estimate needs the exact provider, model, input convention and explicit
+cache read and write counts. Reasoning tokens already count toward output.
+A range shows the short and long write prices when the lifetime is unknown.
+
+- [OpenAI Standard short-context rates](https://developers.openai.com/api/docs/pricing)
+  apply to `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra` and `gpt-6-luna`
+  with up to 272,000 input tokens. Each [cache read or write](https://developers.openai.com/api/docs/guides/prompt-caching)
+  is subtracted from ordinary input before pricing. Writes range from 30
+  minutes to 12 hours.
+- [Anthropic standard rates](https://platform.claude.com/docs/en/about-claude/pricing)
+  apply to `claude-fable-5-2`, `claude-opus-5-6`, `claude-sonnet-5-6`,
+  `claude-opus-5-5`, `claude-sonnet-5-5`,
+  `claude-haiku-5-5`, `claude-opus-4-8` and `claude-sonnet-4-6`.
+  [Cache reads and writes](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+  are separate from ordinary input. Writes range from five minutes to one
+  hour. Haiku 5.5 uses higher rates when all three input components together
+  exceed 100,000 tokens on a single request.
+
+Tool fees, discounts, regional pricing and service tier adjustments are
+excluded. Check the provider’s bill for actual charges.
+
+In a short pane, **Show summary** reveals the totals. If the chart starts
+folded, choose **Agent activity** to open it. Your choice stays in effect
+when you resize the pane. In the shortest panes, **Event type** combines
+the filter buttons and their counts into one menu.
+
+When the marks occupy only a small part of the window, **Fit time** zooms
+the chart to that activity. The time range appears above the agent names.
+The totals, filters and story still cover the original window. **Reset** or
+a change of time window restores the full axis.
+
+When handoffs crowd the chart, the **Messages** row shows how many arrived
+in each interval. Point to a mark or focus it to trace a handoff. The arrow
+keys move among events. Click a mark or press Enter to inspect it. When
+several events share a mark, use the arrows or the list at the top of the
+details to choose one. For a large burst, open the event count in the details
+to search by position, agent or text shown on the mark. Press Enter to open
+the first match. A red stripe flags a failed turn among other turns.
+
+**Logs** lets you search the loaded events, choose an agent and narrow the
+results by severity and time. In a short pane, **Show chart** opens the
+time selector. Scroll back through a live list and it keeps the row you’re
+reading in place. The **new** button counts matching arrivals and takes you
+back to the top. **Pause** holds the displayed events. **Resume** shows
+how many events arrived across the log, including delayed ones, and
+returns to the latest results with your filters intact.
+
+Both views count live events and history loaded in this console. The
+**History** button beside the event count shows how many agents have had
+a successful history check. For example, 520 agents can have live activity
+while only 24 have recent history loaded. Select **History** to check
+another batch or retry failed requests. The button appears for large
+rosters and when a check is limited or unsuccessful.
+
+The two views share up to four requests at a time. They start with the
+24 most recently active agents and request up to 1,000 recent records
+per agent. Choosing another agent checks that agent’s history too.
+Refresh checks the initial group and the selected agent again. Paused
+Logs keeps the snapshot you were reading until you resume.
+
+The activity ledger keeps up to 500 run spans and 1,000 tool spans per
+agent for 24 hours. As new work arrives it drops the oldest closed spans
+first. An agent’s totals can therefore cover more work than the timeline
+can draw individually.
+
 ### Dock — Chat panels
 
-The center area is a multi-panel tabbed workspace. Each panel contains a `ConversationPane` with a `ConsoleComposer`.
+A workspace can hold several panes. Choose **New workspace** (`+`) for a
+blank tab. Select the pane title, or press <kbd>Ctrl</kbd>+<kbd>K</kbd>
+(<kbd>⌘</kbd>+<kbd>K</kbd> on Mac) outside a text field, to search views,
+configured panels and agents. Use the arrow keys to choose a result,
+<kbd>Enter</kbd> to open it in that pane, or <kbd>Escape</kbd> to go back.
 
-**Tab strip** at the top:
-- Click a tab to switch panels
-- `+` to create a new empty tab
-- `×` to close a tab
+**Arrange the workspace.** Use **Split right** or **Split down** in a
+pane header. Your current view stays open, including its search and
+filters. Closing the new pane returns focus to the control that opened it
+when that control is still available. Drag a divider to resize, or focus
+it and press the arrow keys. Hold <kbd>Shift</kbd> for larger steps. Double-click to reset the
+divider. If the panes no longer fit, **Previous pane** and **Next pane**
+switch between them. The split returns when there is room again.
+Use **Maximize pane** to fill the workspace while keeping other panes
+and drafts open. **Restore layout** brings the split and side panels back.
+With focus on a pane control, press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd>
+to toggle this view. On a Mac use <kbd>Command</kbd> in place of <kbd>Ctrl</kbd>.
 
-**Split panels** — click the split controls (← → ↑ ↓, visible on hover) to divide a panel. This lets you chat with multiple agents side-by-side.
+With a workspace tab focused, the left and right arrows switch tabs,
+<kbd>Home</kbd> and <kbd>End</kbd> jump to either end, and
+<kbd>Delete</kbd> closes that tab when another remains.
 
-**Composer** at the bottom of each panel:
-- Textarea with `Message {agent}...` placeholder
-- Send button (↑) — also supports Enter to send, Shift+Enter for newline
-- Footer shows: target agent, member ID, profile, and status
+On small screens, use the buttons at the ends of the top bar to open
+navigation and signals. Select a destination or press <kbd>Escape</kbd>
+to dismiss an open drawer. These drawers leave your desktop layout intact.
+Select the team name for the full team, state and environment.
+
+**Check a refresh error.** If the gateway cannot update a panel,
+select the error message to read or copy it. Where available, the
+notice shows when the data was last read. Choose **Retry** to update
+it, or use **Move error to panel menu** to uncover the rows below.
+The menu gets a red dot. Choose **Show refresh error** to reopen the
+notice. A successful refresh clears it.
+
+**Jump between turns.** The marks beside the transcript follow the
+turns in view. Hover over a mark to preview a turn or select it to jump
+there. In long chats the arrows at each end reveal earlier or later
+turns. With a mark focused, use the up and down arrow keys to browse,
+<kbd>Home</kbd> or <kbd>End</kbd> to reach either edge, and
+<kbd>Enter</kbd> to jump.
+
+**Find earlier messages.** Choose **Find in transcript** in a chat header
+to search the loaded conversation, including messages outside the visible
+area. The count is in messages. <kbd>Enter</kbd> goes to the next match
+and <kbd>Shift</kbd>+<kbd>Enter</kbd> goes to the previous one. A new
+reply leaves the selected match in place.
+
+If more history is available, choose **Search earlier** to check up to five
+earlier pages. The search stops at the first page with a match. Edit the
+query to search the current page or choose **Search earlier** again to
+continue. **Stop search** ends a search in progress. **Older** and **Newer**
+move one page at a time. **Back to live chat** returns to the original
+search and your draft.
+
+To read earlier messages in the chat itself, close Find and scroll up or
+choose **Load older history**. Once the live view reaches its history
+limit, **Browse earlier history** opens the same read-only pages.
+
+**Trace a decision.** Expand a completed `workgraph_register_read` in the
+conversation. If it returned several rulings, choose one in **Find a ruling**.
+Check the recorded decider, grant, scope, exceptions and replacement links.
+An exact trace may also show the proposal and each participant’s reading.
+The person who issued a grant and the agent who decided can be different.
+This read supplies no verified original speaker.
+
+**Copy ruling reference** copies just the work or responsibility ID and the
+ruling ID as arguments for a fresh `workgraph_register_read` in the same
+team. A conversation shows the result at the time of the read. Copying it
+grants no access and never follows a replacement.
+
+**Write a message.** Each chat, including a side chat, has its own composer.
+Press <kbd>Enter</kbd> to send or <kbd>Shift</kbd>+<kbd>Enter</kbd> for a
+new line. The input starts at two lines and grows with the draft, including
+wrapped lines, up to ten lines. Short panes leave more space for the
+conversation. Longer drafts scroll inside the input. When the model accepts
+images, choose **Attach images** or paste or drop them into the composer.
+
+**Review queued messages.** Expand **Queue** above the input to edit,
+reorder or remove drafts. Use the move buttons, drag the grip, or focus a
+draft and press <kbd>Alt</kbd>+<kbd>↑</kbd> or <kbd>Alt</kbd>+<kbd>↓</kbd>.
+**Clear queue** asks for confirmation before removing the listed messages
+from this browser. Messages the gateway already accepted can still arrive.
 
 The runtime's record of the reasoning effort a request was sent with
 (`request_reasoning_effort_resolved`) is not shown as a notice in a chat.
@@ -867,7 +1271,10 @@ as they were.
 - A side chat is never respawned or reset: its pane offers neither, and
   `meta/respawn`, `meta/respawn_member` and `meta/reset` refuse it
   (`side_chat_restart_refused`), since its successor would be no fork of the
-  agent. An agent's `mob_respawn` tool refuses it too, and `meta/reset_all`
+  agent. The built-in agent tools do not include a respawn command.
+  If your host adds a tool that calls the underlying mob handle directly,
+  check its policy separately. The Console refusal does not govern that call.
+  `meta/reset_all`
   reports it as a member it could not reset where a host declares a
   baseline member under its name. Close it and fork the agent again.
 - A side chat is never adopted as an identity:
@@ -914,7 +1321,7 @@ shared conversation:
 The console counts the person's items in **Needs you** and lists them in its
 inbox after the approvals. Each names the agent that answered and opens the
 chat it answers, and **Dismiss** takes it off the list (a read-only console
-offers no Dismiss). A reply whose text a payload policy hid reads
+offers no Dismiss). On a long list, search by agent or by words in the reply. A reply whose text a payload policy hid reads
 **Content hidden by policy** and is dismissed the same way. A reply in the
 person's own conversation reads there as the agent's message.
 
@@ -963,11 +1370,29 @@ message. Ids show with **Show technical IDs**.
 
 ### Schedules
 
-An agent's details pane (**Details** in the roster, or **Inspect agent** in
-its conversation's header) lists the agent's **schedules**: messages the
-Console sends to the agent later, as the person who defined them. A viewer
-who may message the agent adds one with **New schedule**: the message, an
-optional name, and when to send it, either once at a date and time,
+Open **Schedules** in the workbench to see upcoming messages across agents.
+**Agenda** shows the next 24 hours or seven days. Pick a schedule name or a
+run to see its details. Frequent repeats share a dashed line. With a mark
+focused, use the arrow keys to move between times and schedules, then
+Enter to inspect a run. **List** groups the same schedules by agent and
+offers editing actions. Both views show up to 24 schedules per page.
+Search and the **Active** and **Paused** filters apply across pages.
+**Week** counts all matching active schedules by local hour from now
+through the end of the seventh calendar day, including today. The list
+below the chart starts at the busiest hour. Pick a cell, or use the arrow
+keys and press Enter, to see which schedules run then and how often.
+The arrows beside the time skip hours with no runs. Pick a schedule to
+open its details.
+
+You can also find an agent's schedules in **Details** in the roster or
+**Inspect agent** in its conversation's header. When the strip is too busy
+to show individual runs, each bar counts six hours of upcoming runs. Hover
+or focus the chart and use the arrow keys to see the count and time range.
+
+Each scheduled message is sent as the person who defined it. If you have
+permission to change
+schedules, choose **New schedule** and select the agent. Enter the message,
+an optional name and when to send it, either once at a date and time,
 repeating every so many minutes, hours or days (the first send one interval
 from now unless you set a start), or daily at a time of day, on the
 weekdays you pick, in a named time zone. Each schedule shows when it sends,
@@ -1035,65 +1460,131 @@ changes the team's long-term agents. A long-term agent is listed, opened
 and messaged like every other agent of the team: the roster marks no agent
 by how it came to exist.
 
-- **New agent**, in the roster's header, asks for a profile of the team and
-  a name, and takes a display name, instructions, the agents it can message
-  (its peers) and a first message. Each profile and each peer is shown with
-  what the host's rules give a new agent of it: allowed, needs a decision
-  (with the decision's lines), or not allowed (with the rule's reason; such
-  an entry cannot be picked). A name cannot be changed later. A first
-  message is given to the agent once, when it starts; what an agent does at
-  its start, with or without one, follows from how it runs, which its
-  profile decides unless you choose.
-- New agent and Edit list two more settings, each choice in words.
-  **Reachability**: the agent can receive messages, or it is internal only
-  (nobody messages it, and it works only on what the team itself hands
-  it). **How it runs**: as its profile says, on its own (it works through
-  what it is sent by itself), or turn by turn (one turn for each thing it
-  is given). A create writes `addressability` and `runtime_mode_override`
-  only where you chose something else than the default, and an edit only
-  where you changed them. An edit can change how an agent runs but cannot
-  hand it back to the profile, so Edit lists "As its profile says" only
-  for an agent whose record names no way.
-- New agent and Edit have a **Tools** section: the agent's tools, by
-  family (for a new agent, those of the chosen profile). Each family
-  reads what the profile gives, what is stored for this agent, what its
-  next build mounts and what the agent has now. Under a family are its
-  single tools, each by its name. See
-  [Tools of one agent](#tools-of-one-agent) for what a person can
-  change there.
-- **Edit**, **Archive** and **Remove** are on an agent, in its roster drawer
-  and in the menu of its details. Edit changes the display name, the
-  instructions, the context, the labels, the profile, the peers and the
-  two settings above, and sends only what you changed, against the agent
-  as it was when the form
-  opened. If someone changed the agent in the meantime the change is
-  refused and the form offers **Read it again**: nothing is sent on its
-  own, and what you typed is replaced by the agent as it is now. The result
-  of an edit says when new instructions reach the agent.
-- A profile change is a change of its own under the host's rules. When you
-  pick another profile the Console asks the gateway what that change of
-  that agent would get and shows the answer at the field: allowed, a person
-  must decide it, or the refusal. Asking changes nothing; **Save changes**
-  is the change. A profile whose agents the host prepares before their
-  first use takes no agent that was not prepared for it: the field says
-  so, and a new agent is created in that profile instead.
-- **Archive** stops the agent and keeps its name, its record, its
-  conversation and its memory; **Unarchive** brings it back. An archive or a
-  removal of an agent that still owns mobs it created (a mob a member
-  release recorded as kept does not count) is refused: the
-  result says that the agent still has teams it created and that archiving
-  or removing it would remove them, and its Details hold the gateway's own
-  sentence. Have the agent destroy its mobs first, or keep the agent.
-  **Remove** is
-  for good: its confirmation says that the name can never be used again and
-  offers **Archive instead**. The confirmation of an archive and of a
-  removal says that the agent's last conversation is harvested and
-  distilled, as for any agent that leaves the team, and so does the result
-  of an archive, beside what the agent keeps. An archived agent left the
-  team at its archive: the confirmation of its removal says that its last
-  conversation was already harvested and distilled when it was archived,
-  and that it keeps what it has while it stays archived. A confirmation
-  takes focus on **Cancel**, and Escape or a click outside cancels it.
+The policy judges a change made here with the Console's caller as its
+requester: a person the sign-in names is `{"kind": "human"}`, and every
+other caller (a Console that signs nobody in, a sign-in under a shared
+account) is the host on the `console` surface. A rule covers the change
+only where its requester matches that caller or it names no requester; a
+rule for the SDK host or for an agent does not. A create of an agent of the
+profile `assistant`, for both:
+
+```json
+{ "approval": { "rules": [
+    { "change": ["create"],
+      "requester": { "kind": "human" },
+      "target": { "profile": ["assistant"] },
+      "outcome": { "kind": "allow" } },
+    { "change": ["create"],
+      "requester": { "kind": "host", "surface": "console" },
+      "target": { "profile": ["assistant"] },
+      "outcome": { "kind": "allow" } }
+] } }
+```
+
+You can see **New agent** even when every listed profile is **Not allowed**.
+In that case a notice above the profiles points you to the host's identity
+policy. If the directory reports the same known cause for all of them, the
+notice explains it. For example, the host may deny creation by default for
+an unlisted name without authority labels. Check how the policy covers the
+[Console caller and the profiles](/meta/reference/identity-policy#on-the-console).
+
+The directory shows the most generous answer the rules
+give this caller for any agent of each profile. If a rule allows only
+certain names, you can pick the profile, but the host still checks the
+name you enter. A profile can also read **Needs approval** because the
+rules would accept a request with a particular authority label for a
+decision. New agent has no field for arbitrary authority labels. If the
+rules require one that the form cannot send, the host refuses the request.
+
+#### Create an agent
+
+1. In the roster, choose **New agent**. Enter a permanent **Name** and
+   choose a **Profile**. You can change the **Display name** later. Profiles
+   and peers show **Allowed**, **Needs approval** or **Not allowed**.
+   You cannot select a blocked entry.
+2. Under **Model**, leave **Use profile default** selected or choose an ID
+   the host offers for this profile. Changing the profile resets the model
+   and any tool choices in the draft. Under **Tools**, choose **Show the
+   profile's tools** to review the defaults and request additions.
+3. Use **Standing instructions** for ongoing responsibilities and limits.
+   Under **Connections and startup**, select peers and optionally give the
+   agent a **First message**. It receives that message once at startup.
+4. Choose **Preview** to check the draft without creating an agent or
+   requesting approval. Editing clears the preview. **Create agent**
+   submits the request and the gateway checks it again.
+
+#### Edit a running agent
+
+From Meta 0.9.30, you can change a supported agent's model alongside its
+standing instructions and tools. The agent keeps its identity, session
+and conversation. The profile and other agents stay unchanged.
+
+1. Open **Agent Details** and check **Record** for the saved settings.
+   To see what the agent is using,
+   [check its session](#check-the-model-and-tools-of-a-session).
+   Choose **Edit** in the details pane or the roster drawer.
+2. In **Model**, choose an ID offered for this agent or **Use profile
+   default** to clear its override. Choosing an ID pins that model even
+   if it matches today's default. Leaving the field alone keeps the saved
+   choice. A model change must keep the current provider, server and
+   authentication settings. Where the host offers no change, the Console
+   shows the saved model when known.
+3. Edit the **Standing instructions** sections you want to change. Empty
+   sections are dropped. Emptying them all clears the agent's standing
+   instructions. Earlier turns stay intact. Under **Tools**, choose
+   **Show this agent's tools** to
+   [review or change its additions](#tools-of-one-agent).
+4. Choose [**Review changes**](#review-an-agent-edit). Check the proposed changes and the host's
+   preview. Review alone writes nothing. Use **Back to edit** to revise
+   the draft or **Save changes** to submit it. The gateway checks the
+   request again and may require approval. If the record has changed,
+   the save is refused. Copy edits you want to keep before choosing
+   **Read it again**. This replaces the draft with the latest record.
+   Reapply and review your changes before submitting.
+5. After saving, check the session and open work in **Agent Details**.
+   Current and queued work can continue with the previous settings.
+   Instructions may still be awaiting delivery when a new run starts.
+   For a model or tool change, the runtime can release the agent once
+   idle and rebuild it on the same session at a later delivery. Check
+   again after it runs. Saving these settings leaves a dormant agent asleep.
+
+The runtime can refuse model or tool changes if it cannot safely release
+the member. Examples include a session that cannot be persisted, a member
+placed on another host or a member with a live MCP attachment. If the
+host still declares the agent in configuration, change it there or
+[adopt it first](/meta/guides/long-term-agents#2-adopt-an-agent-your-configuration-declares).
+
+#### Other agent settings
+
+- Edit also lets you change the display name, group, context, labels and
+  peers. It sends only changed fields. Replacing the context replaces the
+  entire saved value.
+- **Reachability** lets the agent receive messages or keeps it internal to
+  the team. **How it runs** follows the profile or sets the agent to work
+  on its own or turn by turn. Once you override how it runs, Edit can
+  change that setting but cannot return it to the profile default.
+- Under **Profile**, choose **Change** to check a move against the host's
+  rules. A move clears the model override and changes tool defaults.
+  Save the move separately, then reopen **Edit** to choose a model.
+  If the destination profile requires host preparation, create a new agent
+  in that profile instead.
+
+#### Archive, restore or remove an agent
+
+- Choose **Archive** in the roster drawer or details menu to stop the
+  agent and keep its name, record, conversation and memory. To restore it,
+  open **Archived and waiting agents** under the roster and choose
+  **Unarchive**.
+- In the same menu or on an archived agent's row, choose **Remove**.
+  Confirming **Remove for good** is permanent. The name can never be
+  reused. For an active agent you can choose **Archive instead**.
+- If the agent still owns mobs it created, the gateway refuses to archive
+  or remove it. Have the agent destroy those mobs first or keep the agent.
+  A mob recorded as kept when the member was released does not count.
+- When an agent leaves the team, its last conversation is harvested and
+  distilled. Removing an archived agent skips that step because it already
+  ran at archive. Confirmations focus **Cancel**. Escape or a click outside
+  cancels before submission.
 - The confirmation of an archive, an unarchive and a removal says what the
   change will do to the schedules that target the agent, before anything is
   sent: how many will be paused, will run again or will be ended, and which
@@ -1118,9 +1609,9 @@ by how it came to exist.
   the count and no name ("Its 2 schedules will be paused until it is
   unarchived."). If not every schedule could be read or changed, the
   result says so and offers **Try again**, which sends the same request so
-  the team follows the rest. Only the first answer of a change states its
-  schedules: after a lost answer, or after **Try again**, the Console shows
-  what it was told and takes no later answer in place of the first.
+  the team follows the rest. The latest report replaces the previous one.
+  **Try again** remains available if another attempt is still incomplete.
+  For a removal, the count covers schedules ended during that attempt.
 - **Archived and waiting agents**, under the roster, lists the agents that
   have no member and so no row of the roster: the archived agents, with
   **Unarchive** and **Remove**, and the agents whose host still prepares
@@ -1134,6 +1625,9 @@ by how it came to exist.
   settle. They are read when you open the list. If the team's open requests
   cannot be read just then, the list says that it could not be read and to
   try again; it never reads as if nobody waited.
+
+#### Check the outcome of a change
+
 - A change answers in one of four ways. It is made. A person must decide it
   first: nothing has changed, the notice shows until when the decision is
   open, and **Withdraw request** takes the request back. The agent is being
@@ -1152,7 +1646,10 @@ by how it came to exist.
   for an agent that was asked for at run time, who asked for it, when, and
   whether the host's rules allowed it or a person decided it. It says how
   many requests wait for the agent (a change held for a person's decision,
-  for one); their ids are among its technical details.
+  for one); their ids are among its technical details. When the record
+  names a model, **Configured model** shows its ID and either
+  **Profile default** or **Agent override**. It does not tell you which
+  model a running session is using.
 - An agent whose record says `roster_listing_superseded` (the host's
   configuration lists its name while the agent runs from its own record)
   reads a note at its status in the details pane: that entry is not
@@ -1181,11 +1678,124 @@ answers the same state again and writes nothing twice (the reference states
 the limits:
 [Requests, operations and retries](/meta/api/rpc#requests-operations-and-retries)).
 
+#### Review an agent edit
+
+The [edit review update](https://github.com/lukacf/meerkat/pull/4057) adds
+**Review changes** and more detail to **Check model and tools**. In 0.9.29,
+you can [check a session](#check-the-model-and-tools-of-a-session) and
+choose **Save changes** directly without a separate review step.
+
+1. In **Edit**, choose **Review changes**. Check what will actually be
+   sent, including cleared instructions, replaced context, peer changes and
+   changes to tool families or individual tools. Choose **Back to edit**
+   to revise the request. If the request changes during review, the Console
+   shows it again instead of saving a different edit.
+2. Choose **Save changes** to submit the request. If it needs approval,
+   check the decision and the result before trying again. A saved revision
+   confirms the record, not what a running session uses. Saving does not
+   request a restart or resume. Check ongoing work separately, especially
+   after a profile or run mode change.
+3. In **Agent Details**, choose **Check model and tools**. If the Console
+   cannot match the saved record to this session, it shows session readings
+   only. Check again after the current run finishes.
+
+**Model.** You can choose a model for one agent only when the gateway
+provides choices for that agent. Save a profile change first: moving to a
+new profile clears the previous model choice. A turn already running keeps
+its model. Compare **Configured model** with **Effective model**. **Pending**
+means the session reports a switch to the saved model. For **Different**,
+check **Routing and overrides**.
+
+**Standing instructions.** Compare **Saved instructions** with **In effect**.
+A change may still need delivery, the next run or a new conversation. Read
+the reason before deciding whether to act.
+
+**Tools.** Compare saved choices with **Live tools**. **Recorded only**
+describes a previous build, not current access. Even a visible tool can be
+blocked by policy.
+
+#### Change settings for several agents
+
+1. In **Roster**, open **Team settings**. Select the agents you can edit.
+   Leave fields blank to keep each agent’s existing settings. New
+   instructions replace all its sections with one. To remove an agent
+   from its display group, choose **Clear the display group**. A replacement
+   context must be a JSON object. It replaces the whole saved context.
+   An existing session keeps the context it was built with.
+2. Choose **Preview changes**. Compare each member’s existing values with
+   the proposed changes and check the gateway verdict. The preview
+   writes nothing. A matching value is left out of that member’s request.
+   If a change of profile or runtime mode would replace the member’s setup,
+   **Deferred** applies to its entire update. Nothing for that member is
+   queued or submitted. Remove those fields and preview again to send just
+   the other changes.
+3. Check each update you want to submit and choose **Apply reviewed**.
+   Each request names the record you saw. The gateway judges each one
+   separately. Some may succeed while others need approval or a fresh
+   preview. Closing stops unsent changes. It cannot cancel a request
+   already sent. If the answer is lost, check its request ID before
+   deciding what to do next.
+4. Choose **Verify again** to read the results without resubmitting.
+   **Saved settings verified** means the exact record revision, digest and
+   requested values matched on a fresh read. Compare the session and open
+   work. A change of session or work calls for a fresh look. Work is
+   **Unknown** where the Console has no complete working set for that team.
+   These are separate reads. Other work can change between them.
+5. Where the gateway confirms the session, choose **Check model and tools**
+   for that member. Inspect the effective model, overrides, pending switch
+   and callable tools separately from its saved settings.
+
+**Saved** confirms the record. **Effective** confirms that this session uses
+the corresponding instruction revision. **Pending** can mean the record
+still needs delivery or the next run has yet to start. **Blocked** includes
+the gateway's reason. If the change requires a new session, the result
+states that exception. A missing or stale observation is **Unknown**.
+The spec revision counts all edits, so it can differ from the instruction
+revision. You can also check the instructions in **Agent Details → Record**.
+
+The Console leaves a sleeping team asleep. It never starts a run, resumes
+work or resets a conversation as part of this workflow. A request held
+for approval follows the usual decision path. Check its outcome before
+planning another change.
+
+#### Check the model and tools of a session
+
+Open **Agent Details → Session settings** and choose **Check model and
+tools**. This also checks standing instructions. Each result comes from
+a separate read for the selected team and session. A tool list may take
+until the current run ends.
+
+- Compare **Configured model** with **Effective model**. Open **Routing and
+  overrides** to check the session baseline, provider, turn or operation
+  overrides and any pending switch.
+- Under **Standing instructions**, compare **Saved instructions** with
+  **In effect**. **Read saved instructions** shows the text. **Pending**
+  can mean the change needs delivery, a new run or a new conversation.
+  **Blocked** gives the reason. **In use** confirms the current revision.
+- Compare **Saved families** and **Saved additions** with **Live tools**,
+  the tools visible to the model now. **Last recorded build** describes
+  an earlier observation. An addition marked **Usable** has a matching
+  live check for that tool. In **Tool families**, **Usable** means the
+  agent can call at least one tool in the family. Each call still goes
+  through policy.
+
+You can check the launch team and loaded hosted teams you may view.
+The check leaves sleeping teams asleep. If the gateway cannot confirm a
+value for this session, treat it as **Unknown**. Check again after changes.
+
 #### Tools of one agent
 
 A profile gives every agent of it the same tools. The Tools section of
 New agent and Edit lets one agent have more than that, one tool at a
 time.
+
+With more than 12 tools, **Find tool** searches across families.
+Search for a name, a family or a status such as **Can add**. Selecting
+a result opens its page and focuses the matching tool. Your choices
+stay in the form while you browse. Use the range under a family to jump
+through 12 tools at a time. If the gateway refuses a choice, the editor
+shows the affected tool. After switching pages, choose **Review** to
+return to it.
 
 - **Add a tool.** A person can add a single tool to this one agent,
   beyond what its profile gives. The tool is chosen from the tools the
@@ -1202,16 +1812,12 @@ time.
 - **Nothing is removed.** A tool the profile gives cannot be taken from
   one agent. The section says that removal is not supported and offers no
   control for it.
-- A change reaches the agent the next time it is built, not in the middle
-  of what it is doing now.
-- On a host that records the tools of its members (the host of an
-  installed application does), and for a member it holds a record for, a
-  change reaches the agent only for the tools the member's record names.
-  A tool the record does not name is left out when the agent is built.
-  The save is not refused and the choice stays stored as it was saved.
-  What the agent has now is shown for a family, not for each single
-  tool, so the section does not say whether a single added tool was left
-  out; the host's log does.
+- Changes take effect when the agent is rebuilt from the saved choices.
+  They leave calls in progress and scoped grants alone. A host can limit
+  the build to tools in the member's existing tool record. An addition
+  outside that record can stay saved without becoming available. Check
+  [Session settings](#check-the-model-and-tools-of-a-session) for the
+  individual tool after the agent runs.
 
 Who may add a tool:
 
@@ -1346,27 +1952,100 @@ for the external channel) and serves
 `build_reference_app_router_with_live(decisions)`; the decision state must
 require app auth, for example `parse_console_auth_config` with
 `provider: "oidc"` for a Google-fronted console. See the Unified Runtime guide.
-Credentials stay on the server. The console checks readiness for the selected
-agent before offering voice and checks it again before microphone capture;
-registration or model availability alone does not enable the button.
+Credentials stay on the server. Console checks whether the selected agent
+can use voice before offering the button. It checks again when you click,
+in parallel with the browser's microphone permission request.
 
-Click the waveform button to start a `gpt-live-1.1` conversation with the
-selected agent as its background agent. Audio connects without waiting for a
+Click the waveform button to start a conversation with the selected agent
+as its background agent. Voice defaults to `gpt-live-1.1`. Audio connects without waiting for a
 summary of that agent's context; it does not change the background agent's text model.
 The voice strip above the composer names the voice agent and shows separate
 waveforms for your microphone and the live model's audio.
 
-The microphone is requested during the click, alongside the gateway readiness
-check (**Allow microphone access**); a negative readiness releases it again
-without opening a channel. Startup then distinguishes **Starting voice** from
-**Connecting audio**. As soon as the microphone is open the primary status reads
-**Listening, you can talk**; nothing about context gates it. Context
-preparation is a secondary hint beside that status: **Context arriving** while
-the initial summary is read, generated, and sent (the tooltip names the stage),
-then **Context supplied** once the provider acknowledged it, which does not
-mean the model has recalled or spoken it. Context failures stay visible
-without disabling the connected audio; a failed status read is shown separately
-and retried.
+**Show the agent a camera or screen.** Set `"webrtc_camera": true` inside
+the gateway's `console_voice` registration to use GPT Live 1.2. In TypeScript
+use `gateway.consoleVoice({ ...config, webrtcCamera: true })`. In Python use
+`gateway.console_voice(config, webrtc_camera=True)`.
+
+Start voice, then choose **Camera** or **Screen** and grant access in the
+browser. The preview shows the source you are sending. Choosing another
+source replaces the previous one. Screen sharing sends video without system
+audio. Use **Stop** to end sharing and keep talking. Muting the microphone
+leaves the video on. The device menus let you change the microphone, camera
+and, where the browser supports it, speaker.
+
+- **Strip** keeps the conversation compact, with a control to stop a share.
+- **Stage** opens when you start sharing. The preview and live captions stay
+  in the conversation. On phones the controls sit below the preview.
+- **Focus** puts the transcript and composer alongside a larger preview on
+  wide screens. Your draft stays in place when you change layouts.
+
+The browser sends the selected source to GPT Live. Meerkat does not save
+video frames to the chat or include them in text delegations. The preview
+cannot show which details the model noticed. Stopping a share cannot retract
+previously sent frames. An interruption, replacement or hangup ends sharing.
+Start a new share explicitly. If a source is unavailable or H.264 negotiation
+fails, voice can continue.
+
+#### Start voice faster with Instant Connect
+
+For a typical Console, including a local gateway, set
+`"instant_connect": "automatic"` inside `console_voice`. Use the same
+OpenAI binding with Live write access. The gateway needs no inbound
+provider connection, webhook or signing secret. The setting is off by
+default and works with audio alone or with `webrtc_camera` enabled.
+
+| Gateway setting | Python builder | TypeScript builder |
+| --- | --- | --- |
+| `"automatic"` (recommended) | `gateway.console_voice(config, instant_connect="automatic")` | `gateway.consoleVoice({ ...config, instantConnect: "automatic" })` |
+| `true` (signed webhook) | `gateway.console_voice(config, instant_connect=True)` | `gateway.consoleVoice({ ...config, instantConnect: true })` |
+| Omitted or `false` | `gateway.console_voice(config)` | `gateway.consoleVoice(config)` |
+
+When you focus an eligible chat, Console can prepare a short-lived WebRTC
+connection. It keeps the answer in memory without applying it. Your
+microphone, camera and screen stay off. Preparation sends no private
+instructions or conversation history and starts no call.
+
+Click the waveform button to start. In automatic mode, the browser attaches
+a muted microphone track and applies the prepared answer after the gateway
+opens the call and registers playback. The gateway checks the provider's own session record before
+sending private context over its server connection. The browser can receive
+the startup event and live transcript updates. It cannot send provider
+commands. The microphone stays muted until the gateway activates the call
+and the media connection is ready.
+
+If no preparation is ready or it has expired, you can start voice normally.
+If verification fails after startup begins, Console ends that attempt.
+Click again to start a new call.
+
+The [Console acceptance test](https://github.com/lukacf/meerkat/blob/main/meta/console/voice-instant-console-live.md)
+checks automatic startup with a local gateway and synthetic microphone and
+camera input. Its paid mode makes a real GPT Live call.
+
+**Keep an existing signed webhook.** Boolean `true` still selects
+[server startup with a signed transport event](https://developers.openai.com/api/docs/guides/voice-server-controls?api=live#start-an-instant-connect-session-from-your-server).
+Use this option when the gateway should receive the session ID directly
+from the provider. It requires a project API key with Live write access.
+
+1. Subscribe an HTTPS endpoint in the same OpenAI project to
+   `live.transport.connected`. Forward the original body and webhook headers
+   to `POST /console/voice/transport-connected` on the gateway serving the
+   call. Only that route needs to be reachable by the provider.
+2. Set `MEERKAT_LIVE_WEBHOOK_SECRET` in the gateway environment to the
+   endpoint's signing secret. Keep it out of browser and agent settings.
+3. Set `"instant_connect": true` in `console_voice`. If a signed event
+   fails to arrive, check delivery to that gateway before trying again.
+
+#### Microphone and context readiness
+
+When you click, Console asks for microphone access while it checks gateway
+readiness. A negative answer releases the microphone without opening a
+channel. Startup distinguishes **Starting voice** from **Connecting audio**.
+**Listening, you can talk** means the microphone is ready. You can speak
+while **Context arriving** shows the progress of the background summary.
+The tooltip names the current step. **Context supplied** means the provider
+acknowledged the summary. Context failures stay visible while audio
+continues. Console retries a failed status read.
 
 Context preparation is a separate, tool-free summary request using the background
 agent's credentials; it does not change that agent's model or reasoning
@@ -1433,6 +2112,13 @@ unrecoverable audio connection loss ends voice.
 
 #### Voice acceptance tests
 
+To check GPT Live 1.2 with real audio and video, use the separate
+[Instant Connect test](https://github.com/lukacf/meerkat/blob/main/meta/console/voice-instant-connect-live.md).
+It uses the Console peer helper, automatic startup, synthetic speech and
+a random four-digit card. The model must read the card and respond to a
+second spoken request after video stops. This costs one provider session.
+Verify the private gateway startup and signed webhook separately.
+
 The offline browser lane uses real local WebRTC peers without paid provider
 calls. The opt-in live lane starts a separate authenticated console and uses
 real `gpt-live-1.1`, real `gpt-5.5` background/peer calls, and original synthetic
@@ -1474,13 +2160,726 @@ checks a five-second summary budget while retaining exact context values:
   console_voice_summary_live_latency_and_context_retention -- --ignored --nocapture
 ```
 
+### Decision Ledger
+
+Use **Workbench → Decision Ledger** to see what a team decided about its
+work. A ruling answers a question for specific topics. Its verdict tells
+you the answer. Its state tells you whether that answer still stands.
+Use [Approvals](#approvals) for actions waiting for a person.
+
+Choose a running mob in the roster and check the team name in the panel.
+The Console checks access for that team. A hosted team can offer the ledger
+even when the launch team doesn't. **All mobs** shows the launch team
+here. Use the team's own Console with its WorkGraph register enabled.
+Shared panels that combine several gateways don't offer the ledger.
+Sign in with a personal account. You can read decisions on responsibilities
+you participate in when you can see the work involved. An empty result
+doesn't establish that nobody has decided the question.
+
+#### Record the first decision
+
+Suppose the release team needs a ruling on a pilot. Use an open WorkGraph
+item without a responsibility and have the operator
+[grant you the release topic](/meta/reference/configuration#console-decision-grants)
+for that item. You also need permission to manage work on a writable Console.
+
+1. Choose **New decision**. Under **Authorized work and scope**, choose
+   the pilot item with the `release` topic and **Available to claim**.
+   Check the **Work ID** and **Scope**. You can also enter them manually.
+   To find the ID and revision, select the item in **WorkGraph → Graph**
+   and expand **Item details**.
+2. Choose **Claim work as decider**. Check the **Work revision** and
+   **Lease in seconds** (1–31,536,000, default 600), then choose
+   **Confirm claim**.
+   Selecting a grant alone never claims work. This claim uses your
+   verified issuer and subject. The ordinary WorkGraph **Claim** uses
+   your access principal and doesn't establish this identity.
+3. Enter “May we start the pilot?” under **Question**. Choose **Approved**
+   and enter “Start with the internal test group” under **Statement**.
+   Add a reason or exceptions as needed. An exception can name an
+   affected work item. Use one exact granted topic per line in **Scope**.
+4. Choose **Review decision**. Check the team, work, scope and verdict.
+   Under **Host grant**, check **Subject**, **Duration** (**One-time**
+   or **Standing**) and any **Review date** and **Valid until** dates.
+   The host sets these terms. Select **I reviewed the subject and duration.**
+   and choose **Confirm creation**.
+5. Search for the work ID and open the ruling. Check **Operative**, the
+   decider, the statement and the work under **Sources**. Choose
+   **Refresh decisions** to verify the saved result.
+6. When finished with the claim, return to **New decision → Work item**,
+   enter the same ID, choose **Release claim** and use the latest **work**
+   revision. Choose **Confirm release**. Claim and release take effect
+   independently of the draft. Cancelling the form leaves a claim in place.
+   Releasing the work leaves the ruling in the ledger.
+
+For another question, select an **Existing responsibility** in the
+picker. This fills in the responsibility ID, revision and scope. For
+manual entry, choose **New decision → Responsibility** and copy
+**Responsibility** and **Revision** from **Sources** into
+**Responsibility ID** and **Revision**. This revision belongs to the
+responsibility. You must be its bound decider for the scope, or the
+responsible party if no decider has been bound.
+
+Check the current host grant before confirming any change. Creation,
+updates and new decisions from history ask you to acknowledge the subject
+and duration on review. If the grant changes, refresh and review it again.
+If an older gateway omits the terms, verify them with the host before
+confirming.
+
+#### Find a ruling and follow its history
+
+Search by words, person, topic or ID. For example, `release pilot`
+matches a ruling with `release` in its scope and “pilot” in the question.
+Choose a single state to narrow the search and choose it again to see all
+states. Use **Load more decisions** to continue. **Spent** marks a recorded
+use of a one-time approval. Check **Lifecycle** for the actor, time and
+action ID. **Expired** marks a decision that reached its deadline.
+
+Select a row to read its reason, scope, affected work and exceptions.
+**Lifecycle** shows who decided, when, and any replacement, revocation
+or deletion. **Copy citation** copies the responsibility and ruling IDs
+for an authorized `workgraph_register_read` in the same team if member
+tools are enabled. A citation conveys no access. Search for the ID under
+**Replaced by** to follow a replacement.
+
+**Export decision** downloads the selected ruling as a JSON file. The
+Console first reads the ruling again with your current permissions. If
+the responsibility revision or ruling state changed, or access was lost,
+the download stops. Refresh and review the record before trying again.
+Handle the file as a copy of the work it describes. Later changes to
+access or the ruling won't update downloaded files.
+
+| To change a decision | What to do |
+| --- | --- |
+| Replace the answer | Choose **Update decision**. Edit the verdict, statement, reason or exceptions, then **Review decision → Confirm update**. The question, scope and affected work stay fixed. The new ruling links to the **Superseded** one under **Replaces**. |
+| Withdraw the answer | Choose **Revoke decision**, give a reason and choose **Confirm revocation**. The ruling moves to **Revoked** without a replacement. |
+| Mark a record deleted | Choose **Delete decision**, give a reason and choose **Confirm deletion**. This is a soft delete. **Deleted** still shows the original record and its history. |
+
+Only the original decider can change a ruling. The grant must still cover
+the same subject and scope. Update and revoke apply to operative rulings. A soft delete can also mark an earlier ruling
+without removing its replacement or revocation history.
+
+To revisit a ruling that no longer stands, choose **Use as new decision**
+when offered. **New decision from history** keeps the responsibility,
+revision and scope fixed. Review the question and answer. The new ruling
+covers only **Target work**, so remove or correct exceptions that refer to
+other items. Choose **Review decision → Confirm new decision**. The
+gateway checks your current grant and records a separate ruling. The
+source remains unchanged, including any recorded use of an approval.
+
+#### Record use of a one-time approval
+
+To record which action used an approval, open an **Operative** decision
+with verdict **Approved**, duration **One-time** and no exceptions.
+You must be the original decider, still bound for the scope, with a
+current grant for the same subject. A standing approval has no single use
+to record.
+
+1. Choose **Record use…**. Under **Action ID**, enter the stable identifier
+   from the system performing the action, such as `pilot-deploy-42`.
+2. Choose **Review use**. Check the decision, **Host grant** and action ID
+   before choosing **Confirm use**. This consumes the approval. The
+   Console does not execute the action.
+3. Refresh the ledger and find the decision under **Spent**. Verify the
+   action ID, actor and time under **Lifecycle**. If the response was
+   lost, check this history before retrying with the same action ID.
+
+#### If a change doesn't finish
+
+- If only part of the change was saved, note the responsibility ID,
+  revision and last saved step. When the panel asks you to retry, keep
+  the same draft open and send the same details. For a conflict or stale
+  revision, refresh and review the current history before making a new
+  change. If the outcome is unknown, check the history first.
+- If a control is missing, check your team, sign-in, grant and the ruling's
+  state. Being an administrator alone gives no right to decide.
+- If **Release claim** appears in the header in place of **New decision**,
+  enter the work ID and current **Work revision**, then **Confirm release**.
+  You can return work you claimed as decider after your grant ends if the
+  register is still available and you retain WorkGraph access.
+
+See the [Decision Ledger RPCs](/meta/api/rpc#decision-ledger-on-the-console)
+for receipts and refusal codes and
+[Console decision grants](/meta/reference/configuration#console-decision-grants)
+for register availability.
+
+### Work orders
+
+The **Work orders** panel (the nav entry beside WorkGraph, shown where the
+gateway serves work orders to you) lists the work orders the gateway shows
+you in one list, with one order in a detail view beside it. Agents make
+work orders, with their own tools: the panel has no form to offer work.
+[Work orders](/meta/guides/work-orders) describes what an order is.
+
+Team standing and unresolved orders appear together. An idle team can
+still have offers waiting for acceptance or blocked work. Counts cover
+the loaded orders. The panel marks an incomplete list and distinguishes
+a reading of visible members from a reading of the whole team.
+
+If the team reports that it is idle with open handoffs, follow the
+warning to **Review handoff** or **Next handoff**. The panel visits
+loaded offers and blocked work first, then other accepted orders.
+Reviewing an order leaves it unchanged. Delivery of an FYI gives
+no evidence that anyone accepted work. For a transfer of work,
+check for an explicit acceptance before relying on the new owner.
+
+Choose **Check handoffs** where WorkGraph is available to you. The panel
+reads a snapshot for this team, including finished work. Open an order
+to compare its recorded acceptance and outcome with the item's holder
+and visible dependencies at the time of the snapshot. A claim alone
+cannot establish acceptance. Missing or outdated evidence leaves details
+unknown. Team counts cannot tell you whether a particular order is
+running or queued. Reading the orders again refreshes the comparison.
+After switching teams, choose **Check handoffs** again.
+
+Open **Work orders → Diagnostics** to see handoffs, the current WorkGraph
+snapshot and visible team members together. Choose **Review** to inspect
+an order. Use **Check handoffs** for a fresh snapshot. Opening Diagnostics
+uses the data already loaded in Console.
+
+When Today and the roster are available, the member list shows activity
+and estimates for priced turns since local midnight. Costs cover each
+member's work across the loaded timeline. They cannot be attributed to
+a particular order. Coordination counts tool calls. Missing observations
+can leave the cost or call share unavailable.
+
+- **What is listed.** Your own orders, newest first, with the offers that
+  wait for your answer on top. An operator of the host is also listed every
+  other order of the team (see [Who sees which](#who-sees-which-work-orders)).
+- **A row** says what the work is, who offered it and who took it (or who it
+  was offered to), how it stands and when it last changed. People and agents
+  are named: an agent by its name in the roster, or by its own name where
+  the roster no longer has it, and a person by the name they sign in with.
+  Your own side of an order reads "you". Ids are technical details of the
+  detail view.
+- **The work's name.** An order about new work is named by the title its
+  offer gave. An order about a work item is named by the item's title, and
+  an order that was accepted is about the item its acceptance created. The
+  Console takes that title from the work items its WorkGraph view holds.
+  It holds none in a page that never showed WorkGraph, none of another
+  team, and by default no finished one: WorkGraph reads finished items only
+  while they are shown there. For an item it does not hold the panel
+  asks the gateway for that one item (`meta/workgraph/get`), once in the
+  session of the page, for the orders it lists, right after it read them:
+  one read by id for each such item, four at a time. Until the answer is
+  there, and where you may not read the item, the order reads "A work
+  item", never the item's id.
+- **Filters.** **Waiting for an answer**, **In progress** and **Ended**
+  filter the list by how an order stands, each with its count. **Mine**,
+  offered where every order of the team is listed, shows your own orders
+  only. On small screens, **Filters** opens these choices.
+- **Search work orders** checks the titles, parties, statuses and IDs of
+  all loaded orders, including items on other pages. Choose a range or
+  use the arrows to move through groups of 24. When **Load more** appears,
+  the gateway has more orders available. Select it to fetch the next
+  batch without losing your search.
+- **The detail view** adds how the order stands in words (what was offered,
+  and what became of it), the holder's
+  result where the order was closed as completed (their own report, not a
+  check of it), the work that was asked for (the description its offer gave
+  of new work, or the description of the item the order is about, which
+  comes with the panel's read of that item; where the Console already
+  holds the item's title, the panel reads the item when the detail opens),
+  the terms of the offer, and the order's history: who did what, and when.
+- **What you can do** is in the detail view: accept or decline an offer made
+  to you, take back an offer you made, close what you accepted (naming
+  evidence recorded on the item), and end an order you offered whose holder
+  is gone. An operator ends an accepted order it is no party of where its
+  holder is gone, and can do nothing else to such an order. Ending an order
+  cannot be taken back, so the panel asks first. Every request names the
+  version of the order the panel showed, and the panel says what the gateway
+  answered. If the order changes while you edit, review the updated terms
+  before choosing **Keep draft for this version**. This keeps your edits.
+  Sending the response remains a separate action. **Escape** in the form
+  cancels the draft and returns focus to the action that opened it.
+- **Nothing to show.** A team without orders says so in the list's place, as
+  does a filter that shows none. A list that could not be read says why and
+  offers **Retry**; a team whose mob has no work ledger says that it keeps
+  no work orders.
+- A read-only console and a candidate launch list the orders and offer no
+  action.
+
+With hosted teams the panel shows one team at a time, chosen in its header
+(see [Work orders](/meta/guides/work-orders#what-works-in-this-release)).
+
+#### Who sees which work orders
+
+The panel shows what the gateway's reads answer, and the gateway decides
+that for the signed-in caller:
+
+| Caller | Listed |
+|--------|--------|
+| A person who is no operator | The orders they are a party of: offered by them or to them. An order between two other parties is not listed, and reads as one that does not exist |
+| An operator of the host | Every order of the team: their own, and the orders between agents and other people |
+
+An operator is a caller the host's access rules give `runtime.admin`; on a
+Console whose host enforces no access control every signed-in caller is one.
+It is the caller that could already read any one order by its id: the list
+(`meta/workgraph/orders/list` with `all: true`) is that read made for each
+order of the team, and reaches no order that read does not. The gateway
+names the feature `work_orders.all.v1` in `meta/capabilities` to an
+operator, and the panel asks for the list only then; a caller who is no
+operator and asks for it is refused (`access denied: runtime.admin`). The
+gateway judges every request: a caller whose right is taken away while the
+panel is open is refused the next read of that list, a next page included,
+and the panel then shows that caller's own orders and keeps nothing it had
+read as an operator.
+
 ### Signals rail - event feed
 
 The right column shows user-meaningful signals: requests, assistant replies, peer messages, image events, relevant tool activity, and alert levels. Low-level transport envelopes, scaffold prompts, raw checksum tokens, and raw tool metadata are filtered out before reaching the user-facing view.
 
-### WorkGraph panel - Tree and Graph views
+The bars at the top count events by minute, including the current minute.
+Hover over a bar or focus the chart and use the arrow keys to inspect an
+individual minute. Home and End go to the first and last minute. The filters
+below count signals, which can group several events or include a pending
+approval from earlier.
 
-The WorkGraph panel (sidebar nav entry, visible when the runtime wires a WorkGraph service) reads `meta/workgraph/snapshot` and offers two views of the same data via the Tree | Graph toggle in the panel head. Tree is the default: an indented item list with claim/close actions plus the attention-binding and recent-event sections. Graph draws a read-only layered DAG - roots leftmost, one column per parent-edge depth, solid arrows into parents, dashed amber `blocks` edges, node borders/dots in the item-status palette (pulsing blue in progress, green completed, red failed, amber blocked, struck-through cancelled). Drag to pan, wheel to zoom, Fit resets, clicking a node shows its id/status/owner detail underneath. The view caps at 200 nodes and reports the overflow; all mutations stay in the tree and attention sections.
+In a busy rail, search by agent, action, risk level or words from a signal.
+Filter counts follow your search. Use the down arrow from the search field to
+reach the first result. The arrow keys move between signals, and Home and End
+jump to the newest and oldest results. While you read an older signal, new
+arrivals appear above it. **Back to latest** returns to the top. **Review**
+opens the corresponding request in Approvals.
+
+**A member's kickoff.** A member's kickoff is the first turn its mob runs
+for it when it is spawned; it needs no first message ([Create and
+spawn](https://docs.rkat.ai/guides/mobs#create-and-spawn) says which members
+have one). The gateway writes one frame for each phase the mob records of it
+(`member_kickoff_updated`), under the member's own name.
+The rail, Today and the logs read that frame: "Kickoff started", and
+"Kickoff failed" as a warning with the reason the record gives. They show
+it whether or not a wired peer was told of the kickoff: a member wired to
+nobody shows here too. Where a
+peer's notice of the same phase is held too, the two are one line, read
+from the member's record. Two limits of that fold: the same phase of a
+member that was started twice within one minute is one line, and a notice
+stamped in the minute after its record's stands beside it. In the member's
+own conversation the kickoff's status row appears when the conversation's
+history is loaded; a frame that arrives while the conversation is open is
+not added to it.
+
+The frame is read by the people who may view the member: it carries the
+member as the gateway's own roster names it for that kickoff. A record the
+gateway reads after the member was respawned or replaced, a record of a
+member the roster no longer holds, a record that names no kickoff
+objective, and a record of a member with no session in the gateway's process
+are stored without that, and only an administrator reads them where the
+console identifies people. So is a pending record the gateway reads before
+its member is on the roster, which is the usual order: a mob writes that
+record when it admits the spawn and puts the member on its roster
+afterwards, and the gateway does not wait for the seating. On a console that
+identifies people such a "Kickoff pending" is read by administrators only,
+and whoever may view the member reads the kickoff from "Kickoff starting"
+on. A pending record the gateway first reads once its member is on the
+roster (a reader that begins after the spawn) is read by whoever may view
+the member.
+
+The frames are written by the gateway's reader of each mob's journal: the
+mob the launch runs and each mob the host serves beside it. A member of a
+mob that a member's own tool created has no such reader: its kickoff shows
+only through the notices its wired peers receive, as before.
+
+A reader that has a stored place in its mob's journal reads on from it: a
+kickoff the mob recorded while no reader ran, and one the reader had not
+reached, have their frames after the restart. Two kinds of record have
+none. One is a record the reader had passed whose frame the Console log had
+not stored when the process ended: the reader hands a record on and stores
+its place without waiting for the log to store the frame. The other is a
+kickoff the mob recorded before a stored place: a gateway that ran an
+earlier release writes frames for the kickoffs recorded from its first start
+on this one. A reader with no place
+(a mob's first start) and a reader whose stored place lies past the
+journal's end (the mob was destroyed and created again under its id) begin
+1,024 events before the journal's end and write the frame of each kickoff
+record among them, each once: a kickoff recorded before the reader began is
+not lost to it. A kickoff that lies further back than that in a journal such
+a reader meets has no frame.
+
+### WorkGraph panel
+
+Open **WorkGraph** in the sidebar to see the shared ledger. On gateways
+that provide operational snapshots, **Queue** opens on **Current**. It
+shows unfinished work, with ready items first. Check the scope and any
+partial-results notice before treating a row as the next item to take.
+**Graph**, **Cards** and **Outline** remain available. On older gateways
+the initial view depends on the item count, links and pane width.
+
+#### Read the queue
+
+- **Queued** means a live flow task for the current attempt is pending.
+  A queued message alone says nothing about that task.
+- **Add wait note** records the missing input under **Wait reason** and
+  the condition for continuing under **Resume when**. For example,
+  record “Waiting for the corrected package” and “Start reconciliation
+  when the reviewer attaches the package and its recipe.” Anyone who
+  can read the item can see the note. Keep private material out of it.
+  The text itself never schedules a wake or changes eligibility.
+  On open work, **Defer until** also sets a time in your local time zone.
+  The other readiness checks still apply when that time arrives.
+  Clearing the note keeps the deadline and any existing blockers.
+
+- **Executing** requires a recent observation of the specific live flow
+  task for the current attempt. The observation names the run and when
+  the gateway saw it. A claim, an accepted order or a delivery receipt
+  alone leaves execution unknown. A running flow does not tell you
+  which individual is working. Missing access can also leave activity unknown.
+- **Held claims** shows who holds the work. **No expiry** isolates claims
+  with no deadline. When the host verifies that a visible session and
+  member are the same holder, the holder filter groups them for display.
+  This leaves the original claim and permissions intact.
+- **Waiting** includes visible prerequisites and time limits. Inspect
+  the item for the reason and when it can resume. **Stale** includes
+  expired leases and items due for review under the host's progress
+  policy. A long-running check can still be due for a progress review.
+  **Read recent activity** requests the visible event history.
+- **Ready** covers work available to claim or reclaim. **Backlog** covers
+  open, unclaimed work. **Release** selects unfinished work labelled
+  `release` or `release:<name>`. **History** shows terminal items.
+
+#### Resume unfinished work
+
+A manual block can keep an item in **Waiting** even with no visible
+prerequisites. When the reason for the stop has cleared, choose **Unblock**
+on the original item. This action appears for operators who can manage work
+on gateways that support it. It returns the item to **Open** without an
+owner, preserving the history, wait note, evidence and dependencies.
+Check **Ready** again before choosing **Claim**. A future start time,
+snooze or unfinished prerequisite can still delay work.
+
+If a lease has expired and the gateway confirms the item is ready at the
+displayed revision, choose **Reclaim** to take the work. A **Stale** label
+alone is insufficient. For a current claim, use **Release** when you want
+to hand the work back. If the revision changed, refresh and review the
+current holder and status before acting.
+
+#### Review several items together
+
+Where the signed-in operator can manage work, open **Group actions**.
+Choose items from one namespace, enter a reason and choose the action.
+
+- **Consolidate** adds related links to the retained item and leaves
+  the sources open in their existing states.
+- **Supersede** links the replacement to the sources and cancels them.
+- **Cancel items** cancels the selected sources without a replacement.
+
+Choose **Review group** to check each source revision and any retained
+item. **Apply reviewed group** submits one atomic request. A conflict
+leaves the group unchanged. If the answer is lost, retry the same review
+to retrieve its receipt. Do not start a new group to repeat that write.
+Original item IDs, evidence, references and history remain available.
+The gateway refuses unsafe closures, including a live dependency or
+another operator's claim.
+
+#### Reading the totals
+
+The panel starts with open, in-progress and blocked work. Use **Filters**
+in a narrow or short pane to see the status, priority, holder and label controls.
+The line below them shows how many items match, how many finished items
+are hidden and how many of those failed. Filtering changes the list and
+graph. The figures above the filters still describe the work the panel
+has loaded. Check the notice above the results if only part of the ledger
+has loaded.
+
+- **Finished** counts completed, cancelled and failed work. The gateway
+  can provide this total and the number of failures without sending the
+  finished items. If the total is unavailable, the first figure says **Open**.
+  Once the panel has the individual items, **Done** counts completions.
+- **Ready** includes items the gateway says you can reclaim after a lease
+  expires. These also count as **In progress** until their status changes.
+  For example, seven ready open items and two reclaimable items make nine.
+  The panel checks the dependencies it has loaded before listing an item
+  as ready. It ignores the stored blocker count, which can be out of date.
+- **Longest chain** counts linked steps in the loaded work. One step
+  means there is no longer dependency chain. Showing finished work can
+  reveal a failed step on the path.
+
+Choose **Show finished** to load completed, cancelled and failed items.
+Goal headings switch from the open count to progress against the total.
+Use **Show finished items** on a goal to open its finished work in place.
+**Hide finished** returns to open work. Reloading the page resets the choice.
+
+If a goal is hidden, the panel lists its unfinished items under **Other work**.
+An item open in a drawer stays available when it finishes. You can also
+follow a link to a finished item from another panel.
+
+**Waits on an item that is not shown** means the gateway did not mark
+an open item ready, even though its visible dependencies, children and
+time window allow it to start. Try **Show finished** to look for a failed
+or cancelled prerequisite. If only part of the ledger has loaded, try
+**Load more**. You may also lack permission to see the prerequisite.
+
+#### Finding an item
+
+Search by title, description, label, holder name or item ID. A search such
+as “manifest Ada” can match the title and holder together.
+
+Select **In progress**, **Blocked** or **Ready** on a figure or a filter
+chip. Choose the failure count to show finished work and select **Failed**.
+Showing finished work adds Completed, Cancelled and Failed to the available
+filters.
+
+**Holder** includes Unassigned and **Label** lists tags. When work has
+different priorities, choose **Priority** to narrow the results. Long menus
+have a search box. Press Enter or tap an option to toggle it, then choose
+**Done** to return to the list. Filters combine and **Clear** removes them.
+
+If a matching item belongs to a goal that falls outside the filter, the
+panel keeps the goal heading for context. A finished goal with no open
+items stays folded until you open it or one of its items matches a filter.
+Search covers the items the gateway has returned for your account.
+
+#### Cards
+
+Choose **Cards** to find work across the entire loaded ledger. At
+**25% · Compact**, the most urgent items appear first. Read the title,
+holder, status and age, then select an item to inspect it. Use the
+arrows above the details to move through the results in order. **Escape**
+closes the drawer and returns to the current card.
+
+- **Group by** shows the workload by holder, goal, status or priority.
+  Each item belongs to one group. For example, an expired claim appears
+  under **Ready to reclaim**. Bars compare each group with the largest
+  one. Sort holders or goals by size, by the work that needs attention,
+  or by name. When only one group remains, cards use the full width.
+  Choose a group to focus on its work, or **None** to hide the groups.
+- Open **All work** to search groups by name or ID. This also works in a
+  narrow pane where the groups appear only in the picker. Clear the
+  selected group to see all matches again. Opening **Cards** from a
+  group in Graph keeps its scope. If you came from **Other work**,
+  remove **No goal** to include the group's work under goals too.
+- **Attention first** puts blocked and failed items first, then work
+  ready to reclaim or start. **Most blocking** ranks items by how many
+  unfinished tasks they directly hold up. You can also sort by priority,
+  title, creation date or latest update.
+- Use the size control below the cards to switch between **Compact**,
+  **Standard** and **Detailed**. Detailed cards add a description when
+  available. Changing size keeps the current work in view.
+- Use the arrow keys to move, **Home** or **End** to jump and **Enter**
+  to open a card. In the drawer, use the up and down arrows on the title
+  to step through adjacent results. When you follow a dependency
+  outside the group, **Show all cards** puts it back in context.
+
+To see the summary figures above the cards, turn on **Summary figures**
+in the panel menu. In a short or narrow pane, select **Show summary**.
+
+#### Outline
+
+The outline lists goals in progress first, followed by blocked, open and
+finished goals. Within a goal, items appear by status and then age. Each
+row shows the title, dependencies, priority, holder, status and age.
+Select a row or a goal title to inspect its description, dependencies,
+holder, timing, evidence, activity and available actions. You can also
+use **Claim** and **Done** directly on a row.
+
+Use the arrows to turn pages or select a range to jump to it. Pages hold
+up to 48 rows. A goal stays with its items when they fit on a page. Larger
+goals repeat the heading with the range of items on that page.
+**Other work** shows its own range and total across the outline. Use
+**Goals** to jump to the beginning of a goal by title, holder or ID. Search covers
+all loaded pages. Choose **View path** under Longest chain to open Graph
+at the start of the critical path.
+
+The drawer includes a separate search for each long list of agents,
+items, dependencies or evidence. Use the range next to a search to jump
+to the end of the list. When you follow an item link, the drawer opens
+at the top of that item. Press **Escape** to return to its row in the
+outline. Under **Item details**, **Copy all** includes the IDs on every
+page.
+
+**Changing a goal’s coordinator.** If you can manage the goal, choose
+**Reassign** beside its coordinator. Enter an agent ID or use **Browse**
+to search the team by name, group, role or ID. Check the exact ID under
+**New agent**, especially when two agents use the same display name.
+Choose **Assign** to send the change or **Cancel** to leave it alone.
+If the assignment changes while you’re choosing, reopen **Reassign**
+to review it before continuing.
+
+#### Graph
+
+With more than 32 items, Graph opens on an overview. With
+9–32 items, it checks whether the cards fit legibly in the pane and
+opens the overview if they would be too small.
+**Linked work** shows both ends of a link, including links across goals.
+On a busy graph, **Trace** centers an item and shows its immediate
+neighbors. Use **Find item** to center any linked item by title, holder
+or ID. Use a neighbor’s graph icon to follow its links, then **Back**
+to retrace your steps. The critical path slider appears when all steps
+of a chain of three or more are visible and highlighted. Drag it, use
+the arrow keys or type a step number to jump along the chain. Marks on
+the slider indicate blocked or failed steps. Select the corresponding
+count to jump to the next one, wrapping back to the first. **Back**
+returns to your previous item. Narrow panes show the selected item
+above its incoming and outgoing links. **List** shows pairs of linked
+items, with the critical path first.
+
+Choose **Impact** to rank blockers in a busy graph. **Downstream**
+counts each open item reached by following visible dependencies once,
+even when two paths reach it. **Direct** counts just the first step.
+**Only blocker** counts direct dependents with no other known blocker.
+This check includes blockers outside the filter. An item can still have
+other requirements before it becomes ready. Select a bar to trace the
+links or the item beside it to open the details. **Back** from a trace
+returns to the same ranking and page.
+
+If a dependency crosses holders or goals, **Impact** also offers
+**Holders** or **Goals**. The arrow runs from blocking work to waiting
+work. Rows with more waiting items come first. Three prerequisites for
+one task count as three links and one waiting item. Choose a holder
+or goal to see dependencies in both directions. Select a row to inspect
+the links behind it. Press **Escape** or use **Back** to return to the
+same row. Switch to **Items** to include dependencies within a group.
+
+Select an item to inspect it. Each item
+counts once in the groups below, even if it has several links. A goal
+includes its own item and its descendants. Group work outside goals by
+**Holder** or **Status**. For a single holder or more than 24 holders, the
+overview starts with statuses. Items ready to reclaim have their own
+status here so the totals add up. Select a group to browse its items.
+Press **Escape** or select **Overview** to return to the group.
+When only some items have visible links, **Work outside these links**
+lets you browse the rest without losing your place in the trace. It
+lists blocked and failed items first and respects the current filters.
+
+#### Diagram
+
+In Graph, **Diagram** shows individual items on a canvas. Small graphs open
+here directly, as do links to specific items. From an open group, **Diagram**
+shows that group's work. Groups with more than 120 items open at the
+range containing the row you were reading. Use the arrows or select a
+range to move between cards. Goal headings stay with their tasks.
+**All cards** widens the view to the current filters. **Back to group**
+or **Escape** returns to the page you were reading. On a large graph,
+choose **Overview** or **Fit** to return to the groups. When only a few
+groups have work and there are no links, previews show up to five items
+per group.
+
+Each goal in the diagram is a frame holding its items. On wide screens,
+neighboring goals with one item can share a row. Follow `blocks` links
+from left to right. Independent items wrap across the pane. With
+**Comfortable** density, long titles can take two lines. **Compact**
+keeps one title line even on a wide screen. Large maps start at 100%
+when they would take more than two screens to read.
+
+The number on a card's corner counts links to other goals. Select one end
+of a link to draw it or choose **Draw every link between goals** in the
+panel menu. Links that continue offscreen are fainter so you can follow
+the critical path. Selecting a card opens its drawer. Follow a link in
+the drawer to bring the next card into view at the same zoom.
+
+Choose **Show its dependencies** in either drawer to focus on one item
+and the work it blocks or waits on, even across goals. For more than four
+items, the panel opens **Trace** so you can follow the full chain beyond
+the 300-card canvas limit. **Diagram** switches to the canvas. **Fit**
+returns to the trace.
+
+In panes narrower than 900 pixels, opening the dependency view closes
+the drawer and moves focus to the item's card. In wider panes, the drawer
+stays open beside the graph. If the item finishes while its drawer is
+closed and finished work is hidden, the dependency view ends on the next
+refresh. Keeping the drawer open also keeps the item in view.
+
+Use **Back to all work** to return to the item. Click a card or press
+**Enter** to reopen its drawer.
+
+Drag the background to pan or use the scroll
+controls at the edges to jump across the graph. Focus a scroll control
+and press **Page Up**, **Page Down**, **Home** or **End** to move by
+keyboard. On a card, **Home** and **End** reach the first and last cards.
+**Page Up** and **Page Down** move focus by a screen of rows, or along a
+wide chain. When both directions scroll, hold **Shift** to page sideways.
+The wheel follows a wide chain if its height fits. A tall grid
+that fits across the pane scrolls vertically. When both directions are
+available, **Shift** with the wheel moves sideways.
+**Ctrl** or **Cmd** with the wheel zooms. If a zoom would leave the
+canvas empty, it brings the nearest card into view.
+**Fit** keeps cards readable. When needed, it returns to **Overview** or
+**Trace**. On a small graph it keeps the selected item in view.
+When most cards are independent, zooming out on a long map fits more
+columns across the pane. Rows adjust once you stop zooming. Short goals
+can share a row, and dependencies still run from left to right. Zooming
+out below 50% on a diagram with more than eight items opens compact
+Cards. Select **Graph** to return to the diagram. After a search, the
+graph refits to its matches. A background refresh preserves the zoom.
+
+The diagram prioritizes goal headers, work in progress, blocked items and
+the critical path. At the 300-card limit the graph says how many items
+it left out, both overall and under each affected goal. Choose the
+**Outline** button beside that count to browse the list, or narrow the
+graph with filters.
+
+#### WorkGraph activity
+
+The panel reads events separately from work items.
+Choose **Show activity** below Graph or Cards, or in Outline's Activity section
+to see up to 200 recent events. Graph and Cards open the list in a drawer. Search
+activity by title, agent or action in the event descriptions. The page
+selector jumps through 20 events at a time. Open a row with an arrow to
+inspect the item, then press Escape to return to the same event. When space
+permits, the graph footer charts created and closed items from this window
+over the past week and shows the latest two events.
+
+Choose **Read again** to refresh the list. After you first request
+activity, refreshing the panel, making a change or docking the panel
+also updates it. Opening an item reads activity for the drawer unless
+the panel read it within the last 30 seconds.
+
+The panel looks at the latest 200 sequence numbers. Some belong to events
+the panel does not display. **No activity in the recent window** means
+the list is empty for that period. Earlier events may still exist.
+The panel follows up to four pages of events. If it cannot reach the end,
+it warns you that newer activity may be missing.
+
+#### Loading more work
+
+The panel requests open work first.
+Each `meta/workgraph/snapshot` page holds up to 1,000 items. On gateways
+that support cursors, the panel follows a second page automatically,
+including links between pages. **Load more** extends the window by two
+pages at a time. Showing or hiding finished work keeps the window size
+you chose for this team. Refreshes start from the first page. If a scheduled start, due time, snooze or lease expires
+between pages, the panel reads the window again to check which items
+are ready. If readiness changes again or the ledger moves during
+paging, the panel keeps the verified pages and asks you to refresh.
+Older gateways can return only the first page. When a notice says that part of the
+ledger is loaded, search and status counts cover the loaded items.
+
+Two additional requests with a zero limit count all items and failures.
+When a history has more pages, the panel uses the failure count to flag
+failures outside the loaded window. Select **Failed** to request those
+items directly. The same page limit applies to this request. Use **Load
+more** to include the rest of the history and its cross-page links.
+
+With finished work visible, the panel requests all statuses together,
+most recently updated first. If the result is partial, it also requests
+open work separately so recent completions cannot crowd it out. Hiding
+finished items or closing the last WorkGraph pane sends no extra request.
+The next refresh requests open work.
+
+#### When WorkGraph refreshes
+
+- **Refresh** and changes you make in the panel request an immediate update.
+  Changing the layout while WorkGraph stays on screen updates the open items
+  once.
+- A ledger event or completed WorkGraph tool call schedules an update after
+  250 milliseconds. The panel combines further signals into one pending
+  update. It waits at least two seconds after the last request, or four
+  times the duration of that request, whichever is longer. Other console
+  activity can trigger an update at most once every 15 seconds.
+- The panel updates the finished and failed counts when you refresh, make
+  a change or dock the panel. It also checks for changes to the set of
+  open items and updates the counts when items enter or leave that set.
+  When ledger events keep arriving, it also updates counts once the last
+  count is a minute old. This catches items created and finished between
+  reads.
+
+When the item open in a drawer falls outside the current results,
+the panel requests it by ID (`meta/workgraph/get`) on each refresh.
+A WorkGraph error closes the drawer. The same error can indicate a missing
+item, a permission change or a storage fault. If the request fails before
+WorkGraph responds, the panel keeps the last copy it retrieved by ID.
+Without a previous copy, the drawer closes until a later refresh succeeds,
+then reopens automatically.
 
 ## Agent grouping
 
@@ -1514,11 +2913,103 @@ SpawnMemberSpec::new(
 | Label | Purpose |
 |-------|---------|
 | `display_name` | Human-readable name shown on every console surface; without it the console names the agent by its identity in words |
-| `console_group` | Recommended domain grouping selector for the stock console |
-| `group` | Legacy/sidebar group fallback |
+| `console_group` | Reserved host label. When no configured selector matches, it takes precedence over the **Group** field and the `group` label. See [which section an agent is listed in](#which-section-an-agent-is-listed-in). |
+| `group` | Legacy label that can match a host [access rule](/meta/concepts/access-control) and supply a fallback section. Edit it under **Labels**. |
 | `org` / `realm` | Common subgroup selectors |
 | `addressable` | Set `"false"` to hide send-message actions for internal agents |
 | `singleton` | Set `"true"` to prevent agent retirement |
+
+## Several gateways in one console
+
+From 0.9.23, one console page can show more than one gateway. The gateway
+the page is loaded from names the others in its console configuration file:
+
+```toml
+[[gateways]]
+id = "east"
+name = "East operations"
+base_url = "https://east.ops.example.com"
+```
+
+Each listed gateway stays a gateway of its own, with its own mobs, its own
+sign-in and its own access rules. The gateways do not speak to each other:
+the page asks each one directly from the browser, and it can read a listed
+gateway only when that gateway's own host lists this console's origin with
+`console_allowed_origins`. [Listed gateways](/meta/reference/configuration#listed-gateways)
+has the keys and the limits, and
+[A console page of another gateway](/meta/guides/authentication#a-console-page-of-another-gateway)
+says what each gateway, and the sign-in in front of it, must be set up to
+do. Run the gateways of one console on one Meta release, each under a host
+name of its own on one site.
+
+With a gateway listed, a strip above the console names the page's own
+gateway first (by its console `title`, or **This gateway**), then each
+listed gateway with what the page knows of it:
+
+| The strip says | Meaning |
+|----------------|---------|
+| *N* agents | You are signed in there, and that gateway shows you this many agents. |
+| Sign in | That gateway asks for a sign-in. |
+| Access control is off there | That gateway answers another gateway's console only while its access control is on. |
+| Cannot be read | The browser got no answer the page may read: the gateway is unreachable, or the sign-in in front of it answered in a way a page of another origin is not shown. |
+
+The page reads each listed gateway when the console loads, once a minute
+while the tab is visible, and when you come back to the tab. It reads them
+for the person signed in at the page's own gateway: once that sign-in has
+ended, the page shows its sign-in state and reads no listed gateway until
+someone signs in again. While a listed gateway is shown the page asks its
+own gateway nothing: it finds out that its own sign-in has ended, or that
+its host's list has changed, when you choose the first entry again.
+
+Choose **Find gateway** to search by name, address, ID or status. On a
+narrow screen, swipe the strip to browse one gateway at a time. With the
+keyboard, use Left and Right or Home and End to move between entries.
+Press Enter or Space to switch. In the search field, use Up and Down to
+highlight a result and Enter to choose it.
+
+Choose an entry to show that gateway. The whole console is then that
+gateway's, as it shows itself to you: its roster and topology, its chats,
+timeline and logs, its approvals, schedules and work. Every request goes to
+that gateway with what your browser holds for it. The page does not only
+read there: what you do is done at that gateway, as the person signed in
+there and within its rules, be it a message, a decision on a held action, a
+schedule, a change to an agent or, for an administrator, a change to its
+access configuration. Choose the first entry to go back. One gateway is
+shown at a time: there is no roster, topology or timeline across gateways.
+The choice lasts while the page stays loaded, and a reload shows the page's
+own gateway. A product that embeds the console and gives it another gateway
+(another `baseUrl`) starts it over: the console shows that gateway, with the
+list that gateway names.
+
+When a gateway asks you to sign in, check its address and choose **Sign in**
+to open its console in a new tab. When you return to this tab, the page
+reads the gateway again. This page never holds another
+gateway's credentials and signs nobody in. A gateway that cannot be read
+offers **Open gateway** and **Try again**, and one whose access control is
+off says so and shows nothing of it. A listed gateway whose access control
+is switched off while the page shows it ends the page's stream; the page
+says so at once and, once it is switched on, shows it again when you ask or
+come back to the tab.
+
+What this browser keeps for a gateway (queued messages, drafts, the
+arrangement of its agent list) is kept under that gateway and that person,
+apart from the page's own. It stays in the browser while that gateway
+refuses the page: a draft you left there is back once the gateway answers
+again and you show it. The page's look is the page's: theme, style,
+density and motion are the choices kept for the page's own gateway, or,
+while a person has chosen none, the defaults that gateway's `appearance`
+sets. A listed gateway, and each state the page shows for one, is shown in
+them, and a choice made while a listed gateway is shown is kept there too.
+The `appearance` a listed gateway sets for its own console is not applied in
+another gateway's page.
+
+Some things of a listed gateway are not offered in another gateway's page,
+because they name a script or a page of that gateway and would run as this
+page: voice conversations, custom panels, inline MCP Apps, host-provided
+attention items, the sign-out, the brand's logo, and sidebar buttons that
+dock a host page or link without an address of their own. A listed
+gateway's own list of gateways is not followed either. Open that gateway's
+own console for those.
 
 ## Console configuration
 
@@ -1767,7 +3258,11 @@ Identity-first status and inspect payloads use lowercase wire enums for addressa
     dispatched then, once, into the session the send recorded; a retry of a
     send the runtime already admitted only settles it. `meta/console/recover_send`
     (`POST /console/send/recover`) reports a send's status and what the runtime
-    holds for it, for the caller's own sends only.
+    holds for it, for the caller's own sends only. If a stored delivery status
+    is unreadable, Console keeps the message with a warning. Check its
+    runtime and the version that last wrote the log before resending.
+    Automatic recovery checks older messages in the background. It never
+    submits them. See [send recovery](/meta/api/rpc#meta%2Fconsole%2Frecover_send).
 
     `skill_refs` is optional: typed, source-pinned skills selected for this
     turn (`[{"kind": "structured", "source_uuid": "...", "skill_name": "..."}]`,
@@ -1798,7 +3293,11 @@ Identity-first status and inspect payloads use lowercase wire enums for addressa
     persisted interaction id of the turn they replay and are never fresh
     completions, so clients MUST exclude them from live turn handling (the
     rule is stated with the frame shape under `meta/console/query_timeline`
-    in the [JSON-RPC reference](/meta/api/rpc)).
+    in the [JSON-RPC reference](/meta/api/rpc)). A read of an identity (the list
+    of identities, an inspection, a status read) asks for no backfill of a
+    member that is not materialized in the gateway's process: its past
+    turns are re-emitted when its timeline is asked for, and after its next
+    run.
 
     If a requested cursor is no longer replayable, the stream returns `409 replay_unavailable`; refetch a recent page and resume from its `latest_cursor`.
 
@@ -1827,6 +3326,8 @@ Identity-first status and inspect payloads use lowercase wire enums for addressa
 | `/console/send` | POST | Legacy console send |
 | `/console/rpc` | POST | JSON-RPC 2.0 endpoint |
 | `/console/rpc/multipart` | POST | Multipart JSON-RPC for images/blobs |
+| `/console/mcp` | POST | From 0.9.24, and only on a gateway whose launch asked for it: the Console's operations as MCP tools for the caller the Console takes the request for. See [The Console over MCP](/meta/guides/console-mcp) |
+| `/console/mcp/token` | POST | [Manage personal credentials](/meta/api/rpc#personal-token-management) from the local Console when enabled |
 | `/blobs/{blob_id}` | GET | Blob/image retrieval |
 
 Primary RPC methods on `/console/rpc`:
@@ -1856,8 +3357,16 @@ Primary RPC methods on `/console/rpc`:
   writes its tool record, with the result and error codes of the stdio
   gateway's [`meta/identity/warm`](/meta/api/rpc#meta%2Fidentity%2Fwarm). Gated by the
   `agent.respawn` action.
+- `meta/identity/launch_preview` - a preview, which promises nothing about a
+  later start, of what the next start of the mob would do with each listed
+  agent the caller may view (create it, keep it or change its role) and of
+  where each one's session stands, read without starting anything
+  (`agent.view`). An agent the caller is not shown is not in the answer, and
+  the revision of the stored definition is answered to an administrator
+  only. See
+  [`meta/identity/launch_preview`](/meta/api/rpc#meta%2Fidentity%2Flaunch_preview).
 - `meta/retire`, `meta/respawn`, `meta/reset`, and `meta/reset_all` -
-  operator lifecycle actions. Known issue, noted 2026-11-13: on Meta 0.9.9 through 0.9.14, respawning an identity on a gateway that keeps its state on disk, or on an embedding host that keeps its state on disk and uses identities, can destroy the mobs it created and its delegates. See the
+  operator lifecycle actions. On Meta 0.9.9 through 0.9.14, restarting a persistent host before a respawned identity woke could destroy its child mobs and delegates. See [respawn behavior and exceptions from 0.9.15](/meta/api/rpc#identity-lifecycle-methods) and the
   [known issue on the Meta 0.9.14 release page](https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.14)
   for the affected releases, how it happens and what to do. `meta/retire` releases the member, which stays
   seated on its session at its generation. A member that no identity holds
@@ -1980,8 +3489,24 @@ authorizes mob-level observation but does not grant `agent.view` for every
 agent. To observe everything, a principal needs both `mob.observe` and an
 applicable `agent.view` grant.
 
-In **Console access**, open **Groups** and choose **Inspect access** beside a
-member to prefill that exact subject in **Preview**. Select an action and
+In **Console access**, **Who can do what** summarizes the current rules for
+admins, each group, people named by a rule and everyone. Search by name
+or group. Use arrow keys to navigate, Page Up or Page Down to move by a
+page, and Ctrl+Home or Ctrl+End to jump to the first or last match.
+Select a cell to check the permissions with the runtime. The drawer
+shows the exact person and agent used for that check. Use **Check again**
+for a fresh answer.
+
+In **Groups**, search large lists by group name, description or member.
+Choose **Edit members** to edit the entire group, including anyone outside
+the search results. Enter one member per line or separate names with commas.
+
+In **Rules**, search large policies by description, ID, effect, person,
+group, agent, team, role, label, permission or tool. Use **Browse all** to
+inspect a long list on a rule. The explanation of overlapping permissions
+uses every rule, including rules outside the current search or page.
+
+Choose **Inspect access** on a member to prefill that exact subject in **Preview**. Select an action and
 optional agent, then choose **Evaluate** to ask the access controller. The
 shortcut does not evaluate automatically or change policy, and remains
 available to authorized administrators on a read-only connection. A preview is
@@ -2007,7 +3532,20 @@ page that rebinds its own name to the console's address cannot drive it. If a
 host proxy converts console auth into cookies
 or another browser-ambient credential, that host must add origin and CSRF
 protection before exposing mutation routes such as `/console/rpc`,
-`/console/rpc/multipart`, or `/console/send`.
+`/console/rpc/multipart`, or `/console/send`, and `/console/mcp` and
+`/console/mcp/token` where the gateway serves them. A console that shows
+[several gateways](#several-gateways-in-one-console) relies on such a proxy
+in front of each listed gateway; the origins that proxy must admit are in
+[A console page of another gateway](/meta/guides/authentication#a-console-page-of-another-gateway).
+
+### Connect an MCP client
+
+Open your identity menu and choose **MCP access** to copy the gateway
+endpoint and create a token for each client. Review the lifetime and
+permissions before creation. Named tokens stay active after sign-out.
+Return here to inspect, rotate or revoke them. See
+[The Console over MCP](/meta/guides/console-mcp) for setup, approval workflows
+and the tool inventory.
 
 ### Who the console acts as
 
@@ -2148,3 +3686,4 @@ The shared packages (`console-core` and `console-components`) avoid app-store an
 - [Unified runtime](/meta/guides/unified-runtime) — how the console is composed with the runtime
 - [SSE API](/meta/api/sse) — protocol details
 - [Authentication](/meta/guides/authentication) — console access control
+- [The Console over MCP](/meta/guides/console-mcp) - the Console's operations as MCP tools, on a gateway whose launch asks for the door

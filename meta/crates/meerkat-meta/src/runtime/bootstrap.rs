@@ -22,7 +22,8 @@ pub fn start_meta_runtime_with_options(
     // RPC's latency window (the BigQuery adapter's timeout contract measures
     // that window).
     let _ = crate::runtime::session_store::shared_bigquery_http_client();
-    let delivery_runtime_epoch_ms = current_time_ms();
+    let delivery_started_at = std::time::Instant::now();
+    let delivery_epoch_ms = current_time_ms();
     let mut lifecycle_events = Vec::new();
     let mut seq = 0_u64;
     lifecycle_events.push(LifecycleEvent {
@@ -139,33 +140,16 @@ pub fn start_meta_runtime_with_options(
             .iter()
             .find(|data| data.module_id == *module_id);
 
-        let mut start_result = supervise_module_start(module, pre_spawn, timeout, &options);
-        supervisor_transitions.append(&mut start_result.transitions);
-        for process in start_result.retained.drain(..) {
-            retained_cleanup.retain(process);
+        let start = ModuleSlots {
+            loaded: &mut loaded_modules,
+            live: &mut live_children,
+            retained: &mut retained_cleanup,
+            transitions: &mut supervisor_transitions,
         }
-        if let Some(error) = start_result.terminal_error.as_ref() {
-            let timestamp_ms = current_time_ms();
-            module_events.push(EventEnvelope {
-                event_id: format!("evt-supervisor-warning-{}-{timestamp_ms}", module.id),
-                source: "module".to_string(),
-                timestamp_ms,
-                event: UnifiedEvent::Module(ModuleEvent {
-                    module: module.id.clone(),
-                    event_type: "supervisor.warning".to_string(),
-                    payload: serde_json::json!({
-                        "error": format!("{error:?}")
-                    }),
-                }),
-            });
-        }
-        if let Some(event) = start_result.event {
-            loaded_modules.insert(module_id.clone());
-            if let Some(child) = start_result.child {
-                live_children.insert(module_id.clone(), child);
-            }
-            module_events.push(event);
-        }
+        .supervise_module_start(module, pre_spawn, timeout, &options);
+        // A failed installation contributes its warning, so discovery
+        // can continue across independent modules without losing evidence.
+        module_events.push(start.unwrap_or_else(|refused| refused.warning));
     }
 
     lifecycle_events.push(LifecycleEvent {
@@ -197,21 +181,27 @@ pub fn start_meta_runtime_with_options(
         routing_resolution_order: Vec::new(),
         runtime_routes: BTreeMap::new(),
         delivery_sequence: 0,
-        delivery_runtime_epoch_ms,
-        delivery_now_floor_ms: 0,
-        delivery_clock_ms: 0,
+        delivery_started_at,
+        delivery_epoch_ms,
+        delivery_event_clock_ms: 0,
         delivery_history: BTreeMap::new(),
         delivery_idempotency: BTreeMap::new(),
-        delivery_idempotency_by_delivery: BTreeMap::new(),
+        delivery_replay_order: BTreeMap::new(),
+        delivery_calls: delivery::Calls::default(),
         delivery_rate_window_counts: BTreeMap::new(),
         gating_epoch: new_gating_epoch(),
         gating_frozen: false,
         gating_sequence: 0,
-        gating_pending: BTreeMap::new(),
-        gating_pending_order: Vec::new(),
+        gates: Default::default(),
+        gating_revision: 0,
+        gating_mob_generation: 0,
+        gating_lookups: Arc::new(tokio::sync::Semaphore::new(16)),
+        gating_store_unavailable: false,
         gating_audit: Vec::new(),
         gating_resolution_observers: GatingResolutionObservers::default(),
+        gating_ends_told_once_stored: None,
         gating_notice_queue: Vec::new(),
+        gating_notices_held: Vec::new(),
         gating_escalation_routes: GatingEscalationRoutes::default(),
         gating_changes: tokio::sync::broadcast::channel(64).0,
         gating_retention: RecordRetention::Process,

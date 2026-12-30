@@ -278,6 +278,28 @@ enum AgentBuildPhase {
     Prepare,
 }
 
+/// The keys of the preloaded skills a build left out, for its log line.
+#[cfg(feature = "skills")]
+struct LeftOutSkillKeys<'a>(
+    &'a [(
+        meerkat_core::skills::SkillKey,
+        meerkat_core::SkillResolutionFailureReason,
+    )],
+);
+
+#[cfg(feature = "skills")]
+impl std::fmt::Display for LeftOutSkillKeys<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, (key, _reason)) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{key}")?;
+        }
+        Ok(())
+    }
+}
+
 /// The native member and registry a governed construction binds its
 /// application tool policy with. Binding reads the provider's current
 /// snapshot and validates it, so it happens in exactly one place.
@@ -1196,6 +1218,15 @@ pub struct AgentBuildConfig {
     /// and rejects a deny name that no statically composed tool family
     /// provides. Recomputed by every build, never restored from metadata.
     pub declared_tool_restriction: Option<meerkat_core::ops::DeclaredToolRestriction>,
+    /// What the host of this build says about tool discovery: whether the
+    /// build's tools may wait behind the deferred tool catalog, and which of
+    /// them are sent with every request all the same. Set by host code only
+    /// (a mob's member build sets it from the member's profile): it has no
+    /// wire form, no tool sets it, and nothing a model writes reaches it.
+    /// The default states nothing, and a build then does what it did before
+    /// the field existed. Recomputed by every build, never restored from
+    /// metadata.
+    pub tool_discovery: meerkat_core::ToolDiscovery,
     /// Process-local authority awaited at the outermost actual dispatcher.
     /// It is not persisted; live delegation reconstructs it from generated
     /// operation admission when rematerialization is supported.
@@ -1214,7 +1245,11 @@ pub struct AgentBuildConfig {
     /// the build mounts it; a family the build does not mount, and a name the
     /// build's tool policy refuses, are ignored. The session records the
     /// entries the build installed with its own. Set by the mob runtime's
-    /// member builds only.
+    /// member builds. A host may move here, from the own gate of a member's
+    /// build request, the name of a tool it mounts on the member's session
+    /// only after the build: a build that comes before the tool is then not
+    /// refused for the name, and the tool is gated from the moment it
+    /// appears.
     pub grant_gated_tools_where_mounted: Option<meerkat_core::tool_grant::GrantGatedTools>,
     /// Stable application consequence-policy binding for the member/session.
     pub application_tool_policy: meerkat_core::ApplicationToolPolicyBinding,
@@ -1478,6 +1513,7 @@ impl AgentBuildConfig {
             initial_tool_filter: None,
             tool_access_policy: None,
             declared_tool_restriction: None,
+            tool_discovery: meerkat_core::ToolDiscovery::default(),
             tool_dispatch_admission: None,
             grant_gated_tools: None,
             grant_gated_tools_where_mounted: None,
@@ -1630,6 +1666,7 @@ impl AgentBuildConfig {
         self.initial_tool_visibility_state = build.initial_tool_visibility_state.clone();
         self.tool_access_policy = build.tool_access_policy.clone();
         self.declared_tool_restriction = build.declared_tool_restriction.clone();
+        self.tool_discovery = build.tool_discovery.clone();
         self.tool_dispatch_admission = build.tool_dispatch_admission.clone();
         self.grant_gated_tools = build.grant_gated_tools.clone();
         self.grant_gated_tools_where_mounted = build.grant_gated_tools_where_mounted.clone();
@@ -1738,6 +1775,7 @@ impl AgentBuildConfig {
             initial_tool_visibility_state: self.initial_tool_visibility_state.clone(),
             tool_access_policy: self.tool_access_policy.clone(),
             declared_tool_restriction: self.declared_tool_restriction.clone(),
+            tool_discovery: self.tool_discovery.clone(),
             tool_dispatch_admission: self.tool_dispatch_admission.clone(),
             application_tool_policy: self.application_tool_policy.clone(),
             tool_consequence_policy_registry: self.tool_consequence_policy_registry.clone(),
@@ -2256,6 +2294,95 @@ pub fn wire_member_tool_grant_gate(
     }
 }
 
+/// Judge, where a host releases the run starts it held a mob member's build
+/// for, the tool names of the member's own grant gate that the build could
+/// not judge (`names`).
+///
+/// A member build its host holds until it has published the member's tools
+/// (the `ToolsNotPublished` run-start hold) comes before those tools: its
+/// own gate cannot tell a name the host is about to publish from a name that
+/// nothing will ever provide, and a build that refused for either left a
+/// member broken whose gate was right. The mob runtime therefore hands each
+/// tool name of such a build's own gate to the build as an entry the gate
+/// installs where the build mounts the tool
+/// ([`AgentBuildConfig::grant_gated_tools_where_mounted`]), which never
+/// refuses the build and gates the tool from the moment it appears, and asks
+/// here at the release, when the host says the tools are published and
+/// before the member starts a run:
+///
+/// - a name the member's live session offers nowhere (`catalog`, its tool
+///   catalog as it stands) is refused:
+///   [`GrantGateBuildError::ToolNotMounted`] for a built-in tool's name,
+///   [`GrantGateBuildError::UnknownTool`] for any other, as a build refuses
+///   them. One answer differs from a build's: a name that only the member's
+///   declared tool vocabulary knows is `UnknownTool` here and
+///   `ToolNotMounted` at a build, which is given that vocabulary where this
+///   judge is not. As at a build, no name is refused for that while a tool
+///   source may still provide one:
+///   a source still connecting (`catalog`, or `sources_may_follow`, which
+///   the caller answers from what the catalog does not report), and an MCP
+///   server the gate gates that may be attached later (`running`, or
+///   `sources_may_follow`). A session whose service reports no catalog
+///   (`None`) has no name refused for that either;
+/// - a name the held build's tool policy refused, which that build
+///   installed as not mounted (`running`), is refused as
+///   [`GrantGateBuildError::PolicyRefused`], whether or not the session
+///   offers it.
+///
+/// A missing name is answered before a refused one, and the first in name
+/// order, as a build answers them. The policy is judged by name, as a build
+/// judges a name it does not mount yet: a name the policy refuses only for
+/// its tool's kind of effect is not refused here, and the policy still
+/// denies every call of it.
+///
+/// # Errors
+/// The refusal, as the member's build would have given it but for the one
+/// answer named above.
+pub fn judge_held_member_grant_gate(
+    names: &BTreeSet<meerkat_core::types::ToolName>,
+    sources_may_follow: bool,
+    running: &meerkat_core::tool_grant::RunningToolGrantGate,
+    catalog: Option<&meerkat_core::ToolCatalogView>,
+) -> Result<(), GrantGateBuildError> {
+    let missing = catalog.filter(|catalog| {
+        !(sources_may_follow
+            || !catalog.pending_sources.is_empty()
+            || running.gate.gates_unconfigured_servers)
+    });
+    if let Some(catalog) = missing {
+        let offered: std::collections::HashSet<&str> = catalog
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        let vocabulary: std::collections::HashSet<&str> = builtin_tool_vocabulary()
+            .into_iter()
+            .flat_map(|(_, names)| names)
+            .collect();
+        // A name the held build's policy refused is the policy's to answer
+        // below, whether or not the session offers it.
+        if let Some(name) = names.iter().find(|name| {
+            !offered.contains(name.as_str()) && !running.gate.not_mounted_names.contains(*name)
+        }) {
+            let tool = name.to_string();
+            return Err(if vocabulary.contains(name.as_str()) {
+                GrantGateBuildError::ToolNotMounted { tool }
+            } else {
+                GrantGateBuildError::UnknownTool { tool }
+            });
+        }
+    }
+    match names
+        .iter()
+        .find(|name| running.gate.not_mounted_names.contains(*name))
+    {
+        Some(name) => Err(GrantGateBuildError::PolicyRefused {
+            tool: name.to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::panic)]
 mod member_grant_answer_tests {
@@ -2265,6 +2392,187 @@ mod member_grant_answer_tests {
         GrantGatedTools, InstalledToolGrantGate, RunningToolGrantGate, ToolGrantTarget,
     };
     use meerkat_core::types::ToolName;
+
+    /// The gate a held member build runs: `gated` are the names it gates,
+    /// `not_mounted` the names it ignored.
+    fn held_running(gated: &[&str], not_mounted: &[&str]) -> RunningToolGrantGate {
+        let names = |names: &[&str]| names.iter().copied().map(ToolName::from).collect();
+        RunningToolGrantGate {
+            gate: InstalledToolGrantGate {
+                gated: names(gated),
+                gated_servers: BTreeSet::new(),
+                gates_unconfigured_servers: false,
+                ungated_servers: BTreeSet::new(),
+                not_mounted_names: names(not_mounted),
+            },
+            open: BTreeSet::new(),
+            attached_servers: BTreeSet::new(),
+        }
+    }
+
+    /// A live session's tool catalog that offers `offered`, with `pending`
+    /// sources still connecting.
+    fn held_catalog(offered: &[&str], pending: &[&str]) -> meerkat_core::ToolCatalogView {
+        meerkat_core::ToolCatalogView {
+            mode: meerkat_core::ToolCatalogMode::Inline,
+            exact_catalog: true,
+            pending_sources: pending.iter().map(ToString::to_string).collect(),
+            staged_changes_pending: false,
+            entries: offered
+                .iter()
+                .map(|name| meerkat_core::ToolCatalogViewEntry {
+                    name: ToolName::from(*name),
+                    plane: meerkat_core::ToolPlaneClass::Session,
+                    deferred_eligibility: meerkat_core::ToolCatalogDeferredEligibility::InlineOnly,
+                    callability: meerkat_core::ToolCallability::Callable,
+                    visibility: meerkat_core::ToolCatalogVisibility::Hidden,
+                })
+                .collect(),
+        }
+    }
+
+    fn held_names(names: &[&str]) -> BTreeSet<ToolName> {
+        names.iter().copied().map(ToolName::from).collect()
+    }
+
+    /// The release of a held member build judges the tool names its own
+    /// gate left to it as a build judges them. A name the member's live
+    /// session offers stands. A name nothing offers is refused: as unknown
+    /// when no tool source provides it, as not mounted when it is a built-in
+    /// tool's, and the first such name in name order is answered.
+    #[test]
+    fn a_release_refuses_a_held_gate_name_that_nothing_provides() {
+        let running = held_running(&["notes_lookup", "notes_lookups", "shell"], &[]);
+        let catalog = held_catalog(&["notes_lookup", "read_file"], &[]);
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["notes_lookup"]),
+                false,
+                &running,
+                Some(&catalog)
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["notes_lookup", "notes_lookups"]),
+                false,
+                &running,
+                Some(&catalog)
+            ),
+            Err(GrantGateBuildError::UnknownTool {
+                tool: "notes_lookups".to_string()
+            })
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(&held_names(&["shell"]), false, &running, Some(&catalog)),
+            Err(GrantGateBuildError::ToolNotMounted {
+                tool: "shell".to_string()
+            })
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["zz_missing", "aa_missing"]),
+                false,
+                &running,
+                Some(&catalog)
+            ),
+            Err(GrantGateBuildError::UnknownTool {
+                tool: "aa_missing".to_string()
+            }),
+            "the first missing name in name order is answered"
+        );
+    }
+
+    /// As at a build, no held gate name is refused for being offered nowhere
+    /// while a tool source may still provide one: a source the caller knows
+    /// may follow, a source the catalog reports still connecting, the gate's
+    /// unconfigured-servers mode, and a session whose service reports no
+    /// catalog.
+    #[test]
+    fn a_release_refuses_no_missing_name_while_a_tool_source_may_follow() {
+        let names = held_names(&["notes_lookups"]);
+        let running = held_running(&["notes_lookups"], &[]);
+        let catalog = held_catalog(&["read_file"], &[]);
+        assert!(
+            judge_held_member_grant_gate(&names, false, &running, Some(&catalog)).is_err(),
+            "the control: with no source to follow the name is refused"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(&names, true, &running, Some(&catalog)),
+            Ok(()),
+            "a source the caller knows may follow"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &names,
+                false,
+                &running,
+                Some(&held_catalog(&["read_file"], &["tickets"]))
+            ),
+            Ok(()),
+            "a source the catalog reports still connecting"
+        );
+        let mut mode = held_running(&["notes_lookups"], &[]);
+        mode.gate.gates_unconfigured_servers = true;
+        assert_eq!(
+            judge_held_member_grant_gate(&names, false, &mode, Some(&catalog)),
+            Ok(()),
+            "the gate's unconfigured-servers mode"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(&names, false, &running, None),
+            Ok(()),
+            "a session whose service reports no catalog"
+        );
+    }
+
+    /// A held gate name the held build's tool policy refused, which that
+    /// build installed as not mounted, is refused at the release as the
+    /// policy's refusal, whether or not a tool source may follow and whether
+    /// or not the session offers the name. A missing name is answered before
+    /// a refused one.
+    #[test]
+    fn a_release_refuses_a_held_gate_name_the_tool_policy_refused() {
+        let running = held_running(&["notes_lookup"], &["notes_delete"]);
+        let catalog = held_catalog(&["notes_lookup", "notes_delete"], &[]);
+        let refused = Err(GrantGateBuildError::PolicyRefused {
+            tool: "notes_delete".to_string(),
+        });
+        let names = held_names(&["notes_delete", "notes_lookup"]);
+        assert_eq!(
+            judge_held_member_grant_gate(&names, false, &running, Some(&catalog)),
+            refused
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(&names, true, &running, None),
+            refused,
+            "the policy's refusal does not wait for a tool source"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["notes_delete"]),
+                false,
+                &running,
+                Some(&held_catalog(&["notes_lookup"], &[]))
+            ),
+            refused,
+            "a refused name the session does not offer is the policy's refusal, not a missing \
+             name"
+        );
+        assert_eq!(
+            judge_held_member_grant_gate(
+                &held_names(&["notes_delete", "notes_lookups"]),
+                false,
+                &running,
+                Some(&catalog)
+            ),
+            Err(GrantGateBuildError::UnknownTool {
+                tool: "notes_lookups".to_string()
+            }),
+            "a missing name is answered before a refused one"
+        );
+    }
 
     /// An identity grant applies now when the member's running build gates
     /// its target, except a gated MCP server the member's build configures
@@ -3027,6 +3335,10 @@ pub enum BuildAgentError {
     #[error("Config error: {0}")]
     Config(String),
 
+    /// A durable record was rejected before the resumed agent could be built.
+    #[error("{0}")]
+    SessionRestore(#[from] meerkat_core::service::SessionRestoreRecord),
+
     /// The build's declared tool restriction denies a tool the build neither
     /// composed nor finds in any tool vocabulary.
     #[error(transparent)]
@@ -3540,10 +3852,48 @@ fn configured_model_for_provider(config: &Config, provider: Provider) -> Option<
     (!configured.is_empty()).then(|| configured.clone())
 }
 
+/// The default model of the route that serves a session of `provider`,
+/// where that route states one of its own
+/// ([`meerkat_models::route_default_model`]) and `registry` gives that model
+/// to the provider. `None` when the route is not known, when it follows the
+/// provider's catalog default, and when the registry gives the model to
+/// another provider or to none: the provider's own default then applies.
+fn route_own_default_model(
+    registry: &ModelRegistry,
+    provider: Provider,
+    route: Option<&meerkat_core::BackendProfile>,
+) -> Option<&'static str> {
+    let backend = route.filter(|backend| backend.provider == provider)?;
+    meerkat_models::route_default_model(provider, &backend.backend_kind).filter(|model| {
+        registry
+            .entry(model)
+            .is_some_and(|entry| entry.provider == provider)
+    })
+}
+
+/// The backend of the route a build of `provider` in `realm` tries first
+/// when the request names no auth binding: the first of the candidates the
+/// build itself walks
+/// (`AgentFactory::resolve_realm_binding_candidates_for_provider`, asked
+/// here exactly as the build asks it), so a route the build finds outside
+/// the config, the synthetic env-var route, is seen here too. `None` when
+/// the candidates do not resolve; the build reports that fault itself.
+fn default_selection_backend(
+    config: &Config,
+    provider: Provider,
+    realm: Option<&RealmId>,
+) -> Option<meerkat_core::BackendProfile> {
+    AgentFactory::resolve_realm_binding_candidates_for_provider(config, provider, None, realm)
+        .ok()
+        .and_then(|candidates| candidates.into_iter().next())
+        .map(|target| target.backend)
+}
+
 fn resolve_provider_constrained_create_model(
     config: &Config,
     registry: &ModelRegistry,
     provider: Provider,
+    route: Option<&meerkat_core::BackendProfile>,
 ) -> Result<String, CreateSessionModelResolutionError> {
     if !config.agent.model.is_empty() {
         match registry.entry(&config.agent.model) {
@@ -3559,9 +3909,11 @@ fn resolve_provider_constrained_create_model(
     if let Some(model) = configured_model_for_provider(config, provider) {
         return Ok(model);
     }
-    registry
-        .default_model(provider)
+    // The route that serves the session states the default where it has one
+    // of its own; the provider's catalog default applies otherwise.
+    route_own_default_model(registry, provider, route)
         .map(str::to_string)
+        .or_else(|| registry.default_model(provider).map(str::to_string))
         .ok_or(CreateSessionModelResolutionError::MissingProviderDefault { provider })
 }
 
@@ -3574,9 +3926,31 @@ fn resolve_provider_constrained_create_model(
 /// through the effective realm config before model selection, which both
 /// infers its provider and validates inherited owner/profile facts. Known
 /// provider/model mismatches fail closed.
+///
+/// Where a catalog default is taken, the route that serves the session
+/// states it when it has a default of its own
+/// ([`meerkat_models::route_default_model`]): the named auth binding's
+/// backend, or, when the request names none, the default selection of the
+/// reserved `global` realm. A session of another realm resolves through
+/// [`resolve_create_session_model_in_realm`].
 pub fn resolve_create_session_model(
     config: &Config,
     request: CreateSessionModelResolutionRequest,
+) -> Result<CreateSessionModelResolution, CreateSessionModelResolutionError> {
+    resolve_create_session_model_in_realm(config, request, None)
+}
+
+/// [`resolve_create_session_model`] for a session of `realm`.
+///
+/// `realm` names the realm whose chain a build of the session walks for its
+/// auth binding when the request names none (`None` reads the reserved
+/// `global` realm). It decides only which route's default is taken where a
+/// catalog default applies; it selects no auth binding, and a request that
+/// names an auth binding is resolved by that binding alone.
+pub fn resolve_create_session_model_in_realm(
+    config: &Config,
+    request: CreateSessionModelResolutionRequest,
+    realm: Option<&RealmId>,
 ) -> Result<CreateSessionModelResolution, CreateSessionModelResolutionError> {
     let registry = config.model_registry(meerkat_models::canonical())?;
     let model_was_explicit = request.model.is_some();
@@ -3624,18 +3998,28 @@ pub fn resolve_create_session_model(
         }
         (model, Some(target.backend.provider))
     } else if let Some(provider) = constrained_provider {
-        let model = resolve_provider_constrained_create_model(config, &registry, provider)
+        // The route that serves the session: the named binding's backend,
+        // or the realm's default selection for the provider.
+        let default_selection = match resolved_binding.as_ref() {
+            Some(_) => None,
+            None => default_selection_backend(config, provider, realm),
+        };
+        let route = resolved_binding
+            .as_ref()
+            .map(|target| &target.backend)
+            .or(default_selection.as_ref());
+        let model = resolve_provider_constrained_create_model(config, &registry, provider, route)
             .map_err(|error| match (error, resolved_binding.as_ref()) {
-                (
-                    CreateSessionModelResolutionError::MissingProviderDefault { provider },
-                    Some(target),
-                ) => CreateSessionModelResolutionError::BindingMissingProviderDefault {
-                    realm: target.auth_binding.realm.clone(),
-                    binding: target.auth_binding.binding.clone(),
-                    provider,
-                },
-                (error, _) => error,
-            })?;
+            (
+                CreateSessionModelResolutionError::MissingProviderDefault { provider },
+                Some(target),
+            ) => CreateSessionModelResolutionError::BindingMissingProviderDefault {
+                realm: target.auth_binding.realm.clone(),
+                binding: target.auth_binding.binding.clone(),
+                provider,
+            },
+            (error, _) => error,
+        })?;
         (model, Some(provider))
     } else if !config.agent.model.is_empty() {
         (config.agent.model.clone(), None)
@@ -3648,7 +4032,19 @@ pub fn resolve_create_session_model(
     {
         (model, Some(provider))
     } else {
-        (meerkat_models::global_default_model().to_string(), None)
+        // Nothing names a model or a provider: the global catalog default,
+        // or, where the realm's default selection for that model's provider
+        // is a route with a default of its own, that route's default.
+        let global = meerkat_models::global_default_model();
+        let model = registry
+            .entry(global)
+            .map(|entry| entry.provider)
+            .and_then(|provider| {
+                let default_selection = default_selection_backend(config, provider, realm);
+                route_own_default_model(&registry, provider, default_selection.as_ref())
+            })
+            .unwrap_or(global);
+        (model.to_string(), None)
     };
 
     let mut provider = provider_hint
@@ -5289,7 +5685,7 @@ impl AgentFactory {
         Ok(auth_binding)
     }
 
-    /// Materialize the public Live (`gpt-live-1.1`) realtime target for the
+    /// Materialize the public Live realtime target for the
     /// host identity, honoring the exact authorized binding-use witness and
     /// the generated AuthMachine lease for the same durable session.
     ///
@@ -5647,7 +6043,24 @@ impl AgentFactory {
                 "provider {search_provider:?} web search is not enabled in config"
             ));
         }
-        let Some(model) = registry.default_model(search_provider).map(str::to_string) else {
+        // The helper is its own model route: its binding is resolved first,
+        // so that its model is the default of the route it runs on (the
+        // route's own where it states one, else the provider's).
+        let Ok((realm, binding_id, auth_binding)) =
+            Self::resolve_web_search_binding_for_provider(config, search_provider, selected_realm)
+        else {
+            return unavailable(format!(
+                "failed to resolve web-search auth binding for provider {search_provider:?}"
+            ));
+        };
+        let route = realm
+            .lookup_binding(&binding_id)
+            .ok()
+            .map(|(_binding, backend, _auth)| backend);
+        let Some(model) = route_own_default_model(registry, search_provider, route)
+            .map(str::to_string)
+            .or_else(|| registry.default_model(search_provider).map(str::to_string))
+        else {
             return unavailable(format!("no default model for provider {search_provider:?}"));
         };
         let Some(profile) = registry.profile_for_provider(search_provider, &model) else {
@@ -5661,13 +6074,6 @@ impl AgentFactory {
             ));
         }
 
-        let Ok((realm, _binding_id, auth_binding)) =
-            Self::resolve_web_search_binding_for_provider(config, search_provider, selected_realm)
-        else {
-            return unavailable(format!(
-                "failed to resolve web-search auth binding for provider {search_provider:?}"
-            ));
-        };
         // The helper reads none of the account's stated limits (its route
         // takes the account's model list once it loads, as the session's own
         // does), so its resolution admits an account whose limits are pending,
@@ -5930,9 +6336,13 @@ impl AgentFactory {
         let custom_skill_source = self.skill_source.is_some();
         #[cfg(not(feature = "skills"))]
         let custom_skill_source = false;
+        // A configured repository, or a declared skill resource (a file of
+        // the host that a skill may read), needs the skill runtime the
+        // browser profile excludes.
         if build.skill_engine_override.is_some()
             || custom_skill_source
             || !config.skills.repositories.is_empty()
+            || !config.skills.resources.is_empty()
         {
             profile.require(Capability::RuntimeSkills)?;
         }
@@ -7008,7 +7418,9 @@ impl AgentFactory {
         config: &Config,
     ) -> Result<Option<Arc<meerkat_core::skills::SkillRuntime>>, BuildAgentError> {
         if let Some(profile) = self.browser_runtime_profile
-            && (self.skill_source.is_some() || !config.skills.repositories.is_empty())
+            && (self.skill_source.is_some()
+                || !config.skills.repositories.is_empty()
+                || !config.skills.resources.is_empty())
         {
             profile.require(meerkat_capabilities::RuntimeProfileCapability::RuntimeSkills)?;
         }
@@ -7184,24 +7596,18 @@ impl AgentFactory {
         let Some(session) = build_config.resume_session.as_ref() else {
             return Ok(None);
         };
-        let Some(metadata) = session.session_metadata() else {
+        // Later assembly reads the same carrier's build state and mob authority.
+        let settings = session.restore_settings()?;
+        let Some(metadata) = settings.metadata else {
             let machine_precreated = matches!(
                 &build_config.runtime_build_mode,
                 meerkat_core::RuntimeBuildMode::SessionOwned(bindings)
                     if bindings.session_id() == session.id()
                         && meerkat_runtime::session_runtime_bindings_have_machine_authority(bindings)
             );
-            let generated_deferred_precreation = session
-                .try_deferred_turn_state()
-                .map_err(|error| {
-                    BuildAgentError::Config(format!(
-                        "resumed session {} has invalid durable deferred-turn state: {error}",
-                        session.id()
-                    ))
-                })?
-                .is_some_and(|state| {
-                    state.first_turn_phase() == meerkat_core::DeferredFirstTurnPhase::Pending
-                });
+            let generated_deferred_precreation = settings.deferred_turn.is_some_and(|state| {
+                state.first_turn_phase() == meerkat_core::DeferredFirstTurnPhase::Pending
+            });
             if machine_precreated
                 && (session.messages().is_empty() || generated_deferred_precreation)
             {
@@ -9349,6 +9755,10 @@ impl AgentFactory {
             // `host_tools` is one more part composed BESIDE the build's
             // tools, whatever the base is: it adds and takes none away.
             host_tools: _,
+            // `tool_discovery` decides how tools the build already has are
+            // offered (with every request, or behind the deferred catalog):
+            // it adds none and takes none away.
+            tool_discovery: _,
             mob_tool_authority_context: _,
             mob_tools: _,
             session_store_override: _,
@@ -10946,6 +11356,7 @@ impl AgentFactory {
             cleanup.live_mcp = Some(Arc::new(crate::surface::AdapterLiveMcpAttachment::new(
                 Arc::clone(&adapter),
                 configured_authority.is_some(),
+                session_grants.clone(),
             )));
             // Lazy residency: a configured server the grant gate names is
             // staged only while a live server grant of the build's subjects
@@ -11180,13 +11591,14 @@ impl AgentFactory {
                         brain_swap_realization_host_ready,
                         durable_shell_runtime,
                         self.shell_secret_slots_for(shell_secret_slot_grant),
+                        &build_config.tool_discovery,
                     )
                     .await?
                 }
                 #[cfg(target_arch = "wasm32")]
                 {
                     // Fallback: empty tool dispatcher when no override is set on wasm32.
-                    Arc::new(EmptyToolDispatcher) as Arc<dyn AgentToolDispatcher>
+                    EmptyToolDispatcher::for_tool_discovery(&build_config.tool_discovery)
                 }
             };
         let mut tool_usage_instructions = String::new();
@@ -11303,6 +11715,7 @@ impl AgentFactory {
                     )
                     .with_creator_tool_access_policy(creator_tool_access_policy)
                     .with_host_default_build(factorys_default_build)
+                    .with_writer_realm(build_config.realm_id.clone())
                     .with_mob_tools_held(mob_tools_held),
                 ) as Arc<dyn AgentToolDispatcher>,
                 None => Arc::new(
@@ -11312,6 +11725,7 @@ impl AgentFactory {
                     )
                     .with_creator_tool_access_policy(creator_tool_access_policy)
                     .with_host_default_build(factorys_default_build)
+                    .with_writer_realm(build_config.realm_id.clone())
                     .with_mob_tools_held(mob_tools_held),
                 ) as Arc<dyn AgentToolDispatcher>,
             };
@@ -11505,6 +11919,7 @@ impl AgentFactory {
                 snapshot_context: meerkat_core::service::MobToolSnapshotContext::ParentOwned(
                     parent_tool_authority.clone(),
                 ),
+                tool_discovery: build_config.tool_discovery.clone(),
             };
             let mob_dispatcher = mob_factory
                 .build_mob_tools(mob_args)
@@ -11542,12 +11957,25 @@ impl AgentFactory {
             "tool composition: final dispatcher"
         );
 
+        // 9e. The host's tool discovery choice. A tool the choice keeps
+        // inline (every tool under mode `inline`, the pinned names
+        // otherwise) is sent with every request whatever source supplies
+        // it, so everything below reads the dispatcher with that tool's
+        // catalog entry as one that never waits: the deferred catalog's
+        // guidance and control tools, the declared deny list's check, the
+        // grant gate and the finished agent. A build whose host states
+        // neither keeps the dispatcher it has: no wrapper is on its path.
+        tools = crate::inline_by_choice::offered_by(tools, &build_config.tool_discovery);
+
         // The guidance is for the tools the finished construction shows: a
         // host that named the native tools it keeps is read through that set.
         let (compose_catalog_guidance, prompt_tool_defs) = {
             let kept = crate::kept_native_tools::as_kept_by(&tools, kept_native_tools.as_ref());
             (
-                CatalogControlDispatcher::should_compose_for(kept.as_ref()),
+                crate::inline_by_choice::composes_catalog_control_plane(
+                    &build_config.tool_discovery,
+                    kept.as_ref(),
+                ),
                 kept.tools(),
             )
         };
@@ -11678,16 +12106,22 @@ impl AgentFactory {
                     .take()
                     .filter(|ids| !ids.is_empty());
 
-                // Resumed sessions may carry persisted skill IDs from an older
-                // surface or older metadata semantics. Filter to the skills
-                // currently available on this surface instead of failing the
-                // rebuild outright on an incompatible preload.
+                // A build on a session carrier (`resume_session` is set) starts
+                // with the preloaded skills that resolve on this surface and
+                // leaves the others out, reporting each one: it does not
+                // refuse. What governs this is the carrier, not the build's
+                // intent. Every stock surface builds on a carrier, a new
+                // session as much as a resumed one: a new session is minted
+                // on a session assigned beforehand, and a resumed one may
+                // carry skill keys an older surface stored. A build on no
+                // session at all takes its preload list strictly and fails
+                // below on a key that does not resolve.
                 if build_config.resume_session.is_some()
                     && let Some(ids) = preload.as_mut()
                 {
                     // An inventory-listing fault is an infrastructure failure,
                     // not per-skill absence: collapsing it to an empty set
-                    // would mislabel every persisted skill as NotFound and
+                    // would mislabel every requested skill as NotFound and
                     // silently strip prompt activation. Fail the build closed.
                     let available: std::collections::HashSet<_> = engine
                         .list_skills(&meerkat_core::skills::SkillFilter::default())
@@ -11700,9 +12134,9 @@ impl AgentFactory {
                         })?;
                     let requested_ids = std::mem::take(ids);
                     let mut retained = std::collections::HashSet::new();
-                    // Track dropped persisted skills as typed (key, reason) pairs
-                    // so the caller receives a structured recovery signal rather
-                    // than a silently-stripped prompt activation.
+                    // Track the skills left out as typed (key, reason) pairs
+                    // so the caller receives a structured signal rather than
+                    // a silently-stripped prompt activation.
                     let mut dropped: Vec<(
                         meerkat_core::skills::SkillKey,
                         meerkat_core::SkillResolutionFailureReason,
@@ -11717,7 +12151,7 @@ impl AgentFactory {
                             Ok(canonical) => {
                                 // Resolved to a canonical key that this surface
                                 // does not expose: the requested skill is not
-                                // available on resume.
+                                // available to this build.
                                 dropped.push((
                                     requested,
                                     meerkat_core::SkillResolutionFailureReason::NotFound {
@@ -11736,9 +12170,11 @@ impl AgentFactory {
                         }
                     }
                     if !dropped.is_empty() {
-                        // Surface a typed recovery signal: the caller decides how
-                        // to react to persisted skills that no longer resolve on
-                        // this surface. We do not silently strip prompt activation.
+                        // Surface a typed signal: the caller decides how to
+                        // react to preloaded skills that do not resolve on
+                        // this surface. We do not silently strip prompt
+                        // activation. The session that hands the build this
+                        // channel publishes the events when the build ends.
                         if let Some(ref tx) = build_config.event_tx {
                             for (requested, reason) in &dropped {
                                 let _ = tx
@@ -11751,8 +12187,9 @@ impl AgentFactory {
                         }
                         tracing::warn!(
                             dropped_skill_count = dropped.len(),
-                            "persisted active skills are unavailable on the current surface; \
-                             emitted typed SkillResolutionFailed recovery signal"
+                            dropped_skills = %LeftOutSkillKeys(&dropped),
+                            "preloaded skills do not resolve on the current surface and were \
+                             left out; emitted a typed SkillResolutionFailed for each"
                         );
                     }
                     if ids.is_empty() {
@@ -11801,7 +12238,9 @@ impl AgentFactory {
             skill_inventory_section;
 
         // 11a. Product guidance: a text the product owns, matched to this
-        // build by the tools it composed and never by a caller's word. A
+        // build by the tools it composed and the tools its own policy and
+        // its inherited ceiling show the model, and never by a caller's
+        // word. A
         // session this build creates reads it in its first prompt, as the
         // builtin skill it is, or, when that prompt is pinned to the
         // member's portable spec, at its first fresh run start on every
@@ -11829,7 +12268,41 @@ impl AgentFactory {
         };
         let mut product_guidance: Vec<meerkat_core::ProductGuidance> = Vec::new();
         if let Some(guidance) = meerkat_workgraph::work_order_product_guidance() {
-            let applicable = meerkat_workgraph::work_order_tools_composed(&prompt_tool_defs);
+            // The text tells an agent how to use the order tools, so it is
+            // for a build that mounts the tools it names and shows the model
+            // at least one order tool. Two filters of the build hide a name
+            // for good: the one its execution policy makes (a declared deny
+            // list, a launch deny list, the complement of an allow list),
+            // and the ceiling the session inherited from the session that
+            // spawned it, which this build is handed or finds stored in the
+            // session it continues, and which a later build only narrows.
+            // They are composed by the tool scope's own rule, so a build
+            // that shows the model none of the order tools at any run is not
+            // matched. A grant gate, a filter staged for the session and
+            // read-only intent are not read here: none of them is a fact of
+            // the build that hides a name for good.
+            let stored_ceiling = session
+                .tool_visibility_state()
+                .ok()
+                .flatten()
+                .map(|state| state.inherited_base_filter);
+            let build_filters: Vec<ToolFilter> = tool_execution_policy
+                .as_ref()
+                .map(meerkat_core::ToolExecutionPolicy::static_visibility_filter)
+                .into_iter()
+                .chain(
+                    initial_visibility_state
+                        .as_ref()
+                        .map(|handoff| handoff.filter().clone()),
+                )
+                .chain(stored_ceiling)
+                .collect();
+            let shown_by_build = meerkat_core::ToolScope::compose(&build_filters);
+            let shows_an_order_tool = meerkat_workgraph::work_order_tool_names()
+                .into_iter()
+                .any(|name| shown_by_build.allows(name));
+            let applicable = meerkat_workgraph::work_order_tools_composed(&prompt_tool_defs)
+                && shows_an_order_tool;
             let key = guidance.skill_key();
             let mut born_with = false;
             // A spec-pinned build keeps its first prompt a pure function of
@@ -12482,6 +12955,10 @@ impl AgentFactory {
                 ),
             ));
             builder = builder.compactor(compactor);
+            // The host's `[compaction] near_notice` goes to the agent, not
+            // to the compactor: how near a compaction is stays a measure,
+            // and the handover tool below is mounted either way.
+            builder = builder.compaction_near_notice(config.compaction.tells_near_compaction());
             let handover_dispatcher =
                 meerkat_session::CompactionHandoverDispatcher::for_session(session_id.clone());
             let gateway = meerkat_core::ToolGatewayBuilder::new()
@@ -12616,7 +13093,10 @@ impl AgentFactory {
 
         let mut hoisted_control_visibility_provider: Option<Arc<CatalogControlVisibilityProvider>> =
             None;
-        if CatalogControlDispatcher::should_compose_for(tools.as_ref()) {
+        if crate::inline_by_choice::composes_catalog_control_plane(
+            &build_config.tool_discovery,
+            tools.as_ref(),
+        ) {
             let visibility_provider = Arc::new(CatalogControlVisibilityProvider::new());
             let control_dispatcher = Arc::new(CatalogControlDispatcher::new(
                 Arc::clone(&tools),
@@ -13203,11 +13683,14 @@ impl AgentFactory {
                 Refusal::Unsupported("session runtime bindings before the session exists").into(),
             );
         }
-        if build_config.resume_session.as_ref().is_some_and(|session| {
-            session.id() != session_id
-                || session.session_metadata().is_some()
-                || !session.messages().is_empty()
-        }) {
+        if let Some(session) = build_config.resume_session.as_ref()
+            && (session.id() != session_id
+                || session
+                    .try_session_metadata()
+                    .map_err(|_| meerkat_core::service::SessionRestoreRecord::Metadata)?
+                    .is_some()
+                || !session.messages().is_empty())
+        {
             return Err(Refusal::Unsupported("resuming an existing session").into());
         }
         if matches!(
@@ -13884,6 +14367,9 @@ mod brain_swap_runtime_loop_ab_tests;
 #[cfg(all(test, feature = "session-compaction", not(target_arch = "wasm32")))]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod compaction_summary_budget_tests;
+#[cfg(all(test, feature = "gemini", not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod gemini_image_model_selection_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod reasoning_effort_build_tests;
@@ -14170,6 +14656,197 @@ mod tests {
             );
         }
         section
+    }
+
+    /// One OpenAI helper route as explicit tables with an inline credential:
+    /// a backend of `backend_kind`, an auth profile of the first method that
+    /// backend supports and one binding, the section's provider default,
+    /// which stores a `default_model` of its own.
+    #[cfg(all(feature = "openai", not(target_arch = "wasm32")))]
+    fn openai_helper_route(
+        backend_kind: meerkat_core::provider_matrix::OpenAiBackendKind,
+    ) -> RealmConfigSection {
+        let auth_method = backend_kind
+            .supported_auth_methods()
+            .first()
+            .expect("every OpenAI backend kind supports an auth method")
+            .as_str();
+        let mut section = RealmConfigSection::default();
+        section.backend.insert(
+            "helper".to_string(),
+            BackendProfileConfig {
+                provider: "openai".to_string(),
+                backend_kind: backend_kind.as_str().to_string(),
+                // Never reached: every helper request here is refused first.
+                base_url: Some("http://127.0.0.1:9/v1".to_string()),
+                options: serde_json::Value::Null,
+                server: None,
+            },
+        );
+        section.auth.insert(
+            "helper".to_string(),
+            meerkat_core::AuthProfileConfig {
+                provider: "openai".to_string(),
+                auth_method: auth_method.to_string(),
+                source: CredentialSourceSpec::InlineSecret {
+                    secret: "sk-test-openai".to_string(),
+                },
+                constraints: Default::default(),
+                metadata_defaults: Default::default(),
+            },
+        );
+        section.binding.insert(
+            "search".to_string(),
+            ProviderBindingConfig {
+                backend_profile: "helper".to_string(),
+                auth_profile: "helper".to_string(),
+                credential_account: None,
+                default_model: Some("gpt-5.5".to_string()),
+                policy: Default::default(),
+                provider_default: true,
+            },
+        );
+        section
+    }
+
+    /// The helper's model is the default of the route it runs on: the
+    /// provider's catalog default on the public API route and the route's
+    /// own on an Azure OpenAI route. The helper binding's stored
+    /// `default_model` is not read.
+    #[cfg(all(feature = "openai", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn factory_helper_takes_the_default_of_the_route_it_runs_on() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let temp = tempfile::tempdir().unwrap();
+        let factory = AgentFactory::new(temp.path().join("sessions"));
+        for (backend_kind, expected) in [
+            (
+                OpenAiBackendKind::OpenAiApi,
+                meerkat_models::default_model(Provider::OpenAI).expect("OpenAI catalog default"),
+            ),
+            (OpenAiBackendKind::AzureOpenAi, "gpt-6-astra"),
+        ] {
+            let mut config = Config::default();
+            config
+                .realm
+                .insert("global".to_string(), openai_helper_route(backend_kind));
+            let registry = factory.model_registry(&config).unwrap();
+            let executor = factory
+                .build_web_search_executor(
+                    &config,
+                    &registry,
+                    Provider::OpenAI,
+                    &AgentBuildConfig {
+                        runtime_build_mode: RuntimeBuildMode::StandaloneEphemeral,
+                        ..AgentBuildConfig::new("gpt-5.5")
+                    },
+                    meerkat_core::new_event_tap(),
+                    true,
+                )
+                .await
+                .unwrap()
+                .expect("explicit enable provisions the helper");
+            let policy = Arc::new(RecordingHelperPolicy::default());
+            let authorization = meerkat_core::LlmRequestAuthorization::new(
+                meerkat_core::WorkAuthorizationContext::new(
+                    Arc::clone(&policy) as Arc<dyn meerkat_core::authorization::WorkAuthorization>,
+                    meerkat_core::exact_operation::OperationExecutionScope::Domain,
+                ),
+                meerkat_core::OperationId::new(),
+                meerkat_core::authorization::ModelAuthorizationUse::Inference,
+            )
+            .with_coordinates(Some(meerkat_core::RunId::new()), None);
+            let error = executor
+                .execute_web_search_authorized(
+                    meerkat_core::web_search::WebSearchRequest {
+                        query: "fixture query".to_string(),
+                        provider: None,
+                        provider_params: None,
+                        context: None,
+                    },
+                    Some(authorization),
+                )
+                .await
+                .expect_err("the refused helper does not search");
+            assert!(
+                matches!(error, meerkat_llm_core::LlmError::OperationRefused { .. }),
+                "{}: {error:?}",
+                backend_kind.as_str()
+            );
+
+            let prepared = policy.prepared.lock().expect("prepared lock");
+            assert_eq!(
+                prepared.len(),
+                1,
+                "{}: one helper preparation",
+                backend_kind.as_str()
+            );
+            let meerkat_core::authorization::AuthorizationOperation::Model(facts) =
+                &prepared[0].operation
+            else {
+                unreachable!("a helper search is a model operation");
+            };
+            assert_eq!(
+                facts.identity.model,
+                expected,
+                "{}: the helper runs the default of its own route",
+                backend_kind.as_str()
+            );
+        }
+    }
+
+    /// Where neither the helper's binding nor its model is available, the
+    /// binding's failure is the one reported: the helper resolves the route
+    /// it runs on before it chooses that route's model.
+    #[cfg(all(feature = "openai", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn factory_helper_reports_its_binding_before_its_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let factory = AgentFactory::new(temp.path().join("sessions"));
+        // A selected realm that holds no OpenAI binding and inherits none. A
+        // selected realm takes no environment default, so the binding cannot
+        // resolve whatever the process environment holds.
+        let mut config = Config::default();
+        config
+            .realm
+            .insert("team".to_string(), RealmConfigSection::default());
+        // A registry in which the provider's default model has no profile.
+        let default_model = meerkat_models::default_model(Provider::OpenAI)
+            .expect("OpenAI catalog default")
+            .to_string();
+        let registry = registry_without_model(&config, &default_model);
+        assert_eq!(
+            registry.default_model(Provider::OpenAI),
+            Some(default_model.as_str())
+        );
+        assert!(
+            registry
+                .profile_for_provider(Provider::OpenAI, &default_model)
+                .is_none()
+        );
+
+        let outcome = factory
+            .build_web_search_executor(
+                &config,
+                &registry,
+                Provider::OpenAI,
+                &AgentBuildConfig {
+                    realm_id: Some(RealmId::parse("team").expect("realm")),
+                    runtime_build_mode: RuntimeBuildMode::StandaloneEphemeral,
+                    ..AgentBuildConfig::new("gpt-5.5")
+                },
+                meerkat_core::new_event_tap(),
+                true,
+            )
+            .await;
+        let Err(BuildAgentError::CapabilityUnavailable { capability, reason }) = outcome else {
+            panic!("an explicit enable with no helper route fails the build as unavailable");
+        };
+        assert_eq!(capability, "web_search");
+        assert!(
+            reason.contains("failed to resolve web-search auth binding"),
+            "the binding's failure is reported, got: {reason}"
+        );
     }
 
     /// The factory-built helper is authorized as its own resolved route B in
@@ -15002,10 +15679,49 @@ mod tests {
         assert_eq!(build_override.auto_compact_threshold, 9_000);
     }
 
+    /// A session that names `gpt-6.3-astra` is an OpenAI session built with
+    /// the row's limits: the default compaction trigger is 80 percent of the
+    /// 922,000-token input ceiling and the default output allowance is the
+    /// row's 128,000 tokens. Naming the model moves no default.
     #[test]
-    fn astra_is_global_and_openai_default_but_explicit_models_win() {
+    fn gpt_6_3_astra_resolves_by_name_with_the_astra_limits() {
         let config = Config::default();
-        assert_eq!(resolve_create_session_default_model(&config), "gpt-6-astra");
+        let resolved = resolve_create_session_model(
+            &config,
+            CreateSessionModelResolutionRequest {
+                model: Some("gpt-6.3-astra".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("a cataloged model resolves by name");
+        assert_eq!(resolved.model, "gpt-6.3-astra");
+        assert_eq!(resolved.provider, Provider::OpenAI);
+
+        let registry = config
+            .model_registry(meerkat_models::canonical())
+            .expect("registry");
+        let compaction = model_aware_compaction_config(
+            &config,
+            &registry,
+            Provider::OpenAI,
+            "gpt-6.3-astra",
+            None,
+            None,
+        );
+        assert_eq!(compaction.auto_compact_threshold, 737_600);
+        assert_eq!(
+            model_aware_default_max_tokens(&registry, Provider::OpenAI, "gpt-6.3-astra"),
+            128_000
+        );
+    }
+
+    #[test]
+    fn gpt_6_3_astra_is_global_and_openai_default_but_explicit_models_win() {
+        let config = Config::default();
+        assert_eq!(
+            resolve_create_session_default_model(&config),
+            "gpt-6.3-astra"
+        );
         for provider in [None, Some(Provider::OpenAI)] {
             let resolved = resolve_create_session_model(
                 &config,
@@ -15015,7 +15731,7 @@ mod tests {
                 },
             )
             .expect("default resolution");
-            assert_eq!(resolved.model, "gpt-6-astra");
+            assert_eq!(resolved.model, "gpt-6.3-astra");
             assert_eq!(resolved.provider, Provider::OpenAI);
         }
         for pin in ["gpt-5.5", "gpt-5.6-sol"] {
@@ -15104,6 +15820,11 @@ mod tests {
             model_aware_default_max_tokens(&registry, Provider::Gemini, "gemini-4-hydrogen"),
             65_536,
             "Gemini 4 Hydrogen defaults to its synchronous output cap, as Gemini 4 Argon"
+        );
+        assert_eq!(
+            model_aware_default_max_tokens(&registry, Provider::Gemini, "gemini-helium"),
+            65_536,
+            "Gemini Helium defaults to its synchronous output cap"
         );
     }
 
@@ -15233,6 +15954,648 @@ mod tests {
         )
     }
 
+    /// The model the Azure OpenAI, ChatGPT and GitHub Copilot routes keep as
+    /// their own default (`meerkat_models::openai_route_default_model`).
+    const OPENAI_OWN_ROUTE_DEFAULT: &str = "gpt-6-astra";
+
+    fn openai_catalog_default() -> &'static str {
+        meerkat_models::default_model(Provider::OpenAI).expect("OpenAI catalog default")
+    }
+
+    /// The default a session that names no model takes on an OpenAI route of
+    /// `backend_kind`: the provider's catalog default on the public API, the
+    /// route's own on the three others.
+    fn openai_route_default(
+        backend_kind: meerkat_core::provider_matrix::OpenAiBackendKind,
+    ) -> &'static str {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        match backend_kind {
+            OpenAiBackendKind::OpenAiApi => openai_catalog_default(),
+            OpenAiBackendKind::AzureOpenAi
+            | OpenAiBackendKind::ChatGptBackend
+            | OpenAiBackendKind::Copilot => OPENAI_OWN_ROUTE_DEFAULT,
+        }
+    }
+
+    /// One OpenAI route as explicit tables: a backend of `backend_kind`, an
+    /// auth profile of the first method that backend supports and a binding,
+    /// all named `route`, the binding being the section's default binding.
+    fn openai_route_section(
+        backend_kind: meerkat_core::provider_matrix::OpenAiBackendKind,
+        default_model: Option<&str>,
+    ) -> RealmConfigSection {
+        let auth_method = backend_kind
+            .supported_auth_methods()
+            .first()
+            .expect("every OpenAI backend kind supports an auth method")
+            .as_str();
+        let mut section = RealmConfigSection::default();
+        section.backend.insert(
+            "route".to_string(),
+            BackendProfileConfig {
+                provider: "openai".to_string(),
+                backend_kind: backend_kind.as_str().to_string(),
+                base_url: None,
+                options: serde_json::Value::Null,
+                server: None,
+            },
+        );
+        section.auth.insert(
+            "route".to_string(),
+            AuthProfileConfig {
+                provider: "openai".to_string(),
+                auth_method: auth_method.to_string(),
+                source: CredentialSourceSpec::ManagedStore,
+                constraints: Default::default(),
+                metadata_defaults: Default::default(),
+            },
+        );
+        section.binding.insert(
+            "route".to_string(),
+            ProviderBindingConfig {
+                backend_profile: "route".to_string(),
+                auth_profile: "route".to_string(),
+                credential_account: None,
+                default_model: default_model.map(str::to_string),
+                policy: Default::default(),
+                provider_default: false,
+            },
+        );
+        section.default_binding = Some("route".to_string());
+        section
+    }
+
+    fn config_with_openai_route(
+        realm: &str,
+        backend_kind: meerkat_core::provider_matrix::OpenAiBackendKind,
+        default_model: Option<&str>,
+    ) -> Config {
+        let mut config = Config::default();
+        config.realm.insert(
+            realm.to_string(),
+            openai_route_section(backend_kind, default_model),
+        );
+        config
+    }
+
+    fn route_binding(realm: &str) -> AuthBindingRef {
+        AuthBindingRef {
+            realm: RealmId::parse(realm).expect("realm"),
+            binding: BindingId::parse("route").expect("binding"),
+            profile: None,
+            origin: BindingOrigin::Configured,
+        }
+    }
+
+    /// A request that names an OpenAI route and no model takes that route's
+    /// default: the provider's catalog default on the public API, and the
+    /// route's own on Azure OpenAI, the ChatGPT backend and GitHub Copilot.
+    #[test]
+    fn a_named_openai_route_takes_the_default_of_its_backend_kind() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        for backend_kind in OpenAiBackendKind::ALL {
+            let config = config_with_openai_route("dev", *backend_kind, None);
+            let resolved = resolve_create_session_model(
+                &config,
+                CreateSessionModelResolutionRequest {
+                    auth_binding: Some(route_binding("dev")),
+                    ..Default::default()
+                },
+            )
+            .expect("a named route resolves");
+            assert_eq!(
+                resolved.model,
+                openai_route_default(*backend_kind),
+                "{}",
+                backend_kind.as_str()
+            );
+            assert_eq!(resolved.provider, Provider::OpenAI);
+            let named = resolved.auth_binding.expect("the named binding is kept");
+            assert_eq!(
+                (named.realm.as_str(), named.binding.as_str()),
+                ("dev", "route")
+            );
+        }
+    }
+
+    /// The route's default is the last word only: the binding's own
+    /// `default_model`, a configured provider model, a configured global
+    /// model and an explicit model each win on a route with a default of
+    /// its own.
+    #[test]
+    fn a_route_default_yields_to_every_named_and_configured_model() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let named = |config: &Config, model: Option<&str>| {
+            resolve_create_session_model(
+                config,
+                CreateSessionModelResolutionRequest {
+                    model: model.map(str::to_string),
+                    auth_binding: Some(route_binding("dev")),
+                    ..Default::default()
+                },
+            )
+            .expect("a named route resolves")
+            .model
+        };
+        for backend_kind in [
+            OpenAiBackendKind::AzureOpenAi,
+            OpenAiBackendKind::ChatGptBackend,
+            OpenAiBackendKind::Copilot,
+        ] {
+            assert_eq!(
+                named(
+                    &config_with_openai_route("dev", backend_kind, Some("gpt-5.5")),
+                    None
+                ),
+                "gpt-5.5",
+                "{}: the binding's default_model",
+                backend_kind.as_str()
+            );
+            let mut provider_model = config_with_openai_route("dev", backend_kind, None);
+            provider_model.models.openai = "gpt-5.4".to_string();
+            assert_eq!(
+                named(&provider_model, None),
+                "gpt-5.4",
+                "{}: the configured provider model",
+                backend_kind.as_str()
+            );
+            let mut global_model = config_with_openai_route("dev", backend_kind, None);
+            global_model.agent.model = "gpt-5.6".to_string();
+            assert_eq!(
+                named(&global_model, None),
+                "gpt-5.6",
+                "{}: the configured global model",
+                backend_kind.as_str()
+            );
+            assert_eq!(
+                named(
+                    &config_with_openai_route("dev", backend_kind, None),
+                    Some("gpt-5.5-pro")
+                ),
+                "gpt-5.5-pro",
+                "{}: the explicit model",
+                backend_kind.as_str()
+            );
+        }
+    }
+
+    /// A session that names neither a model nor an auth binding takes the
+    /// default of the route its build tries first, the default selection of
+    /// its realm chain, with or without a named provider. The resolution
+    /// selects no auth binding.
+    #[test]
+    fn a_session_that_names_no_binding_takes_the_default_of_its_default_selection() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        for backend_kind in OpenAiBackendKind::ALL {
+            let config = config_with_openai_route("global", *backend_kind, None);
+            for provider in [None, Some(Provider::OpenAI)] {
+                let resolved = resolve_create_session_model(
+                    &config,
+                    CreateSessionModelResolutionRequest {
+                        provider,
+                        ..Default::default()
+                    },
+                )
+                .expect("default resolution");
+                assert_eq!(
+                    resolved.model,
+                    openai_route_default(*backend_kind),
+                    "{} {provider:?}",
+                    backend_kind.as_str()
+                );
+                assert_eq!(resolved.provider, Provider::OpenAI);
+                assert_eq!(
+                    resolved.auth_binding,
+                    None,
+                    "{} {provider:?}: the resolution selects no auth binding",
+                    backend_kind.as_str()
+                );
+            }
+        }
+    }
+
+    /// The default selection's stored `default_model` is read only when the
+    /// request names that binding. A session that names nothing takes the
+    /// route's default, as it took the catalog default before routes stated
+    /// one.
+    #[test]
+    fn a_default_selection_stored_default_applies_only_when_its_binding_is_named() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        for backend_kind in OpenAiBackendKind::ALL {
+            let config = config_with_openai_route("global", *backend_kind, Some("gpt-5.5"));
+            let unnamed = resolve_create_session_model(
+                &config,
+                CreateSessionModelResolutionRequest::default(),
+            )
+            .expect("default resolution");
+            assert_eq!(
+                unnamed.model,
+                openai_route_default(*backend_kind),
+                "{}",
+                backend_kind.as_str()
+            );
+            let named = resolve_create_session_model(
+                &config,
+                CreateSessionModelResolutionRequest {
+                    auth_binding: Some(route_binding("global")),
+                    ..Default::default()
+                },
+            )
+            .expect("a named route resolves");
+            assert_eq!(named.model, "gpt-5.5", "{}", backend_kind.as_str());
+        }
+    }
+
+    /// The realm decides which route serves a session that names nothing: a
+    /// realm with an OpenAI route of its own is served there, a realm with
+    /// none inherits the route of `global`, and the entry that takes no
+    /// realm reads `global`.
+    #[test]
+    fn the_session_realm_decides_the_route_whose_default_is_taken() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let mut config = config_with_openai_route("global", OpenAiBackendKind::Copilot, None);
+        config.realm.insert(
+            "team".to_string(),
+            openai_route_section(OpenAiBackendKind::OpenAiApi, None),
+        );
+        config
+            .realm
+            .insert("child".to_string(), RealmConfigSection::default());
+        let in_realm = |realm: Option<&str>| {
+            let realm = realm.map(|realm| RealmId::parse(realm).expect("realm"));
+            resolve_create_session_model_in_realm(
+                &config,
+                CreateSessionModelResolutionRequest::default(),
+                realm.as_ref(),
+            )
+            .expect("default resolution")
+            .model
+        };
+        assert_eq!(in_realm(Some("team")), openai_catalog_default());
+        assert_eq!(in_realm(Some("child")), OPENAI_OWN_ROUTE_DEFAULT);
+        assert_eq!(in_realm(Some("global")), OPENAI_OWN_ROUTE_DEFAULT);
+        assert_eq!(in_realm(None), OPENAI_OWN_ROUTE_DEFAULT);
+        assert_eq!(
+            resolve_create_session_model(&config, CreateSessionModelResolutionRequest::default())
+                .expect("default resolution")
+                .model,
+            OPENAI_OWN_ROUTE_DEFAULT,
+            "the entry that takes no realm reads the reserved global realm"
+        );
+
+        // The other way round: `global` holds the public API route and the
+        // session's realm a route with a default of its own.
+        let mut config = config_with_openai_route("global", OpenAiBackendKind::OpenAiApi, None);
+        config.realm.insert(
+            "team".to_string(),
+            openai_route_section(OpenAiBackendKind::ChatGptBackend, None),
+        );
+        let team = RealmId::parse("team").expect("realm");
+        assert_eq!(
+            resolve_create_session_model_in_realm(
+                &config,
+                CreateSessionModelResolutionRequest::default(),
+                Some(&team),
+            )
+            .expect("default resolution")
+            .model,
+            OPENAI_OWN_ROUTE_DEFAULT
+        );
+        assert_eq!(
+            resolve_create_session_model(&config, CreateSessionModelResolutionRequest::default())
+                .expect("default resolution")
+                .model,
+            openai_catalog_default()
+        );
+    }
+
+    /// A request that names its provider and no auth binding takes the
+    /// default of the route the session's realm serves that provider on, as
+    /// a request that names nothing does: a realm with an OpenAI route of its
+    /// own is read there, and the reserved `global` realm only where the
+    /// entry is given no realm.
+    #[test]
+    fn a_request_that_names_only_its_provider_reads_the_route_of_the_session_realm() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let openai_only = || CreateSessionModelResolutionRequest {
+            provider: Some(Provider::OpenAI),
+            ..Default::default()
+        };
+        let team = RealmId::parse("team").expect("realm");
+        for (global_kind, team_kind) in [
+            (OpenAiBackendKind::Copilot, OpenAiBackendKind::OpenAiApi),
+            (OpenAiBackendKind::OpenAiApi, OpenAiBackendKind::Copilot),
+        ] {
+            let mut config = config_with_openai_route("global", global_kind, None);
+            config
+                .realm
+                .insert("team".to_string(), openai_route_section(team_kind, None));
+            let in_team =
+                resolve_create_session_model_in_realm(&config, openai_only(), Some(&team))
+                    .expect("a request that names its provider resolves in the realm");
+            assert_eq!(
+                in_team.model,
+                openai_route_default(team_kind),
+                "the realm's own {} route states the default",
+                team_kind.as_str()
+            );
+            assert_eq!(in_team.provider, Provider::OpenAI);
+            assert_eq!(in_team.auth_binding, None);
+            let in_global = resolve_create_session_model_in_realm(&config, openai_only(), None)
+                .expect("a request that names its provider resolves in global");
+            assert_eq!(
+                in_global.model,
+                openai_route_default(global_kind),
+                "with no realm the {} route of global states the default",
+                global_kind.as_str()
+            );
+        }
+    }
+
+    /// A registry built from the canonical catalog without `model_id`: the
+    /// default tables still name the model, and no entry or profile holds it.
+    fn registry_without_model(config: &Config, model_id: &str) -> ModelRegistry {
+        let canonical = meerkat_models::canonical();
+        let entries: Vec<_> = canonical
+            .entries
+            .iter()
+            .filter(|entry| entry.id != model_id)
+            .cloned()
+            .collect();
+        let catalog = meerkat_core::model_profile::ModelCatalog {
+            entries: Box::leak(entries.into_boxed_slice()),
+            ..canonical
+        };
+        config
+            .model_registry(catalog)
+            .expect("a registry over the reduced catalog")
+    }
+
+    fn backend_of(provider: Provider, backend_kind: &str) -> meerkat_core::BackendProfile {
+        meerkat_core::BackendProfile {
+            id: "route".to_string(),
+            provider,
+            backend_kind: backend_kind.to_string(),
+            base_url: None,
+            options: serde_json::Value::Null,
+            server: None,
+        }
+    }
+
+    /// A route's own default is taken only where the registry gives that
+    /// model to the route's provider. A registry that does not hold the
+    /// model states nothing for the route, and the provider's default
+    /// applies.
+    #[test]
+    fn a_route_default_the_registry_does_not_give_the_provider_is_not_taken() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let config = Config::default();
+        let copilot = backend_of(Provider::OpenAI, OpenAiBackendKind::Copilot.as_str());
+        let route_default = meerkat_models::openai_route_default_model(OpenAiBackendKind::Copilot);
+
+        let canonical = config
+            .model_registry(meerkat_models::canonical())
+            .expect("the canonical registry");
+        assert_eq!(
+            route_own_default_model(&canonical, Provider::OpenAI, Some(&copilot)),
+            Some(route_default)
+        );
+        assert_eq!(
+            route_own_default_model(&canonical, Provider::OpenAI, None),
+            None,
+            "no route, no route default"
+        );
+
+        let reduced = registry_without_model(&config, route_default);
+        assert!(reduced.entry(route_default).is_none());
+        assert_eq!(
+            route_own_default_model(&reduced, Provider::OpenAI, Some(&copilot)),
+            None,
+            "a model the registry does not hold is no route default"
+        );
+    }
+
+    /// A route states a default only for its own provider. The GitHub
+    /// Copilot routes of the three providers share one backend kind name, so
+    /// the kind alone must not decide: asked for OpenAI with the Copilot
+    /// route of another provider, nothing is stated.
+    #[test]
+    fn a_route_of_another_provider_states_no_default_for_this_one() {
+        use meerkat_core::provider_matrix::OpenAiBackendKind;
+        let registry = Config::default()
+            .model_registry(meerkat_models::canonical())
+            .expect("the canonical registry");
+        let kind = OpenAiBackendKind::Copilot.as_str();
+        assert!(
+            route_own_default_model(
+                &registry,
+                Provider::OpenAI,
+                Some(&backend_of(Provider::OpenAI, kind))
+            )
+            .is_some(),
+            "the OpenAI route of that kind states a default"
+        );
+        for other in [Provider::Anthropic, Provider::Gemini] {
+            assert_eq!(
+                route_own_default_model(
+                    &registry,
+                    Provider::OpenAI,
+                    Some(&backend_of(other, kind))
+                ),
+                None,
+                "{other:?}"
+            );
+        }
+    }
+
+    /// A zero-config GitHub Copilot route is reached only by a request that
+    /// names it; such a request that names no model takes the Copilot
+    /// route's default.
+    #[test]
+    fn a_named_zero_config_copilot_route_takes_the_copilot_default() {
+        let resolved = resolve_create_session_model(
+            &Config::default(),
+            CreateSessionModelResolutionRequest {
+                auth_binding: Some(AuthBindingRef {
+                    realm: RealmId::global(),
+                    binding: BindingId::parse("copilot_openai").expect("binding"),
+                    profile: None,
+                    origin: BindingOrigin::Configured,
+                }),
+                ..Default::default()
+            },
+        )
+        .expect("the zero-config route resolves from the request alone");
+        assert_eq!(resolved.model, OPENAI_OWN_ROUTE_DEFAULT);
+        assert_eq!(resolved.provider, Provider::OpenAI);
+    }
+
+    /// The GitHub Copilot token routes as explicit tables on the shared
+    /// account, with no default binding and no stored default model. The
+    /// OpenAI route is the realm's only OpenAI binding, so a session that
+    /// names nothing is served on it and takes its default; the Anthropic
+    /// route states no default of its own and follows its provider's.
+    #[test]
+    fn copilot_token_routes_give_their_route_default_named_or_not() {
+        use meerkat_core::provider_matrix::{
+            AnthropicAuthMethod, AnthropicBackendKind, OpenAiAuthMethod, OpenAiBackendKind,
+        };
+        let account =
+            meerkat_core::CredentialAccountId::parse("github_copilot").expect("account id");
+        let mut section = RealmConfigSection::default();
+        for (id, provider, backend_kind, auth_method) in [
+            (
+                "copilot_openai",
+                Provider::OpenAI,
+                OpenAiBackendKind::Copilot.as_str(),
+                OpenAiAuthMethod::GitHubCopilotToken.as_str(),
+            ),
+            (
+                "copilot_anthropic",
+                Provider::Anthropic,
+                AnthropicBackendKind::Copilot.as_str(),
+                AnthropicAuthMethod::GitHubCopilotToken.as_str(),
+            ),
+        ] {
+            section.backend.insert(
+                id.to_string(),
+                BackendProfileConfig {
+                    provider: provider.as_str().to_string(),
+                    backend_kind: backend_kind.to_string(),
+                    base_url: None,
+                    options: serde_json::Value::Null,
+                    server: None,
+                },
+            );
+            section.auth.insert(
+                id.to_string(),
+                AuthProfileConfig {
+                    provider: provider.as_str().to_string(),
+                    auth_method: auth_method.to_string(),
+                    source: CredentialSourceSpec::Env {
+                        env: "COPILOT_GITHUB_TOKEN".to_string(),
+                        fallback: vec!["GH_TOKEN".to_string(), "GITHUB_TOKEN".to_string()],
+                    },
+                    constraints: Default::default(),
+                    metadata_defaults: Default::default(),
+                },
+            );
+            section.binding.insert(
+                id.to_string(),
+                ProviderBindingConfig {
+                    backend_profile: id.to_string(),
+                    auth_profile: id.to_string(),
+                    credential_account: Some(account.clone()),
+                    default_model: None,
+                    policy: Default::default(),
+                    provider_default: false,
+                },
+            );
+        }
+        let mut config = Config::default();
+        config.realm.insert("global".to_string(), section);
+        let binding = |id: &str| AuthBindingRef {
+            realm: RealmId::global(),
+            binding: BindingId::parse(id).expect("binding"),
+            profile: None,
+            origin: BindingOrigin::Configured,
+        };
+
+        let unnamed =
+            resolve_create_session_model(&config, CreateSessionModelResolutionRequest::default())
+                .expect("default resolution");
+        assert_eq!(unnamed.model, OPENAI_OWN_ROUTE_DEFAULT);
+        assert_eq!(unnamed.provider, Provider::OpenAI);
+        assert_eq!(unnamed.auth_binding, None);
+
+        let named = resolve_create_session_model(
+            &config,
+            CreateSessionModelResolutionRequest {
+                auth_binding: Some(binding("copilot_openai")),
+                ..Default::default()
+            },
+        )
+        .expect("the named OpenAI route resolves");
+        assert_eq!(named.model, OPENAI_OWN_ROUTE_DEFAULT);
+
+        let anthropic = resolve_create_session_model(
+            &config,
+            CreateSessionModelResolutionRequest {
+                auth_binding: Some(binding("copilot_anthropic")),
+                ..Default::default()
+            },
+        )
+        .expect("the named Anthropic route resolves");
+        assert_eq!(anthropic.provider, Provider::Anthropic);
+        assert_eq!(
+            Some(anthropic.model.as_str()),
+            meerkat_models::default_model(Provider::Anthropic),
+            "a route of another provider follows its provider's catalog default"
+        );
+    }
+
+    /// An OpenAI backend of a kind the backend matrix does not know states
+    /// no default of its own: the provider's catalog default applies.
+    #[test]
+    fn an_openai_backend_of_an_unknown_kind_follows_the_catalog_default() {
+        let (config, auth_binding) = create_model_configured_auth_binding(Provider::OpenAI, None);
+        let resolved = resolve_create_session_model(
+            &config,
+            CreateSessionModelResolutionRequest {
+                auth_binding: Some(auth_binding),
+                ..Default::default()
+            },
+        )
+        .expect("a named route resolves");
+        assert_eq!(resolved.model, openai_catalog_default());
+        assert_eq!(resolved.provider, Provider::OpenAI);
+    }
+
+    /// The synthetic env-var route takes the default of the backend its
+    /// environment selects: Azure OpenAI when the Azure key and endpoint are
+    /// set and no public key is, the public API otherwise. The environment
+    /// here is a view built in the test, not the process's.
+    #[test]
+    fn the_env_default_route_takes_the_default_of_the_backend_its_environment_selects() {
+        let registry = Config::default()
+            .model_registry(meerkat_models::canonical())
+            .expect("registry");
+        let route_default = |variables: &[(&str, &str)]| {
+            let realm =
+                RealmConnectionSet::synthesize_env_default_from_lookup(Provider::OpenAI, |name| {
+                    variables
+                        .iter()
+                        .find(|(variable, _)| *variable == name)
+                        .map(|(_, value)| (*value).to_string())
+                });
+            let (_binding, backend, _auth) = realm
+                .lookup_binding("default")
+                .expect("the env default binding");
+            super::route_own_default_model(&registry, Provider::OpenAI, Some(backend))
+        };
+        assert_eq!(
+            route_default(&[("OPENAI_API_KEY", "set")]),
+            Some(openai_catalog_default())
+        );
+        assert_eq!(
+            route_default(&[
+                ("AZURE_OPENAI_API_KEY", "set"),
+                ("AZURE_OPENAI_ENDPOINT", "https://azure.invalid"),
+            ]),
+            Some(OPENAI_OWN_ROUTE_DEFAULT)
+        );
+        assert_eq!(
+            route_default(&[
+                ("OPENAI_API_KEY", "set"),
+                ("AZURE_OPENAI_API_KEY", "set"),
+                ("AZURE_OPENAI_ENDPOINT", "https://azure.invalid"),
+            ]),
+            Some(openai_catalog_default()),
+            "a public key beside the Azure pair keeps the public API route"
+        );
+        assert_eq!(route_default(&[]), Some(openai_catalog_default()));
+    }
+
     #[test]
     fn create_session_model_gemini_neon_default_preserves_explicit_and_configured_models() {
         // Request model, global config model, Gemini config model, result.
@@ -15241,6 +16604,8 @@ mod tests {
             (None, "gpt-6-astra", "", "gemini-4-neon"),
             (None, "", "gemini-4-argon", "gemini-4-argon"),
             (None, "", "gemini-4-hydrogen", "gemini-4-hydrogen"),
+            (None, "", "gemini-helium", "gemini-helium"),
+            (Some("gemini-helium"), "", "gemini-4-neon", "gemini-helium"),
             (
                 None,
                 "gemini-4-argon",
@@ -16379,6 +17744,7 @@ mod tests {
             "gpt-6.1-terra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
+            "gpt-6.3-astra",
             "gpt-6-luna",
         ] {
             let identity = SessionLlmIdentity {
@@ -16430,6 +17796,7 @@ mod tests {
             "gpt-6.1-terra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
+            "gpt-6.3-astra",
             "gpt-6-luna",
             "gpt-5.6-sol",
             "gpt-5.6-terra",
@@ -21881,6 +23248,505 @@ mod tests {
                 .llm_identity(),
             identity_before,
             "the session's identity is unchanged"
+        );
+    }
+
+    // ---- a fallback target whose own build gives its requests defaults ----
+
+    /// One turn of a session that fails over: what [`fallback_turn`] is told.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    struct FallbackTurn<'a> {
+        /// The realm of the turn's two bindings. Every turn has a realm of
+        /// its own, as every row above has: a binding's lease is shared by
+        /// every test of the process that names it.
+        realm: &'a str,
+        primary_model: &'a str,
+        backup_model: &'a str,
+        /// Whether `backup_model` is a catalog model; else it is the custom
+        /// model [`sticky_fallback_test_config`] registers.
+        catalog_target: bool,
+        /// The params the session is built with.
+        session_params: Option<meerkat_core::lifecycle::run_primitive::ProviderParamsOverride>,
+        /// The turn's reasoning preference, if it carries one.
+        preference: Option<meerkat_core::model_profile::capabilities::EffortLevel>,
+    }
+
+    /// What one turn that fails over observed: the run's result, the events
+    /// of the agent's own channel in order, the provider tag of each request
+    /// each client was handed, and the identity the session holds after it.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    struct FallbackTurnObservation {
+        result: Result<meerkat_core::types::RunResult, meerkat_core::AgentError>,
+        events: Vec<meerkat_core::AgentEvent>,
+        primary_requests: Vec<Option<meerkat_core::lifecycle::run_primitive::ProviderTag>>,
+        backup_requests: Vec<Option<meerkat_core::lifecycle::run_primitive::ProviderTag>>,
+        identity: SessionLlmIdentity,
+    }
+
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    impl FallbackTurnObservation {
+        /// The text the run answered with, when it succeeded.
+        fn answer(&self) -> Option<&str> {
+            self.result.as_ref().ok().map(|result| result.text.as_str())
+        }
+
+        /// Every skipped fallback target, with its typed reason.
+        fn skipped(
+            &self,
+        ) -> Vec<(
+            String,
+            meerkat_core::model_fallback::ModelFallbackSkipReason,
+        )> {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    meerkat_core::AgentEvent::ModelFallbackSkipped { target, .. } => {
+                        Some((target.identity.model.clone(), target.reason))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The model of every committed fallback.
+        fn committed(&self) -> Vec<String> {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    meerkat_core::AgentEvent::ModelFallbackCommitted { target, .. } => {
+                        Some(target.model.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The prompt-cache key the target's `index`-th request carries.
+        fn backup_cache_key(&self, index: usize) -> Option<&str> {
+            match self.backup_requests.get(index)?.as_ref()? {
+                meerkat_core::lifecycle::run_primitive::ProviderTag::OpenAi(tag) => {
+                    tag.prompt_cache_key.as_deref()
+                }
+                _ => None,
+            }
+        }
+
+        /// What each prepared attempt reported for the turn's reasoning
+        /// preference, in order: whether it is a fallback attempt, its model,
+        /// and the outcome judged for it.
+        fn preference_reports(
+            &self,
+        ) -> Vec<(
+            bool,
+            Option<String>,
+            Option<meerkat_core::lifecycle::run_primitive::ReasoningLoweringOutcome>,
+        )> {
+            self.events
+                .iter()
+                .filter_map(|event| match event {
+                    meerkat_core::AgentEvent::RequestReasoningLowered {
+                        fallback_attempt,
+                        model,
+                        outcome,
+                        ..
+                    } => Some((fallback_attempt.is_some(), model.clone(), *outcome)),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    /// One turn of a session on an Anthropic model whose every call fails
+    /// recoverably, with a chain of one OpenAI target. The factory builds
+    /// the agent with its own fallback client, as the rows above do, over
+    /// their route-reporting clients, which record the provider tag of every
+    /// request: the failing model on its provider's direct route, the target
+    /// on an account's route whose list states `low` and `high`. The events
+    /// are read from the agent's event tap, which carries the events of the
+    /// commit as well as those of the run's channel.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    async fn fallback_turn(turn: FallbackTurn<'_>) -> FallbackTurnObservation {
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        let primary_binding = configured_auth_binding(turn.realm, "default_anthropic");
+        let backup_binding = configured_auth_binding(turn.realm, "default_openai");
+        let mut config = sticky_fallback_test_config(turn.realm, turn.backup_model, backup_binding);
+        if turn.catalog_target {
+            config.models.custom.remove(turn.backup_model);
+        }
+        let primary_requests = RecordedProviderTags::default();
+        let backup_requests = RecordedProviderTags::default();
+        let temp = tempfile::tempdir().expect("fallback turn tempdir");
+        let factory = leveled_sticky_fallback_factory(
+            temp.path().join("sessions"),
+            &[EffortLevel::Low, EffortLevel::High],
+            Arc::clone(&primary_requests),
+            Arc::clone(&backup_requests),
+        );
+
+        let runtime = meerkat_runtime::MeerkatMachine::ephemeral();
+        let session = Session::new();
+        let bindings = runtime
+            .prepare_bindings(session.id().clone())
+            .await
+            .expect("ephemeral machine should prepare real session-owned bindings");
+        let mut build = AgentBuildConfig::new(turn.primary_model);
+        build.max_tokens = Some(1024);
+        build.provider = Some(Provider::Anthropic);
+        build.realm_id = Some(RealmId::parse(turn.realm).expect("test realm"));
+        build.auth_binding = Some(primary_binding);
+        build.provider_params = turn.session_params;
+        build.resume_session = Some(session);
+        build.runtime_build_mode = RuntimeBuildMode::SessionOwned(bindings);
+        build.override_builtins = ToolCategoryOverride::Disable;
+        let mut agent = factory
+            .build_agent(build, &config)
+            .await
+            .expect("the session builds with its fallback chain");
+        agent.set_runtime_execution_kind(Some(
+            meerkat_core::lifecycle::RuntimeExecutionKind::ContentTurn,
+        ));
+        agent.set_active_turn_request_reasoning(
+            turn.preference
+                .map(meerkat_core::lifecycle::run_primitive::ReasoningBatchDisposition::Apply),
+        );
+        let (tap_tx, mut tap_rx) = tokio::sync::mpsc::channel::<meerkat_core::AgentEvent>(4096);
+        *agent.event_tap().lock() = Some(meerkat_core::event_tap::EventTapState {
+            tx: tap_tx,
+            truncated: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (tx, _rx) = tokio::sync::mpsc::channel::<meerkat_core::AgentEvent>(4096);
+        let result = agent
+            .run_with_events(
+                meerkat_core::ContentInput::Text("exercise fallback".to_string()),
+                tx,
+            )
+            .await;
+        let mut events = Vec::new();
+        while let Ok(event) = tap_rx.try_recv() {
+            events.push(event);
+        }
+        let recorded = |requests: &RecordedProviderTags| {
+            requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        };
+        FallbackTurnObservation {
+            result,
+            events,
+            primary_requests: recorded(&primary_requests),
+            backup_requests: recorded(&backup_requests),
+            identity: agent
+                .session()
+                .session_metadata()
+                .expect("canonical session metadata")
+                .llm_identity(),
+        }
+    }
+
+    /// A fallback target whose own build gives its requests defaults is
+    /// committed like any other target. The GPT-5.6 and GPT-6 catalog rows
+    /// give every request a prompt-cache key that names the model. Those
+    /// defaults are the target's own and no requirement of the caller that
+    /// the target fails to keep: the turn is answered by the target, the
+    /// target's request carries its defaults, and nothing is skipped.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_fallback_to_a_model_with_request_defaults_of_its_own_commits() {
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+
+        for (realm, target_model) in [
+            ("fallback_defaults_explicit_mode", "gpt-5.6"),
+            ("fallback_defaults_implicit_mode", "gpt-6-sol"),
+        ] {
+            let observed = fallback_turn(FallbackTurn {
+                realm,
+                primary_model: PRIMARY_MODEL,
+                backup_model: target_model,
+                catalog_target: true,
+                session_params: None,
+                preference: None,
+            })
+            .await;
+
+            let skipped = observed.skipped();
+            assert!(
+                skipped.is_empty(),
+                "{target_model}: no target is skipped: {skipped:?}"
+            );
+            assert_eq!(
+                observed.answer(),
+                Some("backup success"),
+                "{target_model}: the turn is answered by the target"
+            );
+            assert_eq!(observed.committed(), [target_model]);
+            assert_eq!(
+                observed.primary_requests.len(),
+                1,
+                "{target_model}: the failing model is asked once"
+            );
+            assert_eq!(
+                observed.backup_requests.len(),
+                1,
+                "{target_model}: the target is asked once"
+            );
+            assert_eq!(
+                observed.backup_cache_key(0),
+                Some(format!("meerkat:profile:openai:{target_model}").as_str()),
+                "{target_model}: the target's request carries the target's own defaults"
+            );
+            assert_eq!(observed.identity.model, target_model);
+        }
+    }
+
+    /// The twins: a target without request defaults of its own, a custom
+    /// model and a catalog model whose row names no prompt-cache default, is
+    /// committed as before.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_fallback_to_a_model_without_request_defaults_of_its_own_commits_as_before() {
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+
+        for (realm, target_model, catalog_target) in [
+            (
+                "fallback_defaults_custom_target",
+                "custom-text-only-backup",
+                false,
+            ),
+            ("fallback_defaults_plain_catalog", "gpt-5.5", true),
+        ] {
+            let observed = fallback_turn(FallbackTurn {
+                realm,
+                primary_model: PRIMARY_MODEL,
+                backup_model: target_model,
+                catalog_target,
+                session_params: None,
+                preference: None,
+            })
+            .await;
+
+            let skipped = observed.skipped();
+            assert!(
+                skipped.is_empty(),
+                "{target_model}: no target is skipped: {skipped:?}"
+            );
+            assert_eq!(
+                observed.answer(),
+                Some("backup success"),
+                "{target_model}: the turn is answered by the target"
+            );
+            assert_eq!(observed.committed(), [target_model]);
+            assert_eq!(
+                observed.primary_requests.len(),
+                1,
+                "{target_model}: the failing model is asked once"
+            );
+            assert_eq!(
+                observed.backup_requests.len(),
+                1,
+                "{target_model}: the target is asked once"
+            );
+            assert_eq!(
+                observed.backup_cache_key(0),
+                None,
+                "{target_model}: the target has no cache key of its own to send"
+            );
+            assert_eq!(observed.identity.model, target_model);
+        }
+    }
+
+    /// The control: a requirement of the caller that the target does not
+    /// keep still skips a target with request defaults of its own. The
+    /// session names the provider's own effort field, which no chain target
+    /// takes over: the target is skipped with the typed reason before
+    /// anything is switched, the retry runs on the session's own model, and
+    /// the original failure stands.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_requirement_of_the_caller_still_skips_a_target_with_request_defaults_of_its_own() {
+        use meerkat_core::lifecycle::run_primitive::{
+            AnthropicEffort, AnthropicProviderTag, ProviderParamsOverride, ProviderTag,
+        };
+        use meerkat_core::model_fallback::ModelFallbackSkipReason;
+
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+        const TARGET_MODEL: &str = "gpt-5.6";
+
+        let observed = fallback_turn(FallbackTurn {
+            realm: "fallback_defaults_caller_knob",
+            primary_model: PRIMARY_MODEL,
+            backup_model: TARGET_MODEL,
+            catalog_target: true,
+            session_params: Some(ProviderParamsOverride {
+                provider_tag: Some(ProviderTag::Anthropic(AnthropicProviderTag {
+                    effort: Some(AnthropicEffort::High),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+            preference: None,
+        })
+        .await;
+
+        assert_eq!(
+            observed.skipped(),
+            [(
+                TARGET_MODEL.to_string(),
+                ModelFallbackSkipReason::RequestUnsupported
+            )],
+            "one skip of the target, with the typed reason"
+        );
+        assert!(observed.committed().is_empty(), "nothing was switched");
+        assert!(observed.result.is_err(), "the original failure stands");
+        assert!(
+            observed.backup_requests.is_empty(),
+            "the skipped target is never asked"
+        );
+        assert_eq!(
+            observed.primary_requests.len(),
+            2,
+            "the retry runs on the session's own model"
+        );
+        assert_eq!(observed.identity.model, PRIMARY_MODEL);
+    }
+
+    // ---- a turn's reasoning preference across a fallback ----
+
+    /// A turn's reasoning preference is no requirement of the caller. The
+    /// failing model applied it to its own request; the fallback target is
+    /// admitted all the same, and the fallback attempt is judged on the
+    /// route the target's client observes: the account's route states the
+    /// level, so the attempt reports it applied and the target's request
+    /// carries it. The session holds no level before or after.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_preference_the_failing_model_applied_does_not_stop_a_fallback() {
+        use meerkat_core::lifecycle::run_primitive::{ReasoningEffort, ReasoningLoweringOutcome};
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+        const BACKUP_MODEL: &str = "custom-text-only-backup";
+
+        let observed = fallback_turn(FallbackTurn {
+            realm: "fallback_preference_applied",
+            primary_model: PRIMARY_MODEL,
+            backup_model: BACKUP_MODEL,
+            catalog_target: false,
+            session_params: None,
+            preference: Some(EffortLevel::High),
+        })
+        .await;
+
+        let applied = Some(ReasoningLoweringOutcome::Applied(EffortLevel::High));
+        let reports = observed.preference_reports();
+        assert_eq!(
+            reports.first(),
+            Some(&(false, Some(PRIMARY_MODEL.to_string()), applied)),
+            "the failing model applied the preference to its own request"
+        );
+        let skipped = observed.skipped();
+        assert!(
+            skipped.is_empty(),
+            "the applied preference skips no target: {skipped:?}"
+        );
+        assert_eq!(
+            observed.answer(),
+            Some("backup success"),
+            "the turn is answered by the target"
+        );
+        assert_eq!(observed.committed(), [BACKUP_MODEL]);
+        assert_eq!(
+            reports.get(1),
+            Some(&(true, Some(BACKUP_MODEL.to_string()), applied)),
+            "the fallback attempt is judged on the target's own route"
+        );
+        assert_eq!(
+            observed.backup_requests.len(),
+            1,
+            "the target is asked once"
+        );
+        assert_eq!(
+            openai_request_effort(observed.backup_requests[0].as_ref()),
+            Some(ReasoningEffort::High),
+            "the target's request carries the preferred level"
+        );
+        assert_eq!(observed.identity.model, BACKUP_MODEL);
+        assert_eq!(
+            observed
+                .identity
+                .provider_params
+                .as_ref()
+                .and_then(|params| params.reasoning_effort),
+            None,
+            "a preference is never stored as the session's level"
+        );
+    }
+
+    /// A session at a reasoning effort level whose turn prefers another
+    /// level falls back to a model that has no catalog row and is served on
+    /// an account's route. The fallback attempt is judged on that route, as
+    /// its client observes it: the account states the preferred level, so
+    /// the attempt reports it applied and the target's request carries it,
+    /// not the session's level. The identity the session commits to keeps
+    /// the session's own level.
+    #[cfg(all(feature = "session-store", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn a_fallback_attempt_sends_the_preferred_level_the_targets_own_route_takes() {
+        use meerkat_core::lifecycle::run_primitive::{
+            ProviderParamsOverride, ReasoningEffort, ReasoningLoweringOutcome,
+        };
+        use meerkat_core::model_profile::capabilities::EffortLevel;
+
+        const PRIMARY_MODEL: &str = "claude-sonnet-4-6";
+        const BACKUP_MODEL: &str = "custom-text-only-backup";
+
+        let level_only = ProviderParamsOverride {
+            reasoning_effort: Some(EffortLevel::High),
+            ..Default::default()
+        };
+        let observed = fallback_turn(FallbackTurn {
+            realm: "fallback_preference_target",
+            primary_model: PRIMARY_MODEL,
+            backup_model: BACKUP_MODEL,
+            catalog_target: false,
+            session_params: Some(level_only.clone()),
+            preference: Some(EffortLevel::Low),
+        })
+        .await;
+
+        let skipped = observed.skipped();
+        assert!(skipped.is_empty(), "no target is skipped: {skipped:?}");
+        assert_eq!(
+            observed.answer(),
+            Some("backup success"),
+            "the turn is answered by the target"
+        );
+        assert_eq!(observed.committed(), [BACKUP_MODEL]);
+        let applied = Some(ReasoningLoweringOutcome::Applied(EffortLevel::Low));
+        assert_eq!(
+            observed.preference_reports(),
+            [
+                (false, Some(PRIMARY_MODEL.to_string()), applied),
+                (true, Some(BACKUP_MODEL.to_string()), applied),
+            ],
+            "the failing model on its route, the fallback attempt on the target's own"
+        );
+        assert_eq!(
+            observed.backup_requests.len(),
+            1,
+            "the target is asked once"
+        );
+        assert_eq!(
+            openai_request_effort(observed.backup_requests[0].as_ref()),
+            Some(ReasoningEffort::Low),
+            "the target's request carries the preferred level"
+        );
+        assert_eq!(observed.identity.model, BACKUP_MODEL);
+        assert_eq!(
+            observed.identity.provider_params,
+            Some(level_only),
+            "the session keeps its own level"
         );
     }
 
@@ -28892,6 +30758,287 @@ auth_profile = "openai_key"
         );
     }
 
+    /// Default build options change nothing of a build: a request that
+    /// carries them is built as one that carries none
+    /// ([`AgentBuildConfig::from_create_session_request`] applies a
+    /// request's options only when it has them). The session service gives
+    /// a request default options when it has an entry of its own to hand to
+    /// the build, the labels its create names. Every field of the build is
+    /// named here and judged by its own value: the type's `Debug` is written
+    /// by hand and leaves fields out, and a field added to the build is
+    /// bound below, so it is judged before this compiles without a warning.
+    #[test]
+    fn default_session_build_options_change_nothing_of_a_build() {
+        let plain = AgentBuildConfig::new("claude-sonnet-4-5");
+        let mut with_defaults = AgentBuildConfig::new("claude-sonnet-4-5");
+        with_defaults.apply_session_build_options(&SessionBuildOptions::default());
+
+        macro_rules! unset_in_both {
+            ($($field:ident),* $(,)?) => {$(
+                assert!(
+                    $field.is_none() && with_defaults.$field.is_none(),
+                    "`{}` is unset in both builds",
+                    stringify!($field)
+                );
+            )*};
+        }
+        macro_rules! empty_in_both {
+            ($($field:ident),* $(,)?) => {$(
+                assert!(
+                    $field.is_empty() && with_defaults.$field.is_empty(),
+                    "`{}` is empty in both builds",
+                    stringify!($field)
+                );
+            )*};
+        }
+        macro_rules! equal_in_both {
+            ($($field:ident),* $(,)?) => {$(
+                assert_eq!(
+                    &with_defaults.$field,
+                    $field,
+                    "`{}` is the same in both builds",
+                    stringify!($field)
+                );
+            )*};
+        }
+
+        let AgentBuildConfig {
+            model_fallback,
+            model,
+            provider,
+            self_hosted_server_id,
+            custom_models,
+            image_generation_provider,
+            auto_compact_threshold_override,
+            compaction_curator_override,
+            max_tokens,
+            system_prompt,
+            output_schema,
+            structured_output_retries,
+            hooks_override,
+            keep_alive,
+            comms_name,
+            peer_meta,
+            resume_session,
+            resume_session_intent,
+            budget_limits,
+            event_tx,
+            llm_client_override,
+            agent_llm_client_override,
+            agent_llm_client_decorator,
+            provider_params,
+            external_tools,
+            recoverable_tool_defs,
+            blob_store_override,
+            #[cfg(not(target_arch = "wasm32"))]
+            detached_job_store_override,
+            #[cfg(not(target_arch = "wasm32"))]
+            shell_job_delivery_projector_override,
+            image_generation_machine_override,
+            image_generation_executor_override,
+            web_search_executor_override,
+            override_builtins,
+            override_shell,
+            override_memory,
+            override_schedule,
+            override_workgraph,
+            override_mob,
+            override_comms,
+            override_image_generation,
+            override_web_search,
+            schedule_tools,
+            workgraph_tools,
+            workgraph_namespace_grant,
+            host_tools,
+            mob_tool_authority_context,
+            mob_tools,
+            preload_skills,
+            realm_id,
+            instance_id,
+            backend,
+            config_generation,
+            auth_binding,
+            mob_member_binding,
+            mob_incarnation,
+            silent_comms_intents,
+            max_inline_peer_notifications,
+            tool_dispatcher_override,
+            session_store_override,
+            hook_engine_override,
+            skill_engine_override,
+            app_context,
+            fork_source,
+            prompt_context_fork_source,
+            additional_instructions,
+            wait_for_mcp,
+            mcp_servers,
+            refused_mcp_servers,
+            shell_env,
+            shell_timeout_secs,
+            checkpointer,
+            call_timeout_override,
+            resume_override_mask,
+            runtime_build_mode,
+            initial_metadata_entries,
+            initial_tool_visibility_state,
+            initial_tool_filter,
+            tool_access_policy,
+            declared_tool_restriction,
+            tool_discovery,
+            tool_dispatch_admission,
+            grant_gated_tools,
+            grant_gated_tools_where_mounted,
+            application_tool_policy,
+            tool_consequence_policy_registry,
+            session_comms_runtime_override,
+            prepared_controller,
+            host_prompt_sections,
+            #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+            mcp_auth_resolver,
+        } = &plain;
+
+        unset_in_both!(
+            model_fallback,
+            provider,
+            self_hosted_server_id,
+            image_generation_provider,
+            auto_compact_threshold_override,
+            compaction_curator_override,
+            max_tokens,
+            output_schema,
+            structured_output_retries,
+            comms_name,
+            peer_meta,
+            resume_session,
+            budget_limits,
+            event_tx,
+            llm_client_override,
+            agent_llm_client_override,
+            agent_llm_client_decorator,
+            provider_params,
+            external_tools,
+            recoverable_tool_defs,
+            blob_store_override,
+            image_generation_machine_override,
+            image_generation_executor_override,
+            web_search_executor_override,
+            schedule_tools,
+            workgraph_tools,
+            workgraph_namespace_grant,
+            host_tools,
+            mob_tool_authority_context,
+            mob_tools,
+            preload_skills,
+            realm_id,
+            instance_id,
+            backend,
+            config_generation,
+            auth_binding,
+            mob_member_binding,
+            mob_incarnation,
+            max_inline_peer_notifications,
+            tool_dispatcher_override,
+            session_store_override,
+            hook_engine_override,
+            skill_engine_override,
+            app_context,
+            fork_source,
+            prompt_context_fork_source,
+            additional_instructions,
+            shell_env,
+            shell_timeout_secs,
+            checkpointer,
+            initial_tool_visibility_state,
+            initial_tool_filter,
+            tool_access_policy,
+            declared_tool_restriction,
+            tool_dispatch_admission,
+            grant_gated_tools,
+            grant_gated_tools_where_mounted,
+            tool_consequence_policy_registry,
+            session_comms_runtime_override,
+            prepared_controller,
+        );
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            unset_in_both!(
+                detached_job_store_override,
+                shell_job_delivery_projector_override,
+            );
+        }
+        #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
+        {
+            unset_in_both!(mcp_auth_resolver);
+        }
+        empty_in_both!(
+            custom_models,
+            silent_comms_intents,
+            mcp_servers,
+            refused_mcp_servers,
+            initial_metadata_entries,
+        );
+        equal_in_both!(
+            model,
+            system_prompt,
+            hooks_override,
+            keep_alive,
+            resume_session_intent,
+            override_builtins,
+            override_shell,
+            override_memory,
+            override_schedule,
+            override_workgraph,
+            override_mob,
+            override_comms,
+            override_image_generation,
+            override_web_search,
+            wait_for_mcp,
+            call_timeout_override,
+            resume_override_mask,
+            tool_discovery,
+            application_tool_policy,
+            host_prompt_sections,
+        );
+        assert!(
+            matches!(
+                runtime_build_mode,
+                meerkat_core::RuntimeBuildMode::StandaloneEphemeral
+            ) && matches!(
+                with_defaults.runtime_build_mode,
+                meerkat_core::RuntimeBuildMode::StandaloneEphemeral
+            ),
+            "`runtime_build_mode` is the standalone one in both builds"
+        );
+    }
+
+    /// A build's tool discovery choice survives the deferred-session round
+    /// trip through `SessionBuildOptions`. Every member of a mob takes this
+    /// hop: its build reaches the factory as the build options of a session
+    /// request. A mode and a pinned name come back as they went in, and a
+    /// build that states nothing comes back stating nothing.
+    #[test]
+    fn a_tool_discovery_choice_survives_the_session_build_options_round_trip() {
+        let mut stated =
+            meerkat_core::ToolDiscovery::with_mode(Some(meerkat_core::ToolDiscoveryMode::Deferred));
+        stated.inline.insert("orders_lookup");
+        for choice in [stated, meerkat_core::ToolDiscovery::default()] {
+            let mut build = AgentBuildConfig::new("claude-sonnet-4-5");
+            build.tool_discovery = choice.clone();
+            let options = build.to_session_build_options();
+            assert_eq!(
+                options.tool_discovery, choice,
+                "the build options carry the build's choice"
+            );
+
+            let mut rebuilt = AgentBuildConfig::new("claude-sonnet-4-5");
+            rebuilt.apply_session_build_options(&options);
+            assert_eq!(
+                rebuilt.tool_discovery, choice,
+                "a build made from the build options carries the choice they hold"
+            );
+        }
+    }
+
     #[test]
     fn resumed_self_hosted_binding_overrides_current_registry_server() {
         let temp = tempfile::tempdir().unwrap();
@@ -29127,6 +31274,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("dispatcher should build with blob store");
@@ -29191,6 +31339,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("dispatcher should build without blob store");
@@ -29252,6 +31401,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell-only builtin composition should succeed");
@@ -29319,6 +31469,7 @@ auth_profile = "openai_key"
                         true,
                         None,
                         meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                        &meerkat_core::ToolDiscovery::default(),
                     )
                     .await
                     .expect("the builtin composition should succeed");
@@ -29389,6 +31540,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell-only composition should succeed");
@@ -29467,6 +31619,7 @@ auth_profile = "openai_key"
                 false,
                 None,
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell-only composition should succeed");
@@ -29562,6 +31715,7 @@ auth_profile = "openai_key"
                 false,
                 Some(durable),
                 meerkat_tools::builtin::shell::ShellSecretSlots::default(),
+                &meerkat_core::ToolDiscovery::default(),
             )
             .await
             .expect("shell composition with a durable job runtime should succeed");
@@ -29663,6 +31817,7 @@ impl AgentFactory {
         brain_swap_realization_host_ready: bool,
         durable_shell_runtime: Option<meerkat_tools::builtin::shell::DurableShellJobRuntime>,
         shell_secret_slots: meerkat_tools::builtin::shell::ShellSecretSlots,
+        tool_discovery: &meerkat_core::ToolDiscovery,
     ) -> Result<Arc<dyn AgentToolDispatcher>, BuildAgentError> {
         let compose_image_generation =
             image_generation_visibility.resolve(false) && image_generation_machine.is_some();
@@ -29677,7 +31832,9 @@ impl AgentFactory {
             && !compose_web_search
         {
             // No builtins - return the external tools if provided, otherwise empty.
-            return Ok(external.unwrap_or_else(|| Arc::new(EmptyToolDispatcher)));
+            return Ok(
+                external.unwrap_or_else(|| EmptyToolDispatcher::for_tool_discovery(tool_discovery))
+            );
         }
 
         // Create a task store.
@@ -29753,6 +31910,27 @@ impl AgentFactory {
                 policy: ToolPolicyLayer::new().with_mode(ToolMode::AllowList),
                 ..Default::default()
             }
+        };
+        // The two read-only skill resource tools are off unless a policy
+        // enables them by name. Where this build composes the skill tool
+        // set (the builtin tools are on), a configuration that declares a
+        // skill resource (`[skills.resources]`) enables exactly those two;
+        // the skill discovery tools stay as the build had them. The rule
+        // reads the configuration alone: the tools are composed whether or
+        // not a declaration finds its skill source. A build without the
+        // builtin tools composes neither, and a configuration that declares
+        // nothing changes nothing here.
+        #[cfg(feature = "skills")]
+        let builtin_config = if effective_builtins && !config.skills.resources.is_empty() {
+            BuiltinToolConfig {
+                policy: builtin_config
+                    .policy
+                    .enable_tool(meerkat_tools::builtin::skills::SKILL_LIST_RESOURCES_TOOL_NAME)
+                    .enable_tool(meerkat_tools::builtin::skills::SKILL_READ_RESOURCE_TOOL_NAME),
+                ..builtin_config
+            }
+        } else {
+            builtin_config
         };
         let skill_engine = effective_builtins.then_some(skill_engine).flatten();
 
@@ -31047,6 +33225,101 @@ mod memory_vocabulary_tests {
             Some(vec!["memory_search"])
         );
         assert_eq!(super::tool_family_switch_names("no_such_family"), None);
+    }
+}
+
+#[cfg(all(test, feature = "skills", not(target_arch = "wasm32")))]
+#[allow(clippy::expect_used)]
+mod workgraph_workflow_text_tests {
+    use meerkat_core::skills::{SkillKey, SkillName, SkillSource};
+
+    /// What a rule of the WorkGraph workflow text begins with when it names
+    /// a tool of another family.
+    const CONDITION: &str = "If your tools include";
+
+    /// The words of `rule` that name a tool of `other_tools`. A word is a
+    /// run of letters, digits and `_`; one that a `*` follows names every
+    /// tool beginning with it. Inside backticks every word counts, so a
+    /// pair that holds several names is read name by name; outside them
+    /// only a word with an underscore, so that plain words stay out.
+    fn other_family_names<'a>(rule: &'a str, other_tools: &[&str]) -> Vec<&'a str> {
+        let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        let mut found = Vec::new();
+        for (index, part) in rule.split('`').enumerate() {
+            let in_backticks = index % 2 == 1;
+            let mut rest = part;
+            while let Some(start) = rest.find(is_word) {
+                let run = &rest[start..];
+                let len = run.find(|c| !is_word(c)).unwrap_or(run.len());
+                let word = &run[..len];
+                let named = if other_tools.contains(&word) {
+                    Some(word)
+                } else if run[len..].starts_with('*')
+                    && other_tools.iter().any(|tool| tool.starts_with(word))
+                {
+                    Some(&run[..=len])
+                } else {
+                    None
+                };
+                found.extend(named.filter(|_| in_backticks || word.contains('_')));
+                rest = &run[len..];
+            }
+        }
+        found
+    }
+
+    /// The WorkGraph workflow is given to a session that holds a WorkGraph
+    /// tool, whatever else it holds, so a tool of another family may be
+    /// named there only under a condition. The text is held against this
+    /// crate's own vocabulary table, every family in it but `workgraph`, so
+    /// a family added to the table is inside the row: a name of one of
+    /// them, or a pattern over them such as `task_*`, must stand in a rule
+    /// that begins with the condition.
+    #[tokio::test]
+    async fn the_workgraph_workflow_names_another_familys_tools_only_under_a_condition() {
+        let body = meerkat_skills::EmbeddedSkillSource::new()
+            .load(&SkillKey::builtin(
+                SkillName::parse("workgraph-workflow").expect("valid builtin skill name"),
+            ))
+            .await
+            .expect("workgraph-workflow should load from the builtin source")
+            .body;
+
+        let other_tools: Vec<&str> = super::builtin_tool_vocabulary()
+            .into_iter()
+            .filter_map(|(source, names)| match source {
+                meerkat_core::ToolVocabularySource::Family(family) if family != "workgraph" => {
+                    Some(names)
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+
+        let mut found = Vec::new();
+        let mut without_a_condition = Vec::new();
+        // One rule of the text: a list item, or what stands before the first.
+        for rule in body.split("\n- ") {
+            let named = other_family_names(rule, &other_tools);
+            if named.is_empty() {
+                continue;
+            }
+            let rule_text = rule.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !rule_text.starts_with(CONDITION) {
+                without_a_condition.push((named.clone(), rule_text));
+            }
+            found.extend(named);
+        }
+        assert!(
+            without_a_condition.is_empty(),
+            "workgraph-workflow names tools of another family in rules that state no \
+             condition: {without_a_condition:#?}"
+        );
+        assert_eq!(
+            found,
+            ["task_*", "meerkat_schedule_*", "memory_search"],
+            "the other families' tools workgraph-workflow names"
+        );
     }
 }
 

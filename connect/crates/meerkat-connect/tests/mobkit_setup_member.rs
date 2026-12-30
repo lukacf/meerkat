@@ -1,5 +1,16 @@
 //! Released MobKit console composition with synthetic auth/model and an optional paired host.
-//! No Connect runtime, approval owner, live account or provider is constructed.
+//! No live account or provider is required.
+
+#[path = "mobkit_setup_member/embedded.rs"]
+mod embedded;
+#[path = "mobkit_setup_member/paired.rs"]
+mod paired;
+#[path = "mobkit_setup_member/portable_team.rs"]
+mod portable_team;
+#[path = "mobkit_setup_member/read_plan.rs"]
+mod read_plan;
+#[path = "mobkit_setup_member/selection.rs"]
+mod selection;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1193,6 +1204,37 @@ async fn setup_builder(
     customizer: ConsoleSetupCustomizer,
     model: &str,
 ) -> UnifiedRuntimeBuilder {
+    roster_builder(mob_id, directory, model)
+        .await
+        .agent_customizer(Arc::new(customizer))
+}
+
+fn fixture_roster() -> Vec<DurableAgentSpec> {
+    [SETUP, OTHER]
+        .into_iter()
+        .map(|identity| {
+            serde_json::from_value::<DurableAgentSpec>(
+                json!({"identity":identity,"profile":"setup","addressability":"addressable",
+            "display_name":null,"context":null,"initial_message":BOOTSTRAP}),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+async fn roster_builder(
+    mob_id: meerkat_mob::MobId,
+    directory: &std::path::Path,
+    model: &str,
+) -> UnifiedRuntimeBuilder {
+    roster_with_policy(mob_id, directory, model, true).await
+}
+
+fn roster_definition(
+    mob_id: meerkat_mob::MobId,
+    model: &str,
+    read_only: bool,
+) -> meerkat_mob::MobDefinition {
     let mut definition = meerkat_mob::MobDefinition::from_toml(&format!(
         r#"
 [mob]
@@ -1209,23 +1251,24 @@ workgraph=false
 mob=false
 schedule=false
 image_generation=false
-read_only=true
+read_only={read_only}
 deny=["send_message","reply_to_peer","send_request","send_response"]
 "#
     ))
     .unwrap();
     // Isolated state directories do not separate concurrent participant names.
     definition.id = mob_id;
-    let roster = [SETUP, OTHER]
-        .into_iter()
-        .map(|identity| {
-            serde_json::from_value::<DurableAgentSpec>(
-                json!({"identity":identity,"profile":"setup","addressability":"addressable",
-            "display_name":null,"context":null,"initial_message":BOOTSTRAP}),
-            )
-            .unwrap()
-        })
-        .collect();
+    definition
+}
+
+async fn roster_with_policy(
+    mob_id: meerkat_mob::MobId,
+    directory: &std::path::Path,
+    model: &str,
+    read_only: bool,
+) -> UnifiedRuntimeBuilder {
+    let definition = roster_definition(mob_id, model, read_only);
+    let roster = fixture_roster();
     let access = AccessController::new(AccessControlConfig {
         enabled: true,
         admins: vec!["fixture-admin@example.test".into()],
@@ -1247,7 +1290,6 @@ deny=["send_message","reply_to_peer","send_request","send_response"]
         .await
         .unwrap()
         .roster_provider(Arc::new(MutableRosterProvider::new(roster)))
-        .agent_customizer(Arc::new(customizer))
         .access_controller(access)
         .module_config(MetaConfig {
             modules: vec![],

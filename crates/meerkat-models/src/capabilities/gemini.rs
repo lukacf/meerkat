@@ -2,23 +2,33 @@
 //!
 //! All values are cited against authoritative Google primary sources:
 //! `ai.google.dev/gemini-api/docs/models/*`, `ai.google.dev/gemini-api/docs/thinking`,
-//! and `ai.google.dev/gemini-api/docs/gemini-3`.
+//! `ai.google.dev/gemini-api/docs/gemini-3`, and `aistudio.google.com/docs`.
 
 use meerkat_core::Provider;
 use meerkat_core::model_profile::capabilities::{
     AnthropicDisabledThinking, EffortLevel, ModelCapabilities, ThinkingSupport,
 };
 use meerkat_core::model_profile::catalog::{ModelReleaseStage, ModelTier};
+use meerkat_core::provider_matrix::google::GoogleBackendKind;
 
 /// Thinking levels of models that refuse `minimal`: the API answers 400
 /// "Thinking level MINIMAL is not supported for this model" (live probe
 /// 2026-10-14 for gemini-4-argon, gemini-3.8-flash, gemini-3.7-flash and
 /// gemini-3.1-pro-preview; the thinking guide lists low/medium/high for them
-/// and for gemini-4-carbon). gemini-4-hydrogen has these three too (thinking
-/// guide, checked 2026-11-14, which lists no minimal for it) and a fourth,
-/// xhigh, that the Gemini thinking level cannot send: see its row.
+/// and for gemini-4-carbon).
 const GEMINI_LOW_TO_HIGH: &[EffortLevel] =
     &[EffortLevel::Low, EffortLevel::Medium, EffortLevel::High];
+
+/// Thinking levels of gemini-4-hydrogen: low, medium, high and xhigh, and no
+/// minimal (thinking guide and model page, checked 2026-12-10). The Gemini
+/// provider tag's thinking level has no `xhigh`: the level is asked for with
+/// the provider-neutral reasoning effort, see the model's row.
+const GEMINI_LOW_TO_XHIGH: &[EffortLevel] = &[
+    EffortLevel::Low,
+    EffortLevel::Medium,
+    EffortLevel::High,
+    EffortLevel::Xhigh,
+];
 
 /// Thinking levels of models that also accept `minimal` (thinking guide;
 /// live probe 2026-10-14 answered 200).
@@ -73,6 +83,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         tier: ModelTier::Recommended,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gemini-4",
+        google_backend_scope: None,
         context_window: Some(1_048_576),
         max_input_tokens: None,
         max_output_tokens: Some(65_536),
@@ -146,6 +157,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         tier: ModelTier::Recommended,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gemini-4",
+        google_backend_scope: None,
         context_window: Some(1_048_576),
         max_input_tokens: None,
         max_output_tokens: Some(65_536),
@@ -185,10 +197,12 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     },
     // Gemini 4 Hydrogen
     //
-    // Sources, checked 2026-11-14. They are the Gemini developer API pages,
-    // the route this crate's client uses by default; ai.google.dev answers
-    // each address below with a redirect to the same path under
-    // https://aistudio.google.com/docs/.
+    // Sources. The first six, checked 2026-11-14, are the Gemini developer
+    // API pages, the route this crate's client uses by default; ai.google.dev
+    // answers each of their addresses below with a redirect to the same path
+    // under https://aistudio.google.com/docs/. The last three, read
+    // 2026-12-10, are Google Cloud's pages: its page for the model, its
+    // thinking guide and its API reference for the request.
     //   - Model page:
     //     https://ai.google.dev/gemini-api/docs/models/gemini-4-hydrogen
     //     (stable; text, image, video, audio and PDF input, text output;
@@ -207,8 +221,9 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     //      (default) and xhigh)
     //   - Thinking:
     //     https://ai.google.dev/gemini-api/docs/thinking
-    //     (levels low/medium/high/xhigh, on at high by default; xhigh on
-    //      this model only; no minimal listed for it)
+    //     (levels low/medium/high/xhigh, on at high by default; no minimal
+    //      listed for it; checked again 2026-12-10, generateContent form:
+    //      `generationConfig.thinkingConfig.thinkingLevel: "xhigh"`)
     //   - Pricing:
     //     https://ai.google.dev/gemini-api/docs/pricing
     //     (free tier and paid tiers)
@@ -216,19 +231,63 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     //     https://ai.google.dev/gemini-api/docs/long-decode
     //     (for gemini-4-carbon, gemini-4-argon and gemini-4-hydrogen; set
     //      HTTP read timeouts to 15 to 20 minutes per stream)
+    //   - Google Cloud model page (the page states "Last updated 2026-12-09
+    //     UTC"):
+    //     https://docs.cloud.google.com/gemini/platform/models/gemini/4-hydrogen
+    //     ("Thinking levels: Hydrogen supports thinking levels LOW, MEDIUM,
+    //      HIGH (default), and XHIGH. Setting thinking_budget or
+    //      thinking_level="MINIMAL" returns an HTTP 400 validation error.";
+    //      it lists the GenerateContent API as supported. The page names the
+    //      platform by its current name, "Gemini platform": the words
+    //      "Vertex AI" are not in its text, and it names no API host.)
+    //   - Google Cloud thinking guide (the page states "Last updated
+    //     2026-12-09 UTC"):
+    //     https://docs.cloud.google.com/gemini/platform/models/capabilities/thinking
+    //     (its table "Supported thinking levels by model" has the row
+    //      "Gemini 4 Hydrogen | LOW, MEDIUM, HIGH, XHIGH | HIGH"; of XHIGH it
+    //      says "Supported on Gemini 4 Neon, Gemini 4 Neon for cyber, and
+    //      Gemini 4 Hydrogen."; its SDK setup sections begin "Set
+    //      environment variables to use the Google Gen AI SDK with Vertex
+    //      AI".)
+    //   - Google Cloud API reference for the request (the page states "Last
+    //     updated 2026-12-09 UTC"):
+    //     https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/inference
+    //     (the field `thinkingLevel`: "Supported values are MINIMAL (not
+    //      supported on Gemini 4 models), LOW, MEDIUM, and HIGH (support
+    //      varies by model)."; the page does not name XHIGH anywhere; its
+    //      examples name `aiplatform.googleapis.com`.)
+    //     The model page and the thinking guide are the source for the
+    //     Vertex AI backend, which is the Google Cloud route
+    //     (`<region>-aiplatform.googleapis.com`). The three Google Cloud
+    //     pages do not agree: those two name XHIGH for this model, and the
+    //     reference's description of the field still lists four values
+    //     without it. The row follows the two pages that speak of this
+    //     model. No live request has confirmed the level on Vertex AI. If
+    //     Google Cloud does not take it, the request is answered with an
+    //     HTTP 400, which ends the run as a provider error of the kind
+    //     `invalid_request` and is not retried.
     //
-    // The row is the Argon row under its own identity. Two things differ
-    // from Argon and Carbon and are not catalog fields: the model thinks at
-    // `high` when a request names no level (theirs is `medium`), and Google
-    // serves it on the free tier too. A request without a thinking level
-    // carries none, so Google's default applies.
+    // The row is the Argon row under its own identity, with a fourth
+    // thinking level. Two more things differ from Argon and Carbon and are
+    // not catalog fields: the model thinks at `high` when a request names no
+    // level (theirs is `medium`), and Google serves it on the free tier too.
+    // A request without a thinking level carries none, so Google's default
+    // applies.
     //
-    // effort_levels lists low, medium and high: the levels the Gemini
-    // thinking level can send. Google also documents `xhigh` for this model.
-    // This release does not send it: a provider-neutral reasoning effort of
-    // `xhigh` is refused as an unsupported level, and the Gemini provider
-    // tag has no such value. `minimal`, which the guide does not list for
-    // the model, is refused locally by the rule that reads the row's levels.
+    // effort_levels lists low, medium, high and xhigh, the levels Google
+    // documents for the model. The first three are values of the Gemini
+    // provider tag's thinking level. `xhigh` is not: a tag that names it
+    // does not parse, and the tag's parameter schema does not list it. It is
+    // asked for with the provider-neutral reasoning effort, which sends it
+    // as `thinkingLevel: "xhigh"` on the Gemini API (the developer pages
+    // above document it) and on Vertex AI (the Google Cloud model page and
+    // thinking guide above document it; see the note there on the API
+    // reference). On the Code Assist backend, for which Google publishes no
+    // thinking levels, `xhigh` stays refused as an unsupported level. On
+    // Copilot it is never sent: the account's entry for the model states the
+    // levels there, not this row, and the chat route has no value for it.
+    // `minimal`, which the guide does not list for the model, is refused
+    // locally by the rule that reads the row's levels.
     //
     // Thinking budgets are not documented for this model (thinking_level
     // only), as for Argon.
@@ -240,11 +299,13 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     // synchronous cap: long decode needs the Interactions API, which Meerkat
     // does not use.
     //
-    // TAKEN FROM the Google Cloud platform page only, another route than the
-    // developer API, and not stated on the pages above:
+    // TAKEN FROM the Google Cloud model page only, another route than the
+    // developer API, and not stated on the developer pages (checked
+    // 2026-11-14 at
     //   https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-hydrogen
-    //   (custom temperature, top_p and top_k values are ignored): the three
-    //   sampling flags are false, as on the Argon and Carbon rows.
+    //   which answered on 2026-12-10 with a redirect to the page's address
+    //   above; custom temperature, top_p and top_k values are ignored): the
+    //   three sampling flags are false, as on the Argon and Carbon rows.
     //
     // ASSUMED from the Argon row (image input and function calling are
     // documented; these are not called out separately): image_tool_results,
@@ -258,6 +319,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         tier: ModelTier::Recommended,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gemini-4",
+        google_backend_scope: None,
         context_window: Some(1_048_576),
         max_input_tokens: None,
         max_output_tokens: Some(65_536),
@@ -279,7 +341,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         thinking: ThinkingSupport::GeminiThinkingLevel,
         anthropic_disabled_thinking: AnthropicDisabledThinking::Refused,
         supports_reasoning: false,
-        effort_levels: GEMINI_LOW_TO_HIGH,
+        effort_levels: GEMINI_LOW_TO_XHIGH,
         openai_responses_params: None,
         supports_web_search: true,
         supports_mid_conversation_system_messages: false,
@@ -295,6 +357,72 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         stream_inactivity_timeout_secs: Some(900),
         supports_forced_tool_choice: true,
     },
+    // Gemini Helium. Opt in by its exact id on the native Gemini API.
+    // Free and paid tiers, GA on 2026-12-18. generateContent sources:
+    // https://aistudio.google.com/docs/changelog#12-18-2026
+    // https://aistudio.google.com/docs/models/gemini-helium
+    // https://aistudio.google.com/docs/whats-new-gemini-helium?generate-content=true
+    // https://aistudio.google.com/docs/thinking?generate-content=true
+    // https://aistudio.google.com/docs/long-decode?generate-content=true
+    // https://aistudio.google.com/docs/function-calling?generate-content=true
+    // https://aistudio.google.com/docs/structured-output?generate-content=true
+    // https://aistudio.google.com/docs/google-search?generate-content=true
+    //
+    // Input, thinking and output share the window. The synchronous cap
+    // excludes continuation. Google recommends at least 20 minutes. Leave
+    // thinking unset for Google's high default and omit sampling controls.
+    // As on Neon, ANY enables forced tool choice and the client represents
+    // image tool results with sibling inlineData after functionResponse.
+    ModelCapabilities {
+        id: "gemini-helium",
+        provider: Provider::Gemini,
+        display_name: "Gemini Helium",
+        tier: ModelTier::Recommended,
+        release_stage: ModelReleaseStage::Stable,
+        model_family: "gemini-4",
+        google_backend_scope: Some(&[GoogleBackendKind::GoogleGenAi]),
+        context_window: Some(1_048_576),
+        max_input_tokens: None,
+        max_output_tokens: Some(65_536),
+        context_window_beta: None,
+        max_output_tokens_beta: None,
+        vision: true,
+        image_tool_results: true,
+        inline_video: true,
+        realtime: false,
+        realtime_supports_provider_managed_turns: false,
+        realtime_supports_explicit_commit: false,
+        realtime_interrupt_supported: false,
+        realtime_transcript_supported: false,
+        transcription_companion_model: None,
+        image_generation: false,
+        supports_temperature: false,
+        supports_top_p: false,
+        supports_top_k: false,
+        thinking: ThinkingSupport::GeminiThinkingLevel,
+        anthropic_disabled_thinking: AnthropicDisabledThinking::Refused,
+        supports_reasoning: false,
+        effort_levels: &[
+            EffortLevel::Minimal,
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Xhigh,
+        ],
+        openai_responses_params: None,
+        supports_web_search: true,
+        supports_mid_conversation_system_messages: false,
+        supports_inference_geo: false,
+        supports_compaction: false,
+        supports_structured_output: true,
+        supports_legacy_penalties: false,
+        supports_thinking_budget_legacy: false,
+        beta_headers: &[],
+        call_timeout_secs: Some(1_200),
+        // Allow the same silence while thinking as the call timeout.
+        stream_inactivity_timeout_secs: Some(1_200),
+        supports_forced_tool_choice: true,
+    },
     // Gemini 4 Neon: stable, paid Gemini API tiers; the Gemini provider default.
     // First-party generateContent evidence checked 2026-11-20:
     // https://aistudio.google.com/docs/models/gemini-4-neon
@@ -306,9 +434,9 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
     // The unified window includes input, thinking and output. Standard
     // synchronous output is capped at 65,536; longer output needs the
     // separate long-decode continuation/background protocol.
-    // Google lists low/medium/high/xhigh, default high. The existing typed
-    // Gemini tag can send only low/medium/high for this model; neutral xhigh
-    // is refused locally. Do not advertise a level the adapter cannot send.
+    // Google lists low/medium/high/xhigh, default high. This row states
+    // low/medium/high, so neutral xhigh is refused locally for this model;
+    // the Gemini tag's thinking level has no xhigh for any model.
     // No sampling knobs or explicit caching; leave the provider default
     // thinking level unset on the wire. HTTP timeout guidance is >= 15 min.
     //
@@ -325,6 +453,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         tier: ModelTier::Recommended,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gemini-4",
+        google_backend_scope: None,
         context_window: Some(1_048_576),
         max_input_tokens: None,
         max_output_tokens: Some(65_536),
@@ -379,6 +508,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         tier: ModelTier::Recommended,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gemini-3",
+        google_backend_scope: None,
         context_window: Some(1_048_576),
         max_input_tokens: None,
         max_output_tokens: Some(65_536),
@@ -437,6 +567,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         tier: ModelTier::Supported,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gemini-3",
+        google_backend_scope: None,
         context_window: Some(1_048_576),
         max_input_tokens: None,
         max_output_tokens: Some(65_536),
@@ -501,6 +632,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         tier: ModelTier::Supported,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gemini-3",
+        google_backend_scope: None,
         context_window: Some(1_048_576),
         max_input_tokens: None,
         max_output_tokens: Some(65_536),
@@ -560,6 +692,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         tier: ModelTier::Supported,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gemini-3",
+        google_backend_scope: None,
         context_window: Some(1_048_576),
         max_input_tokens: None,
         max_output_tokens: Some(65_536),
@@ -624,6 +757,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         tier: ModelTier::Supported,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gemini-3",
+        google_backend_scope: None,
         context_window: Some(1_048_576),
         max_input_tokens: None,
         max_output_tokens: Some(65_536),
@@ -677,6 +811,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         tier: ModelTier::Supported,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gemini-3",
+        google_backend_scope: None,
         context_window: Some(1_048_576),
         max_input_tokens: None,
         max_output_tokens: Some(65_536),
@@ -741,6 +876,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         tier: ModelTier::Supported,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gemini-3",
+        google_backend_scope: None,
         context_window: Some(1_048_576),
         max_input_tokens: None,
         max_output_tokens: Some(65_536),
@@ -792,6 +928,7 @@ pub const CAPABILITIES: &[ModelCapabilities] = &[
         tier: ModelTier::Supported,
         release_stage: ModelReleaseStage::Stable,
         model_family: "gemini-3",
+        google_backend_scope: None,
         context_window: Some(1_048_576),
         max_input_tokens: None,
         max_output_tokens: Some(65_536),

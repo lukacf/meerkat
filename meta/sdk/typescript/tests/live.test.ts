@@ -346,6 +346,24 @@ describe("LiveChannelHandle", () => {
 });
 
 describe("live open advisories", () => {
+  it("preserves the displaced voice owner without accepting custody from it", () => {
+    for (const superseded of [
+      { owner: "console_voice", identity: "agent", channel_id: "old" },
+      { owner: "external_live", identity: "agent" },
+    ]) {
+      const wire = { ...(fixture.pending_channel_handle as object), superseded };
+      const pending = parsePendingLiveChannelHandle(wire);
+      assert.equal(pending.superseded?.identity, "agent");
+      assert.deepEqual(pendingLiveChannelHandleToWire(pending), wire);
+      const ordinary = { ...(fixture.channel_handle as object), superseded };
+      assert.deepEqual(liveChannelHandleToWire(parseLiveChannelHandle(ordinary)), ordinary);
+      for (const bad of [null, {}, { ...superseded, owner: "other" }, { ...superseded, pending_receipt: "no" }]) {
+        assert.throws(() => parsePendingLiveChannelHandle({ ...wire, superseded: bad }), /superseded/);
+        assert.throws(() => parseLiveChannelHandle({ ...ordinary, superseded: bad }), /superseded/);
+      }
+    }
+  });
+
   it("carries the open advisories on both handles and omits them when empty", () => {
     // What a live open went ahead without (a refused staged create-time
     // prompt); an advisory this SDK does not know is kept as the server sent it.

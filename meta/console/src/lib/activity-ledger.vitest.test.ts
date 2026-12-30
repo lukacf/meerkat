@@ -26,6 +26,193 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe("reading a large colony", () => {
+  it("counts the latest 50,000 unique events once, in arrival order, across rollover and reset", () => {
+    const ledger = ledgerAt();
+    const first = frame("user_input", NOW);
+    const second = frame("user_input", NOW);
+    const third = frame("user_input", NOW);
+    ledger.ingestMany([first, second, third]);
+    for (let i = 3; i < 50_000; i++) ledger.ingest(frame("user_input", NOW - 1));
+    expect(ledger.ingest(first)).toBe(false);
+    expect(ledger.ingest(frame("user_input", NOW))).toBe(true);
+    expect(ledger.ingest(second)).toBe(false);
+    expect(ledger.ingest(first)).toBe(true);
+    expect(ledger.ingest(third)).toBe(false);
+    expect(ledger.ingest(second)).toBe(true);
+    expect(ledger.totals(null).events).toBe(50_003);
+    ledger.reset();
+    expect(ledger.ingest(third)).toBe(true);
+    expect(ledger.ingest(third)).toBe(false);
+    expect(ledger.totals(null).events).toBe(1);
+  });
+
+  it("refreshes day charts across late events, aliases, hour changes and expiry without sharing mutable results", () => {
+    let now = NOW;
+    const ledger = createActivityLedger({ now: () => now, notifyMs: 0 });
+    const first = NOW - LEDGER_WINDOW_MS;
+    const previous = { bins: 24, binMs: 60 * MIN, endMs: NOW };
+    const hourly = (who = "worker", endMs = NOW) => ledger.series(who, "events", { ...previous, endMs });
+    const total = (who = "worker") => ledger.totals(who, { sinceMs: first, untilMs: NOW });
+    for (let i = 0; i < 120; i++) {
+      ledger.ingest(frame("user_input", first + i * MIN, {}, { identity: "worker" }));
+    }
+    const original = hourly();
+    const counts = total();
+    expect(original.slice(0, 3)).toEqual([60, 60, 0]);
+    expect(counts.events).toBe(120);
+    original[0] = 0;
+    counts.events = 0;
+    expect(hourly()[0]).toBe(60);
+    expect(total().events).toBe(120);
+
+    ledger.ingest(frame("user_input", first + 91 * MIN, {}, { identity: "worker" }));
+    ledger.ingest(frame("run_started", first + MIN, {}, { identity: "worker", runId: "late" }));
+    expect(hourly()[1]).toBe(61);
+    expect(ledger.series("worker", "turnsStarted", previous)[0]).toBe(1);
+    expect(total().events).toBe(121);
+    expect(hourly("worker", NOW + 1).slice(0, 2)).toEqual([60, 60]);
+    expect(hourly("worker", NOW + MIN * 60)[0]).toBe(61);
+
+    ledger.ingest(frame("user_input", first + MIN, {}, { identity: "lead" }));
+    ledger.setResolver(id => id === "worker" ? "lead" : id);
+    expect(hourly("lead")[0]).toBe(61);
+    expect(total("lead").events).toBe(122);
+    now += MIN;
+    const sweep = frame("user_input", now, {}, { identity: "other" });
+    for (let i = 0; i < 500; i++) ledger.ingest(sweep);
+    expect(hourly("lead")[0]).toBe(60);
+    expect(total("lead").events).toBe(121);
+    ledger.reset();
+    expect(total("lead").events).toBe(0);
+    expect(hourly("lead").every(value => value === 0)).toBe(true);
+  });
+
+  it("expires late arrivals and minute counts on their own boundaries between history sweeps", () => {
+    let now = NOW;
+    const ledger = createActivityLedger({ now: () => now, notifyMs: 0 });
+    const first = NOW - LEDGER_WINDOW_MS;
+    const sweep = () => {
+      const current = frame("user_input", now, {}, { identity: "other" });
+      for (let i = 0; i < 500; i++) ledger.ingest(current);
+    };
+    ledger.ingest(frame("run_started", NOW, {}, { runId: "current" }));
+    sweep();
+    ledger.ingest(frame("run_started", first, {}, { runId: "late" }));
+    ledger.ingest(frame("tool_execution_started", first + 1, { id: "check" }));
+    sweep();
+    expect(ledger.runSpans(null).map(row => row.runId)).toEqual(["late", "current"]);
+    now++;
+    sweep();
+    expect(ledger.runSpans(null).map(row => row.runId)).toEqual(["current"]);
+    expect(ledger.toolSpans(null)).toHaveLength(1);
+    now++;
+    sweep();
+    expect(ledger.toolSpans(null)).toHaveLength(0);
+    expect(ledger.totals(null).turnsStarted).toBe(2);
+    now = NOW + MIN;
+    sweep();
+    expect(ledger.totals(null).turnsStarted).toBe(1);
+  });
+
+  it("resolves each agent once for a span window and refreshes aliases without mutating previous reads", () => {
+    const ledger = ledgerAt();
+    for (let i = 0; i < 80; i++) {
+      const identity = i % 2 ? "owner" : "worker";
+      ledger.ingest(frame("run_started", NOW - i, {}, { identity, runId: "r" + i }));
+      ledger.ingest(frame("tool_execution_started", NOW - i, { id: "t" + i }, { identity }));
+    }
+    const resolve = vi.fn((name: string) => name === "worker" ? "owner" : name);
+    ledger.setResolver(resolve);
+    const runs = ledger.runSpans(null);
+    const tools = ledger.toolSpans(null);
+    expect(runs.map((r) => r.identity)).toEqual(Array(80).fill("owner"));
+    expect(tools.map((t) => t.identity)).toEqual(Array(80).fill("owner"));
+    expect(resolve.mock.calls.length).toBeLessThanOrEqual(4);
+    ledger.setResolver(null);
+    expect(ledger.runSpans(null).at(-1)?.identity).toBe("worker");
+    expect(ledger.toolSpans(null).at(-1)?.identity).toBe("worker");
+    expect(runs.at(-1)?.identity).toBe("owner");
+    expect(tools.at(-1)?.identity).toBe("owner");
+    runs[0]!.runId = "changed";
+    tools[0]!.startMs = 0;
+    expect(ledger.runSpans(null)[0]?.runId).toBe("r79");
+    expect(ledger.toolSpans(null)[0]?.startMs).toBe(NOW - 79);
+  });
+
+  it("keeps end-only, out-of-order and tied spans ordered across pruning and reset", () => {
+    let now = NOW;
+    const ledger = createActivityLedger({ now: () => now, notifyMs: 0 });
+    const run = (id: string, time: number, identity: string, event = "run_started") =>
+      ledger.ingest(frame(event, time, {}, { identity, runId: id }));
+    const ids = () => ledger.runSpans(null).map((r) => r.runId);
+    run("a", NOW - 12, "first");
+    run("b", NOW - 4, "second", "interaction_complete");
+    expect(ids()).toEqual(["a", "b"]);
+    run("c", NOW - 4, "first");
+    expect(ids()).toEqual(["a", "c", "b"]);
+    run("b", NOW - 15, "second");
+    expect(ids()).toEqual(["b", "a", "c"]);
+    run("d", NOW, "second");
+    expect(ids()).toEqual(["b", "a", "c", "d"]);
+    expect(ledger.liveState("second").openRun?.runId).toBe("d");
+    expect(ledger.liveState("first").openRun?.runId).toBe("c");
+    run("c", NOW - 20, "first");
+    expect(ledger.liveState("first").openRun?.runId).toBe("a");
+    expect(ids()).toEqual(["c", "b", "a", "d"]);
+    now += LEDGER_WINDOW_MS + 1;
+    ledger.ingestMany(Array.from({ length: 500 }, () => frame("user_input", now, {}, { identity: "second" })));
+    expect(ids()).toEqual([]);
+    expect(ledger.liveState("second").openRun).toBeNull();
+    run("e", now, "first");
+    expect(ids()).toEqual(["e"]);
+    ledger.reset();
+    expect(ids()).toEqual([]);
+  });
+
+  it("reuses counted messages while unrelated turns advance and retires them with the history window", () => {
+    let now = NOW;
+    const ledger = createActivityLedger({ now: () => now, notifyMs: 0 });
+    const resolve = vi.fn((name: string) => name);
+    ledger.setResolver(resolve);
+    ledger.ingest(frame("tool_call_requested", NOW - 10, { id: "c", name: "send_message", args: { to: "other" } }));
+    expect(ledger.traffic()).toEqual([{ from: "domain:billing", to: "other", count: 1, lastMs: NOW - 10 }]);
+    ledger.ingest(frame("run_started", NOW, {}, { runId: "another" }));
+    resolve.mockClear();
+    expect(ledger.totals(null).messagesSent).toBe(1);
+    expect(ledger.traffic()[0]?.to).toBe("other");
+    expect(resolve).not.toHaveBeenCalled();
+    ledger.setResolver((name) => name === "other" ? "operator" : name);
+    expect(ledger.traffic()[0]?.to).toBe("operator");
+    now += LEDGER_WINDOW_MS;
+    ledger.ingestMany(Array.from({ length: 500 }, () => frame("user_input", now)));
+    expect(ledger.traffic()).toEqual([]);
+  });
+
+  it("indexes aliases once per roster and refreshes the index as identities change", () => {
+    const ledger = ledgerAt();
+    const agents = Array.from({ length: 520 }, (_, i) => `domain:billing-${i}`);
+    ledger.ingestMany(agents.map((identity) => frame("run_started", NOW, {}, { identity, runId: identity })));
+    let resolutions = 0;
+    ledger.setResolver((key) => {
+      resolutions++;
+      return key;
+    });
+    for (const agent of agents) {
+      expect(ledger.hasOpenRun(agent)).toBe(true);
+      expect(ledger.totals(agent).turnsStarted).toBe(1);
+    }
+    expect(resolutions).toBeLessThan(agents.length * 5);
+
+    ledger.setResolver((key) => key === agents[0] || key === "new-alias" ? agents[1] : key);
+    expect(ledger.totals(agents[0]).turnsStarted).toBe(2);
+    ledger.ingest(frame("run_started", NOW, {}, { identity: "new-alias", runId: "later" }));
+    expect(ledger.totals(agents[1]).turnsStarted).toBe(3);
+    ledger.reset();
+    expect(ledger.hasOpenRun(agents[1])).toBe(false);
+  });
+});
+
 describe("per agent per minute", () => {
   it("counts turns started and finished, failures, tool calls and events in minute bins", () => {
     const ledger = ledgerAt();
@@ -46,6 +233,27 @@ describe("per agent per minute", () => {
     expect(ledger.totals("domain:billing")).toEqual({ turnsStarted: 2, turnsFinished: 1, failures: 1, toolCalls: 1, messagesSent: 0, events: 3 });
     expect(ledger.series("domain:billing", "turnsStarted", { bins: 3, binMs: 5 * MIN, endMs: NOW })).toEqual([0, 1, 1]);
     expect(ledger.totals(null).turnsStarted).toBe(2);
+  });
+
+  it("keeps the edges of a short series and inclusive totals when scanning a full day out of order", () => {
+    const ledger = ledgerAt();
+    for (let i = 0; i < 180; i++) {
+      const t = NOW - ((i * 13) % 180) * MIN;
+      ledger.ingest(frame("tool_call_requested", t, { id: `m${i}`, name: "send_message", args: { to: "team/support" } }));
+    }
+    const short = { bins: 2, endMs: NOW };
+    for (const who of [null, "domain:billing"]) {
+      for (const metric of ["toolCalls", "messagesSent"] as const) {
+        expect(ledger.series(who, metric, short)).toEqual([1, 1]);
+        expect(ledger.series(who, metric, { ...short, endMs: NOW + 1 })).toEqual([1, 1]);
+        expect(ledger.series(who, metric, { ...short, endMs: NOW + MIN + 1 })).toEqual([1, 0]);
+        expect(ledger.series(who, metric, { ...short, binMs: 1.5 * MIN })).toEqual([2, 1]);
+        expect(ledger.totals(who, { sinceMs: NOW - 2 * MIN + 1, untilMs: NOW })[metric]).toBe(3);
+        expect(ledger.totals(who, { sinceMs: NOW + MIN, untilMs: NOW })[metric]).toBe(0);
+        expect(ledger.totals(who, { untilMs: NOW - 2 * MIN })[metric]).toBe(178);
+        expect(ledger.totals(who)[metric]).toBe(180);
+      }
+    }
   });
 
   it("counts one event once: a second delivery and a saved history copy", () => {
@@ -72,6 +280,66 @@ describe("per agent per minute", () => {
 });
 
 describe("run spans", () => {
+  it("rolls a busy agent forward at the run and tool limits without losing its live edge", () => {
+    const ledger = ledgerAt();
+    const identity = "domain:billing";
+    const start = NOW - 10 * MIN;
+    for (let i = 0; i < 540; i++) {
+      const t = start + i * 1_000;
+      const runId = "r" + i;
+      ledger.ingest(frame("run_started", t, {}, { runId, interactionId: "i" + i }));
+      for (let j = 0; j < 2; j++) {
+        const tool = { id: "t" + (2 * i + j), name: "check" };
+        ledger.ingest(frame("tool_call_requested", t + 10 + j * 100, tool));
+        ledger.ingest(frame("tool_execution_started", t + 20 + j * 100, tool));
+        ledger.ingest(frame("tool_execution_completed", t + 90 + j * 100, tool));
+      }
+      ledger.ingest(frame("interaction_complete", t + 900, {}, { interactionId: "i" + i }));
+    }
+    const runs = ledger.runSpans(identity);
+    const tools = ledger.toolSpans(identity);
+    expect(runs).toHaveLength(500);
+    expect(tools).toHaveLength(1_000);
+    expect([runs[0]?.runId, runs.at(-1)?.runId]).toEqual(["r40", "r539"]);
+    expect(runs.at(-1)).toMatchObject({ outcome: "ok", toolCalls: 2 });
+    expect(tools[0]?.key).toBe("tool:domain:billing:t80");
+    expect(tools.at(-1)?.key).toBe("tool:domain:billing:t1079");
+    expect(ledger.totals(identity)).toMatchObject({ turnsStarted: 540, turnsFinished: 540, toolCalls: 1_080 });
+    ledger.ingest(frame("run_started", NOW - 40, {}, { runId: "live" }));
+    ledger.ingest(frame("tool_execution_started", NOW - 30, { id: "live", name: "check" }));
+    ledger.ingest(frame("interaction_complete", NOW - 100 * MIN, {}, { runId: "old" }));
+    ledger.ingest(frame("tool_execution_completed", NOW - 100 * MIN, { id: "old", name: "check" }));
+    expect(ledger.liveState(identity)).toMatchObject({ openRun: { runId: "live" }, openTool: { key: "tool:domain:billing:live" } });
+    expect(ledger.runSpans(identity)[0]?.runId).toBe("r41");
+    expect(ledger.toolSpans(identity)[0]?.key).toBe("tool:domain:billing:t81");
+  });
+
+  it("evicts the oldest open run only when no closed span can leave", () => {
+    const ledger = ledgerAt();
+    ledger.ingestMany(Array.from({ length: 510 }, (_, i) =>
+      frame("run_started", NOW - 10_000 + i, {}, { runId: String(i) })));
+    expect(ledger.runSpans(null)[0]?.runId).toBe("10");
+    ledger.ingest(frame("interaction_complete", NOW - 500, {}, { runId: "509" }));
+    ledger.ingest(frame("run_started", NOW - 100, {}, { runId: "current" }));
+    expect(ledger.runSpans(null)[0]?.runId).toBe("10");
+    expect(ledger.runSpans(null).some(run => run.runId === "509")).toBe(false);
+    expect(ledger.liveState("domain:billing").openRun?.runId).toBe("current");
+  });
+
+  it("ends stale tools on a lifecycle change even if history arrives out of order", () => {
+    for (const late of [false, true]) {
+      const ledger = ledgerAt();
+      const tool = frame("tool_execution_started", NOW - 4 * MIN, { id: "before", name: "check" });
+      const reset = frame("identity_reset", NOW - 3 * MIN);
+      const live = frame("tool_execution_started", NOW - 2 * MIN, { id: "after", name: "check" });
+      ledger.ingestMany(late ? [live, reset, tool] : [tool, reset, live]);
+      expect(ledger.toolSpans(null)[0]).toMatchObject({ endMs: NOW - 3 * MIN, outcome: "cancelled" });
+      expect(ledger.liveState("domain:billing").openTool?.key).toBe("tool:domain:billing:after");
+      ledger.ingest(frame("identity_respawned", NOW - MIN));
+      expect(ledger.liveState("domain:billing").openTool).toBeNull();
+    }
+  });
+
   it("pairs a run's start and end by run id, or by interaction when the end names only that", () => {
     const ledger = ledgerAt();
     ledger.ingest(frame("run_started", NOW - 5 * MIN, {}, { runId: "r1", interactionId: "i1" }));
@@ -124,6 +392,24 @@ describe("run spans", () => {
     // One that started after it stays open.
     later.ingest(frame("run_started", NOW - 10 * MIN, {}, { runId: "run-new" }));
     expect(later.liveState("domain:billing").openRun?.runId).toBe("run-new");
+  });
+
+  it("keeps a late history page from opening or ending the newest model call", () => {
+    const ledger = ledgerAt();
+    const live = () => ledger.liveState("domain:billing").callingModel;
+    const run = { runId: "run", interactionId: "interaction" };
+    ledger.ingest(frame("run_started", NOW - 6 * MIN, {}, run));
+    ledger.ingest(frame("turn_completed", NOW - 4 * MIN, {}, run));
+    ledger.ingest(frame("turn_started", NOW - 5 * MIN, {}, run));
+    expect(live()).toBe(false);
+    ledger.ingest(frame("turn_started", NOW - 2 * MIN, {}, run));
+    ledger.ingest(frame("turn_started", NOW - 5 * MIN, {}, run));
+    ledger.ingest(frame("turn_completed", NOW - 3 * MIN, {}, run));
+    expect(live()).toBe(true);
+    ledger.ingest(frame("interaction_complete", NOW - MIN, {}, { interactionId: "interaction" }));
+    expect(live()).toBe(false);
+    ledger.ingest(frame("turn_started", NOW - 2 * MIN, {}, run));
+    expect(live()).toBe(false);
   });
 
   it("keeps tool executions with their duration, and model calls while open", () => {

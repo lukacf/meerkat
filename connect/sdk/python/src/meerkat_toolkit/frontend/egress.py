@@ -133,6 +133,7 @@ class EgressStatus:
     cancel_requested: bool = False
     uncertain_attempts: tuple[EgressUncertainty, ...] = ()
     delivery_policy: EgressDeliveryPolicy | None = None
+    provider_message_ids: tuple[str | None, ...] = ()
 
     @property
     def delivery_state(self) -> str:
@@ -147,6 +148,8 @@ class EgressStatus:
             return "queued"
         if self.part_states and all(state == "sent" for state in self.part_states):
             return "provider_accepted"
+        if "refused" in self.part_states:
+            return "refused"
         if "cancelled" in self.part_states:
             return "cancelled"
         return "failed"
@@ -231,7 +234,7 @@ class EgressAuthorizationDecision(Enum):
 
 @dataclass(frozen=True)
 class EgressAuthorizationRefusal:
-    """Terminal host refusal for this exact candidate, without provider entry."""
+    """Terminal host refusal for this exact candidate, before any possible outward publication."""
 
     reason: str
 
@@ -1284,6 +1287,11 @@ class ProactiveEgress:
             return self.sender_authority.has_sender(sender_id)
         return sender_id in self.senders
 
+    @property
+    def authorization_enforced(self) -> bool:
+        """Whether this owner requires a current host decision for each attempt."""
+        return self._authorization_mode == "enforced"
+
     async def _dispatch_sender(
         self,
         *,
@@ -1677,7 +1685,8 @@ class ProactiveEgress:
     @staticmethod
     def _status(connection: sqlite3.Connection, output_id: str) -> EgressStatus:
         rows = connection.execute(
-            "SELECT p.state, o.cancel_requested, p.part_index, p.unknown_history, o.delivery_policy FROM egress_parts p "
+            "SELECT p.state, o.cancel_requested, p.part_index, p.unknown_history, o.delivery_policy, "
+            "p.provider_msg_id FROM egress_parts p "
             "JOIN egress_outputs o ON o.output_id = p.output_id "
             "WHERE p.output_id = ? ORDER BY p.part_index", (output_id,),
         ).fetchall()
@@ -1688,7 +1697,42 @@ class ProactiveEgress:
             output_id, tuple(str(row[0]) for row in rows), bool(rows[0][1]),
             tuple(EgressUncertainty(part_index=int(row[2]), **item)
                   for row in rows for item in _uncertainties(row[3])), policy,
+            tuple(row[5] for row in rows),
         )
+
+    def reconcile_acceptance(
+        self, *, output_id: str, issuer_id: str, part_index: int, attempt: int,
+        provider_message_id: str,
+    ) -> EgressStatus:
+        """Record a late positive receipt verified by the host for this exact attempt.
+
+        Only a settled unknown may be refined. Retain the original uncertainty
+        for audit and never issue another provider call. No inference from time,
+        channel history absence or receiver activity is sufficient evidence.
+        """
+        if (type(part_index) is not int or part_index < 0 or type(attempt) is not int
+                or not 1 <= attempt <= 4 or not isinstance(provider_message_id, str)
+                or not provider_message_id.strip() or len(provider_message_id) > 1024):
+            raise ValueError("invalid provider receipt")
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT state, provider_msg_id FROM egress_parts JOIN egress_outputs USING(output_id) "
+                "WHERE output_id=? AND issuer_id=? AND part_index=? AND attempts=? AND attempt_open=0",
+                (output_id, issuer_id, part_index, attempt),
+            ).fetchone()
+            if row is None or not (
+                (row[0] == "unknown" and row[1] in {None, provider_message_id})
+                or (row[0] == "sent" and row[1] == provider_message_id)
+            ):
+                raise ValueError("receipt does not match a settled attempt")
+            if row[0] == "unknown":
+                connection.execute(
+                    "UPDATE egress_parts SET state='sent', last_outcome='provider_accepted', "
+                    "unknown_attempts=0, provider_msg_id=?, error=NULL WHERE output_id=? AND part_index=?",
+                    (provider_message_id, output_id, part_index),
+                )
+            return self._status(connection, output_id)
 
     def cancel_output(self, *, output_id: str, issuer_id: str) -> EgressStatus:
         """Durably stop future reservations for one host-authorized output.
@@ -2266,6 +2310,7 @@ class ProactiveEgress:
                     break
                 consumed_attempts += 1
                 retry_without_formatting = False
+                refusal = None
                 unknown_reason = "provider_unknown"
                 try:
                     async with asyncio.timeout(self._dispatch_timeout()):
@@ -2278,6 +2323,12 @@ class ProactiveEgress:
                             **({"selection": selection} if selection is not None else {}),
                             **({"output_id": output_id} if extension is not None and extension.pass_output_id else {}),
                         )
+                    # An enforced sender may recheck authority after private
+                    # staging. Only an explicit refusal before publication can
+                    # settle the reservation without a delivery attempt.
+                    if self.authorization_enforced and type(result) is EgressAuthorizationRefusal:
+                        refusal = EgressAuthorizationRefusal(result.reason)
+                        result = {"outcome": "known_not_sent", "error": refusal.reason}
                     outcome = _value(result, "outcome")
                     provider_msg_id = _value(result, "provider_message_id")
                     error = _value(result, "error")
@@ -2327,6 +2378,16 @@ class ProactiveEgress:
                     unknown_reason = "sender_exception"
                     outcome, provider_msg_id = "unknown", None
                     error = f"sender raised {type(exc).__name__}; outcome unknowable"
+                if refusal is not None and outcome == "known_not_sent":
+                    if self._update_part(
+                        output_id, part_index, state="refused", attempts=consumed_attempts,
+                        unknown_attempts=0, provider_msg_id=None, last_outcome="known_not_sent",
+                        error=error,
+                    ):
+                        self.health_sink({"kind": "egress_authorization_refused",
+                                          "output_id": output_id, "part_index": part_index, "code": error})
+                        self._report_unknown(output_id, part_index)
+                    break
                 if outcome in {"sent", "acked"}:
                     self._update_part(
                         output_id,

@@ -17,7 +17,7 @@ import pytest
 
 from launchkit import deployment, deployment_worker, remote_product_destination_owner
 from launchkit import destination_application_inputs as supplier
-from launchkit import connect_application_startup as startup
+from launchkit import meta_host_startup as startup
 from launchkit import forge_application_host as application_host
 from launchkit import deployment_application_preparation as preparation
 from launchkit.connect_installer_caller import CustodyError
@@ -49,9 +49,9 @@ def model_source(tmp_path, monkeypatch, name="original"):
     credentials.write_bytes(b"SYNTHETIC_CREDENTIAL_NOT_TO_BE_READ")
     credentials.chmod(0o600)
     previous = startup._read
-    def no_credentials(path, limit):
+    def no_credentials(path, limit, **options):
         assert Path(path) != credentials, "Selected root custody cannot read credential contents."
-        return previous(path, limit)
+        return previous(path, limit, **options)
     monkeypatch.setattr(startup, "_read", no_credentials)
     # These three feature guards exercise Linux selection. The actual global
     # platform and admitted Mac package/runtime fixture stay unchanged.

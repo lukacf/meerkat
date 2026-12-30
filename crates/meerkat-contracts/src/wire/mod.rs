@@ -69,10 +69,11 @@ pub use compaction_request::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use config::ConfigWriteResult;
 pub use config::{
-    ConfigPatchParams, ConfigSetParams, WireConfigWriteRefusal, WireLiveChannelCloseFailure,
-    WireLiveChannelRefreshFailure, WireLiveCloseFailure, WireLiveConfigPropagationReport,
-    WireLiveHotSwapSkip, WireLiveHotSwapSkipReason, WireLiveRefreshFailure, WireLiveSwapFailure,
-    check_config_member_names, check_config_patch, read_config_patch_body, require_config_object,
+    ConfigPatchParams, ConfigSetParams, WireConfigDeclarationRefusal, WireConfigWriteRefusal,
+    WireLiveChannelCloseFailure, WireLiveChannelRefreshFailure, WireLiveCloseFailure,
+    WireLiveConfigPropagationReport, WireLiveHotSwapSkip, WireLiveHotSwapSkipReason,
+    WireLiveRefreshFailure, WireLiveSwapFailure, check_config_member_names, check_config_patch,
+    read_config_patch_body, require_config_object,
 };
 pub use connection::{
     AuthLogoutParams, AuthStatusParams, BindingIdParams, ConnectorLoginCancelParams,
@@ -261,10 +262,10 @@ pub use mob::{
     WireMemberRunState, WireMemberToolAccessConstraint, WireMemberToolAccessDeclaration,
     WireMemberToolCommitOutcome, WireMemberToolDeclaration, WireMobBackendKind,
     WireMobDestroyIncompleteData, WireMobDestroyMemberRefusal, WireMobDestroyReport, WireMobError,
-    WireMobLifecycleAction, WireMobLifecycleFailure, WireMobLifecycleStatus, WireMobMemberStatus,
-    WireMobProfile, WireMobQuarantineClass, WireMobReconcileStage, WireMobRespawnOutcome,
-    WireMobRestoreRetryOutcome, WireMobResumeOverrideField, WireMobRun, WireMobRunAccounting,
-    WireMobRunMemberAccounting, WireMobRunResultEnvelope, WireMobRunStatus,
+    WireMobKickoffNotices, WireMobLifecycleAction, WireMobLifecycleFailure, WireMobLifecycleStatus,
+    WireMobMemberStatus, WireMobProfile, WireMobQuarantineClass, WireMobReconcileStage,
+    WireMobRespawnOutcome, WireMobRestoreRetryOutcome, WireMobResumeOverrideField, WireMobRun,
+    WireMobRunAccounting, WireMobRunMemberAccounting, WireMobRunResultEnvelope, WireMobRunStatus,
     WireMobRunUsageAttribution, WireMobRuntimeMode, WireMobStanding, WireMobStandingComposed,
     WireMobStandingCounts, WireMobStandingReason, WireMobToolConfig, WireMobUnknownCause,
     WireMobWireAction, WirePeerConnectivity, WirePeerConnectivitySnapshot,
@@ -306,9 +307,11 @@ pub use rest::{
     RestMobForkHelperRequest, RestMobHelperRequest, RestMobWaitRequest,
     RestMobWireMembersBatchRequest, RestPatchConfigRequest, RestPeerResponseTerminalRequest,
     RestResolveIdentityConvergenceBlockRequest, RestSessionDetailsResponse, RestSetConfigRequest,
+    RestWorkRegisterError, RestWorkRegisterErrorDetails,
 };
 pub use result::{
-    WireCallbackPending, WireCallbackPendingStatus, WirePendingToolCall, WireRunResult,
+    WireCallbackPending, WireCallbackPendingStatus, WirePendingToolCall, WireRunAnswer,
+    WireRunResult, WireSkillResolutionFailure,
 };
 pub use runtime::{
     PeerResponseTerminalStatusWire,
@@ -400,5 +403,6 @@ pub use usage::{WireTurnUsage, WireUsage};
 pub use workgraph::{
     WireWorkOrderRefusal, WireWorkRegisterRefusal, WorkEventsResult, WorkItemsResult,
     WorkOrderErrorData, WorkOrderIdParams, WorkOrderRefusalNotOnWire, WorkOrdersResult,
-    WorkRegisterErrorData, WorkRegisterReadParams, WorkRegisterRefusalNotOnWire,
+    WorkRegisterCitation, WorkRegisterCiteParams, WorkRegisterErrorData, WorkRegisterInputParams,
+    WorkRegisterReadParams, WorkRegisterRefusalNotOnWire,
 };

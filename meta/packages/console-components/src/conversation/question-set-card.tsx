@@ -1,11 +1,14 @@
 import * as React from "react";
+import { usePendingPages, useReceiptFocus } from "./pending-pages";
 import {
   FREE_TEXT_MAX_BYTES,
   QUESTION_SET_REFUSAL_WORDS,
   questionSetAnswersOffered,
   questionSetAnswersSendable,
   questionSetEntries,
+  questionSetRefusedAnswer,
   questionSetShownWhole,
+  sameQuestionAnswer,
   utf8ByteLength,
 } from "../../../console-core/src/pending-questions";
 import type {
@@ -17,6 +20,7 @@ import type {
   QuestionSetDecisionState,
   QuestionSetNoticeKind,
   QuestionSetSnapshot,
+  QuestionSetEntry,
 } from "../../../console-core/src/pending-questions";
 import {
   AgentAvatar,
@@ -161,25 +165,41 @@ const ACTED_FOCUS_MS = 5_000;
 /** One question: its prompt as the group's legend, one native radio per
  * choice (arrow keys and Tab work as in any radio group), the recommended
  * choice marked and never preselected, and, where the agent allowed it, a
- * last choice that reveals a text field. Every word is a React text node. */
-function QuestionGroup({ setId, question, answer, disabled, onChange }: {
+ * last choice that reveals a text field. `refused` is what the gateway said
+ * of this question's answer in the reply it did not take, while the answer
+ * is still the one that was sent: it is shown under the prompt and
+ * describes the group. Every word is a React text node. */
+function QuestionGroup({ setId, question, answer, disabled, refused, onChange }: {
   setId: string;
   question: Question;
   answer: QuestionAnswer | undefined;
   disabled: boolean;
+  refused?: string;
   onChange(answer: QuestionAnswer | undefined): void;
 }) {
   const name = React.useId();
   const counterId = React.useId();
+  const refusedId = React.useId();
   const group = React.useRef<HTMLFieldSetElement>(null);
   const freeText = answer?.kind === "free_text" ? answer.text : null;
   const bytes = freeText === null ? 0 : utf8ByteLength(freeText.trim());
   const tooLong = bytes > FREE_TEXT_MAX_BYTES;
   const counted = bytes >= FREE_TEXT_COUNTER_FROM;
   const more = question.omittedChoices ?? 0;
+  const described = [refused ? refusedId : "", counted ? counterId : ""].filter(Boolean).join(" ");
   return (
-    <fieldset ref={group} className="cc-question" disabled={disabled} data-testid={`question:${setId}:${question.id}`}>
+    <fieldset
+      ref={group}
+      className="cc-question"
+      disabled={disabled}
+      aria-describedby={refused ? refusedId : undefined}
+      data-refused={refused ? "true" : undefined}
+      data-testid={`question:${setId}:${question.id}`}
+    >
       <legend className="cc-question__prompt">{question.prompt}</legend>
+      {refused ? (
+        <p id={refusedId} className="cc-question__refused" data-testid={`question-refused:${setId}:${question.id}`}>{refused}</p>
+      ) : null}
       <div className="cc-question__choices">
         {question.choices.map((choice) => (
           <label key={choice.id} className="cc-question__choice">
@@ -219,8 +239,8 @@ function QuestionGroup({ setId, question, answer, disabled, onChange }: {
             value={freeText}
             disabled={disabled}
             aria-label={`Your answer to: ${question.prompt}`}
-            aria-describedby={counted ? counterId : undefined}
-            aria-invalid={tooLong || undefined}
+            aria-describedby={described || undefined}
+            aria-invalid={tooLong || Boolean(refused) || undefined}
             onChange={(event) => onChange({ kind: "free_text", text: event.target.value })}
           />
           {counted ? (
@@ -278,6 +298,12 @@ function AnswerSummary({ set, answers, testId }: { set: QuestionSet; answers: Qu
   );
 }
 
+/** The answer a table of answers has for the question itself, never one it
+ * inherits: a snapshot a host built may be a plain object. */
+function ownAnswer(answers: QuestionSetAnswers, questionId: string): QuestionAnswer | undefined {
+  return Object.prototype.hasOwnProperty.call(answers, questionId) ? answers[questionId] : undefined;
+}
+
 /** The set's deadline, which is the gateway's. Before it on this clock, a
  * countdown; past it, only the time: this clock ends no set, and a set
  * stays answerable while the gateway lists it. */
@@ -291,6 +317,27 @@ function AnswerByChip({ deadlineAtMs, now, testId }: { deadlineAtMs: number; now
   );
 }
 
+// A draft belongs only to its card in this mounted list. Never persist
+// the reply or carry it to a reused ID, changed prompt or different pane.
+const Drafts = React.createContext<Map<string, QuestionSetAnswers> | null>(null);
+const draftKey = (set: QuestionSet, slot?: number) =>
+  JSON.stringify([set.pendingId, set.origin.identity, set.subjectDigest, slot]);
+
+/** Own these in the pane so inspecting Audit and returning to Pending
+ * does not throw away a half-written answer. A chat owns a separate map. */
+export function useQuestionSetDrafts(snapshot?: QuestionSetSnapshot) {
+  const scopeKey = snapshot?.scopeKey;
+  const drafts = React.useMemo(() => ({
+    scopeKey, values: new Map<string, QuestionSetAnswers>(),
+  }), [scopeKey]);
+  React.useLayoutEffect(() => {
+    if (!snapshot || !drafts.values.size) return;
+    const open = new Set(snapshot.sets.map(set => draftKey(set, snapshot.slots[set.pendingId])));
+    for (const key of drafts.values.keys()) if (!open.has(key)) drafts.values.delete(key);
+  }, [drafts, snapshot?.sets, snapshot?.slots]);
+  return drafts;
+}
+
 /** One set of questions an agent asked a person, in the approval card's
  * family. The same set and decision owner can feed an inbox and several
  * panes; each card keeps its own draft until it is sent. */
@@ -298,7 +345,14 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
   const directory = useAgentDirectory();
   const navigation = useConsoleNavigation();
   const now = useApprovalClock([set.deadlineAtMs]);
-  const [draft, setDraft] = React.useState<QuestionSetAnswers>({});
+  const drafts = React.useContext(Drafts);
+  const key = draftKey(set, slot);
+  const [draft, setDraft] = React.useState<QuestionSetAnswers>(() => drafts?.get(key) ?? {});
+  React.useLayoutEffect(() => {
+    if (!drafts) return;
+    if (closed || !Object.keys(draft).length) drafts.delete(key);
+    else drafts.set(key, draft);
+  }, [drafts, key, draft, closed]);
   const identity = set.origin.identity;
   const agentName = agentDisplayName(identity, directory) || "an agent";
   const refusal = decision?.phase === "refused" ? decision.refusal : undefined;
@@ -328,12 +382,21 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
   const open = !closed && state !== "answered" && state !== "dismissed";
   // A person changes the draft while the set waits, after an uncertain send,
   // and after a refusal the set outlives (they may correct and send again),
-  // unless the cards are read-only or the set is not shown whole.
-  const editable = open && !readOnly && !partial && (state === "pending" || state === "failed" || state === "refused");
+  // unless the cards are read-only or the set is not shown whole. And only
+  // on a list that was read: nothing is sent on a list that is out of date,
+  // so a card that says "Not confirmed" on such a list (the read after the
+  // lost answer failed too) offers no button that would do nothing.
+  const editable = open && !readOnly && !partial && resourceStatus === "ready" && (state === "pending" || state === "failed" || state === "refused");
   // What the set offers now: a set that changed may have dropped a question
   // or a choice the draft still holds.
   const answers = questionSetAnswersOffered(set, draft);
   const sendable = editable && questionSetAnswersSendable(set, answers);
+  // The question whose answer the gateway named in the reply it refused,
+  // marked while this card's answer to it is still the one that was sent:
+  // a person who changes the answer has corrected it, and the mark goes.
+  const named = state === "refused" ? questionSetRefusedAnswer(set, refusal) : null;
+  const marked = named && decision?.answers
+    && sameQuestionAnswer(ownAnswer(answers, named.questionId), ownAnswer(decision.answers, named.questionId)) ? named : null;
   const title = set.title || `Questions from ${agentName}`;
   const waiting = open && set.createdAtMs !== undefined ? formatDuration(Math.max(0, now - set.createdAtMs)) : "";
   const openChat = navigation?.openAgent && agentOpenable(identity, directory) ? () => navigation.openAgent?.(identity, "chat") : null;
@@ -355,6 +418,20 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
   // left. (The
   // cleanup of a layout effect runs before the card's nodes are removed.)
   const cardRef = React.useRef<HTMLElement | null>(null);
+  // When the gateway refuses the reply this card sent and names one
+  // question's answer, the focus goes to that answer: the written reply,
+  // or the choice that was picked. Only on the card the reply was sent
+  // from, and once.
+  const sentHere = React.useRef(false);
+  const markedQuestion = marked?.questionId;
+  React.useEffect(() => {
+    if (state === "submitting") return;
+    const sent = sentHere.current;
+    sentHere.current = false;
+    if (state !== "refused" || !sent || markedQuestion === undefined) return;
+    const group = cardRef.current?.querySelector<HTMLElement>("[data-refused='true']");
+    (group?.querySelector<HTMLElement>("textarea") ?? group?.querySelector<HTMLElement>("input:checked") ?? group?.querySelector<HTMLElement>("input"))?.focus();
+  }, [state, markedQuestion]);
   const leave = React.useRef({ slot, onLeaveFocused });
   leave.current = { slot, onLeaveFocused };
   React.useLayoutEffect(() => () => {
@@ -368,7 +445,7 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
     set.shortened ? "Some text is too long and is shown shortened." : "",
   ].filter(Boolean).join(" ");
   return (
-    <article ref={cardRef} className="cc-approval cc-question-set" data-state={state} data-testid={`question-set:${set.pendingId}`}>
+    <article ref={cardRef} data-inbox-card={set.pendingId} className="cc-approval cc-question-set" data-state={state} data-testid={`question-set:${set.pendingId}`}>
       <header className="cc-approval__header">
         <div className="cc-approval__heading">
           <strong className="cc-approval__title">{title}</strong>
@@ -421,6 +498,7 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
               question={question}
               answer={answers[question.id]}
               disabled={!editable}
+              refused={marked?.questionId === question.id ? marked.words : undefined}
               onChange={(answer) => change(question.id, answer)}
             />
           ))}
@@ -434,7 +512,7 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
               variant="primary"
               disabled={!sendable}
               data-testid={`question-set-send:${set.pendingId}`}
-              onClick={() => { actedAtMs.current = Date.now(); void onAnswer(set.pendingId, answers); }}
+              onClick={() => { actedAtMs.current = Date.now(); sentHere.current = true; void onAnswer(set.pendingId, answers); }}
             >
               Send answers
             </Button>
@@ -470,12 +548,26 @@ export function QuestionSetCard({ set, resourceStatus, readFailed = false, decis
   );
 }
 
+const setOf = (entry: QuestionSetEntry) => entry.set;
+const describeQuestionSet = (set: QuestionSet) => [
+  set.title, ...set.questions.flatMap(question => [question.prompt, ...question.choices.map(choice => choice.label)]),
+].join(" ");
+
 /** The cards of a snapshot, for the inbox (every agent) or one agent's
  * conversation. A gateway without question sets, a denied read and a read
  * that has not answered yet show nothing. A card whose set the gateway no
  * longer lists is gone, and where this list showed it one neutral line
  * stays for a while: the newest, when several cards left. */
-export function QuestionSetList({ view, identity, open = false, readOnly = false, className, testId, onContent }: {
+export function QuestionSetList(props: QuestionSetListProps): React.JSX.Element | null {
+  // A different viewer or agent starts with a fresh list, including
+  // its visited cards, search and any unsubmitted input.
+  const scope = JSON.stringify([props.view?.snapshot.scopeKey, props.identity]);
+  return <ScopedQuestionSetList key={scope} {...props} />;
+}
+
+type QuestionSetListProps = {
+  /** Owned by the inbox while its Pending tab is unmounted. */
+  inboxDrafts?: ReturnType<typeof useQuestionSetDrafts>;
   view?: QuestionSetsView;
   /** Only the sets this agent asked. */
   identity?: string;
@@ -491,22 +583,20 @@ export function QuestionSetList({ view, identity, open = false, readOnly = false
    *  failed first read), whenever that changes: a host lays out what is
    *  beside the list by what the list shows, not by what the snapshot holds. */
   onContent?(shows: boolean): void;
-}): React.JSX.Element | null {
-  // The places of the cards this list has shown: numbers the console
-  // counts, so the list can tell which lines are for cards it showed
-  // without keeping anything of a set.
-  const shown = React.useRef(new Set<number>());
-  const entries = view ? questionSetEntries(view.snapshot, identity).filter((entry) => !open || entry.closed === undefined) : [];
-  const notices = view?.snapshot.notices;
-  React.useEffect(() => {
-    // The places of the cards on screen now, and of the cards this list
-    // showed whose lines are still kept: nothing older.
-    const places = new Set<number>();
-    for (const entry of entries) if (entry.slot !== undefined) places.add(entry.slot);
-    for (const line of notices ?? []) if (shown.current.has(line.slot)) places.add(line.slot);
-    shown.current = places;
+};
+
+function ScopedQuestionSetList({ view, inboxDrafts, identity, open = false, readOnly = false, className, testId, onContent }: QuestionSetListProps): React.JSX.Element | null {
+  const snapshot = view?.snapshot;
+  const entries = React.useMemo(() => snapshot
+    ? questionSetEntries(snapshot, identity).filter(entry => !open || entry.closed === undefined)
+    : [], [snapshot, identity, open]);
+  const page = usePendingPages(entries, snapshot?.notices, setOf, describeQuestionSet, {
+    size: 4, label: "question sets", testId: "question-set-search",
   });
-  const notice = view?.snapshot.notices.find((line) => shown.current.has(line.slot));
+  const shared = identity === undefined && inboxDrafts?.scopeKey === snapshot?.scopeKey ? inboxDrafts : undefined;
+  const local = useQuestionSetDrafts(shared ? undefined : snapshot);
+  const drafts = shared ?? local;
+  const notice = view?.snapshot.notices.find((line) => page.shown.current.has(line.slot));
   // The first read failed: nothing was ever listed. The inbox's list says so
   // once, with a way to try again; a conversation does not repeat it.
   const unread = view !== undefined && identity === undefined && view.snapshot.status === "unavailable" && view.snapshot.error !== undefined;
@@ -527,7 +617,7 @@ export function QuestionSetList({ view, identity, open = false, readOnly = false
   // the conversation (its receipt), which takes the focus before this
   // runs: the list then leaves it there.
   const lineRef = React.useRef<HTMLDivElement | null>(null);
-  const listRef = React.useRef<HTMLDivElement | null>(null);
+  const listRef = page.section;
   const leftFocused = React.useRef(false);
   React.useEffect(() => {
     const left = leftFocused.current;
@@ -535,11 +625,10 @@ export function QuestionSetList({ view, identity, open = false, readOnly = false
     const active = typeof document === "undefined" ? null : document.activeElement;
     if (left && (active === null || active === document.body)) (lineRef.current ?? listRef.current)?.focus();
   });
-  if (!view || !shows) return null;
-  const { snapshot } = view;
-  const cards = entries.map((entry) => (
+  if (!view || !snapshot || !shows) return null;
+  const cards = page.visible.map((entry) => (
     <QuestionSetCard
-      key={entry.set.pendingId}
+      key={draftKey(entry.set, entry.slot)}
       set={entry.set}
       resourceStatus={snapshot.status}
       readFailed={snapshot.status !== "ready" && snapshot.error !== undefined}
@@ -566,7 +655,16 @@ export function QuestionSetList({ view, identity, open = false, readOnly = false
       The questions agents asked could not be loaded. The Console keeps trying; you can also try now.
     </Notice>
   ) : null;
-  return className || testId ? <div ref={listRef} tabIndex={-1} className={className} data-testid={testId}>{failed}{line}{cards}</div> : <>{failed}{line}{cards}</>;
+  return (
+    <div {...page.container} tabIndex={-1} data-testid={testId} data-search-scope={identity ? "" : undefined} role="region" aria-label="Question sets"
+      className={[(className || "cc-pending-pages"), page.filters && "record-pages"].filter(Boolean).join(" ")}>
+      {failed}{line}
+      {page.filters}
+      {page.visible.length === 0 && entries.length > 0 ? (
+        <p className="cc-question-set__hint">No question sets match this search.</p>
+      ) : <Drafts.Provider value={drafts.values}>{cards}</Drafts.Provider>}
+    </div>
+  );
 }
 
 /** The question sets the conversation's agent asked that still need the
@@ -666,7 +764,7 @@ export function useQuestionReceiptPlacement(
 /** One set this console answered or dismissed, as its conversation keeps
  * it: one line, which opens to the questions with the answers given.
  * Nothing in it can be answered again, and it shows no id. */
-function QuestionSetReceipt({ set, outcome, answers, closedAtMs }: {
+export function QuestionSetReceipt({ set, outcome, answers, closedAtMs }: {
   set: QuestionSet;
   outcome: ClosedQuestionSetOutcome;
   answers?: QuestionSetAnswers;
@@ -675,14 +773,7 @@ function QuestionSetReceipt({ set, outcome, answers, closedAtMs }: {
   const directory = useAgentDirectory();
   const title = set.title || `Questions from ${agentDisplayName(set.origin.identity, directory) || "an agent"}`;
   const count = set.questions.length === 1 ? "1 question" : `${set.questions.length} questions`;
-  // The card that held the focus left with the reply: the focus goes to
-  // the line that stands for it, never to the page.
-  const lineRef = React.useRef<HTMLElement | null>(null);
-  React.useEffect(() => {
-    const active = typeof document === "undefined" ? null : document.activeElement;
-    if (Date.now() - closedAtMs < ACTED_FOCUS_MS && (active === null || active === document.body)) lineRef.current?.focus();
-    // On arrival only: a receipt that is drawn again takes no focus.
-  }, []);
+  const lineRef = useReceiptFocus(closedAtMs);
   return (
     <details className="cc-question-set__receipt" data-outcome={outcome} data-testid={`question-set-receipt:${set.pendingId}`}>
       <summary ref={lineRef} className="cc-question-set__receipt-line" title={formatAbsoluteTime(closedAtMs)}>

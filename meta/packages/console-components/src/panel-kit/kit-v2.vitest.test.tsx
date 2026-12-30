@@ -1,5 +1,5 @@
 import { act, fireEvent, render } from "@testing-library/react";
-import { useRef, useState } from "react";
+import { memo, useRef, useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -99,6 +99,25 @@ describe("icon buttons", () => {
     expect(button.getAttribute("title")).toBe("Refresh approvals");
     expect(button.className).toBe("cc-btn cc-btn--icon cc-btn--ghost");
     expect(button.querySelector('svg[data-glyph="refresh"]') !== null).toBe(true);
+    fireEvent.click(button);
+    expect(onClick).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a busy action focused and ignores activation until it settles", () => {
+    const onClick = vi.fn();
+    const action = (busy: boolean) => <IconButton busy={busy} label="Refresh" glyph="refresh" onClick={onClick} />;
+    const view = render(action(false));
+    const button = view.getByRole("button", { name: "Refresh" });
+    button.focus();
+    view.rerender(action(true));
+    expect(button).toHaveFocus();
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAttribute("aria-busy", "true");
+    fireEvent.click(button);
+    expect(onClick).not.toHaveBeenCalled();
+    view.rerender(action(false));
+    expect(button).not.toHaveAttribute("aria-disabled");
+    expect(button).not.toHaveAttribute("aria-busy");
     fireEvent.click(button);
     expect(onClick).toHaveBeenCalledTimes(1);
   });
@@ -380,6 +399,24 @@ describe("fields", () => {
     expect(select.closest(".cc-field--chip") !== null).toBe(true);
   });
 
+  it("keeps a distinguishing suffix without changing the native team names", () => {
+    const prefix = "Research and development — operations";
+    const options = ["104", "105"].map(value => ({ value, label: `${prefix} team ${value}` }));
+    const field = (value: string) => (
+      <SelectField label="Team" preserveSuffix value={value} options={options} onChange={() => {}} />
+    );
+    const view = render(field("104"));
+    const select = view.getByRole("combobox", { name: "Team" }) as HTMLSelectElement;
+    expect(select.title).toBe(options[0].label);
+    expect(select.selectedOptions[0].label).toBe(options[0].label);
+    const display = view.container.querySelector(".cc-select__text");
+    expect(display?.getAttribute("aria-hidden")).toBe("true");
+    expect(display?.lastChild?.textContent?.trim()).toBe("team 104");
+    view.rerender(field("105"));
+    expect(select.selectedOptions[0].label).toBe(options[1].label);
+    expect(display?.lastChild?.textContent?.trim()).toBe("team 105");
+  });
+
   it("shows the search shortcut only while the search is empty", () => {
     const view = render(<SearchField label="Search agents" value="" onChange={() => {}} shortcut="/" />);
     expect(view.container.querySelector(".cc-search__key")?.textContent).toBe("/");
@@ -422,6 +459,21 @@ describe("panel header v2", () => {
     view.rerender(<PanelHeader title="Topology" summary={[{ text: "8 agents" }]} freshness={{ updating: true }} refreshing summaryTestId="summary" />);
     expect(view.getByTestId("summary").textContent).toBe("8 agents · Updating");
     expect(view.container.querySelector(".cc-panel-head__progress") !== null).toBe(true);
+  });
+
+  it("clears the previous scope’s live counts without replacing the controls", () => {
+    const header = (scope: string, text: string) => (
+      <PanelHeader title="Approvals" summaryScope={scope} summary={[{ text }]}
+        tools={<IconButton label="Refresh" glyph="refresh" />} />
+    );
+    const view = render(header("ops", "2 requests"));
+    const refresh = view.getByRole("button", { name: "Refresh" });
+    refresh.focus();
+    view.rerender(header("ops", "3 requests"));
+    expect(view.container.querySelector('[aria-live="polite"]')?.textContent).toBe("3 requests");
+    view.rerender(header("support", "1 request"));
+    expect(view.container.querySelector('[aria-live="polite"]')?.textContent).toBe("");
+    expect(refresh).toHaveFocus();
   });
 
   it("announces count changes politely, never the first render", () => {
@@ -502,7 +554,7 @@ describe("panel header v2", () => {
       }
       return "";
     };
-    const narrow = block(css.indexOf("@container cc-panel (max-width: 479px)"));
+    const narrow = block(css.indexOf("@container cc-panel (width < 480px)"));
     const rule = (source: string, selector: string) => {
       const match = new RegExp(`(^|[{}])\\s*${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\{([^}]*)\\}`).exec(source);
       return match ? match[2] : "";
@@ -540,7 +592,10 @@ function withTabLayout(view: number, run: () => void) {
   Object.defineProperty(Element.prototype, "scrollLeft", {
     configurable: true,
     get(this: Element) { return scrollLeft.get(this) ?? 0; },
-    set(this: Element, value: number) { scrollLeft.set(this, value); },
+    set(this: Element, value: number) {
+      // The browser stops at either edge even when a page is shorter.
+      scrollLeft.set(this, Math.max(0, Math.min(this.scrollWidth - this.clientWidth, value)));
+    },
   });
   proto.getBoundingClientRect = function rect(this: HTMLElement) {
     const box = (left: number, width: number) => ({ left, right: left + width, width, top: 0, bottom: 32, height: 32, x: left, y: 0, toJSON: () => ({}) }) as DOMRect;
@@ -573,6 +628,45 @@ describe("panel tabs", () => {
       view.rerender(<PanelTabs tabs={FIVE_TABS} active="records" onSelect={() => {}} ariaLabel="Memory sections" testId="tabs" />);
       // Records spans 100-200: back to its left edge, less the 24 px fade.
       expect(strip.scrollLeft).toBe(76);
+    });
+  });
+
+  it("keeps keyboard focus in view without activating a tab or scrolling the page", () => {
+    withTabLayout(260, () => {
+      const onSelect = vi.fn();
+      const view = render(<PanelTabs tabs={FIVE_TABS} active="holdings" onSelect={onSelect} ariaLabel="Memory sections" testId="tabs" />);
+      const strip = view.getByTestId("tabs");
+      const first = view.getByTestId("tab:holdings");
+      act(() => first.focus());
+      fireEvent.keyDown(first, { key: "End" });
+      expect(document.activeElement).toBe(view.getByTestId("tab:dreams"));
+      expect(strip.scrollLeft).toBe(240);
+      // A width change while browsing must not send us back to Holdings.
+      act(() => window.dispatchEvent(new Event("resize")));
+      expect(strip.scrollLeft).toBe(240);
+      fireEvent.keyDown(view.getByTestId("tab:dreams"), { key: "Home" });
+      expect(document.activeElement).toBe(first);
+      expect(strip.scrollLeft).toBe(0);
+      expect(onSelect).not.toHaveBeenCalled();
+    });
+  });
+
+  it("pages from the first obscured tab without changing selection or adding keyboard stops", () => {
+    withTabLayout(260, () => {
+      const onSelect = vi.fn();
+      const view = render(<PanelTabs tabs={FIVE_TABS} active="holdings" onSelect={onSelect} ariaLabel="Memory sections" testId="tabs" />);
+      const strip = view.getByTestId("tabs");
+      const next = view.getByRole("button", { name: "Show next tabs" });
+      expect(next.tabIndex).toBe(-1);
+      expect(strip.contains(next)).toBe(false);
+      expect(view.queryByRole("button", { name: "Show previous tabs" })).toBeNull();
+      fireEvent.click(next);
+      // Knowledge starts at 200px and now clears the 24px leading button.
+      expect(strip.scrollLeft).toBe(176);
+      fireEvent.scroll(strip);
+      fireEvent.click(view.getByRole("button", { name: "Show previous tabs" }));
+      expect(strip.scrollLeft).toBe(0);
+      expect(onSelect).not.toHaveBeenCalled();
     });
   });
 
@@ -616,6 +710,51 @@ describe("status toast", () => {
     fireEvent.click(view.getByRole("button", { name: "Retry" }));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps the complete error readable and returns focus on Escape", () => {
+    const error = "Gateway unavailable. " + "trace".repeat(80);
+    const view = render(<StatusRow mode="toast" error={error} updatedAt={NOW_MS} />);
+    const trigger = view.getByRole("button", { name: "Show refresh error details" });
+    fireEvent.click(trigger);
+    const dialog = view.getByRole("dialog", { name: "Refresh error" });
+    expect(view.getByRole("region", { name: "Error message" }).textContent).toBe(error);
+    expect(view.getAllByRole("alert")).toHaveLength(1);
+    expect(trigger.getAttribute("aria-controls")).toBe(dialog.id);
+    expect(view.getByRole("button", { name: "Copy error" })).toBeTruthy();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(view.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("restores a minimized failure from its own panel and clears it on a new failure or recovery", () => {
+    const panel = (error?: string) => (
+      <PanelShell>
+        <PanelHeader title="Memory" menu={{ label: "Memory actions", items: [] }} />
+        <StatusRow mode="toast" error={error} />
+      </PanelShell>
+    );
+    const view = render(panel("First failure"));
+    const minimize = () => fireEvent.click(view.getByRole("button", { name: "Move error to panel menu" }));
+    const menu = () => view.getByRole("button", { name: /Memory actions/ });
+    minimize();
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(document.activeElement).toBe(menu());
+    expect(menu().classList.contains("has-badge")).toBe(true);
+    fireEvent.click(menu());
+    fireEvent.click(view.getByRole("menuitem", { name: "Show refresh error" }));
+    expect(view.getByRole("alert").textContent).toBe("First failure");
+    expect(document.activeElement).toBe(view.getByRole("button", { name: "Show refresh error details" }));
+    minimize();
+    view.rerender(panel("First failure"));
+    expect(view.queryByRole("alert")).toBeNull();
+    view.rerender(panel("New failure"));
+    expect(view.getByRole("alert").textContent).toBe("New failure");
+    expect(menu().classList.contains("has-badge")).toBe(false);
+    minimize();
+    view.rerender(panel());
+    expect(menu().classList.contains("has-badge")).toBe(false);
+    expect(view.queryByRole("alert")).toBeNull();
+  });
 });
 
 function DensityProbe({ kind, testId }: { kind: string; testId: string }) {
@@ -634,6 +773,43 @@ function OptionsProbe() {
 }
 
 describe("panel preferences", () => {
+  it("does not render a quiet panel for unrelated host updates", () => {
+    const painted = vi.fn();
+    const Panel = memo(function Panel() {
+      const [density] = usePanelDensity("logs");
+      painted(density);
+      return null;
+    });
+    const tree = (scope: string) => <PanelPreferencesProvider scope={scope}><Panel /></PanelPreferencesProvider>;
+    const view = render(tree("one"));
+    painted.mockClear();
+    view.rerender(tree("one"));
+    expect(painted).not.toHaveBeenCalled();
+    view.rerender(tree("two"));
+    expect(painted).toHaveBeenCalled();
+  });
+
+  it.each(["blocked", "full"])("keeps local choices in step and scoped when storage is %s", (reason) => {
+    const fail = () => { throw new Error("Quota exceeded"); };
+    const storage = reason === "blocked" ? null : { getItem: () => null, setItem: fail, removeItem: fail };
+    const tree = (scope: string, visible = true) => (
+      <PanelPreferencesProvider storage={storage} scope={scope}>
+        <DensityProbe kind="logs" testId="a" />
+        {visible && <DensityProbe kind="logs" testId="b" />}
+      </PanelPreferencesProvider>
+    );
+    const view = render(tree("one"));
+    fireEvent.click(view.getByTestId("a"));
+    expect(view.getByTestId("a").textContent).toBe("compact");
+    expect(view.getByTestId("b").getAttribute("data-ids")).toBe("true");
+    view.rerender(tree("one", false));
+    view.rerender(tree("one"));
+    expect(view.getByTestId("b").textContent).toBe("compact");
+    view.rerender(tree("two"));
+    expect(view.getByTestId("a").textContent).toBe("comfortable");
+    expect(view.getByTestId("b").getAttribute("data-ids")).toBe("false");
+  });
+
   it("persists density and technical ids per kind under the preference scope and keeps panels in step", () => {
     window.localStorage.clear();
     const view = render(
@@ -1054,6 +1230,46 @@ describe("filter bar", () => {
     expect(document.activeElement === view.getByTestId("filter-search")).toBe(true);
   });
 
+  it("uses the current list and drawer before any other search in the panel", () => {
+    const search = (label: string) => <FilterBar search={{ label, value: "", onChange: () => {}, testId: label }} />;
+    const view = render(
+      <div className="cc-panel">
+        <fieldset disabled>{search("disabled")}</fieldset>
+        <div hidden>{search("hidden")}</div>
+        <div aria-hidden="true">{search("inert")}</div>
+        {search("work items")}
+        <button data-testid="item">Open</button>
+        <section className="cc-section">
+          <button data-testid="section">Details</button>
+          <div>{search("people")}</div>
+          <div>{search("roles")}<button data-testid="person">Inspect</button></div>
+        </section>
+        <aside className="cc-drawer-layout__drawer">
+          <button data-testid="back">Back</button>
+          <section className="cc-drawer">
+            {search("dependencies")}
+            <div>{search("holders")}<button data-testid="holder">Another</button></div>
+          </section>
+        </aside>
+        <div className="cc-drawer"><button data-testid="other">Close</button></div>
+        <div role="dialog"><button data-testid="dialog">Accept</button></div>
+        <div role="textbox" tabIndex={0} data-testid="textbox" />
+      </div>,
+    );
+    for (const [from, to] of [["person", "roles"], ["section", "people"], ["holder", "holders"],
+      ["back", "dependencies"], ["item", "work items"], ["other", "other"], ["dialog", "dialog"],
+      ["textbox", "textbox"]]) {
+      const current = view.getByTestId(from);
+      current.focus();
+      fireEvent.keyDown(current, { key: "/" });
+      expect(document.activeElement, from).toBe(view.getByTestId(to));
+    }
+    const current = view.getByTestId("item");
+    current.focus();
+    fireEvent.keyDown(current, { key: "/", keyCode: 229 });
+    expect(document.activeElement).toBe(current);
+  });
+
   it("takes each chip's key as its React key, never spread into the chip", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
@@ -1172,7 +1388,7 @@ describe("kit stylesheet", () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
     const css = fs.readFileSync(path.join(__dirname, "../styles/panel-kit.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-    const start = css.indexOf("@container cc-panel (min-width: 480px) and (max-width: 719px)");
+    const start = css.indexOf("@container cc-panel (480px <= width < 720px)");
     expect(start >= 0).toBe(true);
     let depth = 0;
     let end = start;
@@ -1189,7 +1405,9 @@ describe("kit stylesheet", () => {
     const five = ".cc-glance:has(> :nth-child(5))";
     const onlyFour = `${four}:not(:has(> :nth-child(5)))`;
     expect(body(four)).toMatch(/grid-template-columns:\s*repeat\(2,/);
-    expect(body(five)).toMatch(/grid-template-columns:\s*repeat\(3,/);
+    expect(body(five)).toMatch(/grid-template-columns:\s*repeat\(6,/);
+    expect(body(`${five} > *`)).toMatch(/grid-column:\s*span 2/);
+    expect(body(".cc-glance:has(> :nth-child(5):last-child) > :nth-child(n + 4)")).toMatch(/grid-column:\s*span 3/);
     expect(body(`${onlyFour} > :nth-child(2n + 1)`)).toMatch(/border-left:\s*0/);
     expect(body(`${onlyFour} > :nth-child(n + 3)`)).toMatch(/border-top:\s*1px solid/);
     expect(body(`${five} > :nth-child(3n + 1)`)).toMatch(/border-left:\s*0/);

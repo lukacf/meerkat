@@ -209,7 +209,7 @@ def test_selected_ordinary_gateway_needs_an_opened_package(monkeypatch):
 
 def application_model_owner(tmp_path, monkeypatch):
     """An inert private application model source with Linux custody, for these rows only."""
-    from launchkit import connect_application_startup as startup
+    from launchkit import meta_host_startup as startup
     directory = tmp_path / "application-model-owner"
     directory.mkdir(mode=0o700)
     config = directory / "host.toml"

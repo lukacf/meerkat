@@ -634,7 +634,10 @@ impl SessionRuntime {
         let persisted = self.load_persisted_session(session_id).await?;
         let persisted_identity = persisted
             .as_ref()
-            .and_then(|session| session.session_metadata())
+            .map(Session::restored_metadata)
+            .transpose()
+            .map_err(session_error_to_rpc)?
+            .flatten()
             .map(|metadata| metadata.llm_identity());
         let host_presents_persisted_selection =
             persisted_identity.as_ref().is_none_or(|identity| {
@@ -657,7 +660,10 @@ impl SessionRuntime {
         // is still pending.
         let restored: Vec<String> = persisted
             .as_ref()
-            .and_then(|session| session.build_state())
+            .map(Session::restored_build_state)
+            .transpose()
+            .map_err(session_error_to_rpc)?
+            .flatten()
             .map(|state| {
                 state
                     .mcp_attachment_intents

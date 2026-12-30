@@ -255,6 +255,12 @@ pub enum WorkRulingLifecyclePhase {
     Ruled,
     #[serde(rename = "Superseded")]
     Superseded,
+    #[serde(rename = "Revoked")]
+    Revoked,
+    #[serde(rename = "Spent")]
+    Spent,
+    #[serde(rename = "Deleted")]
+    Deleted,
 }
 impl WorkRulingLifecyclePhase {
     pub fn as_str(&self) -> &'static str {
@@ -263,6 +269,9 @@ impl WorkRulingLifecyclePhase {
             Self::Proposed => "Proposed",
             Self::Ruled => "Ruled",
             Self::Superseded => "Superseded",
+            Self::Revoked => "Revoked",
+            Self::Spent => "Spent",
+            Self::Deleted => "Deleted",
         }
     }
 }
@@ -274,6 +283,9 @@ impl std::convert::TryFrom<&str> for WorkRulingLifecyclePhase {
             "Proposed" => Ok(Self::Proposed),
             "Ruled" => Ok(Self::Ruled),
             "Superseded" => Ok(Self::Superseded),
+            "Revoked" => Ok(Self::Revoked),
+            "Spent" => Ok(Self::Spent),
+            "Deleted" => Ok(Self::Deleted),
             other => Err(format!("invalid WorkRulingLifecyclePhase value `{other}`")),
         }
     }
@@ -435,6 +447,60 @@ impl std::fmt::Display for WorkRulingReplaced {
         f.write_str(self.as_str())
     }
 }
+#[allow(non_camel_case_types)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum WorkRulingWithdrawal {
+    #[default]
+    #[serde(rename = "Revoke")]
+    Revoke,
+    #[serde(rename = "Spend")]
+    Spend,
+    #[serde(rename = "Delete")]
+    Delete,
+}
+impl WorkRulingWithdrawal {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Revoke => "Revoke",
+            Self::Spend => "Spend",
+            Self::Delete => "Delete",
+        }
+    }
+}
+impl std::convert::TryFrom<&str> for WorkRulingWithdrawal {
+    type Error = String;
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "Revoke" => Ok(Self::Revoke),
+            "Spend" => Ok(Self::Spend),
+            "Delete" => Ok(Self::Delete),
+            other => Err(format!("invalid WorkRulingWithdrawal value `{other}`")),
+        }
+    }
+}
+impl std::convert::TryFrom<String> for WorkRulingWithdrawal {
+    type Error = String;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::try_from(value.as_str())
+    }
+}
+impl std::fmt::Display for WorkRulingWithdrawal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 pub trait Context {}
 pub struct EmptyContext;
@@ -447,6 +513,9 @@ pub enum Phase {
     Proposed,
     Ruled,
     Superseded,
+    Revoked,
+    Spent,
+    Deleted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -492,6 +561,17 @@ pub mod inputs {
     pub struct Supersede {
         pub of_this_responsibility: bool,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct Withdraw {
+        pub actor: WorkRulingActorRelation,
+        pub expected_version: u64,
+        pub responsibility_version: u64,
+        pub original_decider: bool,
+        pub scope_within_binding: bool,
+        pub action: WorkRulingWithdrawal,
+        pub spendable: bool,
+        pub grant: WorkRulingGrantAnswer,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -500,6 +580,7 @@ pub enum Input {
     Answer(inputs::Answer),
     Rule(inputs::Rule),
     Supersede(inputs::Supersede),
+    Withdraw(inputs::Withdraw),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -508,6 +589,7 @@ impl Input {
             Self::Answer(_) => InputKind::Answer,
             Self::Rule(_) => InputKind::Rule,
             Self::Supersede(_) => InputKind::Supersede,
+            Self::Withdraw(_) => InputKind::Withdraw,
         }
     }
 }
@@ -517,6 +599,7 @@ pub enum InputKind {
     Answer,
     Rule,
     Supersede,
+    Withdraw,
 }
 
 pub mod effects {
@@ -570,54 +653,93 @@ pub enum TransitionId {
     ProposeUnboundProposed,
     ProposeUnboundRuled,
     ProposeUnboundSuperseded,
+    ProposeUnboundRevoked,
+    ProposeUnboundSpent,
+    ProposeUnboundDeleted,
     ProposeNoPartAbsent,
     ProposeNoPartProposed,
     ProposeNoPartRuled,
     ProposeNoPartSuperseded,
+    ProposeNoPartRevoked,
+    ProposeNoPartSpent,
+    ProposeNoPartDeleted,
     ProposeStaleAbsent,
     ProposeStaleProposed,
     ProposeStaleRuled,
     ProposeStaleSuperseded,
+    ProposeStaleRevoked,
+    ProposeStaleSpent,
+    ProposeStaleDeleted,
     ProposeOnExistingProposed,
     ProposeOnExistingRuled,
     ProposeOnExistingSuperseded,
+    ProposeOnExistingRevoked,
+    ProposeOnExistingSpent,
+    ProposeOnExistingDeleted,
     ProposeWorkNotUnder,
     Propose,
     AnswerUnboundAbsent,
     AnswerUnboundProposed,
     AnswerUnboundRuled,
     AnswerUnboundSuperseded,
+    AnswerUnboundRevoked,
+    AnswerUnboundSpent,
+    AnswerUnboundDeleted,
     AnswerNoPartAbsent,
     AnswerNoPartProposed,
     AnswerNoPartRuled,
     AnswerNoPartSuperseded,
+    AnswerNoPartRevoked,
+    AnswerNoPartSpent,
+    AnswerNoPartDeleted,
     AnswerStaleAbsent,
     AnswerStaleProposed,
     AnswerStaleRuled,
     AnswerStaleSuperseded,
+    AnswerStaleRevoked,
+    AnswerStaleSpent,
+    AnswerStaleDeleted,
     AnswerNoProposal,
     AnswerNotOpenRuled,
     AnswerNotOpenSuperseded,
+    AnswerNotOpenRevoked,
+    AnswerNotOpenSpent,
+    AnswerNotOpenDeleted,
     Answer,
     RuleUnboundAbsent,
     RuleUnboundProposed,
     RuleUnboundRuled,
     RuleUnboundSuperseded,
+    RuleUnboundRevoked,
+    RuleUnboundSpent,
+    RuleUnboundDeleted,
     RuleNoPartAbsent,
     RuleNoPartProposed,
     RuleNoPartRuled,
     RuleNoPartSuperseded,
+    RuleNoPartRevoked,
+    RuleNoPartSpent,
+    RuleNoPartDeleted,
     RuleNotDeciderAbsent,
     RuleNotDeciderProposed,
     RuleNotDeciderRuled,
     RuleNotDeciderSuperseded,
+    RuleNotDeciderRevoked,
+    RuleNotDeciderSpent,
+    RuleNotDeciderDeleted,
     RuleStaleAbsent,
     RuleStaleProposed,
     RuleStaleRuled,
     RuleStaleSuperseded,
+    RuleStaleRevoked,
+    RuleStaleSpent,
+    RuleStaleDeleted,
     RuleNoProposal,
     RuleNotOpenRuled,
     RuleNotOpenSuperseded,
+    RuleNotOpenRevoked,
+    RuleNotOpenSpent,
+    RuleNotOpenDeleted,
     RuleOutsideScope,
     RuleExceptionOutside,
     RuleReplacedNotOperative,
@@ -631,8 +753,69 @@ pub enum TransitionId {
     SupersedeNotOperativeAbsent,
     SupersedeNotOperativeProposed,
     SupersedeNotOperativeSuperseded,
+    SupersedeNotOperativeRevoked,
+    SupersedeNotOperativeSpent,
+    SupersedeNotOperativeDeleted,
     SupersedeOfAnotherResponsibility,
     Supersede,
+    WithdrawUnboundAbsent,
+    WithdrawUnboundProposed,
+    WithdrawUnboundRuled,
+    WithdrawUnboundSuperseded,
+    WithdrawUnboundRevoked,
+    WithdrawUnboundSpent,
+    WithdrawUnboundDeleted,
+    WithdrawNoPartAbsent,
+    WithdrawNoPartProposed,
+    WithdrawNoPartRuled,
+    WithdrawNoPartSuperseded,
+    WithdrawNoPartRevoked,
+    WithdrawNoPartSpent,
+    WithdrawNoPartDeleted,
+    WithdrawNotDeciderAbsent,
+    WithdrawNotDeciderProposed,
+    WithdrawNotDeciderRuled,
+    WithdrawNotDeciderSuperseded,
+    WithdrawNotDeciderRevoked,
+    WithdrawNotDeciderSpent,
+    WithdrawNotDeciderDeleted,
+    WithdrawStaleAbsent,
+    WithdrawStaleProposed,
+    WithdrawStaleRuled,
+    WithdrawStaleSuperseded,
+    WithdrawStaleRevoked,
+    WithdrawStaleSpent,
+    WithdrawStaleDeleted,
+    WithdrawNotOperativeAbsent,
+    WithdrawNotOperativeProposed,
+    WithdrawNotOperativeDeleted,
+    WithdrawAnotherDecidersRulingRuled,
+    WithdrawAnotherDecidersRulingSuperseded,
+    WithdrawAnotherDecidersRulingRevoked,
+    WithdrawAnotherDecidersRulingSpent,
+    WithdrawOutsideScopeRuled,
+    WithdrawOutsideScopeSuperseded,
+    WithdrawOutsideScopeRevoked,
+    WithdrawOutsideScopeSpent,
+    WithdrawHistoricalSuperseded,
+    WithdrawHistoricalRevoked,
+    WithdrawHistoricalSpent,
+    SpendUnavailable,
+    WithdrawNeedsGrant,
+    DeleteNeedsGrantSuperseded,
+    DeleteNeedsGrantRevoked,
+    DeleteNeedsGrantSpent,
+    WithdrawNotGranted,
+    DeleteNotGrantedSuperseded,
+    DeleteNotGrantedRevoked,
+    DeleteNotGrantedSpent,
+    WithdrawGrantNotKnown,
+    DeleteGrantNotKnownSuperseded,
+    DeleteGrantNotKnownRevoked,
+    DeleteGrantNotKnownSpent,
+    Revoke,
+    Spend,
+    Delete,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

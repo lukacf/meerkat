@@ -49,6 +49,15 @@ fail=0
 ok()  { printf '  OK:   %s\n' "$*"; pass=$((pass + 1)); }
 bad() { printf '  FAIL: %s\n' "$*"; fail=$((fail + 1)); }
 
+# The synthetic receipts below exercise wiring, not model reachability. The
+# parser's independent negative controls must still reject a wrong observation,
+# a missing receipt and an action label that is not the operator invoked.
+if python3 specs/machines/meerkat_machine/test_audit_admission_trace.py; then
+  ok "admission witness receipt parser refuses missing and mismatched evidence"
+else
+  bad "admission witness receipt parser controls failed"
+fi
+
 # pipe_has ARGS...: `grep -q ARGS` for the end of a pipe. It reads its input
 # to the end. A `grep -q` there leaves at the first match while the command
 # before it may still be writing; that command then dies of SIGPIPE, and
@@ -133,6 +142,14 @@ for grant_input in crates/meerkat-authorization/src/grants/mod.rs crates/meerkat
     ok "machine-authority-changed protects grant authority input $grant_input"
   else
     bad "machine-authority-changed ignored grant authority input $grant_input"
+  fi
+done
+# The files package binds the generated upload machine and realizes storage effects.
+for file_input in crates/meerkat-files/src/lifecycle.rs crates/meerkat-files/src/storage.rs; do
+  if scripts/machine-authority-changed -- "$file_input" >/dev/null; then
+    ok "machine-authority-changed protects file authority input $file_input"
+  else
+    bad "machine-authority-changed ignored file authority input $file_input"
   fi
 done
 # The scoped tool grant machine's production owner and its service apply the
@@ -409,9 +426,9 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # invariant, the generated keep_unregister_only_without_live_input among them.
 # live_delegation_worker_start_after_close_audit.sh requires its two goals to
 # be reported violated.
-# live_delegation_admitted_start_after_close_audit.sh requires its fourteen
+# live_delegation_admitted_start_after_close_audit.sh requires its fifteen
 # goals violated, and with --mutants its nine unreachable-goal mutants' runs
-# to end without an error (the success line above) and its five other
+# to end without an error (the success line above) and its six other
 # mutants' invariants violated.
 # live_context_result_barrier_audit.sh requires its four goals violated (a
 # result delivered with a replay still queued, a result delivered behind a
@@ -423,6 +440,8 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # and with --mutants each seeded defect's property or invariant violated.
 # peer_send_record_audit.sh requires its nineteen witnesses reported
 # violated, and with --mutants each seeded defect's property or invariant.
+# owner_reload_audit.sh requires all 130 operation and marker combinations.
+# Each seeded change must produce its own diagnostic and TLC exit status.
 # recovery_discarded_cursor_audit.sh requires its eleven witnesses reported
 # violated, and with --mutants each seeded defect's action property.
 # mob_operator_grant_audit.sh requires each of its seven reachability
@@ -515,7 +534,7 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # actions (of module approval_grant_audit) generated a state, its fourteen
 # witnesses violated, and with --mutants each seeded defect's invariant
 # violated.
-# instruction_boundary_audit.sh (session_document) requires its six
+# instruction_boundary_audit.sh (session_document) requires its seven
 # witnesses violated, and with --mutants each seeded defect's target
 # invariant violated.
 # created_identity_audit.sh (mob_machine) requires a final distinct-state
@@ -524,7 +543,7 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # generated a state (an arm a run fires only through a named wrapper read
 # under the wrapper's name, by the runner's closed alias table: the
 # wrappers print so below, and a check further down drops each wrapper's
-# line in turn), its one hundred and twenty
+# line in turn), its one hundred and twenty-two
 # step witnesses violated, and with --mutants each seeded defect's generated
 # invariant, audit invariant, totality invariant or action property
 # violated and its created_custody_local_kept, recovered_removal_unmarked,
@@ -546,7 +565,7 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # superseded_ack_retention_audit.sh (schedule_lifecycle) requires its three
 # witnesses violated, and with --mutants each seeded defect's invariant
 # violated.
-# writer_fence_audit.sh (host_store_writer_fence) requires its eleven
+# writer_fence_audit.sh (host_store_writer_fence) requires its seventeen
 # witnesses violated, and with --mutants each seeded defect's invariant or
 # action property violated.
 # member_dispatch_admission_audit.sh (mob_machine) requires a coverage block
@@ -577,11 +596,11 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # AuditLateNeverBesideJoinedEarly, AuditLateNeverQueued twice,
 # AuditNeverBothLost, AuditChainNeverAllLost and
 # AuditLateNeverTakenBesideWaitingEarly four times) violated, and with
-# --mutants each of its thirteen seeded defects' invariant or action property
+# --mutants each of its fourteen seeded defects' invariant or action property
 # violated (AuditPlanOnlyForUnreadTracked, AuditNoPlanForTracked,
 # AuditTakenNeverSuperseded, AuditSupersedeOnlyPlanned,
 # AuditJoinedNeverSuperseded, AuditSupersededOnlyAtAccept,
-# AuditGhostNeverTracked, AuditNothingSuperseded).
+# AuditGhostNeverTracked, AuditNothingSuperseded, AuditAdmissionRuntimeMatchesPhase).
 # operator_notice_audit.sh requires the success line for its safety run, its
 # eight witnesses violated, and with --mutants one violation for each of its
 # eight seeded defects: AuditNoticeOrigin (a notice admitted whatever its
@@ -619,6 +638,32 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # guidance_state_maps_lockstep among them).
 printf '%s\n' \
   '#!/bin/sh' \
+  'case "$*" in *"live_playback_composition.tla")' \
+  '  for arg in "$@"; do case "$arg" in *.cfg) cfg="$arg" ;; esac; done' \
+  '  case "$cfg" in' \
+  '    safety.cfg) echo "Model checking completed. No error has been found."; echo "1 states generated"; exit 0 ;;' \
+  '    skipFinal.cfg) expected=RetiredOwnerGone ;;' \
+  '    wrongOwner.cfg) expected=ReplacementOwnsSlot ;;' \
+  '    skipRecovery.cfg) expected=ReopenAfterRepair ;;' \
+  '    forgiveFailure.cfg) expected=FailureKeepsDebt ;;' \
+  '    *) expected="Never${cfg%.cfg}" ;;' \
+  '  esac' \
+  '  echo "Error: Invariant $expected is violated."; echo "State 2: witness"; exit 12 ;; esac' \
+  'case "$*" in *"finite_admission_audit.tla")' \
+  '  cfg=""; prev=""' \
+  '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
+  '  printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
+  '  printf "%s\n" "$JDK_JAVA_OPTIONS" > "$TLC_JDK_JAVA_OPTIONS_CAPTURE"' \
+  '  case "$cfg" in */*-inputs/audit.cfg) cfg="${cfg%/audit.cfg}"; cfg="${cfg%-inputs}.cfg" ;; esac' \
+  '  case "$cfg" in' \
+  '    */safety.cfg) echo "Model checking completed. No error has been found."; exit 0 ;;' \
+  '    */witness-*.cfg) echo "Error: Invariant NotAuditCoexistence is violated."; exit 12 ;;' \
+  '    */terminal-*.cfg) echo "Error: Action property NotAuditTerminalSettlement is violated."; exit 13 ;;' \
+  '    */mutant-terminal-*.cfg) echo "Error: Action property AuditTerminalContract is violated."; exit 13 ;;' \
+  '    */mutant-*.cfg) echo "Error: Invariant finite_pending_switch_excludes_active_turn is violated."; exit 12 ;;' \
+  '    *) echo "stand-in tlc: unknown finite admission config $cfg" >&2; exit 2 ;;' \
+  '  esac ;;' \
+  'esac' \
   'case "$*" in *"/continuity_witness_audit.tla")' \
   '  cfg=""; prev=""' \
   '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
@@ -634,6 +679,27 @@ printf '%s\n' \
   'esac' \
   'printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
   'printf "%s\n" "$JDK_JAVA_OPTIONS" > "$TLC_JDK_JAVA_OPTIONS_CAPTURE"' \
+  'case "$*" in *"owner_reload_audit.tla")' \
+  '  case "${PWD##*/}" in' \
+  '    absent|completed|skip_retiring|skip_provisioning|skip_running|repeated|swapped_phases)' \
+  '      echo "Error: Invariant AuditExactGuard is violated."; exit 12 ;;' \
+  '    overwrite_peer|silently_skip|misattribute|change_phase)' \
+  '      echo "Error: Action property AuditExactUpdate is violated."; exit 13 ;;' \
+  '    meerkat_machine) ;;' \
+  '    *) echo "unexpected owner reload control in $PWD" >&2; exit 1 ;;' \
+  '  esac' \
+  '  for phase in Idle Attached Running Retired Stopped; do' \
+  '    for state in Absent Provisioning Running Retiring Completed Failed Aborted Cancelled Retired Terminated; do' \
+  '      case "$state" in Provisioning|Running|Retiring) bits="FALSE TRUE" ;; *) bits=FALSE ;; esac' \
+  '      for a in $bits; do' \
+  '        for b in FALSE TRUE; do' \
+  '          echo "<<\"RELOAD\", \"$phase\", \"$state\", $a, $b>>"' \
+  '        done' \
+  '      done' \
+  '    done' \
+  '  done' \
+  '  echo "Model checking completed. No error has been found."; exit 0 ;;' \
+  'esac' \
   'case "$*" in *"/attention_turn_start_audit.tla")' \
   '  cfg=""; prev=""' \
   '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \
@@ -682,6 +748,7 @@ printf '%s\n' \
   'echo "Error: Action property AuditSupersededOnlyAtAccept is violated."' \
   'echo "Error: Invariant AuditGhostNeverTracked is violated."' \
   'echo "Error: Invariant AuditNothingSuperseded is violated."' \
+  'echo "Error: Invariant AuditAdmissionRuntimeMatchesPhase is violated."' \
   'echo "Error: Invariant AuditNeverReopensAfterFailedRealization is violated."' \
   'echo "Error: Invariant NotGoalDeliveredConfirmed is violated."' \
   'echo "Error: Invariant NotGoalNotDelivered is violated."' \
@@ -694,6 +761,7 @@ printf '%s\n' \
   'echo "Error: Invariant AuditNeverDeliversRowAfterFailedSummary is violated."' \
   'echo "Error: Invariant AuditResultFollowsSummary is violated."' \
   'echo "Error: Invariant AuditNeverBatchAuthorized is violated."' \
+  'echo "Error: Invariant AuditTextChatPairNeverDelivered is violated."' \
   'echo "Error: Invariant AuditNeverBatchDelivered is violated."' \
   'echo "Error: Invariant AuditNeverBatchRejected is violated."' \
   'echo "Error: Invariant AuditNeverRedeliveredAfterReject is violated."' \
@@ -776,6 +844,8 @@ printf '%s\n' \
   'echo "Error: Invariant AuditNeverAuthorizedAfterClose is violated."' \
   'echo "Error: Invariant AuditNeverConsequentialAfterClose is violated."' \
   'echo "Error: Invariant AuditNeverRequeuedAfterClose is violated."' \
+  'echo "Error: Invariant AuditNeverAbandonedQueuedAfterClose is violated."' \
+  'echo "Error: Invariant AuditAbandonedQueuedNeverStarts is violated."' \
   'echo "Error: Invariant AuditStaleBindingNeverServes is violated."' \
   'echo "Error: Invariant AuditClosedChannelHoldsNoWorkerCount is violated."' \
   'echo "Error: Invariant AuditNeverSteerSettledAfterClose is violated."' \
@@ -923,6 +993,8 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessApplied is violated."' \
   'echo "Error: Invariant NotAuditWitnessRevokeApplied is violated."' \
   'echo "Error: Invariant NotAuditWitnessMobOwnedEffective is violated."' \
+  'echo "Error: Invariant NotAuditWitnessBusyMemberEdit is violated."' \
+  'echo "Error: Invariant AuditPendingMatchesMemberSlots is violated."' \
   'echo "Error: Invariant AuditEffectiveChangesOnlyAtRunStart is violated."' \
   'echo "Error: Invariant AuditMidRunFoldKeepsEffective is violated."' \
   'echo "Error: Invariant AuditSessionWriteNeverLowersRevision is violated."' \
@@ -1180,8 +1252,9 @@ printf '%s\n' \
   'echo "Error: The first argument of <= should be an integer, but instead it is:"' \
   'echo "200000 states generated, 200000 distinct states found, 0 states left on queue."' \
   'echo "The coverage statistics at 2026-01-01 00:00:00"' \
-  'for action in RecoverRosterMemberRunning RecoverMemberSessionBindingFreshRunning ObserveMemberProgressChangedOpenRunning ObserveMemberProgressChangedIdleRunning ObserveMemberProgressUnchangedIdleRunning ObserveMemberProgressUnchangedOpenHealthyRunning ObserveMemberProgressUnchangedOpenDegradedRunning ObserveMemberProgressUnchangedOpenWedgedRunning ObserveMemberProgressStaleRunning RetireRunningReleasing RetireRunningPreservingBinding RetireRunningNoBinding RetireStoppedReleasing RetireStoppedPreservingBinding RetireStoppedNoBinding RetireAbsentRunning RetireAbsentStopped RetireAbsentCompleted RetireAbsentDestroyed RetireMember SessionIngressDetachedForMobDestroyRunning ObserveRuntimeRetired ObserveRuntimeRetiredStopped ObserveMemberRetirementArchivedLive ObserveMemberRetirementArchivedRetired ObserveMemberRetirementArchivedLiveStopped ObserveMemberRetirementArchivedRetiredStopped ObserveMemberRetirementArchivedAlreadyCleared ObserveMemberRetirementArchivedStaleRuntimeAlreadyCleared ObserveMemberRetirementArchivedAlreadyClearedStopped ObserveMemberRetirementArchivedStaleRuntimeAlreadyClearedStopped BeginPlacedCompletionLifecycleQuiesceFreshStop StopRunning ResumeStopped BeginPlacedCompletionLifecycleQuiesceFresh MarkCompleted DestroyMob RetireAtScopeCurrentRunning RetireAtScopeCurrentStopped RetireAtScopeNoCurrentIncarnationRunning RetireAtScopeNoCurrentIncarnationStopped RetireAtScopeStaleFenceTokenRunning RetireAtScopeStaleFenceTokenStopped RetireAtScopeStaleSessionBindingRunning RetireAtScopeStaleSessionBindingStopped RetireAtScopeMobNotRunningCompleted RetireAtScopeMobNotRunningDestroyed RecoverRosterMemberResetRunning RecoverMemberSessionBindingReplacingRunning RecoverMemberSessionBindingAlreadyCurrentRunning RetireMemberPeerOnly SessionIngressDetachedForMobDestroyStopped RecoverRosterMemberRetiringRunning RecoverRosterMemberRetiringReplay RecoverRosterMemberRetiredRunning RecoverRosterMemberRetiredCurrentAlreadyAbsent RecoverRosterMemberRetiredStaleGeneration RecoverRosterMemberRetiredStaleIncarnation RecoverRosterMemberRetirementStartedReleasing RecoverRosterMemberRetirementStartedReleasingAlreadyApplied RecoverRosterMemberRetirementStartedPreservingBinding RecoverRosterMemberRetirementStartedPeerOnly RecoverRosterMemberAddressabilityRunning ObserveRespawnTopologyAbandonedStaleEndedSuccessor ObserveMemberRetirementArchivedLivePreservingTopology ObserveMemberRetirementArchivedRetiredPreservingTopology ObserveRuntimeDestroyed ObserveRuntimeDestroyedStopped ObserveRuntimeDestroyedCompleted AdmitDestroyCleanup AuditStartRun FinishRunRunning ForceCancelRunning ForceCancelRunningRuntimeNotLive ForceCancelRunningAlreadyRetiring CancelAllWorkRunning; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
-  'for action in RecoverRosterMemberRunning RecoverMemberSessionBindingFreshRunning RecoverMemberSessionBindingAlreadyCurrentRunning RecoverMemberPeerEndpointFreshRunning RegisterMemberPeerRunning RecoverRosterMemberRetiredRunning RecoverMemberRestoreFailureRunning RecoverMemberRestoreHostRefusedRunning SeedMemberResidencyRunning SeedMemberResidencyStopped SeedMemberResidencyCompleted ResolveMemberHostPreparationRunning ResolveMemberHostPreparationStopped ResolveMemberHostPreparationCompleted PlanBootMaterializationWake PlanBootMaterializationVerify PlanBootMaterializationStayDormant SealBootMaterializationPlan WakeMemberAuthorizedRunning WakeMemberJoinedRunning WakeMemberAlreadyLiveRunning WakeMemberRefusedRunning WakeMemberRefusedStopped WakeMemberRefusedCompleted WakeMemberRefusedDestroyed ResolveMemberRevivalBoundRunning ResolveMemberRevivalSucceededRunningLocal ResolveMemberRevivalFailedRunning ResolveMemberRevivalHostRefusedRunning ResolveMemberRevivalRetryableRunning ResolveMemberRevivalRetryableBuildPreparationRunning ResolveMemberBuildPreparationRunning ResolveMemberBuildPreparationStopped ResolveMemberBuildPreparationCompleted AbandonMemberWakeDormantRunning AbandonMemberWakeBrokenRunning ResolveRecreatedMemberSessionSucceededRunningLocal ResolveMemberRevivalBoundStaleStopped ResolveMemberRevivalBoundStaleCompleted ResolveMemberRevivalBoundStaleDestroyed ResolveMemberRevivalSucceededStaleRunning ResolveMemberRevivalSucceededStaleStopped ResolveMemberRevivalSucceededStaleCompleted ResolveMemberRevivalSucceededStaleDestroyed ResolveMemberRevivalFailedStaleRunning ResolveMemberRevivalFailedStaleStopped ResolveMemberRevivalFailedStaleCompleted ResolveMemberRevivalFailedStaleDestroyed ResolveMemberRevivalHostRefusedStaleRunning ResolveMemberRevivalHostRefusedStaleStopped ResolveMemberRevivalHostRefusedStaleCompleted ResolveMemberRevivalHostRefusedStaleDestroyed ResolveMemberRevivalRetryableStaleRunning ResolveMemberRevivalRetryableStaleStopped ResolveMemberRevivalRetryableStaleCompleted ResolveMemberRevivalRetryableStaleDestroyed AbandonMemberWakeStaleRunning AbandonMemberWakeStaleStopped AbandonMemberWakeStaleCompleted AbandonMemberWakeStaleDestroyed ResolveRecreatedMemberSessionSucceededStaleRunning ResolveRecreatedMemberSessionSucceededStaleStopped ResolveRecreatedMemberSessionSucceededStaleCompleted ResolveRecreatedMemberSessionSucceededStaleDestroyed ResolveMemberRevivalSessionCreatedRunning ResolveMemberRevivalSessionCreatedStaleRunning ResolveMemberRevivalSessionCreatedStaleStopped ResolveMemberRevivalSessionCreatedStaleCompleted ResolveMemberRevivalSessionCreatedStaleDestroyed RecoverMemberSeatSessionUnbornRunning RecoverMemberSeatSessionBornRunning AuthorizeSpawnProfileSeatedRunning ObserveRuntimeReady ReleaseMemberMaterializationReleasedRunning ReleaseMemberMaterializationReleasedStopped ReleaseMemberMaterializationReleasedCompleted ReleaseMemberMaterializationStaleRunning ReleaseMemberMaterializationStaleStopped ReleaseMemberMaterializationStaleCompleted ReleaseMemberMaterializationStaleDestroyed BeginMemberReleaseCloseRunning BeginMemberReleaseCloseStopped BeginMemberReleaseCloseCompleted ResolveMemberReleaseClosedRunning ResolveMemberReleaseClosedStopped ResolveMemberReleaseClosedCompleted ResolveMemberReleaseClosedStaleRunning ResolveMemberReleaseClosedStaleStopped ResolveMemberReleaseClosedStaleCompleted ResolveMemberReleaseClosedStaleDestroyed EndMemberReleaseCloseRunning EndMemberReleaseCloseStopped EndMemberReleaseCloseCompleted EndMemberReleaseCloseDestroyed ClassifyMemberLiveMaterializationRevivable ClassifyMemberLiveMaterializationTerminal ClassifyMemberLiveMaterializationTerminalDormant ClassifyPeerNoticeRunning ClassifyPeerNoticeStopped ClassifyPeerNoticeCompleted ClassifyPeerNoticeDestroyed BeginPlacedCompletionLifecycleQuiesceFreshStop StopRunning ResumeStopped BeginPlacedCompletionLifecycleQuiesceFresh CompleteRunning MarkCompleted AdmitDestroyCleanup DestroyMob ShutdownRunning RetireRunningReleasing RetireRunningPreservingBinding RetireStoppedReleasing SessionIngressDetachedForMobDestroyRunning SessionIngressDetachedForMobDestroyStopped ObserveRuntimeRetired ObserveRuntimeRetiredStopped ObserveMemberRetirementArchivedLive ObserveMemberRetirementArchivedRetired ObserveMemberRetirementArchivedLiveStopped ObserveMemberRetirementArchivedRetiredStopped RecoverMemberSessionBindingReplacingRunning BeginExplicitResumeStopped SettleExplicitResumePreparationStopped BeginExplicitResumeReadinessStopped SettleExplicitResumeReadinessStopped AuthorizeExplicitResumeMemberRunning AuthorizeExplicitResumeMemberLiveRunning AuthorizeExplicitResumeMemberJoinRunning ClassifyExplicitResumeMemberLiveRevivable ClassifyExplicitResumeMemberLiveMissing SettleExplicitResumeMemberRunning SettleExplicitResumeMemberReplacedRunning BeginExplicitResumeReadinessRunning SettleExplicitResumeReadinessRunning BeginExplicitResumeTopologyRunning SettleExplicitResumeTopologyRunning FinishExplicitResumeRunning RecoverRosterWiringRunning WireMembersRunning ObserveMemberRetirementArchivedLivePreservingTopology ResolveWiringEdgeRealizationRealizedRunning ResolveWiringEdgeRealizationOwedRunning ResolveWiringEdgeRealizationStaleRunning AuthorizeSpawnProfileRunning BeginSpawnExecFresh CommitDormantSeatRunning CommitSpawnMembershipFresh BeginMemberRotationRunning CommitMemberRotationLiveRunning CommitMemberRotationRetiredRunning RetireRunningReleasingArchiveOnly RetireRunningPreservingBindingArchiveOnly RetireStoppedReleasingArchiveOnly RetireStoppedPreservingBindingArchiveOnly RetireMemberArchiveOnly RetireStoppedPreservingBinding RetireMember RetryRuntimeRetireRunning RetryRuntimeRetireStopped RecoverRosterMemberRetirementStartedReleasing RecoverRosterMemberRetirementStartedPreservingBinding CommitMemberRotationLiveStopped CommitMemberRotationRetiredStopped AdmitDestroyMemberRetireLiveRunning AdmitDestroyMemberRetireArchiveOnlyRunning AdmitDestroyMemberRetireAlreadyRetiringSessionRunning AdmitDestroyMemberRetireAlreadyRetiringReleasedSessionRunning ObserveDestroyMemberRetirementArchivedLiveRunning ObserveDestroyMemberRetirementArchivedRetiredRunning ClassifyMemberReleaseRunning ClassifyMemberReleaseStopped ClassifyMemberReleaseCompleted ClassifyMemberReleaseDestroyed RecoverSpawnedMemberPeerEndpointFreshRunning ResolveRuntimeBindingRefusalRunning ResolveRuntimeBindingRefusalStaleRunning ResolveRuntimeBindingRefusalStaleStopped ResolveRuntimeBindingRefusalStaleCompleted ResolveRuntimeBindingRefusalStaleDestroyed ExemptMemberFromDefinitionWiringSeatedRunning ExemptMemberFromDefinitionWiringSeatedStopped CommitMemberRotationLiveKickoffRunning CommitMemberRotationRetiredKickoffRunning CommitMemberRotationLiveKickoffStopped CommitMemberRotationRetiredKickoffStopped ClassifyMemberReleaseStaleRunning ClassifyMemberReleaseStaleStopped ClassifyMemberReleaseStaleCompleted ClassifyMemberReleaseStaleDestroyed BeginMemberRotationSameSessionRunning CommitMemberRotationSameSessionRunning CommitMemberRotationSameSessionStopped CommitMemberRotationSameSessionKickoffRunning CommitMemberRotationSameSessionKickoffStopped RecoverMemberRotationIntentFreshSessionRunning RecoverMemberRotationIntentSameSessionRunning RecoverMemberRotationIntentDestroyingRunning RecoverRosterWiringAlreadyRecovered RecoverExternalPeerWiringRunning RecoverExternalPeerWiringAlreadyRecovered ConvergeRecoveredRosterTopologyPrune ConvergeRecoveredRosterTopologyRetain RespawnRunning RespawnIdentityEntryRefusedRunning RespawnIdentityEntryRefusedStopped TakeOverIdentityEntryAdopting TakeOverIdentityEntryEnded TakeOverIdentityEntryDeferred TakeOverIdentityEntryNotADeclaredEntry TakeOverIdentityEntryMobNotRunningStopped TakeOverIdentityEntryMobNotRunningDestroyed TakeOverIdentityEntryNonAuthoritative ObserveMemberRetirementArchivedLiveHostAdopted ObserveMemberRetirementArchivedRetiredHostAdopted RecoverIdentityEntryAdoptingMarkedRunning RecoverIdentityEntryAdoptingStaleRunning ObserveMemberRetirementArchivedRetiredPreservingTopology RecordMemberCustodyUnrestoredSeatedRunning RecordMemberCustodyUnrestoredSeatedStopped ResolveMemberCustodyRestoredRecordedRunning ResolveMemberCustodyRestoredRecordedStopped RecoverOwnerBridgeSessionRunning RecoverHostBindingRunning RecoverCommittedPlacedSpawnRunning WireMembersPlacedPeerWakeFirstEnd UnwireMembersRunning; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
+  'for action in Plan StaleObservation CancelAfterPlan CancelledAnswer CancelledDeclaration CancelledExtraction ContinueRound OtherAnswer OtherExtraction; do echo "<$action line 1, col 1 to line 1, col 20 of module turn_boundary_audit>: 0:42"; done' \
+  'for action in RecoverRosterMemberRunning RecoverMemberSessionBindingFreshRunning ObserveMemberProgressChangedOpenRunning ObserveMemberProgressChangedIdleRunning ObserveMemberProgressUnchangedIdleRunning ObserveMemberProgressUnchangedOpenHealthyRunning ObserveMemberProgressUnchangedOpenDegradedRunning ObserveMemberProgressUnchangedOpenWedgedRunning ObserveMemberProgressStaleRunning RetireRunningReleasing RetireRunningPreservingBinding RetireRunningNoBinding RetireStoppedReleasing RetireStoppedPreservingBinding RetireStoppedNoBinding RetireAbsentRunning RetireAbsentStopped RetireAbsentCompleted RetireAbsentDestroyed ClassifyMemberBuildDeliveryInactiveStopped ClassifyMemberBuildDeliveryInactiveCompleted ClassifyMemberBuildDeliveryInactiveDestroyed RetireMember SessionIngressDetachedForMobDestroyRunning ObserveRuntimeRetired ObserveRuntimeRetiredStopped ObserveMemberRetirementArchivedLive ObserveMemberRetirementArchivedRetired ObserveMemberRetirementArchivedLiveStopped ObserveMemberRetirementArchivedRetiredStopped ObserveMemberRetirementArchivedAlreadyCleared ObserveMemberRetirementArchivedStaleRuntimeAlreadyCleared ObserveMemberRetirementArchivedAlreadyClearedStopped ObserveMemberRetirementArchivedStaleRuntimeAlreadyClearedStopped BeginPlacedCompletionLifecycleQuiesceFreshStop StopRunning ResumeStopped BeginPlacedCompletionLifecycleQuiesceFresh MarkCompleted DestroyMob RetireAtScopeCurrentRunning RetireAtScopeCurrentStopped RetireAtScopeNoCurrentIncarnationRunning RetireAtScopeNoCurrentIncarnationStopped RetireAtScopeStaleFenceTokenRunning RetireAtScopeStaleFenceTokenStopped RetireAtScopeStaleSessionBindingRunning RetireAtScopeStaleSessionBindingStopped RetireAtScopeMobNotRunningCompleted RetireAtScopeMobNotRunningDestroyed RecoverRosterMemberResetRunning RecoverMemberSessionBindingReplacingRunning RecoverMemberSessionBindingAlreadyCurrentRunning RetireMemberPeerOnly SessionIngressDetachedForMobDestroyStopped RecoverRosterMemberRetiringRunning RecoverRosterMemberRetiringReplay RecoverRosterMemberRetiredRunning RecoverRosterMemberRetiredCurrentAlreadyAbsent RecoverRosterMemberRetiredStaleGeneration RecoverRosterMemberRetiredStaleIncarnation RecoverRosterMemberRetirementStartedReleasing RecoverRosterMemberRetirementStartedReleasingAlreadyApplied RecoverRosterMemberRetirementStartedPreservingBinding RecoverRosterMemberRetirementStartedPeerOnly RecoverRosterMemberAddressabilityRunning ObserveRespawnTopologyAbandonedStaleEndedSuccessor ObserveMemberRetirementArchivedLivePreservingTopology ObserveMemberRetirementArchivedRetiredPreservingTopology ObserveRuntimeDestroyed ObserveRuntimeDestroyedStopped ObserveRuntimeDestroyedCompleted AdmitDestroyCleanup AuditStartRun FinishRunRunning ForceCancelRunning ForceCancelRunningRuntimeNotLive ForceCancelRunningAlreadyRetiring CancelAllWorkRunning; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
+  'for action in RecoverRosterMemberRunning RecoverMemberSessionBindingFreshRunning RecoverMemberSessionBindingAlreadyCurrentRunning RecoverMemberPeerEndpointFreshRunning RegisterMemberPeerRunning RecoverRosterMemberRetiredRunning RecoverMemberRestoreFailureRunning RecoverMemberRestoreHostRefusedRunning SeedMemberResidencyRunning SeedMemberResidencyStopped SeedMemberResidencyCompleted ResolveMemberHostPreparationRunning ResolveMemberHostPreparationStopped ResolveMemberHostPreparationCompleted PlanBootMaterializationWake PlanBootMaterializationVerify PlanBootMaterializationStayDormant SealBootMaterializationPlan WakeMemberAuthorizedRunning WakeMemberJoinedRunning WakeMemberAlreadyLiveRunning WakeMemberRefusedRunning WakeMemberRefusedStopped WakeMemberRefusedCompleted WakeMemberRefusedDestroyed ResolveMemberRevivalBoundRunning ResolveMemberRevivalSucceededRunningLocal ResolveMemberRevivalFailedRunning ResolveMemberRevivalHostRefusedRunning ResolveMemberRevivalRetryableRunning ResolveMemberRevivalRetryableBuildPreparationRunning ResolveMemberBuildPreparationRunning ResolveMemberBuildPreparationStopped ResolveMemberBuildPreparationCompleted AbandonMemberWakeDormantRunning AbandonMemberWakeBrokenRunning ResolveRecreatedMemberSessionSucceededRunningLocal ResolveMemberRevivalBoundStaleStopped ResolveMemberRevivalBoundStaleCompleted ResolveMemberRevivalBoundStaleDestroyed ResolveMemberRevivalSucceededStaleRunning ResolveMemberRevivalSucceededStaleStopped ResolveMemberRevivalSucceededStaleCompleted ResolveMemberRevivalSucceededStaleDestroyed ResolveMemberRevivalFailedStaleRunning ResolveMemberRevivalFailedStaleStopped ResolveMemberRevivalFailedStaleCompleted ResolveMemberRevivalFailedStaleDestroyed ResolveMemberRevivalHostRefusedStaleRunning ResolveMemberRevivalHostRefusedStaleStopped ResolveMemberRevivalHostRefusedStaleCompleted ResolveMemberRevivalHostRefusedStaleDestroyed ResolveMemberRevivalRetryableStaleRunning ResolveMemberRevivalRetryableStaleStopped ResolveMemberRevivalRetryableStaleCompleted ResolveMemberRevivalRetryableStaleDestroyed AbandonMemberWakeStaleRunning AbandonMemberWakeStaleStopped AbandonMemberWakeStaleCompleted AbandonMemberWakeStaleDestroyed ResolveRecreatedMemberSessionSucceededStaleRunning ResolveRecreatedMemberSessionSucceededStaleStopped ResolveRecreatedMemberSessionSucceededStaleCompleted ResolveRecreatedMemberSessionSucceededStaleDestroyed ResolveMemberRevivalSessionCreatedRunning ResolveMemberRevivalSessionCreatedStaleRunning ResolveMemberRevivalSessionCreatedStaleStopped ResolveMemberRevivalSessionCreatedStaleCompleted ResolveMemberRevivalSessionCreatedStaleDestroyed RecoverMemberSeatSessionUnbornRunning RecoverMemberSeatSessionBornRunning AuthorizeSpawnProfileSeatedRunning ObserveRuntimeReady ReleaseMemberMaterializationReleasedRunning ReleaseMemberMaterializationReleasedStopped ReleaseMemberMaterializationReleasedCompleted ReleaseMemberMaterializationStaleRunning ReleaseMemberMaterializationStaleStopped ReleaseMemberMaterializationStaleCompleted ReleaseMemberMaterializationStaleDestroyed BeginMemberReleaseCloseRunning BeginMemberReleaseCloseStopped BeginMemberReleaseCloseCompleted ResolveMemberReleaseClosedRunning ResolveMemberReleaseClosedStopped ResolveMemberReleaseClosedCompleted ResolveMemberReleaseClosedStaleRunning ResolveMemberReleaseClosedStaleStopped ResolveMemberReleaseClosedStaleCompleted ResolveMemberReleaseClosedStaleDestroyed EndMemberReleaseCloseRunning EndMemberReleaseCloseStopped EndMemberReleaseCloseCompleted EndMemberReleaseCloseDestroyed ClassifyMemberLiveMaterializationRevivable ClassifyMemberLiveMaterializationTerminal ClassifyMemberLiveMaterializationTerminalDormant ClassifyPeerNoticeRunning ClassifyPeerNoticeStopped ClassifyPeerNoticeCompleted ClassifyPeerNoticeDestroyed BeginPlacedCompletionLifecycleQuiesceFreshStop StopRunning ResumeStopped BeginPlacedCompletionLifecycleQuiesceFresh CompleteRunning MarkCompleted AdmitDestroyCleanup DestroyMob ShutdownRunning RetireRunningReleasing RetireRunningPreservingBinding RetireStoppedReleasing SessionIngressDetachedForMobDestroyRunning SessionIngressDetachedForMobDestroyStopped ObserveRuntimeRetired ObserveRuntimeRetiredStopped ObserveMemberRetirementArchivedLive ObserveMemberRetirementArchivedRetired ObserveMemberRetirementArchivedLiveStopped ObserveMemberRetirementArchivedRetiredStopped RecoverMemberSessionBindingReplacingRunning BeginExplicitResumeStopped SettleExplicitResumePreparationStopped BeginExplicitResumeReadinessStopped SettleExplicitResumeReadinessStopped AuthorizeExplicitResumeMemberRunning AuthorizeExplicitResumeMemberLiveRunning AuthorizeExplicitResumeMemberJoinRunning ClassifyExplicitResumeMemberLiveRevivable ClassifyExplicitResumeMemberLiveMissing SettleExplicitResumeMemberRunning SettleExplicitResumeMemberReplacedRunning BeginExplicitResumeReadinessRunning SettleExplicitResumeReadinessRunning BeginExplicitResumeTopologyRunning SettleExplicitResumeTopologyRunning FinishExplicitResumeRunning RecoverRosterWiringRunning WireMembersRunning ObserveMemberRetirementArchivedLivePreservingTopology ResolveWiringEdgeRealizationRealizedRunning ResolveWiringEdgeRealizationOwedRunning ResolveWiringEdgeRealizationStaleRunning AuthorizeSpawnProfileRunning BeginSpawnExecFresh CommitDormantSeatRunning CommitSpawnMembershipFresh BeginMemberRotationRunning CommitMemberRotationLiveRunning CommitMemberRotationRetiredRunning RetireRunningReleasingArchiveOnly RetireRunningPreservingBindingArchiveOnly RetireStoppedReleasingArchiveOnly RetireStoppedPreservingBindingArchiveOnly RetireMemberArchiveOnly RetireStoppedPreservingBinding RetireMember RetryRuntimeRetireRunning RetryRuntimeRetireStopped RecoverRosterMemberRetirementStartedReleasing RecoverRosterMemberRetirementStartedPreservingBinding CommitMemberRotationLiveStopped CommitMemberRotationRetiredStopped AdmitDestroyMemberRetireLiveRunning AdmitDestroyMemberRetireArchiveOnlyRunning AdmitDestroyMemberRetireAlreadyRetiringSessionRunning AdmitDestroyMemberRetireAlreadyRetiringReleasedSessionRunning ObserveDestroyMemberRetirementArchivedLiveRunning ObserveDestroyMemberRetirementArchivedRetiredRunning ClassifyMemberBuildDeliveryPending ClassifyMemberBuildDeliveryClear ClassifyMemberReleaseRunning ClassifyMemberReleaseStopped ClassifyMemberReleaseCompleted ClassifyMemberReleaseDestroyed RecoverSpawnedMemberPeerEndpointFreshRunning ResolveRuntimeBindingRefusalRunning ResolveRuntimeBindingRefusalStaleRunning ResolveRuntimeBindingRefusalStaleStopped ResolveRuntimeBindingRefusalStaleCompleted ResolveRuntimeBindingRefusalStaleDestroyed ExemptMemberFromDefinitionWiringSeatedRunning ExemptMemberFromDefinitionWiringSeatedStopped CommitMemberRotationLiveKickoffRunning CommitMemberRotationRetiredKickoffRunning CommitMemberRotationLiveKickoffStopped CommitMemberRotationRetiredKickoffStopped ClassifyMemberReleaseStaleRunning ClassifyMemberReleaseStaleStopped ClassifyMemberReleaseStaleCompleted ClassifyMemberReleaseStaleDestroyed BeginMemberRotationSameSessionRunning CommitMemberRotationSameSessionRunning CommitMemberRotationSameSessionStopped CommitMemberRotationSameSessionKickoffRunning CommitMemberRotationSameSessionKickoffStopped RecoverMemberRotationIntentFreshSessionRunning RecoverMemberRotationIntentSameSessionRunning RecoverMemberRotationIntentDestroyingRunning RecoverRosterWiringAlreadyRecovered RecoverExternalPeerWiringRunning RecoverExternalPeerWiringAlreadyRecovered ConvergeRecoveredRosterTopologyPrune ConvergeRecoveredRosterTopologyRetain RespawnRunning RespawnIdentityEntryRefusedRunning RespawnIdentityEntryRefusedStopped TakeOverIdentityEntryAdopting TakeOverIdentityEntryEnded TakeOverIdentityEntryDeferred TakeOverIdentityEntryNotADeclaredEntry TakeOverIdentityEntryMobNotRunningStopped TakeOverIdentityEntryMobNotRunningDestroyed TakeOverIdentityEntryNonAuthoritative ObserveMemberRetirementArchivedLiveHostAdopted ObserveMemberRetirementArchivedRetiredHostAdopted RecoverIdentityEntryAdoptingMarkedRunning RecoverIdentityEntryAdoptingStaleRunning ObserveMemberRetirementArchivedRetiredPreservingTopology RecordMemberCustodyUnrestoredSeatedRunning RecordMemberCustodyUnrestoredSeatedStopped ResolveMemberCustodyRestoredRecordedRunning ResolveMemberCustodyRestoredRecordedStopped RecoverOwnerBridgeSessionRunning RecoverHostBindingRunning RecoverCommittedPlacedSpawnRunning WireMembersPlacedPeerWakeFirstEnd UnwireMembersRunning; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
   'echo "<ResolveMemberRevivalBoundStaleRunning line 1, col 1 to line 1, col 62 of module model (210 8 210 78)>: 0:490"' \
   'for action in AuditConsumeReviewForEntry AuditConsumeConsentForEntry AuditConsumeReviewRejectedUsed AuditConsumeConsentRejectedAlreadyConsumed AuditAdmitEnteredStep AuditAdmitEnteredStepRejectedMissing AuditAdmitEnteredStepRejectedConsentLinked AuditAdmitEnteredStepRejectedRetired AuditAdmitEnteredStepRejectedNotEntered AuditAdmitEnteredStepRejectedClosing AuditFinishEnteredStepOpen AuditFinishEnteredStepClosing AuditFinishEnteredStepReleases AuditFinishEnteredStepRejectedMissing AuditFinishEnteredStepRejectedNotInFlight AuditReleaseReviewUsed AuditReleaseReviewUsedClosing AuditReleaseReviewRejectedClosing AuditReleaseReviewRejectedMissing AuditRetireReviewRejectedSettled AuditWithdrawConsentRejectedMismatch; do echo "<$action line 1, col 1 to line 1, col 2 of module entered_step_audit>: 1:1"; done' \
   'echo "Error: Invariant NotAuditWitnessCancelWhileStepInFlight is violated."' \
@@ -1236,7 +1309,7 @@ printf '%s\n' \
   'echo "Error: Invariant AuditVisibleOnlyWhileLive is violated."' \
   'echo "Error: Invariant AuditRunScopedUseInItsRun is violated."' \
   'echo "Error: Invariant AuditRunEndOnlyAfterItsRun is violated."' \
-  'for action in AbortSpawnExecActiveRunning RecoverIdentityEntrySeatedRunning RecoverIdentityEntrySeatedStopped AdoptLegacyIdentityEntryAdopted AdoptLegacyIdentityEntryAdoptedUnlisted AdoptLegacyIdentityEntryNameHeldByWorker AdoptLegacyIdentityEntryRetireUnadopted AdoptLegacyIdentityEntryNotAdoptable AdoptLegacyIdentityEntryStaleObservation AdoptLegacyIdentityEntryNotSeated AdoptLegacyIdentityEntryAlreadyAnEntry AdoptLegacyIdentityEntryNonAuthoritative AdoptLegacyIdentityEntryMobNotRunningStopped ProbeMemberAdmissionDuplicateRunning ProbeMemberAdmissionAdmittedRunning ProbeMemberAdmissionIdentityMemberRunning ProbeMemberAdmissionDuplicateStopped ProbeMemberAdmissionAdmittedStopped ProbeMemberAdmissionIdentityMemberStopped ResolveAgentLaneMemberAdmissionAdmittedRunning ResolveAgentLaneMemberAdmissionIdentityMemberRunning ResolveAgentLaneMemberAdmissionAdmittedStopped ResolveAgentLaneMemberAdmissionIdentityMemberStopped ReconcileRunning ReconcileStopped EnsureMemberRunningExisting EnsureMemberRunningMissing DestroyFromAny ResetToRunning DeclareIdentityEntryKept DeclareIdentityEntrySeatOwed DeclareIdentityEntryLifecycleInFlight DeclareIdentityEntryRefusedNameHeldByWorker DeclareIdentityEntryRefusedHostAdopted DeclareIdentityEntryRefusedNonAuthoritative DeclareIdentityEntryMobNotRunningDestroyed SealDeclaredRosterSealed SealDeclaredRosterRefused SealDeclaredRosterNonAuthoritative SealDeclaredRosterMobNotRunningDestroyed UnlistIdentityEntryRemoved RecoverIdentityEntryRetiringMarkedRunning ForgetArchivedSession DeclareIdentityEntryRuntimeModeRestamp DeclareIdentityEntryRoleMigrate DeclareIdentityEntryRoleRotate DeclareIdentityEntryRoleMigrationHeld DeclareIdentityEntryHostedOnFirstUse DeclareIdentityEntryAwaitHeldCreation DeclareIdentityEntryMobNotRunningStopped DeclareIdentityEntryMobNotRunningCompleted SealDeclaredRosterMobNotRunningStopped SealDeclaredRosterMobNotRunningCompleted BeginSpawnExecRemote AbortSpawnExecMaterializePendingRunning BindOwnerBridgeSessionRunning BeginHostBindFreshUnplaced CommitHostBind RecoverIdentityEntryRetiringStaleRunning OpenDeclaredApplyOpened OpenDeclaredApplyBusy OpenDeclaredApplyMobNotRunningStopped OpenDeclaredApplyMobNotRunningCompleted CloseDeclaredApplyRunning CloseDeclaredApplyStopped CloseDeclaredApplyCompleted CommitSpawnMembershipRemote ObserveMemberRetirementArchivedPlacedLiveRunning RetireRemoteReleasingRunning AuthorizeExplicitResumeMemberHeldRunning AdmitResetRunning AdmitResetStopped AdmitResetCompleted BeginPlacedCompletionLifecycleQuiesceStoppedReplay BeginPlacedCompletionLifecycleQuiesceCompletedReplay AuthorizeExplicitResumeMemberHeldStopped OpenDeclaredApplyMobNotRunningDestroyed CloseDeclaredApplyDestroyed; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
+  'for action in AbortSpawnExecActiveRunning RecoverIdentityEntrySeatedRunning RecoverIdentityEntrySeatedStopped AdoptLegacyIdentityEntryAdopted AdoptLegacyIdentityEntryAdoptedUnlisted AdoptLegacyIdentityEntryNameHeldByWorker AdoptLegacyIdentityEntryRetireUnadopted AdoptLegacyIdentityEntryNotAdoptable AdoptLegacyIdentityEntryStaleObservation AdoptLegacyIdentityEntryNotSeated AdoptLegacyIdentityEntryAlreadyAnEntry AdoptLegacyIdentityEntryNonAuthoritative AdoptLegacyIdentityEntryMobNotRunningStopped ProbeMemberAdmissionDuplicateRunning ProbeMemberAdmissionAdmittedRunning ProbeMemberAdmissionIdentityMemberRunning ProbeMemberAdmissionDuplicateStopped ProbeMemberAdmissionAdmittedStopped ProbeMemberAdmissionIdentityMemberStopped ResolveAgentLaneMemberAdmissionAdmittedRunning ResolveAgentLaneMemberAdmissionIdentityMemberRunning ResolveAgentLaneMemberAdmissionAdmittedStopped ResolveAgentLaneMemberAdmissionIdentityMemberStopped ReconcileRunning EnsureMemberRunningExisting EnsureMemberRunningMissing DestroyFromAny ResetToRunning DeclareIdentityEntryKept DeclareIdentityEntrySeatOwed DeclareIdentityEntryLifecycleInFlight DeclareIdentityEntryRefusedNameHeldByWorker DeclareIdentityEntryRefusedHostAdopted DeclareIdentityEntryRefusedNonAuthoritative DeclareIdentityEntryMobNotRunningDestroyed SealDeclaredRosterSealed SealDeclaredRosterRefused SealDeclaredRosterNonAuthoritative SealDeclaredRosterMobNotRunningDestroyed UnlistIdentityEntryRemoved RecoverIdentityEntryRetiringMarkedRunning ForgetArchivedSession DeclareIdentityEntryRuntimeModeRestamp DeclareIdentityEntryRoleMigrate DeclareIdentityEntryRoleRotate DeclareIdentityEntryRoleMigrationHeld DeclareIdentityEntryHostedOnFirstUse DeclareIdentityEntryAwaitHeldCreation DeclareIdentityEntryMobNotRunningStopped DeclareIdentityEntryMobNotRunningCompleted SealDeclaredRosterMobNotRunningStopped SealDeclaredRosterMobNotRunningCompleted BeginSpawnExecRemote AbortSpawnExecMaterializePendingRunning BindOwnerBridgeSessionRunning BeginHostBindFreshUnplaced CommitHostBind RecoverIdentityEntryRetiringStaleRunning OpenDeclaredApplyOpened OpenDeclaredApplyBusy OpenDeclaredApplyMobNotRunningStopped OpenDeclaredApplyMobNotRunningCompleted CloseDeclaredApplyRunning CloseDeclaredApplyStopped CloseDeclaredApplyCompleted CommitSpawnMembershipRemote ObserveMemberRetirementArchivedPlacedLiveRunning RetireRemoteReleasingRunning AuthorizeExplicitResumeMemberHeldRunning AdmitResetRunning AdmitResetStopped AdmitResetCompleted BeginPlacedCompletionLifecycleQuiesceStoppedReplay BeginPlacedCompletionLifecycleQuiesceCompletedReplay AuthorizeExplicitResumeMemberHeldStopped OpenDeclaredApplyMobNotRunningDestroyed CloseDeclaredApplyDestroyed; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
   'echo "Error: Action property NotAuditWitnessCustodyCommit is violated."' \
   'echo "Error: Action property NotAuditWitnessCustodyAborted is violated."' \
   'echo "Error: Action property NotAuditWitnessReplayed is violated."' \
@@ -1517,6 +1590,8 @@ printf '%s\n' \
   'echo "Error: Action property NotAuditWitnessUpdateMigrates is violated."' \
   'echo "Error: Action property NotAuditWitnessUpdateRestamps is violated."' \
   'echo "Error: Action property NotAuditWitnessUpdateOfUnseated is violated."' \
+  'echo "Error: Action property NotAuditWitnessUpdateLive is violated."' \
+  'echo "Error: Action property NotAuditWitnessUpdateRebuild is violated."' \
   'echo "Error: Action property NotAuditWitnessRemovalRetiring is violated."' \
   'echo "Error: Action property NotAuditWitnessRemovalEndsAtTerminal is violated."' \
   'echo "Error: Action property NotAuditWitnessRemovalEndsAtStoppedTerminal is violated."' \
@@ -1611,6 +1686,9 @@ printf '%s\n' \
   'echo "Error: Action property AuditRecordCauseFollowsFacts is violated."' \
   'echo "Error: Invariant AuditRecordExactlyOne is violated."' \
   'echo "Error: Invariant AuditAdmitExactlyOne is violated."' \
+  'echo "Error: Invariant AuditReviewedEditCurrent is violated."' \
+  'echo "Error: Invariant AuditEditKeepsMember is violated."' \
+  'echo "Error: Invariant AuditBuildDeliveryCurrent is violated."' \
   'echo "Error: Action property AuditHeldNeverSeatedDormant is violated."' \
   'echo "Error: Invariant AuditUpdateParity is violated."' \
   'echo "Error: Invariant AuditRemovalExactlyOne is violated."' \
@@ -1723,12 +1801,24 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessQuarantineKeptAcrossReacquire is violated."' \
   'echo "Error: Invariant NotAuditWitnessPoisonKeptAcrossReacquire is violated."' \
   'echo "Error: Invariant NotAuditWitnessFailedOpenRefusesReacquire is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredAfterReacquire is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredTwice is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredThenQuarantined is violated."' \
+  'echo "Error: Invariant NotAuditWitnessWaitingOutRefusal is violated."' \
+  'echo "Error: Invariant NotAuditWitnessLostRefusal is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredSubjectOnly is violated."' \
+  'echo "Error: Invariant FrameExactAnswer is violated."' \
+  'echo "Error: Action property RecoveryFrame is violated."' \
   'echo "Error: Invariant NotAuditWitnessChunkOwnerQuarantined is violated."' \
   'echo "Error: Invariant AuditNoFalseLoss is violated."' \
   'echo "Error: Invariant AuditWaitsAgainOnlyUnrenewed is violated."' \
   'echo "Error: Invariant AuditNoResumeWithoutProof is violated."' \
   'echo "Error: Invariant AuditNoResumeOverForeignBatch is violated."' \
   'echo "Error: Action property AuditClassificationsMonotone is violated."' \
+  'echo "Error: Action property AuditRecoveryRule is violated."' \
+  'echo "Error: Action property AuditScopeGenerations is violated."' \
+  'echo "Error: Action property AuditPoisonTokens is violated."' \
+  'echo "Error: Invariant AuditRecoveryAnswered is violated."' \
   'echo "Error: Invariant no_scope_is_quarantined_and_poisoned is violated."' \
   'echo "Error: Invariant AuditNoReacquireAfterFailedOpen is violated."' \
   'for action in ResolveMemberDispatchAdmissionAskHostRunning ResolveMemberDispatchAdmissionInheritRunning ResolveMemberDispatchAdmissionRefusedRunning ResolveMemberDispatchAdmissionNoneRequiredRunning; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \
@@ -1765,6 +1855,7 @@ printf '%s\n' \
   'echo "Error: Action property NeverEndStillBoundRunning is violated."' \
   'echo "Error: Invariant live_close_replay_running_channel_is_bound_or_revoked is violated."' \
   'echo "Error: Invariant live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended is violated."' \
+  'echo "Error: Action property AuditNewOutcomeRequiresRunningReplay is violated."' \
   'echo "Error: Action property AuditEndKeepsAnOutcomeOnlyForAGoneChannel is violated."' \
   'echo "Error: Action property AuditSubjectIsTheChannelAdmittedLast is violated."' \
   'echo "Error: Invariant NotAuditWitnessToldAndAcknowledged is violated."' \
@@ -1925,6 +2016,14 @@ printf '%s\n' \
   'echo "Error: Invariant AuditACreatedSessionIsOwedAtItsFirstRun is violated."' \
   'echo "Error: Invariant AuditFirstRunIsOwedOnlyToACreatedSession is violated."' \
   'echo "State 1: <Initial predicate>"' \
+  'case "$*" in *peer_message_supersede_audit.tla|*starter_continuation_chain_audit*.tla)' \
+  '  echo '\''/\ phase = "Idle"'\''' \
+  '  echo '\''/\ audit_admission = [tag |-> "none", value |-> "none"]'\''' \
+  '  echo "State 2: <Synthetic admission receipt for the harness contract only>"' \
+  '  echo '\''/\ phase = "Idle"'\''' \
+  '  echo '\''/\ audit_admission = [arm |-> "ResolveAdmissionPlanDefaultQueueKindIdle", phase |-> "Idle", running |-> FALSE, boundary |-> FALSE]'\''' \
+  '  ;;' \
+  'esac' \
   > "$tlc_env_tmp/tlc"
 chmod +x "$tlc_env_tmp/tlc"
 
@@ -2975,6 +3074,25 @@ for lane_stream_pid in $lane_stream_pids; do wait "$lane_stream_pid" || true; do
 lane_stream_pids=""
 rm -rf "$split_tmp" "$census_tmp"
 
+# A guard evaluation with zero successors is not a cancellation witness.
+boundary_tlc_tmp="$(mktemp -d)"
+sed 's/of module turn_boundary_audit>: 0:42/of module turn_boundary_audit>: 42:0/' \
+  "$tlc_env_tmp/tlc" > "$boundary_tlc_tmp/tlc"
+chmod +x "$boundary_tlc_tmp/tlc"
+boundary_rc=0
+boundary_out="$(PATH="$boundary_tlc_tmp:$PATH" \
+  TLC_JAVA_OPTIONS_CAPTURE="$boundary_tlc_tmp/capture" \
+  TLC_JDK_JAVA_OPTIONS_CAPTURE="$boundary_tlc_tmp/capture-jdk" \
+  TLC_WORKERS=1 bash specs/machines/meerkat_machine/turn_boundary_audit.sh 11 2>&1)" || boundary_rc=$?
+if [ "$boundary_rc" != 0 ] \
+  && printf '%s\n' "$boundary_out" | pipe_has -F "turn boundary audit: Plan never fired"; then
+  ok "turn boundary audit refuses a planning action with zero generated states"
+else
+  bad "turn boundary audit missed zero generated states (rc=$boundary_rc)"
+  show_tail boundary-no-generated "$boundary_out"
+fi
+rm -rf "$boundary_tlc_tmp"
+
 # The member residency runner counts an arm printed with TLC's location
 # suffix (the fake above prints one so; the lane parts run it), and still
 # refuses a covered arm that is absent from the coverage block: a copy of the
@@ -3513,7 +3631,7 @@ else
   bad "setup-tlc-ci is missing, unpinned, off the mirror, or no longer reports the jar digest"
 fi
 if [ -z "$(grep -rlF 'tlaplus/tlaplus/releases' .github)" ] \
-  && [ "$(grep -rlF 'uses: ./.github/actions/setup-tlc-ci' .github | sort | tr '\n' ' ')" = ".github/actions/setup-buildbuddy-ci/action.yml .github/workflows/cargo.yml .github/workflows/ci.yml .github/workflows/nightly.yml " ]; then
+  && [ "$(grep -rlF 'uses: ./.github/actions/setup-tlc-ci' .github | sort | tr '\n' ' ')" = ".github/actions/setup-buildbuddy-ci/action.yml .github/workflows/cargo.yml .github/workflows/ci.yml .github/workflows/meta-ci.yml .github/workflows/nightly.yml " ]; then
   ok "every TLC install goes through setup-tlc-ci; no workflow downloads the rolling tlaplus jar"
 else
   bad "a workflow or action installs TLC outside setup-tlc-ci, or downloads the rolling tlaplus jar"

@@ -59,21 +59,25 @@ def validate_gcp_endpoint(value):
     return endpoint
 
 
-def _absolute(value):
+class IapPathError(ValueError):
+    """A host path cannot be used by the optional IAP transport."""
+
+
+def checked_iap_path(value):
     try:
         value = os.fspath(value)
     except TypeError:
-        raise ValueError("Use a checked absolute host path for IAP transport.") from None
+        raise IapPathError("Use a checked absolute host path for IAP transport.") from None
     if (not isinstance(value, str) or not Path(value).is_absolute() or len(value) > 2000
             or any(ord(char) < 32 or ord(char) == 127 for char in value)
             or "%" in value or "~" in value or ".." in Path(value).parts):
-        raise ValueError("Use a checked absolute host path for IAP transport.")
+        raise IapPathError("Use a checked absolute host path for IAP transport.")
     return value
 
 
 def _identity(value):
     try:
-        path = Path(_absolute(value))
+        path = Path(checked_iap_path(value))
         if any(item.is_symlink() for item in (path, *path.parents)):
             raise ValueError
         info, parent = path.lstat(), path.parent.lstat()
@@ -126,8 +130,8 @@ class GcpIapTransport:
         if not callable(verify) or not callable(host_keys):
             raise ValueError("IAP requires host-owned identity and guest key observations.")
         self.verify, self.host_keys, self.identity_file = verify, host_keys, identity_file
-        self.gcloud = _absolute(gcloud_executable)
-        self.home, self.config = _absolute(cli_home), _absolute(cli_config_directory)
+        self.gcloud = checked_iap_path(gcloud_executable)
+        self.home, self.config = checked_iap_path(cli_home), checked_iap_path(cli_config_directory)
 
     def _prefix(self, endpoint, identity):
         command = ["/usr/bin/env", "-i", "HOME=" + self.home, "PATH=" + SAFE_PATH,

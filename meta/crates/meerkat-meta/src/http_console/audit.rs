@@ -43,6 +43,7 @@ pub(super) fn is_audited_console_method(method: &str) -> bool {
             "meta/console/send"
                 | "meta/console/recover_send"
                 | crate::console_voice::VOICE_OPEN_METHOD
+                | crate::console_voice::VOICE_PREPARE_METHOD
                 | "live/webrtc/answer"
         )
         && !method.starts_with("meta/live/")
@@ -188,6 +189,9 @@ impl ConsoleAuditIntent {
 /// one whose id a row cannot keep whole, names a blank mob: such a row is
 /// an administrator's alone.
 fn target_of_a_request(request: &JsonRpcRequest) -> Identifiers {
+    if super::instruction_original::is_method(&request.method) {
+        return super::instruction_original::audit_target(&request.params);
+    }
     let mut target = audit_target(&request.params);
     if request.method != crate::rpc::mob_hosting::MOBS_CREATE {
         return target;
@@ -281,6 +285,11 @@ fn audit_actor(auth: &ConsoleHttpAuthContext) -> ConsoleAuditActor {
         subject: human.map(|human| bounded(human.subject())),
         assurance: kind.assurance(),
         login_scope_digest: human.map(login_scope_digest),
+        mcp_token_id: auth
+            .verification
+            .as_ref()
+            .and_then(|v| v.mcp_token_id())
+            .map(bounded),
     }
 }
 
@@ -302,7 +311,13 @@ fn login_scope_digest(human: &AuthenticatedConsoleHuman) -> String {
 /// The actor fields that name a person: what the audit read leaves out of a
 /// side chat's `meta/fork_member` row for a reader who may not see its
 /// creator.
-const PERSON_FIELDS: [&str; 4] = ["principal", "issuer", "subject", "login_scope_digest"];
+const PERSON_FIELDS: [&str; 5] = [
+    "principal",
+    "issuer",
+    "subject",
+    "login_scope_digest",
+    "mcp_token_id",
+];
 
 /// The mob of the change `row` records: the mob its target names, none
 /// for a change that named no mob. A value that is no id of a mob (a blank

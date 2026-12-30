@@ -223,6 +223,17 @@ export class RpcError extends MetaError {
 export const MOB_EVENTS_STALE_CURSOR_CODE = -32010 as const;
 export const CAPABILITY_UNAVAILABLE_CODE = -32004 as const;
 /**
+ * `meta/query_events` refuses a cursor its event log cannot serve, instead
+ * of answering it short. `data.kind` says which way: rows the query could
+ * have selected were dropped after its `after_seq`, or (with
+ * `require_complete` and no cursor) before the first row kept
+ * ({@link EVENT_LOG_HISTORY_TRIMMED_KIND}); or `after_seq` is past the newest
+ * row, so the cursor is not of this log ({@link EVENT_LOG_CURSOR_AHEAD_KIND}).
+ */
+export const EVENT_LOG_CURSOR_REFUSED_CODE = -32063 as const;
+export const EVENT_LOG_HISTORY_TRIMMED_KIND = "event_log_history_trimmed" as const;
+export const EVENT_LOG_CURSOR_AHEAD_KIND = "event_log_cursor_ahead" as const;
+/**
  * A send named the registered row its input was authored from
  * (`expectedSpecDigest`) and the identity's registered row is no longer that
  * row. Checked before delivery: nothing was submitted.
@@ -315,6 +326,47 @@ export const TOOL_GRANT_REQUEST_REFUSAL_KINDS: ReadonlySet<string> = new Set([
   "invalid_page_limit",
 ]);
 /**
+ * `meta/gating/decide` refused a request for an open question set or alert
+ * that is at fault in one field (JSON-RPC invalid params, `-32602`); nothing
+ * was decided or recorded, and the same `pending_id` takes the corrected
+ * request. The error data is
+ * `{kind: DECISION_FIELD_INVALID_KIND, field: {name, ...}, reason}`.
+ */
+export const DECISION_FIELD_INVALID_KIND = "decision_field_invalid" as const;
+const DECISION_FIELD_NAME_TOKENS = [
+  "decision",
+  "presented_digest",
+  "answers",
+  "answer",
+  "approver_id",
+  "reason",
+] as const;
+/** One field such a refusal names. */
+export type DecisionFieldName = (typeof DECISION_FIELD_NAME_TOKENS)[number];
+/**
+ * The fields such a refusal names, a closed vocabulary: a new field is a
+ * breaking change. `answer` is one entry of `answers` and carries the
+ * `question_id` it answers.
+ */
+export const DECISION_FIELD_NAMES: ReadonlySet<string> = new Set(DECISION_FIELD_NAME_TOKENS);
+const DECISION_FIELD_REASON_TOKENS = [
+  "required",
+  "malformed",
+  "not_accepted",
+  "no_answers",
+  "unknown_question",
+  "repeated_question",
+  "unanswered_given",
+  "unknown_choice",
+  "free_text_not_allowed",
+  "empty_free_text",
+  "free_text_too_long",
+] as const;
+/** One rule a named field breaks. */
+export type DecisionFieldReason = (typeof DECISION_FIELD_REASON_TOKENS)[number];
+/** The rules a named field breaks, a closed vocabulary: a new rule is a breaking change. */
+export const DECISION_FIELD_REASONS: ReadonlySet<string> = new Set(DECISION_FIELD_REASON_TOKENS);
+/**
  * `meta/realm_mcp/*` refused a request (JSON-RPC invalid params, `-32602`);
  * nothing was written. The error data is
  * `{kind: REALM_MCP_REFUSED_KIND, realm_mcp_refusal: {kind, ...}}`.
@@ -338,6 +390,11 @@ export const REALM_MCP_REFUSAL_KINDS: ReadonlySet<string> = new Set([
 export const REALM_MCP_UNAVAILABLE_KIND = "realm_mcp_unavailable" as const;
 /** A realm MCP write began and its result is not known (`-32603`). */
 export const REALM_MCP_OUTCOME_UNKNOWN_KIND = "realm_mcp_outcome_unknown" as const;
+/**
+ * A command for a member host was sent and what the host did with it is not
+ * known; the mob's actor has stopped (`-32602`).
+ */
+export const MOB_HOST_OUTCOME_UNCERTAIN_KIND = "mob_host_command_outcome_uncertain" as const;
 /** The refusal kinds, a closed vocabulary: a new kind is a breaking change. */
 export const FLOW_ROLE_TARGET_REFUSAL_KINDS: ReadonlySet<string> = new Set([
   "role_not_in_flow",
@@ -538,6 +595,139 @@ export class MobEventsStaleError extends RpcError {
       err.method,
       err.data,
     );
+  }
+}
+
+/**
+ * The cursor a `-32063` refusal names to read on with: the gateway's
+ * `data.resume_after_seq`, or, for data without the member, what the
+ * gateway would name (one below the oldest row kept; none for a log that
+ * holds no row).
+ */
+function namedResumeAfterSeq(data: unknown, earliestRetainedSeq: number): number | undefined {
+  const derived = earliestRetainedSeq > 0 ? earliestRetainedSeq - 1 : undefined;
+  if (typeof data !== "object" || data === null || !("resume_after_seq" in data)) {
+    return derived;
+  }
+  const named = (data as Record<string, unknown>).resume_after_seq;
+  if (named === null) return undefined;
+  return typeof named === "number" && Number.isInteger(named) && named >= 0 ? named : derived;
+}
+
+/**
+ * Raised by `queryEvents` when the event log refuses the query's cursor
+ * instead of answering it short (`-32063`).
+ *
+ * One of its two subclasses is raised: {@link EventLogHistoryTrimmedError}
+ * when rows are missing, and {@link EventLogCursorAheadError} when the
+ * cursor is not of this log. Test for this class
+ * ({@link isEventLogCursorRefusedError}) to handle both the same way: pass
+ * `resumeAfterSeq` as the next query's `afterSeq`.
+ *
+ * `afterSeq` is the query's cursor (0 for a query that had none),
+ * `earliestRetainedSeq` and `latestSeq` are the oldest and the newest row
+ * the log holds (0 when it holds none), and `resumeAfterSeq` is the cursor
+ * the gateway names to read on with: one below the oldest row the log
+ * holds, so the next query starts at that row, or `undefined` when the log
+ * holds no row, which means: send no `afterSeq`. A query with it is not
+ * refused again unless further rows were dropped meanwhile.
+ */
+export class EventLogCursorRefusedError extends RpcError {
+  /** The `afterSeq` to read on with; `undefined`: send none. */
+  readonly resumeAfterSeq: number | undefined;
+
+  constructor(
+    message: string,
+    readonly afterSeq: number,
+    readonly earliestRetainedSeq: number,
+    readonly latestSeq: number,
+    requestId: string,
+    method: string,
+    data?: unknown,
+  ) {
+    super(EVENT_LOG_CURSOR_REFUSED_CODE, message, requestId, method, data);
+    this.name = "EventLogCursorRefusedError";
+    this.resumeAfterSeq = namedResumeAfterSeq(data, earliestRetainedSeq);
+  }
+
+  /**
+   * Reify a `-32063` {@link RpcError} into the typed form its `data.kind`
+   * names. A kind this SDK does not list returns `null`: the error stays
+   * the plain {@link RpcError}.
+   */
+  static fromRpcError(err: RpcError): EventLogCursorRefusedError | null {
+    const payload =
+      typeof err.data === "object" && err.data !== null
+        ? (err.data as Record<string, unknown>)
+        : {};
+    const seq = (key: string): number => {
+      const value = payload[key];
+      return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+    };
+    const fields = [
+      err.message,
+      seq("after_seq"),
+      seq("earliest_retained_seq"),
+      seq("latest_seq"),
+      err.requestId,
+      err.method,
+      err.data,
+    ] as const;
+    if (payload.kind === EVENT_LOG_HISTORY_TRIMMED_KIND) {
+      return new EventLogHistoryTrimmedError(...fields);
+    }
+    if (payload.kind === EVENT_LOG_CURSOR_AHEAD_KIND) {
+      return new EventLogCursorAheadError(...fields);
+    }
+    return null;
+  }
+}
+
+/**
+ * Rows the query could have selected are no longer kept.
+ *
+ * The event log keeps its newest rows within its limits. A reader whose
+ * `afterSeq` lies before a dropped row of its selection has lost rows, and
+ * is told so here. So is a query sent with `requireComplete` and no cursor
+ * when rows of its selection were dropped (`afterSeq` is then 0).
+ * `resumeAfterSeq` is one below the oldest row kept: a query with it reads
+ * on from that row.
+ */
+export class EventLogHistoryTrimmedError extends EventLogCursorRefusedError {
+  constructor(
+    message: string,
+    afterSeq: number,
+    earliestRetainedSeq: number,
+    latestSeq: number,
+    requestId: string,
+    method: string,
+    data?: unknown,
+  ) {
+    super(message, afterSeq, earliestRetainedSeq, latestSeq, requestId, method, data);
+    this.name = "EventLogHistoryTrimmedError";
+  }
+}
+
+/**
+ * The query's `afterSeq` is past the newest row of the event log.
+ *
+ * The cursor is not of this log: it was kept from a gateway process that has
+ * since stopped, for one, and the rows that process logged after it are
+ * gone. `resumeAfterSeq` reads every row this log holds: one below its
+ * oldest row, or `undefined` (send no `afterSeq`) while it holds no row.
+ */
+export class EventLogCursorAheadError extends EventLogCursorRefusedError {
+  constructor(
+    message: string,
+    afterSeq: number,
+    earliestRetainedSeq: number,
+    latestSeq: number,
+    requestId: string,
+    method: string,
+    data?: unknown,
+  ) {
+    super(message, afterSeq, earliestRetainedSeq, latestSeq, requestId, method, data);
+    this.name = "EventLogCursorAheadError";
   }
 }
 
@@ -959,6 +1149,84 @@ export class ToolGrantRequestRefusedError extends RpcError {
         ? { ...(refusal as Record<string, unknown>) }
         : {};
     this.refusalKind = typeof this.refusal.kind === "string" ? this.refusal.kind : null;
+  }
+}
+
+/**
+ * What a `decision_field_invalid` refusal names: the field at fault, one of
+ * {@link DECISION_FIELD_NAMES}; for `answer`, one entry of `answers`, the
+ * question that entry answers (`null` for every other field); and the rule
+ * the field breaks, one of {@link DECISION_FIELD_REASONS}.
+ */
+export interface DecisionFieldRefusal {
+  readonly field: DecisionFieldName;
+  readonly questionId: string | null;
+  readonly reason: DecisionFieldReason;
+}
+
+/**
+ * What `data` names; `null` unless it is of kind `decision_field_invalid`
+ * and names a field and a rule of this SDK's vocabularies (an `answer` with
+ * the question it answers).
+ */
+export function parseDecisionFieldRefusal(data: unknown): DecisionFieldRefusal | null {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return null;
+  const payload = data as Record<string, unknown>;
+  if (payload.kind !== DECISION_FIELD_INVALID_KIND) return null;
+  const named = payload.field;
+  if (typeof named !== "object" || named === null || Array.isArray(named)) return null;
+  const { name, question_id: answered } = named as Record<string, unknown>;
+  const reason = payload.reason;
+  if (typeof name !== "string" || !DECISION_FIELD_NAMES.has(name)) return null;
+  if (typeof reason !== "string" || !DECISION_FIELD_REASONS.has(reason)) return null;
+  if (name === "answer" && typeof answered !== "string") return null;
+  return {
+    field: name as DecisionFieldName,
+    questionId: name === "answer" ? (answered as string) : null,
+    reason: reason as DecisionFieldReason,
+  };
+}
+
+/**
+ * `meta/gating/decide` refused a request for an open question set or alert
+ * that is at fault in one field. Nothing was decided or recorded: the
+ * decision is as it was held, and the same `pending_id` takes the corrected
+ * request.
+ *
+ * The gateway answers invalid params (`-32602`) with data `kind`
+ * `"decision_field_invalid"`, the field (`field`, an object tagged by `name`)
+ * and the rule the field breaks (`reason`). `field` is the name of the field
+ * at fault, one of {@link DECISION_FIELD_NAMES}; for `answer`, one entry of
+ * `answers`, `questionId` is the question that entry answers, and it is
+ * `null` for every other field. `reason` is the rule, one of
+ * {@link DECISION_FIELD_REASONS}. `refusal` holds the three.
+ *
+ * Both vocabularies are closed, and this error is raised only for a field
+ * and a rule of them. An answer that names a field or a rule this SDK does
+ * not list, as a later gateway may, stays a plain {@link RpcError} with the
+ * gateway's `data` kept, as does any other `-32602` answer.
+ *
+ * A decision that is no longer open, and a caller who may not decide, are
+ * refused in their own ways and name no field: this error says the decision
+ * was open when the gateway read the request.
+ */
+export class DecisionFieldInvalidError extends RpcError {
+  readonly field: DecisionFieldName;
+  readonly questionId: string | null;
+  readonly reason: DecisionFieldReason;
+
+  constructor(
+    message: string,
+    readonly refusal: DecisionFieldRefusal,
+    requestId = "",
+    method = "",
+    data?: unknown,
+  ) {
+    super(-32602, message, requestId, method, data);
+    this.name = "DecisionFieldInvalidError";
+    this.field = refusal.field;
+    this.questionId = refusal.questionId;
+    this.reason = refusal.reason;
   }
 }
 
@@ -1684,6 +1952,47 @@ export class RealmMcpOutcomeUnknownError extends RpcError {
 }
 
 /**
+ * A bind or a revoke of a member host was sent and what the host did with it
+ * is not known.
+ *
+ * The host took the request and no answer the mob can settle on came back:
+ * none within the wait, or one that does not settle it. It is not a refusal:
+ * the host may have carried the command out. Meerkat does not guess, so the
+ * mob's actor has stopped and the mob takes no further change until the
+ * gateway is started again. `-32602` with data `kind`
+ * `"mob_host_command_outcome_uncertain"`; both must match, and any other
+ * `-32602` answer stays a plain `RpcError`.
+ *
+ * `command` is the command whose outcome is not known (`"bind_host"`,
+ * `"revoke_host"` or `"rebind_host"`; a word this SDK does not know is kept
+ * as it came) and `hostId` the host it was for, each `null` when the gateway
+ * sent none. `actorStopped` is true when the gateway said that the mob's
+ * actor stopped.
+ */
+export class MobHostOutcomeUncertainError extends RpcError {
+  readonly command: string | null;
+  readonly hostId: string | null;
+  readonly actorStopped: boolean;
+
+  constructor(
+    message: string,
+    requestId = "",
+    method = "",
+    data?: unknown,
+  ) {
+    super(-32602, message, requestId, method, data);
+    this.name = "MobHostOutcomeUncertainError";
+    const payload =
+      typeof data === "object" && data !== null && !Array.isArray(data)
+        ? (data as Record<string, unknown>)
+        : {};
+    this.command = typeof payload.command === "string" ? payload.command : null;
+    this.hostId = typeof payload.host_id === "string" ? payload.host_id : null;
+    this.actorStopped = payload.actor_stopped === true;
+  }
+}
+
+/**
  * `meta/run_flow` refused an `idempotency_key` that already admitted a run
  * with other activation params or another binding; the first run stands and
  * no second run was admitted.
@@ -2343,6 +2652,9 @@ export function isRpcError(err: unknown): err is RpcError {
   return (
     candidate.name === "RpcError" ||
     candidate.name === "MobEventsStaleError" ||
+    candidate.name === "EventLogCursorRefusedError" ||
+    candidate.name === "EventLogHistoryTrimmedError" ||
+    candidate.name === "EventLogCursorAheadError" ||
     candidate.name === "CapabilityUnavailableError" ||
     candidate.name === "MemoryBackendUnavailableError" ||
     candidate.name === "ConsoleTimelineReplayUnavailableError" ||
@@ -2362,6 +2674,49 @@ export function isMobEventsStaleError(err: unknown): err is MobEventsStaleError 
     isRpcError(err) &&
     err.code === MOB_EVENTS_STALE_CURSOR_CODE &&
     (err as { name: string }).name === "MobEventsStaleError"
+  );
+}
+
+/**
+ * Structural test for an {@link EventLogCursorRefusedError}, of either kind.
+ * See `isRpcError`.
+ */
+export function isEventLogCursorRefusedError(err: unknown): err is EventLogCursorRefusedError {
+  if (err instanceof EventLogCursorRefusedError) {
+    return true;
+  }
+  if (!isRpcError(err) || err.code !== EVENT_LOG_CURSOR_REFUSED_CODE) {
+    return false;
+  }
+  const name = (err as { name: string }).name;
+  return (
+    name === "EventLogCursorRefusedError" ||
+    name === "EventLogHistoryTrimmedError" ||
+    name === "EventLogCursorAheadError"
+  );
+}
+
+/** Structural test for an {@link EventLogHistoryTrimmedError}. See `isRpcError`. */
+export function isEventLogHistoryTrimmedError(err: unknown): err is EventLogHistoryTrimmedError {
+  if (err instanceof EventLogHistoryTrimmedError) {
+    return true;
+  }
+  return (
+    isRpcError(err) &&
+    err.code === EVENT_LOG_CURSOR_REFUSED_CODE &&
+    (err as { name: string }).name === "EventLogHistoryTrimmedError"
+  );
+}
+
+/** Structural test for an {@link EventLogCursorAheadError}. See `isRpcError`. */
+export function isEventLogCursorAheadError(err: unknown): err is EventLogCursorAheadError {
+  if (err instanceof EventLogCursorAheadError) {
+    return true;
+  }
+  return (
+    isRpcError(err) &&
+    err.code === EVENT_LOG_CURSOR_REFUSED_CODE &&
+    (err as { name: string }).name === "EventLogCursorAheadError"
   );
 }
 

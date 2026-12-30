@@ -1,13 +1,94 @@
 import { render, fireEvent, cleanup } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApprovalAttention, ApprovalCard, DepartedApprovalCard, HostAttentionCard, HostDecideSourcesProvider, PrivateReplyCard } from "./approval-card";
-import { ConversationApprovals } from "./conversation-approvals";
+import { ConversationApprovals, pendingApprovalTurns } from "./conversation-approvals";
 import { ConsoleNavigationProvider } from "../panel-kit";
 import { normalizePendingApproval, type PendingApprovalSnapshot } from "../../../console-core/src/pending-approvals";
 
 afterEach(cleanup);
 const request = normalizePendingApproval({ pending_id: "request:1", action_id: "action:1", action: "Publish release artifacts", rationale: "Make the tested release available", actor_id: "release-bot", deadline_at_ms: 1, payload: { destination: "production", full: "complete request contents" } })!;
 const snapshot = (status: PendingApprovalSnapshot["status"] = "ready"): PendingApprovalSnapshot => ({ scopeKey: "authority", status, requests: [request], decisions: {}, readOnly: false });
+describe("placing requests in a long conversation", () => {
+  it("uses only the latest matching turn and skips unrelated history", () => {
+    const turns = Array.from({ length: 5_000 }, (_, i) => ["i" + i, "i" + (i - 1), "i" + i]);
+    const read = vi.fn((ids: string[]) => ids);
+    const others = Array.from({ length: 520 }, (_, i) => ({
+      ...request, pendingId: "other-" + i, origin: { identity: "other", interactionId: "i" + i },
+    }));
+    const wrong = [
+      { ...request, origin: { identity: "agent", conversationId: "other", interactionId: "i0" } },
+      { ...request, origin: { identity: "agent", conversationId: "here" } },
+      { ...request, actorId: "agent", origin: undefined },
+    ];
+    expect(pendingApprovalTurns(turns, read, [...others, ...wrong], "agent", "here").size).toBe(0);
+    expect(read).not.toHaveBeenCalled();
+    const own = ["i4997", "i4997", "i4999", "i4998"].map((interactionId, i) => ({
+      ...request, pendingId: "here-" + i, origin: { identity: "agent", conversationId: "here", interactionId },
+    }));
+    const matched = pendingApprovalTurns(turns, read, [...others, ...own, ...wrong], "agent", "here");
+    expect(matched).toEqual(new Map([[4999, ["i4999", "i4998"]], [4998, ["i4997"]]]));
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("a large batch of approvals in chat", () => {
+  const requests = Array.from({ length: 520 }, (_, i) => normalizePendingApproval({
+    pending_id: "r" + i, action: "Ship release " + i, action_id: "publish",
+    origin: { identity: "agent", interaction_id: "release" }, risk_tier: i % 2 ? "r3" : "r1",
+    deadline_at_ms: Date.now() + 1_000_000 - i * 1000,
+    rationale: "Check manifest " + i, payload: { unrelated: "private" },
+  })!);
+  const chat = (overrides: Partial<PendingApprovalSnapshot> = {}, onApprovalDecision = vi.fn()) => (
+    <ConversationApprovals approvalIdentity="agent" conversationId="chat" interactionIds={["release"]}
+      onApprovalDecision={onApprovalDecision} approvalSnapshot={{ ...snapshot(), requests, ...overrides }} />
+  );
+  it("finds deadlines across pages, returns focus from review, and acts only on the opened card", () => {
+    const onDecide = vi.fn();
+    const view = render(chat({}, onDecide));
+    const rows = () => view.queryAllByTestId(/^chat-request:/);
+    expect(rows().length).toBe(5);
+    expect(rows()[0].dataset.testid).toBe("chat-request:r519");
+    expect(rows()[0].textContent).toContain("High risk");
+    expect(view.queryAllByTestId(/^gating-action:/).length).toBe(0);
+    fireEvent.change(view.getByLabelText("Select range of approval requests"), { target: { value: "103" } });
+    expect(rows()[4].dataset.testid).toBe("chat-request:r0");
+    fireEvent.click(rows()[4]);
+    expect(view.getByTestId("gating-pending:r0")).toBeTruthy();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(document.activeElement === rows()[4]).toBe(true);
+    fireEvent.change(view.getByLabelText("Select range of approval requests"), { target: { value: "0" } });
+    expect(rows()[0].dataset.testid).toBe("chat-request:r519");
+    const search = view.getByLabelText("Search approval requests");
+    fireEvent.change(search, { target: { value: "private" } });
+    expect(rows().length).toBe(0);
+    fireEvent.change(search, { target: { value: "manifest high 303" } });
+    expect(rows().map(el => el.dataset.testid)).toEqual(["chat-request:r303"]);
+    fireEvent.click(rows()[0]);
+    view.rerender(chat({ requests: requests.slice(1) }, onDecide));
+    expect(onDecide).not.toHaveBeenCalled();
+    fireEvent.click(view.getByTestId("gating-action:r303:approve"));
+    expect(onDecide.mock.calls).toEqual([["r303", "approve"]]);
+    fireEvent.click(view.getByRole("button", { name: "Back to requests" }));
+    expect(view.getByDisplayValue("manifest high 303")).toBeTruthy();
+    expect(document.activeElement === rows()[0]).toBe(true);
+  });
+
+  it("does not substitute a different card when a request closes or the viewer changes", () => {
+    const view = render(chat({ readOnly: true }));
+    fireEvent.click(view.getByTestId("chat-request:r519"));
+    const approve = view.getByTestId("gating-action:r519:approve") as HTMLButtonElement;
+    expect(approve.disabled).toBe(true);
+    view.rerender(chat({ requests: requests.slice(0, -1) }));
+    expect(view.queryAllByTestId(/^gating-pending:/).length).toBe(0);
+    view.rerender(chat());
+    expect(view.queryByTestId("gating-pending:r519")).toBeNull();
+    fireEvent.click(view.getByTestId("chat-request:r518"));
+    view.rerender(chat({ scopeKey: "another viewer" }));
+    expect(view.queryByTestId("gating-pending:r518")).toBeNull();
+    expect(view.getByTestId("chat-request:r518")).toBeTruthy();
+  });
+});
+
 describe("ApprovalCard", () => {
   it("shows the requested approver separately from actor and describes notification IDs as references", () => {
     const routed = normalizePendingApproval({ ...request.raw, requested_approver: "human:reviewer",

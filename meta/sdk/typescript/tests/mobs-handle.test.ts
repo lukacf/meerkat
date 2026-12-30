@@ -45,6 +45,7 @@ import {
 import { IdentitiesHandle, MetaRuntime, MobHandle, SseBridge } from "../src/runtime.js";
 import { workOrderTransfer } from "../src/work-orders.js";
 import { runtimeConfig } from "./runtime-config.js";
+import * as origin from "./fixtures/instruction-origin.js";
 
 // Every wire method `MobHandle` sends. A method that sends a new one adds it
 // here; the last test fails while this list and the handle differ.
@@ -54,7 +55,8 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   meta/agent_definitions/list
   meta/agent_memory/forget meta/agent_memory/forget_in_scope
   meta/agent_memory/keep
-  meta/agent_memory/manifest meta/agent_memory/purge meta/agent_memory/recall
+  meta/agent_memory/manifest meta/agent_memory/pending_promotions
+  meta/agent_memory/purge meta/agent_memory/recall
   meta/agent_memory/remember meta/agent_memory/update
   meta/agent_memory/verdicts
   meta/attach_existing_session
@@ -102,6 +104,7 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   meta/mob_announcements/subscriptions/put
   meta/mob_announcements/subscriptions/resume
   meta/mob_events/query meta/mob_events/subscribe
+  meta/mob_hosts/bind meta/mob_hosts/list meta/mob_hosts/revoke
   meta/mob_labels/delete meta/mob_labels/get meta/mob_labels/set
   meta/mobpacks/apply_operation meta/mobpacks/catalogs meta/mobpacks/create
   meta/mobpacks/delete meta/mobpacks/deploy meta/mobpacks/deploy_command
@@ -138,7 +141,7 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   meta/workgraph/orders/withdraw
   meta/workgraph/policy/escalate
   meta/workgraph/ready meta/workgraph/release meta/workgraph/snapshot
-  meta/workgraph/update
+  meta/workgraph/unblock meta/workgraph/update
   `
     .split(/\s+/)
     .filter((name) => name !== ""),
@@ -212,6 +215,7 @@ const RENAMED: Readonly<Record<string, readonly [string, string, string]>> = {
 // What stays the runtime's alone: its own lifecycle and wiring, the calls
 // that are the host's whichever mob is named, and a helper of its own.
 const RUNTIME_ONLY: readonly string[] = [
+  "files", // Console HTTP file routes address only the launch mob.
   "connect",
   "shutdown",
   "lastGatewayTermination",
@@ -221,6 +225,7 @@ const RUNTIME_ONLY: readonly string[] = [
   "sseBridge",
   "mobHandle",
   "mob",
+  "listIdentities",
   "realmMcpServers",
   "realmMcpInstall",
   "realmMcpSetSecret",
@@ -306,6 +311,9 @@ const ARGS: Readonly<Record<string, Args>> = {
   announcementMemberGet: () => [member],
   announcementRoleTemplatePut: () => ["x", "x", { mobId: "mob-a", role: "worker" }, ["topic"]],
   announcementSubscriptionPut: () => ["x", "x", member, ["topic"]],
+  // A binding descriptor is an object: its text is refused before anything
+  // is sent.
+  bindHost: () => [{}],
   liveCommitInputActive: () => [active()],
   liveConnect: () => ["x", { profileId: "profile-1" }, playbackOwner],
   liveExperimentalStatus: () => [pending()],
@@ -675,7 +683,7 @@ describe("the handle of a launch's own mob names no mob on the wire", () => {
         .filter((method) => !MULTIPART_ALWAYS.has(method))
         .sort(),
     );
-    assert.equal(WIRE_METHODS.size, 179);
+    assert.equal(WIRE_METHODS.size, 184);
     assert.equal(IDENTITY_FIRST_WIRE_METHODS.size, 31);
     for (const method of IDENTITY_FIRST_WIRE_METHODS) assert.equal(WIRE_METHODS.has(method), false);
   });
@@ -1023,9 +1031,14 @@ describe("a handle for a mob named by its id", () => {
     assert.equal((rt.mobHandle() as unknown as { _runtime: MetaRuntime })._runtime, rt);
     assert.notEqual(view, rt);
     assert.ok(view instanceof MetaRuntime);
-    // Whatever it sent, the view has its two send paths and nothing else, and
-    // can take nothing more; what was learned of the gateway is the runtime's.
-    assert.deepEqual(Object.getOwnPropertyNames(view).sort(), ["_rpc", "sseBridge"]);
+    // Whatever it sent, the view has its three send paths and nothing else,
+    // and can take nothing more; what was learned of the gateway is the
+    // runtime's.
+    assert.deepEqual(Object.getOwnPropertyNames(view).sort(), [
+      "_consoleRpc",
+      "_rpc",
+      "sseBridge",
+    ]);
     assert.equal(Object.isFrozen(view), true);
     assert.deepEqual(Object.getOwnPropertyNames(rt).sort(), heldBefore);
     // It reads the runtime's state as it is now ...
@@ -1038,6 +1051,38 @@ describe("a handle for a mob named by its id", () => {
     assert.throws(() => view.setRustHttpBase("http://127.0.0.1:11"), TypeError);
     assert.equal((rt as unknown as Record<string, unknown>)._running, true);
     assert.equal(rt.rustHttpBaseUrl, "http://127.0.0.1:10");
+  });
+
+  it("the view names its mob on the Console route", async () => {
+    // No call of a handle takes this path of the runtime today; the view
+    // still answers for it, so a call that takes it later names its mob.
+    const run = newRun();
+    const rt = newRuntime(run, { features: [MOB_ADDRESSING] });
+    const view = (rt.mob("mob-b") as unknown as { _runtime: MetaRuntime })._runtime;
+    const posted: Sent[] = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      assert.equal(new URL(String(url)).pathname, "/console/rpc");
+      const payload = JSON.parse(String(init?.body));
+      posted.push(asSent(payload));
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: payload.id, result: {} }));
+    }) as typeof fetch;
+    try {
+      await view._consoleRpc("meta/console/list_identities", {});
+      // The runtime's own call names no mob: the listing is the host's.
+      await rt.listIdentities();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.deepEqual(posted, [
+      { method: "meta/console/list_identities", params: { mob_id: "mob-b" } },
+      { method: "meta/console/list_identities", params: {} },
+    ]);
+    // The capability was read once, for the view; nothing else went by stdio.
+    assert.deepEqual(
+      run.transport.map((sent) => sent.method),
+      ["meta/capabilities"],
+    );
   });
 });
 
@@ -1053,6 +1098,9 @@ function publicFunctions(owner: { prototype: object }): string[] {
 
 // Arguments for the calls of the long-term agents a text does not serve.
 const IDENTITIES_ARGS: Readonly<Record<string, unknown[]>> = {
+  instructionOriginReserve: [origin.options, () => ({ accepted: false })],
+  instructionOriginComplete: [origin.link, () => ({ accepted: false })],
+  instructionOriginVerify: [origin.reader, origin.link, () => ({ accepted: false })],
   create: [[{ name: "worker-1", profile: "worker" }], { requestId: "request-1" }],
   update: ["worker-1", { expectedSpecDigest: "digest-1", requestId: "request-1", set: {} }],
   archive: ["worker-1", { expectedSpecDigest: "digest-1", requestId: "request-1" }],
@@ -1866,7 +1914,7 @@ describe("stop, resume, redefine and destroy a mob of the host", () => {
 // of them takes a `mobId` of its own. The same agent name under two handles
 // is two agents, each with its own memory.
 
-// The nine memory calls: what each is given here, its wire method, and the
+// The ten memory calls: what each is given here, its wire method, and the
 // params that leave besides the mob.
 const MEMORY_CALLS: Readonly<Record<string, readonly [unknown[], string, Record<string, unknown>]>> = {
   rememberAgentMemory: [
@@ -1904,6 +1952,8 @@ const MEMORY_CALLS: Readonly<Record<string, readonly [unknown[], string, Record<
     "meta/agent_memory/manifest",
     { identity: "scribe", tier: "full" },
   ],
+  // The promotions that wait name no agent: the mob is all that leaves.
+  pendingAgentMemoryPromotions: [[], "meta/agent_memory/pending_promotions", {}],
   listAgentMemoryVerdicts: [
     ["scribe", { cursor: "7:m-1", limit: 8 }],
     "meta/agent_memory/verdicts",
@@ -1933,7 +1983,7 @@ const NO_IDENTITY_CONTEXT = {
 };
 
 describe("an agent's memory and the long-term agents, mob by mob", () => {
-  it("the memory calls are the handle's nine", () => {
+  it("the memory calls are the handle's ten", () => {
     assert.deepEqual(
       NAMES.filter((name) => name.includes("AgentMemory")),
       Object.keys(MEMORY_CALLS).sort(),

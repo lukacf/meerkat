@@ -9,18 +9,20 @@
 # unbound channel settles Cancelled; restart recovery, which passes the
 # completed turn behind a recorded classification, settles it as recorded;
 # and a channel whose delegation intake the coordinator closed admits no
-# delegation.
+# delegation. An interaction abandoned while queued never authorizes a new
+# worker, including after the channel closes; a non-abandoned delegation
+# keeps the post-close start behavior checked by the existing goals.
 #
 # usage: live_delegation_admitted_start_after_close_audit.sh <max-steps> [--mutants] [extra tlc args...]
 #
 # Derives the TLC config from the generated ci.cfg next to this script (every
 # generated constant and invariant, unchanged), then adds the audit's finite
-# model values, its five safety invariants, its step bound and its
+# model values, its six safety invariants, its step bound and its
 # deterministic-prefix constraint. It runs TLC once with every generated
 # invariant (safety), then once per goal with that goal as an extra
 # invariant, and requires TLC to report each goal violated: the bound
 # provably reaches every post-close arm, so the invariants are not vacuously
-# true. With --mutants it then seeds fourteen defects into a copy of the
+# true. With --mutants it then seeds fifteen defects into a copy of the
 # generated model and requires the audit to refuse each: eight restore the
 # bound-channel-only guards of one family of arms (reconciliation confirmed;
 # reconciliation as a conflict or missing; worker start; consequential
@@ -35,7 +37,9 @@
 # one lets the restart reconciliation refuse the completed turn behind a
 # recorded classification, which must make every restart goal unreachable;
 # and one drops the closed intake from both admission arms, which
-# AuditNoAdmissionAfterIntakeClose must refuse.
+# AuditNoAdmissionAfterIntakeClose must refuse. The fifteenth removes only
+# interaction_not_abandoned from the three worker-start arms; the reachable
+# queued-abandonment cut must violate AuditAbandonedQueuedNeverStarts.
 # Nothing is hand-copied, so a DSL change regenerates ci.cfg and the audit
 # follows it; an anchor this script expects but cannot find fails the run
 # instead of silently narrowing the check.
@@ -80,7 +84,7 @@ write_cfg() {
   replace_exact_line "SPECIFICATION Spec" "SPECIFICATION AuditSpec" "${cfg}"
   replace_exact_line "  SessionIdValues = {}" '  SessionIdValues = {"sessionid_1"}' "${cfg}"
   replace_exact_line "  AgentRuntimeIdValues = {}" '  AgentRuntimeIdValues = {"runtime_1"}' "${cfg}"
-  replace_exact_line "  SessionLlmIdentityValues = {}" '  SessionLlmIdentityValues = {"identity_1"}' "${cfg}"
+  replace_exact_line "  SessionLlmIdentityValues <- SessionLlmIdentityValuesCi" '  SessionLlmIdentityValues <- AuditIdentityValues' "${cfg}"
   replace_exact_line "  OperationIdValues = {}" '  OperationIdValues = {"operation_1"}' "${cfg}"
   replace_exact_line "  StringValues = {}" '  StringValues = {"", "channel_a", "channel_b", "profile_1", "pending_a", "owner_1", "ready_1", "activation_a", "lease_1", "digest_s", "append_boot", "append_2", "digest_1", "commit_1", "interaction_1", "turn_1", "worker_1", "authority_1", "continuation_1", "digest_c"}' "${cfg}"
   replace_exact_line "INVARIANTS" "INVARIANTS
@@ -88,7 +92,8 @@ write_cfg() {
   AuditStaleBindingNeverServes
   AuditClosedChannelHoldsNoWorkerCount
   AuditRevokedBlockedIsCancelled
-  AuditNoAdmissionAfterIntakeClose${extra}" "${cfg}"
+  AuditNoAdmissionAfterIntakeClose
+  AuditAbandonedQueuedNeverStarts${extra}" "${cfg}"
   replace_exact_line "CONSTANTS" "CONSTANTS
   AuditMaxSteps = ${max_steps}" "${cfg}"
   replace_exact_line "  CiStateConstraint" "  AuditStateConstraint" "${cfg}"
@@ -138,6 +143,7 @@ if [[ "${tlc_status}" != "0" ]] \
 fi
 
 goals=(
+  AuditNeverAbandonedQueuedAfterClose
   AuditNeverConfirmedAfterClose
   AuditNeverUnconfirmedAfterClose
   AuditNeverAuthorizedAfterClose
@@ -374,6 +380,26 @@ for arm in ("AdmitLiveDelegation", "AdmitLiveInteractionDelegation"):
         text = text[:start] + block.replace(guard, "") + text[end:]
 open(path, "w").write(text)
 PY
-  echo "live delegation admitted start after close audit refused 14 mutants"
+  # Exact regression control: remove the newly generated abandonment guard
+  # only from worker-start authorization. Refuse missing/duplicate anchors;
+  # parser/setup errors cannot satisfy the named safety-invariant result.
+  mutate worker_start_ignores_abandonment violated AuditAbandonedQueuedNeverStarts - <<'PYMUTANT'
+import os
+path = os.environ["MODEL"]
+text = open(path).read()
+guard = "\n    /\\ ~((interaction_id \\in live_abandoned_interactions))"
+for phase in ("Idle", "Attached", "Running"):
+    name = f"AuthorizeLiveDelegationWorkerStart{phase}("
+    start = text.find("\n" + name)
+    assert start >= 0, f"{name} not found"
+    end = text.find("\n\n", start + 1)
+    assert end > start, f"{name} boundary not found"
+    block = text[start:end]
+    count = block.count(guard)
+    assert count == 1, f"expected one abandonment guard in {name}, found {count}"
+    text = text[:start] + block.replace(guard, "", 1) + text[end:]
+open(path, "w").write(text)
+PYMUTANT
+  echo "live delegation admitted start after close audit refused 15 mutants"
 fi
-echo "live delegation admitted start after close audit passed at model_step_count <= ${max_steps} (14 goals reached)"
+echo "live delegation admitted start after close audit passed at model_step_count <= ${max_steps} (15 goals reached)"

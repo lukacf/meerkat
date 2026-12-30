@@ -10,6 +10,8 @@ export const CONSOLE_REST_PATHS = {
   gatingStream: "/console/gating/stream",
   legacySend: "/console/send",
   sendRecover: "/console/send/recover",
+  mcp: "/console/mcp",
+  mcpToken: "/console/mcp/token",
   mcpAppsResolve: "/console/mcp-apps/resolve",
   mcpAppsReadResource: "/console/mcp-apps/read-resource",
   mcpAppsCallTool: "/console/mcp-apps/call-tool",
@@ -77,12 +79,21 @@ export const CONSOLE_RPC_METHODS = {
   agentMemoryForgetInScope: "meta/agent_memory/forget_in_scope",
   agentMemoryPurge: "meta/agent_memory/purge",
   workgraphSnapshot: "meta/workgraph/snapshot",
+  decisionLedgerList: "meta/workgraph/decisions/list",
+  decisionLedgerCreate: "meta/workgraph/decisions/create",
+  decisionLedgerUpdate: "meta/workgraph/decisions/update",
+  decisionLedgerDelete: "meta/workgraph/decisions/delete",
+  decisionLedgerRevoke: "meta/workgraph/decisions/revoke",
+  decisionLedgerSpend: "meta/workgraph/decisions/spend",
   workgraphEvents: "meta/workgraph/events",
   workgraphGet: "meta/workgraph/get",
   workgraphGoalStatus: "meta/workgraph/goal/status",
   workgraphClaim: "meta/workgraph/claim",
   workgraphRelease: "meta/workgraph/release",
+  workgraphUnblock: "meta/workgraph/unblock",
   workgraphClose: "meta/workgraph/close",
+  workgraphDispose: "meta/workgraph/dispose",
+  workgraphUpdate: "meta/workgraph/update",
   workgraphGoalConfirm: "meta/workgraph/goal/confirm",
   workgraphGoalRequestClose: "meta/workgraph/goal/request_close",
   workgraphAttentionPause: "meta/workgraph/attention/pause",
@@ -114,6 +125,8 @@ export const CONSOLE_RPC_METHODS = {
   identityOperation: "meta/identity/operation",
   identityDirectory: "meta/identity/directory",
   identityTools: "meta/identity/tools",
+  identityRoutingStatus: "meta/identity/routing_status",
+  identityResolvedTools: "meta/identity/resolved_tools",
   identityAdopt: "meta/identity/adopt",
   identityChangesHold: "meta/identity/changes_hold",
   identityPlan: "meta/identity/plan",
@@ -244,12 +257,21 @@ export const CONSOLE_PER_MOB_RPC_METHODS = [
   CONSOLE_RPC_METHODS.scheduleDelete,
   CONSOLE_RPC_METHODS.deliveryHistory,
   CONSOLE_RPC_METHODS.workgraphSnapshot,
+  CONSOLE_RPC_METHODS.decisionLedgerList,
+  CONSOLE_RPC_METHODS.decisionLedgerCreate,
+  CONSOLE_RPC_METHODS.decisionLedgerUpdate,
+  CONSOLE_RPC_METHODS.decisionLedgerDelete,
+  CONSOLE_RPC_METHODS.decisionLedgerRevoke,
+  CONSOLE_RPC_METHODS.decisionLedgerSpend,
   CONSOLE_RPC_METHODS.workgraphEvents,
   CONSOLE_RPC_METHODS.workgraphGet,
   CONSOLE_RPC_METHODS.workgraphGoalStatus,
   CONSOLE_RPC_METHODS.workgraphClaim,
   CONSOLE_RPC_METHODS.workgraphRelease,
+  CONSOLE_RPC_METHODS.workgraphUnblock,
   CONSOLE_RPC_METHODS.workgraphClose,
+  CONSOLE_RPC_METHODS.workgraphDispose,
+  CONSOLE_RPC_METHODS.workgraphUpdate,
   CONSOLE_RPC_METHODS.workgraphGoalConfirm,
   CONSOLE_RPC_METHODS.workgraphGoalRequestClose,
   CONSOLE_RPC_METHODS.workgraphAttentionPause,
@@ -281,6 +303,8 @@ export const CONSOLE_PER_MOB_RPC_METHODS = [
   CONSOLE_RPC_METHODS.identityOperation,
   CONSOLE_RPC_METHODS.identityDirectory,
   CONSOLE_RPC_METHODS.identityTools,
+  CONSOLE_RPC_METHODS.identityRoutingStatus,
+  CONSOLE_RPC_METHODS.identityResolvedTools,
   CONSOLE_RPC_METHODS.identityAdopt,
   CONSOLE_RPC_METHODS.identityChangesHold,
   CONSOLE_RPC_METHODS.identityPlan,
@@ -363,6 +387,8 @@ export const CONSOLE_MEMBER_PARAMS_BY_METHOD: Readonly<Record<string, readonly s
   [CONSOLE_RPC_METHODS.identityRemove]: ["name"],
   [CONSOLE_RPC_METHODS.identityGet]: ["name"],
   [CONSOLE_RPC_METHODS.identityTools]: ["name"],
+  [CONSOLE_RPC_METHODS.identityRoutingStatus]: ["identity"],
+  [CONSOLE_RPC_METHODS.identityResolvedTools]: ["identity"],
   [CONSOLE_RPC_METHODS.identityAdopt]: ["name"],
   [CONSOLE_RPC_METHODS.identityPlan]: ["name"],
   [CONSOLE_RPC_METHODS.identitySettlePreparation]: ["name"],
@@ -448,3 +474,39 @@ export const CONSOLE_MOBS_SELECTOR_HOST_LIST_METHODS = [
   CONSOLE_RPC_METHODS.consoleAttention,
   CONSOLE_RPC_METHODS.consoleAudit,
 ] as const;
+
+// Other gateways one Console page reads (contract v0.6.0, #/listed_gateways).
+//
+// A host can list other gateways for its Console. The page reads the list
+// from its own experience document and asks each listed gateway directly,
+// with the credentials the browser holds for that gateway. A listed gateway
+// answers a page of another origin only when its own host lists that origin.
+
+/** The member of the experience document that lists the host's gateways. */
+export const CONSOLE_GATEWAYS_FIELD = "gateways";
+
+/** The members of a listed gateway. */
+export const CONSOLE_GATEWAY_FIELDS = ["id", "name", "base_url"] as const;
+
+/** The most gateways a host lists. */
+export const CONSOLE_GATEWAYS_LIMIT = 16;
+
+/**
+ * The refusal a gateway answers a listed origin while its access control is
+ * off: the HTTP status, the word of `error` and the word of `reason`. The
+ * RPC routes answer this form too, not a JSON-RPC error. Closed: a client
+ * matches these words and no message.
+ */
+export const CONSOLE_REMOTE_REACH_REFUSAL = {
+  status: 403,
+  error: "remote_reach_refused",
+  reason: "access_control_off",
+} as const;
+
+/**
+ * The methods and the request headers a gateway's cross-origin answer
+ * allows. The headers are the ones the Console sets itself on a request to
+ * a gateway; the browser's own are not listed.
+ */
+export const CONSOLE_CROSS_ORIGIN_METHODS = ["GET", "POST"] as const;
+export const CONSOLE_CROSS_ORIGIN_REQUEST_HEADERS = ["content-type", "last-event-id"] as const;

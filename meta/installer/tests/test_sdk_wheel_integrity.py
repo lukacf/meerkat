@@ -134,6 +134,56 @@ def test_toolkit_0910_requires_its_exact_selected_meta_version(meta_version, req
         check_pair(pair)
 
 
+def numeric(version):
+    return tuple(int(part) for part in version.split("."))
+
+
+def test_a_refused_pair_names_both_sides():
+    with pytest.raises(integrity.WheelIntegrityError) as refused:
+        check_pair((InertWheel("meerkat-meta", version="0.9.9"),
+                    InertWheel("meerkat-toolkit", version="0.9.5", meta_version="0.9.7")))
+    assert str(refused.value) == ("Toolkit 0.9.5 native-host must require exactly the selected Meta SDK version "
+        "0.9.9; it requires Meta 0.9.7.")
+    for distribution, label, supported, pair in (
+            ("meerkat-meta", "Meta", integrity.SUPPORTED_META_VERSIONS,
+                (InertWheel("meerkat-meta", version="0.9.8"), InertWheel("meerkat-toolkit", meta_version="0.9.8"))),
+            ("meerkat-toolkit", "Toolkit", integrity.SUPPORTED_TOOLKIT_VERSIONS,
+                (InertWheel("meerkat-meta"), InertWheel("meerkat-toolkit", version="0.9.8")))):
+        with pytest.raises(integrity.WheelIntegrityError) as refused:
+            check_pair(pair)
+        start = f"The selected {label} SDK version 0.9.8 is not supported by this byte reader, which reads {label} "
+        sentence = str(refused.value)
+        assert sentence.startswith(start) and sentence.endswith(".")
+        # Every version this reader takes, once, in the order of releases:
+        # 0.9.10 after 0.9.9, not after 0.9.1.
+        assert sentence[len(start):-1].split(", ") == sorted(supported, key=numeric)
+
+
+@pytest.mark.parametrize("requirement", [
+    "meerkat-meta>=0.9.0; extra == 'native-host'",
+    "meerkat-meta==0.9.0; extra == 'other'",
+    "meerkat-meta[anything]==0.9.0; extra == 'native-host'",
+])
+def test_a_requirement_that_is_no_other_exact_version_is_not_named_as_one(pair, requirement):
+    wheel = pair[1]
+    wheel.metadata["METADATA"] = wheel.metadata["METADATA"].replace(
+        b'meerkat-meta==0.9.0; extra == "native-host"', requirement.encode())
+    with pytest.raises(integrity.WheelIntegrityError) as refused:
+        check_pair(pair)
+    assert str(refused.value) == ("Toolkit 0.9.0 native-host must require exactly the selected Meta SDK version "
+        "0.9.0; its requirement is not that one version under the native-host extra alone.")
+
+
+def test_a_selected_version_that_has_not_the_form_of_one_is_not_printed(pair):
+    content, pin = pair[0].selected()
+    hostile = "0.9.0\x1b[31m; rm"
+    with pytest.raises(integrity.WheelIntegrityError) as refused:
+        check_pair(pair, meta=(content, replace(pin, version=hostile)))
+    sentence = str(refused.value)
+    assert sentence.startswith("The selected Meta SDK version (unreadable) is not supported by this byte reader")
+    assert "\x1b" not in sentence and "rm" not in sentence
+
+
 def test_meta_091_cannot_relabel_selected_090_bytes():
     meta = InertWheel("meerkat-meta")
     toolkit = InertWheel("meerkat-toolkit", meta_version="0.9.1")

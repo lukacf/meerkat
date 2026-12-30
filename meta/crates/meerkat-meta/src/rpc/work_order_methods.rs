@@ -13,6 +13,9 @@
 //! - `orders/get` reads one order the caller is a party of; `orders/list`
 //!   lists the caller's orders through Core's filter; `orders/pending` is
 //!   the list of the caller's orders that are still offered.
+//! - `orders/list` with `all: true` lists every order of the door's mob to
+//!   an operator of the host, each as `orders/get` reads it for that
+//!   caller.
 //! - A caller that may view both mobs of a pair of the host's exchange
 //!   follows the orders between them. At the door of the pair's OFFERING
 //!   mob, `orders/list` with a filter that names the pair in `exchange`
@@ -42,10 +45,16 @@
 //!   principal is bound to nobody and Core refuses it (`actor_required`).
 //! - **The operator mark.** The host door's own principal carries it, and a
 //!   console caller where the host enforces no access control or whose
-//!   access view allows `runtime.admin`. It counts for one act: the
-//!   sever of an order the caller is no party of. Any other caller that is
-//!   no party of an order is told of it what it is told of an order that
-//!   does not exist.
+//!   access view allows `runtime.admin`. It counts for an order the
+//!   caller is no party of: the read of one by its id, the list of every
+//!   order of the mob (which is that read made for each of them), and
+//!   the sever of one whose holder is gone. Any other caller that is no
+//!   party of an order is told of it what it is told of an order that
+//!   does not exist, and is refused the list of every order with the
+//!   console's own refusal of `runtime.admin`, before any order is read.
+//!   The door sets the mark itself, from the surface a request came in
+//!   on and that surface's own access view: no request field and no
+//!   name a caller supplies stands in for it.
 //! - **The follower's mark.** For a read that names a pair the door asks,
 //!   itself and for that one request, whether its caller may view both
 //!   mobs of the pair: for each of the two, that it is the launch mob or a
@@ -73,10 +82,14 @@
 //! - **The host's answers.** The door installs the answers Core asks about
 //!   the acceptor of a new offer: the member's seat from the mob's roster,
 //!   and how the member stands under the host's exchange declaration.
-//! - **A member by name.** `acceptor: {kind: "member", member}` is lowered
-//!   to the member's owner key of this mob. The door does not look the
-//!   member up: a name no member holds is answered by Core, with its one
-//!   refusal about an acceptor.
+//! - **Addressing a member.** Core maps an exact `member_id` or a durable
+//!   `identity` to the owner key in this door's mob. Only the RPC door
+//!   accepts the `member` shorthand. Core checks the recipient's seat.
+//! - **An agent key that holds a name alone.** Core's local designation
+//!   with an agent key that has no mob before its id names the member of
+//!   this door's mob that the id names: it is written as that member's key
+//!   before the door's own checks and before Core reads it
+//!   ([`acceptor_by_member_id`]).
 //! - **One answer about the acceptor.** Core answers every failure on the
 //!   acceptor's side of a new offer with one refusal,
 //!   `authority_not_live`. A member hidden from the caller is offered as a
@@ -97,8 +110,9 @@
 use meerkat::{
     OfferWorkOrderRequest, WorkActor, WorkAdmissionKey, WorkCounterpartPartyRef, WorkExchangeId,
     WorkGraphService, WorkOrderDesignation, WorkOrderDisclosure, WorkOrderError, WorkOrderFilter,
-    WorkOrderHostFacts, WorkOrderId, WorkOrderInput, WorkOrderInputRequest, WorkOrderObservation,
-    WorkOrderRefusal, WorkOrderRole, WorkOrderState, WorkOwnerKey,
+    WorkOrderHostFacts, WorkOrderId, WorkOrderInput, WorkOrderInputRequest,
+    WorkOrderMemberAcceptor, WorkOrderObservation, WorkOrderRefusal, WorkOrderRole, WorkOrderState,
+    WorkOwnerKey,
 };
 use serde_json::{Map, Value, json};
 
@@ -131,6 +145,13 @@ pub(crate) const WORK_ORDER_MUTATE_METHODS: &[&str] = &[
 /// bound its host's part, and the caller may read its orders. A client
 /// checks for this before it shows work orders.
 pub const WORK_ORDERS_FEATURE: &str = "work_orders.v1";
+
+/// `meta/capabilities.feature_capabilities` name of a door that lists every
+/// order of its mob to its caller: `orders/list` takes `all: true`. Named
+/// beside [`WORK_ORDERS_FEATURE`], and only to an operator of the host
+/// ([`console_operator`]; the host door's own caller is one). A client
+/// checks for this before it asks for that list.
+pub const WORK_ORDERS_ALL_FEATURE: &str = "work_orders.all.v1";
 
 /// A work order refusal of Core's, relayed: `data.kind` is the refusal's own
 /// code, and the message its own text. One number for every refusal.
@@ -242,10 +263,18 @@ fn door_principal(surface: &WorkgraphSurface<'_>) -> Option<WorkOwnerKey> {
 fn door_operator(surface: &WorkgraphSurface<'_>) -> bool {
     match surface {
         WorkgraphSurface::HostStdin => true,
-        WorkgraphSurface::Console { access, .. } => access.is_some_and(|view| {
-            !view.enforced() || view.allows(crate::access::ACTION_RUNTIME_ADMIN)
-        }),
+        WorkgraphSurface::Console { access, .. } => console_operator(*access),
     }
+}
+
+/// Whether a console caller with this access view is an operator of the
+/// host on work orders: the host enforces no access control, or the view
+/// allows `runtime.admin`. A caller the console has no view of is none.
+/// The console's `meta/capabilities` asks this too, so that it names
+/// [`WORK_ORDERS_ALL_FEATURE`] to exactly the callers the door serves that
+/// list.
+pub(crate) fn console_operator(access: Option<&crate::access::AccessView>) -> bool {
+    access.is_some_and(|view| !view.enforced() || view.allows(crate::access::ACTION_RUNTIME_ADMIN))
 }
 
 /// The service a door caller acts through: bound to the caller, asking the
@@ -403,39 +432,113 @@ async fn following(
     }
 }
 
-/// Lower `acceptor: {kind: "member", member}` to the member's owner key in
-/// this mob, in place. Any other form is Core's own and is left as it is.
-fn lower_member_acceptor(
-    mob_id: &meerkat_mob::MobId,
+/// The acceptor `acceptor` with its member named by member id, where it is
+/// Core's local designation of an owner by an agent key that names a
+/// member. `None` where nothing changes: an acceptor that is no such
+/// designation (a principal's key, the other side of an exchange, one this
+/// function cannot read), and one whose key holds the member id already.
+///
+/// Two spellings of such a key are read:
+///
+/// - **A mob member's key**, `mob/<mob>/agent/<member>`. Its member part is
+///   read as a member's name or as a member id
+///   ([`crate::member_comms_id::work_order_acceptor_member_id`]) and the key
+///   is written again with the member id, in the mob the key names.
+/// - **An agent key that holds a name alone**, with no mob before it: what
+///   a member writes as the owner of an item it claims as itself. It names
+///   the member of this surface's mob (`mob`) that its id names, read in
+///   the same way, and is written as that member's key. An id that forms no
+///   member key (it holds a slash) names no member and is left as written,
+///   and so is every such key on a surface that states no mob.
+///
+/// A member is seated under a member id, and acts by the key that holds
+/// it. Core pins the acceptor of an order under the key the offer named,
+/// and tells an order's parties by that key. An offer whose key held a
+/// name that is no member id named no member, and was answered
+/// `authority_not_live`. An offer to an agent key that held a name alone
+/// was admitted and named nobody: Core takes a key that has not the mob's
+/// agent form for an owner outside any mob, asks the host nothing about
+/// it, and stores the order under it with no seat, and no caller can act
+/// as that party. The order door and a member's own offer tool both ask
+/// this before Core reads the acceptor, so the order is stored under the
+/// key the member acts by.
+///
+/// It reads the acceptor's own words and the mob of the surface it was
+/// given on, and nothing else: no roster, no caller. What may be offered to
+/// the member the key then names is decided after it, by the same checks as
+/// for a key that held the member id.
+pub(crate) fn acceptor_by_member_id(
+    mob: Option<&meerkat_mob::MobId>,
+    acceptor: &Value,
+) -> Option<Value> {
+    let designation = serde_json::from_value::<WorkOrderDesignation>(acceptor.clone()).ok()?;
+    let WorkOrderDesignation::Local { key, .. } = &designation else {
+        return None;
+    };
+    let key = match key.as_mob_agent() {
+        Some(owner) => {
+            let member =
+                crate::member_comms_id::work_order_acceptor_member_id(owner.agent_identity);
+            if member == owner.agent_identity {
+                return None;
+            }
+            WorkOwnerKey::mob_agent(owner.mob_id, member.as_ref()).ok()?
+        }
+        // No member's name holds a slash (an identity's name may not, and
+        // no member id does), and the name rule would spell one: such an id
+        // names no member.
+        None if key.kind == meerkat::WorkOwnerKind::Agent && !key.id.contains('/') => {
+            let member = crate::member_comms_id::work_order_acceptor_member_id(&key.id);
+            WorkOwnerKey::mob_agent(mob?.as_str(), member.as_ref()).ok()?
+        }
+        None => return None,
+    };
+    serde_json::to_value(WorkOrderDesignation::local(key)).ok()
+}
+
+/// The RPC door's `member` shorthand has the same spelling rules as a
+/// local agent key. It is separate from the two native typed addresses.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RpcMemberAcceptor {
+    Member { member: String },
+}
+
+/// A principal offers in the mob of this RPC door. Resolve each address
+/// exactly once before checking the caller's view and the member's privacy.
+/// The member tool has its own actor and never uses this door.
+fn lower_rpc_acceptor(
+    mob: &meerkat_mob::MobId,
     object: &mut Map<String, Value>,
 ) -> Result<(), JsonRpcError> {
-    let Some(acceptor) = object.get("acceptor").and_then(Value::as_object) else {
+    let Some(acceptor) = object.get_mut("acceptor") else {
         return Ok(());
     };
-    if acceptor.get("kind").and_then(Value::as_str) != Some("member") {
-        return Ok(());
+    if let Some(named) = WorkOrderMemberAcceptor::from_acceptor(acceptor) {
+        let designation = named.designation(mob.as_str()).map_err(invalid_params)?;
+        *acceptor = to_result_value(&designation);
+    } else if acceptor.is_object()
+        && let Ok(RpcMemberAcceptor::Member { member }) =
+            serde_json::from_value::<RpcMemberAcceptor>(acceptor.clone())
+    {
+        if member.chars().any(char::is_control) {
+            return Err(invalid_params(
+                "acceptor.member must not contain control characters",
+            ));
+        }
+        let member = member.trim();
+        if member.is_empty() || member.contains('/') {
+            return Err(invalid_params(
+                "acceptor.member must be nonempty and contain no slash",
+            ));
+        }
+        let id = crate::member_comms_id::work_order_acceptor_member_id(member);
+        let key = WorkOwnerKey::mob_agent(mob.as_str(), id.as_ref()).map_err(invalid_params)?;
+        *acceptor = to_result_value(&WorkOrderDesignation::local(key));
+    } else if let Some(named) = acceptor_by_member_id(Some(mob), acceptor) {
+        *acceptor = named;
     }
-    let member = acceptor
-        .get("member")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| invalid_params("acceptor.member must be a non-empty string"))?
-        .to_string();
-    if acceptor.len() != 2 {
-        return Err(invalid_params(
-            "acceptor of kind member takes member and nothing else",
-        ));
-    }
-    let key = meerkat_mob::lower_agent_identity_owner_key(
-        mob_id,
-        &meerkat_mob::AgentIdentity::from(member.as_str()),
-    )
-    .map_err(invalid_params)?;
-    object.insert(
-        "acceptor".to_string(),
-        to_result_value(&WorkOrderDesignation::local(key)),
-    );
+    // Other designations and malformed inputs go to the strict request parser.
     Ok(())
 }
 
@@ -491,21 +594,19 @@ fn offer_an_unseen_member_as_nobody(
 /// carried to the other side. A caller that follows the pair is told that
 /// much of an order it reads, and nothing of why ([`following`] says who
 /// is told): the cause is on the exchange's read, at the host's own door.
-fn not_yet_carried_among(host: Option<&WorkOrderHost>, pair: &str, orders: &Value) -> Vec<Value> {
+fn not_yet_carried_among(
+    host: Option<&WorkOrderHost>,
+    pair: &str,
+    orders: &[meerkat::WorkOrderRead],
+) -> Vec<Value> {
     let Some(host) = host else {
         return Vec::new();
     };
-    let waiting = host.offers_not_carried(pair);
+    let offers = host.passed_offers(pair);
     orders
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|order| order.get("id"))
-        .filter(|id| {
-            id.as_str()
-                .is_some_and(|id| waiting.iter().any(|waits| waits == id))
-        })
-        .cloned()
+        .iter()
+        .filter(|order| offers.not_yet_carried(&order.id))
+        .map(|order| to_result_value(&order.id))
         .collect()
 }
 
@@ -627,7 +728,9 @@ pub(crate) async fn handle_work_order_method(
             if object.contains_key("counterpart_order") {
                 return Err(invalid_params("counterpart_order is not accepted"));
             }
-            lower_member_acceptor(&mob_id, &mut object)?;
+            // Before the door's own checks of the acceptor: they read the
+            // member the key names, as Core does.
+            lower_rpc_acceptor(&mob_id, &mut object)?;
             offer_an_unseen_member_as_nobody(&mob_id, &surface, &mut object);
             refuse_a_private_acceptor(admission, &surface, &object).await?;
             let request: OfferWorkOrderRequest = serde_json::from_value(Value::Object(object))
@@ -723,10 +826,7 @@ pub(crate) async fn handle_work_order_method(
             // order as without the pair.
             if told
                 && let (Some(pair), Some(host)) = (followed.as_deref(), host)
-                && host
-                    .offers_not_carried(pair)
-                    .iter()
-                    .any(|waits| waits == order_id.as_str())
+                && host.passed_offers(pair).not_yet_carried(&order.id)
                 && let Some(read) = read.as_object_mut()
             {
                 read.insert("not_yet_carried".to_string(), json!(true));
@@ -734,6 +834,16 @@ pub(crate) async fn handle_work_order_method(
             Ok(read)
         }
         "meta/workgraph/orders/list" | "meta/workgraph/orders/pending" => {
+            // `all` is the list's own word for every order of the mob. It
+            // is no member of Core's filter: the pending list, which is
+            // the caller's own by its meaning, refuses it as any unknown
+            // field.
+            let every = method == "meta/workgraph/orders/list"
+                && match object.remove("all") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(all)) => all,
+                    Some(_) => return Err(invalid_params("all must be a boolean")),
+                };
             let mut filter: WorkOrderFilter = if method == "meta/workgraph/orders/pending" {
                 // What is still offered, in the part the caller names:
                 // `acceptor` (offered to the caller) or `offerer` (offered by
@@ -757,6 +867,27 @@ pub(crate) async fn handle_work_order_method(
                     .map_err(|error| invalid_params(format!("the filter is invalid: {error}")))?
             };
             filter.realm_id = None;
+            if every {
+                // The caller that reads any one order by its id is the one
+                // that is listed them: an operator of the host. Any other
+                // caller is refused the grant an operator holds, in the
+                // console's own words for a refused grant, before an order
+                // is read. The mark is judged at this request, so a cursor
+                // of an earlier page grants nothing.
+                if !door_operator(&surface) {
+                    return Err(crate::http_console::member_access_denied(
+                        crate::access::ACTION_RUNTIME_ADMIN,
+                        None,
+                    ));
+                }
+                // A pair's orders are followed, reduced, by a list that
+                // names the pair and nothing else.
+                if filter.exchange.is_some() {
+                    return Err(invalid_params(
+                        "all is not accepted with exchange: a pair is followed without it",
+                    ));
+                }
+            }
             // A list that names a pair is the follower's page where the
             // caller follows that pair at this door. Core serves a filter
             // that selects by anything else as without the mark, and the
@@ -771,11 +902,15 @@ pub(crate) async fn handle_work_order_method(
                 }
                 _ => (service, false),
             };
-            let (orders, next_cursor) = service
-                .orders_page(filter)
-                .await
-                .map_err(order_error_to_rpc)?;
-            let orders = to_result_value(&orders);
+            // Every order of the mob is Core's page for an operator the
+            // host marked, which the door did above where its caller is
+            // one; the caller's own orders otherwise.
+            let page = if every {
+                service.operator_orders_page(filter).await
+            } else {
+                service.orders_page(filter).await
+            };
+            let (orders, next_cursor) = page.map_err(order_error_to_rpc)?;
             // To a caller that follows the pair the list names (one the
             // door marked as an observer of it, and the host door's own
             // principal), the list names, beside its orders, those among
@@ -787,6 +922,7 @@ pub(crate) async fn handle_work_order_method(
                 .filter(|_| told)
                 .map(|pair| not_yet_carried_among(host, pair, &orders))
                 .unwrap_or_default();
+            let orders = to_result_value(&orders);
             let mut answer = json!({ "orders": orders, "next_cursor": next_cursor });
             if !not_yet_carried.is_empty()
                 && let Some(answer) = answer.as_object_mut()

@@ -36,6 +36,9 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+// The harness holds more than this target uses (a launch's own result, the
+// readers of the gateway's standard error).
+#[allow(dead_code)]
 #[path = "support/gateway_process.rs"]
 mod gateway_process;
 #[path = "support/gateway_shutdown.rs"]
@@ -143,6 +146,9 @@ fn row(label: &str, console: Console) -> Row {
         mob_config: mob_config(),
         roster: vec![roster_spec(MEMBER, "worker")],
         auth_config,
+        candidate: false,
+        runtime_options: None,
+        host_tools: None,
     });
     Row {
         gateway,

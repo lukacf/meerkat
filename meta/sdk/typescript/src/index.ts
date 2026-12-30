@@ -25,8 +25,27 @@
  * ```
  */
 
+// -- Shared files ---------------------------------------------------------
+
+export {
+  FilesClient, FileRequestError, FileIntegrityError, FileRestartRequiredError,
+  fileRevisionToWire, parseFileRevision, filePrincipalToWire, parseFilePrincipal,
+} from "./files.js";
+export type {
+  FileGrant, FileLimits, FileMessage, FileMessageReceipt, FilePage, FilePageOptions,
+  FilePrincipal, FileRequestCode, FileRevision, FileShare, FileUpload, FileUploadOptions,
+  FileUploadStatus, FileUsage, FileVersion,
+} from "./files.js";
+export {
+  FILE_ERROR_CODES, FILE_OPERATIONS, FILE_RIGHTS, FILE_STATUSES, MAX_CHUNK_BYTES,
+} from "./file-contract.generated.js";
+export type {
+  FileErrorCode, FileOperation, FileRight, FileStatus,
+} from "./file-contract.generated.js";
+
 // -- Builder + Runtime ----------------------------------------------------
 
+export { GatingDecision } from "./approval-operations.js";
 export { Meta, MetaBuilder } from "./builder.js";
 export type { ForkInstructionPolicy, MemberRestore, MetaBuilderConfig } from "./builder.js";
 export {
@@ -61,6 +80,8 @@ export type {
   ExperimentalLiveExecutionProfileConfig,
   ExperimentalLiveGatewayConfig,
   OpenAiLiveGatewayConfig,
+  OpenAiLiveStdioConfig,
+  ConsoleVoiceGatewayConfig,
   OpenAiLiveSummaryConfig,
   LiveAuthBindingRef,
   LiveAssistantOutputAddress,
@@ -73,6 +94,7 @@ export type {
   LivePlaybackOwnerReadiness,
   LivePlaybackOwner,
   PendingLiveChannelHandle,
+  SupersededLiveOwner,
   LivePlaybackCompleteResult,
   LiveReplacementRequired,
   LiveTransportBootstrap,
@@ -91,6 +113,7 @@ export {
 export {
   AGENT_SEATS,
   AGENT_TOOL_REASONS,
+  DISPLAY_GROUP_LABEL,
   IDENTITY_CHANGES,
   IDENTITY_OUTCOMES,
   INSTRUCTION_NEXT_SESSION_REASONS,
@@ -132,6 +155,7 @@ export type {
   DirectoryOptions,
   DirectoryPeer,
   DirectoryProfile,
+  DirectoryRequester,
   IdentityChange,
   IdentityChangeOptions,
   IdentityChangePlan,
@@ -203,6 +227,14 @@ export { textBlock, imageBlock, imageBlobBlock, toolContent, ToolResultContent }
 export type { ContentBlock } from "./tool-content.js";
 export { parseToolCallRequester } from "./tool-requester.js";
 export type { RequesterPrincipal, ToolCallRequester } from "./tool-requester.js";
+// One call of a host tool: its time limit, its cut, and its dedupe key.
+export {
+  HOST_TOOL_CALL_CUT_REASONS,
+  HostToolCallCutError,
+  parseHostToolCallCut,
+  parseToolCallDedupeKey,
+} from "./host-tool-call.js";
+export type { HostToolCall, HostToolCallCut, ToolCallDedupeKey } from "./host-tool-call.js";
 
 export {
   parseForkBuildSource,
@@ -210,6 +242,7 @@ export {
   validateToolArtifactRef,
   type ForkBuildSource,
   type ToolArtifactRef,
+  type ToolDiscovery,
   type MobMemberBinding,
 } from "./models.js";
 // The members' native realm and auth binding (`runtime_options`).
@@ -263,14 +296,30 @@ export type {
 } from "./agent-builder.js";
 export { CallbackDispatcher } from "./agent-builder.js";
 
+// -- Private instruction origins ------------------------------------------
+
+export type {
+  InstructionArchiveRequest, InstructionEdit, InstructionMessageRef, InstructionOriginArchive,
+  InstructionOriginLink, InstructionOriginReader, InstructionOriginReservation,
+  ReserveInstructionOriginOptions,
+} from "./instruction-origin.js";
+
 // -- Durable decisions ------------------------------------------------------
 
 export type {
+  DecisionApproverAudience,
   DecisionAttestation,
+  DecisionAudience,
+  DecisionCanonicalPart,
   DecisionDecideOptions,
   DecisionIngressDeclaration,
   DecisionListOptions,
+  DecisionPresentationLink,
+  DecisionPresentationOptions,
+  DecisionRenderingShown,
+  DecisionReviewerAudience,
 } from "./decisions.js";
+export { DecisionPresentation } from "./decisions.js";
 export {
   DECIDE_INSIDE_TOOL_CALLBACK_KIND,
   DecideInsideToolCallbackError,
@@ -289,6 +338,12 @@ export {
   RpcError,
   MobEventsStaleError,
   MOB_EVENTS_STALE_CURSOR_CODE,
+  EventLogCursorRefusedError,
+  EventLogHistoryTrimmedError,
+  EventLogCursorAheadError,
+  EVENT_LOG_CURSOR_REFUSED_CODE,
+  EVENT_LOG_HISTORY_TRIMMED_KIND,
+  EVENT_LOG_CURSOR_AHEAD_KIND,
   CAPABILITY_UNAVAILABLE_CODE,
   CONSOLE_TIMELINE_REPLAY_UNAVAILABLE_CODE,
   STALE_DELIVERY_SCOPE_CODE,
@@ -307,6 +362,14 @@ export {
   TRANSCRIPT_REVISION_CONFLICT_KIND,
   TOOL_GRANT_REQUEST_REFUSED_KIND,
   TOOL_GRANT_REQUEST_REFUSAL_KINDS,
+  DECISION_FIELD_INVALID_KIND,
+  DECISION_FIELD_NAMES,
+  DECISION_FIELD_REASONS,
+  parseDecisionFieldRefusal,
+  type DecisionFieldName,
+  type DecisionFieldReason,
+  type DecisionFieldRefusal,
+  MOB_HOST_OUTCOME_UNCERTAIN_KIND,
   REALM_MCP_OUTCOME_UNKNOWN_KIND,
   REALM_MCP_REFUSED_KIND,
   REALM_MCP_REFUSAL_KINDS,
@@ -368,6 +431,8 @@ export {
   SystemRowPruneRefusedError,
   TranscriptRevisionConflictError,
   ToolGrantRequestRefusedError,
+  DecisionFieldInvalidError,
+  MobHostOutcomeUncertainError,
   RealmMcpOutcomeUnknownError,
   RealmMcpRefusedError,
   RealmMcpUnavailableError,
@@ -403,6 +468,9 @@ export {
   MetaRpcError,
   isRpcError,
   isMobEventsStaleError,
+  isEventLogCursorRefusedError,
+  isEventLogHistoryTrimmedError,
+  isEventLogCursorAheadError,
 } from "./errors.js";
 export type { GatewayCleanup } from "./errors.js";
 
@@ -423,6 +491,8 @@ export {
   parseCapabilitiesResult,
   parseReconcileResult,
   parseSpawnResult,
+  parseProfileMemberSpawnResult,
+  KICKOFF_NOTICES,
   parseKeepAliveConfig,
   parseEventEnvelope,
   parseSubscribeResult,
@@ -440,6 +510,10 @@ export {
   parseAgentMemoryKeepResult,
   parseAgentMemoryUpdateResult,
   parseAgentMemoryManifestResult,
+  parsePendingMemoryPromotion,
+  parsePendingMemoryPromotionsResult,
+  parsePendingPromotionGate,
+  parsePendingPromotionSource,
   parseMemoryStoreInfo,
   parseMemoryIndexResult,
   parseCallToolResult,
@@ -517,6 +591,7 @@ export {
   parseAgentBuildDraft,
   agentBuildDraftToDict,
   parseIdentityStatus,
+  parseConsoleIdentityRecord,
   parseWakeRefusal,
   parseReplacedSession,
   parseIdentityConvergence,
@@ -588,8 +663,12 @@ export {
   supportsFlowRunIdempotencyKey,
   MOB_ADDRESSING,
   supportsMobAddressing,
+  EVENT_LOG_RETENTION,
+  supportsEventLogRetention,
   HOSTED_MOBS,
   supportsHostedMobs,
+  CONSOLE_MCP,
+  supportsConsoleMcp,
   WORK_ORDERS_V1,
   supportsWorkOrders,
   WORK_ORDERS_LAUNCH_DECLARATION_V1,
@@ -609,6 +688,11 @@ export {
   parseMobRedefineResult,
   parseMobDestroyResult,
   parseMobStanding,
+  parseMobHostCapabilities,
+  parseMobHostStatus,
+  parseMobHosts,
+  parseMobBindHostResult,
+  parseMobRevokeHostResult,
   parseAnnouncementMember,
   parseAnnouncement,
   parseAnnounceResult,
@@ -635,6 +719,7 @@ export {
 
 export type {
   StatusResult,
+  RetryingMember,
   StorageDoctorResult,
   StorageDoctorFinding,
   StorageSummary,
@@ -646,6 +731,11 @@ export type {
   MobRedefineReceipt,
   MobRedefineResult,
   MobDestroyResult,
+  MobHostBindPhase,
+  MobHostCapabilities,
+  MobHostStatus,
+  MobBindHostResult,
+  MobRevokeHostResult,
   MobMembersStanding,
   MobStanding,
   MobStandingComposed,
@@ -691,11 +781,16 @@ export type {
   ReconcileResult,
   SpawnResult,
   SpawnMemberResult,
+  KickoffNotices,
+  ProfileMemberSpawnOptions,
+  ProfileMemberSpawnResult,
   KeepAliveConfig,
   EventEnvelope,
   SubscribeResult,
   SendMessageResult,
   RoutingResolution,
+  DeliveryAttempt,
+  DeliveryStatus,
   DeliveryResult,
   DeliveryHistoryResult,
   MemoryAssertion,
@@ -714,6 +809,10 @@ export type {
   AgentMemoryKeepResult,
   AgentMemoryUpdateResult,
   AgentMemoryManifestResult,
+  PendingMemoryPromotion,
+  PendingMemoryPromotionsResult,
+  PendingPromotionGate,
+  PendingPromotionSource,
   MemoryStoreInfo,
   MemoryIndexResult,
   CallToolResult,
@@ -726,6 +825,7 @@ export type {
   GatingEvaluateResult,
   GatingDecisionResult,
   GatingWithdrawResult,
+  GatingAuditPage,
   GatingAuditEntry,
   GatingOrigin,
   GatingPendingEntry,
@@ -790,6 +890,7 @@ export type {
   LoopRecord,
   LoopIterationRecord,
   EventQuery,
+  QueryEventsOptions,
   ErrorEvent,
   ErrorCategoryValue,
   SessionCreatedContext,
@@ -812,6 +913,7 @@ export type {
   AgentBuildDraft,
   AgentBuildDraftToolOptions,
   IdentityStatus,
+  ConsoleIdentityRecord,
   IdentityViewState,
   WakeRefusal,
   ReplacedSession,
@@ -947,6 +1049,8 @@ export type {
   WorkOrderPairSide,
   WorkOrderAcceptor,
   WorkOrderOffer,
+  WorkOrderFiles,
+  WorkOrderFileResult,
   WorkOrderListOptions,
   WorkOrderGetOptions,
   WorkOrderPendingOptions,
@@ -974,6 +1078,12 @@ export {
   isRunFailed,
   isTurnCompleted,
   isToolCallRequested,
+  MODEL_FALLBACK_SKIP_REASONS,
+  isModelFallbackEvent,
+  isModelFallbackStaged,
+  isModelFallbackSkipped,
+  isModelFallbackCommitted,
+  isModelFallbackTargetFailed,
   EventStream,
 } from "./events.js";
 
@@ -995,6 +1105,14 @@ export type {
   ToolExecutionStartedEvent,
   ToolExecutionCompletedEvent,
   UnknownEvent,
+  ModelFallbackEvent,
+  ModelFallbackStagedEvent,
+  ModelFallbackSkippedEvent,
+  ModelFallbackCommittedEvent,
+  ModelFallbackTargetFailedEvent,
+  ModelFallbackModel,
+  ModelFallbackRetry,
+  ModelFallbackSkipReason,
   MobEventEnvelope,
   AgentEventEnvelope,
 } from "./events.js";
@@ -1052,6 +1170,8 @@ export type {
   FetchLike,
   FetchLikeResponse,
   GatewayTransportFactory,
+  InitProgress,
+  InitProgressHandler,
   PersistentTransportOptions,
   PersistentTransportStdioSlot,
   TransportTermination,

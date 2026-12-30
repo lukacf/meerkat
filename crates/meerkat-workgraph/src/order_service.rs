@@ -87,7 +87,11 @@
 //!   at binding ([`WorkGraphService::as_order_operator`]); Core cannot
 //!   tell one from any other principal, so an unmarked principal is a
 //!   party of an order or nobody. A marked operator reads ONE order by its
-//!   id, for the version its sever must name, and lists none.
+//!   id, for the version its sever must name, and lists none: its own page
+//!   holds its own orders. The page of every order of its scope is a
+//!   separate read the host asks for by name
+//!   ([`WorkGraphService::operator_orders_page`]), made of that read by
+//!   id, and refused without the mark.
 //! - **A holder on the other side of an exchange is ended by the other
 //!   side.** The offerer's and an operator's sever of such an order is
 //!   `counterpart_decides`. The other side ends its half by its closure,
@@ -324,6 +328,16 @@ pub trait WorkOrderHostFacts: Send + Sync {
     /// back into the WorkGraph store here, and take no lock that a writer
     /// of the store may hold.
     ///
+    /// This is called on the thread the store runs its write on, which
+    /// need not be the caller's: the SQLite store runs the step, and with
+    /// it this call, on a blocking thread of the runtime, and `commit`
+    /// then runs there for as long as the write takes. It is called once,
+    /// synchronously, and the guard is the host's for exactly that call:
+    /// nothing here may lean on the calling task (a task-local value, a
+    /// guard the task already holds) or on being on a worker thread of the
+    /// runtime. The caller may be gone by then (a tool call past its
+    /// deadline): the step is still committed only inside this hold.
+    ///
     /// The write is the fact, whatever is answered after it: a step whose
     /// `commit` the host invoked is that step's own outcome, and a hold
     /// that did not invoke `commit` wrote nothing. Of the holds that
@@ -364,9 +378,13 @@ pub trait WorkOrderHostFacts: Send + Sync {
     /// input. It is a prompt and not the record: a notice is lost when
     /// the process ends between the commit and the call, and the stored
     /// orders of the exchange are what a host reads to find every move.
-    /// It must not block and must not panic: it runs on the caller's task
-    /// after the order has moved, so a panic in it fails a caller whose
-    /// input was committed.
+    /// It must not block and must not panic. It runs in the step's unit
+    /// (`WorkGraphService::unit`): on the caller's task while the caller
+    /// is there, where a panic in it fails a caller whose input was
+    /// committed; and on a task of the unit's own where the caller was
+    /// dropped while the step waited in the store, where a panic in it
+    /// fails nobody. A step that was committed is told either way, so the
+    /// notice can come after the call that made the step is gone.
     ///
     /// The default does nothing, and that is the true answer of a host
     /// that mirrors no half to another side: it has nobody to prompt, and
@@ -382,7 +400,8 @@ pub trait WorkOrderHostFacts: Send + Sync {
     /// [`WorkGraphService::get_order`] and for each order of a
     /// [`WorkGraphService::orders_page`], for an order the reader offered
     /// to the other side of an exchange whose stored state is `offered`
-    /// (and for an operator the host marked, on its one read by id). The
+    /// (and for an operator the host marked, on its read of an order by its
+    /// id and on each order of its page of every order). The
     /// answer is shown to that reader as it is given
     /// ([`WorkOrderRead::carried`]) and decides nothing: no input stands on
     /// it, no commit holds it and nothing is written. A host that mirrors
@@ -767,8 +786,13 @@ pub enum WorkOrderHostAnswer {
 }
 
 /// The host's answers one order input stands on, held across its commit.
-struct HeldAnswers<'a> {
-    facts: &'a dyn WorkOrderHostFacts,
+///
+/// The service owns it: the store may take it to the thread it runs the
+/// commit on ([`WorkGraphStore::commit_order_step_held`]), where the host's
+/// hold is then asked.
+struct HeldAnswers {
+    facts: Option<Arc<dyn WorkOrderHostFacts>>,
+    file: Option<(Arc<dyn crate::WorkOrderFileAuthority>, Box<WorkOrder>)>,
     answers: Vec<WorkOrderHostAnswer>,
     /// The host answered that it could not hold the answers
     /// ([`WorkOrderHoldAnswer::CouldNotHold`]). The store tells only
@@ -780,9 +804,22 @@ struct HeldAnswers<'a> {
     could_not_hold: AtomicBool,
 }
 
-impl WorkOrderCommitHold for HeldAnswers<'_> {
+impl WorkOrderCommitHold for HeldAnswers {
     fn commit_if_current(&self, commit: &mut dyn FnMut()) -> bool {
-        let answer = self.facts.commit_while_current(&self.answers, commit);
+        // The store's one write runs inside both holds. Even a principal
+        // assignment with no seat answers still needs its file hold.
+        let answer = match (&self.facts, &self.file) {
+            (Some(facts), Some((authority, order))) => {
+                let mut file_answer = None;
+                let seat_answer = facts.commit_while_current(&self.answers, &mut || {
+                    file_answer = Some(authority.commit_while_authorized(order, commit));
+                });
+                file_answer.unwrap_or(seat_answer)
+            }
+            (Some(facts), None) => facts.commit_while_current(&self.answers, commit),
+            (None, Some((authority, order))) => authority.commit_while_authorized(order, commit),
+            (None, None) => WorkOrderHoldAnswer::CouldNotHold,
+        };
         self.could_not_hold.store(
             matches!(answer, WorkOrderHoldAnswer::CouldNotHold),
             Ordering::SeqCst,
@@ -1349,6 +1386,21 @@ fn transferable(
     Ok(())
 }
 
+fn file_assignment_current(
+    order: &WorkOrder,
+    subject: Option<&WorkItem>,
+    now: DateTime<Utc>,
+) -> bool {
+    order.state == WorkOrderState::Accepted
+        && subject.is_some()
+        && order
+            .terms
+            .files
+            .as_ref()
+            .is_some_and(|files| whole_ms(now) < files.expires_at_ms)
+        && crate::order_read::standing_at(order, subject, now) == crate::WorkOrderStanding::Current
+}
+
 impl WorkGraphService {
     /// A copy of this service that acts as `actor`.
     ///
@@ -1380,6 +1432,205 @@ impl WorkGraphService {
         self
     }
 
+    /// Bind the host's file authority once, including on existing clones
+    /// and same-realm scopes. An installed authority cannot be replaced.
+    pub fn install_order_file_authority(
+        &self,
+        authority: Arc<dyn crate::WorkOrderFileAuthority>,
+    ) -> Result<(), Arc<dyn crate::WorkOrderFileAuthority>> {
+        self.order_file_authority.set(authority)
+    }
+
+    /// Current accepted file assignment for the bound holder. Trusted
+    /// host lookup only, never a grant or an agent-facing order read. For
+    /// file effects, use [`Self::with_current_file_order`] instead.
+    pub async fn current_file_order(&self, id: &WorkOrderId) -> Result<WorkOrder, WorkOrderError> {
+        self.with_current_file_order(id, WorkOrder::clone).await
+    }
+
+    /// Run an authorized, bounded host operation while this actor's
+    /// accepted assignment and holder seat are still current. The files
+    /// owner must check its own authority and the requested operation
+    /// inside the callback. Do not re-enter this graph or seat guard, or
+    /// hold either while running a worker. Check each new access afresh.
+    pub async fn with_current_file_order<T, F>(
+        &self,
+        id: &WorkOrderId,
+        run: F,
+    ) -> Result<T, WorkOrderError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&WorkOrder) -> T + Send + 'static,
+    {
+        self.with_current_file_order_lease(id, move |order, _| run(order))
+            .await
+    }
+
+    /// As [`Self::with_current_file_order`], also providing the actual
+    /// holder claim's deadline (UTC milliseconds, exclusive). A store
+    /// guard excludes competing writes but cannot stop time. Recheck this
+    /// deadline and the independent file expiry when publishing a result.
+    pub async fn with_current_file_order_lease<T, F>(
+        &self,
+        id: &WorkOrderId,
+        run: F,
+    ) -> Result<T, WorkOrderError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&WorkOrder, Option<u64>) -> T + Send + 'static,
+    {
+        let party = self.order_actor()?.party().clone();
+        let scope = WorkOrderScope::new(self.default_realm_id(), self.default_namespace().clone());
+        let missing = || WorkOrderRefusal::OrderNotFound {
+            order_id: id.clone(),
+        };
+        if self.order_file_authority.get().is_none() {
+            return Err(WorkOrderRefusal::AuthorityNotInstalled.into());
+        }
+        // Check party before asking about the subject. An unrelated reader
+        // gets the same response whether the order exists or not.
+        let Some(first) = self
+            .store()
+            .get_order(&scope.realm_id, &scope.namespace, id)
+            .await?
+            .filter(|order| order.acceptor == party)
+        else {
+            return Err(missing().into());
+        };
+        let requester = first.offerer;
+        let mut seats = Vec::new();
+        for pinned in [&party, &requester] {
+            if let Some(answer) = self.file_seat(pinned).await? {
+                seats.push(answer);
+            }
+        }
+        let held = self
+            .order_host_facts()
+            .filter(|_| !seats.is_empty())
+            .cloned();
+        let (send, receive) = std::sync::mpsc::channel();
+        let visit = Box::new(
+            move |order: &WorkOrder, item: &WorkItem, now: DateTime<Utc>| {
+                let lease = item
+                    .claim
+                    .as_ref()
+                    .and_then(|claim| claim.lease_expires_at)
+                    .map(whole_ms);
+                let result = if order.acceptor != party
+                    || order.offerer != requester
+                    || !file_assignment_current(order, Some(item), now)
+                {
+                    Err(WorkOrderRefusal::AuthorityNotLive)
+                } else if let Some(facts) = held {
+                    let mut run = Some(run);
+                    let mut value = None;
+                    let answer = facts.commit_while_current(&seats, &mut || {
+                        if let Some(run) = run.take() {
+                            value = Some(run(order, lease));
+                        }
+                    });
+                    value.ok_or(match answer {
+                        WorkOrderHoldAnswer::NotCurrent => WorkOrderRefusal::AuthorityNotLive,
+                        _ => WorkOrderRefusal::AuthorityNotKnown,
+                    })
+                } else {
+                    Ok(run(order, lease))
+                };
+                let _ = send.send(result);
+            },
+        );
+        let visited = self
+            .store()
+            .visit_order_subject_held(scope, id.clone(), self.audience_grant().clone(), visit)
+            .await
+            .map_err(|error| error_for_order_input(error.into(), id))?;
+        if !visited {
+            return Err(missing().into());
+        }
+        let answer = receive
+            .try_recv()
+            .map_err(|_| WorkOrderRefusal::AuthorityNotKnown)?;
+        Ok(answer?)
+    }
+
+    async fn file_seat(
+        &self,
+        party: &WorkOrderParty,
+    ) -> Result<Option<WorkOrderHostAnswer>, WorkOrderError> {
+        let Some(seat) = party.seat() else {
+            return Ok(None);
+        };
+        let key = party
+            .owner_key()
+            .ok_or(WorkOrderRefusal::AuthorityNotLive)?;
+        let facts = self
+            .order_host_facts()
+            .ok_or(WorkOrderRefusal::AuthorityNotInstalled)?;
+        if seat_read(facts.member_seat(key).await)? != Some(seat) {
+            return Err(WorkOrderRefusal::AuthorityNotLive.into());
+        }
+        Ok(Some(WorkOrderHostAnswer::Seat {
+            key: key.clone(),
+            seat: Some(seat),
+        }))
+    }
+
+    async fn filter_order_files(
+        &self,
+        party: &WorkOrderParty,
+        order: &mut WorkOrder,
+        subject: Option<&WorkItem>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let Some(files) = order.terms.files.as_ref() else {
+            return false;
+        };
+        let requester = party == &order.offerer;
+        let requester_current = requester && self.file_seat(party).await.is_ok();
+        let port = self.order_file_authority.get().zip(self.bound_actor());
+        let allowed = |file| {
+            requester_current
+                && port.is_some_and(|(authority, actor)| authority.may_disclose(actor, order, file))
+        };
+        let inputs = if requester {
+            files.inputs.iter().all(allowed)
+        } else if party == &order.acceptor
+            && file_assignment_current(order, subject, now)
+            && let Some((authority, actor)) = port
+        {
+            // A close, seat replacement or lease expiry between the page
+            // read and disclosure can end the holder's temporary access.
+            let authority = Arc::clone(authority);
+            let actor = actor.clone();
+            let version = order.version;
+            self.with_current_file_order(&order.id, move |fresh| {
+                fresh.version == version
+                    && fresh.terms.files.as_ref().is_some_and(|files| {
+                        files
+                            .inputs
+                            .iter()
+                            .all(|file| authority.may_disclose(&actor, fresh, file))
+                    })
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        let hide_result = order
+            .closure
+            .as_ref()
+            .and_then(|c| c.file_result.as_ref())
+            .is_some_and(|result| !allowed(&result.file));
+        if !inputs {
+            order.terms.files = None;
+        }
+        if hide_result && let Some(closure) = order.closure.as_mut() {
+            closure.file_result = None;
+        }
+        (requester || party == &order.acceptor) && (!inputs || hide_result)
+    }
+
     /// A copy of this service whose bound actor is an OPERATOR of work
     /// orders: it may end, with [`WorkOrderInput::Sever`], an accepted
     /// order it is no party of, where that order's holder is gone or holds
@@ -1391,12 +1642,15 @@ impl WorkGraphService {
     /// binding, and binding again ([`Self::bound_to`]) clears it. The mark
     /// counts only
     /// for a bound host principal ([`WorkActor::host_principal`]), and for
-    /// two things only: that one input, and the read of ONE order by its
-    /// id ([`Self::get_order`]), which gives the operator the version its
-    /// sever must name. An operator lists no order it is no party of
-    /// ([`Self::orders_page`]) and makes no other input on one. A service
-    /// without the mark treats a principal that is no party of an order as
-    /// nobody.
+    /// three things only: that one input; the read of ONE order by its id
+    /// ([`Self::get_order`]), which gives the operator the version its
+    /// sever must name; and the page of every order of the scope
+    /// ([`Self::operator_orders_page`]), which is that read made for each
+    /// of them. The actor's own page ([`Self::orders_page`]) lists an
+    /// operator no order it is no party of, and an operator makes no other
+    /// input on such an order. A service without the mark treats a
+    /// principal that is no party of an order as nobody, and is refused the
+    /// page of every order.
     #[must_use]
     pub fn as_order_operator(mut self) -> Self {
         self.order_operator = true;
@@ -2336,6 +2590,7 @@ impl WorkGraphService {
                     facts.subject = Some(order_lifecycle::subject_facts(
                         &read,
                         holder,
+                        &order.subject,
                         WorkGraphMachine::classify_terminality(&read)?,
                     ));
                     item = Some(read);
@@ -2613,8 +2868,10 @@ impl WorkGraphService {
     /// ([`Self::as_order_operator`]) reads any ONE order of this scope by
     /// its id, as a party reads it. An input that ends an order names the
     /// version that was read ([`WorkOrderInput::Sever`]), so an operator
-    /// that is no party needs this read to end one. It is this call only:
-    /// [`Self::orders_page`] lists an operator nothing it is no party of.
+    /// that is no party needs this read to end one. [`Self::orders_page`]
+    /// lists an operator nothing it is no party of;
+    /// [`Self::operator_orders_page`] is this read made for every order of
+    /// the scope.
     ///
     /// A second exception, by the host's word too: an observer the host
     /// marked ([`Self::observing_orders`]) reads an order that THIS graph
@@ -2755,7 +3012,8 @@ impl WorkGraphService {
     /// creation time; when more remain, the second value is an opaque
     /// cursor that continues after the page's last order. A cursor grants
     /// nothing: every page is scoped to the bound actor like the first. An
-    /// operator's mark widens nothing here.
+    /// operator's mark widens nothing here: the operator's page is
+    /// [`Self::operator_orders_page`].
     /// Each order is a read made for the bound actor ([`WorkOrderRead`]),
     /// with `carried` on each order it offered to the other side of an
     /// exchange that is still stored as `offered` (the host is asked once
@@ -2782,10 +3040,73 @@ impl WorkGraphService {
         &self,
         filter: WorkOrderFilter,
     ) -> Result<(Vec<WorkOrderRead>, Option<String>), WorkOrderError> {
+        self.order_page(filter, false).await
+    }
+
+    /// List every order of this scope, newest first, to an operator the
+    /// host marked ([`Self::as_order_operator`]).
+    ///
+    /// An operator may read any ONE order of its scope by its id
+    /// ([`Self::get_order`]). This page is that read made for each order of
+    /// the scope, and nothing wider: every row is the read `get_order`
+    /// answers the operator for that order's id (the same `standing`, the
+    /// same `carried`, the key and digest of an input only where the
+    /// operator made it), and an order `get_order` answers as one that
+    /// does not exist (an item it names is hidden from the operator by the
+    /// item's audience) is no row. The page is cut and continued as
+    /// [`Self::orders_page`] cuts and continues the actor's own, and every
+    /// filter member selects as it does there, over every order of the
+    /// scope in place of the actor's own.
+    ///
+    /// The mark is the host's word, set by host code alone, and nothing a
+    /// request carries stands in for it. A service the host bound and did
+    /// not mark, and one whose bound actor is no host principal, asked for
+    /// a read its binding does not give: it is refused as invalid input
+    /// ([`WorkGraphError::InvalidInput`], in words that name the mark),
+    /// whatever the filter says, and nothing is read for it. The page has
+    /// no smaller answer. A service bound to no actor is refused as it is
+    /// everywhere ([`WorkOrderRefusal::ActorRequired`]). Under the mark, a
+    /// filter that says `mine` asks for the actor's own part, and that page
+    /// is the actor's own. The observer's mark
+    /// ([`Self::observing_orders`]) plays no part in this page. Nothing is
+    /// written for it.
+    pub async fn operator_orders_page(
+        &self,
+        filter: WorkOrderFilter,
+    ) -> Result<(Vec<WorkOrderRead>, Option<String>), WorkOrderError> {
+        // The page is the host's to give. A service bound to no actor is
+        // refused as everywhere; one the host bound and did not mark is
+        // told which mark is missing.
+        self.order_actor()?;
+        if !self.is_order_operator() {
+            return Err(WorkGraphError::InvalidInput(
+                "the page of every work order is served only under the host's operator mark on a \
+                 bound host principal, and this service carries none"
+                    .to_string(),
+            )
+            .into());
+        }
+        self.order_page(filter, true).await
+    }
+
+    /// One page of orders: the bound actor's own, or every order of the
+    /// scope where `of_the_scope` asks for them and the host marked the
+    /// actor as an operator ([`Self::operator_orders_page`] asks only
+    /// under the mark).
+    async fn order_page(
+        &self,
+        filter: WorkOrderFilter,
+        of_the_scope: bool,
+    ) -> Result<(Vec<WorkOrderRead>, Option<String>), WorkOrderError> {
         let actor = self.order_actor()?;
         let (realm_id, namespace) = self.scope(filter.realm_id, filter.namespace)?;
         let limit = bounded_collection_limit(filter.limit)?;
         let party = actor.party();
+
+        // An operator's page of every order of the scope, where the host
+        // marked the actor and the call asks for that page. `mine` asks
+        // for the actor's own part, so such a page is the actor's own.
+        let every = of_the_scope && self.is_order_operator() && filter.mine.is_none();
 
         // The observer's page, where the host marked one: the halves this
         // graph sent under its exchange at the generation of the mark.
@@ -2793,8 +3114,11 @@ impl WorkGraphService {
         // A filter that selects by something no observer is shown (the
         // actor's own part, the parent, an item of this graph, a party by
         // its own name) would tell it, so such a page is the actor's own.
+        // An operator's page of every order is no observer's page: an
+        // exchange's mark reduces nothing on it.
         let observed = self.order_observation().filter(|observation| {
-            filter.mine.is_none()
+            !every
+                && filter.mine.is_none()
                 && filter.parent_item_id.is_none()
                 && filter.item_id.is_none()
                 && filter.acceptor.is_none()
@@ -2803,10 +3127,9 @@ impl WorkGraphService {
         });
 
         let mut query = WorkOrderQuery::new(realm_id, namespace);
-        query.party = match observed {
-            Some(_) => None,
-            None => Some(party.clone()),
-        };
+        // An observer's page and an operator's page of every order are not
+        // narrowed to a party; every other page is the bound actor's own.
+        query.party = (!every && observed.is_none()).then(|| party.clone());
         query.exchange_generation = observed.map(|observation| observation.generation);
         // The halves this graph sent, and no other.
         query.exchange_side = observed.map(|_| WorkExchangeLocalSide::Offerer);
@@ -2840,7 +3163,7 @@ impl WorkGraphService {
             })
             .transpose()?;
         let (page, cursor) = self
-            .read_order_page(query.clone(), party, observed, limit, true)
+            .read_order_page(query.clone(), party, observed, every, limit, true)
             .await?;
         if !page.iter().any(|row| row.carried.is_some()) {
             return Ok((page, cursor));
@@ -2848,7 +3171,7 @@ impl WorkGraphService {
         // A later row's delivery callback may change an earlier row. Recut
         // the page and its visible lookahead without another host callback.
         let (mut current, current_cursor) = self
-            .read_order_page(query, party, observed, limit, false)
+            .read_order_page(query, party, observed, every, limit, false)
             .await?;
         if page.len() != current.len() {
             return Err(order_read_changed());
@@ -2864,6 +3187,7 @@ impl WorkGraphService {
         mut query: WorkOrderQuery,
         party: &WorkOrderParty,
         observed: Option<&crate::order_read::WorkOrderObservation>,
+        every: bool,
         limit: usize,
         ask_host: bool,
     ) -> Result<(Vec<WorkOrderRead>, Option<String>), WorkOrderError> {
@@ -2881,11 +3205,14 @@ impl WorkGraphService {
             let full = orders.len() == batch;
             let after = orders.last().map(WorkOrderPagePosition::of);
             for order in orders {
-                let own = &order.offerer == party || &order.acceptor == party;
-                let observation = observed.filter(|scope| !own && scope.carries(&order));
+                // A party reads its own order. An operator's page reads
+                // every order of the scope as the operator reads it by
+                // its id: as a party reads it.
+                let as_party = every || &order.offerer == party || &order.acceptor == party;
+                let observation = observed.filter(|scope| !as_party && scope.carries(&order));
                 let (order, subject) = if observation.is_some() {
                     (order, None)
-                } else if own {
+                } else if as_party {
                     let Some(parts) = self.party_read_parts(&scope, order).await? else {
                         continue;
                     };
@@ -2904,7 +3231,7 @@ impl WorkGraphService {
                 page.push(match observation {
                     Some(observer) => read_for_observer(observer, order, now),
                     None => {
-                        let ask_carried = ask_host && &order.offerer == party;
+                        let ask_carried = ask_host && (every || &order.offerer == party);
                         self.finish_party_read(party, order, subject.as_ref(), now, ask_carried)
                             .await
                     }
@@ -3036,18 +3363,46 @@ impl WorkGraphService {
     /// host that mirrors that half has to hear of. That is one read by the
     /// item after the commit; a store that fails it tells nothing more, and
     /// the committed step stands.
+    ///
+    /// The commit and those notices are one unit
+    /// ([`WorkGraphService::unit`]): a caller that is dropped while the
+    /// store call waits does not take the notices with it. What the step
+    /// reads before it is written (the mark of its item write) is outside
+    /// the unit and ends with the caller.
     async fn commit_step_held(
         &self,
         step: WorkOrderStepCommit,
         held: Vec<WorkOrderHostAnswer>,
     ) -> Result<WorkOrderStepOutcome, WorkOrderError> {
-        let mut carried_by = exchanges_carrying(&step);
+        let carried_by = exchanges_carrying(&step);
         let handed_on = local_order_items(&step);
+        let mut step = self.with_the_item_write_mark(step).await;
+        // A lapse or expiry observed during a caller's input still checks
+        // that caller's reach. The host's own withdrawal binds no party.
+        step.item_reader = self.bound_actor().map(|_| self.audience_grant().clone());
+        self.unit(move |service| async move {
+            service
+                .committed_step_and_its_notices(step, held, carried_by, handed_on)
+                .await
+        })
+        .await
+    }
+
+    /// The unit of [`Self::commit_step_held`]: the commit of the step as it
+    /// was prepared, and the notices of a step that committed.
+    async fn committed_step_and_its_notices(
+        &self,
+        step: WorkOrderStepCommit,
+        held: Vec<WorkOrderHostAnswer>,
+        mut carried_by: Vec<WorkExchangeId>,
+        handed_on: Vec<(WorkOrderScope, WorkItemId)>,
+    ) -> Result<WorkOrderStepOutcome, WorkOrderError> {
         let outcome = self.commit_step_in_hold(step, held).await?;
         if let WorkOrderStepOutcome::Committed(committed) = &outcome
             && let Some(item) = &committed.item
         {
             self.notify_item(item);
+            self.notify_dependencies_ready(committed.ready.clone());
         }
         if let (WorkOrderStepOutcome::Committed(_), Some(facts)) =
             (&outcome, self.order_host_facts())
@@ -3134,13 +3489,15 @@ impl WorkGraphService {
         }
     }
 
-    /// The commit of [`Self::commit_step_held`], with no notice.
+    /// The commit of [`Self::commit_step_held`], with no notice, of a step
+    /// that carries its mark already.
     ///
     /// A step that rewrites an existing item is an item write of this
     /// service like any other, and owes the attention weighing ledger what
     /// every such write owes it. Where the host bound this value to a
     /// caller ([`Self::for_caller`]) the step carries that caller's mark
-    /// ([`Self::item_write_mark`], read at the step's own clock), and the
+    /// ([`Self::item_write_mark`], read at the step's own clock, before the
+    /// step is handed here), and the
     /// store makes it in the step's one commit, in front of the step's
     /// stops of the item's bindings. A step of a value bound to no caller
     /// carries none, as an item write of such a value carries none: a step
@@ -3161,30 +3518,48 @@ impl WorkGraphService {
     async fn commit_step_in_hold(
         &self,
         step: WorkOrderStepCommit,
-        held: Vec<WorkOrderHostAnswer>,
+        mut held: Vec<WorkOrderHostAnswer>,
     ) -> Result<WorkOrderStepOutcome, WorkOrderError> {
         let realm_id = step.order.realm_id.clone();
         let namespace = step.order.namespace.clone();
-        let mut step = self.with_the_item_write_mark(step).await;
-        // A lapse or expiry observed during a caller's input still checks
-        // that caller's reach. The host's own withdrawal binds no party.
-        step.item_reader = self.bound_actor().map(|_| self.audience_grant().clone());
         let store = self.order_step_store();
-        if held.is_empty() {
+        let file = if step.order.requires_file_hold()? {
+            // The native close checks its holder. A file completion
+            // additionally requires a current return audience.
+            if step.order.closure.is_some()
+                && let Some(answer) = self.file_seat(&step.order.offerer).await?
+            {
+                held.push(answer);
+            }
+            let authority = self
+                .order_file_authority
+                .get()
+                .ok_or(WorkOrderRefusal::AuthorityNotInstalled)?;
+            Some((Arc::clone(authority), Box::new(step.order.clone())))
+        } else {
+            None
+        };
+        if held.is_empty() && file.is_none() {
             let outcome = store.commit_order_step(step).await?;
             return self
                 .answer_of_a_marked_step(&realm_id, &namespace, outcome)
                 .await;
         }
-        let Some(facts) = self.order_host_facts() else {
-            return Err(WorkOrderRefusal::AuthorityNotLive.into());
+        let facts = if held.is_empty() {
+            None
+        } else {
+            Some(Arc::clone(
+                self.order_host_facts()
+                    .ok_or(WorkOrderRefusal::AuthorityNotLive)?,
+            ))
         };
-        let hold = HeldAnswers {
-            facts: facts.as_ref(),
+        let hold = Arc::new(HeldAnswers {
+            facts,
+            file,
             answers: held,
             could_not_hold: AtomicBool::new(false),
-        };
-        match store.commit_order_step_while(step, &hold).await? {
+        });
+        match store.commit_order_step_held(step, hold.clone()).await? {
             WorkOrderHeldStepOutcome::Step(outcome) => {
                 self.answer_of_a_marked_step(&realm_id, &namespace, outcome)
                     .await
@@ -3357,7 +3732,12 @@ impl WorkGraphService {
         } else {
             None
         };
+        let mut order = order;
+        let unavailable = self
+            .filter_order_files(party, &mut order, subject, now)
+            .await;
         let mut read = read_for(party, order, subject, now);
+        read.files_unavailable = unavailable;
         read.carried = carried;
         read
     }
@@ -3769,14 +4149,19 @@ impl WorkGraphService {
             return Err(not_held().into());
         }
         if let Some(order_id) = &parent.order_id {
-            let held_under = self
+            let held_under = match self
                 .store()
                 .get_order(&scope.realm_id, &scope.namespace, order_id)
                 .await?
-                .is_some_and(|order| {
+            {
+                Some(order) => {
                     order.holder() == Some(offerer)
                         && order.subject.item_id() == Some(&parent.item_id)
-                });
+                        && crate::order_read::try_standing_at(&order, Some(&item), now)?
+                            == crate::WorkOrderStanding::Current
+                }
+                None => false,
+            };
             if !held_under {
                 return Err(not_held().into());
             }
@@ -3930,10 +4315,18 @@ impl WorkGraphService {
                 outcome,
                 evidence,
                 result,
+                file_result,
                 ..
             } => {
-                self.close_effects(item, *outcome, evidence, result.as_deref(), now)
-                    .await
+                self.close_effects(
+                    item,
+                    *outcome,
+                    evidence,
+                    result.as_deref(),
+                    file_result.as_deref(),
+                    now,
+                )
+                .await
             }
             // A sever of an order whose holder is on the other side of an
             // exchange (the other side says that its holder's seat ended)
@@ -4113,10 +4506,33 @@ impl WorkGraphService {
             ],
             stop_attention: true,
         };
-        let (_, items, edges) = self
-            .store()
-            .read_namespace_graph(&scope.realm_id, &scope.namespace)
-            .await?;
+        // The claim decides eligibility over what the item is joined to: the
+        // edges that end at it and the items they start from, its blockers
+        // and its children. They are read by the item's id and by theirs;
+        // no other item of the namespace is read.
+        let store = self.store();
+        let edges = store
+            .list_edges_touching(
+                &scope.realm_id,
+                &scope.namespace,
+                std::slice::from_ref(&released.id),
+            )
+            .await?
+            .into_iter()
+            .filter(|edge| edge.to_id == released.id)
+            .collect::<Vec<_>>();
+        let mut items: Vec<WorkItem> = Vec::new();
+        for edge in &edges {
+            if items.iter().any(|item| item.id == edge.from_id) {
+                continue;
+            }
+            if let Some(joined) = store
+                .get_item(&scope.realm_id, &scope.namespace, &edge.from_id)
+                .await?
+            {
+                items.push(joined);
+            }
+        }
         let child_join_satisfied = matches!(
             child_join_disposition_with_graph(&released, &items, &edges)?,
             ChildJoinDisposition::Satisfied
@@ -4162,7 +4578,9 @@ impl WorkGraphService {
         {
             Some(standing) => {
                 let handed_over = LifecycleInput::HandOver {
-                    successor_offered_by_holder: standing.acceptor == order.offerer,
+                    successor_offered_by_holder: standing.acceptor == order.offerer
+                        && crate::order_read::try_standing_at(&standing, Some(&item), now)?
+                            == crate::WorkOrderStanding::Current,
                 };
                 let ended = match order_lifecycle::apply(
                     &order_lifecycle::state_of(&standing),
@@ -4226,9 +4644,11 @@ impl WorkGraphService {
         outcome: WorkOrderCloseOutcome,
         evidence: &[WorkOrderEvidenceRef],
         result: Option<&str>,
+        file_result: Option<&crate::WorkOrderFileResult>,
         now: DateTime<Utc>,
     ) -> Result<OrderStepEffects, WorkOrderError> {
         let closure = WorkOrderClosure {
+            file_result: file_result.cloned().map(Box::new),
             outcome,
             evidence: evidence.to_vec(),
             successor: None,
@@ -4395,6 +4815,7 @@ fn lapse_of(
                 let (status, claim, lease, _) = order_lifecycle::subject_facts(
                     item,
                     holder,
+                    &order.subject,
                     WorkGraphMachine::classify_terminality(item)?,
                 );
                 (status, claim, lease)
@@ -4481,6 +4902,7 @@ fn observed_from(
     let mut next = advanced(order, transition, decision, now);
     if recorded_as == WorkOrderInputKind::HandOver {
         next.closure = Some(WorkOrderClosure {
+            file_result: None,
             outcome: WorkOrderCloseOutcome::HandedOver,
             evidence: Vec::new(),
             successor,

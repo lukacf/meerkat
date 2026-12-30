@@ -3,7 +3,11 @@
 use serde::{Deserialize, Serialize};
 
 use super::WireUsage;
-use meerkat_core::{ExtractionError, RunResult, SchemaWarning, SessionId, TurnTerminalCauseKind};
+use meerkat_core::skills::SkillKey;
+use meerkat_core::{
+    ExtractionError, RunResult, SchemaWarning, SessionId, SkillResolutionFailureReason,
+    TurnTerminalCauseKind,
+};
 
 /// Typed tool-error classification carried on the wire.
 ///
@@ -103,6 +107,76 @@ impl From<RunResult> for WireRunResult {
             skill_diagnostics: r.skill_diagnostics,
             reasoning_effort: r.reasoning_effort,
         }
+    }
+}
+
+/// A skill that a session's build asked for and left out: the skill and why.
+///
+/// These are the two members of the `skill_resolution_failed` event. A
+/// caller that takes a turn's events reads the event; a caller that reads
+/// only the answer reads this.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WireSkillResolutionFailure {
+    /// The skill that was asked for, when the resolution had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_key: Option<SkillKey>,
+    /// Why it did not resolve.
+    pub reason: SkillResolutionFailureReason,
+}
+
+impl WireSkillResolutionFailure {
+    /// The failure of `skill_key` for `reason`.
+    pub fn new(skill_key: Option<SkillKey>, reason: SkillResolutionFailureReason) -> Self {
+        Self { skill_key, reason }
+    }
+}
+
+impl From<meerkat_core::SkillResolutionFailure> for WireSkillResolutionFailure {
+    fn from(failure: meerkat_core::SkillResolutionFailure) -> Self {
+        Self::new(failure.skill_key, failure.reason)
+    }
+}
+
+/// What a session create or a turn answers: the run result and, beside it,
+/// the skills the session's build left out.
+///
+/// The run result's members are this object's own members, so an answer
+/// with nothing left out is the JSON of [`WireRunResult`] itself: the list
+/// is written only when it holds something. It is written on the answers of
+/// the first turn after a build, and only to a request that did not take
+/// that turn's events, where the `skill_resolution_failed` event says the
+/// same. Nothing of it is part of the run result or is stored with it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[non_exhaustive]
+pub struct WireRunAnswer {
+    /// The run result, member for member.
+    #[serde(flatten)]
+    pub result: WireRunResult,
+    /// The skills the session's build asked for and left out. The run went
+    /// on without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_resolution_failures: Vec<WireSkillResolutionFailure>,
+}
+
+impl WireRunAnswer {
+    /// The answer of `result` with the skills its session's build left out.
+    pub fn new(
+        result: WireRunResult,
+        skill_resolution_failures: Vec<WireSkillResolutionFailure>,
+    ) -> Self {
+        Self {
+            result,
+            skill_resolution_failures,
+        }
+    }
+}
+
+impl From<WireRunResult> for WireRunAnswer {
+    fn from(result: WireRunResult) -> Self {
+        Self::new(result, Vec::new())
     }
 }
 
@@ -365,5 +439,114 @@ mod tests {
             WireToolErrorClass::from(&error),
             WireToolErrorClass::AccessDenied
         );
+    }
+
+    /// A run result with the optional members a run can report.
+    fn run_result(detailed: bool) -> RunResult {
+        RunResult {
+            reasoning_effort: None,
+            text: "ok".to_string(),
+            session_id: SessionId::new(),
+            usage: Default::default(),
+            turns: 1,
+            tool_calls: 0,
+            terminal_cause_kind: None,
+            structured_output: detailed.then(|| serde_json::json!({ "answer": 42 })),
+            extraction_error: None,
+            schema_warnings: None,
+            skill_diagnostics: detailed.then(|| SkillRuntimeDiagnostics {
+                source_health: SourceHealthSnapshot {
+                    state: SourceHealthState::Healthy,
+                    invalid_ratio: 0.0,
+                    invalid_count: 0,
+                    total_count: 2,
+                    failure_streak: 0,
+                    handshake_failed: false,
+                },
+                quarantined: vec![],
+                collection_fault: None,
+            }),
+            run_usage: detailed.then(Default::default),
+            request_usage: Vec::new(),
+        }
+    }
+
+    #[allow(clippy::expect_used)]
+    fn skill(name: &str) -> SkillKey {
+        SkillKey::builtin(meerkat_core::skills::SkillName::parse(name).expect("a skill name"))
+    }
+
+    /// An answer with no skill left out is the JSON of the run result, byte
+    /// for byte: a caller that decodes a run result decodes every answer it
+    /// was sent before, and reads the same members.
+    #[test]
+    fn a_run_answer_with_nothing_left_out_is_the_run_results_own_json()
+    -> Result<(), serde_json::Error> {
+        for detailed in [false, true] {
+            let mut result: WireRunResult = run_result(detailed).into();
+            result.session_ref = detailed.then(|| "realm:session".to_string());
+            let answer = WireRunAnswer::from(result.clone());
+            assert_eq!(
+                serde_json::to_string(&answer)?,
+                serde_json::to_string(&result)?,
+                "detailed: {detailed}"
+            );
+            assert!(
+                serde_json::to_value(&answer)?
+                    .get("skill_resolution_failures")
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    /// An answer names each skill its session's build left out in one
+    /// member beside the run result's own, with the key and the reason of
+    /// the `skill_resolution_failed` event, and reads back what it wrote.
+    #[test]
+    fn a_run_answer_names_each_skill_left_out_beside_the_run_result()
+    -> Result<(), serde_json::Error> {
+        let result: WireRunResult = run_result(true).into();
+        let missing = skill("field-notes");
+        let failure = meerkat_core::SkillResolutionFailure::new(
+            Some(missing.clone()),
+            SkillResolutionFailureReason::NotFound {
+                key: missing.clone(),
+            },
+        );
+        let answer = WireRunAnswer::new(result.clone(), vec![failure.into()]);
+
+        let json = serde_json::to_value(&answer)?;
+        let mut expected = serde_json::to_value(&result)?;
+        expected["skill_resolution_failures"] = serde_json::json!([{
+            "skill_key": missing,
+            "reason": { "reason_type": "not_found", "key": missing },
+        }]);
+        assert_eq!(json, expected, "one member is added and none is changed");
+
+        let read: WireRunAnswer = serde_json::from_value(json)?;
+        assert_eq!(
+            read.skill_resolution_failures,
+            answer.skill_resolution_failures
+        );
+        assert_eq!(
+            serde_json::to_value(&read.result)?,
+            serde_json::to_value(&result)?
+        );
+        Ok(())
+    }
+
+    /// An answer without the member, as every answer before the member
+    /// existed, reads as an answer with no skill left out.
+    #[test]
+    fn a_run_answer_reads_an_answer_that_has_no_such_member() -> Result<(), serde_json::Error> {
+        let result: WireRunResult = run_result(true).into();
+        let read: WireRunAnswer = serde_json::from_value(serde_json::to_value(&result)?)?;
+        assert!(read.skill_resolution_failures.is_empty());
+        assert_eq!(
+            serde_json::to_value(&read.result)?,
+            serde_json::to_value(&result)?
+        );
+        Ok(())
     }
 }

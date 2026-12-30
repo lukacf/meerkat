@@ -46,6 +46,7 @@ printf '%s\n' \
   meerkat-jobs \
   meerkat-workgraph \
   meerkat-contracts \
+  meerkat-files \
   meerkat-store \
   meerkat-llm-core \
   meerkat-live \

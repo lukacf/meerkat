@@ -142,9 +142,14 @@ A backup or a move of a state root or a realm therefore does not hold the
 session keys of in-process comms: copy the `session_comms_identity` directory
 with it, to the place the command on the new host reads. A copy of a mob
 host's realm directory alone does not hold its host identity directory either.
-Without its session keys a session that is not a mob member is still resumed:
-it gets a new key pair, and so a new `PeerId`, without a word on stderr, and
-peers that trusted the old key do not know the new one. A mob member restored
+A plain session can still resume without its session keys. A new key pair
+gives it a new `PeerId`. Peers that trusted the previous identity may need
+to trust the new one. When you resume a session that already used comms,
+the CLI warns once on stderr if this session’s in-process runtime installed
+a new identity. Enabling comms for the first time or reusing an existing
+identity produces no warning.
+
+A mob member restored
 without its keys is marked broken, with the reason
 `restored member '<id>' cannot publish its comms endpoint: ...; respawn the member to mint a new endpoint`.
 
@@ -362,6 +367,26 @@ In mob terms: a host that wants to rebuild a mob whose predecessor is still aliv
 
 When `CommsRuntime` is created, it automatically registers itself in the active namespace. When dropped, it unregisters from that namespace (generation-exactly, so a superseded generation's drop is a no-op).
 </Accordion>
+
+### Local delegate helpers
+
+Use `inproc` for local `delegate` calls unless you need network comms.
+With TCP or Unix domain sockets, each local helper starts its own signed
+listener. The parent and helper need separate endpoints.
+
+- **TCP:** If the parent already listens on a fixed address and port, a
+  helper using that same address and port fails before its turn starts.
+  For temporary loopback listeners, use `127.0.0.1:0` so the OS assigns
+  each listener its own port.
+- **Unix domain sockets:** Use distinct socket paths. In the same process,
+  a helper using the same path as the parent can remove the parent's socket
+  file and bind its own listener there. Both can still advertise the same
+  path. That does not mean new connections reach the parent. Retiring the
+  helper does not guarantee that the parent regains the path.
+
+Separate endpoints do not establish trust. If the helper uses the parent's
+key, `delegate` reports `wired: false`. The helper can still return its task
+result without a direct peer connection.
 
 ## Message types
 
@@ -646,6 +671,17 @@ Each of these refuses the call before anything is sent:
   stored media type is longer than 255 bytes.
 
 ## LLM-facing tools
+
+For a handoff, name one owner, the expected result and any dependency.
+Use a work order where available and check that it was accepted. A
+message can reach a peer while the work still has no owner. Mark
+information that needs no action as FYI.
+
+Reuse the canonical peer ID from a current, trusted roster. Refresh
+the roster when membership changes or the address is uncertain. Use
+delivery status when the result affects your next step. Send an update
+when a decision, blocker or result changes. Always honor required
+acknowledgements and approvals.
 
 Seven tools are exposed to the LLM when comms is enabled, `acknowledge_arrival`
 only in a session whose host attached that session's acknowledgement
@@ -959,8 +995,10 @@ A deny list names single tools. A member whose six other comms tools
 its host attaches the session's acknowledgement authority: the tool sends
 nothing and records in the member's own session only. To deny it, add its
 name to the list. A host of the earlier release does not know the name and
-refuses a deny list that holds it, so add it only where every host that reads
-the configuration runs this release.
+refuses a deny list that holds it, unless the member's build leaves unknown
+names to call time (the three cases are in
+[Denying individual tools](/guides/mobs#denying-individual-tools)), so add it
+only where every host that reads the configuration runs this release.
 </Accordion>
 
 <Accordion title="send_status">
@@ -1750,6 +1788,29 @@ Kickoff notices are progress hints, not a guaranteed record. The member's kickof
 - Cancel: a stop, a complete, a reset, a shutdown or a destroy of the mob, an unwire of the edge, a retirement of either member and the rollback of a failed spawn cancel the notices that are pending when they start. A notice such a command emits itself (the cancellation of a kickoff that a stop closes) is still handed off and ends within its send budget; the stop does not wait for it, and nothing is delivered after a destroy.
 
 A notice the delivery lane cannot confirm is logged at WARN with the member (`from`), the peer (`to`), the kind (`intent`) and a `class`: `preparation_failed`, `send_failed`, `pending_bound` or `cancelled`. Not confirmed is not the same as not delivered: a notice whose send budget ended, or that was cancelled, after its recipient had admitted it can still arrive, once. Three cases have no such record: a sending member with no comms runtime (nothing is prepared), a placed sending member (logged without the peer and the class), and notices still pending when the mob's actor exits.
+
+### Spawning a member whose kickoff tells no peer
+
+A host that starts a member for a task often needs none of these notices: its own spawn call told it the member started, and it will be told when the member finishes. It can spawn that member with `kickoff_notices` set to `off`. The member's kickoff then sends its wired peers nothing: none of the six kinds above, for a first message and for an autonomous member's fallback prompt alike. Each notice a peer is not sent is a model turn that peer does not spend.
+
+Only the notices are withheld. The first message is recorded with the membership as before and runs once, and a process that ends before it ran runs it at the next start. The kickoff's phases are held and journaled for the member as for any other. What the peers are no longer told stays readable where it is a fact: the member's own status carries its kickoff phase (`kickoff.phase` in the member's status and in the answer of a kickoff wait: `pending`, `starting`, `callback_pending`, `started`, `failed` or `cancelled`), now and after a restart. A host that turns the notices off and needs the kickoff's outcome reads it there. A kickoff wait waits for autonomous members only: for a turn-driven member it answers the phase its status holds at that moment, so a host that needs that member's outcome reads its status again until the phase is `started`, `failed` or `cancelled`.
+
+The option is per spawn, and it is the host's:
+
+| Surface | How a spawn states it |
+|---------|-----------------------|
+| Rust | `SpawnMemberSpec::with_kickoff_notices(KickoffNotices::Off)` |
+| JSON-RPC | `"kickoff_notices": "off"` on `mob/spawn` and on a spec of `mob/spawn_many` |
+| MCP | `kickoff_notices` on `meerkat_mob_spawn` and on a spec of `meerkat_mob_spawn_many` |
+| Python SDK | `mob.spawn(..., kickoff_notices="off")`, and the `kickoff_notices` key of a `spawn_many` spec |
+| TypeScript SDK | `kickoffNotices: "off"` on a spawn spec |
+| Web SDK | `kickoff_notices: 'off'` on a spawn spec |
+
+- `wired_peers` is the default: it is what a spawn that states nothing does, and what every earlier release did.
+- The choice is recorded with the member. A respawn's successor and a rotation's next incarnation keep it, whatever their own spec says; to change it, retire the member and spawn it again. In Rust, `MobHandle::member_kickoff_notices` reads the recorded choice.
+- No agent-facing tool takes the option: none lists it, and a member an agent spawns (with `mob_spawn_member`, with the operator tools `spawn_member` and `spawn_many_members`, with `fork_off`, or as a council participant) is recorded with the default. A call that states `kickoff_notices` all the same is treated like any argument its tool does not define: `fork_off`, and the operator spawn tools of a member placed on another host, refuse the call, and the other tools do not read the argument. A helper of the built-in `delegate` gets its task as ordinary work after its spawn, so it owes no kickoff and sends no kickoff notice either way.
+- A member declared through `mob/ensure_member` has no such member in its spec: its kickoff notices are sent as before.
+- A server older than this option refuses a spawn request that states `kickoff_notices`.
 
 Batched peer lifecycle updates are presentation-only: the underlying comms stream remains one event per peer change.
 

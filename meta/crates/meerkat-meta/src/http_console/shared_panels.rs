@@ -68,6 +68,7 @@ pub(super) fn supports(runtime: &ConsolePanelRuntime, method: &str) -> bool {
 pub(super) async fn dispatch(
     aggregator: &MetaConsoleAggregator,
     request: &JsonRpcRequest,
+    authenticated_principal: Option<&str>,
     access_view: Option<&AccessView>,
     absent: &ConsoleAbsentNames,
     operator: Option<&str>,
@@ -171,37 +172,26 @@ pub(super) async fn dispatch(
         method => {
             let admission = selected.runtime.workgraph_admission();
             let service = selected.runtime.workgraph_service();
-            let answer = crate::rpc::workgraph_methods::handle_workgraph_method(
+            // The caller is the person this Console authenticated for the
+            // connection, handed on as the runtime's own Console hands it:
+            // the door binds that person to the call. The caller reads what
+            // they may see, judged under the names this Console gives the
+            // runtime's members, and the door puts on last what the answer
+            // says of its caller.
+            let answer = crate::rpc::workgraph_methods::handle_workgraph_read_of_a_shared_console(
                 service.as_ref(),
                 &admission,
-                crate::rpc::workgraph_methods::WorkgraphSurface::Console {
-                    authenticated_principal: None,
-                    person: None,
-                    access: None,
-                },
+                authenticated_principal,
+                access_view.map(
+                    |view| crate::rpc::workgraph_methods::WorkgraphReadAudience {
+                        view,
+                        namespace: &selected.namespace,
+                    },
+                ),
                 method,
                 &params,
             )
             .await;
-            // The caller reads what they may see, judged under the names
-            // this Console gives the runtime's members.
-            let answer = match (answer, access_view, service.as_ref()) {
-                (Ok(result), Some(view), Some(service)) => {
-                    crate::rpc::workgraph_methods::read_answer_for_audience(
-                        service,
-                        &admission,
-                        crate::rpc::workgraph_methods::WorkgraphReadAudience {
-                            view,
-                            namespace: &selected.namespace,
-                        },
-                        method,
-                        &params,
-                        result,
-                    )
-                    .await
-                }
-                (answer, _, _) => answer,
-            };
             match answer {
                 Ok(result) => response_value(id, Some(result), None),
                 Err(error) => response_value(id, None, Some(error)),

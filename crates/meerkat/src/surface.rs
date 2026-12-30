@@ -15,6 +15,8 @@ pub use ephemeral_runtime::{
 mod fatal_error;
 mod input_state_projection;
 pub use input_state_projection::wire_input_state;
+mod json_rpc_line;
+pub use json_rpc_line::{RefusedJsonRpcLine, RefusedJsonRpcLineKind};
 #[cfg(all(
     feature = "session-store",
     feature = "live",
@@ -133,6 +135,7 @@ pub(crate) use runtime_backed::materialize_session_actor_unattached_with_reserve
 pub use runtime_backed::{
     AttachedActorPublicationRefreshFn, PersistentRuntimeExecutor, PreDequeueHostRuntimeCheck,
     RuntimeBackedCompositionError, RuntimeBackedInitialTurn, SurfaceRuntimeMaterializeError,
+    WorkDecisionDigestSelection, WorkInstructionAction, WorkInstructionSelection,
     build_runtime_backed_service, build_runtime_backed_service_with_capacities,
     build_runtime_backed_service_with_capacities_and_default_reconfigure_host,
     build_runtime_backed_service_with_default_reconfigure_host, default_persistent_executor,
@@ -171,13 +174,15 @@ pub use schedule_host::{
     SharedScheduleTargetAdapter, SurfaceScheduleMobHost, SurfaceScheduleSessionHost,
     WakePromptDelivery, WakeSessionStanding,
     accept_fenced_schedule_runtime_input_with_reconciliation,
-    accept_schedule_runtime_input_with_reconciliation, async_completion_dispatch,
-    async_completion_dispatch_with_admission_outcome, build_dispatch_from_accepted,
-    immediate_completed_dispatch, immediate_completed_dispatch_with_admission_outcome,
-    immediate_delivery_failure, mob_member_schedule_identity, parse_mob_member_schedule_identity,
+    accept_schedule_runtime_input_with_reconciliation, accept_scheduled_runtime_input,
+    async_completion_dispatch, async_completion_dispatch_with_admission_outcome,
+    build_dispatch_from_accepted, immediate_completed_dispatch,
+    immediate_completed_dispatch_with_admission_outcome, immediate_delivery_failure,
+    mob_member_schedule_identity, parse_mob_member_schedule_identity,
     recover_mob_member_identity_from_session_target, runtime_delivery_dispatch_from_admission,
     schedule_delivery_idempotency_key, schedule_host_supported, schedule_runtime_correlation_id,
     schedule_runtime_delivery_idempotency_key, scheduled_turn_context, spawn_schedule_host,
+    try_recover_mob_member_identity_from_session_target,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use schedule_host::{
@@ -549,6 +554,31 @@ impl WorkGraphAttentionTurnDispatch {
             Self::First
         }
     }
+}
+
+/// The sole fresh input eligible for an authorized instruction or decision
+/// lookup. Replays, continuations and batches carry no new selection.
+pub fn fresh_instruction_input(
+    first: Option<meerkat_core::lifecycle::RunFirstDispatch>,
+    primitive: &meerkat_core::lifecycle::run_primitive::RunPrimitive,
+) -> Option<&meerkat_core::lifecycle::InputId> {
+    use meerkat_core::lifecycle::run_primitive::{RunApplyBoundary, RuntimeExecutionKind};
+    let [input] = primitive.contributing_input_ids() else {
+        return None;
+    };
+    if primitive.apply_boundary() != RunApplyBoundary::RunStart
+        || WorkGraphAttentionTurnDispatch::of(first, primitive)
+            != WorkGraphAttentionTurnDispatch::First
+        || matches!(
+            primitive
+                .turn_metadata()
+                .and_then(|metadata| metadata.execution_kind),
+            Some(RuntimeExecutionKind::ResumePending)
+        )
+    {
+        return None;
+    }
+    Some(input)
 }
 
 /// What the runtime's loop stated of the dispatch of one run, kept by an
@@ -1376,6 +1406,22 @@ async fn resolve_workgraph_attention_projection_for_session(
     if workgraph_service.store().kind() == crate::WorkGraphStoreKind::Disabled {
         return Ok(None);
     }
+    // The binding and its projection are read as the session the turn is
+    // of, as that session's own tool calls are answered. The value a
+    // surface holds is the host's: a grant the host set on it by hand is
+    // the host's own reach, and a membership source answers for a bound
+    // caller only. Read through the value as it is, the first would hand a
+    // session an item it is not given, and the second would hand a session
+    // nothing of an item it is given. A value that says nothing of
+    // audiences is read as it is: nothing is asked of a resolver or a
+    // source that the read did not ask before.
+    let as_the_session;
+    let workgraph_service = if workgraph_service.audiences_are_judged_per_caller() {
+        as_the_session = workgraph_service.for_session_caller(session_id).await?;
+        &as_the_session
+    } else {
+        workgraph_service
+    };
     let active = workgraph_service
         .list_attention(crate::AttentionListRequest {
             realm_id: None,
@@ -1478,18 +1524,50 @@ async fn attention_binding_resolves_to_session(
     });
     // A session not yet visible in the listing is mid-creation: it is
     // definitionally the newest session carrying these labels, so the
-    // attention overlay may bind to it. Otherwise the newest listed live
-    // session wins, so overlapping respawn generations resolve
-    // deterministically instead of both receiving the attention overlay.
+    // attention overlay may bind to it.
     if !summaries
         .iter()
         .any(|summary| summary.session_id == *session_id)
     {
         return Ok(true);
     }
-    Ok(summaries
-        .first()
-        .is_none_or(|summary| summary.session_id == *session_id))
+    // Otherwise the newest listed session of the member wins, so overlapping
+    // respawn generations resolve deterministically instead of both
+    // receiving the attention overlay. A listed session is the member's by
+    // what it was built as, the typed member binding its service reads for
+    // it, never by the labels that listed it: a session that only carries
+    // the labels neither receives the overlay nor takes it from the member.
+    // The listing is walked from the newest down to this session, so in the
+    // ordinary case of one session per member this session's binding is the
+    // one read.
+    for summary in &summaries {
+        let built_as = match session_service
+            .read_mob_member_binding(&summary.session_id)
+            .await
+        {
+            Ok(built_as) => built_as,
+            // Gone since the listing: no session of the member any more.
+            Err(meerkat_core::SessionError::NotFound { .. }) => None,
+            // A service that cannot say what a session was built as (one
+            // that does not answer the read included) fails the preparation:
+            // nothing here falls back to the labels.
+            Err(source) => {
+                return Err(WorkGraphAttentionTurnOverlayError::SessionRead {
+                    session_id: summary.session_id.clone(),
+                    source,
+                });
+            }
+        };
+        let is_the_members = built_as
+            .is_some_and(|built_as| built_as.mob_id == mob_id && built_as.member == agent_identity);
+        if summary.session_id == *session_id {
+            return Ok(is_the_members);
+        }
+        if is_the_members {
+            return Ok(false);
+        }
+    }
+    Ok(false)
 }
 
 fn attention_target_matches_session(
@@ -2609,6 +2687,7 @@ async fn stage_mcp_live_attachment(
 pub(crate) struct AdapterLiveMcpAttachment {
     adapter: std::sync::Arc<meerkat_mcp::McpRouterAdapter>,
     governed_runtime: bool,
+    session_grants: Option<std::sync::Arc<dyn meerkat_core::tool_grant::SessionToolGrants>>,
 }
 
 #[cfg(all(feature = "mcp", not(target_arch = "wasm32")))]
@@ -2616,10 +2695,12 @@ impl AdapterLiveMcpAttachment {
     pub(crate) fn new(
         adapter: std::sync::Arc<meerkat_mcp::McpRouterAdapter>,
         governed_runtime: bool,
+        session_grants: Option<std::sync::Arc<dyn meerkat_core::tool_grant::SessionToolGrants>>,
     ) -> Self {
         Self {
             adapter,
             governed_runtime,
+            session_grants,
         }
     }
 }
@@ -2667,6 +2748,27 @@ impl meerkat_core::mcp_attachment::LiveMcpAttachmentSurface for AdapterLiveMcpAt
             .await
             .map_err(LiveMcpAttachError::Stage)?;
         Ok(meerkat_core::mcp_attachment::LiveMcpAttachmentReceipt { outcome, attempt })
+    }
+
+    async fn retire(
+        &self,
+        attempt: &meerkat_core::mcp_attachment::McpAttachmentAttempt,
+        gate: &meerkat_core::tool_grant::ToolGrantGate,
+    ) -> Result<(), meerkat_core::mcp_attachment::LiveMcpAttachError> {
+        use meerkat_core::mcp_attachment::{LiveMcpAttachError, McpAttachmentRefusal};
+        if !self.governed_runtime {
+            return Err(LiveMcpAttachError::Refused(
+                McpAttachmentRefusal::Unavailable,
+            ));
+        }
+        if !self
+            .session_grants
+            .as_ref()
+            .is_some_and(|grants| std::sync::Arc::ptr_eq(grants, gate.grants()))
+        {
+            return Err(LiveMcpAttachError::Refused(McpAttachmentRefusal::Mismatch));
+        }
+        self.adapter.retire_gated_attempt(attempt, gate).await
     }
 }
 
@@ -2984,6 +3086,26 @@ pub async fn emit_mcp_lifecycle_events(
                 "[system-notice] MCP server '{target}' removal forced after drain timeout."
             ));
         }
+    }
+}
+
+/// A member's registration is finishing work from its previous build.
+/// This refusal admitted no input. A caller can retry with the same key.
+pub fn build_release_busy_error(
+    error: &meerkat_runtime::RuntimeDriverError,
+) -> Option<meerkat_contracts::WireError> {
+    match error {
+        meerkat_runtime::RuntimeDriverError::BuildReleasePending { .. } => Some(
+            meerkat_contracts::WireError::new(
+                meerkat_contracts::ErrorCode::SessionBusy,
+                error.to_string(),
+            )
+            .with_details(serde_json::json!({
+                "kind": "build_release_pending",
+                "retryable": true,
+            })),
+        ),
+        _ => None,
     }
 }
 
@@ -3461,7 +3583,9 @@ mod tests {
     /// Minimal SessionService fake for owner-key attention arbitration: `read`
     /// serves the configured labels for any known session and `list` applies
     /// the label filter over the configured summaries, mirroring the real
-    /// live-session listing the arbitration guard consults.
+    /// live-session listing the arbitration guard consults. Every session it
+    /// lists was built as the member its two labels name, and a listed
+    /// session whose labels name none as no member.
     struct RespawnOverlapSessionService {
         summaries: Vec<meerkat_core::service::SessionSummary>,
         labels: BTreeMap<String, String>,
@@ -3469,6 +3593,33 @@ mod tests {
 
     #[async_trait::async_trait]
     impl meerkat_core::SessionService for RespawnOverlapSessionService {
+        async fn read_mob_member_binding(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError>
+        {
+            let Some(summary) = self
+                .summaries
+                .iter()
+                .find(|summary| summary.session_id == *id)
+            else {
+                return Err(meerkat_core::service::SessionError::NotFound { id: id.clone() });
+            };
+            Ok(
+                match (
+                    summary.labels.get("mob_id"),
+                    summary.labels.get("agent_identity"),
+                ) {
+                    (Some(mob_id), Some(member)) => Some(meerkat_core::MobMemberBinding {
+                        mob_id: mob_id.clone(),
+                        role: "member".to_string(),
+                        member: member.clone(),
+                    }),
+                    _ => None,
+                },
+            )
+        }
+
         async fn create_session(
             &self,
             _req: meerkat_core::service::CreateSessionRequest,
@@ -4519,6 +4670,624 @@ mod tests {
         );
     }
 
+    /// What a fake session service answers when it is asked which mob member
+    /// a session was built as.
+    enum BuiltAs {
+        /// The sessions named here were built as no member; every other
+        /// session the service lists was built as the member its labels name.
+        NoMember(Vec<meerkat_core::SessionId>),
+        /// The service cannot say.
+        CannotSay,
+    }
+
+    /// [`RespawnOverlapSessionService`] with a stated answer to that
+    /// question. Everything else is the inner service's.
+    struct SessionsBuiltAs {
+        inner: RespawnOverlapSessionService,
+        built_as: BuiltAs,
+    }
+
+    #[async_trait::async_trait]
+    impl meerkat_core::SessionService for SessionsBuiltAs {
+        async fn read_mob_member_binding(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<Option<meerkat_core::MobMemberBinding>, meerkat_core::service::SessionError>
+        {
+            match &self.built_as {
+                BuiltAs::NoMember(sessions) if sessions.contains(id) => Ok(None),
+                BuiltAs::NoMember(_) => self.inner.read_mob_member_binding(id).await,
+                // What a service that does not answer the read says.
+                BuiltAs::CannotSay => Err(meerkat_core::service::SessionError::Unsupported(
+                    "read_mob_member_binding".to_string(),
+                )),
+            }
+        }
+
+        async fn create_session(
+            &self,
+            req: meerkat_core::service::CreateSessionRequest,
+        ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
+            self.inner.create_session(req).await
+        }
+
+        async fn start_turn(
+            &self,
+            id: &meerkat_core::SessionId,
+            req: meerkat_core::StartTurnRequest,
+        ) -> Result<meerkat_core::RunResult, meerkat_core::service::SessionError> {
+            self.inner.start_turn(id, req).await
+        }
+
+        async fn interrupt(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<(), meerkat_core::service::SessionError> {
+            self.inner.interrupt(id).await
+        }
+
+        async fn read(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<meerkat_core::service::SessionView, meerkat_core::service::SessionError>
+        {
+            self.inner.read(id).await
+        }
+
+        async fn list(
+            &self,
+            query: meerkat_core::service::SessionQuery,
+        ) -> Result<Vec<meerkat_core::service::SessionSummary>, meerkat_core::service::SessionError>
+        {
+            self.inner.list(query).await
+        }
+
+        async fn archive(
+            &self,
+            id: &meerkat_core::SessionId,
+        ) -> Result<(), meerkat_core::service::SessionError> {
+            self.inner.archive(id).await
+        }
+    }
+
+    /// A member's session and a later session that carries the member's two
+    /// labels, both listed by one service: the later one is `labelled`.
+    fn a_members_session_and_a_later_labelled_one(
+        built_as: impl FnOnce(&meerkat_core::SessionId) -> BuiltAs,
+    ) -> (
+        SessionsBuiltAs,
+        meerkat_core::SessionId,
+        meerkat_core::SessionId,
+    ) {
+        let labels = mob_owner_labels();
+        let members = meerkat_core::SessionId::new();
+        let labelled = meerkat_core::SessionId::new();
+        let base = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        let service = SessionsBuiltAs {
+            inner: RespawnOverlapSessionService {
+                summaries: vec![
+                    respawn_summary(members.clone(), base, &labels),
+                    respawn_summary(
+                        labelled.clone(),
+                        base + std::time::Duration::from_mins(1),
+                        &labels,
+                    ),
+                ],
+                labels,
+            },
+            built_as: built_as(&labelled),
+        };
+        (service, members, labelled)
+    }
+
+    /// A session that carries a member's two labels and was built as no
+    /// member is not the member's. The member's own session keeps the
+    /// attention overlay though the other one is the later of the two the
+    /// service lists under those labels, and the other one receives none.
+    #[tokio::test]
+    async fn a_labelled_session_built_as_no_member_is_not_counted_as_the_members() {
+        let (session_service, members, labelled) =
+            a_members_session_and_a_later_labelled_one(|labelled| {
+                BuiltAs::NoMember(vec![labelled.clone()])
+            });
+        let workgraph_service = owner_scoped_workgraph_service().await;
+
+        let mut members_request = empty_start_turn_request();
+        let _turn_end = prepare_workgraph_attention_turn(
+            &session_service,
+            Some(&workgraph_service),
+            &members,
+            &mut members_request,
+        )
+        .await
+        .expect("prepare the member's turn");
+        assert!(
+            members_request
+                .runtime
+                .turn_tool_overlay
+                .as_ref()
+                .is_some_and(|overlay| overlay
+                    .dispatch_context
+                    .contains_key("workgraph.attention_projection")),
+            "the member's session keeps the attention overlay: a later session that carries \
+             its labels and was built as no member does not count"
+        );
+
+        let mut labelled_request = empty_start_turn_request();
+        let _turn_end = prepare_workgraph_attention_turn(
+            &session_service,
+            Some(&workgraph_service),
+            &labelled,
+            &mut labelled_request,
+        )
+        .await
+        .expect("prepare the labelled session's turn");
+        assert!(
+            labelled_request.runtime.turn_tool_overlay.is_none(),
+            "a session built as no member receives no member's attention overlay, whatever \
+             its labels say"
+        );
+    }
+
+    /// A session service that cannot say which member a session was built as
+    /// fails the preparation of a turn its labels would bind: the labels
+    /// alone bind nothing, and the failure names the session.
+    #[tokio::test]
+    async fn a_service_that_cannot_say_what_a_session_was_built_as_fails_the_preparation() {
+        let (session_service, members, _labelled) =
+            a_members_session_and_a_later_labelled_one(|_| BuiltAs::CannotSay);
+        let workgraph_service = owner_scoped_workgraph_service().await;
+
+        let mut request = empty_start_turn_request();
+        let prepared = prepare_workgraph_attention_turn(
+            &session_service,
+            Some(&workgraph_service),
+            &members,
+            &mut request,
+        )
+        .await;
+        match prepared {
+            Err(WorkGraphAttentionTurnPreparationError::Overlay(
+                WorkGraphAttentionTurnOverlayError::SessionRead { source, .. },
+            )) => assert!(
+                matches!(source, meerkat_core::SessionError::Unsupported(_)),
+                "the failure carries the service's own answer: {source}"
+            ),
+            Err(other) => panic!("the preparation fails as a session read: {other}"),
+            Ok(_) => panic!(
+                "the preparation went through on the labels alone: overlay {:?}",
+                request.runtime.turn_tool_overlay
+            ),
+        }
+        assert!(
+            request.runtime.turn_tool_overlay.is_none(),
+            "a failed preparation leaves the request as it was"
+        );
+    }
+
+    /// A session service for a standalone session: one that carries no mob
+    /// labels, so an attention binding names it by its session id alone.
+    fn standalone_session_service() -> RespawnOverlapSessionService {
+        RespawnOverlapSessionService {
+            summaries: Vec::new(),
+            labels: BTreeMap::new(),
+        }
+    }
+
+    /// A goal, written through `writer`, whose attention is bound to the
+    /// standalone session `session_id`.
+    async fn goal_bound_to_a_standalone_session(
+        writer: &crate::WorkGraphService,
+        session_id: &meerkat_core::SessionId,
+        title: &str,
+    ) -> crate::WorkItem {
+        writer
+            .create_goal(crate::GoalCreateRequest {
+                failed_child_join_policy: Default::default(),
+                cancelled_child_join_policy: Default::default(),
+                priority: Default::default(),
+                labels: Default::default(),
+                due_at: None,
+                not_before: None,
+                snoozed_until: None,
+                external_refs: Vec::new(),
+                evidence_refs: Vec::new(),
+                status: None,
+                realm_id: None,
+                namespace: None,
+                title: title.to_string(),
+                description: Some("what only its readers may be told".to_string()),
+                target: crate::GoalAttentionTarget::Session {
+                    session_id: session_id.clone(),
+                },
+                mode: crate::WorkAttentionMode::Coordinate,
+                completion_policy: crate::WorkCompletionPolicy::SelfAttest,
+                delegated_authority: crate::AttentionDelegatedAuthority::AddEvidence,
+                projection_policy: crate::AttentionProjectionPolicy::default(),
+            })
+            .await
+            .expect("create the goal")
+            .item
+    }
+
+    /// Move `item` into `audience` through `writer`, a value the host
+    /// authorized to set that audience.
+    async fn moved_into_the_audience(
+        writer: &crate::WorkGraphService,
+        item: &crate::WorkItem,
+        audience: &crate::WorkAudience,
+    ) {
+        let current = writer
+            .get(None, None, item.id.clone())
+            .await
+            .expect("read the item");
+        writer
+            .set_audience(
+                None,
+                None,
+                current.id,
+                current.revision,
+                Some(audience.clone()),
+            )
+            .await
+            .expect("the item, moved into the audience");
+    }
+
+    /// The attention projection the injector puts on a turn of the
+    /// standalone session `session_id`, where `surface` is the WorkGraph
+    /// value the session's surface holds.
+    async fn projection_given_to_a_turn_of(
+        surface: &crate::WorkGraphService,
+        session_id: &meerkat_core::SessionId,
+    ) -> Option<crate::AttentionContextProjection> {
+        let mut request = empty_start_turn_request();
+        inject_workgraph_attention_turn_overlay(
+            &standalone_session_service(),
+            Some(surface),
+            session_id,
+            &mut request,
+        )
+        .await
+        .expect("prepare the session's turn");
+        crate::workgraph_attention_projection_from_overlay(
+            request.runtime.turn_tool_overlay.as_ref(),
+        )
+        .expect("decode the overlay's projection")
+    }
+
+    /// A store whose host opted it into named audiences.
+    async fn store_that_keeps_audiences() -> std::sync::Arc<dyn crate::WorkGraphStore> {
+        let store = crate::MemoryWorkGraphStore::new();
+        crate::WorkGraphStore::opt_into_named_audiences(&store)
+            .await
+            .expect("the host's opt-in");
+        std::sync::Arc::new(store)
+    }
+
+    const AUDIENCE_ROWS_REALM: &str = "audience-rows";
+
+    /// A membership source that puts exactly one caller into one audience.
+    struct OneMemberOf {
+        member: crate::WorkOwnerKey,
+        audience: crate::WorkAudience,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::WorkGraphAudienceMembership for OneMemberOf {
+        async fn grant_for(
+            &self,
+            caller: &crate::WorkOwnerKey,
+        ) -> Result<crate::WorkGraphAudienceGrant, crate::WorkGraphError> {
+            Ok(if *caller == self.member {
+                crate::WorkGraphAudienceGrant::member_of([self.audience.clone()])
+            } else {
+                crate::WorkGraphAudienceGrant::outside_every_audience()
+            })
+        }
+    }
+
+    /// A standalone session's attention projection is read as that session:
+    /// the turn of a session that belongs to no audience is given nothing of
+    /// an item that is confidential to a named audience, whatever the
+    /// WorkGraph value its surface holds reads for the host.
+    ///
+    /// Read through the surface's own value, a host that stated its own
+    /// reach on that value by hand (every audience) would hand the item's
+    /// title and description to the turn of every session an attention
+    /// binding names. The agent tool surface answers the same session as a
+    /// caller outside every audience, and the turn is judged the same way.
+    #[tokio::test]
+    async fn a_session_outside_an_items_audience_is_given_no_attention_projection_of_it() {
+        let store = store_that_keeps_audiences().await;
+        let finance = crate::WorkAudience::new("finance").expect("an audience name");
+        // The host's own value: every audience, and the right to set this one.
+        let host = crate::WorkGraphService::with_scope(
+            std::sync::Arc::clone(&store),
+            AUDIENCE_ROWS_REALM,
+            crate::WorkNamespace::default(),
+        )
+        .with_audience_grant(crate::WorkGraphAudienceGrant::host().assigning([finance.clone()]));
+        let session_id = meerkat_core::SessionId::new();
+        let goal =
+            goal_bound_to_a_standalone_session(&host, &session_id, "quarterly figures").await;
+        moved_into_the_audience(&host, &goal, &finance).await;
+
+        // No membership source: the session belongs to no audience, and its
+        // own tool calls, bound as the session, are answered that way.
+        let as_the_session = host
+            .for_session_caller(&session_id)
+            .await
+            .expect("the value bound to the session");
+        assert!(
+            as_the_session
+                .get(None, None, goal.id.clone())
+                .await
+                .is_err(),
+            "the row's premise: the session itself is not given the item"
+        );
+
+        let given = projection_given_to_a_turn_of(&host, &session_id).await;
+        assert!(
+            given.is_none(),
+            "the turn of a session outside the item's audience was given the item's attention \
+             projection: {:?}",
+            given.map(|projection| projection.text.rendered)
+        );
+    }
+
+    /// A standalone session's attention projection is read as that session:
+    /// the turn of a session that the host's membership source puts in an
+    /// item's audience is given that item's projection.
+    ///
+    /// The surface's own value is bound to no caller, and where a membership
+    /// source is installed such a value belongs to no audience: read through
+    /// it, the binding would not be listed and the turn would be given
+    /// nothing, although the same session reads the item with its own tool
+    /// calls.
+    #[tokio::test]
+    async fn a_session_in_an_items_audience_is_given_its_attention_projection() {
+        let store = store_that_keeps_audiences().await;
+        let finance = crate::WorkAudience::new("finance").expect("an audience name");
+        let writer = crate::WorkGraphService::with_scope(
+            std::sync::Arc::clone(&store),
+            AUDIENCE_ROWS_REALM,
+            crate::WorkNamespace::default(),
+        )
+        .with_audience_grant(crate::WorkGraphAudienceGrant::host().assigning([finance.clone()]));
+        let session_id = meerkat_core::SessionId::new();
+        let goal =
+            goal_bound_to_a_standalone_session(&writer, &session_id, "quarterly figures").await;
+        moved_into_the_audience(&writer, &goal, &finance).await;
+
+        // The value the session's surface holds: the host's membership
+        // source, bound to no caller. The source puts the session, and
+        // nobody else, in the audience.
+        let surface = crate::WorkGraphService::with_scope(
+            store,
+            AUDIENCE_ROWS_REALM,
+            crate::WorkNamespace::default(),
+        )
+        .with_audience_membership(std::sync::Arc::new(OneMemberOf {
+            member: crate::WorkOwnerKey::session(session_id.to_string())
+                .expect("the session's key"),
+            audience: finance,
+        }));
+        let as_the_session = surface
+            .for_session_caller(&session_id)
+            .await
+            .expect("the value bound to the session");
+        let read = as_the_session
+            .get(None, None, goal.id.clone())
+            .await
+            .expect("the row's premise: the session itself is given the item");
+        assert_eq!(read.title, "quarterly figures");
+
+        let given = projection_given_to_a_turn_of(&surface, &session_id)
+            .await
+            .expect(
+                "the turn of a session in the item's audience was given no attention projection \
+                 of the item",
+            );
+        assert_eq!(given.work_ref.item_id, goal.id);
+        assert_eq!(given.text.title, "quarterly figures");
+    }
+
+    /// The control of the two rows above: where no item has an audience, the
+    /// turn of the session an attention binding names is given the
+    /// projection as in every release, whatever the surface's value says of
+    /// audiences: nothing (a deployment that configures none), a grant set
+    /// by hand, or a membership source. Reading the projection as the
+    /// session changes none of the three answers: the value bound to the
+    /// session gives the turn the same projection.
+    #[tokio::test]
+    async fn without_an_audience_a_bound_session_is_given_its_projection_on_every_surface_value() {
+        struct NobodyIsAMember;
+
+        #[async_trait::async_trait]
+        impl crate::WorkGraphAudienceMembership for NobodyIsAMember {
+            async fn grant_for(
+                &self,
+                _caller: &crate::WorkOwnerKey,
+            ) -> Result<crate::WorkGraphAudienceGrant, crate::WorkGraphError> {
+                Ok(crate::WorkGraphAudienceGrant::outside_every_audience())
+            }
+        }
+
+        let scoped = |store: std::sync::Arc<dyn crate::WorkGraphStore>| {
+            crate::WorkGraphService::with_scope(
+                store,
+                AUDIENCE_ROWS_REALM,
+                crate::WorkNamespace::default(),
+            )
+        };
+        let plain_store: std::sync::Arc<dyn crate::WorkGraphStore> =
+            std::sync::Arc::new(crate::MemoryWorkGraphStore::new());
+        let granted_store = store_that_keeps_audiences().await;
+        let sourced_store = store_that_keeps_audiences().await;
+        let surfaces = [
+            (
+                "a value that states nothing of audiences",
+                scoped(std::sync::Arc::clone(&plain_store)),
+                scoped(plain_store),
+            ),
+            (
+                "a value with the host's reach set by hand",
+                scoped(std::sync::Arc::clone(&granted_store)),
+                scoped(granted_store).with_audience_grant(crate::WorkGraphAudienceGrant::host()),
+            ),
+            (
+                "a value with a membership source",
+                scoped(std::sync::Arc::clone(&sourced_store)),
+                scoped(sourced_store)
+                    .with_audience_membership(std::sync::Arc::new(NobodyIsAMember)),
+            ),
+        ];
+        for (what, writer, surface) in surfaces {
+            let session_id = meerkat_core::SessionId::new();
+            let goal =
+                goal_bound_to_a_standalone_session(&writer, &session_id, "an open goal").await;
+            let given = projection_given_to_a_turn_of(&surface, &session_id)
+                .await
+                .unwrap_or_else(|| panic!("{what}: the bound session's turn got no projection"));
+            assert_eq!(given.work_ref.item_id, goal.id, "{what}");
+            assert_eq!(given.text.title, "an open goal", "{what}");
+            // The same read as the session: the value bound to the session
+            // gives the turn the same projection, field for field.
+            let as_the_session = surface
+                .for_session_caller(&session_id)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("{what}: the value bound to the session: {error:?}")
+                });
+            assert_eq!(
+                projection_given_to_a_turn_of(&as_the_session, &session_id).await,
+                Some(given),
+                "{what}: the projection read as the session differs"
+            );
+        }
+    }
+
+    /// A session resolver that says of every session that it is no
+    /// member's, and counts how often it is asked.
+    struct CountsItsQuestions {
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::AttentionTargetRealmResolver for CountsItsQuestions {
+        async fn member_owner_key_for_session(
+            &self,
+            _session_id: &meerkat_core::SessionId,
+        ) -> Result<Option<crate::WorkOwnerKey>, crate::WorkGraphError> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    /// A value whose host set by hand a grant that names no audience says
+    /// something of audiences, as every value with a grant set by hand
+    /// does: each preparation of a bound session's turn reads the
+    /// projection as the session, which asks the installed session resolver
+    /// once. What the turn is given is what the value reads with no caller
+    /// bound: a bound caller takes nothing of a grant set by hand, and this
+    /// grant reaches no audience.
+    #[tokio::test]
+    async fn a_grant_set_by_hand_that_names_no_audience_has_the_projection_read_as_the_session() {
+        let store = store_that_keeps_audiences().await;
+        let scoped = || {
+            crate::WorkGraphService::with_scope(
+                std::sync::Arc::clone(&store),
+                AUDIENCE_ROWS_REALM,
+                crate::WorkNamespace::default(),
+            )
+        };
+        let session_id = meerkat_core::SessionId::new();
+        let goal = goal_bound_to_a_standalone_session(&scoped(), &session_id, "an open goal").await;
+        let resolver = std::sync::Arc::new(CountsItsQuestions {
+            asked: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let surface = scoped()
+            .with_audience_grant(crate::WorkGraphAudienceGrant::outside_every_audience())
+            .with_attention_realm_resolver(resolver.clone());
+
+        for preparation in 1..=2 {
+            // The projection of a value that says nothing of audiences,
+            // read with no caller bound.
+            let with_no_caller_bound = projection_given_to_a_turn_of(&scoped(), &session_id)
+                .await
+                .expect("the projection read with no caller bound");
+            assert_eq!(with_no_caller_bound.work_ref.item_id, goal.id);
+            assert_eq!(
+                projection_given_to_a_turn_of(&surface, &session_id).await,
+                Some(with_no_caller_bound),
+                "preparation {preparation}: the turn is given another projection than the \
+                 value reads with no caller bound"
+            );
+            assert_eq!(
+                resolver.asked.load(std::sync::atomic::Ordering::SeqCst),
+                preparation,
+                "the session resolver is asked once for each preparation"
+            );
+        }
+    }
+
+    /// The same value with a session resolver that cannot answer: the
+    /// projection is read as the session, so the preparation of the turn
+    /// ends with the resolver's own error and the request is left as it was.
+    #[tokio::test]
+    async fn a_failing_session_resolver_ends_the_preparation_where_the_grant_names_no_audience() {
+        struct CannotAnswer;
+
+        #[async_trait::async_trait]
+        impl crate::AttentionTargetRealmResolver for CannotAnswer {
+            async fn member_owner_key_for_session(
+                &self,
+                _session_id: &meerkat_core::SessionId,
+            ) -> Result<Option<crate::WorkOwnerKey>, crate::WorkGraphError> {
+                Err(crate::WorkGraphError::Store(
+                    "the host cannot say whose session this is".to_string(),
+                ))
+            }
+        }
+
+        let store = store_that_keeps_audiences().await;
+        let scoped = || {
+            crate::WorkGraphService::with_scope(
+                std::sync::Arc::clone(&store),
+                AUDIENCE_ROWS_REALM,
+                crate::WorkNamespace::default(),
+            )
+        };
+        let session_id = meerkat_core::SessionId::new();
+        goal_bound_to_a_standalone_session(&scoped(), &session_id, "an open goal").await;
+        let surface = scoped()
+            .with_audience_grant(crate::WorkGraphAudienceGrant::outside_every_audience())
+            .with_attention_realm_resolver(std::sync::Arc::new(CannotAnswer));
+
+        let mut request = empty_start_turn_request();
+        let prepared = inject_workgraph_attention_turn_overlay(
+            &standalone_session_service(),
+            Some(&surface),
+            &session_id,
+            &mut request,
+        )
+        .await;
+        match prepared {
+            Err(WorkGraphAttentionTurnOverlayError::WorkGraph(crate::WorkGraphError::Store(
+                said,
+            ))) => assert_eq!(said, "the host cannot say whose session this is"),
+            Err(other) => panic!("the preparation ends with the resolver's own error: {other}"),
+            Ok(()) => panic!(
+                "the preparation went through without asking the resolver: overlay {:?}",
+                request.runtime.turn_tool_overlay
+            ),
+        }
+        assert!(
+            request.runtime.turn_tool_overlay.is_none(),
+            "a failed preparation leaves the request as it was"
+        );
+    }
+
     /// The continuation built for a binding's projection is an attention
     /// continuation of the system. It carries the projection in its turn's
     /// overlay, the notice the turn starts from, the key that names this
@@ -4981,7 +5750,9 @@ reasoning_effort_levels = ["low", "high"]
             .iter()
             .find(|provider| provider.provider == "openai")
             .expect("OpenAI");
-        assert_eq!(openai.default_model_id, "gpt-6-astra");
+        // The catalog answer states one default per provider: the default of
+        // the provider's API route.
+        assert_eq!(openai.default_model_id, "gpt-6.3-astra");
         let astra = openai
             .models
             .iter()
@@ -5738,12 +6509,35 @@ reasoning_effort_levels = ["low", "high"]
         let scene = StartedTurnScene::new().await;
         let plain = NotOptedInScene::new().await;
         let lines = LoggedLines::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(lines.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .finish();
-        let _logging = tracing::subscriber::set_default(subscriber);
+        let make_subscriber = |lines: LoggedLines| {
+            tracing_subscriber::fmt()
+                .with_writer(lines)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish()
+        };
+        // Register both dispatchers through the same concrete subscriber factory.
+        let _anchor = tracing::Dispatch::new(make_subscriber(LoggedLines::default()));
+        let _logging = tracing::subscriber::set_default(make_subscriber(lines.clone()));
+
+        // Another test may reach this production callsite first with no
+        // subscriber. Finish that check on a separate runtime before this
+        // row judges the absence and exact count of its own log lines.
+        std::thread::spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("the unsubscribed thread's runtime")
+                .block_on(async {
+                    let other = StartedTurnScene::new().await;
+                    other
+                        .check(&other.overlay, WorkGraphAttentionTurnDispatch::First)
+                        .await
+                        .expect("the other thread's started turn passes");
+                });
+        })
+        .join()
+        .expect("the unsubscribed first dispatch finished");
 
         // Refused, and a turn that carries no start: no line.
         scene

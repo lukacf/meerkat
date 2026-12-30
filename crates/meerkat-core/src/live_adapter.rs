@@ -1219,6 +1219,18 @@ pub trait LiveAdapter: Send + Sync {
 
     async fn close(&self) -> Result<(), LiveAdapterError>;
 
+    /// Request retirement through the bound transport owner after an accepted
+    /// playback command loses its receipt. Only adapters with a separate
+    /// close owner handle this. The ordinary generated close path handles
+    /// unbound adapters. An owner failure must never fall through to it.
+    async fn retire_after_playback_failure(
+        &self,
+        _session: &SessionId,
+        _channel: &crate::LiveChannelId,
+    ) -> Option<Result<(), LiveAdapterError>> {
+        None
+    }
+
     /// P2#3: report the adapter's real capability set so `live/open` can
     /// truthfully advertise what the underlying provider supports.
     ///

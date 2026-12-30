@@ -14,9 +14,11 @@ import type { GraphViewHandle, VizEdge, VizNode } from "./types";
 if (typeof (globalThis as { PointerEvent?: unknown }).PointerEvent === "undefined") {
   class TestPointerEvent extends MouseEvent {
     readonly pointerId: number;
-    constructor(type: string, init: MouseEventInit & { pointerId?: number } = {}) {
+    readonly pointerType: string;
+    constructor(type: string, init: MouseEventInit & { pointerId?: number; pointerType?: string } = {}) {
       super(type, init);
       this.pointerId = init.pointerId ?? 1;
+      this.pointerType = init.pointerType ?? "mouse";
     }
   }
   (globalThis as { PointerEvent?: unknown }).PointerEvent = TestPointerEvent;
@@ -128,6 +130,41 @@ describe("GraphView", () => {
     expect(onSelect).toHaveBeenLastCalledWith([]);
   });
 
+  it.each([1, 2])("pinches around the fingers and continues panning after releasing pointer %s", (released) => {
+    const { nodes, edges } = team();
+    const onSelect = vi.fn();
+    const ref = React.createRef<GraphViewHandle>();
+    render(<GraphView ref={ref} nodes={nodes} edges={edges} lanes={lanes} layout="lanes" ariaLabel="g" testIdPrefix="t" onSelect={onSelect} />);
+    const root = screen.getByTestId("t-graph");
+    const card = screen.getByTestId("t-node:billing");
+    const finger = (pointerId: number, clientX: number) => ({ pointerType: "touch", pointerId, clientX, clientY: 40 });
+    const first = ref.current!.viewport();
+    fireEvent.pointerDown(card, finger(1, 20));
+    fireEvent.pointerDown(root, finger(2, 120));
+    fireEvent.pointerMove(root, finger(2, 170));
+    const zoomed = ref.current!.viewport();
+    expect(zoomed.scale).toBeCloseTo(first.scale * 1.5);
+    expect((20 - zoomed.tx) / zoomed.scale).toBeCloseTo((20 - first.tx) / first.scale);
+    expect((40 - zoomed.ty) / zoomed.scale).toBeCloseTo((40 - first.ty) / first.scale);
+    fireEvent.pointerUp(root, finger(released, released === 1 ? 20 : 170));
+    const remaining = finger(3 - released, released === 1 ? 180 : 30);
+    fireEvent.pointerMove(root, remaining);
+    expect(ref.current!.viewport().tx).toBeCloseTo(zoomed.tx + 10);
+    fireEvent.pointerUp(root, remaining);
+    expect(onSelect).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(card, finger(3, 10));
+    fireEvent.pointerMove(root, finger(3, 35));
+    expect(ref.current!.viewport().tx).toBeCloseTo(zoomed.tx + 35);
+    fireEvent.pointerCancel(root, finger(3, 35));
+    fireEvent.pointerUp(root, finger(3, 35));
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.pointerDown(card, finger(4, 10));
+    fireEvent.pointerMove(root, finger(4, 13));
+    fireEvent.pointerUp(root, finger(4, 13));
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(["billing"]);
+  });
+
   it("toggles a relation from the legend", () => {
     const { nodes, edges } = team();
     const onHidden = vi.fn();
@@ -152,6 +189,26 @@ describe("GraphView", () => {
       />,
     );
     expect(within(screen.getByTestId("t-legend")).getByText("Routes need routing access")).toBeInTheDocument();
+  });
+
+  it("keeps every running status visible but limits motion by live count, not total work", () => {
+    const tasks = (liveCount: number): VizNode[] => Array.from({ length: 30 }, (_, index) => ({
+      id: String(index),
+      kind: "item",
+      label: "Task " + index,
+      status: index < liveCount ? "in_progress" : "completed",
+      tone: index < liveCount ? "live" : "neutral",
+    }));
+    const graph = (count: number) => (
+      <GraphView nodes={tasks(count)} edges={[]} layout="layered" ariaLabel="Tasks" />
+    );
+    const view = render(graph(26));
+    const root = screen.getByRole("group", { name: "Tasks" });
+    expect(root).toHaveClass("has-many-live");
+    expect(root.querySelectorAll('[data-live="true"] .cc-viz-square__pulse')).toHaveLength(26);
+    view.rerender(graph(4));
+    expect(root).not.toHaveClass("has-many-live");
+    expect(root.querySelectorAll('[data-live="true"] .cc-viz-square__pulse')).toHaveLength(4);
   });
 
   it("keeps WorkGraph's pins: fixed test ids, data attributes, title classes and goal frames", () => {
@@ -258,6 +315,74 @@ describe("GraphView", () => {
     }
   });
 
+  it("windows a long chain's paths and labels without removing its keyboard targets", () => {
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const [width, height] = this.classList.contains("cc-viz-graph") ? [720, 440] : [0, 0];
+      return { x: 0, y: 0, left: 0, top: 0, right: width, bottom: height, width, height, toJSON: () => ({}) } as DOMRect;
+    });
+    try {
+      const nodes = Array.from({ length: 150 }, (_, i): VizNode => ({ id: String(i), kind: "item", label: "Item " + i }));
+      const edges = nodes.slice(1).map((next, i): VizEdge => ({
+        id: "e" + i, from: String(i), to: next.id, relation: "blocks", label: "blocks",
+      }));
+      const ref = React.createRef<GraphViewHandle>();
+      const view = render(<GraphView ref={ref} nodes={nodes} edges={edges} layout="layered" edgeLabels="always"
+        ariaLabel="g" testIdPrefix="t" legend="off" controls={false} minimap="off" renderer="svg" />);
+      expect(view.container.querySelectorAll("[data-node-id]")).toHaveLength(150);
+      expect(view.container.querySelectorAll(".cc-viz-edge").length).toBeLessThan(12);
+      expect(view.getByTestId("t-edge-label:e0")).toBeTruthy();
+      expect(view.queryByTestId("t-edge-label:e148")).toBeNull();
+      act(() => ref.current!.reveal("149"));
+      expect(view.queryByTestId("t-edge-label:e0")).toBeNull();
+      expect(view.getByTestId("t-edge-label:e148")).toBeTruthy();
+      expect(view.getByTestId("t-edge:148:149:blocks")).toBeTruthy();
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it("keeps the selected card, then its return focus, visible as a drawer changes the grid width", () => {
+    const height = 380;
+    let resize!: (width: number) => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(readonly notify: ResizeObserverCallback) {}
+      observe(target: Element) {
+        if (!target.classList.contains("cc-viz-graph")) return;
+        resize = width => this.notify([{ target, contentRect: { width, height } } as ResizeObserverEntry], this);
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    try {
+      const nodes = Array.from({ length: 200 }, (_, i): VizNode => ({ id: String(i), kind: "item", order: i, label: "Task " + i }));
+      const ref = React.createRef<GraphViewHandle>();
+      const grid = (selected: string[]) => <GraphView ref={ref} nodes={nodes} edges={[]} layout="layered"
+        ariaLabel="Tasks" testIdPrefix="t" legend="off" controls={false} minimap="off" renderer="svg"
+        wrapLoose wrapItemTitles wheelZoom="scroll" selection={selected} />;
+      const view = render(grid([]));
+      act(() => resize(1040));
+      const card = view.getByTestId("t-node:92");
+      const expectVisible = () => {
+        const { ty, scale } = ref.current!.viewport();
+        const y = Number(card.getAttribute("transform")!.match(/translate\([\d.]+ ([\d.]+)\)/)![1]);
+        expect(y * scale + ty).toBeGreaterThanOrEqual(24);
+        expect(y * scale + ty).toBeLessThanOrEqual(height - 24);
+      };
+      act(() => ref.current!.reveal("92"));
+      expectVisible();
+      view.rerender(grid(["92"]));
+      act(() => resize(700));
+      expectVisible();
+      view.rerender(grid([]));
+      act(() => ref.current!.focusNode("92"));
+      act(() => resize(1040));
+      expect(card).toHaveFocus();
+      expectVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("fits a small layered graph by its right-hand labels, inside the given padding", () => {
     const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       const [width, height] = this.classList.contains("cc-viz-graph") ? [420, 64] : [0, 0];
@@ -290,6 +415,36 @@ describe("GraphView", () => {
       expect((x3 + r + 5 + estimateLabelWidth("v3")) * view.scale + view.tx).toBeLessThanOrEqual(420 - 8);
       // Pinned to the top: the first row (24 px) starts 8 px in.
       expect(y1 * view.scale + view.ty).toBeLessThanOrEqual(8 + 12 + 1);
+    } finally {
+      rect.mockRestore();
+    }
+  });
+
+  it("folds a short map's legend and fits every lane on request, leaving browser zoom alone", () => {
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const [width, height] = this.classList.contains("cc-viz-graph") ? [720, 230] : [0, 0];
+      return { x: 0, y: 0, left: 0, top: 0, right: width, bottom: height, width, height, toJSON: () => ({}) } as DOMRect;
+    });
+    try {
+      const { nodes, edges } = team();
+      const ref = React.createRef<GraphViewHandle>();
+      const rows = nodes.map(node => ({ ...node, lane: node.id, retired: false }));
+      const bands = rows.map(({ id, label }) => ({ id, label }));
+      render(<GraphView ref={ref} nodes={rows} edges={edges} lanes={bands} layout="lanes" ariaLabel="g" testIdPrefix="t" />);
+      expect(screen.getByTestId("t-legend")).toHaveClass("is-collapsed");
+      expect(screen.queryByTestId("t-zoom:minimap")).toBeNull();
+      const first = ref.current!.viewport();
+      const node = screen.getByTestId("t-node:router");
+      expect(fireEvent.keyDown(node, { key: "=", ctrlKey: true })).toBe(true);
+      expect(fireEvent.keyDown(node, { key: "0", metaKey: true })).toBe(true);
+      expect(ref.current!.viewport()).toEqual(first);
+      fireEvent.click(screen.getByTestId("t-zoom:fit"));
+      const fitted = ref.current!.viewport();
+      expect(fitted.scale).toBeLessThan(first.scale);
+      fireEvent.keyDown(node, { key: "+" });
+      expect(ref.current!.viewport().scale).toBeGreaterThan(fitted.scale);
+      fireEvent.keyDown(node, { key: "0" });
+      expect(ref.current!.viewport()).toEqual(fitted);
     } finally {
       rect.mockRestore();
     }
@@ -371,6 +526,57 @@ describe("GraphView", () => {
     expect(wheel(root, { ctrlKey: true })).toBe(false);
   });
 
+  it("clips dense links out of cluster rings and keeps all pairs in a bounded number of strokes", () => {
+    const nodes: VizNode[] = Array.from({ length: 520 }, (_, i) => ({
+      id: String(i), label: "Agent " + i, kind: "agent", lane: "Team " + i % 32,
+    }));
+    const edges: VizEdge[] = nodes.slice(0, 32).flatMap((node, i) =>
+      Array.from({ length: 6 }, (_, j) => ({
+        id: i + "-" + j, from: node.id, to: String((i + j + 1) % 32), relation: "wired" as const,
+      })));
+    const ref = React.createRef<GraphViewHandle>();
+    const renderMap = (items: VizNode[]) => (
+      <GraphView ref={ref} nodes={items} edges={edges} layout="clusters" ariaLabel="Groups" />
+    );
+    const { container, rerender } = render(renderMap(nodes));
+    const paths = Array.from(container.querySelectorAll<SVGPathElement>(".cc-viz-bundle"));
+    expect(paths.length).toBeLessThanOrEqual(9);
+    expect(paths.reduce((count, path) => count + Number(path.dataset.pairs), 0)).toBe(192);
+    const clip = container.querySelector("clipPath")!;
+    expect(paths[0]!.parentElement).toHaveAttribute("clip-path", "url(#" + clip.id + ")");
+    expect(clip.firstChild).toHaveAttribute("clip-rule", "evenodd");
+    expect(clip.querySelector("path")!.getAttribute("d")!.match(/M/g)).toHaveLength(33);
+    const before = ref.current!.viewport().scale;
+    rerender(renderMap(nodes.map(node => ({ ...node, label: node.label.repeat(40) }))));
+    expect(ref.current!.viewport().scale).toBe(before);
+  });
+
+  it("traces just the immediate neighbours of a group without selecting an agent", () => {
+    const { nodes, edges } = team();
+    const pick = vi.fn();
+    const focus = vi.fn();
+    const view = (id?: string) => (
+      <GraphView nodes={nodes} edges={edges} lanes={lanes} layout="clusters" ariaLabel="Groups"
+        onSelect={pick} clusterFocus={{ id, showAll: false, onChange: focus }} />
+    );
+    const { container, rerender } = render(view());
+    expect(container.querySelectorAll(".cc-viz-bundle")).toHaveLength(0);
+    const trigger = container.querySelector<SVGGElement>(".cc-viz-cluster[role=button]")!;
+    fireEvent.pointerEnter(trigger);
+    expect(container.querySelector(".cc-viz-bundle.is-hot")).toBeTruthy();
+    fireEvent.pointerLeave(trigger);
+    expect(container.querySelector(".cc-viz-bundle")).toBeNull();
+    fireEvent.click(trigger);
+    const group = focus.mock.calls[0]![0];
+    expect(group).toBeTruthy();
+    rerender(view(group));
+    expect(trigger).toHaveAttribute("aria-pressed", "true");
+    expect(container.querySelectorAll(".cc-viz-cluster__halo.is-hot")).toHaveLength(1);
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    expect(focus).toHaveBeenLastCalledWith(null);
+    expect(pick).not.toHaveBeenCalled();
+  });
+
   it("draws above 300 nodes on a canvas with one focus proxy, and switches force to clusters above 150", () => {
     const nodes: VizNode[] = Array.from({ length: 320 }, (_, index) => ({ id: `n${index}`, kind: index < 4 ? "coordinator" : "agent", label: `Agent ${index}`, lane: `g${index % 4}` }));
     const edges: VizEdge[] = nodes.slice(4).map((node, index) => ({ id: `e${index}`, from: `n${index % 4}`, to: node.id, relation: "wired" }));
@@ -384,6 +590,87 @@ describe("GraphView", () => {
     expect(proxy).toHaveAttribute("tabindex", "0");
     expect(proxy.getAttribute("aria-label")).toMatch(/^Agent /);
     expect(container.querySelectorAll(".cc-viz-cluster")).toHaveLength(4);
+  });
+});
+
+describe("graph keyboard focus during live updates", () => {
+  const people: VizNode[] = Array.from({ length: 320 }, (_, index) => ({
+    id: `agent-${index}`, label: `Staff ${index}`, kind: "agent", lane: `team-${index % 6}`,
+  }));
+  function tabStop(root: HTMLElement) {
+    return root.querySelector<SVGGElement>('[tabindex="0"][role="button"]:is([data-proxy-for], [data-node-id])')!;
+  }
+  function target(button: SVGGElement) {
+    return button.dataset.proxyFor ?? button.dataset.nodeId;
+  }
+
+  it("opens and selects the agent named by the canvas after a worker leaves", () => {
+    const open = vi.fn();
+    const select = vi.fn();
+    const map = (count: number) => (
+      <GraphView nodes={people.slice(0, count)} edges={[]} layout="clusters" ariaLabel="People"
+        focusId="agent-316" onOpen={open} onSelect={select} />
+    );
+    const { container, rerender } = render(map(320));
+    const proxy = tabStop(container);
+    expect(target(proxy)).toBe("agent-316");
+    act(() => proxy.focus());
+    rerender(map(315));
+    const replacement = target(proxy)!;
+    expect(proxy).toHaveFocus();
+    expect(replacement).not.toBe("agent-316");
+    expect(proxy.getAttribute("aria-label")).toContain(people.find(person => person.id === replacement)!.label);
+    fireEvent.keyDown(proxy, { key: "Enter" });
+    fireEvent.keyDown(proxy, { key: " " });
+    expect(open).toHaveBeenLastCalledWith(replacement);
+    expect(select).toHaveBeenLastCalledWith([replacement]);
+    rerender(map(320));
+    expect(target(tabStop(container))).toBe(replacement);
+  });
+
+  it.each([[301, 300, 65], [300, 301, 65], [120, 95, 105]])(
+    "keeps focus on a current node as the graph moves from %i to %i agents",
+    (from, to, index) => {
+      const open = vi.fn();
+      const id = `agent-${index}`;
+      const map = (count: number) => (
+        <>
+          <button type="button" data-testid="outside">Other panel</button>
+          <GraphView nodes={people.slice(0, count)} edges={[]} layout="clusters" ariaLabel="People" focusId={id} onOpen={open} />
+        </>
+      );
+      const { container, rerender } = render(map(from));
+      act(() => tabStop(container).focus());
+      expect(target(tabStop(container))).toBe(id);
+      rerender(map(to));
+      const button = tabStop(container);
+      expect(button).toHaveFocus();
+      if (index < to) expect(target(button)).toBe(id);
+      else expect(people.slice(0, to).some(person => person.id === target(button))).toBe(true);
+      fireEvent.keyDown(button, { key: "Enter" });
+      expect(open).toHaveBeenLastCalledWith(target(button));
+      const outside = screen.getByTestId("outside");
+      act(() => outside.focus());
+      rerender(map(from));
+      expect(outside).toHaveFocus();
+    },
+  );
+
+  it("lets a keyboard user leave the canvas before the next animation frame", async () => {
+    const { container } = render(<>
+      <GraphView nodes={people} edges={[]} layout="clusters" ariaLabel="People" focusId="agent-316" />
+      <button type="button" data-testid="outside">Other panel</button>
+    </>);
+    const proxy = tabStop(container);
+    const outside = screen.getByTestId("outside");
+    act(() => proxy.focus());
+    fireEvent.keyDown(proxy, { key: "Home" });
+    expect(target(proxy)).not.toBe("agent-316");
+    await act(async () => {
+      outside.focus();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    });
+    expect(outside).toHaveFocus();
   });
 });
 
@@ -418,6 +705,18 @@ describe("the list twin", () => {
     expect(rendered.length).toBeGreaterThan(0);
     expect(rendered.length).toBeLessThan(100);
     expect(container.querySelector("table")).toHaveAttribute("aria-rowcount", "501");
+  });
+
+  it("keeps sorts available on a narrow list and accepts an explicit retired view", () => {
+    const { nodes, edges } = team();
+    const { container } = render(<GraphList nodes={nodes} edges={edges} lanes={lanes} ariaLabel="Agents" showRetired />);
+    const labels = () => Array.from(container.querySelectorAll(".cc-viz-list__select"), el => el.textContent);
+    expect(labels()).toContain("Old agent");
+    fireEvent.change(screen.getByLabelText("Sort by"), { target: { value: "name" } });
+    const sorted = labels();
+    expect(sorted).toEqual([...sorted].sort());
+    fireEvent.click(screen.getByRole("button", { name: "Name" }));
+    expect(labels()).toEqual([...sorted].reverse());
   });
 
   it("carries the status and the connection count on the meta line a narrow list shows", () => {

@@ -28,7 +28,7 @@ export function NewItemsPill({
   testId?: string;
 }) {
   if (count <= 0) return null;
-  const words = `${count} new ${count === 1 ? noun : plural ?? `${noun}s`}`;
+  const words = `${count.toLocaleString()} new ${count === 1 ? noun : plural ?? `${noun}s`}`;
   return (
     <button type="button" className={cx("cc-new-pill", className)} data-placement={placement} data-testid={testId} onClick={onClick}>
       <KitGlyph name="arrow-right" className="cc-new-pill__arrow" />

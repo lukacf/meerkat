@@ -28,6 +28,27 @@ use meerkat_core::{
 use super::mob::{WireForkContext, WireMobBackendKind, WireMobRuntimeMode};
 use super::runtime::PeerResponseTerminalStatusWire;
 
+/// Error body of `POST /workgraph/register/input`, including rejections
+/// by HTTP middleware that occur before the register sees the request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RestWorkRegisterError {
+    pub error: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<RestWorkRegisterErrorDetails>,
+}
+
+/// A service refusal carries the same data as the corresponding RPC error.
+/// HTTP checks can instead report request details such as the refused host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+pub enum RestWorkRegisterErrorDetails {
+    Refusal(super::WorkRegisterErrorData),
+    Request(BTreeMap<String, Value>),
+}
+
 /// `POST /sessions` — create a session and run the first turn.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

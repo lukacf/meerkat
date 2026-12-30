@@ -4,7 +4,7 @@ description: "Setups and the guide, blueprints, agent teams and custom applicati
 icon: "diagram-project"
 ---
 
-*Mirrored from Meerkat Meta main at [b4deac11b6cb](https://github.com/lukacf/meerkat/commit/b4deac11b6cb9a7c851b42464e40d9e86f8b8c67) on 2026-12-08; Meta version 0.9.21 at that commit.*
+*Mirrored from Meerkat Meta main at [1404cbceca73](https://github.com/lukacf/meerkat/commit/1404cbceca73dc686921e5fed831edb9a54597f1) on 2026-12-29; Meta version 0.9.40 at that commit.*
 
 This page explains what Forge saves, what it builds and checks, and how an
 installation is kept, changed and recovered.
@@ -146,8 +146,10 @@ does not.
 
 ## Runtimes
 
-Forge keeps three runtime selections apart. The release inputs a Forge package
-is built with select each of them:
+The [published ZIPs](/meta/forge/quickstart) use separate versions for the guide,
+compiled agent teams and custom applications. Do not infer any of them from
+the current Core or Meta version. The table describes **builds from source**.
+For a downloaded ZIP, check its [runtime versions](/meta/forge/reference#version-and-runtimes).
 
 | Runtime | Used for | Release |
 | --- | --- | --- |
@@ -155,10 +157,11 @@ is built with select each of them:
 | Application runtime | Custom applications built by this Forge package | The Meta and Toolkit release of the product the inputs select, which can be an earlier release |
 | Agent team runtime | Every agent team package | The guide's Meta release, installed from its published assets |
 
-Toolkit is Connect's Python SDK. Applications without a connection setup
-helper use the Meta RPC gateway included in the package. Updating Forge does
-not upgrade an installed application or choose its gateway, so keep using the
-Forge copy that installed it. The package's `README.md` names its exact
+Toolkit is Connect's Python SDK. Connect applications use the Toolkit
+gateway with or without a connection setup helper. Ordinary applications
+use the bundled Meta RPC gateway. Updating Forge leaves an installed
+application and its gateway unchanged. Keep using the Forge copy that
+installed it. The package's `README.md` names its exact
 selections, and Forge's local `/api/capabilities` endpoint reports its own
 version and the runtimes it builds on.
 
@@ -267,6 +270,14 @@ stage an application update.
 
 Agent teams have no in-place update path. Tell the guide what should change,
 review the revised plan and install the new team into a new folder.
+
+An installed agent team also keeps the Meta release its package pins: Forge
+does not move it to a newer release. To use a newer release, install that
+release's package as a new team in a new folder. A package of another release
+unpacked over an installed team does not start: the start refuses the
+folder's storage marker and leaves the team's state as it is. Its `install.sh`
+has by then installed that package's Meta SDK and gateways into the folder;
+the installed team's own package and `install.sh` install its own again.
 
 Each installed application keeps the Meta release it was installed with.
 Moving an application from an earlier release to Meta 0.9.4 or later needs a

@@ -78,7 +78,11 @@ describe("host-provided attention in the console", () => {
     expect(view.getByText("Not available on this connection")).toBeTruthy();
     // The inbox, not the view a runtime-only panel shows on this connection.
     expect(view.queryByText("Not available on this runtime") === null).toBe(true);
-    expect(vi.mocked(window.fetch).mock.calls.some(([url]) => String(url) === SOURCE)).toBe(true);
+    const sourceReads = () => vi.mocked(window.fetch).mock.calls.filter(([url]) => String(url) === SOURCE).length;
+    expect(sourceReads()).toBeGreaterThan(0);
+    const before = sourceReads();
+    await act(async () => { fireEvent.click(view.getByTestId("gating-refresh")); });
+    expect(sourceReads()).toBe(before + 1);
     view.unmount();
   }, 30_000);
 

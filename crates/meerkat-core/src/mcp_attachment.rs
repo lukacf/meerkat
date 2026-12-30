@@ -131,6 +131,18 @@ pub trait LiveMcpAttachmentSurface: Send + Sync {
         &self,
         attachment: LiveMcpAttachment,
     ) -> Result<LiveMcpAttachmentReceipt, LiveMcpAttachError>;
+
+    /// Request removal of this construction's exact installed attempt under
+    /// the actor's grant gate. No configuration or grant is changed. Success
+    /// means the removal boundary accepted the intent, not process exit.
+    async fn retire(
+        &self,
+        attempt: &McpAttachmentAttempt,
+        gate: &crate::tool_grant::ToolGrantGate,
+    ) -> Result<(), LiveMcpAttachError> {
+        let _ = (attempt, gate);
+        Err(LiveMcpAttachError::Unsupported)
+    }
 }
 
 /// What one live attachment did, and the exact attempt it started.
@@ -430,6 +442,9 @@ impl std::fmt::Debug for McpStdioStderrTail {
 /// The exact attempt one live attachment started on its member's router.
 #[derive(Clone)]
 pub struct McpAttachmentAttempt {
+    // Process-local identity, preserved across observer wrappers. A name,
+    // generation or reported readiness cannot manufacture this identity.
+    identity: std::sync::Arc<()>,
     server: String,
     observer: std::sync::Arc<dyn McpAttachmentAttemptObserver>,
 }
@@ -440,9 +455,17 @@ impl McpAttachmentAttempt {
         observer: std::sync::Arc<dyn McpAttachmentAttemptObserver>,
     ) -> Self {
         Self {
+            identity: std::sync::Arc::new(()),
             server: server.into(),
             observer,
         }
+    }
+
+    /// Whether both handles identify the same original add. This compares
+    /// identity alone and grants no authority over the connection.
+    #[must_use]
+    pub fn same_attempt(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.identity, &other.identity)
     }
 
     /// The attached server's name.
@@ -460,6 +483,7 @@ impl McpAttachmentAttempt {
         ) -> std::sync::Arc<dyn McpAttachmentAttemptObserver>,
     ) -> Self {
         Self {
+            identity: self.identity,
             server: self.server,
             observer: wrap(self.observer),
         }

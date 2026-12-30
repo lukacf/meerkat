@@ -13,9 +13,9 @@
 use meerkat_machine_schema::catalog::dsl::host_store_writer_fence::{
     HostStoreWriterFenceEffect, HostStoreWriterFenceInput, HostStoreWriterFenceMachineAuthority,
     HostStoreWriterFenceMachineMutator, HostStoreWriterFenceMachineTransition,
-    HostStoreWriterFencePhase, ScopePoisonCause, WriterFenceAcquireOutcome, WriterFenceAcquireStep,
-    WriterFenceListingOutcome, WriterFenceLostCause, WriterFenceRefusal, WriterFenceRenewOutcome,
-    WriterFenceStopCause,
+    HostStoreWriterFencePhase, ScopePoisonCause, ScopeRecoveryRefusal, WriterFenceAcquireOutcome,
+    WriterFenceAcquireStep, WriterFenceListingOutcome, WriterFenceLostCause, WriterFenceRefusal,
+    WriterFenceRenewOutcome, WriterFenceStopCause,
 };
 
 type Authority = HostStoreWriterFenceMachineAuthority;
@@ -102,6 +102,31 @@ fn poisoned(scope: &str, cause: ScopePoisonCause) -> Input {
 
 fn listing(outcome: WriterFenceListingOutcome, token: u64) -> Input {
     Input::ListingChecked { outcome, token }
+}
+
+fn recover(scope: &str) -> Input {
+    Input::RecoverScope {
+        scope: scope.to_string(),
+    }
+}
+
+/// Stop the live writer by a failed renew and resume it on the grant of
+/// `grant`: it is live again, under that token.
+fn reacquire(authority: &mut Authority, grant: u64) {
+    let held = authority.state().token;
+    apply(
+        authority,
+        renew(WriterFenceRenewOutcome::Failed, held, held, true),
+    );
+    apply(authority, Input::BeginReacquire);
+    apply(
+        authority,
+        acquire(WriterFenceAcquireOutcome::Granted, grant),
+    );
+    apply(authority, listing(WriterFenceListingOutcome::Clean, grant));
+    apply(authority, renewed_in_window(grant));
+    assert_eq!(authority.state().lifecycle_phase, Phase::Live);
+    assert_eq!(authority.state().token, grant);
 }
 
 /// Build an authority parked in `phase`: opened under token 1, stopped by a
@@ -203,6 +228,29 @@ fn assert_lost_to(transition: &Transition, cause: WriterFenceLostCause) {
             Effect::RealmLost { cause: lost } if lost == cause
         ),
         "expected the realm lost to {cause:?}, got {:?}",
+        transition.effects()
+    );
+}
+
+fn assert_not_recovered(transition: &Transition, key: &str, why: ScopeRecoveryRefusal) {
+    assert!(
+        matches!(
+            only_effect(transition),
+            Effect::ScopeRecoveryRefused { ref scope, reason } if scope == key && reason == why
+        ),
+        "expected the recovery of {key} refused for {why:?}, got {:?}",
+        transition.effects()
+    );
+}
+
+fn assert_recovered(transition: &Transition, key: &str, generation: u64) {
+    assert!(
+        matches!(
+            only_effect(transition),
+            Effect::ScopeRecovered { ref scope, generation: advanced }
+                if scope == key && advanced == generation
+        ),
+        "expected {key} recovered into generation {generation}, got {:?}",
         transition.effects()
     );
 }
@@ -1046,8 +1094,8 @@ fn a_scope_is_quarantined_or_poisoned_never_both() {
     assert_eq!(authority.state(), &before);
 }
 
-// The classifications survive a stop, a re-acquire and a resume: nothing
-// removes an entry before a reopen.
+// The classifications survive a stop, a re-acquire and a resume: none of
+// them removes an entry. Only a recovery removes a poison.
 #[test]
 fn scope_classifications_survive_a_stop_a_reacquire_and_a_resume() {
     let mut authority = authority_in(Phase::Live);
@@ -1077,6 +1125,7 @@ fn scope_classifications_survive_a_stop_a_reacquire_and_a_resume() {
     assert_eq!(state.quarantine_versions, recorded.quarantine_versions);
     assert_eq!(state.quarantine_commit_ids, recorded.quarantine_commit_ids);
     assert_eq!(state.poisoned_scopes, recorded.poisoned_scopes);
+    assert_eq!(state.poison_tokens, recorded.poison_tokens);
 }
 
 #[test]
@@ -1099,9 +1148,317 @@ fn scope_classifications_are_refused_unopened_or_lost() {
     }
 }
 
+// A poison is recorded with the token the writer holds then, and a repeat
+// changes neither the cause nor the token.
+#[test]
+fn a_scope_poison_records_the_token_it_was_poisoned_under() {
+    let mut authority = authority_in(Phase::Live);
+    apply(
+        &mut authority,
+        poisoned("rt:x", ScopePoisonCause::Unsettled),
+    );
+    assert_eq!(authority.state().poison_tokens.get("rt:x"), Some(&OPENED));
+
+    reacquire(&mut authority, GRANT);
+    let before = authority.state().clone();
+    apply(&mut authority, poisoned("rt:x", ScopePoisonCause::Dropped));
+    assert_eq!(
+        authority.state(),
+        &before,
+        "a repeated poison keeps the first cause and the first token"
+    );
+    apply(&mut authority, poisoned("rt:y", ScopePoisonCause::Refused));
+    assert_eq!(
+        authority.state().poison_tokens.get("rt:y"),
+        Some(&GRANT),
+        "a later poison records the token held then"
+    );
+}
+
+// Outside Live the token a poison records is the machine's token as it
+// stands: the one from before the grant while the writer still proves that
+// grant, and the granted one once the listing installed it, before the
+// first renew under it.
+#[test]
+fn a_scope_poison_records_the_token_the_writer_holds_while_it_reacquires() {
+    let mut proving = authority_in(Phase::Proving);
+    apply(&mut proving, poisoned("rt:x", ScopePoisonCause::Unsettled));
+    assert_eq!(
+        proving.state().poison_tokens.get("rt:x"),
+        Some(&OPENED),
+        "a grant the writer still proves is not its token yet"
+    );
+
+    let mut resuming = authority_in(Phase::Resuming);
+    apply(&mut resuming, poisoned("rt:x", ScopePoisonCause::Unsettled));
+    assert_eq!(
+        resuming.state().poison_tokens.get("rt:x"),
+        Some(&GRANT),
+        "a grant the listing installed is"
+    );
+}
+
+// The rule. Under the token it was poisoned under a scope is not recovered:
+// a batch sent under that token may still land. Once the writer stopped,
+// acquired again and resumed, it holds a token above the poison's, and the
+// scope is recovered: its poison and the poison's token leave, and its
+// generation is one.
+#[test]
+fn a_poisoned_scope_is_recovered_only_under_a_token_above_its_poisons() {
+    let mut authority = authority_in(Phase::Live);
+    apply(
+        &mut authority,
+        poisoned("rt:x", ScopePoisonCause::Unsettled),
+    );
+    let before = authority.state().clone();
+    assert_not_recovered(
+        &apply(&mut authority, recover("rt:x")),
+        "rt:x",
+        ScopeRecoveryRefusal::TokenNotAbove,
+    );
+    assert_eq!(authority.state(), &before);
+
+    reacquire(&mut authority, GRANT);
+    assert_recovered(&apply(&mut authority, recover("rt:x")), "rt:x", 1);
+    let state = authority.state();
+    assert_eq!(state.lifecycle_phase, Phase::Live);
+    assert!(state.poisoned_scopes.is_empty(), "the poison left");
+    assert!(state.poison_tokens.is_empty(), "with its token");
+    assert_eq!(state.scope_generations.get("rt:x"), Some(&1));
+
+    // Recovered, the scope is not poisoned: a second request finds nothing
+    // to recover.
+    let before = authority.state().clone();
+    assert_not_recovered(
+        &apply(&mut authority, recover("rt:x")),
+        "rt:x",
+        ScopeRecoveryRefusal::NotPoisoned,
+    );
+    assert_eq!(authority.state(), &before);
+}
+
+// A writer that is not live recovers nothing, whatever token it holds:
+// stopped, with an acquire or a listing in flight, with the new token
+// installed and its first renew in flight, or waiting out a holder.
+#[test]
+fn a_recovery_waits_for_a_live_writer() {
+    for phase in [
+        Phase::Stopped,
+        Phase::Acquiring,
+        Phase::Proving,
+        Phase::Resuming,
+        Phase::WaitingOut,
+    ] {
+        let mut authority = authority_in(Phase::Live);
+        apply(
+            &mut authority,
+            poisoned("rt:x", ScopePoisonCause::Unsettled),
+        );
+        // The steps `authority_in` takes from Live to `phase`.
+        apply(&mut authority, Input::WindowClosed);
+        if phase != Phase::Stopped {
+            apply(&mut authority, Input::BeginReacquire);
+        }
+        match phase {
+            Phase::Proving | Phase::Resuming => {
+                apply(
+                    &mut authority,
+                    acquire(WriterFenceAcquireOutcome::Granted, GRANT),
+                );
+                if phase == Phase::Resuming {
+                    apply(
+                        &mut authority,
+                        listing(WriterFenceListingOutcome::Clean, GRANT),
+                    );
+                }
+            }
+            Phase::WaitingOut => {
+                apply(
+                    &mut authority,
+                    acquire(WriterFenceAcquireOutcome::TimedOut, 0),
+                );
+                apply(&mut authority, Input::BeginReacquire);
+                apply(
+                    &mut authority,
+                    acquire(WriterFenceAcquireOutcome::Held, STRANGER),
+                );
+            }
+            _ => {}
+        }
+        assert_eq!(authority.state().lifecycle_phase, phase);
+        if phase == Phase::Resuming {
+            assert_eq!(
+                authority.state().token,
+                GRANT,
+                "the new token is installed before the writer is live"
+            );
+        }
+        let before = authority.state().clone();
+        assert_not_recovered(
+            &apply(&mut authority, recover("rt:x")),
+            "rt:x",
+            ScopeRecoveryRefusal::WriterNotLive,
+        );
+        assert_eq!(authority.state(), &before, "{phase:?}");
+    }
+}
+
+// A reload lifts the five causes that say the process may hold a change the
+// store did not get. It lifts none of the other three, under any token.
+#[test]
+fn a_recovery_lifts_only_the_causes_a_reload_lifts() {
+    for cause in [
+        ScopePoisonCause::PlanFailed,
+        ScopePoisonCause::Unsettled,
+        ScopePoisonCause::Refused,
+        ScopePoisonCause::Dropped,
+        ScopePoisonCause::PrepareFailed,
+    ] {
+        let mut authority = authority_in(Phase::Live);
+        apply(&mut authority, poisoned("rt:x", cause));
+        reacquire(&mut authority, GRANT);
+        assert_recovered(&apply(&mut authority, recover("rt:x")), "rt:x", 1);
+    }
+    for cause in [
+        ScopePoisonCause::ImportFailed,
+        ScopePoisonCause::StrayTouch,
+        ScopePoisonCause::Adapter,
+    ] {
+        let mut authority = authority_in(Phase::Live);
+        apply(&mut authority, poisoned("rt:x", cause));
+        reacquire(&mut authority, GRANT);
+        let before = authority.state().clone();
+        assert_not_recovered(
+            &apply(&mut authority, recover("rt:x")),
+            "rt:x",
+            ScopeRecoveryRefusal::NeverLifted,
+        );
+        assert_eq!(authority.state(), &before, "{cause:?}");
+    }
+}
+
+// Recovery is not once per scope: a recovered scope poisoned again records
+// the token held then, waits for the next acquire, and is recovered into
+// its next generation.
+#[test]
+fn a_recovered_scope_is_poisoned_and_recovered_again() {
+    let mut authority = authority_in(Phase::Live);
+    apply(
+        &mut authority,
+        poisoned("rt:x", ScopePoisonCause::Unsettled),
+    );
+    reacquire(&mut authority, GRANT);
+    assert_recovered(&apply(&mut authority, recover("rt:x")), "rt:x", 1);
+
+    apply(&mut authority, poisoned("rt:x", ScopePoisonCause::Refused));
+    assert_eq!(authority.state().poison_tokens.get("rt:x"), Some(&GRANT));
+    assert_not_recovered(
+        &apply(&mut authority, recover("rt:x")),
+        "rt:x",
+        ScopeRecoveryRefusal::TokenNotAbove,
+    );
+    reacquire(&mut authority, GRANT + 1);
+    assert_recovered(&apply(&mut authority, recover("rt:x")), "rt:x", 2);
+    assert_eq!(authority.state().scope_generations.get("rt:x"), Some(&2));
+}
+
+// A recovery is of one scope: another poisoned scope keeps its poison and
+// its token and gets no generation, and no quarantine changes.
+#[test]
+fn a_recovery_changes_its_own_scope_alone() {
+    let mut authority = authority_in(Phase::Live);
+    apply(
+        &mut authority,
+        poisoned("rt:x", ScopePoisonCause::Unsettled),
+    );
+    apply(&mut authority, poisoned("rt:y", ScopePoisonCause::Dropped));
+    apply(&mut authority, quarantined("rt:q", "rt:q~one", 4, &["a"]));
+    reacquire(&mut authority, GRANT);
+    let before = authority.state().clone();
+    assert_recovered(&apply(&mut authority, recover("rt:x")), "rt:x", 1);
+    let state = authority.state();
+    assert_eq!(
+        state.poisoned_scopes.get("rt:y"),
+        Some(&ScopePoisonCause::Dropped)
+    );
+    assert_eq!(state.poison_tokens.get("rt:y"), Some(&OPENED));
+    assert_eq!(state.scope_generations.get("rt:y"), None);
+    assert_eq!(state.scope_generations.len(), 1);
+    assert_eq!(state.quarantined_keys, before.quarantined_keys);
+    assert_eq!(state.quarantine_versions, before.quarantine_versions);
+    assert_eq!(state.quarantine_commit_ids, before.quarantine_commit_ids);
+}
+
+// A quarantined scope is not recovered: what the store holds for it is in
+// question. A scope recovered and then quarantined keeps no poison, and its
+// generation stays.
+#[test]
+fn a_quarantined_scope_is_not_recovered() {
+    let mut authority = authority_in(Phase::Live);
+    apply(&mut authority, quarantined("rt:q", "rt:q~one", 4, &["a"]));
+    reacquire(&mut authority, GRANT);
+    let before = authority.state().clone();
+    assert_not_recovered(
+        &apply(&mut authority, recover("rt:q")),
+        "rt:q",
+        ScopeRecoveryRefusal::Quarantined,
+    );
+    assert_eq!(authority.state(), &before);
+
+    apply(
+        &mut authority,
+        poisoned("rt:x", ScopePoisonCause::Unsettled),
+    );
+    reacquire(&mut authority, GRANT + 1);
+    assert_recovered(&apply(&mut authority, recover("rt:x")), "rt:x", 1);
+    let recorded = apply(&mut authority, quarantined("rt:x", "rt:x~one", 2, &[]));
+    assert!(matches!(
+        only_effect(&recorded),
+        Effect::ScopeQuarantineRecorded { ref key, .. } if key == "rt:x"
+    ));
+    let state = authority.state();
+    assert!(state.quarantined_keys.contains("rt:x"));
+    assert!(!state.poisoned_scopes.contains_key("rt:x"));
+    assert_eq!(state.scope_generations.get("rt:x"), Some(&1));
+}
+
+// Unopened or lost, the realm recovers nothing, a scope poisoned before the
+// loss included.
+#[test]
+fn a_recovery_is_refused_unopened_or_lost() {
+    for (phase, reason) in [
+        (Phase::Unopened, ScopeRecoveryRefusal::NotOpened),
+        (Phase::Lost, ScopeRecoveryRefusal::Lost),
+    ] {
+        let mut authority = authority_in(phase);
+        let before = authority.state().clone();
+        assert_not_recovered(&apply(&mut authority, recover("rt:p")), "rt:p", reason);
+        assert_eq!(authority.state(), &before, "{phase:?}");
+    }
+    let mut authority = authority_in(Phase::Live);
+    apply(
+        &mut authority,
+        poisoned("rt:x", ScopePoisonCause::Unsettled),
+    );
+    reacquire(&mut authority, GRANT);
+    apply(
+        &mut authority,
+        Input::Poison {
+            cause: WriterFenceLostCause::AdapterRule,
+        },
+    );
+    let before = authority.state().clone();
+    assert_not_recovered(
+        &apply(&mut authority, recover("rt:x")),
+        "rt:x",
+        ScopeRecoveryRefusal::Lost,
+    );
+    assert_eq!(authority.state(), &before);
+}
+
 #[test]
 fn every_input_in_every_phase_is_total_and_only_mutates_where_intended() {
-    let inputs: [(&str, fn() -> Input); 14] = [
+    let inputs: [(&str, fn() -> Input); 15] = [
         ("Open", || Input::Open { token: 9 }),
         ("WindowClosed", || Input::WindowClosed),
         ("Renewed", || renewed_in_window(OPENED)),
@@ -1130,6 +1487,8 @@ fn every_input_in_every_phase_is_total_and_only_mutates_where_intended() {
         ("ScopePoisoned", || {
             poisoned("rt:p", ScopePoisonCause::Unsettled)
         }),
+        // No scope is poisoned in these states: a recovery finds nothing.
+        ("RecoverScope", || recover("rt:p")),
     ];
     for phase in ALL_PHASES {
         for (name, input) in inputs {

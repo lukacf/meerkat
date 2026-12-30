@@ -1094,6 +1094,56 @@ impl ToolGrantService {
         })
     }
 
+    /// Keep issuance excluded while an exact, installed server is staged
+    /// for removal. Settle expiry first through the normal machine and audit
+    /// path, then require a terminal state for every matching row at the
+    /// fenced cut. A new or run-scoped active grant is a refusal too.
+    pub(crate) async fn hold_ungranted_mcp_server(
+        &self,
+        subjects: &[ToolGrantSubjectKey],
+        server: &str,
+        exposed: &BTreeSet<meerkat_core::types::ToolName>,
+    ) -> Result<Box<dyn Send>, meerkat_core::mcp_attachment::McpAttachmentRefusal> {
+        use meerkat_core::mcp_attachment::McpAttachmentRefusal::{Denied, Unavailable};
+        let mut keys = Vec::new();
+        for subject in subjects {
+            self.settle(subject, ToolGrantExpiryDriver::Read)
+                .await
+                .map_err(|_| Unavailable)?;
+            keys.push(subject.as_str().to_owned());
+        }
+        let cut = self
+            .store
+            .fence_tool_grants(&keys)
+            .await
+            .map_err(|_| Unavailable)?;
+        if keys.is_empty() || !self.store.quarantined_tool_grants().is_empty() {
+            return Err(Unavailable);
+        }
+        for key in keys {
+            for (id, bytes) in cut.rows.get(&key).ok_or(Unavailable)? {
+                let row = StoredToolGrant::decode(id, bytes).map_err(|_| Unavailable)?;
+                if row.record.subject.key().as_str() != key {
+                    return Err(Unavailable);
+                }
+                let authority = row.authority().map_err(|_| Unavailable)?;
+                // A server grant still names the server when its subset
+                // happens not to be routed. Tool and family grants follow
+                // the exposed name, as at dispatch, even across sources.
+                let target = &row.record.target;
+                if authority.state().lifecycle_phase == ToolGrantPhase::Active
+                    && (target.mcp_server() == Some(server)
+                        || exposed
+                            .iter()
+                            .any(|name| target.covers(name.as_str(), Some(server))))
+                {
+                    return Err(Denied);
+                }
+            }
+        }
+        Ok(cut.guard)
+    }
+
     /// A model-request boundary of the run `run_id`: the gated names of
     /// `view` a live grant of `subjects` opens at this moment (a name or
     /// family target's gated names, and a server target's gated names its

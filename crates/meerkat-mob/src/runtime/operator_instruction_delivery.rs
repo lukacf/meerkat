@@ -1784,15 +1784,7 @@ impl OperatorInstructionDeliveryReconciler {
                 Self::deliver_one(self.handle.clone(), Arc::clone(&self.shared), identity);
             pool.push(Box::pin(async move { (delivery.await, work_guard) }));
         }
-        lanes
-            .retry
-            .values()
-            .filter(|state| state.waits_on_session.is_none())
-            .map(|state| state.next_attempt.saturating_duration_since(now))
-            .min()
-            .unwrap_or(super::RECONCILE_SAFETY_INTERVAL)
-            .max(SCAN_DEBOUNCE)
-            .min(super::RECONCILE_SAFETY_INTERVAL)
+        next_scan_in(&lanes.retry, now)
     }
 
     /// Whether `identity` is not Live and bound to `session`, in the
@@ -1951,6 +1943,24 @@ impl OperatorInstructionDeliveryReconciler {
             (members, result)
         }));
     }
+}
+
+/// How long until the next scan is due, from the retries that stand: the
+/// soonest attempt that is on a clock, never sooner than the debounce and
+/// never later than the safety interval. A record that waits for its
+/// member's wake is on no clock and sets no scan: what ends its wait is a
+/// change of the machine's state, which wakes the owner by itself. Counting
+/// it here would have the owner scan at the debounce's pace for as long as
+/// the record waits.
+fn next_scan_in(retry: &BTreeMap<AgentIdentity, RetryState>, now: Instant) -> Duration {
+    retry
+        .values()
+        .filter(|state| state.waits_on_session.is_none())
+        .map(|state| state.next_attempt.saturating_duration_since(now))
+        .min()
+        .unwrap_or(super::RECONCILE_SAFETY_INTERVAL)
+        .max(SCAN_DEBOUNCE)
+        .min(super::RECONCILE_SAFETY_INTERVAL)
 }
 
 /// A member still owed waits before its next attempt, longer each time, so
@@ -3196,6 +3206,41 @@ mod tests {
                 .expect("the retry is armed")
                 .waits_on_session
                 .is_none()
+        );
+    }
+
+    /// A record that waits for its member's wake sets no scan. With nothing
+    /// else to retry the next scan is the safety interval away: the wait's
+    /// own `next_attempt` is the moment it was armed, and a scan that
+    /// counted it would be due at the debounce, for as long as the record
+    /// waits. A retry on its back-off still sets the next scan, beside a
+    /// waiting record too.
+    #[test]
+    fn a_record_that_waits_for_the_wake_sets_no_scan() {
+        let waiting = AgentIdentity::from("waiting");
+        let retried = AgentIdentity::from("retried");
+        let session = mob_dsl::SessionId::from_domain(&SessionId::new());
+        let owed = BTreeMap::from([(waiting.clone(), 4_u64), (retried.clone(), 4_u64)]);
+        let safety = crate::runtime::RECONCILE_SAFETY_INTERVAL;
+
+        // Nothing to retry: the safety interval.
+        assert_eq!(next_scan_in(&BTreeMap::new(), Instant::now()), safety);
+
+        // A record that waits, and nothing else: still the safety interval.
+        let mut retry = BTreeMap::new();
+        wait_for_wake(&mut retry, &owed, &waiting, session);
+        assert_eq!(
+            next_scan_in(&retry, Instant::now()),
+            safety,
+            "a waiting record is on no clock and sets no scan"
+        );
+
+        // A retry on its back-off beside it sets the next scan.
+        back_off(&mut retry, &owed, &retried);
+        let due = next_scan_in(&retry, Instant::now());
+        assert!(
+            (SCAN_DEBOUNCE..=FIRST_RETRY_DELAY).contains(&due),
+            "the back-off's first delay sets the next scan: {due:?}"
         );
     }
 

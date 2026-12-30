@@ -227,3 +227,147 @@ fn public_live_authority_transitions_preserve_lifecycle_phase() {
         }
     }
 }
+
+#[allow(clippy::expect_used)]
+mod runtime_placement_ownership {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        AgentRuntimeId, FenceToken, Generation, MeerkatMachineAuthority as Authority,
+        MeerkatMachineEffect as Effect, MeerkatMachineInput as Input, MeerkatMachineMutator,
+        MeerkatMachineSignal as Signal, MeerkatMachineTransitionError as Error,
+        MeerkatPhase as Phase, RunId, RuntimeEpochId, SessionId,
+        SessionRegistrationRejectReasonKind as Refusal, SessionResidencyOwner as Owner,
+        UnregisterQueuedInputsDisposition,
+    };
+
+    const A: &str = "sessionid_1";
+    const B: &str = "sessionid_2";
+    const EPOCH: &str = "runtimeepochid_1";
+
+    fn register(id: &str, epoch: Option<&str>) -> Input {
+        Input::RegisterSession {
+            session_id: SessionId(id.into()),
+            runtime_epoch_id: epoch.map(|value| RuntimeEpochId(value.into())),
+            initial_run_start_holds: Default::default(),
+        }
+    }
+
+    fn placed(epoch: Option<&str>, generation: Option<u64>) -> Authority {
+        let mut machine = Authority::new();
+        machine
+            .apply_signal(Signal::Initialize)
+            .expect("initialize");
+        machine.apply(register(A, epoch)).expect("register A");
+        machine
+            .apply(Input::PrepareBindings {
+                agent_runtime_id: AgentRuntimeId("agentruntimeid_1".into()),
+                fence_token: FenceToken(1),
+                generation: generation.map(Generation),
+                runtime_epoch_id: epoch.map(|value| RuntimeEpochId(value.into())),
+                session_id: SessionId(A.into()),
+                residency_owner: Owner::Composition,
+            })
+            .expect("place A");
+        assert_eq!(machine.state().lifecycle_phase, Phase::Attached);
+        machine
+    }
+
+    #[test]
+    fn another_session_cannot_remove_the_only_placement_identity() {
+        // The first row is the exact four-step Deep trace. Reset keeps the
+        // runtime ID even though it clears the fence token.
+        for step in [
+            None,
+            Some(Input::Reset),
+            Some(Input::Prepare {
+                session_id: SessionId(A.into()),
+                run_id: RunId("run".into()),
+            }),
+            Some(Input::Retire {
+                session_id: SessionId(A.into()),
+            }),
+        ] {
+            let mut machine = placed(Some(EPOCH), None);
+            if let Some(step) = step {
+                machine.apply(step).expect("move the placed registration");
+            }
+            let before = machine.state().clone();
+            assert!(before.active_runtime_id.is_some());
+            assert_eq!(before.active_runtime_generation, None);
+            assert!(matches!(
+                machine.apply(register(B, None)),
+                Err(Error::GuardRejected { .. })
+            ));
+            assert_eq!(machine.state(), &before);
+            machine.apply(register(A, Some(EPOCH))).expect("idempotent");
+            assert_eq!(machine.state(), &before);
+            let conflict = machine.apply(register(A, None)).expect("epoch conflict");
+            assert!(matches!(
+                conflict.effects(),
+                [Effect::SessionRegistrationRejected {
+                    reason: Refusal::RuntimeEpochConflict,
+                    ..
+                }]
+            ));
+            assert_eq!(machine.state(), &before);
+        }
+    }
+
+    #[test]
+    fn a_different_session_cannot_inherit_a_typed_placement() {
+        // A generation or another typed epoch can satisfy the invariant on
+        // paper. Neither transfers ownership of A's placement to B.
+        for (epoch, generation) in [(None, Some(1)), (Some(EPOCH), None), (Some(EPOCH), Some(1))] {
+            let mut machine = placed(epoch, generation);
+            let before = machine.state().clone();
+            for target_epoch in [None, Some(EPOCH), Some("runtimeepochid_2")] {
+                assert!(matches!(
+                    machine.apply(register(B, target_epoch)),
+                    Err(Error::GuardRejected { .. })
+                ));
+                assert_eq!(machine.state(), &before);
+            }
+        }
+    }
+
+    #[test]
+    fn placement_does_not_mask_the_draining_verdict() {
+        let mut machine = placed(Some(EPOCH), None);
+        let state = machine.state();
+        let begin = Input::BeginUnregisterSession {
+            session_id: SessionId(A.into()),
+            agent_runtime_id: state.active_runtime_id.clone(),
+            fence_token: state.active_fence_token,
+            generation: state.active_runtime_generation,
+            runtime_epoch_id: state.active_runtime_epoch_id.clone(),
+            queued_inputs: UnregisterQueuedInputsDisposition::Stop,
+            requeue_max_age_ms: 0,
+        };
+        machine.apply(begin).expect("drain A");
+        let before = machine.state().clone();
+        let refusal = machine.apply(register(B, None)).expect("typed refusal");
+        assert!(matches!(
+            refusal.effects(),
+            [Effect::SessionRegistrationRejected {
+                reason: Refusal::UnregisterTeardownInProgress,
+                ..
+            }]
+        ));
+        assert_eq!(machine.state(), &before);
+    }
+
+    #[test]
+    fn a_released_or_exited_placement_allows_fresh_registration() {
+        for end in [Input::Recycle, Input::RuntimeExecutorExited] {
+            let mut machine = placed(Some(EPOCH), None);
+            machine.apply(end).expect("release or exit");
+            machine.apply(register(B, None)).expect("register B");
+            let state = machine.state();
+            assert_eq!(state.session_id, Some(SessionId(B.into())));
+            assert_eq!(state.residency_owner, Owner::Session);
+            assert_eq!(state.active_runtime_id, None);
+            assert_eq!(state.active_fence_token, None);
+            assert_eq!(state.active_runtime_generation, None);
+            assert_eq!(state.active_runtime_epoch_id, None);
+        }
+    }
+}

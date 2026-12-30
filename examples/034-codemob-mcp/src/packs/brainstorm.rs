@@ -38,13 +38,13 @@ impl Pack for BrainstormPack {
                 "ideator_a",
                 "ideator-a-skill",
                 "Practical ideator",
-                "gemini-4-argon",
+                "gemini-4-carbon",
             ),
             (
                 "ideator_b",
                 "ideator-b-skill",
                 "Creative ideator",
-                "gpt-6.2-astra",
+                "gpt-6.3-astra",
             ),
             (
                 "ideator_c",
@@ -56,7 +56,7 @@ impl Pack for BrainstormPack {
                 "synthesizer",
                 "synthesizer-skill",
                 "Idea synthesizer",
-                "claude-opus-5-5",
+                "claude-opus-5-6",
             ),
         ];
 

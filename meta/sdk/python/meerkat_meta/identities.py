@@ -47,10 +47,11 @@ a launch preview's words and reasons (:data:`LAUNCH_CHANGE_KINDS`,
 gateway newer than this SDK may still send one this SDK does not list: it
 reaches you as its token, never as an exception. Advisory values (an
 agent's ``readiness``, a change's ``state``, a provenance's ``entered`` and
-consent, a directory verdict, a plan's ``outcome`` and ``change``, an
-agent's ``addressability`` and ``runtime_mode_override`` as read back, the
-``effect`` on an agent's schedules) are open: a value this SDK does not
-know is kept as the gateway sent it.
+consent, a directory verdict, the ``cause`` of a profile the directory
+refuses and the ``kind`` of its requester, a plan's ``outcome`` and
+``change``, an agent's ``addressability`` and ``runtime_mode_override`` as
+read back, the ``effect`` on an agent's schedules) are open: a value this
+SDK does not know is kept as the gateway sent it.
 """
 
 from __future__ import annotations
@@ -58,12 +59,14 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, Mapping, Sequence, Union
+import unicodedata
 
 from .errors import ContractMismatchError, IdentityRefusal
 
 __all__ = [
     "AGENT_SEATS",
     "AGENT_TOOL_REASONS",
+    "DISPLAY_GROUP_LABEL",
     "IDENTITY_CHANGES",
     "IDENTITY_OUTCOMES",
     "INSTRUCTION_NEXT_SESSION_REASONS",
@@ -93,6 +96,7 @@ __all__ = [
     "CreateAgents",
     "DirectoryPeer",
     "DirectoryProfile",
+    "DirectoryRequester",
     "IdentityChangePlan",
     "IdentityChangeRequest",
     "IdentityChangeResult",
@@ -232,13 +236,74 @@ def _envelope(
     return params
 
 
+#: The legacy display group label. Hosts may use this label for access
+#: decisions. Prefer presentation_group for display-only grouping.
+DISPLAY_GROUP_LABEL = "group"
+
+
+#: The six characters trimmed from a display group's ends, the same in the
+#: TypeScript SDK: space, tab, line feed, carriage return, vertical tab and
+#: form feed.
+_OUTER_SPACE = " \t\n\r\x0b\x0c"
+
+
+def _display_group(value: Any, where: str) -> str:
+    """A display group as it is sent: a text, trimmed of spaces, tabs and
+    line breaks at its ends, not empty, and without a control character
+    (the gateway's rule for a label's value)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{where} is a text")
+    group = value.strip(_OUTER_SPACE)
+    if not group:
+        raise ValueError(f"{where} is not empty")
+    if any(unicodedata.category(character) == "Cc" for character in group):
+        raise ValueError(f"{where} holds no control character")
+    return group
+
+
+def _presentation_group(value: Any, where: str) -> str:
+    group = _display_group(value, where)
+    if group.isspace():
+        raise ValueError(f"{where} must contain more than whitespace")
+    return group
+
+
+def _read_presentation_group(value: Any, what: str) -> str | None:
+    if value is None:
+        return None
+    try:
+        return _presentation_group(value, "presentation_group")
+    except ValueError as exc:
+        raise ContractMismatchError(f"invalid presentation_group in {what}") from exc
+
+
+def _labels_with_display_group(
+    labels: Mapping[str, str] | None, display_group: Any, where: str
+) -> dict[str, str]:
+    """``labels`` with the display group under its label. A ``group`` label
+    that names another group beside the field is refused: name the group
+    once. The label is compared trimmed, as the field is sent."""
+    merged = dict(labels or {})
+    if display_group is None:
+        return merged
+    group = _display_group(display_group, where)
+    named = merged.get(DISPLAY_GROUP_LABEL)
+    if named is not None and not (isinstance(named, str) and named.strip(_OUTER_SPACE) == group):
+        raise ValueError(
+            f"{where} and the label {DISPLAY_GROUP_LABEL!r} name two display groups; name one"
+        )
+    merged[DISPLAY_GROUP_LABEL] = group
+    return merged
+
+
 @dataclass(frozen=True)
 class AgentSpec:
     """One agent of a create.
 
     ``name`` is unique in the mob and never available again once the agent
-    is removed. ``profile`` is one of the mob's profiles: it gives the
-    agent's model, tools and skills. Optional: ``display_name``;
+    is removed. ``profile`` gives the default model, tools and skills.
+    ``model`` requests a specific model ID for this agent, subject to host
+    policy. Omit it to inherit the profile's model. Optional: ``display_name``;
     ``instructions``, its standing brief; ``context``, descriptive and never
     authority; ``labels``; ``first_message``, its first turn, run once (text,
     or a list of content blocks); ``peers``, the agents it can message, by
@@ -247,7 +312,11 @@ class AgentSpec:
     out means, or ``internal_only``); ``runtime_mode_override``, how it runs
     (``autonomous_host`` or ``turn_driven``; left out, as its profile says).
     The last two are the members and values of a roster row, with the same
-    meaning.
+    meaning. Prefer ``presentation_group`` to group agents in the Console
+    without changing labels. The legacy ``display_group`` helper writes
+    the ``group`` label, which may participate in access policy. Both
+    fields can be set independently. A supplied ``labels["group"]`` must
+    agree with ``display_group`` when using that helper.
     """
 
     name: str
@@ -260,17 +329,25 @@ class AgentSpec:
     peers: Sequence[str] = ()
     addressability: str | None = None
     runtime_mode_override: str | None = None
+    display_group: str | None = None
+    model: str | None = None
+    presentation_group: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         agent: dict[str, Any] = {"name": self.name, "profile": self.profile}
         if self.display_name is not None:
             agent["display_name"] = self.display_name
+        if self.presentation_group is not None:
+            agent["presentation_group"] = _presentation_group(
+                self.presentation_group, "presentation_group"
+            )
         if self.instructions:
             agent["instructions"] = list(self.instructions)
         if self.context is not None:
             agent["context"] = self.context
-        if self.labels:
-            agent["labels"] = dict(self.labels)
+        labels = _labels_with_display_group(self.labels, self.display_group, "display_group")
+        if labels:
+            agent["labels"] = labels
         if self.first_message is not None:
             agent["first_message"] = (
                 self.first_message
@@ -283,6 +360,10 @@ class AgentSpec:
             agent["addressability"] = self.addressability
         if self.runtime_mode_override is not None:
             agent["runtime_mode_override"] = self.runtime_mode_override
+        if self.model is not None:
+            if not isinstance(self.model, str) or not self.model.strip():
+                raise ValueError("model must be a non-empty string")
+            agent["model"] = self.model
         return agent
 
 
@@ -327,7 +408,11 @@ class AgentSet:
     tools, on the same conversation. ``addressability`` and
     ``runtime_mode_override`` take the values they take on a create
     (:class:`AgentSpec`); an update sets a runtime mode and cannot return
-    the agent to its profile's.
+    the agent to its profile's. Use ``presentation_group`` to change
+    Console grouping or ``clear_presentation_group=True`` to clear it.
+    Both leave labels alone. The legacy ``display_group`` and
+    ``clear_display_group`` helpers set or remove the ``group`` label
+    independently. Choose at most one action per field.
     """
 
     display_name: str | None = None
@@ -338,6 +423,10 @@ class AgentSet:
     profile: str | None = None
     addressability: str | None = None
     runtime_mode_override: str | None = None
+    display_group: str | None = None
+    clear_display_group: bool = False
+    presentation_group: str | None = None
+    clear_presentation_group: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         changes: dict[str, Any] = {}
@@ -347,10 +436,37 @@ class AgentSet:
             changes["instructions"] = list(self.instructions)
         if self.context is not None:
             changes["context"] = self.context
-        if self.labels is not None:
-            changes["labels"] = dict(self.labels)
-        if self.labels_remove:
-            changes["labels_remove"] = list(self.labels_remove)
+        if not isinstance(self.clear_presentation_group, bool):
+            raise TypeError("set.clear_presentation_group must be a boolean")
+        if self.clear_presentation_group:
+            if self.presentation_group is not None:
+                raise ValueError("set.presentation_group and set.clear_presentation_group conflict")
+            changes["clear_presentation_group"] = True
+        elif self.presentation_group is not None:
+            changes["presentation_group"] = _presentation_group(
+                self.presentation_group, "set.presentation_group"
+            )
+        labels = None if self.labels is None else dict(self.labels)
+        labels_remove = list(self.labels_remove)
+        if self.clear_display_group:
+            if self.display_group is not None:
+                raise ValueError("set.display_group is set or cleared, not both")
+            if labels is not None and DISPLAY_GROUP_LABEL in labels:
+                raise ValueError(
+                    f"set.clear_display_group removes the label {DISPLAY_GROUP_LABEL!r} that set.labels sets"
+                )
+            if DISPLAY_GROUP_LABEL not in labels_remove:
+                labels_remove.append(DISPLAY_GROUP_LABEL)
+        elif self.display_group is not None:
+            if DISPLAY_GROUP_LABEL in labels_remove:
+                raise ValueError(
+                    f"set.display_group sets the label {DISPLAY_GROUP_LABEL!r} that set.labels_remove removes"
+                )
+            labels = _labels_with_display_group(labels, self.display_group, "set.display_group")
+        if labels is not None:
+            changes["labels"] = labels
+        if labels_remove:
+            changes["labels_remove"] = labels_remove
         if self.profile is not None:
             changes["profile"] = self.profile
         if self.addressability is not None:
@@ -621,17 +737,16 @@ class AgentOutcome:
     and its first message did not start; it is seated without a restart at
     its next delivery. ``instructions`` is on an update's outcome only.
     ``schedules`` says how the agent's schedules stand after the change
-    (:class:`SchedulesFollowed`): it is on the first answer of an archive,
-    an unarchive and a removal, on a launch whose host gives the family its
-    schedules (the stdio gateway does).
+    (:class:`SchedulesFollowed`). When the host connects schedules, each
+    archive, unarchive or removal that still applies reports its own
+    attempt. A removal retry counts schedules ended on that pass.
 
     ``seat`` and ``session_id`` say how the agent stands when the outcome is
     answered: a replay of the request, and a later ``operation`` read,
     answer today's session, and no ``seat`` once the agent is neither seated
-    nor owed its seat (it was archived or removed since). A replay and an
-    ``operation`` read state no ``schedules`` either, so do not compare a
-    retry's answer whole with the first one: the ``operation_id`` and each
-    agent's ``state`` and ``spec_digest`` are what stays.
+    nor owed its seat (it was archived or removed since). An ``operation``
+    read does not run or report a schedule attempt. Compare retries by
+    ``operation_id`` and each agent's ``state`` and ``spec_digest``.
     """
 
     name: str
@@ -833,6 +948,7 @@ class AgentProvenance:
 def _summary_members(data: Mapping[str, Any], what: str) -> dict[str, Any]:
     provenance = data.get("provenance")
     return {
+        "presentation_group": _read_presentation_group(data.get("presentation_group"), what),
         "name": _required(data, "name", str, what),
         "profile": _required(data, "profile", str, what),
         "spec_digest": _required(data, "spec_digest", str, what),
@@ -872,6 +988,7 @@ class AgentSummary:
     adopted agent whose roster still lists it, for one): the roster's entry
     for the name is not applied, and a change of the agent is a change of
     its record. The gateway writes it only when it is so.
+    ``presentation_group`` is the display-only group, or ``None`` if absent.
     """
 
     name: str
@@ -886,6 +1003,8 @@ class AgentSummary:
     addressability: str | None = None
     runtime_mode_override: str | None = None
     roster_listing_superseded: bool = False
+    # Keep the positional fields of the derived AgentRecord in their original slots.
+    presentation_group: str | None = dataclasses.field(default=None, kw_only=True)
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentSummary:
@@ -896,12 +1015,26 @@ class AgentSummary:
 @dataclass(frozen=True)
 class AgentRecord(AgentSummary):
     """One agent in full: what a list says of it, and the rest of what a
-    create or an update may set, under the names they set it by."""
+    create or an update may set, under the names they set it by.
+    ``model`` is the configured model ID. ``model_override`` is the ID
+    selected explicitly, or ``None`` when the gateway omits it.
+    ``presentation_group`` reads the display-only group independently of
+    the legacy ``group`` label."""
 
     instructions: tuple[str, ...] = ()
     context: Any | None = None
     labels: Mapping[str, str] = dataclasses.field(default_factory=dict)
     peers: tuple[str, ...] = ()
+    model: str | None = None
+    model_override: str | None = None
+
+    @property
+    def display_group(self) -> str | None:
+        """The trimmed legacy ``group`` label, or ``None`` if absent or blank."""
+        group = self.labels.get(DISPLAY_GROUP_LABEL)
+        if not isinstance(group, str):
+            return None
+        return group.strip(_OUTER_SPACE) or None
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentRecord:
@@ -914,6 +1047,8 @@ class AgentRecord(AgentSummary):
             context=data.get("context"),
             labels=dict(labels) if isinstance(labels, dict) else {},
             peers=_strings(data.get("peers")),
+            model=_optional(data, "model", str),
+            model_override=_optional(data, "model_override", str),
         )
 
 
@@ -945,33 +1080,53 @@ class DirectoryProfile:
     create of an agent of it.
 
     ``verdict`` is advisory (today ``allowed``; ``needs_decision``, with the
-    ``lines`` the decision shows; ``not_allowed``, with the rule's
-    ``reason`` when it gives one).
+    ``lines`` the decision shows; ``not_allowed``).
+
+    ``cause`` on a ``not_allowed`` entry explains the refusal for an
+    unlisted name without authority labels. Advisory; today ``no_rule``
+    (no rule covers that create, so the default denies it), ``rule_denies``
+    (a rule denies it), ``approval_unavailable`` (the rules ask for a person for
+    the create, by a rule that covers it or by the default where none does,
+    and nobody can be named for this caller) and
+    ``no_policy`` (the launch gives no identity policy, or a disabled one).
+    ``None`` on every other entry, and from a gateway that does not send
+    it. A gateway gives a profile's entry no ``reason``.
+
+    ``model`` is the inherited model ID. ``model_choices`` lists explicit
+    choices, not permission to create an agent. An absent list reads as ``None``.
     """
 
     profile: str
     verdict: str
     lines: tuple[str, ...] = ()
     reason: str | None = None
+    model: str | None = None
+    model_choices: tuple[str, ...] | None = None
+    cause: str | None = None
 
     @classmethod
     def from_dict(cls, raw: Any) -> DirectoryProfile:
         what = "a directory profile"
         data = _object(raw, what)
+        choices = data.get("model_choices")
         return cls(
             profile=_required(data, "profile", str, what),
             verdict=_required(data, "verdict", str, what),
             lines=_strings(data.get("lines")),
             reason=_optional(data, "reason", str),
+            model=_optional(data, "model", str),
+            model_choices=_strings(choices) if isinstance(choices, list) else None,
+            cause=_optional(data, "cause", str),
         )
 
 
 @dataclass(frozen=True)
 class DirectoryPeer:
     """One agent of the directory, with what the host's rules give listing
-    it as a peer: ``verdict``, ``lines`` and ``reason`` as on a
-    :class:`DirectoryProfile`. ``roster_listing_superseded`` is as on an
-    :class:`AgentSummary`."""
+    it as a peer: ``verdict`` and ``lines`` as on a
+    :class:`DirectoryProfile`, and the rule's ``reason`` on an entry that is
+    ``not_allowed`` when the rule gives one. ``roster_listing_superseded``
+    is as on an :class:`AgentSummary`."""
 
     name: str
     profile: str
@@ -997,20 +1152,52 @@ class DirectoryPeer:
 
 
 @dataclass(frozen=True)
+class DirectoryRequester:
+    """Who the caller of a directory read is for the host's rules: what a
+    rule's ``requester`` selects the caller by.
+
+    ``kind`` is advisory (today ``agent``, ``host``, ``human``). ``surface``
+    is the host's surface (``rpc`` for a host on the stdio gateway, which is
+    what this SDK is; ``console`` for the Console); ``None`` for an agent
+    and for a person. It names neither the agent nor the person.
+    """
+
+    kind: str
+    surface: str | None = None
+
+    @classmethod
+    def from_dict(cls, raw: Any) -> DirectoryRequester:
+        what = "a directory requester"
+        data = _object(raw, what)
+        return cls(
+            kind=_required(data, "kind", str, what),
+            surface=_optional(data, "surface", str),
+        )
+
+
+@dataclass(frozen=True)
 class AgentDirectoryPage:
     """A page of what the caller may name in a create or an update: the
     mob's profiles, and the agents it may list as peers. ``next`` is the
-    name to read the next page after; ``None`` on the last page."""
+    name to read the next page after; ``None`` on the last page.
+
+    ``requester`` is who the caller is for the host's rules
+    (:class:`DirectoryRequester`); ``None`` from a gateway that does not
+    send it. For ``no_rule``, the default denies a create by this caller
+    with an unlisted name and no authority labels. A rule may still match
+    this caller for a particular name."""
 
     profiles: tuple[DirectoryProfile, ...] = ()
     peers: tuple[DirectoryPeer, ...] = ()
     next: str | None = None
+    requester: DirectoryRequester | None = None
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentDirectoryPage:
         data = _object(raw, "a directory page")
         profiles = data.get("profiles")
         peers = data.get("peers")
+        requester = data.get("requester")
         return cls(
             profiles=tuple(
                 DirectoryProfile.from_dict(entry)
@@ -1021,6 +1208,9 @@ class AgentDirectoryPage:
                 for entry in (peers if isinstance(peers, list) else [])
             ),
             next=_optional(data, "next", str),
+            requester=(
+                DirectoryRequester.from_dict(requester) if requester is not None else None
+            ),
         )
 
 
@@ -1140,9 +1330,8 @@ class AgentToolChoice:
     record holds nothing for, and the reasons a tool is not added
     (``tool_given_by_profile``, ``tool_family_has_no_table``,
     ``tool_grant_required``, ``tool_not_offered_by_host``) never sit on it.
-    An entry is no promise that the host offers its tool: whether an agent
-    has a tool is said by the entry's ``profile`` and ``stored`` and by its
-    unit's states.
+    For current availability, check the entry's ``active`` and ``usable``
+    on a page that names a live session.
 
     Where the caller may not change the agent's tools at all, both choices
     of every entry read that one reason, in place of any other.
@@ -1191,7 +1380,7 @@ class AgentToolEntry:
 
     ``name`` is the tool's name, what a stored choice names. ``title`` is
     what to show for it (today the tool's name) and ``description`` says
-    what it does where the gateway gives one (today it gives none).
+    what it does where the gateway gives one.
     ``profile`` says whether the agent's profile gives the tool (``on``,
     ``off``, ``not_known``). ``stored`` is ``add`` where the agent's record
     adds the tool beyond its profile and ``None`` where it stores nothing
@@ -1199,7 +1388,9 @@ class AgentToolEntry:
     stored: an addition that only restates the profile is left out of the
     record, and the tool reads ``tool_given_by_profile``. ``add`` and
     ``hand_back`` say whether the caller may add the tool to the agent and
-    hand it back (:class:`AgentToolChoice`).
+    hand it back (:class:`AgentToolChoice`). On a live read, ``active``
+    reports whether the model can reach this tool and ``usable`` reports
+    callability. Both are ``None`` without a live observation.
     """
 
     name: str
@@ -1209,11 +1400,15 @@ class AgentToolEntry:
     hand_back: AgentToolChoice
     description: str | None = None
     stored: str | None = None
+    active: AgentToolActive | None = None
+    usable: AgentToolUsable | None = None
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentToolEntry:
         what = "a tool entry"
         data = _object(raw, what)
+        active = data.get("active")
+        usable = data.get("usable")
         return cls(
             name=_required(data, "name", str, what),
             title=_required(data, "title", str, what),
@@ -1224,6 +1419,8 @@ class AgentToolEntry:
             ),
             description=_optional(data, "description", str),
             stored=_optional(data, "stored", str),
+            active=AgentToolActive.from_dict(active) if active is not None else None,
+            usable=AgentToolUsable.from_dict(usable) if usable is not None else None,
         )
 
 
@@ -1248,10 +1445,12 @@ class AgentToolResolved:
 
 @dataclass(frozen=True)
 class AgentToolActive:
-    """What the agent's member has mounted of one family now: ``state``
-    (``on``, ``off``, ``not_known``), read from ``source`` (``live``, its
-    session; ``recorded``, its last recorded build, published at
-    ``as_of_ms``; ``none``)."""
+    """Whether the member has a tool or family mounted.
+
+    The ``state`` is ``on``, ``off`` or ``not_known``. A live observation
+    names ``live`` as its source. A family can also report ``recorded``
+    with the last build time in ``as_of_ms``, or ``none``.
+    """
 
     state: str
     source: str
@@ -1270,8 +1469,11 @@ class AgentToolActive:
 
 @dataclass(frozen=True)
 class AgentToolUsable:
-    """Whether one family can be called now: ``state`` (``yes``, ``no``,
-    ``not_known``), and why not where a ``reason`` is known."""
+    """Whether a tool or family can be called now.
+
+    The ``state`` is ``yes``, ``no`` or ``not_known``. The optional
+    ``reason`` explains a restriction when known.
+    """
 
     state: str
     reason: str | None = None
@@ -1426,7 +1628,9 @@ class AgentToolsPage:
     ``profile`` is the profile the units were read on. ``spec_digest`` and
     ``spec_revision`` are the agent's record's, the ones ``get`` answers and
     an update names as ``expected_spec_digest``; ``None`` on a read of a
-    profile alone. ``can_change`` says whether a change of the agent's tools
+    profile alone. ``session_id`` identifies the session that answered a
+    live read. Its tools may differ from the saved revision.
+    ``can_change`` says whether a change of the agent's tools
     by the caller would be judged on its content; where it is ``False``,
     ``change_refusal`` says how such a change would be refused.
     ``access_configured`` is ``False`` where nobody can add a tool until the
@@ -1447,6 +1651,7 @@ class AgentToolsPage:
     spec_digest: str | None = None
     spec_revision: int | None = None
     change_refusal: AgentToolsChangeRefusal | None = None
+    session_id: str | None = None
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentToolsPage:
@@ -1462,6 +1667,7 @@ class AgentToolsPage:
             access_configured=_required(data, "access_configured", bool, what),
             removal=_required(data, "removal", str, what),
             units=tuple(AgentToolUnit.from_dict(unit) for unit in units),
+            session_id=_optional(data, "session_id", str),
             spec_digest=_optional(data, "spec_digest", str),
             spec_revision=_optional(data, "spec_revision", int),
             change_refusal=(

@@ -32,7 +32,9 @@ use meerkat_core::handles::{
     ExternalToolSurfaceTransition as CoreSurfaceTransition, McpServerLifecycleHandle,
     SurfaceDiagnosticSnapshot, SurfaceSnapshot,
 };
-use meerkat_core::mcp_attachment::{McpAttachmentAuthority, McpAttachmentRefusal};
+use meerkat_core::mcp_attachment::{
+    McpAttachmentAttempt, McpAttachmentAuthority, McpAttachmentRefusal,
+};
 use meerkat_core::mcp_config::McpTransportConfig;
 use meerkat_core::types::ToolDef;
 use meerkat_core::types::{ContentBlock, ToolCallView, ToolResult};
@@ -167,12 +169,27 @@ struct RetainedStdioFailure {
     claimed: std::sync::atomic::AtomicBool,
 }
 
-pub(crate) type AttemptSender = tokio::sync::watch::Sender<AttemptState>;
+struct AttemptSender {
+    sender: tokio::sync::watch::Sender<AttemptState>,
+    // A weak observer of this router. Keep its original identity with the
+    // connection the surface actually accepts, never just the server name.
+    observed: Option<McpAttachmentAttempt>,
+    // Only the router owns this. Holding a receipt beyond retirement must
+    // never pin a member's registration.
+    live_hold: Option<Box<dyn Send + Sync>>,
+}
 pub(crate) type AttemptReceiver = tokio::sync::watch::Receiver<AttemptState>;
+
+/// Configured servers are reconstructed on a build. A live attachment
+/// belongs to its exact registration and returns a receipt for that attempt.
+pub(crate) enum GovernedAdd<'a> {
+    Configured,
+    Live(Box<dyn FnOnce(AttemptReceiver) -> McpAttachmentAttempt + Send + 'a>),
+}
 
 fn resolve_attempt(attempt: Option<&AttemptSender>, state: AttemptState) {
     if let Some(attempt) = attempt {
-        let _ = attempt.send(state);
+        let _ = attempt.sender.send(state);
     }
 }
 
@@ -715,6 +732,28 @@ impl SurfaceOwner {
                     .map_err(|error| runtime_surface_error("StageGatedAdd", error))
             }
         }
+    }
+
+    fn retire_installed(
+        &self,
+        server: &str,
+        lineage: u64,
+    ) -> Result<ExternalToolSurfaceTransition, ExternalToolSurfaceError> {
+        let Self::Runtime {
+            handle_slot, held, ..
+        } = self;
+        let handle = handle_slot
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (turn, transition) = handle
+            .retire_installed_surface(server.to_owned(), lineage, McpRouter::now_ms())
+            .map_err(|error| runtime_surface_error("ApplyBoundary", error))?;
+        record_stage_lineages(held, &transition);
+        Ok(runtime_transition_from_core(
+            "ApplyBoundary",
+            transition,
+            Some(TurnNumber(turn)),
+        ))
     }
 
     fn apply_runtime(
@@ -1430,6 +1469,8 @@ impl Default for RouterProjectionSnapshot {
 /// Shell-level server entry. Holds connection, config, and tools.
 /// Lifecycle state is owned by the surface owner, not by this struct.
 struct ServerEntry {
+    installed_attempt: Option<(McpAttachmentAttempt, u64)>,
+    live_hold: Option<Box<dyn Send + Sync>>,
     config: McpServerConfig,
     connection: Option<McpConnection>,
     tools: Vec<Arc<ToolDef>>,
@@ -2501,7 +2542,8 @@ impl McpRouter {
         config: McpServerConfig,
         control: Arc<dyn McpAttachmentAuthority>,
     ) -> Result<(), McpError> {
-        self.stage_add_governed_attempt(config, control).map(|_| ())
+        self.stage_add_governed_attempt(config, control, GovernedAdd::Configured)
+            .map(|_| ())
     }
 
     /// [`Self::stage_add_governed`], returning this add's own attempt.
@@ -2509,16 +2551,35 @@ impl McpRouter {
         &mut self,
         config: McpServerConfig,
         control: Arc<dyn McpAttachmentAuthority>,
-    ) -> Result<AttemptReceiver, McpError> {
+        origin: GovernedAdd<'_>,
+    ) -> Result<Option<McpAttachmentAttempt>, McpError> {
         if control.server() != &config {
             return Err(McpError::AttachmentRefused(McpAttachmentRefusal::Mismatch));
         }
         let name = config.name.clone();
+        let (sender, state) = tokio::sync::watch::channel(AttemptState::Pending);
+        let (observed, live_hold) = match origin {
+            GovernedAdd::Configured => (None, None),
+            GovernedAdd::Live(observe) => {
+                let handle =
+                    self.surface_owner
+                        .runtime_handle()
+                        .ok_or(McpError::AttachmentRefused(
+                            McpAttachmentRefusal::Unavailable,
+                        ))?;
+                let hold = handle
+                    .try_hold_live_attachment()
+                    .map_err(|error| runtime_surface_error("HoldLiveAttachment", error))?;
+                (Some(observe(state)), Some(hold))
+            }
+        };
         self.stage_add_payload(config)?;
         self.staged_controls.insert(name.clone(), control);
-        // This add's own attempt; one it replaces before the boundary is
-        // superseded.
-        let (attempt, observed) = tokio::sync::watch::channel(AttemptState::Pending);
+        let attempt = AttemptSender {
+            sender,
+            observed: observed.clone(),
+            live_hold,
+        };
         resolve_attempt(
             self.staged_attempts.insert(name, attempt).as_ref(),
             AttemptState::Superseded,
@@ -2612,6 +2673,100 @@ impl McpRouter {
         }
     }
 
+    /// The names this installed server can expose, including names that
+    /// collide today. A collision can clear at the next boundary. Use the
+    /// same raw-to-exposed mapping as the route projection.
+    pub(crate) fn retirement_tool_names(
+        &self,
+        server: &str,
+    ) -> BTreeSet<meerkat_core::types::ToolName> {
+        let Some(entry) = self.servers.get(server) else {
+            return BTreeSet::new();
+        };
+        entry
+            .tools
+            .iter()
+            .filter(|tool| entry.config.permits_operation(tool.name.as_str()))
+            .map(|tool| {
+                entry
+                    .config
+                    .tool_names
+                    .get(tool.name.as_str())
+                    .map_or_else(|| tool.name.clone(), |alias| alias.as_str().into())
+            })
+            .collect()
+    }
+
+    /// The actor may withdraw only its own installed add. No name lookup,
+    /// reported generation or observer result substitutes for the receipt.
+    /// A newer intent wins even while the older connection still serves.
+    pub(crate) fn installed_attempt_is_current(&self, attempt: &McpAttachmentAttempt) -> bool {
+        let server = attempt.server();
+        self.servers.get(server).is_some_and(|entry| {
+            entry.connection.is_some()
+                && entry
+                    .installed_attempt
+                    .as_ref()
+                    .is_some_and(|(installed, _)| installed.same_attempt(attempt))
+        }) && self.governed_servers.contains(server)
+            && !self.has_staged_intent(server)
+            && !self.pending_obligations.contains_key(server)
+            && self.surface_owner.surface_base(&SurfaceId::from(server)) == SurfaceBaseState::Active
+    }
+
+    /// While grant writers are excluded, submit only this server's remove
+    /// and its exact boundary. No other intent, connection or cleanup is
+    /// driven inside the writer fence.
+    pub(crate) fn commit_installed_removal(
+        &mut self,
+        server: &str,
+    ) -> Result<ExternalToolSurfaceTransition, McpError> {
+        let (_, lineage) = self
+            .servers
+            .get(server)
+            .and_then(|entry| entry.installed_attempt.as_ref())
+            .ok_or(McpError::AttachmentRefused(
+                McpAttachmentRefusal::NotCurrent,
+            ))?;
+        let transition = self.surface_owner.retire_installed(server, *lineage)?;
+        self.record_removal_stage(server.to_owned());
+        Ok(transition)
+    }
+
+    /// Drive the accepted removal through the same effects, drain and
+    /// projection as the ordinary boundary, after releasing grant writers.
+    pub(crate) async fn finish_installed_removal(
+        &mut self,
+        transition: ExternalToolSurfaceTransition,
+    ) -> Result<(), McpError> {
+        let mut delta = McpApplyDelta::default();
+        let mut alignment = None;
+        self.execute_effects(
+            &transition.effects,
+            &mut delta,
+            None,
+            None,
+            None,
+            &mut alignment,
+        );
+        // This host operation returns no delta to the caller. Preserve
+        // Draining before any close effects, then any accepted finalizations
+        // even if another removal later refused in the same pass.
+        self.queue_retirement_actions(&mut delta);
+        let result = self.finish_boundary(&mut delta, alignment).await;
+        self.queue_retirement_actions(&mut delta);
+        result
+    }
+
+    fn queue_retirement_actions(&mut self, delta: &mut McpApplyDelta) {
+        self.completed_updates.extend(
+            delta
+                .lifecycle_actions
+                .drain(..)
+                .map(|action| CompletedLifecycleUpdate { action }),
+        );
+    }
+
     /// Stage a server remove intent for the next boundary apply.
     ///
     /// This only records intent. Removal lifecycle starts on `apply_staged`.
@@ -2629,6 +2784,11 @@ impl McpRouter {
             );
             return Err(error.into());
         }
+        self.record_removal_stage(server_name);
+        Ok(())
+    }
+
+    fn record_removal_stage(&mut self, server_name: String) {
         self.staged_payloads.remove(&server_name);
         self.refused_payloads.remove(&server_name);
         // A removal withdraws a staged governed add with its control. The
@@ -2645,7 +2805,6 @@ impl McpRouter {
         self.awaiting_authorization.remove(&server_name);
         // And releases the server's retained setup failure and stderr tail.
         self.failed_stdio_attempts.remove(&server_name);
-        Ok(())
     }
 
     /// Stage a server reload by server name (reuse existing config) or full config.
@@ -2819,20 +2978,27 @@ impl McpRouter {
             }
         }
 
-        self.process_removals(&mut delta, &mut snapshot_alignment)
-            .await?;
-        self.record_snapshot_alignment(snapshot_alignment);
-        let published = self.publish_projection_snapshot();
-        if published {
-            let obligation = self.pending_snapshot_alignment.take();
-            self.align_snapshot_if_requested(obligation);
-        }
-
+        self.finish_boundary(&mut delta, snapshot_alignment).await?;
         let pending_count = self.surface_owner.pending_count();
         Ok(McpApplyResult {
             delta,
             pending_count,
         })
+    }
+
+    async fn finish_boundary(
+        &mut self,
+        delta: &mut McpApplyDelta,
+        mut snapshot_alignment: Option<SurfaceSnapshotAlignmentObligation>,
+    ) -> Result<(), McpError> {
+        self.process_removals(delta, &mut snapshot_alignment)
+            .await?;
+        self.record_snapshot_alignment(snapshot_alignment);
+        if self.publish_projection_snapshot() {
+            let obligation = self.pending_snapshot_alignment.take();
+            self.align_snapshot_if_requested(obligation);
+        }
+        Ok(())
     }
 
     /// Execute effects returned by the surface owner.
@@ -2911,6 +3077,9 @@ impl McpRouter {
                 ExternalToolSurfaceEffect::CloseSurfaceConnection { surface_id } => {
                     let conn = self.servers.get_mut(&surface_id.0).and_then(|entry| {
                         entry.tools.clear();
+                        // Removal keeps the server record for diagnostics.
+                        // Its retired connection no longer holds a build.
+                        entry.live_hold = None;
                         entry.connection.take()
                     });
                     self.spawn_close(surface_id.0.clone(), conn);
@@ -3163,7 +3332,7 @@ impl McpRouter {
         } = result;
         let server_name = obligation.surface_id.clone();
         // The exact attempt this accepted obligation scheduled, if governed.
-        let attempt = self
+        let mut attempt = self
             .pending_attempts
             .remove(&(server_name.clone(), obligation.pending_task_sequence));
         // The result (a connection, or an error after the process exited) now
@@ -3263,6 +3432,11 @@ impl McpRouter {
                         });
                         let config = conn.config().clone();
                         let new_entry = ServerEntry {
+                            live_hold: attempt.as_mut().and_then(|a| a.live_hold.take()),
+                            installed_attempt: attempt
+                                .as_ref()
+                                .and_then(|a| a.observed.clone())
+                                .map(|receipt| (receipt, obligation.staged_intent_sequence)),
                             config,
                             connection: Some(conn),
                             tools,
@@ -5546,6 +5720,13 @@ impl AgentToolDispatcher for McpRouter {
         call: ToolCallView<'_>,
         context: &meerkat_core::ToolDispatchContext,
     ) -> Result<meerkat_core::ops::ToolDispatchOutcome, ToolError> {
+        /// The levels the host data kept with an app tool's result puts
+        /// around the invocation: the map of host data.
+        const AROUND_THE_INVOCATION: usize = 1;
+        /// The levels it puts around the call's arguments, which the
+        /// invocation holds as one of its members.
+        const AROUND_THE_ARGUMENTS: usize = AROUND_THE_INVOCATION + 1;
+
         // The adapter holds the router read guard here. Recheck the exact
         // live destination after any asynchronous outer consequence decision.
         if context.read_only_execution_required()
@@ -5574,6 +5755,27 @@ impl AgentToolDispatcher for McpRouter {
                 Some((connection, tool))
             });
         let prefetch_ui = !app_action && host_source.is_some();
+        // The host data kept with an app tool's result holds the call's own
+        // arguments. Arguments that would use a reserved key there, or nest
+        // past the bound there, could not be kept with the result, so the
+        // call is refused here, before the view is read and before the tool
+        // is called: a tool that ran and whose result was then not kept
+        // invites a second call. The loop's own check of a call's arguments
+        // counts them alone and takes arguments that nest up to the bound.
+        if host_source.is_some()
+            && let Some(found) = meerkat_core::JsonEntryFault::in_json_value_kept_under(
+                args.as_value(),
+                AROUND_THE_ARGUMENTS,
+            )
+        {
+            return Err(ToolError::invalid_arguments(
+                call.name,
+                format!(
+                    "the arguments are kept with this tool's result, two levels down in its \
+                     host data, and there they use {found}; the tool was not called"
+                ),
+            ));
+        }
         let host_source = host_source.map(|(connection, tool)| {
             (
                 crate::apps::McpAppRegistration::from_connection(connection),
@@ -5608,6 +5810,26 @@ impl AgentToolDispatcher for McpRouter {
                         .map_err(|_| McpError::Serialization("invalid MCP host result".into()))
                     })
                     .transpose()?;
+                // The host data is the server's: its definition, its result
+                // and its view. A value in it with a key the JSON layer
+                // reserves for itself would not be read back as it was
+                // written once it is kept with the tool result, and host
+                // data nested deeper than a value is kept could be written
+                // into a message that cannot be read back, so the call is
+                // answered with a tool error and nothing of it is kept. It
+                // is counted as it is kept: as one entry of the result's
+                // host data, whose map is one level, which is how the
+                // result is counted where it enters a session. The fault
+                // is handed out as the call's answer and not as a failure
+                // of the call: the server answered and the tool ran.
+                if let Some(found) = host_invocation.as_ref().and_then(|invocation| {
+                    meerkat_core::JsonEntryFault::in_json_value_kept_under(
+                        invocation,
+                        AROUND_THE_INVOCATION,
+                    )
+                }) {
+                    return Ok(Err(found));
+                }
                 let (blocks, is_error) = crate::protocol::project_tool_result(result, call.name)?;
                 let mut result = ToolResult::with_blocks(call.id.to_string(), blocks, is_error);
                 if let Some(invocation) = host_invocation {
@@ -5615,11 +5837,21 @@ impl AgentToolDispatcher for McpRouter {
                         .host_metadata
                         .insert(crate::apps::MCP_APPS_EXTENSION.into(), invocation);
                 }
-                Ok(result)
+                Ok(Ok(result))
             })
             .await
             .map_err(|error| tool_call_error(call.name, error))?;
-        Ok(result.into())
+        // The tool ran, so a result that is not kept is not answered as a
+        // failed execution: the answer says that the result was not kept and
+        // that nothing is undone, in the words the loop has for a result
+        // whose host data it does not keep.
+        match result {
+            Ok(result) => Ok(result.into()),
+            Err(found) => Err(ToolError::Other(format!(
+                "Tool result was not kept: its host data uses {found}. This does not undo any \
+                 entered tool execution."
+            ))),
+        }
     }
 
     fn external_tool_surface_snapshot(&self) -> Option<meerkat_core::ExternalToolSurfaceSnapshot> {
@@ -5768,6 +6000,33 @@ pub(crate) mod tests {
                 ),
             })
         );
+    }
+
+    /// A tool call whose answer this host did not decode reaches the model
+    /// as an ordinary failed tool call: its text is the fixed one, and
+    /// nothing of the answer is in the error, in what the model is given or
+    /// in the result a session keeps.
+    #[tokio::test(start_paused = true)]
+    async fn a_call_whose_answer_was_not_decoded_is_a_failed_tool_call_without_the_answer() {
+        use crate::connection::undecodable_answer_tests as rows;
+        for (tool, error) in rows::tool_calls_failed_over_stdio().await {
+            let error = tool_call_error(&tool, error);
+            assert!(
+                matches!(error, ToolError::ExecutionFailed { .. }),
+                "{tool}: {error:?}"
+            );
+            let given = error.to_error_payload().to_string();
+            let outcome =
+                meerkat_core::ops::terminal_tool_outcome_for_error("call-1", error.clone());
+            assert!(outcome.result.is_error, "{tool}");
+            let kept = format!("{outcome:?}");
+            for shown in [format!("{error} {error:?}"), given, kept] {
+                assert!(shown.contains(rows::TOLD), "{tool}: {shown}");
+                for hidden in rows::NEVER_SHOWN {
+                    assert!(!shown.contains(hidden), "{tool}: {shown}");
+                }
+            }
+        }
     }
     use crate::connection::McpConnection;
     use meerkat_core::ExternalToolSurfaceFailureCause;
@@ -6741,6 +7000,8 @@ pub(crate) mod tests {
         router.servers.insert(
             server_name.to_string(),
             ServerEntry {
+                installed_attempt: None,
+                live_hold: None,
                 config: McpServerConfig::stdio(
                     server_name,
                     "noop".to_string(),
@@ -6758,6 +7019,8 @@ pub(crate) mod tests {
         router.servers.insert(
             server_name.to_string(),
             ServerEntry {
+                installed_attempt: None,
+                live_hold: None,
                 config: McpServerConfig::stdio(
                     server_name,
                     "noop".to_string(),

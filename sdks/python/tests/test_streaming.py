@@ -432,6 +432,34 @@ class TestStdoutDispatcher:
         await d.stop()
 
     @pytest.mark.asyncio
+    async def test_session_restore_rejection_preserves_bare_error_data(self):
+        details = {
+            "kind": "session_restore_rejected",
+            "record": "metadata",
+            "retryable": False,
+        }
+        message = json.dumps({"code": "SESSION_NOT_FOUND", "details": {"retryable": True}})
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32603, "message": message, "data": details},
+        }
+        dispatcher = _StdoutDispatcher(make_reader([jline(payload)]))
+        dispatcher.start()
+        try:
+            future = dispatcher.expect_response(1)
+            with pytest.raises(MeerkatError) as exc_info:
+                await asyncio.wait_for(future, timeout=1.0)
+            error = exc_info.value
+            assert type(error) is MeerkatError
+            assert error.code == "-32603"
+            assert error.message == message
+            assert error.details == details
+            assert error.details["retryable"] is False
+        finally:
+            await dispatcher.stop()
+
+    @pytest.mark.asyncio
     async def test_error_typed_data_projection_is_used(self):
         payload = {
             "jsonrpc": "2.0",

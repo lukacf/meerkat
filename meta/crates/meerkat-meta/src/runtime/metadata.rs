@@ -20,6 +20,10 @@ use rusqlite::Connection;
 use serde_json::Value;
 use tokio::sync::RwLock;
 
+mod approval_rows;
+#[doc(hidden)]
+pub use approval_rows::ApprovalRowWriter;
+
 /// Scope of a label set.
 ///
 /// Mob scope holds labels keyed by `mob_id`; run scope holds labels keyed by
@@ -339,12 +343,16 @@ impl StoredMemberIdleRetireOverride {
 
 /// The visible tools of an identity's member as of its last build, which
 /// `meta/identity/resolved_tools` answers for a member Core holds Dormant
-/// without materializing it. Written from Core's report of each build, and
-/// from the member's live tools after a warm or after the publication that
-/// released a held build; a read never refreshes it. Kept in Meta's own record placements, which a
-/// rollback to an earlier Meta ignores: rows of the `meta_metadata` table
-/// (key `identity_tools/<identity>`) and, on a host store realm, a Meta
-/// document (`tools/...`).
+/// without materializing it. `meta/identity/warm` answers a member inside a
+/// run with the record the process that is asked remembers writing, never
+/// with one it reads from the store. Written from Core's report
+/// of each build, and from the member's live tools by a warm that finds the
+/// member idle and by the publication of a held build's tools, before that
+/// publication releases the build's hold; a read never refreshes it. Kept in
+/// Meta's own record placements, which a rollback to an earlier Meta
+/// ignores: rows of the `meta_metadata` table (key
+/// `identity_tools/<identity>`) and, on a host store realm, a Meta document
+/// (`tools/...`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IdentityToolRecord {
     pub mob_id: String,
@@ -382,6 +390,100 @@ pub struct IdentityRotationIntent {
     pub from_generation: Option<u64>,
     /// When the rotation was asked, in Unix milliseconds.
     pub recorded_at_ms: u64,
+}
+
+/// A compaction floor that a maintenance rebuild (`meta/compact_member`) is
+/// about to put on an identity's seat, recorded before Core is asked for the
+/// step that seats the member with it, and removed once no seat of the
+/// identity carries the floor. A record that a restart finds names a floor
+/// that may still be on the seat: the identity runtime reads the records
+/// once per process, before its first delivery or compaction call, and owes
+/// the removal of each. Where Core's journal holds no seat of the member
+/// after `asked_after`, the step never reached Core and the record is
+/// dropped with nothing owed. The record is written by hand and reconciled
+/// against Core's journal, as a lifecycle effect intent is. Kept in the same
+/// placements as [`IdentityToolRecord`] (key `compaction_floor/<identity>`;
+/// host store document `floor/...`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct CompactionFloorRecord {
+    pub mob_id: String,
+    /// The incarnation of the mob the step runs in (see
+    /// [`LifecycleProjectionCursor::incarnation`]); `None` when the runtime
+    /// that wrote the record did not know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<String>,
+    pub identity: String,
+    /// The generation of the incarnation the floor's step ends: the seat
+    /// with the floor is its successor's. `None` when Core held none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// The session the member is seated on, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<meerkat_core::types::SessionId>,
+    /// The floor, in tokens.
+    pub floor: std::num::NonZeroU64,
+    /// The compaction operation that asked for the floor.
+    pub operation_id: String,
+    /// The cursor of the head of Core's member lifecycle journal, read
+    /// before Core was asked for the step. `None` when it did not read: the
+    /// removal is then owed whatever the journal holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_after: Option<u64>,
+    /// When the record was written, in Unix milliseconds.
+    pub recorded_at_ms: u64,
+}
+
+impl CompactionFloorRecord {
+    /// The record of `floor`, which `operation_id` is about to put on
+    /// `identity`'s seat in `mob_id`.
+    pub fn new(
+        mob_id: impl Into<String>,
+        identity: impl Into<String>,
+        floor: std::num::NonZeroU64,
+        operation_id: impl Into<String>,
+        recorded_at_ms: u64,
+    ) -> Self {
+        Self {
+            mob_id: mob_id.into(),
+            incarnation: None,
+            identity: identity.into(),
+            generation: None,
+            session_id: None,
+            floor,
+            operation_id: operation_id.into(),
+            asked_after: None,
+            recorded_at_ms,
+        }
+    }
+
+    /// The record, with the incarnation of the mob its step runs in.
+    #[must_use]
+    pub fn with_incarnation(mut self, incarnation: Option<String>) -> Self {
+        self.incarnation = incarnation;
+        self
+    }
+
+    /// The record, with the member's seat before the step: the generation
+    /// of the incarnation the step ends and the session it is seated on.
+    #[must_use]
+    pub fn with_seat(
+        mut self,
+        generation: Option<u64>,
+        session_id: Option<meerkat_core::types::SessionId>,
+    ) -> Self {
+        self.generation = generation;
+        self.session_id = session_id;
+        self
+    }
+
+    /// The record, with the head of Core's journal its step read before
+    /// Core was asked (`asked_after`).
+    #[must_use]
+    pub fn with_asked_after(mut self, asked_after: Option<u64>) -> Self {
+        self.asked_after = asked_after;
+        self
+    }
 }
 
 /// Where an identity runtime's lifecycle projection stands in its mob's
@@ -668,11 +770,13 @@ pub enum LifecycleEffectKind {
     /// the step's settle answered, then a fallback read of the session's
     /// memory. Its record is removed once the fallback harvested them.
     CompactionHarvest,
+    /// Reclaiming an abandoned session's semantic-memory rows.
+    SessionScopeDrop,
 }
 
 impl LifecycleEffectKind {
     /// The side effect's wire name: `after_create`, `retirement_hook`,
-    /// `exit_interview`, `distillation` or `compaction_harvest`.
+    /// `exit_interview`, `distillation`, `compaction_harvest` or `session_scope_drop`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::AfterCreate => "after_create",
@@ -680,6 +784,7 @@ impl LifecycleEffectKind {
             Self::ExitInterview => "exit_interview",
             Self::Distillation => "distillation",
             Self::CompactionHarvest => "compaction_harvest",
+            Self::SessionScopeDrop => "session_scope_drop",
         }
     }
 }
@@ -737,11 +842,10 @@ impl LifecycleEffectFailureCause {
 /// after it and removes the record once it harvested the discards. Kept in
 /// the same placements as [`IdentityToolRecord`] (key
 /// `lifecycle_failure/<generation>/<effect>/<identity>`, a compaction
-/// harvest's `lifecycle_harvest_failure/<generation>/<identity>`; host
-/// store documents `failure/...` and `harvest-failure/...`): a compaction
-/// harvest's key is its own, apart from the retirement's distillation, and
-/// apart from the prefix the other failures share, which a build without
-/// that kind reads.
+/// harvest's `lifecycle_harvest_failure/<generation>/<identity>`, a scope
+/// drop's `lifecycle_scope_failure/<generation>/<identity>`, host store
+/// documents under `failure/`, `harvest-failure/` and `scope-failure/`).
+/// Each new kind has a prefix separate from those older builds decode.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct LifecycleEffectFailure {
@@ -865,6 +969,10 @@ const IDENTITY_TOOLS_KEY_PREFIX: &str = "identity_tools/";
 /// Key prefix of the identity rotation intents in the `meta_metadata` table.
 const IDENTITY_ROTATION_KEY_PREFIX: &str = "identity_rotation/";
 
+/// Key prefix of an identity's compaction floor record
+/// ([`CompactionFloorRecord`]); the identity follows.
+const COMPACTION_FLOOR_KEY_PREFIX: &str = "compaction_floor/";
+
 /// Key of a mob's lifecycle projection cursor in the `meta_metadata` table.
 const LIFECYCLE_CURSOR_KEY: &str = "lifecycle_projection/cursor";
 
@@ -879,6 +987,8 @@ const LIFECYCLE_FAILURE_KEY_PREFIX: &str = "lifecycle_failure/";
 /// without [`LifecycleEffectKind::CompactionHarvest`] reads and decodes
 /// strictly, so such a build never reads one.
 const LIFECYCLE_HARVEST_FAILURE_KEY_PREFIX: &str = "lifecycle_harvest_failure/";
+/// Keep scope failures outside both ranges decoded by earlier readers.
+const LIFECYCLE_SCOPE_FAILURE_KEY_PREFIX: &str = "lifecycle_scope_failure/";
 
 /// The key of the lifecycle effect intent `key` names: the generation and
 /// the slot first, so the key is unambiguous whatever the identity holds
@@ -914,7 +1024,13 @@ fn lifecycle_failure_key_of(
         LifecycleEffectKind::CompactionHarvest => {
             format!("{LIFECYCLE_HARVEST_FAILURE_KEY_PREFIX}{generation}/{identity}")
         }
-        _ => format!(
+        LifecycleEffectKind::SessionScopeDrop => {
+            format!("{LIFECYCLE_SCOPE_FAILURE_KEY_PREFIX}{generation}/{identity}")
+        }
+        LifecycleEffectKind::AfterCreate
+        | LifecycleEffectKind::RetirementHook
+        | LifecycleEffectKind::ExitInterview
+        | LifecycleEffectKind::Distillation => format!(
             "{LIFECYCLE_FAILURE_KEY_PREFIX}{generation}/{}/{identity}",
             effect.as_str()
         ),
@@ -1040,6 +1156,46 @@ pub trait PersistentMetadataStore: Send + Sync {
         mob_id: &str,
         identity: &str,
     ) -> Result<(), MetadataStoreError>;
+
+    /// Record (or replace) the compaction floor that a maintenance rebuild
+    /// is about to put on `record.identity`'s seat
+    /// ([`CompactionFloorRecord`]), before Core is asked for that step, and
+    /// say how long the record is kept: across restarts
+    /// ([`RecordRetention::Durable`]) or for the life of the process
+    /// ([`RecordRetention::Process`]). An error refuses the step: nothing
+    /// is asked of Core.
+    ///
+    /// The default keeps none and says so (`None`): over a store without
+    /// the three compaction floor methods a restart forgets a removal that
+    /// is owed, as before.
+    async fn set_compaction_floor_record(
+        &self,
+        _record: &CompactionFloorRecord,
+    ) -> Result<Option<RecordRetention>, MetadataStoreError> {
+        Ok(None)
+    }
+
+    /// Remove `identity`'s compaction floor record in `mob_id`: no seat of
+    /// the identity carries the floor. Removing an absent one is not an
+    /// error. The default keeps none.
+    async fn clear_compaction_floor_record(
+        &self,
+        _mob_id: &str,
+        _identity: &str,
+    ) -> Result<(), MetadataStoreError> {
+        Ok(())
+    }
+
+    /// Every compaction floor record kept for `mob_id`, in no promised
+    /// order: what the identity runtime reads once per process, before its
+    /// first delivery or compaction call, to owe the removals a stopped
+    /// process left. The default keeps none.
+    async fn compaction_floor_records(
+        &self,
+        _mob_id: &str,
+    ) -> Result<Vec<CompactionFloorRecord>, MetadataStoreError> {
+        Ok(Vec::new())
+    }
 
     /// `mob_id`'s lifecycle projection cursor, if one was written.
     ///
@@ -1187,6 +1343,13 @@ pub trait PersistentMetadataStore: Send + Sync {
         None
     }
 
+    /// Optional incremental projection of the approval document for
+    /// stores that can atomically replace its head and changed rows.
+    #[doc(hidden)]
+    fn approval_row_writer(self: Arc<Self>) -> Option<ApprovalRowWriter> {
+        None
+    }
+
     /// The realm document `key`, `None` when the realm holds none.
     async fn realm_document(&self, _key: &str) -> Result<Option<String>, MetadataStoreError> {
         Ok(None)
@@ -1202,6 +1365,20 @@ pub trait PersistentMetadataStore: Send + Sync {
     ) -> Result<(), MetadataStoreError> {
         Err(MetadataStoreError::Io(format!(
             "realm document {key}: this metadata store keeps no realm documents"
+        )))
+    }
+
+    /// Atomically create an absent document or replace the exact version
+    /// read under this writer. Durable approval storage requires this
+    /// capability. Implementations without a write fence fail closed.
+    async fn compare_exchange_realm_document(
+        self: std::sync::Arc<Self>,
+        key: &str,
+        _expected: Option<std::sync::Arc<str>>,
+        _replacement: std::sync::Arc<str>,
+    ) -> Result<bool, MetadataStoreError> {
+        Err(MetadataStoreError::Io(format!(
+            "no atomic realm document writer for {key}"
         )))
     }
 
@@ -1258,6 +1435,7 @@ pub struct InMemoryMetadataStore {
     idle_retire_overrides: RwLock<BTreeMap<(String, String), MemberIdleRetireOverrideRecord>>,
     identity_tool_records: RwLock<BTreeMap<(String, String), IdentityToolRecord>>,
     identity_rotation_intents: RwLock<BTreeMap<(String, String), IdentityRotationIntent>>,
+    compaction_floor_records: RwLock<BTreeMap<(String, String), CompactionFloorRecord>>,
     lifecycle_cursors: RwLock<BTreeMap<String, LifecycleProjectionCursor>>,
     lifecycle_intents: RwLock<BTreeMap<(String, LifecycleIntentKey), LifecycleEffectIntent>>,
     lifecycle_failures: RwLock<BTreeMap<(String, String), LifecycleEffectFailure>>,
@@ -1388,6 +1566,44 @@ impl PersistentMetadataStore for InMemoryMetadataStore {
             .await
             .remove(&(mob_id.to_string(), identity.to_string()));
         Ok(())
+    }
+
+    /// Kept for the life of the process.
+    async fn set_compaction_floor_record(
+        &self,
+        record: &CompactionFloorRecord,
+    ) -> Result<Option<RecordRetention>, MetadataStoreError> {
+        self.compaction_floor_records.write().await.insert(
+            (record.mob_id.clone(), record.identity.clone()),
+            record.clone(),
+        );
+        Ok(Some(RecordRetention::Process))
+    }
+
+    async fn clear_compaction_floor_record(
+        &self,
+        mob_id: &str,
+        identity: &str,
+    ) -> Result<(), MetadataStoreError> {
+        self.compaction_floor_records
+            .write()
+            .await
+            .remove(&(mob_id.to_string(), identity.to_string()));
+        Ok(())
+    }
+
+    async fn compaction_floor_records(
+        &self,
+        mob_id: &str,
+    ) -> Result<Vec<CompactionFloorRecord>, MetadataStoreError> {
+        Ok(self
+            .compaction_floor_records
+            .read()
+            .await
+            .values()
+            .filter(|record| record.mob_id == mob_id)
+            .cloned()
+            .collect())
     }
 
     async fn lifecycle_projection_cursor(
@@ -1546,6 +1762,7 @@ impl PersistentMetadataStore for InMemoryMetadataStore {
         records += release(&mut *self.idle_retire_overrides.write().await, mob_id);
         records += release(&mut *self.identity_tool_records.write().await, mob_id);
         records += release(&mut *self.identity_rotation_intents.write().await, mob_id);
+        records += release(&mut *self.compaction_floor_records.write().await, mob_id);
         records += release(&mut *self.lifecycle_intents.write().await, mob_id);
         records += release(&mut *self.lifecycle_failures.write().await, mob_id);
         Ok(MobRecordsRelease::Released { records })
@@ -1575,6 +1792,20 @@ impl PersistentMetadataStore for InMemoryMetadataStore {
             }
         }
         Ok(())
+    }
+
+    async fn compare_exchange_realm_document(
+        self: std::sync::Arc<Self>,
+        key: &str,
+        expected: Option<std::sync::Arc<str>>,
+        replacement: std::sync::Arc<str>,
+    ) -> Result<bool, MetadataStoreError> {
+        let mut documents = self.realm_documents.write().await;
+        if documents.get(key).map(String::as_str) != expected.as_deref() {
+            return Ok(false);
+        }
+        documents.insert(key.to_owned(), replacement.to_string());
+        Ok(true)
     }
 
     async fn realm_document_keys(&self, prefix: &str) -> Result<Vec<String>, MetadataStoreError> {
@@ -1722,6 +1953,17 @@ impl SqliteMetadataStore {
         })
     }
 
+    /// How long this store keeps its rows: a store on a file across
+    /// restarts, a store opened in memory ([`Self::in_memory`]) for the
+    /// life of the process.
+    fn retention(&self) -> RecordRetention {
+        if self.db_path.as_os_str() == ":memory:" {
+            RecordRetention::Process
+        } else {
+            RecordRetention::Durable
+        }
+    }
+
     /// Per-operation maintenance-fence guard: the connection is held for
     /// the store's lifetime, so the fence cannot ride the open — every
     /// operation takes its own shared guard.
@@ -1739,6 +1981,10 @@ impl SqliteMetadataStore {
 
 #[async_trait]
 impl PersistentMetadataStore for SqliteMetadataStore {
+    fn approval_row_writer(self: Arc<Self>) -> Option<ApprovalRowWriter> {
+        Some(ApprovalRowWriter(self))
+    }
+
     async fn bind_decision_event(
         &self,
         mob_id: &str,
@@ -2035,6 +2281,73 @@ impl PersistentMetadataStore for SqliteMetadataStore {
         Ok(())
     }
 
+    /// A row of the mob under `compaction_floor/<identity>`: kept across
+    /// restarts by a store on a file, and for the life of the process by a
+    /// store opened in memory ([`SqliteMetadataStore::in_memory`]).
+    async fn set_compaction_floor_record(
+        &self,
+        record: &CompactionFloorRecord,
+    ) -> Result<Option<RecordRetention>, MetadataStoreError> {
+        let value = encode_identity_record(record)?;
+        let key = format!("{COMPACTION_FLOOR_KEY_PREFIX}{}", record.identity);
+        let _fence = self.operation_fence()?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO meta_metadata (mob_id, key, value) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(mob_id, key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![record.mob_id, key, value],
+        )
+        .map_err(|err| MetadataStoreError::Io(format!("upsert: {err}")))?;
+        Ok(Some(self.retention()))
+    }
+
+    async fn clear_compaction_floor_record(
+        &self,
+        mob_id: &str,
+        identity: &str,
+    ) -> Result<(), MetadataStoreError> {
+        let key = format!("{COMPACTION_FLOOR_KEY_PREFIX}{identity}");
+        let _fence = self.operation_fence()?;
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "DELETE FROM meta_metadata WHERE mob_id = ?1 AND key = ?2",
+            rusqlite::params![mob_id, key],
+        )
+        .map_err(|err| MetadataStoreError::Io(format!("delete: {err}")))?;
+        Ok(())
+    }
+
+    async fn compaction_floor_records(
+        &self,
+        mob_id: &str,
+    ) -> Result<Vec<CompactionFloorRecord>, MetadataStoreError> {
+        let _fence = self.operation_fence()?;
+        let conn = self.lock_conn()?;
+        // A key range, as the rotation intents are read.
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT value FROM meta_metadata \
+                 WHERE mob_id = ?1 AND key >= ?2 AND key < ?3 ORDER BY key",
+            )
+            .map_err(|err| MetadataStoreError::Io(format!("prepare: {err}")))?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params![
+                    mob_id,
+                    COMPACTION_FLOOR_KEY_PREFIX,
+                    key_range_end(COMPACTION_FLOOR_KEY_PREFIX)
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|err| MetadataStoreError::Io(format!("query: {err}")))?;
+        let mut records = Vec::new();
+        for row in rows {
+            let value = row.map_err(|err| MetadataStoreError::Io(format!("row: {err}")))?;
+            records.push(decode_identity_record(value.as_bytes())?);
+        }
+        Ok(records)
+    }
+
     // The lifecycle projection's cursor and intents are identity records as
     // well: rows under their own keys, read by exact key only.
 
@@ -2195,14 +2508,13 @@ impl PersistentMetadataStore for SqliteMetadataStore {
     /// Kept in the store's file across restarts; a store opened in memory
     /// ([`SqliteMetadataStore::in_memory`]) keeps them for the process.
     fn realm_document_retention(&self) -> Option<RecordRetention> {
-        Some(if self.db_path.as_os_str() == ":memory:" {
-            RecordRetention::Process
-        } else {
-            RecordRetention::Durable
-        })
+        Some(self.retention())
     }
 
     async fn realm_document(&self, key: &str) -> Result<Option<String>, MetadataStoreError> {
+        if key == crate::gating_persistence::GATING_STATE_DOCUMENT {
+            return approval_rows::document(self);
+        }
         self.identity_record_row(REALM_DOCUMENT_MOB_ID, &realm_document_row_key(key))
     }
 
@@ -2211,6 +2523,10 @@ impl PersistentMetadataStore for SqliteMetadataStore {
         key: &str,
         document: Option<&str>,
     ) -> Result<(), MetadataStoreError> {
+        if key == crate::gating_persistence::GATING_STATE_DOCUMENT {
+            return approval_rows::replace(self, approval_rows::Expected::Any, document)
+                .map(|_| ());
+        }
         let row_key = realm_document_row_key(key);
         let Some(document) = document else {
             let _fence = self.operation_fence()?;
@@ -2223,6 +2539,43 @@ impl PersistentMetadataStore for SqliteMetadataStore {
             return Ok(());
         };
         self.upsert_identity_record_row(REALM_DOCUMENT_MOB_ID, &row_key, document)
+    }
+
+    async fn compare_exchange_realm_document(
+        self: std::sync::Arc<Self>,
+        key: &str,
+        expected: Option<std::sync::Arc<str>>,
+        replacement: std::sync::Arc<str>,
+    ) -> Result<bool, MetadataStoreError> {
+        if key == crate::gating_persistence::GATING_STATE_DOCUMENT {
+            return tokio::task::spawn_blocking(move || {
+                approval_rows::replace(
+                    &self,
+                    approval_rows::Expected::Exact(expected.as_deref()),
+                    Some(&replacement),
+                )
+            })
+            .await
+            .map_err(|err| MetadataStoreError::Io(format!("approval writer stopped: {err}")))?;
+        }
+        let row_key = realm_document_row_key(key);
+        // The fence and the SQLite busy timeout can both block. Keep
+        // them on the blocking pool, outside the module owner.
+        tokio::task::spawn_blocking(move || {
+        let _fence = self.operation_fence()?;
+        let conn = self.lock_conn()?;
+        let changed = match expected {
+            Some(expected) => conn.execute(
+                "UPDATE meta_metadata SET value = ?3 WHERE mob_id = ?1 AND key = ?2 AND value = ?4",
+                rusqlite::params![REALM_DOCUMENT_MOB_ID,row_key,replacement.as_ref(),expected.as_ref()],
+            ),
+            None => conn.execute(
+                "INSERT INTO meta_metadata (mob_id,key,value) VALUES (?1,?2,?3) ON CONFLICT(mob_id,key) DO NOTHING",
+                rusqlite::params![REALM_DOCUMENT_MOB_ID,row_key,replacement.as_ref()],
+            ),
+        }.map_err(|error|MetadataStoreError::Io(format!("replace realm document: {error}")))?;
+        Ok(changed == 1)
+        }).await.map_err(|err|MetadataStoreError::Io(format!("approval writer stopped: {err}")))?
     }
 
     async fn realm_document_keys(&self, prefix: &str) -> Result<Vec<String>, MetadataStoreError> {
@@ -2260,7 +2613,7 @@ impl PersistentMetadataStore for SqliteMetadataStore {
 impl SqliteMetadataStore {
     /// Every lifecycle effect failure of `mob_id`, in the order
     /// [`PersistentMetadataStore::lifecycle_effect_failures`] reads them:
-    /// the rows under both failure prefixes.
+    /// the rows under every failure prefix.
     fn lifecycle_effect_failures_of(
         &self,
         mob_id: &str,
@@ -2269,6 +2622,7 @@ impl SqliteMetadataStore {
         for prefix in [
             LIFECYCLE_FAILURE_KEY_PREFIX,
             LIFECYCLE_HARVEST_FAILURE_KEY_PREFIX,
+            LIFECYCLE_SCOPE_FAILURE_KEY_PREFIX,
         ] {
             for value in self.identity_record_rows(mob_id, prefix)? {
                 failures.push(decode_identity_record::<LifecycleEffectFailure>(
@@ -2723,6 +3077,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_stale_approval_writer_cannot_replace_a_competing_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority.sqlite");
+        let first: Arc<dyn PersistentMetadataStore> =
+            Arc::new(SqliteMetadataStore::open(&path).unwrap());
+        let second: Arc<dyn PersistentMetadataStore> =
+            Arc::new(SqliteMetadataStore::open(&path).unwrap());
+        let local: Arc<dyn PersistentMetadataStore> = Arc::new(InMemoryMetadataStore::new());
+        for (a, b) in [(first, second), (local.clone(), local)] {
+            let k = "test.approvals";
+            let original: Arc<str> = "first".into();
+            assert!(
+                a.clone()
+                    .compare_exchange_realm_document(k, None, original.clone())
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !b.clone()
+                    .compare_exchange_realm_document(k, None, "duplicate".into())
+                    .await
+                    .unwrap()
+            );
+            let (left, right) = tokio::join!(
+                a.clone()
+                    .compare_exchange_realm_document(k, Some(original.clone()), "left".into()),
+                b.clone().compare_exchange_realm_document(
+                    k,
+                    Some(original.clone()),
+                    "right".into()
+                ),
+            );
+            let left = left.unwrap();
+            assert_ne!(left, right.unwrap());
+            assert!(
+                !a.compare_exchange_realm_document(k, Some(original), "stale".into())
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                b.realm_document(k).await.unwrap().as_deref(),
+                Some(if left { "left" } else { "right" })
+            );
+        }
+    }
+
     /// Realm documents round trip on the in-memory and the SQLite store
     /// alike: written, replaced, listed by prefix (a prefix with `_` and `%`
     /// matches only itself) and removed, beside a mob's records, which they
@@ -2859,6 +3260,106 @@ mod tests {
                 .clear_identity_rotation_intent("mob-a", "personal:alice")
                 .await
                 .expect("clearing an absent intent is no error");
+        }
+    }
+
+    fn floor_record(
+        mob_id: &str,
+        identity: &str,
+        floor: u64,
+        operation: &str,
+    ) -> CompactionFloorRecord {
+        CompactionFloorRecord::new(
+            mob_id,
+            identity,
+            std::num::NonZeroU64::new(floor).expect("a floor above zero"),
+            operation,
+            1_700_000_000_000,
+        )
+        .with_incarnation(Some("incarnation-1".to_string()))
+        .with_seat(Some(4), Some(meerkat_core::types::SessionId::new()))
+        .with_asked_after(Some(17))
+    }
+
+    /// An identity's compaction floor record round trips per mob on the
+    /// SQLite and the in-memory store. Each store says how long it keeps
+    /// the record (the SQLite store on a file across restarts; the SQLite
+    /// store opened in memory and the in-memory store for the life of the
+    /// process), a later record replaces the earlier one, and a store
+    /// opened again on the SQLite file reads the record. A cleared record
+    /// is gone, clearing an absent one is no error, and a mob's release
+    /// removes its records.
+    ///
+    /// RED before the two stores kept the record: each answered that it
+    /// keeps none, and listed none. RED for the SQLite store opened in
+    /// memory while it answered as the store on a file does.
+    #[tokio::test]
+    async fn compaction_floor_records_round_trip_per_mob() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("meta.sqlite");
+        let sqlite = SqliteMetadataStore::open(&path).unwrap();
+        let sqlite_in_memory = SqliteMetadataStore::in_memory().unwrap();
+        let memory = InMemoryMetadataStore::new();
+        let stores: [(&dyn PersistentMetadataStore, RecordRetention); 3] = [
+            (&sqlite, RecordRetention::Durable),
+            (&sqlite_in_memory, RecordRetention::Process),
+            (&memory, RecordRetention::Process),
+        ];
+        let earlier = floor_record("mob-a", "personal:alice", 256, "operation-1");
+        let later = floor_record("mob-a", "personal:alice", 512, "operation-2");
+        let other = floor_record("mob-b", "personal:bob", 256, "operation-3");
+        for (store, retention) in stores {
+            let kept = (
+                store.set_compaction_floor_record(&earlier).await.unwrap(),
+                store.set_compaction_floor_record(&later).await.unwrap(),
+                store.set_compaction_floor_record(&other).await.unwrap(),
+            );
+            assert_eq!(
+                (
+                    kept,
+                    store.compaction_floor_records("mob-a").await.unwrap(),
+                    store.compaction_floor_records("mob-b").await.unwrap(),
+                ),
+                (
+                    (Some(retention), Some(retention), Some(retention)),
+                    vec![later.clone()],
+                    vec![other.clone()],
+                ),
+                "(how long each of three writes says its record is kept, mob-a's records, \
+                 mob-b's records)"
+            );
+        }
+        let reopened = SqliteMetadataStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.compaction_floor_records("mob-a").await.unwrap(),
+            vec![later.clone()],
+            "mob-a's records as a store opened again on the file reads them"
+        );
+        let stores: [&dyn PersistentMetadataStore; 2] = [&reopened, &memory];
+        for store in stores {
+            store
+                .clear_compaction_floor_record("mob-a", "personal:alice")
+                .await
+                .unwrap();
+            store
+                .clear_compaction_floor_record("mob-a", "personal:alice")
+                .await
+                .expect("clearing an absent record is no error");
+            let released = store.release_mob_records("mob-b").await.unwrap();
+            assert_eq!(
+                (
+                    store.compaction_floor_records("mob-a").await.unwrap(),
+                    store.compaction_floor_records("mob-b").await.unwrap(),
+                    released,
+                ),
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    MobRecordsRelease::Released { records: 1 },
+                ),
+                "(mob-a's records after a clear, mob-b's records after the mob's release, what \
+                 the release says went)"
+            );
         }
     }
 
@@ -3299,6 +3800,60 @@ mod tests {
                 "lifecycle_failure/2/distillation/personal:alice".to_string(),
                 "lifecycle_harvest_failure/2/personal:alice".to_string(),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_failure_survives_reopen_without_entering_older_readers_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let failure = LifecycleEffectFailure::new(
+            "mob-a",
+            "incarnation-a",
+            3,
+            "personal:alice",
+            7,
+            LifecycleEffectKind::SessionScopeDrop,
+            3,
+            "unavailable",
+            1234,
+        );
+        {
+            let store = SqliteMetadataStore::open(&path).unwrap();
+            store
+                .record_lifecycle_effect_failure(&failure)
+                .await
+                .unwrap();
+            for prefix in ["lifecycle_failure/", "lifecycle_harvest_failure/"] {
+                assert!(
+                    store
+                        .identity_record_rows("mob-a", prefix)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+        let store = SqliteMetadataStore::open(&path).unwrap();
+        assert_eq!(
+            store
+                .lifecycle_effect_failures("mob-a", 0, 10)
+                .await
+                .unwrap(),
+            [failure]
+        );
+        assert_eq!(
+            store
+                .prune_lifecycle_effect_failures("mob-a", 0)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .lifecycle_effect_failures("mob-a", 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

@@ -2,7 +2,31 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
 const { createHash } = require("node:crypto");
-const { assertAssistantIdentity, assertProvisionalPresentation, assertProductionAssets, source } = require("./real-assistant-identity.cjs");
+const { canceledRosterRead, assertAssistantIdentity, assertProvisionalPresentation, assertProductionAssets, source } = require("./real-assistant-identity.cjs");
+
+test("a reload can cancel roster reads only from the outgoing document", () => {
+  const origin = "http://127.0.0.1:12345";
+  const request = (path, method = "GET", errorText = "net::ERR_ABORTED") => ({
+    url: () => new URL(path, origin).href, method: () => method, failure: () => ({ errorText }),
+  });
+  const old = new Set();
+  const documents = { ofReplacedDocument: item => old.has(item) };
+  for (const path of ["/console/experience?mobs=*", "/console/modules"]) {
+    const read = request(path);
+    old.add(read);
+    assert.equal(canceledRosterRead(read, documents, origin), true);
+    assert.equal(canceledRosterRead(request(path), documents, origin), false, "same URL on the replacement page");
+  }
+  for (const other of [
+    request("/console/modules", "GET", "net::ERR_FAILED"),
+    request("/console/modules", "POST"),
+    request("/console/timeline"),
+    request("http://127.0.0.1:34567/console/modules"),
+  ]) {
+    old.add(other);
+    assert.equal(canceledRosterRead(other, documents, origin), false);
+  }
+});
 
 function fixture() {
   const rows = ["a", "b", "c"].map(assistant_message_id => ({

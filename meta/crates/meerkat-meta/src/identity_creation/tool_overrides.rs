@@ -1180,6 +1180,7 @@ mod tests {
                     memory_bound: false,
                     overrides,
                     mounted: overrides.map(|_| &no_member),
+                    live_profile: None,
                 });
                 for entry in units.iter().flat_map(|unit| &unit.entries) {
                     entries += 1;

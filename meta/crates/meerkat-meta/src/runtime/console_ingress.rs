@@ -140,6 +140,10 @@ pub struct ConsoleLiveSnapshot {
     /// has no known activity. Reading it enters no member, so it wakes none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_activity_ms: BTreeMap<String, u64>,
+    /// Display metadata by projected member. Only emitted on the wire
+    /// rows that pass access filtering, never as an independent directory.
+    #[serde(skip)]
+    pub(crate) presentation_groups: BTreeMap<String, String>,
     /// The id of the mob whose members the topology shows, when one mob is
     /// known: a runtime's console serves its own mob, and a shared console
     /// one registered runtime's mob. The experience carries it as
@@ -314,6 +318,7 @@ impl ConsoleLiveSnapshot {
                 .is_none()
                 .then(|| UnobservedFacts::new(UnobservedReason::NotObserved, &["running"])),
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         }
@@ -1188,6 +1193,7 @@ fn keyed_nested_mob<'a>(
 }
 
 fn filter_snapshot_for_access(snapshot: &mut ConsoleLiveSnapshot, view: &AccessView) {
+    let had_members = !snapshot.members.is_empty();
     // Each member is judged by the attributes its row carries, then along
     // its lineage, as every agent-scoped check judges it: a member an agent
     // spawned follows its spawner, and a side chat its source. A view that
@@ -1260,6 +1266,10 @@ fn filter_snapshot_for_access(snapshot: &mut ConsoleLiveSnapshot, view: &AccessV
         let identity = agent.identity.as_deref().unwrap_or(agent.agent_id.as_str());
         view.allows_agent(crate::access::ACTION_AGENT_VIEW, identity)
     });
+    // A filtered roster must not lend metadata to the agent-only fallback.
+    if had_members && snapshot.members.is_empty() {
+        snapshot.presentation_groups.clear();
+    }
     // Module IDs double as module-agent sidebar rows when no roster
     // member survives filtering; gate them like any other agent so a
     // fully-denied caller is not shown the module fallback. A configured
@@ -1345,10 +1355,14 @@ fn apply_access_to_experience(body: &mut Value, view: &AccessView) {
         {
             intersect_bool(capabilities, "can_send_messages", any_can_send);
             intersect_bool(capabilities, "can_retire_members", any_can_retire);
+            // Whether the caller may make members under names of its own
+            // choosing (a side chat's): the door's own decision for a spawn
+            // under a name no rule lists, which `meta/capabilities` reads
+            // for its flag of the same name.
             intersect_bool(
                 capabilities,
                 "can_spawn_members",
-                view.allows(crate::access::ACTION_AGENT_SPAWN),
+                view.may_spawn_under_a_new_name(),
             );
             intersect_bool(
                 capabilities,
@@ -1417,6 +1431,7 @@ const PENDING_SIDEBAR_WITHHELD_FIELDS: &[&str] = &[
     "role",
     "label",
     "group",
+    "presentation_group",
     "labels",
     "wired_to",
     "model_capabilities",
@@ -1432,14 +1447,21 @@ const PENDING_IDENTITY_STATUS_WITHHELD_FIELDS: &[&str] = &[
     "state",
     "role",
     "display_name",
+    "presentation_group",
     "labels",
     "addressability",
     "model_capabilities",
 ];
 
 /// Topology facts a pending node withholds.
-const PENDING_TOPOLOGY_WITHHELD_FIELDS: &[&str] =
-    &["label", "role", "state", "wired_to", "addressable"];
+const PENDING_TOPOLOGY_WITHHELD_FIELDS: &[&str] = &[
+    "label",
+    "role",
+    "state",
+    "wired_to",
+    "addressable",
+    "presentation_group",
+];
 
 /// The sidebar row of an identity answered pending: its identity binding
 /// moved and the read model had not re-collected it by the refresh deadline.
@@ -1672,6 +1694,9 @@ fn build_console_experience_contract(
                             "runtime_mode": if is_aggregate_console { "console_aggregator" } else { "mob_agent" },
                         },
                     });
+                    if let Some(group) = live_snapshot.presentation_groups.get(&member.agent_identity) {
+                        record["presentation_group"] = Value::String(group.clone());
+                    }
                     if let Some(phase) = response_phases.get(console_identity) {
                         record["response_phase"] = serde_json::json!(phase);
                     }
@@ -1718,6 +1743,14 @@ fn build_console_experience_contract(
                 );
                 record.insert("label".to_string(), Value::String(agent.label.clone()));
                 record.insert("kind".to_string(), Value::String(agent.kind.clone()));
+                if !pending.contains(agent.identity.as_deref().unwrap_or(&agent.member_id))
+                    && let Some(group) = live_snapshot.presentation_groups.get(&agent.agent_id)
+                {
+                    record.insert(
+                        "presentation_group".to_string(),
+                        Value::String(group.clone()),
+                    );
+                }
                 if let Some(role) = &agent.role {
                     record.insert("role".to_string(), Value::String(role.clone()));
                 }
@@ -1878,7 +1911,7 @@ fn build_console_experience_contract(
                 "supported_scopes": ["mob", "agent"],
             },
             "list_item_contract": {
-                "fields": ["agent_id", "member_id", "identity", "label", "kind", "role", "state", "progress", "model_capabilities", "response_phase", "last_activity_ms", "wired_to", "labels", "group", "addressable", "affordances", "watched", "alertLevel", "degraded", "degradedReason", "mob_id"],
+                "fields": ["agent_id", "member_id", "identity", "label", "kind", "role", "state", "progress", "model_capabilities", "response_phase", "last_activity_ms", "wired_to", "labels", "group", "presentation_group", "addressable", "affordances", "watched", "alertLevel", "degraded", "degradedReason", "mob_id"],
                 "agent_id_field": "agent_id",
                 "member_id_field": "member_id",
                 "group_by_field": "group",
@@ -1888,7 +1921,7 @@ fn build_console_experience_contract(
                     "singleton": "set \"true\" to prevent retire (e.g. review, summarizer agents)",
                     "group": "sidebar group name; overrides profile-based grouping",
                 },
-                "refresh_projection": "source_method returns ConsoleMember rows (agent_identity, role, state, model_capabilities, wired_to, labels). Clients must project: agent_id=agent_identity, member_id=agent_identity, identity=labels.agent_identity||agent_identity, label=labels.display_name||agent_identity, group=labels.group||role, addressable=labels.addressable!='false', model_capabilities.image_input default false, affordances derived from labels.singleton and addressable.",
+                "refresh_projection": "source_method returns ConsoleMember rows (agent_identity, role, state, model_capabilities, wired_to, labels, optional presentation_group). Keep presentation_group outside labels. For sidebar grouping prefer host selectors, then labels.console_group, presentation_group, and finally the legacy group. Clients must project: agent_id=agent_identity, member_id=agent_identity, identity=labels.agent_identity||agent_identity, label=labels.display_name||agent_identity, group=labels.group||role, addressable=labels.addressable!='false', model_capabilities.image_input default false, affordances derived from labels.singleton and addressable.",
             },
             "live_snapshot": {
                 "agents": sidebar_agents,
@@ -1991,7 +2024,8 @@ fn build_console_experience_contract(
                 // Mob runtime: identity-native topology from members.
                 serde_json::json!({
                     "nodes": live_snapshot.members.iter().map(|member| {
-                        let mut node = if pending.contains(console_member_console_identity(member)) {
+                        let is_pending = pending.contains(console_member_console_identity(member));
+                        let mut node = if is_pending {
                             pending_topology_node(member)
                         } else {
                             let addressable = member.state == "active" && member
@@ -2008,6 +2042,9 @@ fn build_console_experience_contract(
                                 "addressable": addressable,
                             })
                         };
+                        if !is_pending && let Some(group) = live_snapshot.presentation_groups.get(&member.agent_identity) {
+                            node["presentation_group"] = Value::String(group.clone());
+                        }
                         name_entry_member(&mut node, live_snapshot, member);
                         node
                     }).collect::<Vec<_>>(),
@@ -2154,6 +2191,9 @@ fn build_identity_status_rows(sidebar_agents: &[Value], pending: &BTreeSet<Strin
             if let Some(role) = role {
                 row["role"] = Value::String(role.to_string());
             }
+            if let Some(group) = agent.get("presentation_group") {
+                row["presentation_group"] = group.clone();
+            }
             if let Some(generation) = agent.get("generation").and_then(Value::as_u64) {
                 row["generation"] = Value::from(generation);
             }
@@ -2258,6 +2298,7 @@ pub(crate) fn resolve_authorized_console_auth_from_token(
 }
 
 /// A caller the Console resolved from a token it verified and authorized.
+#[derive(Clone)]
 pub(crate) struct ResolvedConsoleCaller {
     /// The access principal and provider classification the Console's
     /// policy checked.
@@ -2307,7 +2348,7 @@ pub(crate) fn resolve_authorized_console_caller_from_token_at(
             decisions: decisions.clone(),
             fences: fences.clone(),
             fence_revision,
-            token: token.to_string(),
+            credential: ConsoleCredential::Login(token.to_string()),
             caller: caller.clone(),
             accepted_from_epoch_seconds,
             refused_from_epoch_seconds,
@@ -2346,8 +2387,9 @@ pub(crate) fn resolve_authorized_console_caller_from_token_at(
 /// The verification a Console caller's token passed, kept so the caller
 /// can be verified again later by the same verifier: by a governed send
 /// after its awaits, and by a stream for as long as it stays open. Only the
-/// verifier builds one. It holds the accepted token, which none of its
-/// formatting shows.
+/// verifier builds one. Ordinary callers retain the accepted token.
+/// A personal MCP grant keeps only the verified identity, fence keys
+/// and a revocable lease. Neither credential appears in formatting.
 #[derive(Clone)]
 pub(crate) struct ConsoleCallerVerification {
     retained: Arc<RetainedConsoleVerification>,
@@ -2362,7 +2404,7 @@ struct RetainedConsoleVerification {
     fences: ConsoleSessionFences,
     /// The record's revision when the acceptance began.
     fence_revision: u64,
-    token: String,
+    credential: ConsoleCredential,
     caller: ConsoleTokenCaller,
     /// The first whole second since the epoch the verifier accepts the
     /// token in on time.
@@ -2371,6 +2413,125 @@ struct RetainedConsoleVerification {
     /// token on its expiry; `None` without `exp`.
     refused_from_epoch_seconds: Option<u64>,
     refused_from: Option<SystemTime>,
+}
+
+/// A delegated MCP request retains the verified identity and login fence
+/// key, never the original sign-in bearer. Its issuer and verifier belong
+/// to one immutable router. Dropping its grant prevents later admissions.
+enum ConsoleCredential {
+    Login(String),
+    ScopedMcp(Box<crate::auth::mcp::BoundGrant>),
+    PersonalMcp {
+        verified: Box<VerifiedConsoleToken>,
+        active: std::sync::Weak<()>,
+    },
+}
+
+impl ResolvedConsoleCaller {
+    /// Rebuild the caller of an independent personal credential from a
+    /// trusted session record. Only MCP admits these credentials. No signed
+    /// login association is claimed, and a deployment that changed its
+    /// trust boundary must not adopt a previous issuer's delegations.
+    pub(crate) fn scoped_mcp(
+        decisions: &RuntimeDecisionState,
+        fences: &ConsoleSessionFences,
+        grant: &crate::auth::mcp::PersonalGrant,
+        key: String,
+        digest: [u8; 32],
+    ) -> Option<Self> {
+        let refused_from = match grant.expires_at {
+            Some(expiry) => Some(UNIX_EPOCH.checked_add(std::time::Duration::from_secs(expiry))?),
+            None => None,
+        };
+        let verification = ConsoleCallerVerification {
+            retained: Arc::new(RetainedConsoleVerification {
+                decisions: decisions.clone(),
+                fences: fences.clone(),
+                fence_revision: fences.revision(),
+                credential: ConsoleCredential::ScopedMcp(Box::new(
+                    crate::auth::mcp::BoundGrant::new(decisions, key, grant.clone()),
+                )),
+                caller: ConsoleTokenCaller {
+                    principal: grant.principal.clone(),
+                    provider: grant.provider.clone(),
+                    issuer: grant.issuer.clone(),
+                    human: Some(ConsoleTokenHuman {
+                        subject: grant.subject.clone(),
+                        login_scope: None,
+                    }),
+                },
+                accepted_from_epoch_seconds: grant.created_at,
+                refused_from_epoch_seconds: grant.expires_at,
+                refused_from,
+            }),
+        };
+        verification.current_at(SystemTime::now())?;
+        Some(Self {
+            auth: ConsoleAccessRequest {
+                email: grant.principal.clone(),
+                provider: grant.provider.clone(),
+            },
+            issuer: grant.issuer.clone(),
+            human: Some(AuthenticatedConsoleHuman {
+                provider: grant.provider.clone(),
+                issuer: grant.issuer.clone(),
+                subject: grant.subject.clone(),
+                expires_at_epoch_seconds: grant.expires_at,
+                token_digest: digest,
+                login_scope: None,
+                verification: Some(verification.clone()),
+            }),
+            verification,
+        })
+    }
+
+    /// Narrow a freshly verified human login to an expiring MCP grant.
+    /// No service, shared, open or delegated caller can issue one.
+    pub(crate) fn personal_mcp(
+        mut self,
+        active: std::sync::Weak<()>,
+        digest: [u8; 32],
+        now: SystemTime,
+    ) -> Option<(Self, u64)> {
+        let retained = &*self.verification.retained;
+        let ConsoleCredential::Login(token) = &retained.credential else {
+            return None;
+        };
+        if !retained.decisions.console.require_app_auth || retained.decisions.console.read_only {
+            return None;
+        }
+        let human = self.human.as_mut()?;
+        let verified = admit_console_token_at(&retained.decisions, &retained.fences, token, now)?;
+        let issued = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let expires = verified
+            .expires_at_epoch_seconds?
+            .min(issued.checked_add(3600)?);
+        if expires <= issued || verified.caller != retained.caller {
+            return None;
+        }
+        let verification = ConsoleCallerVerification {
+            retained: Arc::new(RetainedConsoleVerification {
+                decisions: retained.decisions.clone(),
+                fences: retained.fences.clone(),
+                fence_revision: retained.fence_revision,
+                caller: retained.caller.clone(),
+                accepted_from_epoch_seconds: issued.max(verified.accepted_from_epoch_seconds),
+                refused_from_epoch_seconds: Some(expires),
+                refused_from: Some(
+                    UNIX_EPOCH.checked_add(std::time::Duration::from_secs(expires))?,
+                ),
+                credential: ConsoleCredential::PersonalMcp {
+                    verified: Box::new(verified),
+                    active,
+                },
+            }),
+        };
+        human.token_digest = digest;
+        human.expires_at_epoch_seconds = Some(expires);
+        human.verification = Some(verification.clone());
+        self.verification = verification;
+        Some((self, expires))
+    }
 }
 
 /// What a fresh verification of a still-current caller found.
@@ -2383,6 +2544,17 @@ pub(crate) struct CurrentConsoleCaller {
 }
 
 impl ConsoleCallerVerification {
+    pub(crate) fn mcp_token_id(&self) -> Option<&str> {
+        match &self.retained.credential {
+            ConsoleCredential::ScopedMcp(binding) => Some(binding.id()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn login_current(&self) -> bool {
+        self.admitted_again_at(SystemTime::now())
+    }
+
     /// The first instant the verifier refuses the token on its expiry, as
     /// the verification that accepted it computed it; `None` when the token
     /// has no `exp` and so never lapses.
@@ -2405,27 +2577,58 @@ impl ConsoleCallerVerification {
     }
 
     /// Verify the caller again, with the verifier's clock read as `now`.
-    /// This is the one rule every retained Console caller is held to: the
-    /// retained token must still pass the acceptance a request goes
-    /// through (signature, issuer, audience, time, the allowlist and
-    /// provider policy of the decisions it was accepted with, and its
-    /// principal's and its login's session fences as the record holds them
-    /// now) and name the same principal, provider classification and
-    /// issuer, and for a Console human also the same subject and login
-    /// association. It does not observe a replaced login, nor verifier,
-    /// JWKS, allowlist or provider decisions made after the token was
-    /// accepted; a session fence set after it is observed.
+    /// Reverify ordinary credentials against the original decisions and
+    /// require the same identity. A delegated grant uses the identity
+    /// verified by this router at issuance and checks its shorter lifetime
+    /// and lease. Both paths enforce route access and live session fences.
     pub(crate) fn current_at(&self, now: SystemTime) -> Option<CurrentConsoleCaller> {
         let retained = &*self.retained;
-        let verified =
-            accept_console_token_at(&retained.decisions, &retained.fences, &retained.token, now)?;
-        if verified.caller != retained.caller {
-            return None;
+        match &retained.credential {
+            ConsoleCredential::Login(token) => {
+                let verified =
+                    accept_console_token_at(&retained.decisions, &retained.fences, token, now)?;
+                if verified.caller != retained.caller {
+                    return None;
+                }
+                Some(CurrentConsoleCaller {
+                    principal: verified.caller.principal,
+                    refused_from: verified.refused_from,
+                })
+            }
+            ConsoleCredential::ScopedMcp(binding) => {
+                let second = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+                let principal = &retained.caller.principal;
+                if !binding.current(&retained.decisions, &retained.fences, second) {
+                    return None;
+                }
+                Some(CurrentConsoleCaller {
+                    principal: principal.clone(),
+                    refused_from: retained.refused_from,
+                })
+            }
+            ConsoleCredential::PersonalMcp { verified, active } => {
+                let second = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+                // The grant table owns the only strong reference. Even a
+                // concurrent admission must never extend the lease.
+                if active.strong_count() == 0
+                    || second < retained.accepted_from_epoch_seconds
+                    || second >= retained.refused_from_epoch_seconds?
+                    || !passes_session_fences(&retained.fences, verified)
+                {
+                    return None;
+                }
+                crate::decisions::enforce_console_route_access(
+                    &retained.decisions.auth,
+                    &retained.decisions.console,
+                    &verified.access_request(),
+                )
+                .ok()?;
+                Some(CurrentConsoleCaller {
+                    principal: verified.caller.principal.clone(),
+                    refused_from: retained.refused_from,
+                })
+            }
         }
-        Some(CurrentConsoleCaller {
-            principal: verified.caller.principal,
-            refused_from: verified.refused_from,
-        })
     }
 
     /// Whether the caller is still current at `now` by the rule of
@@ -2433,7 +2636,12 @@ impl ConsoleCallerVerification {
     /// same acceptance and the same caller, and nothing written.
     fn admitted_again_at(&self, now: SystemTime) -> bool {
         let retained = &*self.retained;
-        admit_console_token_at(&retained.decisions, &retained.fences, &retained.token, now)
+        // Host consent evidence specifically attests an interactive login.
+        // Console approval delegation never extends to host consent.
+        let ConsoleCredential::Login(token) = &retained.credential else {
+            return false;
+        };
+        admit_console_token_at(&retained.decisions, &retained.fences, token, now)
             .is_some_and(|verified| verified.caller == retained.caller)
     }
 
@@ -2451,10 +2659,12 @@ impl ConsoleCallerVerification {
         now: SystemTime,
     ) -> Result<ConsoleSignedOut, ConsoleSignOutError> {
         let retained = &*self.retained;
-        let verified =
-            admit_console_token_at(&retained.decisions, &retained.fences, &retained.token, now)
-                .filter(|verified| verified.caller == retained.caller)
-                .ok_or(ConsoleSignOutError::NotCurrent)?;
+        let ConsoleCredential::Login(token) = &retained.credential else {
+            return Err(ConsoleSignOutError::NotCurrent);
+        };
+        let verified = admit_console_token_at(&retained.decisions, &retained.fences, token, now)
+            .filter(|verified| verified.caller == retained.caller)
+            .ok_or(ConsoleSignOutError::NotCurrent)?;
         let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         let not_before = verified
             .issued_at_epoch_seconds
@@ -2590,6 +2800,23 @@ impl PartialEq for AuthenticatedConsoleHuman {
 impl Eq for AuthenticatedConsoleHuman {}
 
 impl AuthenticatedConsoleHuman {
+    pub(crate) fn mcp_token_id(&self) -> Option<&str> {
+        self.verification.as_ref()?.mcp_token_id()
+    }
+
+    /// Only interactive logins and credentials explicitly delegated for
+    /// Console decisions can act as a decider. This does not bypass the
+    /// Console's own live checks or qualify for host consent evidence.
+    pub(crate) fn may_decide(&self) -> bool {
+        self.verification.as_ref().is_some_and(|verification| {
+            match &verification.retained.credential {
+                ConsoleCredential::Login(_) => true,
+                ConsoleCredential::ScopedMcp(binding) => binding.may_decide(),
+                ConsoleCredential::PersonalMcp { .. } => false,
+            }
+        })
+    }
+
     /// The provider classification of the verified token.
     pub fn provider(&self) -> &AuthProvider {
         &self.provider
@@ -3652,6 +3879,78 @@ mod access_priming_tests {
         }
     }
 
+    #[test]
+    fn presentation_groups_do_not_change_group_label_access() {
+        let controller = AccessController::new(AccessControlConfig {
+            enabled: true,
+            admins: vec!["root@example.test".to_string()],
+            rules: vec![
+                AccessRule {
+                    id: "everyone-views".to_string(),
+                    actions: vec![ACTION_AGENT_VIEW.to_string()],
+                    agents: vec!["*".to_string()],
+                    ..AccessRule::default()
+                },
+                AccessRule {
+                    id: "deny-secret".to_string(),
+                    effect: AccessEffect::Deny,
+                    actions: vec![ACTION_AGENT_VIEW.to_string()],
+                    match_labels: BTreeMap::from([("group".to_string(), "secret".to_string())]),
+                    ..AccessRule::default()
+                },
+            ],
+            ..AccessControlConfig::default()
+        })
+        .expect("controller");
+        let member_in = |name: &str, group: &str| {
+            let mut row = member(name, "worker", "public");
+            row.labels.insert("group".to_string(), group.to_string());
+            row
+        };
+        let mut snapshot = ConsoleLiveSnapshot::new(
+            None,
+            Some(true),
+            Vec::new(),
+            Vec::new(),
+            vec![member_in("scout", "public"), member_in("hidden", "secret")],
+            true,
+        );
+        snapshot.presentation_groups = BTreeMap::from([
+            ("scout".to_string(), "secret".to_string()),
+            ("hidden".to_string(), "public".to_string()),
+        ]);
+        prime_access_attributes(&controller, &snapshot, None);
+        filter_snapshot_for_access(&mut snapshot, &controller.view_for_subject(None));
+        assert_eq!(snapshot.members.len(), 1);
+        let rows = |pending: &BTreeSet<String>| {
+            build_console_experience_contract(&[], &snapshot, &ConsolePolicy::default(), pending)
+        };
+        let body = rows(&BTreeSet::new());
+        let refresh = rows(&BTreeSet::from(["scout".to_string()]));
+        for path in [
+            "/agent_sidebar/live_snapshot/agents/0",
+            "/identity_status/rows/0",
+            "/health_overview/live_snapshot/identities/0",
+            "/topology/live_snapshot/nodes/0",
+        ] {
+            let row = body.pointer(path).expect(path);
+            assert_eq!(row["identity"], "scout", "{path}");
+            assert_eq!(row["presentation_group"], "secret", "{path}");
+            assert!(row["labels"].get("presentation_group").is_none(), "{path}");
+            assert!(
+                refresh
+                    .pointer(path)
+                    .expect(path)
+                    .get("presentation_group")
+                    .is_none(),
+                "{path}"
+            );
+        }
+        let sidebar = &body["agent_sidebar"]["live_snapshot"]["agents"][0];
+        assert_eq!(sidebar["labels"]["group"], "public");
+        assert_eq!(sidebar["group"], "public");
+    }
+
     /// A roster that names an identity both as an agent and as a member
     /// changes no access fact however often the console polls it unchanged:
     /// the member's richer attributes are what is recorded, an agent-only
@@ -3692,6 +3991,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         };
@@ -3776,6 +4076,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         };
@@ -3866,6 +4167,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         };
@@ -3939,6 +4241,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         };
@@ -4068,6 +4371,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         };
@@ -4156,6 +4460,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         };
@@ -4221,6 +4526,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: Some("launch".to_string()),
             mobs: Vec::new(),
         };

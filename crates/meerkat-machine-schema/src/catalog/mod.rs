@@ -45,6 +45,7 @@ impl MachineProductionOwnerRelation {
     }
 }
 
+/// The legacy schema projection, including the released String-backed carriers.
 pub fn canonical_machine_schemas() -> Vec<MachineSchema> {
     vec![
         dsl::dsl_meerkat_machine(),
@@ -60,6 +61,7 @@ pub fn canonical_machine_schemas() -> Vec<MachineSchema> {
         dsl::dsl_session_document_machine(),
         dsl::dsl_session_turn_admission_machine(),
         dsl::dsl_workgraph_lifecycle_machine(),
+        dsl::dsl_file_upload_lifecycle_machine(),
         dsl::dsl_work_item_admission_machine(),
         dsl::dsl_work_attention_lifecycle_machine(),
         dsl::dsl_work_execution_lifecycle_machine(),
@@ -77,6 +79,28 @@ pub fn canonical_machine_schemas() -> Vec<MachineSchema> {
         dsl::dsl_work_exchange_lifecycle_machine(),
         dsl::dsl_work_declared_rows_lifecycle_machine(),
     ]
+}
+
+/// Explicit structural records over the same canonical transition definitions.
+#[allow(clippy::expect_used)]
+pub fn canonical_typed_machine_schemas() -> Vec<crate::TypedMachineSchema> {
+    std::iter::once(dsl::dsl_typed_meerkat_machine())
+        .chain(
+            canonical_machine_schemas()
+                .into_iter()
+                .skip(1)
+                .map(|schema| {
+                    crate::TypedMachineSchema::try_new(schema, crate::TypedRecordMetadata::new())
+                        .expect("canonical schema is valid")
+                }),
+        )
+        .collect()
+}
+
+#[allow(clippy::expect_used)]
+pub fn canonical_typed_machine_catalog() -> crate::TypedMachineCatalog {
+    crate::TypedMachineCatalog::try_new(canonical_typed_machine_schemas())
+        .expect("canonical typed catalog is valid")
 }
 
 pub fn canonical_composition_schemas() -> Vec<CompositionSchema> {
@@ -160,6 +184,11 @@ pub fn canonical_machine_production_owner_relations() -> Vec<MachineProductionOw
             "WorkGraphLifecycleMachine",
             dsl::WORKGRAPH_LIFECYCLE_PRODUCTION_RUST_CRATE,
             dsl::WORKGRAPH_LIFECYCLE_PRODUCTION_RUST_MODULE,
+        ),
+        MachineProductionOwnerRelation::new(
+            "FileUploadLifecycleMachine",
+            dsl::FILE_UPLOAD_LIFECYCLE_PRODUCTION_RUST_CRATE,
+            dsl::FILE_UPLOAD_LIFECYCLE_PRODUCTION_RUST_MODULE,
         ),
         MachineProductionOwnerRelation::new(
             "WorkItemAdmissionMachine",

@@ -1,0 +1,4281 @@
+{
+  "version": 2,
+  "schema": "WorkRulingLifecycleMachine",
+  "typed_metadata_sha256": "f226633d32044bc5c561d8e511b7f859b8518e888680f37d715f5b316d0b8445",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": "ci",
+    "disposition": "optimized",
+    "model_sha256": "f6428693e38e7e3f0b4d1e0e11c6dd12fcc96a94c84b63b52ba278a34b5f4192",
+    "config_sha256": "9844a79dd60090160fa0f1c9afe6054bec5ef35e758b1e03a6a9f45def5f75a4",
+    "incoming_companion_sha256": "db7218c18bf5395a1271d265ec462edf2656a5f611dd7d244218e00c854cdf45",
+    "output_companion_sha256": "7cd83471792df605f0dde547c2c7409ba1435be8d37a63875e79e7fcf8c386f2",
+    "admitted_transitions": {
+      "AnswerNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "Delete": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteGrantNotKnownRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteGrantNotKnownSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteGrantNotKnownSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteNeedsGrantRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteNeedsGrantSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteNeedsGrantSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteNotGrantedRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteNotGrantedSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteNotGrantedSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "ProposeNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "Revoke": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleExceptionOutside": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleFirst": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleGrantNotKnown": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNeedsGrant": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoHost": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoProposal": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotGranted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleOutsideScope": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleReplacedNotOperative": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleReplacementTooNarrow": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleReplacing": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "Spend": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "SpendUnavailable": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "SupersedeNotOperativeAbsent": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeDeleted": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeProposed": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeRevoked": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeSpent": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeSuperseded": [
+        "BOOLEAN"
+      ],
+      "WithdrawAnotherDecidersRulingRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawAnotherDecidersRulingRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawAnotherDecidersRulingSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawAnotherDecidersRulingSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawGrantNotKnown": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawHistoricalRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawHistoricalSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawHistoricalSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNeedsGrant": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNotGranted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNotOperativeAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNotOperativeDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNotOperativeProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawOutsideScopeRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawOutsideScopeRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawOutsideScopeSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawOutsideScopeSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:WorkRulingActorRelationValues": "{\"Unbound\", \"Responsible\", \"Decider\", \"Consulted\", \"Informed\", \"Neither\"}",
+      "cfg:WorkRulingGrantAnswerValues": "{\"NotAsked\", \"Granted\", \"NotGranted\", \"NotKnown\"}",
+      "cfg:WorkRulingReplacedValues": "{\"Nothing\", \"Operative\", \"NotOperative\"}",
+      "cfg:WorkRulingWithdrawalValues": "{\"Revoke\", \"Spend\", \"Delete\"}"
+    },
+    "binding_orders": {
+      "AnswerNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "Delete": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "grant",
+        "action",
+        "spendable"
+      ],
+      "DeleteGrantNotKnownRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteGrantNotKnownSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteGrantNotKnownSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteNeedsGrantRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteNeedsGrantSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteNeedsGrantSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteNotGrantedRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteNotGrantedSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteNotGrantedSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "ProposeNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "Revoke": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "grant",
+        "action",
+        "spendable"
+      ],
+      "RuleExceptionOutside": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleFirst": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "grant",
+        "replacement_covers"
+      ],
+      "RuleGrantNotKnown": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNeedsGrant": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNoHost": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoProposal": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotGranted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNotOpenDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotOpenRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotOpenRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotOpenSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotOpenSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleOutsideScope": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleReplacedNotOperative": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleReplacementTooNarrow": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleReplacing": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "grant"
+      ],
+      "RuleStaleAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "Spend": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "grant",
+        "action"
+      ],
+      "SpendUnavailable": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant"
+      ],
+      "SupersedeNotOperativeAbsent": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeDeleted": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeProposed": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeRevoked": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeSpent": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeSuperseded": [
+        "of_this_responsibility"
+      ],
+      "WithdrawAnotherDecidersRulingRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawAnotherDecidersRulingRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawAnotherDecidersRulingSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawAnotherDecidersRulingSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawGrantNotKnown": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawHistoricalRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawHistoricalSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawHistoricalSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNeedsGrant": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNotGranted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNotOperativeAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNotOperativeDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNotOperativeProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawOutsideScopeRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawOutsideScopeRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawOutsideScopeSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawOutsideScopeSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ]
+    },
+    "dead_bindings": {
+      "SupersedeNotOperativeAbsent": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeDeleted": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeProposed": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeRevoked": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeSpent": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeSuperseded": [
+        "of_this_responsibility"
+      ]
+    }
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": "deep",
+    "disposition": "optimized",
+    "model_sha256": "f6428693e38e7e3f0b4d1e0e11c6dd12fcc96a94c84b63b52ba278a34b5f4192",
+    "config_sha256": "b67c68257c046d5d71383e7786754f20601c6c65e1cec9c093305bdb5be01625",
+    "incoming_companion_sha256": "db7218c18bf5395a1271d265ec462edf2656a5f611dd7d244218e00c854cdf45",
+    "output_companion_sha256": "7cd83471792df605f0dde547c2c7409ba1435be8d37a63875e79e7fcf8c386f2",
+    "admitted_transitions": {
+      "AnswerNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "AnswerUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2"
+      ],
+      "Delete": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteGrantNotKnownRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteGrantNotKnownSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteGrantNotKnownSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteNeedsGrantRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteNeedsGrantSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteNeedsGrantSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteNotGrantedRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteNotGrantedSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "DeleteNotGrantedSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "ProposeNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "ProposeUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN"
+      ],
+      "Revoke": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleExceptionOutside": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleFirst": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleGrantNotKnown": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNeedsGrant": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoHost": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNoProposal": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotGranted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleNotOpenSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleOutsideScope": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleReplacedNotOperative": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleReplacementTooNarrow": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleReplacing": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleStaleSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "RuleUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingReplacedValues",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "Spend": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "SpendUnavailable": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "SupersedeNotOperativeAbsent": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeDeleted": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeProposed": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeRevoked": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeSpent": [
+        "BOOLEAN"
+      ],
+      "SupersedeNotOperativeSuperseded": [
+        "BOOLEAN"
+      ],
+      "WithdrawAnotherDecidersRulingRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawAnotherDecidersRulingRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawAnotherDecidersRulingSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawAnotherDecidersRulingSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawGrantNotKnown": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawHistoricalRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawHistoricalSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawHistoricalSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNeedsGrant": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNoPartSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNotGranted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNotOperativeAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNotOperativeDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawNotOperativeProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawOutsideScopeRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawOutsideScopeRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawOutsideScopeSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawOutsideScopeSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawStaleSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundAbsent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundDeleted": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundProposed": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundRevoked": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundRuled": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundSpent": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ],
+      "WithdrawUnboundSuperseded": [
+        "WorkRulingActorRelationValues",
+        "0..2",
+        "0..2",
+        "BOOLEAN",
+        "BOOLEAN",
+        "WorkRulingWithdrawalValues",
+        "BOOLEAN",
+        "WorkRulingGrantAnswerValues"
+      ]
+    },
+    "domain_recipes": {
+      "cfg:WorkRulingActorRelationValues": "{\"Unbound\", \"Responsible\", \"Decider\", \"Consulted\", \"Informed\", \"Neither\"}",
+      "cfg:WorkRulingGrantAnswerValues": "{\"NotAsked\", \"Granted\", \"NotGranted\", \"NotKnown\"}",
+      "cfg:WorkRulingReplacedValues": "{\"Nothing\", \"Operative\", \"NotOperative\"}",
+      "cfg:WorkRulingWithdrawalValues": "{\"Revoke\", \"Spend\", \"Delete\"}"
+    },
+    "binding_orders": {
+      "AnswerNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "AnswerUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version"
+      ],
+      "Delete": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "grant",
+        "action",
+        "spendable"
+      ],
+      "DeleteGrantNotKnownRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteGrantNotKnownSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteGrantNotKnownSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteNeedsGrantRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteNeedsGrantSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteNeedsGrantSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteNotGrantedRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteNotGrantedSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "DeleteNotGrantedSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant",
+        "spendable"
+      ],
+      "ProposeNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "ProposeUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "affects_under"
+      ],
+      "Revoke": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "grant",
+        "action",
+        "spendable"
+      ],
+      "RuleExceptionOutside": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleFirst": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "grant",
+        "replacement_covers"
+      ],
+      "RuleGrantNotKnown": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNeedsGrant": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNoHost": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNoProposal": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotGranted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "grant"
+      ],
+      "RuleNotOpenDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotOpenRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotOpenRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotOpenSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleNotOpenSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleOutsideScope": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleReplacedNotOperative": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleReplacementTooNarrow": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleReplacing": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "replaces",
+        "grant"
+      ],
+      "RuleStaleAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleStaleSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "RuleUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "exceptions_within",
+        "replaces",
+        "replacement_covers",
+        "host_answers_installed",
+        "grant"
+      ],
+      "Spend": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "grant",
+        "action"
+      ],
+      "SpendUnavailable": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "grant"
+      ],
+      "SupersedeNotOperativeAbsent": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeDeleted": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeProposed": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeRevoked": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeSpent": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeSuperseded": [
+        "of_this_responsibility"
+      ],
+      "WithdrawAnotherDecidersRulingRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawAnotherDecidersRulingRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawAnotherDecidersRulingSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawAnotherDecidersRulingSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawGrantNotKnown": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawHistoricalRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawHistoricalSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawHistoricalSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNeedsGrant": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNoPartSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNotGranted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNotOperativeAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNotOperativeDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawNotOperativeProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawOutsideScopeRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawOutsideScopeRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawOutsideScopeSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawOutsideScopeSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawStaleSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundAbsent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundDeleted": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundProposed": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundRevoked": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundRuled": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundSpent": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ],
+      "WithdrawUnboundSuperseded": [
+        "actor",
+        "expected_version",
+        "responsibility_version",
+        "original_decider",
+        "scope_within_binding",
+        "action",
+        "spendable",
+        "grant"
+      ]
+    },
+    "dead_bindings": {
+      "SupersedeNotOperativeAbsent": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeDeleted": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeProposed": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeRevoked": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeSpent": [
+        "of_this_responsibility"
+      ],
+      "SupersedeNotOperativeSuperseded": [
+        "of_this_responsibility"
+      ]
+    }
+  }
+}

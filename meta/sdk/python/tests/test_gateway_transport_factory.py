@@ -52,6 +52,7 @@ def _gateway(tmp_path: Path) -> Path:
 @pytest.mark.parametrize(
     "kwargs",
     [
+        {"start_new_session": 1},
         {"inherited_fds": (0,)},
         {"inherited_fds": (2,)},
         {"inherited_fds": (True,)},
@@ -163,3 +164,22 @@ async def test_default_factory_launches_the_configured_gateway(tmp_path):
         await runtime.shutdown()
     record = json.loads(script.with_suffix(".record").read_text())
     assert record["argv"] == ["--persistent"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX terminal process groups")
+@pytest.mark.parametrize("isolated", [False, True])
+@pytest.mark.asyncio
+async def test_only_an_opted_in_gateway_leaves_the_terminal_group(tmp_path, isolated):
+    script = _gateway(tmp_path)
+    builder = Meta.builder().gateway(str(script))
+    if isolated:
+        builder.gateway_transport(lambda: PersistentTransport(str(script), start_new_session=True))
+    runtime = MetaRuntime(builder._config)
+    try:
+        await runtime.connect()
+        child = runtime._transport._process
+        assert os.getsid(child.pid) == (child.pid if isolated else os.getsid(0))
+        assert os.getpgid(child.pid) == (child.pid if isolated else os.getpgrp())
+    finally:
+        await runtime.shutdown()
+    assert child.poll() == 0

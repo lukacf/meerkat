@@ -1,3 +1,4 @@
+import { trackedFetch } from "./state.mjs";
 import { artifactIsCurrent } from "./artifact-current.mjs";
 import { buildConversationViewState, mapFramesToTimelineEntries, sortConversationTimelineEntries } from "../../packages/console-core/src/index.ts";
 import { createGuideFrameLog, ingestGuideTimeline } from "./native-guide-chat.mjs";
@@ -130,7 +131,7 @@ export function rehearsalRunRequest(state, build, { mode, sample, context = "", 
 
 /** Preserve ordinary error ambiguity; only a typed direct start response may be inspected. */
 export async function requestRehearsalStart(url, body) {
-  const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const response = await trackedFetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   let value;
   try { value = await response.json(); } catch {
     throw new Error(`Trial response could not be read (${response.status}). Recover the saved request before starting another.`);

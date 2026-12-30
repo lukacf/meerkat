@@ -25,16 +25,16 @@ from .connect_accepted_source import retain_accepted_application_source
 from .connect_application_callbacks import SelectedApplicationCallbacks, _source_definition
 from .connect_application_finalizer import _Current
 from .connect_application_startup import (FreshApplicationStartup, RestoredApplicationStartup,
-    _ModelConfiguration, _managed_model_classes, _model_configuration_shape, _joined,
     _select_hosted_mcp, _hosted_mcp_runtime_options, _hosted_mcp_startup_options)
-from .connect_application_update_startup import _file_identity, _observe
-from .connect_installer_caller import (
-    CustodyError, ExactFile, ProductGatewayFile, _artifact_pin, _json, _path, _private_directory,
-    _private_parent, _read, _same_json_value, _selection,
-)
+from .connect_application_update_startup import _observe
+from .connect_installer_caller import ProductGatewayFile, _selection
 from .connect_policy_input import application_tool_policy_selection
 from .deployment import DeploymentService, OWNER_FILE, read_receipt, verify_destination
+from .deployment_deadlines import selected_startup_timeout
 from .deployment_sources import read_package_source
+from .meta_host_startup import (CustodyError, ExactFile, _ModelConfiguration, _artifact_pin,
+    _file_identity, _joined, _json, _managed_model_classes, _model_configuration_shape,
+    _path, _private_directory, _private_parent, _read, _same_json_value, shutdown_joined)
 from . import deployment_updates as updates
 
 
@@ -297,10 +297,12 @@ def _observe_inputs(directory, receipt, value, *, entered=False, source_custody=
     selected = updates._candidate_source_selection(package,
         **({"source_custody": source_custody} if source_custody is not None else {}))
     if selected is not None or "runtime_candidate" in receipt:
-        from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
+        from .runtime_selection import MetaRuntimeTarget, MetaToolkitRuntimeTarget, parse_candidate_selection
         if not _same_json_value(selected, receipt.get("runtime_candidate")):
             raise CustodyError("The bootstrap product source lost its original admitted runtime selection.")
         target = parse_candidate_selection(selected)
+        if type(target) is MetaRuntimeTarget:
+            raise CustodyError("A Meta-only runtime requires ordinary application startup.")
         if type(target) is MetaToolkitRuntimeTarget:
             from .deployment import product_runtime_source
             artifacts = product_runtime_source(package, selected,
@@ -385,19 +387,19 @@ def _observe_ordinary_inputs(directory, receipt, value, destination, package, fi
     No Toolkit plan, helper, compiled policy or native identity is constructed.
     """
     from .ordinary_meta_startup import read_definition
-    from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
+    from .runtime_selection import MetaRuntimeTarget, PRODUCT_TARGET_TYPES, parse_candidate_selection
     from .deployment import product_runtime_source
     selected = updates._candidate_source_selection(package,
         **({"source_custody": source_custody} if source_custody is not None else {}))
     if (selected is None or not _same_json_value(selected, receipt.get("runtime_candidate"))
             or not _same_json_value(selected, value["runtime_candidate"])
-            or type(parse_candidate_selection(selected)) is not MetaToolkitRuntimeTarget):
+            or type(parse_candidate_selection(selected)) not in PRODUCT_TARGET_TYPES):
         raise CustodyError("Ordinary Meta lost its original accepted product SDK selection.")
     artifacts = product_runtime_source(package, selected,
         **({"source_custody": source_custody} if source_custody is not None else {}))
     blueprint = _json(package["blueprint.json"][0])
     deployment = _json(package["deployment.json"][0])
-    if (blueprint.get("acquisition") is not None
+    if (blueprint.get("acquisition") is not None or blueprint.get("requirements")
             or any(row.get("tools", {}).get("rust_bundles") for row in deployment["classes"])
             or not deployment["agents"]):
         raise CustodyError("The ordinary Meta branch cannot replace a Toolkit application setup owner.")
@@ -406,7 +408,11 @@ def _observe_ordinary_inputs(directory, receipt, value, destination, package, fi
         retained = _json(package["application/runtime-selection.json"][0])
         if retained != {"format": "forge-ordinary-meta-source-selection-v1", "gateway": gateway.pin()}:
             raise CustodyError("The ordinary gateway differs from its original signed application source.")
-    if gateway.path == destination / ".bin" / artifacts.prefix / "bin/toolkit_gateway":
+    if type(artifacts.selection) is MetaRuntimeTarget:
+        from .ordinary_application_source import selected_meta_gateway
+        if gateway != selected_meta_gateway(artifacts.selection):
+            raise CustodyError("The ordinary gateway differs from the selected Meta runtime.")
+    elif gateway.path == destination / ".bin" / artifacts.prefix / "bin/toolkit_gateway":
         raise CustodyError("Ordinary Meta needs its separately selected ordinary RPC gateway.")
     if definition.path != destination / "config/mob.toml":
         raise CustodyError("Ordinary Meta needs this accepted application's exact definition.")
@@ -1102,7 +1108,8 @@ class BootstrapFactory:
                     gateway=self._observed.gateway,
                     **{name: _artifact_pin(inputs[name]) for name in
                         ("preparation_plan", "source_policy", "activation_template")},
-                    command=remote.command, command_timeout=60, startup_timeout=240,
+                    command=remote.command, command_timeout=60,
+                    startup_timeout=selected_startup_timeout(os.environ),
                     **{name: _path(inputs[name]) for name in
                         ("provision_attempt_path", "working_directory", "bundle_path", "activation_path")},
                     model_configuration=inputs.get("model_configuration"),
@@ -1117,7 +1124,8 @@ class BootstrapFactory:
                 self.startup = RestoredApplicationStartup(project_lease=project_lease, accepted_source=self.source,
                     gateway=self._observed.gateway,
                     **{name: _artifact_pin(inputs[name]) for name in
-                        ("selection_file", "preparation_plan", "completed_setup")}, startup_timeout=240,
+                        ("selection_file", "preparation_plan", "completed_setup")},
+                    startup_timeout=selected_startup_timeout(os.environ),
                     model_configuration=inputs.get("model_configuration"),
                     **_hosted_mcp_startup_options(self))
             else:
@@ -1125,7 +1133,8 @@ class BootstrapFactory:
                 self.startup = OrdinaryMetaStartup(project_lease=project_lease, accepted_source=self.source,
                     gateway=self._observed.gateway, definition=_artifact_pin(inputs["definition"]),
                     compiled_policies=tuple(_artifact_pin(pin) for pin in inputs["compiled_policies"]),
-                    startup_timeout=240, model_configuration=inputs.get("model_configuration"))
+                    startup_timeout=selected_startup_timeout(os.environ),
+                    model_configuration=inputs.get("model_configuration"))
             self._retain_shutdown(self.startup)
             yield self.startup
         finally:
@@ -1134,7 +1143,6 @@ class BootstrapFactory:
                 try:
                     await self.startup.shutdown(self.startup.runtime)
                 except BaseException as cleanup_error:
-                    from .connect_application_startup import shutdown_joined
                     # The original cleanup error remains visible even when its
                     # supported same-runtime continuation actually joined.
                     if shutdown_joined(self.startup):
@@ -1280,6 +1288,22 @@ def report_startup_refusal(error):
         pass
 
 
+def report_startup_step(step, **detail):
+    """Write one startup step of this child to the readiness channel.
+
+    Only for a parent that follows such steps (it sets the second variable),
+    and only before readiness. A step can start the parent's wait again and
+    nothing else.
+    """
+    supplied = os.environ.get("MOBKIT_LAUNCH_READY_FD")
+    if supplied is None or os.environ.get("MOBKIT_LAUNCH_READY_STEPS") != "1":
+        return
+    try:
+        os.write(int(supplied), (json.dumps({"progress": {"step": step, **detail}}) + "\n").encode())
+    except (OSError, ValueError):
+        pass
+
+
 def kept_native_inventory(directory):
     """The verified native inventory receipt.json names for a product Start.
 
@@ -1298,8 +1322,10 @@ def run_child(directory, selection_path, selection_sha256, lifecycle_id=None, *,
 
     def phase(name):
         # One timestamped line per startup phase in the worker's captured
-        # output, so a slow Start can be split by phase. Nothing reads it.
+        # output, so a slow Start can be split by phase, and the same phase as
+        # a startup step for a worker that follows them.
         print(f"forge-child-phase: {name} +{time.monotonic() - started:.3f}s", file=sys.stderr, flush=True)
+        report_startup_step("child", phase=name)
 
     phase("entered")
     wrapper = InstalledBootstrapFactory(Path(directory),

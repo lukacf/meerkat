@@ -42,6 +42,11 @@ use crate::{WorkGraphError, WorkStatus};
 const REALM: &str = "realm.alpha";
 const INCARNATION: &str = "0190a7c8-1111-4222-8333-444455556666";
 
+#[cfg(not(target_arch = "wasm32"))]
+mod file_assignments;
+#[cfg(not(target_arch = "wasm32"))]
+mod held_inputs_on_a_file;
+
 type Between = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// One use of an exchange as a row's host saw it: the party of this graph
@@ -870,6 +875,113 @@ fn wire<T: serde::Serialize>(value: &T) -> serde_json::Value {
 
 fn millis(at: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(at.timestamp_millis()).expect("a millisecond instant")
+}
+
+/// A full pending page can stand in for per-notice reads only for the
+/// offers it actually contains. It carries the same caller-specific
+/// projection and version. A later input still has to win that version.
+#[tokio::test]
+async fn full_pending_pages_replace_only_matching_gets_and_never_grant_a_decision() {
+    let rig = Rig::new(RowFacts::default());
+    let alice = rig.as_principal("alice");
+    let bob = rig.as_principal("bob");
+    let mut offered = std::collections::BTreeSet::new();
+    for n in 0..3 {
+        let item = rig
+            .item_held_by(&principal("alice"), &format!("part {n}"))
+            .await;
+        let receipt = committed(
+            alice
+                .offer_order(
+                    offer_to(&principal("bob"), &item),
+                    key(&format!("offer-{n}")),
+                )
+                .await
+                .expect("offer"),
+        );
+        assert!(offered.insert(receipt.order_id));
+    }
+    let pending = |service: WorkGraphService, args: serde_json::Value| async move {
+        let answer =
+            crate::handle_work_order_tools_call(&service, "workgraph_order_pending", &args)
+                .await
+                .expect("pending");
+        serde_json::from_value::<crate::WorkOrderPageResult>(answer).expect("whole orders")
+    };
+    let args = serde_json::json!({"answer": "full", "limit": 2});
+    assert!(
+        pending(rig.as_principal("eve"), args.clone())
+            .await
+            .orders
+            .is_empty()
+    );
+    let summary = crate::handle_work_order_tools_call(
+        &bob,
+        "workgraph_order_pending",
+        &serde_json::json!({"limit": 2}),
+    )
+    .await
+    .expect("short page");
+    let first = pending(rig.as_principal("bob"), args).await;
+    let rows = summary["rows"].as_array().expect("short rows");
+    assert_eq!(rows.len(), first.orders.len());
+    for (row, order) in rows.iter().zip(&first.orders) {
+        assert_eq!(row["id"], wire(&order.id));
+        assert_eq!(row["version"], order.version);
+    }
+    assert!(first.truncated);
+    assert_eq!(first.orders.len(), 2);
+    let next = pending(
+        rig.as_principal("bob"),
+        serde_json::json!({"answer": "full", "limit": 2, "cursor": first.next_cursor.expect("next")}),
+    )
+    .await;
+    assert!(!next.truncated && next.next_cursor.is_none());
+    assert_eq!(next.orders.len(), 1);
+    let before = rig.ledger().await;
+    for order in first.orders.iter().chain(&next.orders) {
+        assert!(offered.remove(&order.id));
+        let answer = crate::handle_work_order_tools_call(
+            &bob,
+            "workgraph_order_get",
+            &serde_json::json!({"order_id": order.id}),
+        )
+        .await
+        .expect("one offer");
+        assert_eq!(answer["order"], wire(order));
+    }
+    assert!(offered.is_empty());
+    assert_eq!(rig.ledger().await, before);
+
+    let stale = &first.orders[0];
+    committed(
+        alice
+            .order_input(withdrawal_of(stale), key("withdraw"))
+            .await
+            .expect("withdraw"),
+    );
+    let rejected = refusal(bob.order_input(acceptance_of(stale), key("late")).await);
+    assert!(matches!(
+        rejected,
+        WorkOrderRefusal::StaleOrderVersion { .. }
+    ));
+    let current = &first.orders[1];
+    let receipt = committed(
+        bob.order_input(acceptance_of(current), key("take"))
+            .await
+            .expect("accept"),
+    );
+    assert_eq!(receipt.order_id, current.id);
+    assert_eq!(
+        read(&bob, &current.id).await.state,
+        WorkOrderState::Accepted
+    );
+    assert_eq!(
+        pending(bob, serde_json::json!({"answer":"full","limit":8}))
+            .await
+            .orders,
+        next.orders
+    );
 }
 
 #[tokio::test]
@@ -4011,6 +4123,484 @@ async fn the_host_s_sever_of_an_order_no_exchange_carries_answers_as_no_order() 
     }
 }
 
+async fn assignment_to_bob(graph: &SeverGraph) -> (WorkOrderRead, WorkItem) {
+    let holder = graph.as_principal("bob");
+    let offered = committed(
+        graph
+            .as_principal("alice")
+            .offer_order(
+                OfferWorkOrderRequest::assign(
+                    WorkOrderDesignation::local(principal("bob")),
+                    ProposedWorkItem::new("check the figures"),
+                ),
+                key("offer"),
+            )
+            .await
+            .expect("offer assignment"),
+    );
+    let accepted = committed(
+        holder
+            .order_input(
+                acceptance_of(&read(&holder, &offered.order_id).await),
+                key("accept"),
+            )
+            .await
+            .expect("accept assignment"),
+    );
+    let order = read(&holder, &offered.order_id).await;
+    assert_eq!(order.standing, WorkOrderStanding::Current);
+    let item = accepted.item.expect("accepted assignment made an item");
+    let held = graph
+        .unbound()
+        .get(None, None, item.item_id)
+        .await
+        .expect("item");
+    assert_eq!(held.revision, item.revision_after);
+    (order, held)
+}
+
+async fn bob_claims(service: &WorkGraphService, open: WorkItem) -> WorkItem {
+    assert!(open.claim.is_none());
+    service
+        .claim(ClaimWorkItemRequest {
+            id: open.id,
+            realm_id: None,
+            namespace: None,
+            expected_revision: open.revision,
+            owner: WorkOwner::new(principal("bob")),
+            lease_seconds: None,
+            lease_expires_at: None,
+        })
+        .await
+        .expect("same principal claims again")
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ClaimGap {
+    BlockAndUnblock,
+    Release,
+}
+
+impl ClaimGap {
+    async fn reclaim(self, graph: &SeverGraph, held: WorkItem) -> WorkItem {
+        let service = graph.unbound();
+        let open = match self {
+            Self::BlockAndUnblock => {
+                let blocked = service
+                    .block(None, None, held.id, held.revision)
+                    .await
+                    .expect("block");
+                service
+                    .unblock(None, None, blocked.id, blocked.revision)
+                    .await
+                    .expect("unblock")
+            }
+            Self::Release => service
+                .release(ReleaseWorkItemRequest {
+                    id: held.id,
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: held.revision,
+                })
+                .await
+                .expect("release"),
+        };
+        bob_claims(&service, open).await
+    }
+}
+
+/// A parent order is checked twice. Both an offer made on the old claim
+/// and a new offer naming that order must fail once the claim changes.
+#[tokio::test]
+async fn a_fresh_claim_cannot_delegate_under_the_old_parent_order() {
+    use crate::order::WorkOrderParent;
+
+    for gap in [ClaimGap::BlockAndUnblock, ClaimGap::Release] {
+        for graph in SeverGraph::both(RowFacts::default) {
+            let holder = graph.as_principal("bob");
+            let child_holder = graph.as_principal("carol");
+            let (order, held) = assignment_to_bob(&graph).await;
+            // An ordinary revision change within the original claim is fine.
+            let parent = graph
+                .unbound()
+                .add_evidence(crate::AddEvidenceRequest {
+                    id: held.id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: held.revision,
+                    evidence: crate::WorkEvidenceRef::new("report", "ev-1"),
+                })
+                .await
+                .expect("add evidence to parent");
+            let child = || {
+                OfferWorkOrderRequest::assign(
+                    WorkOrderDesignation::local(principal("carol")),
+                    ProposedWorkItem::new("review the figures"),
+                )
+                .with_parent(WorkOrderParent::new(held.id.clone()).with_order(order.id.clone()))
+            };
+            let pending = committed(
+                holder
+                    .offer_order(child(), key("child"))
+                    .await
+                    .expect("offer under the original claim"),
+            );
+            let accept = acceptance_of(&read(&child_holder, &pending.order_id).await);
+            let fresh = gap.reclaim(&graph, parent).await;
+            let before = graph.ledger().await;
+            let denied = WorkOrderRefusal::ParentNotHeld {
+                item_id: held.id.clone(),
+            };
+            assert_eq!(
+                refusal(holder.offer_order(child(), key("another-child")).await),
+                denied,
+                "{} {gap:?}: offer",
+                graph.on
+            );
+            assert_eq!(
+                refusal(child_holder.order_input(accept, key("accept-child")).await),
+                denied,
+                "{} {gap:?}: acceptance",
+                graph.on
+            );
+            assert_eq!(graph.ledger().await, before);
+            assert_eq!(
+                graph
+                    .unbound()
+                    .get(None, None, held.id)
+                    .await
+                    .expect("parent item"),
+                fresh
+            );
+        }
+    }
+}
+
+/// The same principal may transfer its fresh claim. That does not count
+/// as handing on the assignment that lost its claim.
+#[tokio::test]
+async fn a_fresh_claim_transfers_the_item_and_lapses_the_old_order() {
+    use crate::order::WorkOrderLapseCause;
+
+    for gap in [ClaimGap::BlockAndUnblock, ClaimGap::Release] {
+        for graph in SeverGraph::both(RowFacts::default) {
+            let (old, held) = assignment_to_bob(&graph).await;
+            let fresh = gap.reclaim(&graph, held).await;
+            let offered = committed(
+                graph
+                    .as_principal("bob")
+                    .offer_order(offer_to(&principal("carol"), &fresh), key("transfer"))
+                    .await
+                    .expect("offer fresh claim"),
+            );
+            let next = graph.as_principal("carol");
+            let pending = read(&next, &offered.order_id).await;
+            committed(
+                next.order_input(acceptance_of(&pending), key("accept-transfer"))
+                    .await
+                    .expect("accept transfer"),
+            );
+            let orders = graph.stored_orders().await;
+            let ended = orders
+                .iter()
+                .find(|entry| entry.id == old.id)
+                .expect("old order");
+            assert_eq!(ended.state, WorkOrderState::Lapsed, "{} {gap:?}", graph.on);
+            assert!(ended.closure.is_none());
+            assert_eq!(
+                ended
+                    .decision(WorkOrderStep::Closure)
+                    .expect("lapse")
+                    .lapse_cause,
+                Some(WorkOrderLapseCause::HolderClaimEnded)
+            );
+            let successor = read(&next, &offered.order_id).await;
+            assert_eq!(successor.holder(), Some(principal_actor("carol").party()));
+            assert_eq!(successor.standing, WorkOrderStanding::Current);
+            assert_eq!(successor.subject.item_id(), Some(&fresh.id));
+            assert_eq!(
+                graph.ledger().await,
+                [
+                    (WorkOrderEventKind::Offered, old.id.clone()),
+                    (WorkOrderEventKind::Accepted, old.id.clone()),
+                    (WorkOrderEventKind::Offered, offered.order_id.clone()),
+                    (WorkOrderEventKind::Lapsed, old.id),
+                    (WorkOrderEventKind::Accepted, offered.order_id),
+                ]
+            );
+        }
+    }
+}
+
+/// A fresh claim by the original holder must not revive its old assignment.
+/// Exercise both a lapse recorded while blocked and a hold lifted before
+/// either party made an order input. Reading an order records nothing.
+#[tokio::test]
+async fn a_fresh_claim_after_unblock_cannot_revive_an_accepted_order() {
+    use crate::order::{WorkOrderCloseOutcome, WorkOrderLapseCause};
+
+    for close_while_blocked in [true, false] {
+        for graph in SeverGraph::both(RowFacts::default) {
+            let service = graph.unbound();
+            let holder = graph.as_principal("bob");
+            let (accepted, item) = assignment_to_bob(&graph).await;
+            let id = &accepted.id;
+            let close = |version| {
+                WorkOrderInputRequest::new(
+                    id.clone(),
+                    version,
+                    WorkOrderInput::close(WorkOrderCloseOutcome::Cancelled, Vec::new()),
+                )
+            };
+            let lapsed = WorkOrderRefusal::OrderStateMismatch {
+                order_id: id.clone(),
+                state: WorkOrderState::Lapsed,
+                version: accepted.version + 1,
+                holder: None,
+            };
+            let blocked = service
+                .block(None, None, item.id, item.revision)
+                .await
+                .expect("block the accepted item");
+            if close_while_blocked {
+                assert_eq!(
+                    refusal(
+                        holder
+                            .order_input(
+                                close(read(&holder, id).await.version),
+                                key("while-blocked")
+                            )
+                            .await
+                    ),
+                    lapsed
+                );
+            }
+            let open = service
+                .unblock(None, None, blocked.id, blocked.revision)
+                .await
+                .expect("lift the block");
+            let fresh = bob_claims(&service, open).await;
+            let old = read(&holder, id).await;
+            assert!(
+                old.state == WorkOrderState::Lapsed
+                    || (old.state == WorkOrderState::Accepted
+                        && old.standing == WorkOrderStanding::HolderLapsedUnobserved),
+                "{} after close_while_blocked={close_while_blocked}: {:?}, {:?}",
+                graph.on,
+                old.state,
+                old.standing
+            );
+            // Use the latest order version so a stale-version refusal
+            // cannot stand in for the loss of the old holder's authority.
+            assert_eq!(
+                refusal(
+                    holder
+                        .order_input(close(old.version), key("after-reclaim"))
+                        .await
+                ),
+                lapsed
+            );
+            assert_eq!(
+                service
+                    .get(None, None, fresh.id.clone())
+                    .await
+                    .expect("item"),
+                fresh
+            );
+            let orders = graph.stored_orders().await;
+            let order = orders.iter().find(|order| &order.id == id).expect("order");
+            assert_eq!(order.state, WorkOrderState::Lapsed);
+            assert_eq!(
+                order
+                    .decision(WorkOrderStep::Closure)
+                    .expect("lapse")
+                    .lapse_cause,
+                Some(WorkOrderLapseCause::HolderClaimEnded)
+            );
+            assert_eq!(
+                graph.ledger().await,
+                [
+                    (WorkOrderEventKind::Offered, id.clone()),
+                    (WorkOrderEventKind::Accepted, id.clone()),
+                    (WorkOrderEventKind::Lapsed, id.clone()),
+                ]
+            );
+        }
+    }
+}
+
+/// The ordinary write and the other items it made ready are distinct.
+/// Both the direct and order paths use their own committed item event.
+#[derive(Default)]
+struct CloseNotices {
+    written: Mutex<Vec<WorkItemId>>,
+    ready: Mutex<Vec<crate::WorkGraphDependenciesReady>>,
+}
+
+impl crate::WorkGraphCommitObserver for CloseNotices {
+    fn committed(&self, notice: crate::WorkGraphCommitNotice) {
+        self.written.lock().unwrap().push(notice.item_id().clone());
+    }
+
+    fn dependencies_ready(&self, notice: crate::WorkGraphDependenciesReady) {
+        self.ready.lock().unwrap().push(notice);
+    }
+}
+
+impl CloseNotices {
+    fn check(&self, written: &[WorkItemId], ready: &[WorkItemId]) {
+        let writes = std::mem::take(&mut *self.written.lock().unwrap());
+        assert_eq!(writes, written, "only the closing item was written");
+        let hints = std::mem::take(&mut *self.ready.lock().unwrap());
+        assert_eq!(hints.len(), usize::from(!ready.is_empty()));
+        for hint in hints {
+            assert_eq!(hint.realm_id(), REALM);
+            assert_eq!(hint.namespace(), &WorkNamespace::default());
+            assert_eq!(
+                hint.items(),
+                &ready.iter().cloned().collect::<BTreeSet<_>>()
+            );
+        }
+    }
+}
+
+async fn blocked_by(service: &WorkGraphService, blockers: &[&WorkItem]) -> WorkItem {
+    let target = service
+        .create(CreateWorkItemRequest {
+            title: "dependent".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for blocker in blockers {
+        service
+            .link(crate::LinkWorkItemsRequest {
+                realm_id: None,
+                namespace: None,
+                kind: crate::WorkEdgeKind::Blocks,
+                from_id: blocker.id.clone(),
+                to_id: target.id.clone(),
+            })
+            .await
+            .unwrap();
+    }
+    target
+}
+
+#[tokio::test]
+async fn only_a_committed_final_close_hints_the_ready_dependents() {
+    for graph in SeverGraph::both(RowFacts::default) {
+        let host = graph.unbound();
+        let first = blocked_by(&host, &[]).await;
+        let last = blocked_by(&host, &[]).await;
+        let dependent = blocked_by(&host, &[&first, &last]).await;
+        let other = blocked_by(&host, &[&last]).await;
+        // Also a child of the same target. The close carries one fact.
+        host.link(crate::LinkWorkItemsRequest {
+            realm_id: None,
+            namespace: None,
+            kind: crate::WorkEdgeKind::Parent,
+            from_id: last.id.clone(),
+            to_id: other.id.clone(),
+        })
+        .await
+        .unwrap();
+        let notices = Arc::new(CloseNotices::default());
+        let observed = host.with_commit_observer(notices.clone());
+        let close = |item: &WorkItem| CloseWorkItemRequest {
+            realm_id: None,
+            namespace: None,
+            id: item.id.clone(),
+            expected_revision: item.revision,
+            status: WorkStatus::Completed,
+        };
+        observed.close(close(&first)).await.unwrap();
+        notices.check(std::slice::from_ref(&first.id), &[]);
+        let mut stale = close(&last);
+        stale.expected_revision += 1;
+        assert!(observed.close(stale).await.is_err());
+        notices.check(&[], &[]);
+        if let Some(dir) = &graph._dir {
+            // Failure after enrichment, inside the actual write transaction.
+            let db = rusqlite::Connection::open(dir.path().join("work.sqlite")).unwrap();
+            db.execute_batch("CREATE TRIGGER reject_close BEFORE INSERT ON workgraph_events BEGIN SELECT RAISE(ABORT, 'row rollback'); END;").unwrap();
+            assert!(observed.close(close(&last)).await.is_err());
+            notices.check(&[], &[]);
+            assert_eq!(
+                observed.get(None, None, last.id.clone()).await.unwrap(),
+                last
+            );
+            db.execute_batch("DROP TRIGGER reject_close").unwrap();
+        }
+        observed.close(close(&last)).await.unwrap();
+        notices.check(
+            std::slice::from_ref(&last.id),
+            &[dependent.id.clone(), other.id],
+        );
+        assert_eq!(
+            observed
+                .get(None, None, dependent.id.clone())
+                .await
+                .unwrap(),
+            dependent
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_order_close_hints_the_ready_dependent_only_on_commit() {
+    use crate::order::{WorkOrderCloseOutcome, WorkOrderEvidenceRef};
+    for graph in SeverGraph::both(RowFacts::default) {
+        let (accepted, item) = assignment_to_bob(&graph).await;
+        let host = graph.unbound();
+        let dependent = blocked_by(&host, &[&item]).await;
+        let notices = Arc::new(CloseNotices::default());
+        let holder = graph
+            .as_principal("bob")
+            .with_commit_observer(notices.clone());
+        let input = WorkOrderInputRequest::new(
+            accepted.id.clone(),
+            accepted.version,
+            WorkOrderInput::close(
+                WorkOrderCloseOutcome::Completed,
+                vec![WorkOrderEvidenceRef::item("report-1")],
+            ),
+        );
+        let input_key = key("close");
+        assert!(
+            holder
+                .order_input(input.clone(), input_key.clone())
+                .await
+                .is_err()
+        );
+        notices.check(&[], &[]);
+        host.add_evidence(crate::AddEvidenceRequest {
+            id: item.id.clone(),
+            realm_id: None,
+            namespace: None,
+            expected_revision: item.revision,
+            evidence: crate::WorkEvidenceRef::new("report", "report-1"),
+        })
+        .await
+        .unwrap();
+        let receipt = committed(
+            holder
+                .order_input(input.clone(), input_key.clone())
+                .await
+                .unwrap(),
+        );
+        notices.check(
+            std::slice::from_ref(&item.id),
+            std::slice::from_ref(&dependent.id),
+        );
+        assert_eq!(
+            holder.order_input(input, input_key).await.unwrap(),
+            WorkOrderOutcome::Replayed { receipt }
+        );
+        notices.check(&[], &[]);
+    }
+}
+
 #[tokio::test]
 async fn accepting_an_assignment_notifies_the_item_observer_once_and_only_on_commit() {
     use crate::{WorkGraphCommitNotice, WorkGraphCommitObserver, WorkGraphCommitOrigin};
@@ -6792,6 +7382,7 @@ async fn a_reduced_read_holds_nothing_the_exchange_does_not_carry() {
     order.supersedes = Some(other_order.clone());
     order.superseded_by = Some(other_order.clone());
     order.closure = Some(WorkOrderClosure {
+        file_result: None,
         outcome: WorkOrderCloseOutcome::HandedOver,
         evidence: vec![WorkOrderEvidenceRef::item("evidence-1")],
         successor: Some(other_order),
@@ -8925,3 +9516,508 @@ async fn the_offerer_reads_whether_the_other_side_has_its_offer_yet_and_nobody_e
     );
     assert_eq!(asked().len(), before, "a decided order asks nothing");
 }
+
+/// The page of every order of the scope, as `service`'s actor is listed
+/// it ([`WorkGraphService::operator_orders_page`]).
+async fn operator_page(service: &WorkGraphService, filter: WorkOrderFilter) -> Vec<WorkOrderRead> {
+    let (page, _) = service
+        .operator_orders_page(filter)
+        .await
+        .expect("the page of every order");
+    page
+}
+
+/// Three orders `alice` offered `bob`, in the order they were made: one
+/// still offered, one `bob` accepted, one `bob` declined.
+async fn three_orders_of_two_others(graph: &SeverGraph) -> Vec<WorkOrderId> {
+    let alice = graph.as_principal("alice");
+    let bob = graph.as_principal("bob");
+    let mut made = Vec::new();
+    for (n, decided) in [None, Some(true), Some(false)].into_iter().enumerate() {
+        let item = claim_for_order(
+            &graph.unbound(),
+            &principal("alice"),
+            &format!("report {n}"),
+        )
+        .await;
+        let offer = committed(
+            alice
+                .offer_order(
+                    offer_to(&principal("bob"), &item),
+                    key(&format!("offer-{n}")),
+                )
+                .await
+                .expect("offer"),
+        );
+        let seen = read(&bob, &offer.order_id).await;
+        let decision = match decided {
+            None => None,
+            Some(true) => Some(acceptance_of(&seen)),
+            Some(false) => Some(decline_of(&seen)),
+        };
+        if let Some(decision) = decision {
+            committed(
+                bob.order_input(decision, key(&format!("decision-{n}")))
+                    .await
+                    .expect("the acceptor's decision"),
+            );
+        }
+        made.push(offer.order_id);
+    }
+    made
+}
+
+/// An operator the host marked is listed every order of its scope, and each
+/// row is the order as the operator reads it by its id: the page is that
+/// read made for every order, and nothing wider. The operator's own page
+/// still holds nothing it is no party of. A filter narrows the page and a
+/// cursor continues it as for a party's own.
+#[tokio::test]
+async fn an_operator_s_page_is_its_read_by_id_of_every_order_of_the_scope() {
+    for graph in SeverGraph::both(RowFacts::default) {
+        let made = three_orders_of_two_others(&graph).await;
+        let ops = graph.as_principal("ops").as_order_operator();
+
+        let mut one_by_one = BTreeMap::new();
+        for id in &made {
+            one_by_one.insert(id.clone(), read(&ops, id).await);
+        }
+        let listed = operator_page(&ops, WorkOrderFilter::default()).await;
+        assert_eq!(listed.len(), made.len(), "{}", graph.on);
+        for order in &listed {
+            assert_eq!(
+                Some(order),
+                one_by_one.get(&order.id),
+                "{}: a row is the order as the operator reads it by its id",
+                graph.on
+            );
+            assert!(
+                order
+                    .decisions
+                    .iter()
+                    .all(|decision| decision.identity.is_none()),
+                "{}: the operator made no input, and is shown no party's key",
+                graph.on
+            );
+        }
+        assert_eq!(ids(&listed), made.iter().cloned().collect(), "{}", graph.on);
+
+        // The actor's own page is unchanged by the mark: nothing the
+        // operator is no party of.
+        assert_eq!(
+            page(&ops, WorkOrderFilter::default()).await,
+            Vec::new(),
+            "{}: the operator's own page",
+            graph.on
+        );
+        // `mine` asks for the actor's own part, on either page.
+        let own_part = WorkOrderFilter {
+            mine: Some(crate::order::WorkOrderRole::Offerer),
+            ..Default::default()
+        };
+        assert_eq!(
+            operator_page(&ops, own_part).await,
+            Vec::new(),
+            "{}: a page that asks for the operator's own part",
+            graph.on
+        );
+
+        // A filter narrows the page.
+        let accepted = WorkOrderFilter {
+            states: [WorkOrderState::Accepted].into_iter().collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ids(&operator_page(&ops, accepted).await),
+            [made[1].clone()].into_iter().collect(),
+            "{}: the accepted order alone",
+            graph.on
+        );
+        let to_bob = WorkOrderFilter {
+            acceptor: Some(WorkOrderDesignation::local(principal("bob"))),
+            ..Default::default()
+        };
+        assert_eq!(
+            operator_page(&ops, to_bob).await.len(),
+            3,
+            "{}: by a party",
+            graph.on
+        );
+        let to_nobody = WorkOrderFilter {
+            acceptor: Some(WorkOrderDesignation::local(principal("carol"))),
+            ..Default::default()
+        };
+        assert_eq!(
+            operator_page(&ops, to_nobody).await,
+            Vec::new(),
+            "{}",
+            graph.on
+        );
+
+        // A page of two, and the page its cursor continues: the three
+        // orders, each once, in the order of the whole page.
+        let mut paged = WorkOrderFilter {
+            limit: Some(2),
+            ..Default::default()
+        };
+        let (first, cursor) = ops
+            .operator_orders_page(paged.clone())
+            .await
+            .expect("the first page");
+        assert_eq!(first.len(), 2, "{}", graph.on);
+        paged.cursor = Some(cursor.expect("a third order remains"));
+        let (second, end) = ops
+            .operator_orders_page(paged)
+            .await
+            .expect("the second page");
+        assert!(end.is_none(), "{}: no fourth order", graph.on);
+        let in_pages: Vec<_> = first.into_iter().chain(second).collect();
+        assert_eq!(in_pages, listed, "{}: the pages are the page", graph.on);
+    }
+}
+
+/// The page of every order is the host's to give: it is served under the
+/// mark the host set after it bound the actor, and refused to everybody
+/// else, whatever the scope holds and whatever the filter says. A principal
+/// the host did not mark (a stranger, and a party of every order), a member
+/// the mark was set on, and a service bound again after the mark are
+/// refused as invalid input, in words that name the mark: the host asked
+/// this service for a read its binding does not give, and the read has no
+/// smaller answer. A service bound to no actor is refused as it is
+/// everywhere. Each bound actor still lists its own orders on its own
+/// page.
+#[tokio::test]
+async fn the_page_of_every_order_is_refused_without_the_host_s_mark() {
+    let reviewer = member("reviewer");
+    for graph in
+        SeverGraph::both(|| RowFacts::default().with_member(&member("reviewer"), Some(seat(1))))
+    {
+        let made = three_orders_of_two_others(&graph).await;
+
+        let stranger = graph.as_principal("carol");
+        let bob = graph.as_principal("bob");
+        // The mark counts only for a host principal: a member it was set on
+        // is no operator.
+        let marked_member = graph
+            .bound(WorkActor::mob_member(reviewer.clone(), seat(1)).expect("member"))
+            .as_order_operator();
+        assert!(!marked_member.is_order_operator(), "{}", graph.on);
+        // The mark is of the binding: binding again clears it.
+        let bound_again = graph
+            .as_principal("ops")
+            .as_order_operator()
+            .bound_to(principal_actor("ops"));
+        assert!(!bound_again.is_order_operator(), "{}", graph.on);
+
+        let own_part = WorkOrderFilter {
+            mine: Some(crate::order::WorkOrderRole::Acceptor),
+            ..Default::default()
+        };
+        let one = WorkOrderFilter {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let filters = [WorkOrderFilter::default(), own_part, one];
+        for (who, service) in [
+            ("a principal the host did not mark", &stranger),
+            ("a party of every order, without the mark", &bob),
+            ("a member the mark was set on", &marked_member),
+            ("a service bound again after the mark", &bound_again),
+        ] {
+            for filter in &filters {
+                let answer = service.operator_orders_page(filter.clone()).await;
+                assert!(
+                    matches!(
+                        &answer,
+                        Err(WorkOrderError::Graph(WorkGraphError::InvalidInput(words)))
+                            if words.contains("operator mark")
+                    ),
+                    "{}: {who} is refused the page of every order as invalid input that names \
+                     the mark ({filter:?}): {answer:?}",
+                    graph.on
+                );
+            }
+        }
+        // No actor: the refusal of every order read.
+        for filter in &filters {
+            let answer = graph
+                .unbound()
+                .as_order_operator()
+                .operator_orders_page(filter.clone())
+                .await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(WorkOrderError::Refused(WorkOrderRefusal::ActorRequired))
+                ),
+                "{}: an unbound service ({filter:?}): {answer:?}",
+                graph.on
+            );
+        }
+
+        // The refusal takes nothing from an actor's own page.
+        assert_eq!(
+            ids(&page(&bob, WorkOrderFilter::default()).await),
+            made.iter().cloned().collect(),
+            "{}: a party's own page",
+            graph.on
+        );
+        assert_eq!(
+            page(&stranger, WorkOrderFilter::default()).await,
+            Vec::new(),
+            "{}: a stranger's own page",
+            graph.on
+        );
+    }
+}
+
+/// The mark alone widens nothing. The actor's own page of a service the
+/// host marked is, byte for byte, the page of the same actor without the
+/// mark, in a scope that holds an order of the operator's own beside the
+/// orders of two others: whole, by a part, by a state and across a cursor.
+/// Only the page that is asked for by its own name holds the others'
+/// orders.
+#[tokio::test]
+async fn an_operator_s_own_page_is_the_page_of_the_same_actor_without_the_mark() {
+    for graph in SeverGraph::both(RowFacts::default) {
+        let others = three_orders_of_two_others(&graph).await;
+        let item = claim_for_order(&graph.unbound(), &principal("ops"), "the operator's own").await;
+        let own = committed(
+            graph
+                .as_principal("ops")
+                .offer_order(offer_to(&principal("bob"), &item), key("ops-offers"))
+                .await
+                .expect("the operator's own offer"),
+        );
+        let marked = graph.as_principal("ops").as_order_operator();
+        assert!(marked.is_order_operator(), "{}", graph.on);
+        let unmarked = graph.as_principal("ops");
+
+        for filter in [
+            WorkOrderFilter::default(),
+            WorkOrderFilter {
+                mine: Some(crate::order::WorkOrderRole::Offerer),
+                ..Default::default()
+            },
+            WorkOrderFilter {
+                mine: Some(crate::order::WorkOrderRole::Acceptor),
+                ..Default::default()
+            },
+            WorkOrderFilter {
+                states: [WorkOrderState::Accepted].into_iter().collect(),
+                ..Default::default()
+            },
+            WorkOrderFilter {
+                limit: Some(1),
+                ..Default::default()
+            },
+        ] {
+            let with_the_mark = marked
+                .orders_page(filter.clone())
+                .await
+                .expect("the marked actor's own page");
+            let without_it = unmarked
+                .orders_page(filter.clone())
+                .await
+                .expect("the same actor's own page");
+            assert_eq!(
+                serde_json::to_string(&with_the_mark).expect("wire form"),
+                serde_json::to_string(&without_it).expect("wire form"),
+                "{}: the mark changed the actor's own page ({filter:?})",
+                graph.on
+            );
+        }
+        assert_eq!(
+            ids(&page(&marked, WorkOrderFilter::default()).await),
+            [own.order_id.clone()].into_iter().collect(),
+            "{}: the operator's own page holds its own order and no other",
+            graph.on
+        );
+        assert_eq!(
+            operator_page(&marked, WorkOrderFilter::default())
+                .await
+                .len(),
+            others.len() + 1,
+            "{}: the page of every order holds the others' orders too",
+            graph.on
+        );
+    }
+}
+
+/// The page of every order is a read: nothing is written for it. The
+/// orders of the scope as the store keeps them, the order ledger and the
+/// items are the same, record for record, before the page and after it:
+/// whole, by a state, and page by page across its cursors.
+#[tokio::test]
+async fn an_operator_s_page_writes_nothing() {
+    for graph in SeverGraph::both(RowFacts::default) {
+        let made = three_orders_of_two_others(&graph).await;
+        let ops = graph.as_principal("ops").as_order_operator();
+        let items = crate::WorkItemFilter {
+            realm_id: Some(REALM.to_string()),
+            namespace: Some(WorkNamespace::default()),
+            include_terminal: true,
+            ..Default::default()
+        };
+        let before = (
+            graph.stored_orders().await,
+            graph.ledger().await,
+            graph
+                .store
+                .list_items(items.clone())
+                .await
+                .expect("the items"),
+        );
+        assert_eq!(before.0.len(), made.len(), "{}: the fixture", graph.on);
+
+        assert_eq!(
+            operator_page(&ops, WorkOrderFilter::default()).await.len(),
+            made.len(),
+            "{}",
+            graph.on
+        );
+        operator_page(
+            &ops,
+            WorkOrderFilter {
+                states: [WorkOrderState::Offered].into_iter().collect(),
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut paged = WorkOrderFilter {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let mut pages = 0;
+        loop {
+            let (_, cursor) = ops
+                .operator_orders_page(paged.clone())
+                .await
+                .expect("a page of one");
+            pages += 1;
+            match cursor {
+                Some(next) => paged.cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(pages, made.len(), "{}: one page for each order", graph.on);
+
+        let after = (
+            graph.stored_orders().await,
+            graph.ledger().await,
+            graph.store.list_items(items).await.expect("the items"),
+        );
+        assert_eq!(
+            after, before,
+            "{}: the page of every order wrote something",
+            graph.on
+        );
+    }
+}
+
+/// An operator is no member of an item's audience. An order that names an
+/// item the operator's audience grant hides is no row of its page, as it
+/// reads as an order that does not exist by its id; the orders it may read
+/// are listed, and a hidden one is no further page.
+#[tokio::test]
+async fn an_operator_s_page_holds_no_order_whose_item_its_audience_hides() {
+    use crate::{WorkAudience, WorkGraphAudienceGrant};
+
+    for graph in SeverGraph::both(RowFacts::default) {
+        graph
+            .store
+            .opt_into_named_audiences()
+            .await
+            .expect("enable audiences");
+        let audience = WorkAudience::new("reviewers").expect("audience");
+        let host = graph
+            .unbound()
+            .with_audience_grant(WorkGraphAudienceGrant::host().assigning([audience.clone()]));
+        let alice = graph.as_principal("alice");
+        let mut subjects = Vec::new();
+        for n in 0..3 {
+            let item = claim_for_order(&host, &principal("alice"), &format!("review {n}")).await;
+            let offer = committed(
+                alice
+                    .offer_order(
+                        offer_to(&principal("bob"), &item),
+                        key(&format!("offer-{n}")),
+                    )
+                    .await
+                    .expect("offer"),
+            );
+            subjects.push((offer.order_id, item));
+        }
+        let (hidden, item) = &subjects[1];
+        host.set_audience(
+            None,
+            None,
+            item.id.clone(),
+            item.revision,
+            Some(audience.clone()),
+        )
+        .await
+        .expect("the subject's audience");
+
+        let outside = graph
+            .as_principal("ops")
+            .with_audience_grant(WorkGraphAudienceGrant::outside_every_audience())
+            .as_order_operator();
+        assert!(outside.is_order_operator(), "{}", graph.on);
+        let expected = WorkOrderRefusal::OrderNotFound {
+            order_id: hidden.clone(),
+        };
+        assert!(
+            matches!(outside.get_order(hidden).await,
+                Err(WorkOrderError::Refused(reason)) if reason == expected),
+            "{}: the fixture: the operator reads the hidden order as none",
+            graph.on
+        );
+        let listed = operator_page(&outside, WorkOrderFilter::default()).await;
+        assert_eq!(
+            ids(&listed),
+            [subjects[0].0.clone(), subjects[2].0.clone()]
+                .into_iter()
+                .collect(),
+            "{}: the page holds the orders the operator reads by their ids, and no other",
+            graph.on
+        );
+        let (first, cursor) = outside
+            .operator_orders_page(WorkOrderFilter {
+                limit: Some(2),
+                ..Default::default()
+            })
+            .await
+            .expect("a page of two");
+        assert_eq!(first, listed, "{}", graph.on);
+        assert!(
+            cursor.is_none(),
+            "{}: a hidden order is no further page",
+            graph.on
+        );
+
+        // An operator inside the audience is listed all three.
+        let inside = graph
+            .as_principal("ops")
+            .with_audience_grant(WorkGraphAudienceGrant::member_of([audience.clone()]))
+            .as_order_operator();
+        assert_eq!(
+            operator_page(&inside, WorkOrderFilter::default())
+                .await
+                .len(),
+            3,
+            "{}",
+            graph.on
+        );
+    }
+}
+
+/// Rows on a SQLite file about a caller that is dropped while its order step
+/// waits in the store call.
+#[cfg(not(target_arch = "wasm32"))]
+mod cut_callers_on_a_file;
+
+/// Rows on a SQLite file about what an order step with an item part reads
+/// of the other items of its realm.
+#[cfg(not(target_arch = "wasm32"))]
+mod item_part_on_a_file;

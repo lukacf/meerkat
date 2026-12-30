@@ -11,6 +11,7 @@ import React from "react";
 import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { createCompletionCheck, createExperienceRefresh, createPanelRefreshFlight, experienceSignal } from "./experience-refresh";
 import { ConsoleApp } from "../ConsoleApp";
 import { buildControlTarget } from "./adapters";
 import { CONSOLE_RPC_METHODS } from "./contract";
@@ -106,7 +107,7 @@ function seedDock(topologyVisible: boolean): void {
 
 async function wait(ms: number): Promise<void> {
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, ms));
+    await vi.advanceTimersByTimeAsync(ms);
   });
 }
 
@@ -128,9 +129,196 @@ async function agentActivity(harness: Harness, frames: number): Promise<void> {
   }
 }
 
+describe("live snapshot requests", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("shares a read that began after the latest event only with activity on that panel", async () => {
+    const reads = createPanelRefreshFlight();
+    const topology = vi.fn(async () => {});
+    const routing = vi.fn(async () => {});
+    reads.noteEvent();
+    await reads.run("topology", topology);
+    await reads.run("topology", topology, "activity");
+    await reads.run("routing", routing, "activity");
+    expect(topology).toHaveBeenCalledTimes(1);
+    expect(routing).toHaveBeenCalledTimes(1);
+    await reads.run("topology", topology, "change");
+    await reads.run("topology", topology);
+    expect(topology).toHaveBeenCalledTimes(3);
+    reads.noteEvent();
+    await reads.run("topology", topology, "activity");
+    expect(topology).toHaveBeenCalledTimes(4);
+    reads.finishEvent();
+    await reads.run("topology", topology, "activity");
+    expect(topology).toHaveBeenCalledTimes(5);
+  });
+
+  it("follows an event received during a slow request, and retries a failed panel", async () => {
+    const reads = createPanelRefreshFlight();
+    let release!: () => void;
+    const slow = new Promise<void>(resolve => { release = resolve; });
+    const read = vi.fn(async () => {}).mockReturnValueOnce(slow);
+    reads.noteEvent();
+    const first = reads.run("topology", read, "activity");
+    const shared = reads.run("topology", read, "activity");
+    reads.noteEvent();
+    const later = reads.run("topology", read, "activity");
+    expect(read).toHaveBeenCalledTimes(1);
+    release();
+    await Promise.all([first, shared, later]);
+    expect(read).toHaveBeenCalledTimes(2);
+    reads.noteEvent();
+    read.mockRejectedValueOnce(new Error("offline"));
+    await expect(reads.run("topology", read)).rejects.toThrow("offline");
+    await reads.run("topology", read, "activity");
+    expect(read).toHaveBeenCalledTimes(4);
+  });
+
+  it("shares one follow-up across 520 completions and skips settled or restarted agents", async () => {
+    vi.useFakeTimers();
+    const template = experience().agent_sidebar.live_snapshot.agents[0];
+    const roster = Array.from({ length: 520 }, (_, i) => ({
+      ...template, identity: `agent-${i}`, member_id: `member-${i}`, agent_id: `agent-${i}`,
+      response_phase: i === 519 ? "waiting" as const : null,
+    }));
+    const current = vi.fn(() => roster);
+    const reload = vi.fn(async () => {});
+    const check = createCompletionCheck(current, reload);
+    for (const agent of roster) check.ended(agent.identity);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(current).toHaveBeenCalledTimes(1);
+    expect(reload).toHaveBeenCalledTimes(1);
+    for (const agent of roster) check.ended(agent.identity);
+    check.started("agent-519");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(current).toHaveBeenCalledTimes(2);
+    expect(reload).toHaveBeenCalledTimes(1);
+    check.stop();
+  });
+
+  it("gives late completions time to settle and cancels pending work on disconnect", async () => {
+    vi.useFakeTimers();
+    const roster = experience().agent_sidebar.live_snapshot.agents.map(agent => ({
+      ...agent, response_phase: "waiting" as const,
+    }));
+    let release!: () => void;
+    const slow = new Promise<typeof roster>(resolve => { release = () => resolve(roster); });
+    const current = vi.fn(async () => roster).mockReturnValueOnce(slow);
+    const reload = vi.fn(async () => {});
+    const check = createCompletionCheck(current, reload);
+    check.ended(roster[0].identity);
+    await vi.advanceTimersByTimeAsync(2400);
+    check.ended(roster[1].identity);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(current).toHaveBeenCalledTimes(1);
+    check.started(roster[0].identity);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reload).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(reload).toHaveBeenCalledTimes(1);
+    check.ended(roster[0].identity);
+    check.stop();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(current).toHaveBeenCalledTimes(2);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("paces snapshots across tool bursts without losing the trailing read", () => {
+    vi.useFakeTimers();
+    const read = vi.fn();
+    const refresh = createExperienceRefresh(read);
+    for (let i = 0; i < 20; i++) {
+      refresh.schedule("activity");
+      vi.advanceTimersByTime(185);
+    }
+    expect(read).toHaveBeenCalledTimes(2);
+    vi.advanceTimersByTime(1000);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(read).toHaveBeenLastCalledWith("activity");
+    refresh.schedule("activity");
+    refresh.stop();
+    vi.advanceTimersByTime(5000);
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+
+  it("brings a pending activity refresh forward for permissions, lifecycle or approval changes", () => {
+    vi.useFakeTimers();
+    const read = vi.fn();
+    const refresh = createExperienceRefresh(read);
+    expect(experienceSignal("tool_execution_started")).toBe("activity");
+    expect(experienceSignal("gating_decision")).toBe("change");
+    expect(experienceSignal("member_retired")).toBe("change");
+    expect(experienceSignal("content_delta")).toBeNull();
+    refresh.schedule("activity");
+    vi.advanceTimersByTime(150);
+    refresh.schedule("activity");
+    vi.advanceTimersByTime(200);
+    refresh.schedule();
+    refresh.schedule("activity");
+    vi.advanceTimersByTime(150);
+    expect(read.mock.calls).toEqual([["activity"], ["change"]]);
+    vi.advanceTimersByTime(4000);
+    expect(read).toHaveBeenCalledTimes(2);
+    // A structural event arriving during the initial settle wins too.
+    refresh.schedule("activity");
+    vi.advanceTimersByTime(100);
+    refresh.schedule("change");
+    vi.advanceTimersByTime(50);
+    expect(read.mock.calls.at(-1)).toEqual(["change"]);
+    expect(read).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe("event-driven panel refresh", () => {
-  beforeEach(() => window.localStorage.clear());
-  afterEach(() => window.localStorage.clear());
+  beforeEach(() => {
+    window.localStorage.clear();
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    window.localStorage.clear();
+  });
+
+  it("rechecks a run that the roster still reports open after completion, without polling every panel", async () => {
+    seedDock(false);
+    const harness = transport();
+    let open = true;
+    const read = vi.fn(async () => {
+      const snapshot = experience();
+      const agents = snapshot.agent_sidebar.live_snapshot.agents.map((agent) => ({
+        ...agent, addressability: "addressable", response_phase: null,
+        progress: { run_state: open ? "run_open" : "idle", in_flight_work: 0 },
+      }));
+      return { ...snapshot, agent_sidebar: { live_snapshot: { agents } } } as never;
+    });
+    harness.loadExperience = read;
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    await wait(300);
+    const row = () => view.getByTestId(`sidebar-agent:${CHAT}`);
+    expect(row().getAttribute("data-live")).toBe("true");
+    read.mockClear();
+    await act(async () => {
+      for (const identity of [CHAT, "identity:agent-001"]) {
+        harness.live!({
+          id: `end:${identity}`, event: "interaction_complete", identity,
+          timestampMs: Date.now(), interactionId: identity, data: {},
+        });
+      }
+    });
+    await wait(400);
+    expect(read).toHaveBeenCalledTimes(1);
+    // The response phase cleared before the owner closed the run.
+    expect(row().getAttribute("data-live")).toBe("true");
+    open = false;
+    await wait(3500);
+    expect(row().hasAttribute("data-live")).toBe(false);
+    expect(read).toHaveBeenCalledTimes(2);
+    await wait(6000);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(harness.topologyQueries).toBe(0);
+    view.unmount();
+  }, 30_000);
 
   it("never queries topology for a panel in a hidden tab", async () => {
     seedDock(false);
@@ -138,9 +326,41 @@ describe("event-driven panel refresh", () => {
     const view = render(<ConsoleApp baseUrl="" transport={harness} />);
     await wait(300);
     await agentActivity(harness, 12);
+    await wait(4500);
     expect(harness.topologyQueries).toBe(0);
     view.unmount();
   }, 30_000);
+
+  it("does not make the next runtime wait for the previous map or report its late failure", async () => {
+    seedDock(true);
+    const harness = transport();
+    let runtime = "first";
+    harness.loadExperience = async () => ({ ...experience(), runtime_id: runtime }) as never;
+    const run = harness.executeCommand;
+    harness.executeCommand = async input => {
+      const firstRead = input.command === "topologyQuery" && harness.topologyQueries === 0;
+      const answer = await run(input);
+      if (firstRead) throw new Error("Old map disconnected");
+      return answer;
+    };
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    await wait(300);
+    expect(harness.release).toHaveLength(1);
+    const previous = harness.release.shift()!;
+    runtime = "second";
+    await wait(15_000);
+    expect(harness.release).toHaveLength(1);
+    await act(async () => { harness.release.shift()?.(); });
+    expect(view.queryByTestId("topology-error")).toBeNull();
+    // Even when the runtime name is the same, this visit has a fresh map.
+    runtime = "first";
+    await wait(15_000);
+    expect(harness.release).toHaveLength(1);
+    await act(async () => { harness.release.shift()?.(); });
+    await act(async () => { previous(); });
+    expect(harness.inFlight).toBe(0);
+    expect(view.queryByTestId("topology-error")).toBeNull();
+  });
 
   it("keeps one topology query in flight and coalesces events into trailing queries", async () => {
     seedDock(true);
@@ -150,20 +370,18 @@ describe("event-driven panel refresh", () => {
     await agentActivity(harness, 12);
     expect(harness.maxInFlight).toBe(1);
     expect(harness.topologyQueries).toBe(1);
-    // The slow answers arrive one by one. The events that arrived meanwhile
-    // collapse into trailing refreshes (one per coalescing level: the
-    // event-driven refresh and the topology refresh), never overlapping, and
-    // the queries stop once the backlog is answered.
-    for (let answered = 0; answered < 5 && harness.release.length; answered += 1) {
-      await act(async () => { harness.release.shift()?.(); });
-      await wait(300);
-    }
+    // The last frame arrived at 2500 ms. Releasing the initial query at
+    // 2700 starts a trailing query covering even that last frame.
+    await act(async () => { harness.release.shift()?.(); });
+    expect(harness.topologyQueries).toBe(2);
+    expect(harness.release).toHaveLength(1);
+    await act(async () => { harness.release.shift()?.(); });
+    // Pass two full activity intervals, including the pending tick at
+    // 4450. A timer that fires after the server went quiet owes no third read.
+    await wait(4500);
     expect(harness.release).toHaveLength(0);
     expect(harness.maxInFlight).toBe(1);
-    expect(harness.topologyQueries).toBeLessThanOrEqual(3);
-    const settled = harness.topologyQueries;
-    await wait(600);
-    expect(harness.topologyQueries).toBe(settled);
+    expect(harness.topologyQueries).toBe(2);
     view.unmount();
   }, 30_000);
 });
@@ -182,19 +400,74 @@ describe("empty shared-console panels", () => {
     };
   }
 
+  it.each([
+    ["Memory", "Memory team", "listMemoryRecords", "memory-refresh"],
+    ["WorkGraph", "Work Graph team", "workgraphSnapshot", "workgraph-panel-refresh"],
+  ])("lets %s switch away and back while the initial team read is stuck", async (name, label, command, refresh) => {
+    const harness = transport();
+    harness.loadExperience = async () => ({
+      ...experience(),
+      panel_runtimes: ["alpha", "beta"].map(key => ({ key, label: key, namespace: key, memory: true, workgraph: true })),
+      memory: { available: true, can_read: true },
+      workgraph: { available: true, can_view: true, can_manage: false },
+    }) as never;
+    const run = harness.executeCommand;
+    let release!: () => void;
+    let resume!: () => void;
+    let alpha = 0;
+    harness.executeCommand = async input => {
+      if (input.command === command && input.params?.runtime_key === "alpha") {
+        alpha++;
+        if (alpha === 1) {
+          await new Promise<void>(resolve => { release = resolve; });
+          if (name === "WorkGraph") throw new Error("Old team request failed");
+        } else if (alpha === 2) {
+          await new Promise<void>(resolve => { resume = resolve; });
+        }
+      }
+      return run(input);
+    };
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    fireEvent.click(await view.findByRole("button", { name }));
+    await waitFor(() => expect(alpha).toBe(1));
+    const team = () => view.getByRole("combobox", { name: label });
+    team().focus();
+    fireEvent.change(team(), { target: { value: "beta" } });
+    await view.findByTestId(refresh);
+    expect(team()).toHaveValue("beta");
+    expect(document.activeElement === team()).toBe(true);
+    await act(async () => { fireEvent.change(team(), { target: { value: "alpha" } }); });
+    expect(alpha).toBeGreaterThan(1);
+    expect(team()).toHaveValue("alpha");
+    expect(document.activeElement === team()).toBe(true);
+    // Focus stays on the loading picker, but a user who tabs away
+    // during the wait keeps their new focus when the results arrive.
+    const outside = view.getByTestId(`nav:${name.toLowerCase()}`);
+    outside.focus();
+    await act(async () => { resume(); });
+    expect(outside).toHaveFocus();
+    const fresh = view.getByTestId(refresh);
+    fresh.focus();
+    const reads = alpha;
+    await act(async () => { release(); });
+    expect(alpha).toBe(reads);
+    expect(fresh).toHaveFocus();
+    expect(view.container.textContent).not.toContain("Old team request failed");
+  });
+
   it("keeps Memory and WorkGraph discoverable without querying a nonexistent team", async () => {
     const harness = transport();
     harness.loadExperience = async () => emptyExperience() as never;
     const execute = vi.fn(harness.executeCommand);
     harness.executeCommand = execute;
     const view = render(<ConsoleApp baseUrl="" transport={harness} />);
-    const memory = await view.findByRole("button", { name: "Memory", exact: true });
+    const memory = await view.findByRole("button", { name: "Memory" });
     fireEvent.click(memory);
     expect(await view.findByText("No teams are running.")).toBeTruthy();
     expect(view.getByText("Finish setting up a team to inspect its memory and work graph.")).toBeTruthy();
     expect(view.queryByRole("combobox", { name: "Memory team" })).toBeNull();
-    fireEvent.click(view.getByRole("button", { name: "WorkGraph", exact: true }));
-    expect(await view.findByRole("heading", { name: "WorkGraph", exact: true })).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "WorkGraph" }));
+    expect(await view.findByRole("heading", { name: "WorkGraph" })).toBeTruthy();
     expect(view.getByText("No teams are running.")).toBeTruthy();
     expect(execute.mock.calls.filter(([input]) => /memory|workgraph/i.test(input.command))).toHaveLength(0);
     view.unmount();
@@ -213,7 +486,7 @@ describe("empty shared-console panels", () => {
     const execute = vi.fn(harness.executeCommand);
     harness.executeCommand = execute;
     const view = render(<ConsoleApp baseUrl="" transport={harness} />);
-    fireEvent.click(await view.findByRole("button", { name, exact: true }));
+    fireEvent.click(await view.findByRole("button", { name }));
     expect(await view.findByText("No teams are running.")).toBeTruthy();
     const queries = () => execute.mock.calls.filter(([input]) => /memory|workgraph/i.test(input.command));
     expect(queries()).toHaveLength(0);
@@ -243,8 +516,8 @@ describe("empty shared-console panels", () => {
       }) as never);
       const view = render(<ConsoleApp baseUrl="" transport={harness} />);
       await waitFor(() => expect(harness.loadExperience).toHaveBeenCalled());
-      expect(view.queryByRole("button", { name: "Memory", exact: true })).toBeNull();
-      expect(view.queryByRole("button", { name: "WorkGraph", exact: true })).toBeNull();
+      expect(view.queryByRole("button", { name: "Memory" })).toBeNull();
+      expect(view.queryByRole("button", { name: "WorkGraph" })).toBeNull();
       expect(view.queryByText("No teams are running.")).toBeNull();
       view.unmount();
     },
@@ -346,7 +619,7 @@ describe("manual memory detail refresh", () => {
     };
     const view = render(<ConsoleApp baseUrl="" transport={harness} />);
     try {
-      fireEvent.click(await view.findByRole("button", { name: "Memory", exact: true }));
+      fireEvent.click(await view.findByRole("button", { name: "Memory" }));
       fireEvent.click(await view.findByTestId("memory-tab:records"));
       fireEvent.click(await view.findByTestId("memory-record:refresh-record"));
       await waitFor(() => expect(view.getByTestId("memory-detail")).toHaveTextContent(/given to agents 0.*recalled 0/));
@@ -379,9 +652,18 @@ describe("manual memory detail refresh", () => {
 
       count = 3;
       delayDetail = true;
-      fireEvent.click(view.getByTestId("memory-refresh"));
+      const beforeDetail = detailParams.length;
+      const refresh = view.getByTestId("memory-refresh");
+      refresh.focus();
+      fireEvent.click(refresh);
       await waitFor(() => expect(releaseDetail).toBeDefined());
+      await act(async () => { fireEvent.click(refresh); });
+      expect(detailParams).toHaveLength(beforeDetail + 1);
+      expect(refresh).toHaveAttribute("aria-busy", "true");
+      expect(refresh).toHaveFocus();
+      expect(view.getByTestId("memory-detail")).toHaveTextContent(/given to agents 2.*recalled 2/);
       fireEvent.click(view.getByTestId("memory-tab:holdings"));
+      expect(refresh).not.toHaveAttribute("aria-busy");
       await act(async () => releaseDetail?.());
       expect(view.getByTestId("memory-tab:holdings")).toHaveClass("is-active");
       fireEvent.click(view.getByTestId("memory-tab:records"));

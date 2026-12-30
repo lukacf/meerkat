@@ -52,7 +52,16 @@ PYTHON_SDK_GATEWAY = CARGO_INCREMENTAL=0 python3 -I sdk/python/scripts/built_gat
 test-python: ## Run Python SDK tests
 	@echo "$(YELLOW)Running Python SDK tests…$(NC)"
 	@gateway_bin="$$($(PYTHON_SDK_GATEWAY))" && \
-		META_GATEWAY_BIN="$$gateway_bin" PYTHONPATH=sdk/python python3 -m pytest sdk/python/tests/ -q --require-gateway-cases
+		META_GATEWAY_BIN="$$gateway_bin" PYTHONPATH=sdk/python python3 -m pytest sdk/python/tests/ -q --require-gateway-cases && \
+		if [ "$$META_TEST_SHARED_FILES" = 1 ]; then \
+			META_GATEWAY_BIN="$$gateway_bin" PYTHONPATH=..:../connect/sdk/python/src:sdk/python \
+			python3 -m pytest -q \
+				../connect/sdk/python/tests/test_channel_attachments.py \
+				../connect/sdk/python/tests/test_file_ingress.py \
+				../connect/sdk/python/tests/test_file_egress.py \
+				../connect/sdk/python/tests/test_file_handoff.py \
+				../connect/sdk/python/tests/test_files_joint_gateway.py; \
+		fi
 	@echo "$(GREEN)Python SDK tests passed.$(NC)"
 
 # The three held-question rows of each SDK need a question set that is
@@ -136,7 +145,7 @@ memory-evals: ## Validate memory calibration profiles/fixtures + gate mock-lane 
 # it names. Pre-building costs nothing on a warm tree and makes the 600s
 # measure the eval. A build failure still fails this target, with a compiler
 # error instead of a misattributed timeout.
-	$(CARGO) build --quiet --bins
+	$(CARGO) build --quiet -p meerkat-meta --bin distiller-eval --bin steward-eval --bin hygienist-eval
 	@scripts/memory-evals --check
 	@scripts/memory-evals --stage distiller --mode mock
 	@scripts/memory-evals --stage steward --mode mock
@@ -274,9 +283,11 @@ release-candidate: ## Build one tier's immutable candidate on main (SOURCE_SHA, 
 release-promote: export RELEASE_TAG := $(RELEASE_TAG)
 release-promote: export RELEASE_TIER := $(TIER)
 release-promote: export ARTIFACT_SELECTION_FILE = $(ARTIFACT_SELECTION)
+release-promote: export TRAILING_CANDIDATE_RUN := $(TRAILING_CANDIDATE_RUN)
+release-promote: export TRAILING_CANDIDATE_ATTEMPT := $(TRAILING_CANDIDATE_ATTEMPT)
 release-promote: export PUBLISH_RELEASE_PACKAGES ?= true
 release-promote: export REGISTRY_DRY_RUN ?= false
-release-promote: ## Promote accepted original bytes (RELEASE_TAG, ARTIFACT_SELECTION required; no TIER)
+release-promote: ## Promote accepted original bytes (RELEASE_TAG, ARTIFACT_SELECTION required; no TIER; TRAILING_CANDIDATE_RUN=<run id> [TRAILING_CANDIDATE_ATTEMPT=<n>, default 1] also adds the trailing tier once that attempt is green)
 	@python3 scripts/release-candidate.py dispatch --mode promote
 
 release-registry-retry: export RELEASE_TAG := $(RELEASE_TAG)

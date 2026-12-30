@@ -8,6 +8,9 @@ A mob is Meerkat's durable multi-agent unit. It turns several agent sessions
 into a coordinated team with stable member identities, role profiles, peer
 wiring, shared lifecycle events, and optional flows.
 
+**Examples** · Compare the wiring of a [coding team](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/017-mob-coding-swarm-rs), a [research team](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/018-mob-research-team-rs) and
+a [pipeline](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/019-mob-pipeline-rs) in Rust. See [release triage](https://github.com/lukacf/meerkat/tree/v0.9.31/examples/028-mobpack-release-triage-sh) for offline packaging.
+
 ## Why Mobs Exist
 
 Single sessions are excellent for linear work. Mobs are for work that benefits
@@ -85,7 +88,12 @@ obligations, grants, merged observation, and teardown. A bound member host owns
 the realm-local session execution, transcript, credentials, compaction, and
 memory of members placed there. Realms are not distributed.
 
-Placement is transparent to member identity and ordinary work APIs. Operators
+A placed member keeps its identity, and work is sent to it as to a local
+member. It is not a local member in every other respect yet:
+[Multi-Host Placement](/guides/mobs#multi-host-placement) says what a placed
+member lacks in this release, among it a status read of its session (the
+status answers no preview and a token count of 0), the mob tools other than
+the operator tools, and the controlling realm's hooks and schedules. Operators
 use `mob/hosts`, `mob/route_installs`, and `mob/member_history` to distinguish
 host reachability, route convergence, and remote session history when they need
 the underlying evidence.

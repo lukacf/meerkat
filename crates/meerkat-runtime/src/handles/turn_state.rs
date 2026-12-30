@@ -183,7 +183,22 @@ fn map_generated_turn_effect(
                 run_id: parse_effect_run_id(&run_id, context)?,
             }
         }
-        mm_dsl::MeerkatMachineEffect::TurnCheckCompaction => TurnExecutionEffect::CheckCompaction,
+        mm_dsl::MeerkatMachineEffect::TurnBoundaryCompletionPlanned { run_id, run_hooks } => {
+            TurnExecutionEffect::BoundaryCompletionPlanned {
+                run_id: parse_effect_run_id(&run_id, context)?,
+                run_hooks,
+            }
+        }
+        mm_dsl::MeerkatMachineEffect::TurnExtractionEntered { run_id } => {
+            TurnExecutionEffect::ExtractionEntered {
+                run_id: parse_effect_run_id(&run_id, context)?,
+            }
+        }
+        mm_dsl::MeerkatMachineEffect::TurnCheckCompaction { run_id } => {
+            TurnExecutionEffect::CheckCompaction {
+                run_id: parse_effect_run_id(&run_id, context)?,
+            }
+        }
         mm_dsl::MeerkatMachineEffect::LlmFailureRecoveryClassified { recovery } => {
             TurnExecutionEffect::LlmFailureRecoveryClassified {
                 recovery: match recovery {
@@ -374,6 +389,16 @@ impl RuntimeTurnStateHandle {
             TurnExecutionInput::CancelNow { run_id } => mm_dsl::MeerkatMachineInput::CancelNow {
                 run_id: mm_dsl::RunId::from_domain(&run_id),
             },
+            TurnExecutionInput::ObserveBoundaryCancellation { run_id } => {
+                mm_dsl::MeerkatMachineInput::ObserveBoundaryCancellation {
+                    run_id: mm_dsl::RunId::from_domain(&run_id),
+                }
+            }
+            TurnExecutionInput::PlanBoundaryCompletion { run_id } => {
+                mm_dsl::MeerkatMachineInput::PlanBoundaryCompletion {
+                    run_id: mm_dsl::RunId::from_domain(&run_id),
+                }
+            }
             TurnExecutionInput::CancelAfterBoundary { run_id } => {
                 mm_dsl::MeerkatMachineInput::RequestCancelAfterBoundary {
                     run_id: mm_dsl::RunId::from_domain(&run_id),
@@ -1571,6 +1596,83 @@ mod tests {
     }
 
     #[test]
+    fn only_a_transition_into_calling_grants_a_check_for_its_run() {
+        let handle = RuntimeTurnStateHandle::ephemeral();
+        let run = RunId::new();
+        handle
+            .start_conversation_run(
+                run.clone(),
+                TurnPrimitiveKind::ConversationTurn,
+                meerkat_core::turn_execution_authority::ContentShape::Conversation,
+                false,
+                false,
+                1,
+            )
+            .unwrap();
+        let issue = |input| {
+            let effects = handle.apply_turn_input(input).unwrap();
+            let grants: Vec<_> = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    TurnExecutionEffect::CheckCompaction { run_id } => Some(run_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(grants, [&run]);
+            assert_eq!(handle.snapshot().turn_phase, TurnPhase::CallingLlm);
+        };
+
+        issue(TurnExecutionInput::PrimitiveApplied {
+            run_id: run.clone(),
+        });
+        handle
+            .recoverable_failure(run.clone(), retry_schedule(2))
+            .unwrap();
+        issue(TurnExecutionInput::RetryRequested {
+            run_id: run.clone(),
+            retry_attempt: 2,
+        });
+        let (refs, barrier) = oracle_ops();
+        handle
+            .llm_returned_tool_calls(run.clone(), refs.len() as u64)
+            .unwrap();
+        handle
+            .register_pending_ops(run.clone(), refs, barrier)
+            .unwrap();
+        issue(TurnExecutionInput::ToolCallsResolved {
+            run_id: run.clone(),
+        });
+        handle.llm_returned_terminal(run.clone()).unwrap();
+        issue(TurnExecutionInput::BoundaryContinue {
+            run_id: run.clone(),
+        });
+        handle.llm_returned_terminal(run.clone()).unwrap();
+        handle.enter_extraction(run.clone(), 2).unwrap();
+        issue(TurnExecutionInput::ExtractionStart {
+            run_id: run.clone(),
+        });
+        handle.llm_returned_terminal(run.clone()).unwrap();
+        handle.enter_extraction(run.clone(), 2).unwrap();
+        issue(TurnExecutionInput::ExtractionValidationFailed {
+            run_id: run.clone(),
+            error: "missing field".into(),
+        });
+        handle.llm_returned_terminal(run.clone()).unwrap();
+        handle.request_cancel_after_boundary(run.clone()).unwrap();
+        let effects = handle
+            .apply_turn_input(TurnExecutionInput::BoundaryContinue {
+                run_id: run.clone(),
+            })
+            .unwrap();
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, TurnExecutionEffect::CheckCompaction { .. }))
+        );
+        assert!(effects.contains(&TurnExecutionEffect::RunCancelled { run_id: run }));
+    }
+
+    #[test]
     fn primitive_applied_rejects_mismatched_run_id() {
         let handle = RuntimeTurnStateHandle::ephemeral();
         let run_id = RunId(Uuid::from_u128(21));
@@ -1716,6 +1818,122 @@ mod tests {
         );
         assert!(!snapshot.cancel_after_boundary);
         assert_eq!(snapshot.active_run_id, None);
+    }
+
+    #[test]
+    fn queued_boundary_cancellation_is_total_but_does_not_mask_handle_failure() {
+        let handle = RuntimeTurnStateHandle::ephemeral();
+        let run = RunId::new();
+        let stale = RunId::new();
+        let observe = |id: &RunId| {
+            handle.apply_turn_input(TurnExecutionInput::ObserveBoundaryCancellation {
+                run_id: id.clone(),
+            })
+        };
+        observe(&run).unwrap();
+        assert!(!handle.snapshot().cancel_after_boundary);
+        assert!(handle.request_cancel_after_boundary(run.clone()).is_err());
+        handle
+            .start_conversation_run(
+                run.clone(),
+                TurnPrimitiveKind::ConversationTurn,
+                ContentShape::Conversation,
+                false,
+                false,
+                0,
+            )
+            .unwrap();
+        observe(&stale).unwrap();
+        assert!(!handle.snapshot().cancel_after_boundary);
+        assert!(handle.request_cancel_after_boundary(stale).is_err());
+        handle
+            .apply_turn_input(TurnExecutionInput::CancelNow {
+                run_id: run.clone(),
+            })
+            .unwrap();
+        observe(&run).unwrap();
+        assert_eq!(handle.turn_phase(), TurnPhase::Cancelling);
+        assert!(!handle.snapshot().cancel_after_boundary);
+        handle.dsl.teardown_gate.close();
+        assert!(
+            observe(&run).is_err(),
+            "a closed owner is not a stale command"
+        );
+    }
+
+    #[test]
+    fn boundary_cancellation_overtakes_the_plan_for_completion_or_extraction() {
+        for extract in [false, true] {
+            let handle = RuntimeTurnStateHandle::ephemeral();
+            let run = RunId::new();
+            let plan = || {
+                handle.apply_turn_input(TurnExecutionInput::PlanBoundaryCompletion {
+                    run_id: run.clone(),
+                })
+            };
+            handle
+                .start_conversation_run(
+                    run.clone(),
+                    TurnPrimitiveKind::ConversationTurn,
+                    ContentShape::Conversation,
+                    false,
+                    false,
+                    0,
+                )
+                .unwrap();
+            handle.primitive_applied(run.clone()).unwrap();
+            assert!(plan().is_err(), "no completion outside the boundary");
+            handle.llm_returned_terminal(run.clone()).unwrap();
+            assert!(
+                handle
+                    .apply_turn_input(TurnExecutionInput::PlanBoundaryCompletion {
+                        run_id: RunId::new(),
+                    })
+                    .is_err()
+            );
+            assert_eq!(
+                plan().unwrap(),
+                [TurnExecutionEffect::BoundaryCompletionPlanned {
+                    run_id: run.clone(),
+                    run_hooks: true,
+                }]
+            );
+            let command = TurnExecutionInput::ObserveBoundaryCancellation {
+                run_id: run.clone(),
+            };
+            for _ in 0..2 {
+                handle.apply_turn_input(command.clone()).unwrap();
+                assert_eq!(
+                    plan().unwrap(),
+                    [TurnExecutionEffect::BoundaryCompletionPlanned {
+                        run_id: run.clone(),
+                        run_hooks: false,
+                    }]
+                );
+            }
+            let end = if extract {
+                TurnExecutionInput::EnterExtraction {
+                    run_id: run.clone(),
+                    max_retries: 1,
+                }
+            } else {
+                TurnExecutionInput::BoundaryComplete {
+                    run_id: run.clone(),
+                }
+            };
+            let effects = handle.apply_turn_input(end).unwrap();
+            assert!(matches!(
+                effects.as_slice(),
+                [TurnExecutionEffect::BoundaryApplied { run_id: applied, .. },
+                 TurnExecutionEffect::RunCancelled { run_id: cancelled }]
+                    if applied == &run && cancelled == &run
+            ));
+            handle.apply_turn_input(command).unwrap();
+            let snapshot = handle.snapshot();
+            assert_eq!(snapshot.turn_phase, TurnPhase::Cancelled);
+            assert!(!snapshot.cancel_after_boundary);
+            assert!(plan().is_err());
+        }
     }
 
     #[test]

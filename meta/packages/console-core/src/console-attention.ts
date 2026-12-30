@@ -111,8 +111,8 @@ export interface ConsoleAttentionPollingEnvironment {
 }
 
 export interface ConsoleAttentionPolling {
-  /** Read again now (after a dismissal). */
-  refresh(): void;
+  /** Read again now, after a dismissal or an explicit inbox refresh. */
+  refresh(): void | Promise<void>;
   stop(): void;
 }
 
@@ -160,7 +160,7 @@ export function startConsoleAttentionPolling(
   stopVisible = environment.onVisible(() => void load());
   void load();
   return {
-    refresh: () => void load(true),
+    refresh: () => load(true),
     stop,
   };
 }

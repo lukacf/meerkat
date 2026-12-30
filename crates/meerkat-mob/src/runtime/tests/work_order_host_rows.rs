@@ -144,6 +144,93 @@ async fn work_order_member_this_host_cannot_bind_has_no_seat_and_is_not_declared
     assert_eq!(facts.member_seat(&key).await.seat(), Some(seat));
 }
 
+/// A member placed on a member host stands in its seat exactly where
+/// MobMachine admitted its placed spawn with member work orders
+/// (`placed_members_with_work_orders`): it then acts through the member
+/// upcall lane, where the mob binds its WorkGraph service to the member the
+/// machine admitted. Without that admission it has no standing, as before.
+/// The admission alone seats nobody: the rest of the read (a live runtime
+/// at the recorded generation, no retirement under way) is asked of it as
+/// of every member. The standing is a pure read of the machine's state; the
+/// row takes the state of a real mob with one seated member and changes the
+/// facts each case is about.
+#[tokio::test]
+async fn work_order_member_placed_with_work_orders_stands_in_its_seat() {
+    use crate::machines::mob_machine as dsl;
+    use crate::work_order_host::{MemberStanding, member_standing};
+
+    let (handle, _service) = create_test_mob(sample_definition()).await;
+    let member = AgentIdentity::from("reviewer");
+    spawn_worker(&handle, &member).await;
+    let seat = roster_seat(&handle, &member).await;
+    let incarnation = handle.incarnation();
+    let state = handle.machine_state_watch_rx.borrow().clone();
+    let dsl_member = dsl::AgentIdentity::from_domain(&member);
+    assert!(
+        state.placed_members_with_work_orders.is_empty(),
+        "a mob that placed no member with the work order tools holds none"
+    );
+
+    // Placed on a member host and admitted with member work orders. Its
+    // session is on that host: the standing asks for no binding here.
+    let mut placed = state.clone();
+    placed
+        .member_placement
+        .insert(dsl_member.clone(), dsl::HostId("another-host".to_string()));
+    placed.member_session_bindings.remove(&dsl_member);
+    placed
+        .placed_members_with_work_orders
+        .insert(dsl_member.clone());
+    assert_eq!(
+        member_standing(&placed, incarnation, &member),
+        MemberStanding::Placed { seat }
+    );
+    assert_eq!(
+        MemberStanding::Placed { seat }.apply(),
+        WorkOfferApplyFact::NotDeclared,
+        "work is offered to it as to any member the mob places"
+    );
+
+    // The same placed member without the admission has no standing,
+    // whether or not a session binding of its identity is on record.
+    let mut without = placed.clone();
+    without.placed_members_with_work_orders.remove(&dsl_member);
+    assert_eq!(
+        member_standing(&without, incarnation, &member),
+        MemberStanding::NoStanding
+    );
+    let mut without_but_bound = state.clone();
+    without_but_bound
+        .member_placement
+        .insert(dsl_member.clone(), dsl::HostId("another-host".to_string()));
+    assert_eq!(
+        member_standing(&without_but_bound, incarnation, &member),
+        MemberStanding::NoStanding
+    );
+
+    // The admission alone seats nobody: a member whose retirement is under
+    // way has no standing, and neither has one whose runtime is not live.
+    let runtime_id = placed
+        .identity_to_runtime
+        .get(&dsl_member)
+        .cloned()
+        .expect("the member's runtime binding");
+    let mut retiring = placed.clone();
+    retiring
+        .member_state_markers
+        .insert(runtime_id.clone(), dsl::MobMemberState::Retiring);
+    assert_eq!(
+        member_standing(&retiring, incarnation, &member),
+        MemberStanding::NoStanding
+    );
+    let mut not_live = placed.clone();
+    not_live.live_runtime_ids.remove(&runtime_id);
+    assert_eq!(
+        member_standing(&not_live, incarnation, &member),
+        MemberStanding::NoStanding
+    );
+}
+
 /// A key the mob does not know is "not applied": "not declared" is an
 /// answer a host gives knowing its table, and the mob does not know these.
 #[tokio::test]
@@ -358,6 +445,20 @@ impl OrdersMob {
 
     /// The mob, with `configure` applied to its builder: a host option.
     async fn new_with(label: &str, configure: impl FnOnce(MobBuilder) -> MobBuilder) -> Self {
+        Self::new_over(
+            label,
+            Arc::new(meerkat::MemoryWorkGraphStore::new()),
+            configure,
+        )
+        .await
+    }
+
+    /// The same mob over `store` as the host's WorkGraph store.
+    async fn new_over(
+        label: &str,
+        store: Arc<dyn meerkat::WorkGraphStore>,
+        configure: impl FnOnce(MobBuilder) -> MobBuilder,
+    ) -> Self {
         let keys = tempfile::tempdir().expect("a comms identity root");
         let service = Arc::new(MockSessionService::new());
         let _adapter = service.enable_runtime_adapter();
@@ -366,7 +467,7 @@ impl OrdersMob {
         let runtime_metadata = storage.runtime_metadata.clone();
         // The host hands the mob a service scoped to the host's own realm.
         let workgraph = meerkat::WorkGraphService::with_scope(
-            Arc::new(meerkat::MemoryWorkGraphStore::new()),
+            store,
             "orders-host-realm",
             meerkat::WorkNamespace::new("orders").expect("namespace"),
         );
@@ -1992,6 +2093,159 @@ async fn work_order_host_supplied_answers_are_the_ones_a_members_order_step_sees
     );
 }
 
+/// Host-supplied answers that hand every question to the mob's own and
+/// record the thread each hold is asked on.
+struct HoldThreadHostFacts {
+    own: crate::MobWorkOrderHostFacts,
+    held_on: Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>>,
+}
+
+#[async_trait]
+impl WorkOrderHostFacts for HoldThreadHostFacts {
+    async fn member_seat(&self, key: &WorkOwnerKey) -> WorkMemberSeatFact {
+        self.own.member_seat(key).await
+    }
+
+    async fn offer_apply(&self, key: &WorkOwnerKey) -> WorkOfferApplyFact {
+        self.own.offer_apply(key).await
+    }
+
+    async fn exchange_generation(
+        &self,
+        exchange: &meerkat::WorkExchangeId,
+        usage: meerkat::WorkExchangeUse<'_>,
+    ) -> meerkat::WorkExchangeAnswer {
+        self.own.exchange_generation(exchange, usage).await
+    }
+
+    async fn seat_end(&self, key: &WorkOwnerKey, seat: WorkMemberSeat) -> WorkSeatEndFact {
+        self.own.seat_end(key, seat).await
+    }
+
+    fn commit_while_current(
+        &self,
+        answers: &[meerkat::WorkOrderHostAnswer],
+        commit: &mut dyn FnMut(),
+    ) -> meerkat::WorkOrderHoldAnswer {
+        self.held_on
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(std::thread::current().id());
+        self.own.commit_while_current(answers, commit)
+    }
+}
+
+/// Two members of a mob over `store` exchange a work order through the
+/// services their builds received, each call made from the thread this is
+/// awaited on: the offer and the accept commit, each inside one hold of the
+/// mob's own answers. Answers the thread each of the two holds was asked on.
+async fn threads_of_the_holds_of_an_offer_and_its_accept(
+    label: &str,
+    store: Arc<dyn meerkat::WorkGraphStore>,
+) -> Vec<std::thread::ThreadId> {
+    let held_on: Arc<std::sync::Mutex<Vec<std::thread::ThreadId>>> = Arc::default();
+    let mob = {
+        let held_on = Arc::clone(&held_on);
+        OrdersMob::new_over(label, store, move |builder| {
+            builder.with_work_order_host_facts(move |own| {
+                Arc::new(HoldThreadHostFacts {
+                    own,
+                    held_on: Arc::clone(&held_on),
+                })
+            })
+        })
+        .await
+    };
+    let liaison = AgentIdentity::from("liaison");
+    let reviewer = AgentIdentity::from("reviewer");
+    for member in [&liaison, &reviewer] {
+        mob.handle
+            .spawn_spec(turn_driven_worker(member))
+            .await
+            .expect("spawn the worker");
+    }
+    let liaison_service = member_service(&mob.handle, &liaison);
+    let reviewer_service = member_service(&mob.handle, &reviewer);
+    let reviewer_key = member_key(&mob.handle, &reviewer);
+
+    let offered = committed(
+        "the liaison's offer to the reviewer",
+        liaison_service
+            .offer_order(
+                assign_to(&reviewer_key, "review the report"),
+                input_key("offer-1"),
+            )
+            .await,
+    );
+    let accepted = committed(
+        "the reviewer's accept",
+        reviewer_service
+            .order_input(
+                meerkat::WorkOrderInputRequest::new(
+                    offered.order_id.clone(),
+                    offered.order_version,
+                    meerkat::WorkOrderInput::accept(),
+                ),
+                input_key("accept-1"),
+            )
+            .await,
+    );
+    assert_eq!(accepted.order_id, offered.order_id);
+
+    let holds = held_on
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        holds.len(),
+        2,
+        "{label}: the offer and the accept were each committed inside one hold: {holds:?}"
+    );
+    holds
+}
+
+/// Two members exchange a work order over a SQLite file. That store hands a
+/// step that stands on the mob's answers to a blocking thread with the
+/// hold, so the mob's hold is asked there and not on the thread of the
+/// member's call: the roster's guard and the borrow of the published
+/// machine state are taken on that thread, and the offer and the accept
+/// commit as they do over a store in memory.
+///
+/// The store in memory is the row's control: it asks the hold on the thread
+/// that calls it, which here is the thread of the test's body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_order_two_members_offer_and_accept_over_a_sqlite_file() {
+    // The body of a test runs on the thread that drives the runtime and
+    // stays on it: every call of the two exchanges is made from this thread.
+    let callers = std::thread::current().id();
+
+    let in_memory = threads_of_the_holds_of_an_offer_and_its_accept(
+        "orders-in-memory",
+        Arc::new(meerkat::MemoryWorkGraphStore::new()),
+    )
+    .await;
+    assert!(
+        in_memory.iter().all(|held_on| *held_on == callers),
+        "over a store in memory the mob's hold is asked on the caller's thread: \
+         {in_memory:?} (the caller's: {callers:?})"
+    );
+
+    let state = tempfile::tempdir().expect("the host's state directory");
+    let on_a_file = threads_of_the_holds_of_an_offer_and_its_accept(
+        "orders-on-a-file",
+        Arc::new(
+            meerkat::SqliteWorkGraphStore::open(state.path().join("workgraph.sqlite"))
+                .expect("open the host's WorkGraph store"),
+        ),
+    )
+    .await;
+    assert!(
+        on_a_file.iter().all(|held_on| *held_on != callers),
+        "over a SQLite file the mob's hold is asked on the thread the store runs the write \
+         on, not on the caller's: {on_a_file:?} (the caller's: {callers:?})"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The work order tools on a member's surface: the host's own choice
 // (`MobBuilder::with_member_work_order_tools`), off unless it asked, and not
@@ -2156,7 +2410,7 @@ async fn work_order_members_offer_and_accept_through_their_own_order_tools() {
         .await
     };
     let liaison = AgentIdentity::from("liaison");
-    let reviewer = AgentIdentity::from("reviewer");
+    let reviewer = AgentIdentity::from("mk--ops_ctester");
     for member in [&liaison, &reviewer] {
         mob.handle
             .spawn_spec(turn_driven_worker(member))
@@ -2191,19 +2445,54 @@ async fn work_order_members_offer_and_accept_through_their_own_order_tools() {
         );
     }
 
-    // The liaison offers through its own tool. No argument names the offerer:
-    // it is the member the surface's service is bound to.
-    let offered = member_tool_answer(
-        &liaison_tools,
-        "workgraph_order_offer",
+    // Both members use the worker profile. No member has that identity.
+    let offer_key = "liaison-offer-1";
+    let offer = |acceptor: &WorkOwnerKey| {
         serde_json::json!({
             "kind": "assign",
-            "acceptor": { "kind": "local", "key": reviewer_key },
+            "acceptor": { "kind": "local", "key": acceptor },
             "subject": { "proposed": { "title": "review the report" } },
-            "input_key": "liaison-offer-1",
-        }),
-    )
-    .await;
+            "input_key": offer_key,
+        })
+    };
+    let profile_key = member_key(&mob.handle, &AgentIdentity::from("worker"));
+    let error = member_tool_call(&liaison_tools, "workgraph_order_offer", offer(&profile_key))
+        .await
+        .expect_err("a profile alone cannot receive an offer");
+    let ToolError::ExecutionFailedWithData { data, message } = error else {
+        panic!("expected a typed refusal, got {error:?}");
+    };
+    assert_eq!(
+        data,
+        serde_json::json!({"refusal": {"code": "authority_not_live"}})
+    );
+    assert!(!message.contains(reviewer.as_str()));
+    assert!(message.contains("list_members agent_identity"));
+    let after_refusal = asked_now(&asked);
+    assert!(!after_refusal.contains(&"commit_while_current"));
+    let caller = liaison_tools
+        .service()
+        .bound_actor()
+        .expect("the liaison's actor");
+    assert!(
+        mob.workgraph
+            .store()
+            .get_order_input(
+                mob.workgraph.default_realm_id(),
+                mob.workgraph.default_namespace(),
+                caller.party(),
+                &input_key(offer_key),
+            )
+            .await
+            .expect("read the liaison's input")
+            .is_none(),
+        "the refused offer must leave the input key unused"
+    );
+
+    // Retrying with only the recipient corrected commits under the same key.
+    let mut by_member = offer(&reviewer_key);
+    by_member["acceptor"] = serde_json::json!({"kind":"member_id","member_id":reviewer.as_str()});
+    let offered = member_tool_answer(&liaison_tools, "workgraph_order_offer", by_member).await;
     assert_eq!(offered["outcome"], "committed", "{offered}");
     let order_id = offered["receipt"]["order_id"]
         .as_str()
@@ -2212,7 +2501,7 @@ async fn work_order_members_offer_and_accept_through_their_own_order_tools() {
     let version = offered["receipt"]["order_version"]
         .as_u64()
         .expect("order version");
-    let after_offer = asked_now(&asked);
+    let after_offer = &asked_now(&asked)[after_refusal.len()..];
     assert!(
         after_offer.contains(&"member_seat") && after_offer.contains(&"offer_apply"),
         "the tool call was admitted on the host's answers: {after_offer:?}"

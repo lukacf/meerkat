@@ -170,8 +170,8 @@ themselves in their state directory, and by `rkat-rpc`, `rkat-rest`,
 `rkat-mcp` and the CLI's mob host, for the WorkGraph store of the realm they
 serve. A host that is running obeys what it read at its start: a change to
 the key, by patch or by editing the document, takes effect at that host's
-next start. The command line is the same: one `rkat run` or `rkat resume`
-process reads the key once, and every WorkGraph service that process builds
+next start. The command line is the same: one `rkat run` process, with or
+without `--resume`, reads the key once, and every WorkGraph service it builds
 takes that one read. Turning the key off and on again is not a pause: a host
 that runs with the key off writes past the ledger, and one such write closes
 the store's attention turns until an operator declares a restore and
@@ -260,6 +260,19 @@ which is the form Meerkat writes when it saves a config, a `config patch` that
 sets a string included. Releases before 0.9.10 read only that table form: on
 them, a per-tool timeout string written by hand fails the config load.
 
+A tool call's deadline is the narrowest of `default_timeout`, the tool's
+entry in `[tools.tool_timeouts]`, and a shorter deadline of the tool itself
+or of the caller the session runs for. It counts from one start for all the
+tool calls of one answer of the model: the moment the agent loop dispatches
+them. `max_concurrent` is how many of them run at once; a call beyond that
+waits for a dispatch slot, and the wait counts against its deadline. A call
+whose deadline passes while it waits is answered with the tool `timeout` and
+is not started. So is a call that gets its slot with less than one second of
+its deadline left, or less than a tenth of a deadline shorter than ten
+seconds: what it would start would be cut a moment later. For an agent that
+calls more slow tools in one answer than `max_concurrent` allows, raise
+`max_concurrent`, or give the tool a deadline that covers the wait.
+
 `tools.mcp_servers` is also accepted in runtime config, although the CLI's
 user/project MCP convention files are managed separately as described below.
 
@@ -281,9 +294,16 @@ stream_inactivity_timeout = "2m"
 `rkat` confines the shell, command hooks and MCP stdio servers its agents
 launch as the composed `[confinement]` section states (see
 [OS process confinement](/concepts/configuration#os-process-confinement) for
-the section, its modes and how documents compose). The workspace preset's root
-is the project root: `--context-root`, else the nearest ancestor of the
-working directory containing `.rkat`, else the working directory.
+the section, its modes and how documents compose). The workspace preset uses `--context-root` or,
+if you omit it, the current working directory. It does not walk up to
+`.rkat`. Below, “project” means this workspace.
+
+For example, run `rkat` from `/work/app/src` without `--context-root`.
+Even if `/work/app/.rkat` supplies the realm state, the workspace is
+`/work/app/src`. To confine processes to the whole app instead, pass
+`--context-root /work/app`. This also changes the context used to derive
+the default realm. `--state-root` selects storage, not the confinement
+boundary. See [Default realm behavior](#default-realm-behavior).
 
 ```toml
 # ~/.rkat/config.toml: confine every launch kind of every realm.
@@ -394,9 +414,8 @@ With every launch kind confined, `rkat` refuses a command whose confined
 processes could change its realm state, user config document or credential
 store (see [the host's own
 inputs](/concepts/configuration#the-host%E2%80%99s-own-inputs)). On macOS the
-workspace preset protects `<project>/.rkat`, where the default realm state
-lives. On Linux it cannot, so start with `--state-root <dir>` outside the
-project:
+workspace preset protects `<project>/.rkat`. On Linux, if the realm state
+would be inside the workspace, choose a `--state-root <dir>` outside it:
 
 ```bash
 rkat --state-root ~/.local/share/meerkat/realms --confinement workspace \
@@ -872,7 +891,7 @@ give `null`, while an empty list means the model or route accepts no level.
 #### A Copilot account that needs a new sign-in
 
 When a GitHub Copilot device sign-in has to be renewed, `rkat run` tells you
-to sign in again in one of two ways. `rkat run` builds its session's client
+to sign in again in one of three ways. `rkat run` builds its session's client
 in its own process, before any level is judged, so which one you see depends
 on when the sign-in is found to need renewing.
 
@@ -938,11 +957,21 @@ ends "Sign in again before making a new request.", and the document is:
 }
 ```
 
-A request of such a run that is sent fails on authentication instead, and
-the command exits 1. As a failed turn its document is `PROVIDER_ERROR`, with
-`details.error.reason.reason_type` `llm_auth_error` and
-`details.error.retryable` `false`; a turn that ends abandoned for it prints
-`INTERNAL_ERROR` with no details.
+**At a request that is sent**: a request of such a run that is sent fails on
+authentication instead, and the command exits 1. As a failed turn its
+document is `PROVIDER_ERROR`, with
+`details.error.retryable` `false` and a `details.error.reason` that names
+the binding to sign in to: `reason_type` `auth_reauth_required`,
+`binding_key` (`global/copilot_openai` here) and `message` (earlier
+releases answered `reason_type` `llm_auth_error`; a credential the provider
+refuses while Meerkat still holds it as usable keeps that reason). After
+the `Error:` line stderr shows one more line:
+
+```text
+Sign-in required for binding global/copilot_openai. Run `rkat auth login` for its provider, then run this command again.
+```
+
+A turn that ends abandoned for it prints `INTERNAL_ERROR` with no details.
 
 **Every other state names no cause.** A level refused while the list is only
 not loaded yet, or on a route that uses an operator token

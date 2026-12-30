@@ -2781,14 +2781,15 @@ async fn a_member_seated_on_a_stored_session_is_the_member_it_was_built_for() ->
     Ok(())
 }
 
-/// A stored session that is not archived is decided by its stored document
-/// where its served label map names nobody: after a restart, a private
-/// member's session that no member ended is handed out by the resume read
-/// with its member labels, and they name its owner, whether Core's member
-/// history cannot be read, holds no binding of the session, or names nobody
-/// in its newest row.
+/// A stored session that is not archived keeps the labels its member was
+/// built with: after a restart, a private member's session that no member
+/// ended is served with a label map that names its owner, and the resume
+/// read hands out its document with member labels that name the same owner.
+/// The session's own stores name that owner whether Core's member history
+/// cannot be read, holds no binding of the session, or names nobody in its
+/// newest row.
 #[tokio::test]
-async fn a_stored_session_that_is_not_archived_is_decided_by_its_stored_document() -> TestResult {
+async fn a_stored_session_that_is_not_archived_names_its_owner_after_a_restart() -> TestResult {
     const MOB: &str = "kept-apart-seat-on-served-session";
     let state = tempfile::tempdir()?;
     let runtime = persistent_gateway_runtime_in(state.path(), MOB, "", "").await?;
@@ -2826,8 +2827,8 @@ async fn a_stored_session_that_is_not_archived_is_decided_by_its_stored_document
     let served = meerkat_core::service::SessionService::read(service.as_ref(), &session).await?;
     assert_eq!(
         crate::access::private_owner(&served.state.labels),
-        None,
-        "Core serves the session with a label map that names nobody"
+        Some(owner.as_str()),
+        "Core serves the stored session with the labels its member was built with"
     );
     let document =
         match meerkat_mob::MobSessionService::load_session_for_resume(service.as_ref(), &session)
@@ -2868,6 +2869,100 @@ async fn a_stored_session_that_is_not_archived_is_decided_by_its_stored_document
         );
     }
     restarted.handle().shutdown().await?;
+    Ok(())
+}
+
+/// A session stored before a session's labels were kept in its document is
+/// decided by its stored document: Core serves it with a label map that
+/// names nobody, the resume read hands out its document, and the member
+/// labels the document carries name its owner. The document is committed
+/// straight into the runtime store: a member's session with its member
+/// labels and no labels of its own, as a release that kept a session's
+/// labels on its live handle only stored it.
+#[tokio::test]
+async fn a_session_stored_without_its_labels_is_decided_by_its_stored_document() -> TestResult {
+    const MOB: &str = "kept-apart-document-without-labels";
+    let (state, spec) = super::console_side_chat_tests::persistent_console_spec(MOB, "", "")?;
+
+    let mut session = meerkat_core::Session::new();
+    session
+        .set_session_metadata(meerkat_core::SessionMetadata {
+            schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+            model: "gpt-5.5".to_string(),
+            model_fallback: None,
+            max_tokens: 1024,
+            structured_output_retries: meerkat_core::config::default_structured_output_retries(),
+            provider: meerkat_core::Provider::OpenAI,
+            self_hosted_server_id: None,
+            provider_params: None,
+            tooling: meerkat_core::SessionTooling::default(),
+            keep_alive: false,
+            comms_name: None,
+            peer_meta: Some(meerkat_core::PeerMeta::default().with_label(PRIVATE_TO_LABEL, ALICE)),
+            realm_id: None,
+            instance_id: None,
+            backend: None,
+            config_generation: None,
+            auth_binding: None,
+            mob_member_binding: Some(meerkat_core::MobMemberBinding {
+                mob_id: MOB.to_string(),
+                role: "worker".to_string(),
+                member: "alpha-side".to_string(),
+            }),
+        })
+        .map_err(|error| format!("the document's session metadata: {error:?}"))?;
+    session.push(meerkat_core::Message::User(
+        meerkat_core::UserMessage::text("said before a session kept its labels"),
+    ));
+    let session_id = session.id().clone();
+    let layout = crate::storage_layout::MetaStorageLayout::with_injected_roots(
+        state.path().join("state"),
+        None,
+    );
+    let store = meerkat_runtime::store::SqliteRuntimeStore::new(layout.runtime_db())?;
+    meerkat_runtime::RuntimeStore::commit_session_snapshot(
+        &store,
+        &meerkat_runtime::LogicalRuntimeId::for_session(&session_id),
+        meerkat_runtime::store::SerializedSessionSnapshot {
+            session_snapshot: Arc::new(session.to_persisted_bytes()?),
+        },
+    )
+    .await?;
+    drop(store);
+
+    let runtime = Box::pin(MobRuntime::bootstrap(spec)).await?;
+    let service = runtime
+        .session_service()
+        .ok_or("the runtime's session service")?;
+    let served = meerkat_core::service::SessionService::read(service.as_ref(), &session_id).await?;
+    assert_eq!(
+        crate::access::private_owner(&served.state.labels),
+        None,
+        "Core serves the session with a label map that names nobody"
+    );
+    let document = match meerkat_mob::MobSessionService::load_session_for_resume(
+        service.as_ref(),
+        &session_id,
+    )
+    .await?
+    {
+        meerkat_mob::ResumeSessionLoad::Active(document) => document,
+        other => return Err(format!("the session is not archived: {other:?}").into()),
+    };
+    assert_eq!(
+        stored_document_member_labels(&document)
+            .as_ref()
+            .and_then(crate::access::private_owner),
+        Some(ALICE),
+        "the stored document's member labels name the owner"
+    );
+    let stored = session_stored_member_labels(&runtime, &session_id).await;
+    assert_eq!(
+        stored.as_ref().and_then(crate::access::private_owner),
+        Some(ALICE),
+        "the session's own stores name the owner"
+    );
+    runtime.handle().shutdown().await?;
     Ok(())
 }
 

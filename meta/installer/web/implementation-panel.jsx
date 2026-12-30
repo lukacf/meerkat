@@ -209,7 +209,7 @@ export function ImplementationWaitingActivity({ receipt, state }) {
   </div>;
 }
 
-export function ImplementationPanel({ state, plan, designBusy, pendingManual, Icon, onReceipt, onDownloaded, admittedReceipt, navigation, onNavigate, selectionScope, onRevise }) {
+export function ImplementationPanel({ state, plan, toolPlanExport, designBusy, pendingManual, Icon, onReceipt, onDownloaded, admittedReceipt, navigation, onNavigate, selectionScope, onRevise }) {
   const builds = useImplementationReceipt(state, admittedReceipt, selectionScope);
   const selectionToken = selectionScope?.token();
   const selectionBlocked = !guideSelectionAvailable(selectionScope, state, selectionToken);
@@ -551,6 +551,7 @@ export function ImplementationPanel({ state, plan, designBusy, pendingManual, Ic
       <strong>{serviceUnavailable ? "Service setup is unavailable on this host" : "Required services need verification"}</strong>
       <p>{serviceHold.detail}</p>
       <RequiredServiceChecks operations={serviceHold.required_operations || []} />
+      {serviceUnavailable && !selectionBlocked && !submitting && toolPlanExport}
     </div>}
     {decisionBlocked && !running && <p className="implementation-detail" role="status">Answer the guide's open setup decisions before building. Proposed defaults and remaining implementation work can be built once those decisions are clear.</p>}
     {canDownload && <p className="implementation-detail">The package passed the checks below. Installation, credentials, and any remaining integrations still need to be verified in your deployment.</p>}

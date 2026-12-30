@@ -355,6 +355,53 @@ describe("Mob console wrappers (phase 7)", () => {
     }
   });
 
+  it("reads a declared member-work-orders capability and leaves an undeclared one out", async () => {
+    // A host states the member only when its operator declared it. A host
+    // that states nothing is read exactly as before: no such member.
+    const undeclared = new Mob(cannedClient().client, "mob-1");
+    const hosts = await undeclared.hosts();
+    assert.equal(Object.hasOwn(hosts[0].capabilities, "member_work_orders"), false);
+    const bound = await undeclared.bindHost({});
+    assert.equal(Object.hasOwn(bound.capabilities, "member_work_orders"), false);
+
+    const client = new MeerkatClient();
+    client.request = async (method) => {
+      const result = structuredClone(CANNED[method]);
+      if (method === "mob/hosts") {
+        result.hosts[0].capabilities.member_work_orders = true;
+      } else if (method === "mob/bind_host") {
+        result.capabilities.member_work_orders = true;
+      } else {
+        throw new Error(`unexpected method ${method}`);
+      }
+      return result;
+    };
+    const declared = new Mob(client, "mob-1");
+    assert.equal((await declared.hosts())[0].capabilities.member_work_orders, true);
+    assert.equal((await declared.bindHost({})).capabilities.member_work_orders, true);
+  });
+
+  it("rejects null and non-boolean member-work-orders capabilities", async () => {
+    for (const method of ["mob/hosts", "mob/bind_host"]) {
+      for (const invalid of [null, "yes"]) {
+        const client = new MeerkatClient();
+        client.request = async (requestedMethod) => {
+          assert.equal(requestedMethod, method);
+          const result = structuredClone(CANNED[method]);
+          const capabilities =
+            method === "mob/hosts" ? result.hosts[0].capabilities : result.capabilities;
+          capabilities.member_work_orders = invalid;
+          return result;
+        };
+        const mob = new Mob(client, "mob-1");
+        const invoke =
+          method === "mob/hosts" ? () => mob.hosts() : () => mob.bindHost({});
+
+        await assert.rejects(invoke, /member_work_orders must be boolean/);
+      }
+    }
+  });
+
   it("rejects malformed present resolvable-provider capabilities", async () => {
     for (const method of ["mob/hosts", "mob/bind_host"]) {
       for (const invalid of [null, "anthropic", [""], [42]]) {
@@ -634,6 +681,65 @@ describe("Mob console wrappers (phase 7)", () => {
       assert.equal(consoleCalls.length, 0, `unexpected logging: ${consoleCalls}`);
     });
   });
+});
+
+describe("reconcile on a stopped or completed mob", () => {
+  // The server's refusal is the one a spawn on such a mob gets: -32602 and
+  // `invalid state transition: <state> -> Running`. The request goes out on
+  // the client's stdin and the answer comes back through its line reader.
+  for (const state of ["Stopped", "Completed"]) {
+    it(`mobReconcile rejects with the refusal of a ${state} mob`, async () => {
+      const client = new MeerkatClient();
+      const requests = [];
+      client.process = {
+        stdin: {
+          write(line) {
+            const request = JSON.parse(line);
+            requests.push(request);
+            queueMicrotask(() =>
+              client.handleLine(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: request.id,
+                  error: {
+                    code: -32602,
+                    message: `invalid state transition: ${state} -> Running`,
+                  },
+                }),
+              ),
+            );
+            return true;
+          },
+        },
+      };
+      const refused = await client
+        .mobReconcile(
+          "mob-1",
+          [{ profile: "worker", agent_identity: "worker-1" }],
+          { retire_stale: true },
+        )
+        .then(
+          () => assert.fail("mob/reconcile answered a report"),
+          (error) => error,
+        );
+      assert.deepEqual(
+        requests.map(({ method, params }) => ({ method, params })),
+        [
+          {
+            method: "mob/reconcile",
+            params: {
+              mob_id: "mob-1",
+              desired: [{ profile: "worker", agent_identity: "worker-1" }],
+              options: { retire_stale: true },
+            },
+          },
+        ],
+      );
+      assert.ok(refused instanceof MeerkatError);
+      assert.equal(refused.code, "-32602");
+      assert.ok(refused.message.includes(`${state} -> Running`), refused.message);
+    });
+  }
 });
 
 describe("member fork at a message boundary", () => {

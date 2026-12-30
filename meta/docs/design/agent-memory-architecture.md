@@ -304,8 +304,8 @@ MemoryRecord {
                                      //   fresh records are covered by the
                                      //   recent/unranked manifest slice (§8.3)
     created_at, updated_at,
-    usage: UsageStats,               // injected_count, last_injected,
-                                     //   judged_useful_count, last_useful (§9.2)
+    usage: RecordUsage,              // live UsageStats or a reason unavailable
+                                     // See the usage ledger (§9.2).
 }
 
 EvidenceRef {
@@ -447,7 +447,7 @@ pub trait AgentMemoryProvider: Send + Sync {
         //   ∪ recent/unranked slice (§8.3) | Full
     async fn supersede(&self, scope: &MemoryScope, prior: &MemoryId,
         record: NewRecord) -> Result<MemoryId, AgentMemoryError>;
-    async fn mark_usage(&self, ids: &[MemoryId], event: UsageEvent)
+    async fn mark_usage(&self, realm: &str, ids: &[MemoryId], event: UsageEvent)
         -> Result<(), AgentMemoryError>;
     async fn propose(&self, scope: &MemoryScope, record: NewRecord)
         -> Result<ProposalId, AgentMemoryError>;   // mob/operator scopes
@@ -980,6 +980,20 @@ but does not make envelope text unforgeable. Trust-authority render labels
 (§7.2) ship only together with (1).
 
 ### 9.2 The usage ledger
+
+A revision id is local to the realm that answered the read. Providers
+implementing `AgentMemoryProvider::mark_usage` receive that realm before the
+revision ids. The SQLite store updates a batch in one transaction on that
+realm file. The steward uses the same counter update for a useful judgment.
+A delayed mark increments the count and keeps the later timestamp.
+
+`RecordUsage::Counts` carries a revision's lifetime counters. An empty
+stored object starts at zero as in earlier files. Missing measurements
+and unreadable cells are explicit `RecordUsage::Unavailable` values.
+Use `record.usage.counts()` to read measured counters. A malformed cell
+or a counter at capacity stays unchanged. Other valid marks in the batch
+can still commit, so a failed advisory batch must not be replayed as a unit.
+The independent turn ledger remains available.
 
 Deterministic side: every injection writes `(record_id, session, turn, surface)`
 to an injection ledger; every explicit recall/tool read marks usage mechanically.

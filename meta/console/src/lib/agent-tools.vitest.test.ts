@@ -447,7 +447,7 @@ describe("a unit reads On only where a live agent has it and can use it", () => 
     expect(live.mark).toBe("off");
     expect(live.lines).toEqual([
       "The agent does not have it now.",
-      "Its next build includes it. Until then it keeps what it has now.",
+      "Its next build includes it.",
     ]);
     // The same for an agent that is not running and has no build on record.
     const unbuilt = shown({ override: "enable", resolved: { state: "on" }, active: { state: "not_known", source: "none" }, usable: { state: "not_known" } });
@@ -522,7 +522,7 @@ describe("a unit reads On only where a live agent has it and can use it", () => 
     expect(shown({ ...unexplained, active: { state: "not_known", source: "live" }, usable: { state: "not_known" } }).lines)
       .toEqual(["What the agent has now is not known.", "What its next build includes of it is not known."]);
     expect(shown({ ...unexplained, active: { state: "on", source: "live" }, usable: { state: "yes" } }).lines)
-      .toEqual(["The agent has it now and can use it.", "What its next build includes of it is not known. Until then it keeps what it has now."]);
+      .toEqual(["The agent has it now and can use it.", "What its next build includes of it is not known."]);
     const enabled = shown({ override: "enable", resolved: { state: "on" }, active: { state: "not_known", source: "live" }, usable: { state: "not_known" } });
     expect(enabled.lines).toEqual(["What the agent has now is not known.", "Its next build includes it."]);
     const next = shown({ resolved: {}, active: { state: "off", source: "live" }, usable: { state: "no" } });
@@ -650,7 +650,7 @@ describe("a unit reads On only where a live agent has it and can use it", () => 
     expect(leaving.mark).toBe("on");
     expect(leaving.lines).toEqual([
       "The agent has it now and can use it.",
-      "Its next build does not include it. Until then it keeps what it has now.",
+      "Its next build does not include it.",
       TOOL_CHOICE_IS_NO_REVOCATION,
     ]);
     // On now, locked at the next build: what the agent can do now is not said to be less.
@@ -684,8 +684,8 @@ describe("a saved disable is a setting, not a state of now", () => {
     expect(row.label).toBe("On");
     expect(row.lines).toEqual([
       "The agent has it now and can use it.",
-      "Its next build does not include it. Until then it keeps what it has now.",
-      "A saved choice is a setting for the agent's next build: it takes no grant back and stops nothing the agent is doing now.",
+      "Its next build does not include it.",
+      "Changing tools alone does not revoke grants or stop work in progress.",
     ]);
     expect(row.lines.at(-1)).toBe(TOOL_CHOICE_IS_NO_REVOCATION);
     // The same where the agent has it and cannot use it for another reason.
@@ -726,7 +726,7 @@ describe("a saved disable is a setting, not a state of now", () => {
     expect(row.mark).toBe("on");
     expect(row.lines).toEqual([
       "The agent has it now and can use it.",
-      "Its next build does not include it. Until then it keeps what it has now.",
+      "Its next build does not include it.",
     ]);
   });
 });
@@ -1985,8 +1985,8 @@ describe("the section in words", () => {
     expect(toolsSectionNotes(editable())).toEqual([
       "These choices are this agent's own. The shared profile is not changed here, and other agents of the profile keep its tools.",
       "A choice made here connects the agent to no other agent. Where a tool comes with a grant, its row says so.",
-      "A saved choice is a setting for the agent's next build: it takes no grant back and stops nothing the agent is doing now.",
-      "For example, an agent is built anew when it next wakes or is resumed, when it next runs after a move to another profile or after it is archived and unarchived, and when its gateway restarts. Until then a running agent keeps the tools it has.",
+      "Changing tools alone does not revoke grants or stop work in progress.",
+      "An idle agent can pick up saved choices on its next run. Otherwise, choices wait for a later build. For example, the agent can reload when it wakes or is resumed, when it runs after a move to another profile or after being archived and unarchived, or when its gateway restarts.",
     ]);
     // The same for a caller who may not change them.
     expect(toolsSectionNotes(section([wireUnit()], { members: { can_change: false } }))).toEqual(toolsSectionNotes(editable()));
@@ -2001,7 +2001,8 @@ describe("the section in words", () => {
       expect(note).toContain(occasion);
     }
     // It does not read as the whole list: the reference names these among the occasions.
-    expect(note.startsWith("For example, ")).toBe(true);
+    expect(note).toContain("For example, ");
+    expect(note).toContain("An idle agent can pick up saved choices on its next run.");
     // Nothing of now, and no promise of when.
     expect(note).not.toMatch(/\b(now on|is on|is off|at once|immediately|will be)\b/i);
     // A new agent has no build to wait for: its note is the profile's, and its first build is said at its rows.
@@ -2146,7 +2147,7 @@ describe("what a form saves of its tool choices", () => {
   });
 
   it("says one fixed sentence after a save that carried tool choices was committed", () => {
-    expect(TOOL_CHOICES_SAVED).toBe("Saved. The agent's next build takes these choices; until then it keeps the tools it has, and nothing it is doing now is stopped.");
+    expect(TOOL_CHOICES_SAVED).toBe("Saved. Tool changes alone leave current work running. An idle agent can pick up saved choices on its next run. Check its live tools to confirm.");
     // It says nothing is on or off now, and nothing of a grant taken back.
     expect(TOOL_CHOICES_SAVED).not.toMatch(/\b(now on|now off|is on|is off|at once|immediately|revoked)\b/i);
   });
@@ -2350,7 +2351,7 @@ describe("what a form says after a save that carried tool choices, by what the r
   const said = (families: Record<string, string>, after: unknown, before: unknown = undefined) =>
     toolChoicesSavedWords({ families }, after === null ? null : parseToolOverrides(after), parseToolOverrides(before));
   const NOT_STORED = "not stored, because it is what the profile already gives; the agent keeps following its profile for it.";
-  const UNTIL_THEN = "until then it keeps the tools it has, and nothing it is doing now is stopped.";
+  const TOOL_TIMING = "Tool changes alone leave current work running. An idle agent can pick up saved choices on its next run.";
 
   it("says the fixed sentence where the record holds every choice the save carried", () => {
     expect(said({ shell: "enable" }, { families: { shell: "enable" } })).toEqual([TOOL_CHOICES_SAVED]);
@@ -2377,21 +2378,21 @@ describe("what a form says after a save that carried tool choices, by what the r
     }
   });
 
-  it("says of a stored choice the save took back that it is taken back, what the next build then does, and that the agent keeps its tools until then", () => {
+  it("says of a stored choice the save took back that it is taken back, what the next build then does, and that current work continues", () => {
     // The record held an enable for a family the profile leaves off (the agent as built has the tool). "Disable" is
     // what the profile already gives: the gateway stores none of it, and takes the stored enable back with the save.
     expect(said({ shell: "disable" }, undefined, { families: { shell: "enable" } })).toEqual([
-      `Saved. Shell: the stored choice (enable) is taken back, so the agent's next build follows its profile for it; ${UNTIL_THEN} `
+      `Saved. Shell: the stored choice (enable) is taken back, so the agent's next build follows its profile for it. ${TOOL_TIMING} `
       + "The choice made now (disable) is what the profile already gives, and is not stored.",
     ]);
     // It does not say that the agent keeps following its profile (it did not follow it), and it does say what holds until the next build.
     const line = said({ shell: "disable" }, undefined, { families: { shell: "enable" } })[0];
     expect(line).not.toMatch(/keeps following/);
-    expect(line).toContain("until then it keeps the tools it has");
+    expect(line).toContain("Tool changes alone leave current work running");
     expect(line).not.toMatch(/\b(is off now|now off|at once|immediately)\b/i);
     // The other way round, over a stored disable.
     expect(said({ memory: "enable" }, { families: {} }, { families: { memory: "disable" } })).toEqual([
-      `Saved. Memory: the stored choice (disable) is taken back, so the agent's next build follows its profile for it; ${UNTIL_THEN} `
+      `Saved. Memory: the stored choice (disable) is taken back, so the agent's next build follows its profile for it. ${TOOL_TIMING} `
       + "The choice made now (enable) is what the profile already gives, and is not stored.",
     ]);
   });
@@ -2401,8 +2402,8 @@ describe("what a form says after a save that carried tool choices, by what the r
     // another family; the form sends the whole value, the stored enable with it, and the gateway leaves it out as a
     // restatement. The person made no choice for that family in this form.
     expect(said({ memory: "disable", shell: "enable" }, { families: { memory: "disable" } }, { families: { shell: "enable" } })).toEqual([
-      `Saved. The agent's next build takes the choice for Memory; ${UNTIL_THEN}`,
-      `Shell: the stored choice (enable) is taken back, so the agent's next build follows its profile for it; ${UNTIL_THEN} `
+      `Saved. The agent's next build takes the choice for Memory. ${TOOL_TIMING}`,
+      `Shell: the stored choice (enable) is taken back, so the agent's next build follows its profile for it. `
       + "It is what the profile gives now, and is no longer stored.",
     ]);
     const lines = said({ memory: "disable", shell: "enable" }, { families: { memory: "disable" } }, { families: { shell: "enable" } });
@@ -2415,25 +2416,25 @@ describe("what a form says after a save that carried tool choices, by what the r
     // Stored: memory disabled. The form hands Memory back to the profile and disables a family the host does not
     // offer. Sent: that one disable. The record then holds nothing: the next build changes Memory, and a line says so.
     expect(said({ image_generation: "disable" }, undefined, { families: { memory: "disable" } })).toEqual([
-      `Saved. Memory: the stored choice (disable) is taken back, so the agent's next build follows its profile for it; ${UNTIL_THEN}`,
+      `Saved. Memory: the stored choice (disable) is taken back, so the agent's next build follows its profile for it. ${TOOL_TIMING}`,
       `Image generation: ${NOT_STORED}`,
     ]);
   });
 
   it("says of a save of which the record holds some choices and not others which is which", () => {
     expect(said({ image_generation: "disable", shell: "enable" }, { families: { shell: "enable" } })).toEqual([
-      `Saved. The agent's next build takes the choice for Shell; ${UNTIL_THEN}`,
+      `Saved. The agent's next build takes the choice for Shell. ${TOOL_TIMING}`,
       `Image generation: ${NOT_STORED}`,
     ]);
     expect(said({ builtins: "enable", memory: "disable", schedule: "disable", shell: "enable" }, { families: { memory: "disable", shell: "enable" } })).toEqual([
-      `Saved. The agent's next build takes the choices for Memory and Shell; ${UNTIL_THEN}`,
+      `Saved. The agent's next build takes the choices for Memory and Shell. ${TOOL_TIMING}`,
       `Built-in tools: ${NOT_STORED}`,
       `Schedules: ${NOT_STORED}`,
     ]);
     expect(said(
       { image_generation: "disable", memory: "disable", schedule: "disable", shell: "enable" },
       { families: { memory: "disable", schedule: "disable", shell: "enable" } },
-    )[0]).toBe(`Saved. The agent's next build takes the choices for Memory, Schedules and Shell; ${UNTIL_THEN}`);
+    )[0]).toBe(`Saved. The agent's next build takes the choices for Memory, Schedules and Shell. ${TOOL_TIMING}`);
     // The fixed sentence, which speaks of every choice, is not said of such a save.
     expect(said({ image_generation: "disable", shell: "enable" }, { families: { shell: "enable" } })).not.toContain(TOOL_CHOICES_SAVED);
     // Every kind in one save, each in its line: stored first, then what was taken back, then what was not stored.
@@ -2443,9 +2444,9 @@ describe("what a form says after a save that carried tool choices, by what the r
       // As the record wrote them, in no order: the lines are in the order of the families' ids.
       { families: { shell: "enable", schedule: "enable", memory: "disable" } },
     )).toEqual([
-      `Saved. The agent's next build takes the choice for Shell; ${UNTIL_THEN}`,
-      `Memory: the stored choice (disable) is taken back, so the agent's next build follows its profile for it; ${UNTIL_THEN}`,
-      `Schedules: the stored choice (enable) is taken back, so the agent's next build follows its profile for it; ${UNTIL_THEN} `
+      `Saved. The agent's next build takes the choice for Shell. ${TOOL_TIMING}`,
+      `Memory: the stored choice (disable) is taken back, so the agent's next build follows its profile for it.`,
+      `Schedules: the stored choice (enable) is taken back, so the agent's next build follows its profile for it. `
       + "The choice made now (disable) is what the profile already gives, and is not stored.",
       `Image generation: ${NOT_STORED}`,
     ]);

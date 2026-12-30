@@ -1,7 +1,7 @@
 // Label plates (design spec A3.9): 11 px labels on a plate-coloured halo,
 // below the node; on a collision they try right, left, then above; a label
 // that still collides is dropped at this zoom unless its node is selected,
-// hovered, focused or a hub. Placement runs in screen pixels, so it depends
+// hovered or focused. Placement runs in screen pixels, so it depends
 // on the zoom; labels keep their size while marks spread or gather.
 
 export type LabelSide = "below" | "right" | "left" | "above";
@@ -17,7 +17,7 @@ export interface LabelInput {
   r: number;
   /** Placed first when higher. */
   priority: number;
-  /** Placed even when it collides (selected, hovered, focused, hub). */
+  /** Placed even when it collides (selected, hovered, focused). */
   force: boolean;
   /** Sides to try, in order; defaults below, right, left, above. */
   sides?: readonly LabelSide[];
@@ -112,7 +112,11 @@ export function labelAt(side: LabelSide, input: Pick<LabelInput, "width" | "r">)
  * Places labels greedily by priority against the marks and the labels
  * already placed. Returns the placed labels; the missing ones were dropped.
  */
-export function placeLabels(inputs: readonly LabelInput[], obstacles: readonly Obstacle[]): Map<string, LabelPlacement> {
+export function placeLabels(
+  inputs: readonly LabelInput[],
+  obstacles: readonly Obstacle[],
+  frame?: Omit<Rect, "owner">,
+): Map<string, LabelPlacement> {
   const grid = new Grid();
   for (const mark of obstacles) {
     grid.add({ x0: mark.x - mark.r, y0: mark.y - mark.r, x1: mark.x + mark.r, y1: mark.y + mark.r, owner: mark.id });
@@ -121,7 +125,8 @@ export function placeLabels(inputs: readonly LabelInput[], obstacles: readonly O
   const order = [...inputs].sort((a, b) => b.priority - a.priority || (a.id < b.id ? -1 : 1));
   for (const input of order) {
     const sides = input.sides ?? DEFAULT_SIDES;
-    let chosen: { placement: LabelPlacement; rect: Rect } | null = null;
+    let chosen: { placement: LabelPlacement; rect: Rect } | undefined;
+    let fallback: typeof chosen;
     for (const side of sides) {
       const { placement, box } = labelAt(side, input);
       const rect: Rect = {
@@ -131,11 +136,16 @@ export function placeLabels(inputs: readonly LabelInput[], obstacles: readonly O
         y1: input.y + box[1] + box[3] + HALO / 2,
         owner: input.id,
       };
+      if (frame && (rect.x0 < frame.x0 || rect.x1 > frame.x1 || rect.y0 < frame.y0 || rect.y1 > frame.y1)) continue;
+      if (input.force && !fallback) fallback = { placement, rect };
       if (!grid.hits(rect)) {
         chosen = { placement, rect };
         break;
       }
     }
+    // When every side collides, keep a required label inside the frame
+    // if possible. Pan and zoom can still reveal an oversized label.
+    chosen ??= fallback;
     if (!chosen && input.force) {
       const { placement, box } = labelAt(sides[0], input);
       chosen = {
@@ -150,16 +160,59 @@ export function placeLabels(inputs: readonly LabelInput[], obstacles: readonly O
   return placed;
 }
 
+/** Keep names like “Regional operations 32” distinguishable on a small map. */
+export function fitGroupLabel(text: string, width: number, measure: (text: string) => number): string {
+  if (measure(text) <= width) return text;
+  const suffix = /[ #_-]?\d{1,6}$/u.exec(text);
+  if (!suffix || suffix.index < 2) return fitText(text, width, measure);
+  const rest = width - measure(suffix[0]);
+  return rest >= measure("…")
+    ? fitText(text.slice(0, suffix.index), rest, measure) + suffix[0]
+    : fitText(suffix[0].trim(), width, measure);
+}
+
 /** Truncates `text` with an ellipsis to fit `maxWidth` by the measure. */
 export function fitText(text: string, maxWidth: number, measure: (text: string) => number): string {
   if (maxWidth <= 0) return "";
   if (measure(text) <= maxWidth) return text;
+  return fittingPrefix(text, maxWidth, measure, "…") + "…";
+}
+
+function fittingPrefix(text: string, maxWidth: number, measure: (text: string) => number, suffix: string): string {
   let lo = 0;
   let hi = text.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (measure(`${text.slice(0, mid).trimEnd()}…`) <= maxWidth) lo = mid;
+    if (measure(text.slice(0, mid).trimEnd() + suffix) <= maxWidth) lo = mid;
     else hi = mid - 1;
   }
-  return lo > 0 ? `${text.slice(0, lo).trimEnd()}…` : "…";
+  // A cut between the two halves of a supplementary character would
+  // otherwise leave a replacement glyph at the edge of a card.
+  if (lo > 0 && lo < text.length && /[\uD800-\uDBFF]/.test(text[lo - 1])) lo--;
+  return text.slice(0, lo).trimEnd();
+}
+
+/** Wrap at a word when possible. A long identifier can use both lines,
+ * keeping its distinguishing number visible at the end of the second. */
+export function cardTitleLines(text: string, width: number, measure: (text: string) => number): [string, string] {
+  const clean = text.trim().replace(/\s+/gu, " ");
+  if (measure(clean) <= width) return [clean, ""];
+  let first = fittingPrefix(clean, width, measure, "");
+  const boundary = first.lastIndexOf(" ");
+  if (clean[first.length] !== " " && boundary > 0 && measure(first.slice(0, boundary)) >= width * 0.4) {
+    first = first.slice(0, boundary);
+  }
+  // Keep a trailing item number or the last short word with enough
+  // of the title to read as a line. Leave long unbroken tokens intact.
+  let rest = clean.slice(first.length).trimStart();
+  if (measure(rest) < width * 0.4) {
+    for (let i = first.lastIndexOf(" "); i > 0; i = first.lastIndexOf(" ", i - 1)) {
+      const tail = clean.slice(i + 1);
+      if (measure(tail) > width || measure(first.slice(0, i)) < width * 0.4) break;
+      first = first.slice(0, i);
+      rest = tail;
+      if (measure(rest) >= width * 0.4 && !/[·—-]$/u.test(first)) break;
+    }
+  }
+  return [first, fitGroupLabel(rest, width, measure)];
 }

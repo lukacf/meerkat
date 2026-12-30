@@ -200,6 +200,10 @@ pub(super) struct CollectedHookExecution {
     pub(super) result: Result<HookExecutionReport, AgentError>,
     pub(super) notices: Vec<crate::types::Message>,
     pub(super) events: Vec<AgentEvent>,
+    /// The fault of a denial payload that was not carried
+    /// ([`HookExecutionReport::withhold_unkept_denial_payload`]); `None`
+    /// when the report's denial carries what its hook handed over.
+    pub(super) denial_payload_not_carried: Option<crate::JsonEntryFault>,
 }
 
 impl CollectedHookExecution {
@@ -332,12 +336,19 @@ pub(super) async fn collect_hook_execution_with_engine(
         result: Ok(HookExecutionReport::empty()),
         notices: Vec::new(),
         events: Vec::new(),
+        denial_payload_not_carried: None,
     };
     let Some(hook_engine) = hook_engine else {
         return collected;
     };
+    // This is the one place that takes a hook engine's report, for every
+    // engine and every point. A denial's payload that a store could not
+    // read back is dropped from the report here, in front of the events
+    // projected from it and of every caller that acts on it.
     collected.result = match hook_engine.execute(invocation.clone(), overrides).await {
-        Ok(report) => {
+        Ok(mut report) => {
+            collected.denial_payload_not_carried =
+                withhold_unkept_denial_payload(&invocation, &mut report);
             project_hook_report(
                 &invocation,
                 &report,
@@ -349,9 +360,10 @@ pub(super) async fn collect_hook_execution_with_engine(
         Err(mut error) => loop {
             match error {
                 HookEngineError::WithReport {
-                    report,
+                    mut report,
                     error: next,
                 } => {
+                    withhold_unkept_denial_payload(&invocation, &mut report);
                     project_hook_report(
                         &invocation,
                         &report,
@@ -368,6 +380,40 @@ pub(super) async fn collect_hook_execution_with_engine(
         },
     };
     collected
+}
+
+/// Take a hook engine's report as a store can keep it: a denial's payload
+/// that a store could not read back is not carried
+/// ([`HookExecutionReport::withhold_unkept_denial_payload`]). One warning
+/// says so, with the hook, the point and the kind of fault, and with nothing
+/// of the payload, not even its size: nothing of a refused value is written
+/// out to be counted. Returns the fault of a payload that was not carried.
+fn withhold_unkept_denial_payload(
+    invocation: &HookInvocation,
+    report: &mut HookExecutionReport,
+) -> Option<crate::JsonEntryFault> {
+    let fault = report.withhold_unkept_denial_payload()?;
+    let hook_id = match &report.decision {
+        Some(HookDecision::Deny { hook_id, .. }) => Some(hook_id.0.as_str()),
+        Some(HookDecision::Allow) | None => None,
+    };
+    tracing::warn!(
+        hook_id,
+        point = ?invocation.point,
+        reason = %fault,
+        "a hook's denial handed over a payload that cannot be kept; the denial stands and \
+         its payload is not carried"
+    );
+    Some(fault)
+}
+
+/// What stands in the place of a denial's payload in the feedback a model is
+/// given for the refused call, when the payload was not carried: one fixed
+/// sentence that says so and names the fault, and nothing of the payload.
+pub(super) fn denial_payload_not_carried(fault: crate::JsonEntryFault) -> serde_json::Value {
+    serde_json::Value::String(format!(
+        "The hook's payload was not carried: it uses {fault}."
+    ))
 }
 
 fn project_hook_report(
@@ -680,5 +726,246 @@ mod background_notice_tests {
         assert!(!projection.contains("private-oversized-canary"));
         assert!(!projection.contains("private-tool-name"));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::panic)]
+mod denial_payload_tests {
+    use super::*;
+    use crate::hooks::{HookEngine, HookId, HookOutcome, HookPoint, HookReasonCode};
+    use serde_json::{Value, json};
+
+    /// The JSON layer's own key for raw values.
+    const TOKEN: &str = "$serde_json::private::RawValue";
+
+    /// An engine whose one hook denies with the payload it was built with.
+    /// With `behind_an_error` its report travels with the error of a later
+    /// hook, as an engine hands over the facts it had when one failed.
+    struct DenyingEngine {
+        payload: Option<Value>,
+        behind_an_error: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl HookEngine for DenyingEngine {
+        fn mandatory_topology(
+            &self,
+            _overrides: Option<&crate::config::HookRunOverrides>,
+        ) -> Result<crate::hooks::HookMandatoryTopology, HookEngineError> {
+            Ok(crate::hooks::HookMandatoryTopology::none())
+        }
+
+        async fn execute(
+            &self,
+            invocation: HookInvocation,
+            _overrides: Option<&crate::config::HookRunOverrides>,
+        ) -> Result<HookExecutionReport, HookEngineError> {
+            let decision = Some(HookDecision::deny(
+                HookId::new("guard"),
+                HookReasonCode::PolicyViolation,
+                "blocked by the guard",
+                self.payload.clone(),
+            ));
+            let report = HookExecutionReport {
+                started: vec![HookId::new("guard")],
+                outcomes: vec![HookOutcome {
+                    hook_id: HookId::new("guard"),
+                    point: invocation.point,
+                    priority: 1,
+                    registration_index: 0,
+                    decision: decision.clone(),
+                    failure_reason: None,
+                    duration_ms: Some(0),
+                }],
+                launch_refusals: Vec::new(),
+                background_skips: Vec::new(),
+                decision,
+            };
+            if self.behind_an_error {
+                Err(HookEngineError::WithReport {
+                    report: Box::new(report),
+                    error: Box::new(HookEngineError::ExecutionFailed {
+                        hook_id: HookId::new("later"),
+                        reason: "a later hook failed".to_owned(),
+                    }),
+                })
+            } else {
+                Ok(report)
+            }
+        }
+    }
+
+    /// A value whose arrays nest `depth` deep.
+    fn nested(depth: usize) -> Value {
+        let mut value = json!("private-notes");
+        for _ in 0..depth {
+            value = Value::Array(vec![value]);
+        }
+        value
+    }
+
+    /// What core takes from the engine for one denial in front of a tool
+    /// call.
+    async fn collect(payload: Option<Value>, behind_an_error: bool) -> CollectedHookExecution {
+        let engine: std::sync::Arc<dyn HookEngine> = std::sync::Arc::new(DenyingEngine {
+            payload,
+            behind_an_error,
+        });
+        let invocation = HookInvocation::new(HookPoint::PreToolExecution, crate::SessionId::new());
+        collect_hook_execution_with_engine(Some(&engine), invocation, None).await
+    }
+
+    /// The payload of every denied event a collection holds.
+    fn denied_event_payloads(collected: &CollectedHookExecution) -> Vec<Option<Value>> {
+        collected
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::HookDenied { payload, .. } => Some(payload.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A denial's payload is a free value a hook hands over: an in-process
+    /// hook as a value, a command hook and an HTTP hook as what their answer
+    /// was read into. It travels in the event of the denial, which a store
+    /// keeps. A payload a store could not read back (it uses a key the JSON
+    /// layer reserves for itself, or nests deeper than a value is kept) is
+    /// not carried: not in the denial the caller acts on, not in the event,
+    /// not in the single outcomes of the report. The denial stands with its
+    /// hook, its code and its message.
+    #[tokio::test]
+    async fn a_denial_payload_a_store_could_not_read_back_is_not_carried() {
+        for (case, payload) in [
+            (
+                "the key beside another key",
+                json!({ "path": "private-notes", TOKEN: "{}" }),
+            ),
+            (
+                "the key alone over a string of JSON text",
+                json!({ TOKEN: "{\"approved\":\"private-notes\"}" }),
+            ),
+            (
+                "the key at depth",
+                json!([{ "rows": [{ "path": "private-notes", TOKEN: 1 }] }]),
+            ),
+            (
+                "another key of the namespace",
+                json!({ "path": "private-notes", "$serde_json::private::Other": 1 }),
+            ),
+            (
+                "nested one level past the bound",
+                nested(crate::MAX_JSON_NESTING + 1),
+            ),
+            ("nested 122 deep", nested(122)),
+            ("nested 200 deep", nested(200)),
+        ] {
+            let collected = collect(Some(payload), false).await;
+            let report = collected
+                .result
+                .as_ref()
+                .unwrap_or_else(|error| panic!("{case}: the hooks ran: {error}"));
+            let denial = report
+                .denial(HookPoint::PreToolExecution)
+                .unwrap_or_else(|| panic!("{case}: the denial stands"));
+            assert_eq!(denial.hook_id, HookId::new("guard"), "{case}");
+            assert_eq!(
+                denial.reason_code,
+                HookReasonCode::PolicyViolation,
+                "{case}"
+            );
+            assert_eq!(denial.message, "blocked by the guard", "{case}");
+            assert_eq!(
+                denial.payload, None,
+                "{case}: the denial carries no payload"
+            );
+            assert_eq!(
+                denied_event_payloads(&collected),
+                vec![None],
+                "{case}: the one denied event carries no payload"
+            );
+            for outcome in &report.outcomes {
+                assert!(
+                    matches!(
+                        &outcome.decision,
+                        Some(HookDecision::Deny { payload: None, .. })
+                    ),
+                    "{case}: the single outcome carries no payload"
+                );
+            }
+            for event in &collected.events {
+                let written = serde_json::to_string(event)
+                    .unwrap_or_else(|error| panic!("{case}: an event is written: {error}"));
+                assert!(
+                    !written.contains("private-notes") && !written.contains("$serde_json"),
+                    "{case}: no event holds anything of the payload: {written}"
+                );
+                let _: AgentEvent = serde_json::from_str(&written)
+                    .unwrap_or_else(|error| panic!("{case}: an event reads back: {error}"));
+            }
+        }
+    }
+
+    /// A payload a store reads back is carried as the hook handed it over:
+    /// any JSON value nested no deeper than the bound, keys that only
+    /// resemble the reserved namespace included. No payload stays none.
+    #[tokio::test]
+    async fn a_denial_payload_within_the_bound_is_carried_as_it_was_handed_over() {
+        for (case, payload) in [
+            (
+                "an object",
+                json!({ "reason": "quota", "limits": [1, 2, { "unit": "day" }] }),
+            ),
+            (
+                "keys that only resemble the namespace",
+                json!({
+                    "$serde_json": 1,
+                    "$SERDE_JSON::PRIVATE::RawValue": 2,
+                    "text": "$serde_json::private::RawValue"
+                }),
+            ),
+            ("nested to the bound", nested(crate::MAX_JSON_NESTING)),
+            ("a null", Value::Null),
+        ] {
+            let collected = collect(Some(payload.clone()), false).await;
+            let report = collected
+                .result
+                .as_ref()
+                .unwrap_or_else(|error| panic!("{case}: the hooks ran: {error}"));
+            let denial = report
+                .denial(HookPoint::PreToolExecution)
+                .unwrap_or_else(|| panic!("{case}: the denial stands"));
+            assert_eq!(denial.payload.as_ref(), Some(&payload), "{case}");
+            assert_eq!(
+                denied_event_payloads(&collected),
+                vec![Some(payload)],
+                "{case}"
+            );
+        }
+
+        let collected = collect(None, false).await;
+        assert_eq!(denied_event_payloads(&collected), vec![None], "no payload");
+    }
+
+    /// A report that travels with a later hook's error is taken at the same
+    /// place and held to the same rule: the event of its denial carries no
+    /// payload a store could not read back, and carries one that it can.
+    #[tokio::test]
+    async fn a_denial_payload_is_held_to_the_rule_in_a_report_that_travels_with_an_error() {
+        let collected = collect(Some(json!({ "path": "private-notes", TOKEN: "{}" })), true).await;
+        assert!(
+            matches!(
+                &collected.result,
+                Err(AgentError::HookExecutionFailed { .. })
+            ),
+            "the later hook's error is the result"
+        );
+        assert_eq!(denied_event_payloads(&collected), vec![None]);
+
+        let kept = json!({ "reason": "quota" });
+        let collected = collect(Some(kept.clone()), true).await;
+        assert_eq!(denied_event_payloads(&collected), vec![Some(kept)]);
     }
 }

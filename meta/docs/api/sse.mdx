@@ -352,10 +352,57 @@ On receipt, read authoritative state through `meta/workgraph/get`,
 identifiers that can accelerate another read, but they are never state
 authority.
 
+A fact of a work item that is confidential to a
+[named audience](https://docs.rkat.ai/reference/workgraph-reference#named-audiences-and-stores)
+is sent only to a caller the host puts in that audience. The runtime's route
+answers a caller as that caller where all of this holds when the stream
+opens: a token identified the caller, the WorkGraph value the runtime was
+handed has the host's membership source
+(`WorkGraphService::with_audience_membership`), the store is the memory or
+the SQLite store, that store keeps named audiences or cannot say whether it
+does, and the ledger's newest event could be read, which is where such a
+caller starts: nothing written before its stream opened is sent to it. Such
+a caller is bound under its principal key again each time the ledger moves,
+and is sent exactly the facts its own `meta/workgraph/facts` pull answers at
+that moment: those of the items that have no audience, and those of the
+items of the audiences the source gives it then, each once and in the
+ledger's order. While the membership source cannot be read for the caller,
+the stream sends it nothing and reads again after the poll interval: nothing
+is passed over, and what was written meanwhile is sent once the source
+answers. Every other caller is sent only what a reader of no audience may
+read: a caller no token identified, every caller of a runtime whose value
+has no membership source (a reach set on the value by hand gives a caller
+nothing), every caller on a host's own WorkGraph store or on a store that
+keeps no named audiences, a caller whose place in the ledger could not be
+read when its stream opened (the host's log says so), and every caller of a
+route a host mounts by itself over `spawn_workgraph_fact_tail`, whose hub
+holds no fact of an item with an audience. What a stream is for its caller
+is decided when it opens: a stream opened before a host opted its store
+into named audiences goes on as every other caller's does until its caller
+opens it again. The stream is an accelerant and does not replay: a fact it
+read for a caller and passed over, because its item had an audience the
+caller was not in at that moment, is not sent to that caller by the stream
+afterwards. State is read by the pull methods.
+
+While a caller is connected, the runtime polls the WorkGraph ledger for this
+stream every two seconds. Where the store keeps named audiences, on the
+memory and SQLite stores the poll continues from the ledger's newest event,
+sent or not, so its read does not grow with the events it does not send. A
+host's own WorkGraph store that keeps audiences is read on from the last
+event the stream sent: each poll reads again the events written since then
+that it does not send, and that read grows until the stream sends a newer
+one. A caller that is answered as itself reads the ledger on from its own
+place, as itself, each time that poll finds the ledger moved, and reads
+nothing while it does not move.
+
 The stream has no SSE `id`, `Last-Event-ID`, cursor query, catch-up, or replay
 contract. A slow consumer can miss events. When broadcast lag occurs, the
 server sends `workgraph.resync_required` with `reason: "lagged"` and the
 number of skipped wakes in `skipped`; read authoritative WorkGraph state again.
+A caller that is answered as itself reads the ledger from its own place and
+does not lag behind the broadcast: it is not sent `reason: "lagged"`. Every
+other caller can be, a signed-in caller on a store that keeps no named
+audiences among them.
 When access control is enforced, the caller also needs the `workgraph.view`
 grant.
 

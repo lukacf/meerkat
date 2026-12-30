@@ -30,6 +30,9 @@
 \*     before every operation: an applied revoke leaves its slot out of
 \*     effect, exactly as a slot no entry named, so the machine the audit
 \*     drives without re-seeding is the machine the shell runs.
+\*   AuditPendingMatchesMemberSlots: the generated pending predicate
+\*     agrees with comparing the target's active slots with the entries
+\*     in effect, including a member's mid-run replacement.
 \*   AuditApplicationReachesTheTarget: after an application or a run-start
 \*     fold, nothing is pending.
 \*   AuditOneEntryPerRunStart: one run start mints at most one entry,
@@ -71,15 +74,16 @@
 \*
 \* The witnesses (NotAuditWitness*, expected violations, checked in one TLC
 \* run each): an application happened, an applied revoke, a mob-owned
-\* target in effect, a target another mob bound after its owning mob
+\* target in effect, an edit pending on a busy member,
+\* a target another mob bound after its owning mob
 \* released it, a released mob's instructions revoked at a run start, and a
 \* record that took over a member's session-owned target (an attach).
-\* The runner's --mutants mode seeds thirteen defects into a copy of the
+\* The runner's --mutants mode seeds fourteen defects into a copy of the
 \* generated model and requires TLC to refuse each with the invariant it
 \* targets, run as the only invariant: apply on ResumeRun, keep a revoked
 \* slot in effect at an application, apply a mid-run fold from the target,
-\* accept a stale session write, apply on a wire that carries no entry,
-\* defer a leading-prefix-only model again, accept
+\* accept a stale session write, hide a pending replacement, apply on a wire
+\* that carries no entry, defer a leading-prefix-only model again, accept
 \* another mob's record, let a rebind take a mob-owned target (its
 \* ownership guard dropped), record a session write over the active budget,
 \* keep a released mob's instructions at a run start, keep the target on a
@@ -112,11 +116,12 @@ AuditAbsentSlot(s, r) ==
 AuditJoin(x, y) ==
     [revision |-> x.revision @@ y.revision, effect |-> x.effect @@ y.effect,
      digest |-> x.digest @@ y.digest, bytes |-> x.bytes @@ y.bytes]
-\* The member snapshots a mob may deliver: empty, one Active slot, a revoke,
+\* The member snapshots a mob may deliver: empty, one Active slot, its edit, a revoke,
 \* and two Active slots over the active budget.
 AuditSnapshots ==
     { AuditEmptySlots,
       AuditActiveSlot("a", 1, [digest |-> "dx", bytes |-> 1]),
+      AuditActiveSlot("a", 2, [digest |-> "dy", bytes |-> AuditBudget]),
       AuditAbsentSlot("a", 2),
       AuditJoin(AuditActiveSlot("a", 2, [digest |-> "dy", bytes |-> AuditBudget]),
            AuditActiveSlot("b", 1, [digest |-> "dx", bytes |-> 1])) }
@@ -414,6 +419,16 @@ AuditEffectiveChangesOnlyAtRunStart ==
     "EffectiveChangedOutsideRunStart" \notin audit_breach
 AuditEffectiveHoldsOnlyActiveSlots ==
     AuditSeeded => \A s \in DOMAIN AuditEffective.effect : AuditEffective.effect[s] = "Active"
+\* Compare the actual active entries, independently of the helper
+\* used by the generated run-start arms. A withdrawn entry and an
+\* absent one are both out of effect.
+ActiveEntries(slots) ==
+    [s \in {key \in DOMAIN slots.effect : slots.effect[key] = "Active"} |->
+        <<slots.revision[s], slots.digest[s]>>]
+AuditPendingMatchesMemberSlots ==
+    (AuditSeeded /\ member_bound /\ AuditOwner = "Mob") =>
+        AuditPendingIn(AuditTarget, AuditEffective) =
+            (ActiveEntries(AuditTarget) # ActiveEntries(AuditEffective))
 AuditApplicationReachesTheTarget == "ApplicationLeftPending" \notin audit_breach
 AuditOneEntryPerRunStart == "SeveralEntriesAtOneRunStart" \notin audit_breach
 AuditAppliedRevokeStaysAbsent ==
@@ -442,6 +457,13 @@ AuditWitnessMobOwnedEffective ==
     /\ AuditOwner = "Mob"
     /\ \E s \in AuditSlots : AuditActiveIn(AuditEffective, s)
 NotAuditWitnessMobOwnedEffective == ~AuditWitnessMobOwnedEffective
+AuditWitnessBusyMemberEdit ==
+    /\ AuditSeeded /\ member_bound /\ AuditOwner = "Mob"
+    /\ in_run /\ ~run_start_open
+    /\ AuditSlotOf(AuditEffective, "a") = <<1, "Active", "dx", 1>>
+    /\ AuditSlotOf(AuditTarget, "a") = <<2, "Active", "dy", AuditBudget>>
+    /\ AuditPendingIn(AuditTarget, AuditEffective)
+NotAuditWitnessBusyMemberEdit == ~AuditWitnessBusyMemberEdit
 AuditWitnessReboundAfterRelease == rebound
 NotAuditWitnessReboundAfterRelease == ~AuditWitnessReboundAfterRelease
 AuditWitnessReleasedInstructionsRevoked == revoked_after_release

@@ -392,6 +392,7 @@ describe("the console's changes of long-term agents", () => {
     const { result } = renderHook(() => useIdentityChanges({ flags: ALL, readable: true, run, onChanged: () => {} }));
     const directory = await result.current!.loadDirectory();
     expect(directory.profiles.map((entry) => entry.profile)).toEqual(["worker", "reviewer", "operator"]);
+    expect(directory.requester).toEqual({ kind: "human" });
     expect(directory.peers.map((entry) => entry.name)).toEqual(["helper", "warden", "porter"]);
     expect((await result.current!.loadOffRoster()).map((agent) => [agent.name, agent.archived]))
       .toEqual([["oldhand", true], ["porter", false], ["relic", true]]);

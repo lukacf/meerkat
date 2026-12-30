@@ -1,0 +1,9 @@
+# Workflow lint fixture: a job calls a reusable workflow the tree does not
+# hold. The linter itself fails on that.
+# Expected finding: could not read reusable workflow file.
+name: Missing reusable workflow
+on:
+  workflow_dispatch: {}
+jobs:
+  call:
+    uses: ./scripts/tests/fixtures/workflow-lint/support/no-such-workflow.yml

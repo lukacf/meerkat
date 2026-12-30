@@ -64,6 +64,7 @@
   cursor: pointer;
   transition: color var(--_cc-dur-fast) ease, background var(--_cc-dur-fast) ease;
 }
+.stack--console .stack__toggle { gap: 7px; }
 .stack--console .stack__head-btn:hover { color: var(--_cc-foreground); background: var(--_cc-surface-hover); }
 .stack--console .stack__head-btn:focus-visible,
 .stack--console .stk-btn:focus-visible,
@@ -89,7 +90,8 @@
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: min(360px, 40vh);
+  max-height: clamp(115px, 32cqh, 360px);
+  scroll-padding: 6px;
   overflow-y: auto;
   border-top: 1px solid var(--_cc-border-soft);
 }
@@ -243,6 +245,8 @@
   color: var(--_cc-foreground);
   font: inherit;
   font-size: 13px;
+  max-height: clamp(60px, 32cqh - 84px, 180px);
+  overflow: auto;
   resize: vertical;
   outline: none;
 }
@@ -343,6 +347,8 @@
   padding: 0;
   border-color: transparent;
 }
+.stack--console .stk-btn--up svg { transform: rotate(-90deg); }
+.stack--console .stk-btn--down svg { transform: rotate(90deg); }
 .stack--console .stk-btn--icon:hover:not(:disabled) { border-color: transparent; background: var(--_cc-surface-soft); }
 .stack--console .stk-btn--expand { border-color: transparent; padding-inline: 6px; }
 .stack--console .stk-btn--expand:hover:not(:disabled) { border-color: transparent; background: var(--_cc-surface-soft); }
@@ -396,12 +402,36 @@
 .stack--console .stack__delivered-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
 /* A narrow pane: actions go under the message, always in view. */
-@container (max-width: 480px) {
+@container (max-width: 600px) {
   .stack--console .stk-item { grid-template-areas: "lead body body" ". actions actions"; }
   .stack--console .stk-item__actions { justify-content: flex-start; }
   .stack--console .stk-item .stk-item__actions.cc-reveal { opacity: 1; }
   .stack--console .stack__head-hint { display: none; }
   .stack--console .stack__clear.cc-reveal { opacity: 1; }
+}
+
+@container cc-pane (max-height: 549px) {
+  .stack--console .stack__list { max-height: clamp(155px, 100cqh - 55px, 245px); }
+  .stack--console .stk-item__edit textarea { max-height: clamp(72px, 100cqh - 142px, 152px); }
+  .conv:has(> .stack--console) .conv__body { flex-basis: 50px; }
+}
+@container cc-pane (max-height: 290px) {
+  .conv:has(> .stack--console) .conv__body { flex-basis: 40px; }
+  .conv:has(> .stack--console) > .queue-storage-note { padding-block: 0 3px; }
+}
+@container (max-width: 420px) {
+  .stack--console .stack__head { padding-inline: 5px; gap: 4px; }
+  .stack--console .stk-item { gap: 4px; padding: 7px 8px; }
+  .stack--console .stk-item__edit-row > span:not(.stk-item__edit-spacer) { display: none; }
+}
+@media (pointer: coarse) {
+  .stack--console .stk-item__grip { display: none; }
+  .stack--console .stk-item__edit textarea { font-size: 16px; }
+  .stack--console .stack__head-btn,
+  .stack--console .stk-btn { min-height: 34px; }
+  .stack--console .stk-btn--icon { min-width: 34px; }
+  .stack--console .stack__clear.cc-reveal,
+  .stack--console .stk-item .stk-item__actions.cc-reveal { opacity: 1; }
 }
 
 /* Lifecycle animations: entering, draining, promoting, trashing. */

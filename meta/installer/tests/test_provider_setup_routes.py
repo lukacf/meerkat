@@ -302,3 +302,104 @@ async def test_provider_pause_blocks_automatic_start_until_explicit_retry(startu
     assert status['status'] == 'ready' and service.provider_paused is False
     assert controller.builders == controller.builds == 1
     await service.shutdown()
+
+
+@pytest.fixture
+def browser_guide(api, monkeypatch):
+    from launchkit.provider_settings import GuideProviderSettings
+    client, _, architect, root = api
+    settings = GuideProviderSettings(root, environ={})
+    monkeypatch.setattr(server, 'provider_settings', settings)
+    monkeypatch.delenv('MOBKIT_ARCHITECT_MODEL', raising=False)
+    monkeypatch.delenv('MOBKIT_VISUALIZER_MODEL', raising=False)
+    architect.provider_settings = settings
+    architect.guide_model_choices = {
+        'anthropic': ['claude-opus-5-5', 'claude-sonnet-4-6'],
+        'openai': ['gpt-6.3-astra', 'gpt-6.1-sol'],
+        'gemini': ['gemini-4-neon'],
+    }
+    return client, settings, architect, root
+
+
+def test_browser_guide_choice_survives_restart_without_changing_native_team(browser_guide):
+    from launchkit.provider_settings import GuideProviderSettings, canonical_setup_settings
+    client, _, architect, root = browser_guide
+    url = '/api/provider-settings'
+    rows = client.get(url).json()['providers']
+    row = next(r for r in rows if r['provider'] == 'anthropic')
+    assert row['guide_model'] == 'claude-opus-5-5' == row['model_choices'][0]
+    body = dict(provider='anthropic', api_key='fixture-private', guide_model='claude-sonnet-4-6')
+    response = client.put(url, json=body)
+    assert response.status_code == 200 and 'fixture-private' not in response.text
+    assert response.json()['effective_model'] == 'claude-sonnet-4-6'
+    restored = GuideProviderSettings(root, environ={})
+    restored.restore()
+    architect.provider_settings = restored
+    assert architect.guide_models_for('anthropic', None) == ('claude-sonnet-4-6',) * 2
+    assert architect.guide_models_for('anthropic', {'model': 'claude-opus-5-5'}) == ('claude-opus-5-5',) * 2
+
+    def pin(value):
+        for name, profile in value['definition']['profiles'].items():
+            profile['model'] = 'claude-sonnet-4-6' if name == 'visualizer' else 'claude-opus-5-5'
+    runtime = setup_runtime_root(root)
+    database = native_spec(runtime, mutate=pin)
+    before = database.read_bytes()
+    locked = client.get(url).json()
+    assert locked['effective_model'] == 'claude-opus-5-5'
+    assert locked['locked_provider'] == 'anthropic'
+    assert all('model_choices' not in row for row in locked['providers'])
+    assert client.put(url, json=body).status_code == 409
+    assert client.put(url, json=dict(provider='anthropic', api_key='fixture-new')).status_code == 200
+    assert database.read_bytes() == before
+    saved = canonical_setup_settings(runtime, include_models=True)
+    for catalog in (architect.guide_model_choices, None):
+        architect.guide_model_choices = catalog
+        assert architect.guide_models_for('anthropic', None, saved) == ('claude-opus-5-5', 'claude-sonnet-4-6')
+
+
+def test_incomplete_profile_models_fail_closed_without_preventing_provider_only_read(browser_guide):
+    from launchkit.provider_settings import canonical_setup_provider
+    client, _, _, root = browser_guide
+    def partial(value):
+        value['definition']['profiles']['architect']['model'] = 'claude-opus-5-5'
+    runtime = setup_runtime_root(root)
+    native_spec(runtime, mutate=partial)
+    assert canonical_setup_provider(runtime) == 'anthropic'
+    status = client.get('/api/provider-settings').json()
+    assert status['provider_binding_error']
+    assert client.put('/api/provider-settings', json=dict(provider='anthropic', api_key='fixture')).status_code == 409
+
+
+def test_missing_guide_model_requires_explicit_replacement_only_for_affected_provider(browser_guide):
+    from launchkit.provider_settings import ProviderSettingsUnavailable
+    client, settings, architect, root = browser_guide
+    settings.save('anthropic', 'fixture-private', guide_model='claude-removed')
+    url = '/api/provider-settings'
+    response = client.get(url)
+    assert 'claude-removed' not in response.text and 'fixture-private' not in response.text
+    status = response.json()
+    assert status['effective_provider'] is None and status['model_repair_provider'] == 'anthropic'
+    assert not status['provider_binding_error']
+    assert all(row['model_choices'] for row in status['providers'])
+    with pytest.raises(ProviderSettingsUnavailable, match='unavailable'):
+        architect.guide_models_for('anthropic', None)
+    original = (root / 'provider-settings.json').read_bytes()
+    body = dict(provider='anthropic', api_key='fixture-replacement')
+    for extra in ({}, {'guide_model': 'gpt-6.3-astra'}, {'guide_model': 'claude-removed'}):
+        assert client.put(url, json={**body, **extra}).status_code == 409
+        assert (root / 'provider-settings.json').read_bytes() == original
+    active = client.put(url, json=dict(provider='openai', api_key='fixture', guide_model='gpt-6.3-astra')).json()
+    assert active['effective_model'] == 'gpt-6.3-astra'
+    assert client.put(url, json=dict(**body, guide_model='claude-opus-5-5')).status_code == 200
+    assert architect.guide_models_for('anthropic', None) == ('claude-opus-5-5',) * 2
+
+
+def test_unoffered_model_cannot_be_written_to_nonbrowser_or_host_pinned_guide(browser_guide, monkeypatch):
+    client, _, architect, root = browser_guide
+    body = dict(provider='anthropic', api_key='fixture-private', guide_model='claude-opus-5-5')
+    monkeypatch.setenv('MOBKIT_ARCHITECT_MODEL', 'claude-sonnet-4-6')
+    assert client.put('/api/provider-settings', json=body).status_code == 409
+    monkeypatch.delenv('MOBKIT_ARCHITECT_MODEL')
+    architect.guide_model_choices = None
+    assert client.put('/api/provider-settings', json=body).status_code == 409
+    assert not (root / 'provider-settings.json').exists()

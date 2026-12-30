@@ -1301,6 +1301,7 @@ impl From<crate::traits::RuntimeDriverError> for LiveBridgeOutcomeBindingError {
         use crate::traits::RuntimeDriverError as E;
         match error {
             E::NotReady { .. }
+            | E::BuildReleasePending { .. }
             | E::ControllerReadinessUnavailable { .. }
             | E::RecoveryBackoff { .. }
             | E::UnregisterFinalizationOutcomeUnknown { .. }
@@ -1339,6 +1340,9 @@ impl From<crate::traits::RuntimeDriverError> for LiveBridgeOutcomeBindingError {
             | E::InputTerminalWithoutReceipt { .. }
             | E::ScopedResultWithheld { .. }
             | E::RecoveryRepairBlocked { .. }
+            // A reload's refusal to keep an operation answers the same when
+            // it is asked again.
+            | E::ReloadOperationNotKept { .. }
             // Superseded exact witnesses: a same-state retry is wrong.
             | E::StaleAuthority { .. }
             | E::MaterializationRegistrationNotCurrent { .. }
@@ -5127,13 +5131,13 @@ impl LiveContextAppendAuthority {
         })
     }
 
-    /// Authority for one append carrying the contiguous causal tail
+    /// Authority for a heard-speech run or a text-chat pair spanning
     /// (previous, next] at the outbox head (generated edge
     /// AuthorizeLiveContextCausalTailBatch): the head row's append identity
     /// over the whole range, lowered as one quiet replay. Live-only, like its
     /// one caller (the outbox drain).
     #[cfg(feature = "live")]
-    pub(crate) fn from_causal_tail_batch_effect(
+    pub(crate) fn from_quiet_batch_effect(
         head: &LiveContextQueuedRow,
         previous_cursor: u64,
         next_cursor: u64,
@@ -5149,7 +5153,11 @@ impl LiveContextAppendAuthority {
         )
         .map(|authority| {
             authority.map(|mut authority| {
-                authority.kind = LiveContextAppendKind::CausalReassertion;
+                authority.kind = if head.is_text_chat_replay() {
+                    LiveContextAppendKind::TextChatReplay
+                } else {
+                    LiveContextAppendKind::CausalReassertion
+                };
                 authority
             })
         })

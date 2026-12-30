@@ -17,9 +17,9 @@
  */
 
 import type { StreamEvent } from "./events.js";
-import { isTextDelta } from "./events.js";
+import { isSkillResolutionFailed, isTextDelta } from "./events.js";
 import { parseAgentEventEnvelope } from "./event-envelope.js";
-import type { RunResult } from "./types.js";
+import type { RunResult, SkillResolutionFailure } from "./types.js";
 import type { Session } from "./session.js";
 import { MeerkatError } from "./generated/errors.js";
 
@@ -125,6 +125,11 @@ export class EventStream implements AsyncIterable<StreamEvent> {
   private readonly _responsePromise: Promise<Record<string, unknown>>;
   private readonly _parseResult: (raw: Record<string, unknown>) => RunResult;
   private _result: RunResult | null = null;
+  /**
+   * The skills the `skill_resolution_failed` events of this stream named,
+   * for the result's `skillResolutionFailures`.
+   */
+  private readonly _skillResolutionFailures: SkillResolutionFailure[] = [];
   private readonly _session: Session | null;
 
   /** @internal — constructed by MeerkatClient, not directly. */
@@ -193,7 +198,7 @@ export class EventStream implements AsyncIterable<StreamEvent> {
           this._finalise(responseResult!);
           return;
         }
-        yield parseAgentEventEnvelope(raw).payload;
+        yield this._observed(raw);
       } else {
         cancel();
       }
@@ -233,7 +238,7 @@ export class EventStream implements AsyncIterable<StreamEvent> {
           return;
         }
         yieldedEvent = true;
-        yield parseAgentEventEnvelope(raw).payload;
+        yield this._observed(raw);
       }
 
       if (yieldedEvent) {
@@ -252,8 +257,31 @@ export class EventStream implements AsyncIterable<StreamEvent> {
     }
   }
 
+  /**
+   * One raw event of this stream as its typed event. A
+   * `skill_resolution_failed` event is also kept for the result: a streaming
+   * call's answer does not repeat what its events said.
+   */
+  private _observed(raw: Record<string, unknown>): StreamEvent {
+    const event = parseAgentEventEnvelope(raw).payload;
+    if (isSkillResolutionFailed(event)) {
+      this._skillResolutionFailures.push({
+        ...(event.skillKey ? { skillKey: event.skillKey } : {}),
+        ...(event.reason ? { reason: event.reason } : {}),
+      });
+    }
+    return event;
+  }
+
   private _finalise(rawResult: Record<string, unknown>): void {
-    this._result = this._parseResult(rawResult);
+    const result = this._parseResult(rawResult);
+    // The developer reads the skills a build left out in one place, the
+    // result. An answer that names them itself is taken as it is; where it
+    // does not, the list is the one this stream's events named.
+    this._result =
+      result.skillResolutionFailures === undefined && this._skillResolutionFailures.length > 0
+        ? { ...result, skillResolutionFailures: [...this._skillResolutionFailures] }
+        : result;
     if (!this._sessionId) {
       this._sessionId = this._result.sessionId;
     }

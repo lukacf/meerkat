@@ -470,7 +470,7 @@ pub enum ChangeClass {
     /// labels.
     Descriptive,
     /// How the identity runs and who reaches it: its addressability and
-    /// runtime mode.
+    /// runtime mode and its per-agent model selection.
     Capability,
     /// Peers added or removed.
     Peers,

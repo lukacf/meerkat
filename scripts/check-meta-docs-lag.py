@@ -20,8 +20,18 @@ The mirrored commit must be on the checked-out history (main with full
 history): a mirror rendered from a commit main does not contain (a branch, a
 squashed pull request) is a lag that cannot be measured, not a zero lag.
 
+While the Publish Meta docs workflow is disabled, no push publishes anything
+and a lag is what the switch means, not a publication that stalled. The
+caller says so with `--publication-state` (the `state` GitHub reports for
+that workflow): under a disabled state the lag is measured and printed, and
+the check holds nothing: it prints "not checked: the publication workflow is
+disabled" as a notice and exits 0. Under every other state, `active`
+included, and a state the caller could not read, it holds as without the
+option.
+
 Usage (a full-history checkout of main):
     python3 scripts/check-meta-docs-lag.py [--manifest docs/meta/_source.json] [--max-lag 0]
+        [--publication-state STATE]
 """
 
 from __future__ import annotations
@@ -37,6 +47,12 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = ROOT / "docs" / "meta" / "_source.json"
 REPOSITORY = "https://github.com/lukacf/meerkat"
 DEFAULT_DOCS_PATH = "meta/docs"
+# The states under which GitHub starts no run of a workflow on a push
+# (https://docs.github.com/en/rest/actions/workflows): the three disabled
+# ones. `active` is not one, and neither is `deleted` or a state this list
+# does not know: a workflow that is gone is a defect of the publication, not
+# a switch.
+DISABLED_PUBLICATION_STATES = frozenset({"disabled_manually", "disabled_inactivity", "disabled_fork"})
 
 
 @dataclass(frozen=True)
@@ -71,6 +87,14 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=0,
         help="largest number of unmirrored docs-changing commits tolerated (default: 0)",
+    )
+    parser.add_argument(
+        "--publication-state",
+        default=None,
+        help=(
+            "the state GitHub reports for the Publish Meta docs workflow; under a disabled "
+            "state the lag is printed and not held (default: the check holds)"
+        ),
     )
     return parser.parse_args()
 
@@ -128,13 +152,25 @@ def docs_lag(repo: Path, source_commit: str, docs_path: str) -> DocsLag:
     )
 
 
+def not_checked_notice(state: str, measured: str) -> str:
+    """The one line a disabled publication workflow turns the check into."""
+    return (
+        "::notice title=Meta docs mirror lag::not checked: the publication workflow is disabled "
+        f"({state}); {measured}"
+    )
+
+
 def main() -> int:
     args = parse_args()
+    not_held = args.publication_state in DISABLED_PUBLICATION_STATES
     try:
         source_commit, docs_path = manifest_source(args.manifest)
         lag = docs_lag(args.repo, source_commit, docs_path)
     except LagCheckError as error:
         print(f"meta-docs-lag: cannot determine lag: {error}")
+        if not_held:
+            print(not_checked_notice(args.publication_state, "the lag could not be determined"))
+            return 0
         return 2
     unmirrored = len(lag.docs_commits)
     print(
@@ -142,6 +178,14 @@ def main() -> int:
         f"{lag.head_sha[:12]}; {lag.ahead_by} commit(s) ahead, {unmirrored} changing {docs_path}, "
         f"tolerated {args.max_lag}"
     )
+    if not_held:
+        print(
+            not_checked_notice(
+                args.publication_state,
+                f"{unmirrored} commit(s) changing {docs_path} are not mirrored",
+            )
+        )
+        return 0
     if unmirrored > args.max_lag:
         print(
             f"meta-docs-lag: docs/meta misses {unmirrored} commit(s) changing {docs_path}: "

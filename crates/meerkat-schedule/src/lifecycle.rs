@@ -1624,16 +1624,12 @@ impl Occurrence {
         terminality_from_effects(&mutator.effects)
     }
 
-    /// Mirror the machine-owned terminality verdict as a `bool`, failing closed.
-    ///
-    /// The terminality verdict belongs to the canonical
-    /// `OccurrenceLifecycleMachine` (see [`Occurrence::classify_terminality`]).
-    /// This consumer-facing projection mirrors the machine bool; if the machine
-    /// refuses to classify (e.g. the recovered state is rejected), it fails
-    /// closed by treating the occurrence as terminal so an unclassifiable
-    /// occurrence is never offered as live work.
+    /// Project the declared terminal set directly from the private checkpoint.
+    /// Recovery and writes validate that checkpoint before making it available
+    /// to the store. Call [`Occurrence::classify_terminality`] for a full checked
+    /// classification, including validation of the public row.
     pub fn is_terminal(&self) -> bool {
-        self.classify_terminality().unwrap_or(true)
+        self.machine_state.phase().is_declared_terminal()
     }
 
     /// Classify the pre-dispatch disposition of this claimed occurrence against
@@ -1705,7 +1701,9 @@ fn occurrence_machine_state_for_test(
     occurrence_machine_state_for_authority(occ)
 }
 
-fn occurrence_phase_from_dsl(phase: occ_dsl::OccurrenceLifecycleState) -> OccurrencePhase {
+pub(crate) fn occurrence_phase_from_dsl(
+    phase: occ_dsl::OccurrenceLifecycleState,
+) -> OccurrencePhase {
     match phase {
         occ_dsl::OccurrenceLifecycleState::Pending => OccurrencePhase::Pending,
         occ_dsl::OccurrenceLifecycleState::Claimed => OccurrencePhase::Claimed,
@@ -4779,6 +4777,102 @@ mod tests {
             }),
             Err(OccurrenceLifecycleError::NotLeaseHolding)
         ));
+    }
+
+    #[test]
+    fn every_index_clock_agrees_with_the_declared_due_and_terminal_effects() {
+        use crate::OccurrenceActionClock::{Due, LeaseExpiry};
+        use meerkat_machine_schema::{Expr, TriggerMatch};
+
+        let schema = occ_dsl::OccurrenceLifecycleMachineState::schema_static();
+        let phases = &schema.state.phase.variants;
+        assert_eq!(phases.len(), OccurrencePhase::declared().len());
+        for (variant, phase) in phases.iter().zip(OccurrencePhase::declared()) {
+            let mut terminal = Vec::new();
+            let mut clocks = Vec::new();
+            // The two queries self-loop. Their destinations are typed schema
+            // identities, so no formatted enum names are needed for the join.
+            for row in &schema.transitions {
+                if row.to.as_str() != variant.name.as_str() {
+                    continue;
+                }
+                let TriggerMatch::Input {
+                    variant: command, ..
+                } = &row.on
+                else {
+                    continue;
+                };
+                for effect in &row.emit {
+                    match (command.as_str(), effect.variant.as_str()) {
+                        ("ClassifyOccurrenceTerminality", "OccurrenceTerminalityClassified") => {
+                            terminal.extend(effect.fields.values().cloned());
+                        }
+                        ("ClassifyDue", "DueLeaseExpired") => clocks.push(LeaseExpiry),
+                        (
+                            "ClassifyDue",
+                            "DueClaimEligible" | "DueMisfireRequired" | "DueReclaimExhausted",
+                        ) => clocks.push(Due),
+                        _ => {}
+                    }
+                }
+            }
+            clocks.dedup();
+            assert_eq!(
+                terminal,
+                [Expr::Bool(phase.action_clock().is_none())],
+                "{phase:?}"
+            );
+            assert_eq!(
+                clocks.as_slice(),
+                phase.action_clock().as_slice(),
+                "{phase:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wake_index_uses_the_generated_phase_and_the_checked_claim_clock() {
+        let pending = sample_occurrence();
+        let claimed = sample_claimed_occurrence();
+        let completed = sample_completed_occurrence();
+        let dispatching = claimed
+            .clone()
+            .apply(OccurrenceLifecycleInput::DispatchStarted {
+                correlation_id: Some("wake-test".into()),
+                at_utc: Utc::now(),
+            })
+            .expect("dispatch")
+            .into_occurrence();
+        for (row, next) in [
+            (&pending, Some(pending.due_at_utc)),
+            (&claimed, claimed.lease_expires_at_utc),
+            (&dispatching, dispatching.lease_expires_at_utc),
+            (&completed, None),
+        ] {
+            assert_eq!(
+                row.is_terminal(),
+                row.classify_terminality()
+                    .expect("a valid lifecycle checkpoint")
+            );
+            assert_eq!(row.next_action_at_utc(), next);
+            assert_eq!(row.phase.action_clock().is_none(), row.is_terminal());
+        }
+        let mut drifted = completed;
+        drifted.phase = OccurrencePhase::Pending;
+        assert!(drifted.validate_machine_projection().is_err());
+        assert_eq!(drifted.next_action_at_utc(), None);
+        assert!(drifted.is_terminal());
+
+        for phase in OccurrencePhase::declared() {
+            assert_eq!(
+                serde_json::to_value(phase).expect("a stored occurrence phase"),
+                phase.storage_label()
+            );
+            assert_eq!(
+                occurrence_phase_from_dsl(crate::types::occurrence_phase_to_machine(phase)),
+                phase
+            );
+        }
     }
 
     #[test]

@@ -26,9 +26,9 @@ leaves every other crate in the job the census's own stride puts it in:
       order and with one DIR, and uploads DIR's parts and logs after each,
       so a runner lost under a later phase leaves the earlier phases'
       results. The first phase, `package`, is the packaging and unpacking;
-      each of the others is one command of the check. The phases together
-      do the work the unphased job does, in its order,
-      and the last writes the same census.json. It also prints one line of
+      `test-build` compiles the declared features before `test`. The other
+      phases run the same commands in the same order as the unphased job
+      and write the same census.json. Each phase prints one line of
       the runner's free memory, free disk and load, each beside its total,
       when the phase starts, every minute while it runs and when it ends,
       and appends each line to DIR/logs/resources.log as it is printed. The
@@ -277,10 +277,10 @@ def main(argv: list[str]) -> int:
         census = census_module()
         crates = census.release_crates(ROOT)
         if args.command == "plan":
-            return plan(crates, args.partitions, args.isolate, census.CENSUS_STEPS)
+            return plan(crates, args.partitions, args.isolate, census.ISOLATED_STEPS)
         if args.phase is None:
             return run(crates, args.job, args.partitions, args.isolate, args.out)
-        return run(crates, args.job, args.partitions, args.isolate, args.out, args.phase, census.CENSUS_STEPS)
+        return run(crates, args.job, args.partitions, args.isolate, args.out, args.phase, census.ISOLATED_STEPS)
     except UsageError as err:
         print(f"published_crates_standalone_jobs: {err}", file=sys.stderr)
         return 2

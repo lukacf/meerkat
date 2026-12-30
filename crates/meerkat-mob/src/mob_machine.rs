@@ -1468,6 +1468,10 @@ const MOB_MACHINE_RUNTIME_INTERNAL_CLASSIFICATIONS:
         input: MobMachineCatalogInput::ClassifyMemberRelease,
         reason: MobMachineRuntimeInternalReason::MemberResidencyAuthority,
     },
+    MobMachineRuntimeInternalClassificationRecord {
+        input: MobMachineCatalogInput::ClassifyMemberBuildDelivery,
+        reason: MobMachineRuntimeInternalReason::MemberResidencyAuthority,
+    },
     // The close of a member's release: the actor applies its begin in the
     // step that starts the close and one of its two ends in the close's
     // commit. None is a surface command.

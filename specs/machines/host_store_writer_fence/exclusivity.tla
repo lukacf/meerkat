@@ -12,6 +12,7 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Poison " \o IF ((WriterFenceLost
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:OpenListingFailed " \o IF (TRUE) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ScopeQuarantined " \o IF ((0..2) # {} /\ (SetOfStringValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ScopePoisoned " \o IF ((ScopePoisonCauseValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecoverScope " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
 
 VARIABLE ambiguous_transition
 exclusivity_vars == <<vars, ambiguous_transition>>
@@ -568,6 +569,54 @@ GuardEnabled_ScopePoisonedUnopened ==
     /\ phase = "Unopened"
 
 GuardEnabled_ScopePoisonedLost ==
+    /\ phase = "Lost"
+
+GuardEnabled_RecoverScope(scope) ==
+    /\ phase = "Live"
+    /\ (scope \in DOMAIN poisoned_scopes)
+    /\ (IF ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("PlanFailed")) THEN TRUE ELSE (IF ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("Unsettled")) THEN TRUE ELSE (IF ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("Refused")) THEN TRUE ELSE (IF ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("Dropped")) THEN TRUE ELSE ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("PrepareFailed"))))))
+    /\ ((IF ~((scope \in DOMAIN poison_tokens)) THEN TRUE ELSE (scope \in DOMAIN poison_tokens)) /\ ((scope \in DOMAIN poison_tokens) /\ (token > (poison_tokens)[scope])))
+
+GuardEnabled_RecoverScopeTokenNotAbove(scope) ==
+    /\ phase = "Live"
+    /\ (scope \in DOMAIN poisoned_scopes)
+    /\ (IF ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("PlanFailed")) THEN TRUE ELSE (IF ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("Unsettled")) THEN TRUE ELSE (IF ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("Refused")) THEN TRUE ELSE (IF ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("Dropped")) THEN TRUE ELSE ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("PrepareFailed"))))))
+    /\ ((IF ~((scope \in DOMAIN poison_tokens)) THEN TRUE ELSE (scope \in DOMAIN poison_tokens)) /\ (IF ~((scope \in DOMAIN poison_tokens)) THEN TRUE ELSE (token <= (poison_tokens)[scope])))
+
+GuardEnabled_RecoverScopeNeverLifted(scope) ==
+    /\ phase = "Live"
+    /\ (scope \in DOMAIN poisoned_scopes)
+    /\ ~((IF ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("PlanFailed")) THEN TRUE ELSE (IF ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("Unsettled")) THEN TRUE ELSE (IF ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("Refused")) THEN TRUE ELSE (IF ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("Dropped")) THEN TRUE ELSE ((IF (scope \in DOMAIN poisoned_scopes) THEN Some((IF scope \in DOMAIN poisoned_scopes THEN poisoned_scopes[scope] ELSE "None")) ELSE None) = Some("PrepareFailed")))))))
+
+GuardEnabled_RecoverScopeQuarantined(scope) ==
+    /\ phase = "Live"
+    /\ ~((scope \in DOMAIN poisoned_scopes))
+    /\ (scope \in quarantined_keys)
+
+GuardEnabled_RecoverScopeNotPoisoned(scope) ==
+    /\ phase = "Live"
+    /\ ~((scope \in DOMAIN poisoned_scopes))
+    /\ ~((scope \in quarantined_keys))
+
+GuardEnabled_RecoverScopeNotLiveStopped ==
+    /\ phase = "Stopped"
+
+GuardEnabled_RecoverScopeNotLiveAcquiring ==
+    /\ phase = "Acquiring"
+
+GuardEnabled_RecoverScopeNotLiveProving ==
+    /\ phase = "Proving"
+
+GuardEnabled_RecoverScopeNotLiveResuming ==
+    /\ phase = "Resuming"
+
+GuardEnabled_RecoverScopeNotLiveWaitingOut ==
+    /\ phase = "WaitingOut"
+
+GuardEnabled_RecoverScopeUnopened ==
+    /\ phase = "Unopened"
+
+GuardEnabled_RecoverScopeLost ==
     /\ phase = "Lost"
 
 Checked_Open(arg_token) ==
@@ -1398,6 +1447,74 @@ Checked_ScopePoisonedLost(scope, cause) ==
     /\ ScopePoisonedLost(scope, cause)
     /\ ambiguous_transition' = FALSE
 
+Checked_RecoverScope(scope) ==
+    /\ GuardEnabled_RecoverScope(scope)
+    /\ IF ((GuardEnabled_RecoverScopeTokenNotAbove(scope)) \/ (GuardEnabled_RecoverScopeNeverLifted(scope)) \/ (GuardEnabled_RecoverScopeQuarantined(scope)) \/ (GuardEnabled_RecoverScopeNotPoisoned(scope)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecoverScope(scope)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecoverScopeTokenNotAbove(scope) ==
+    /\ GuardEnabled_RecoverScopeTokenNotAbove(scope)
+    /\ IF ((GuardEnabled_RecoverScope(scope)) \/ (GuardEnabled_RecoverScopeNeverLifted(scope)) \/ (GuardEnabled_RecoverScopeQuarantined(scope)) \/ (GuardEnabled_RecoverScopeNotPoisoned(scope)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecoverScopeTokenNotAbove(scope)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecoverScopeNeverLifted(scope) ==
+    /\ GuardEnabled_RecoverScopeNeverLifted(scope)
+    /\ IF ((GuardEnabled_RecoverScope(scope)) \/ (GuardEnabled_RecoverScopeTokenNotAbove(scope)) \/ (GuardEnabled_RecoverScopeQuarantined(scope)) \/ (GuardEnabled_RecoverScopeNotPoisoned(scope)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecoverScopeNeverLifted(scope)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecoverScopeQuarantined(scope) ==
+    /\ GuardEnabled_RecoverScopeQuarantined(scope)
+    /\ IF ((GuardEnabled_RecoverScope(scope)) \/ (GuardEnabled_RecoverScopeTokenNotAbove(scope)) \/ (GuardEnabled_RecoverScopeNeverLifted(scope)) \/ (GuardEnabled_RecoverScopeNotPoisoned(scope)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecoverScopeQuarantined(scope)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecoverScopeNotPoisoned(scope) ==
+    /\ GuardEnabled_RecoverScopeNotPoisoned(scope)
+    /\ IF ((GuardEnabled_RecoverScope(scope)) \/ (GuardEnabled_RecoverScopeTokenNotAbove(scope)) \/ (GuardEnabled_RecoverScopeNeverLifted(scope)) \/ (GuardEnabled_RecoverScopeQuarantined(scope)))
+       THEN /\ ambiguous_transition' = TRUE
+            /\ UNCHANGED vars
+       ELSE /\ RecoverScopeNotPoisoned(scope)
+            /\ ambiguous_transition' = FALSE
+
+Checked_RecoverScopeNotLiveStopped(scope) ==
+    /\ RecoverScopeNotLiveStopped(scope)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RecoverScopeNotLiveAcquiring(scope) ==
+    /\ RecoverScopeNotLiveAcquiring(scope)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RecoverScopeNotLiveProving(scope) ==
+    /\ RecoverScopeNotLiveProving(scope)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RecoverScopeNotLiveResuming(scope) ==
+    /\ RecoverScopeNotLiveResuming(scope)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RecoverScopeNotLiveWaitingOut(scope) ==
+    /\ RecoverScopeNotLiveWaitingOut(scope)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RecoverScopeUnopened(scope) ==
+    /\ RecoverScopeUnopened(scope)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RecoverScopeLost(scope) ==
+    /\ RecoverScopeLost(scope)
+    /\ ambiguous_transition' = FALSE
+
 ExclusivityTerminalStutter == TerminalStutter /\ UNCHANGED ambiguous_transition
 
 ExclusivityNext ==
@@ -1537,6 +1654,18 @@ ExclusivityNext ==
     \/ (phase = "WaitingOut") /\ \E scope \in StringValues : \E cause \in ScopePoisonCauseValues : Checked_ScopePoisonedQuarantinedWaitingOut(scope, cause)
     \/ (phase = "Unopened") /\ \E scope \in StringValues : \E cause \in ScopePoisonCauseValues : Checked_ScopePoisonedUnopened(scope, cause)
     \/ (phase = "Lost") /\ \E scope \in StringValues : \E cause \in ScopePoisonCauseValues : Checked_ScopePoisonedLost(scope, cause)
+    \/ (phase = "Live") /\ \E scope \in StringValues : Checked_RecoverScope(scope)
+    \/ (phase = "Live") /\ \E scope \in StringValues : Checked_RecoverScopeTokenNotAbove(scope)
+    \/ (phase = "Live") /\ \E scope \in StringValues : Checked_RecoverScopeNeverLifted(scope)
+    \/ (phase = "Live") /\ \E scope \in StringValues : Checked_RecoverScopeQuarantined(scope)
+    \/ (phase = "Live") /\ \E scope \in StringValues : Checked_RecoverScopeNotPoisoned(scope)
+    \/ (phase = "Stopped") /\ \E scope \in StringValues : Checked_RecoverScopeNotLiveStopped(scope)
+    \/ (phase = "Acquiring") /\ \E scope \in StringValues : Checked_RecoverScopeNotLiveAcquiring(scope)
+    \/ (phase = "Proving") /\ \E scope \in StringValues : Checked_RecoverScopeNotLiveProving(scope)
+    \/ (phase = "Resuming") /\ \E scope \in StringValues : Checked_RecoverScopeNotLiveResuming(scope)
+    \/ (phase = "WaitingOut") /\ \E scope \in StringValues : Checked_RecoverScopeNotLiveWaitingOut(scope)
+    \/ (phase = "Unopened") /\ \E scope \in StringValues : Checked_RecoverScopeUnopened(scope)
+    \/ (phase = "Lost") /\ \E scope \in StringValues : Checked_RecoverScopeLost(scope)
     \/ ExclusivityTerminalStutter
 
 \* Every explored input is checked against its sibling guards.

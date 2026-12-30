@@ -12,8 +12,8 @@
 
 use crate::Provider;
 use crate::lifecycle::run_primitive::{
-    ProviderParamsOverride, ProviderTag, ReasoningLoweringBaseline, ReasoningLoweringOutcome,
-    ReasoningNotAppliedReason,
+    GeminiThinkingLevel, ProviderParamsOverride, ProviderTag, ReasoningLoweringBaseline,
+    ReasoningLoweringOutcome, ReasoningNotAppliedReason,
 };
 use crate::model_profile::capabilities::{EffortLevel, ModelCapabilities};
 use crate::reasoning_effort::{
@@ -97,6 +97,14 @@ pub(crate) fn lower_reasoning_preference_on_route(
     (baseline, outcome)
 }
 
+/// Whether `level` travels, for `provider`, in a request-local field that
+/// only a client on a route it observes itself is known to send: a Gemini
+/// level the provider tag's thinking level has no value for (`xhigh`), which
+/// is written as the tag's request-local level.
+fn needs_observed_route(provider: Provider, level: EffortLevel) -> bool {
+    provider == Provider::Gemini && GeminiThinkingLevel::from_effort_level(level).is_none()
+}
+
 fn apply(
     capabilities: Option<&ModelCapabilities>,
     provider: Provider,
@@ -146,6 +154,46 @@ fn apply(
         row,
         ReasoningEffortDecidedBy::Preference,
     );
+    // A Gemini level the thinking level has no value for (`xhigh`) travels
+    // in the tag's request-local level: only a client that knows that field
+    // sends it, and the provider documents the level for some backends
+    // only. It is applied on a route the serving client itself observes,
+    // never on the direct route assumed for a client that reports none (a
+    // custom client). A client that does not read the field would send no
+    // level, and a preference never reports a level that is not sent. There
+    // the level is judged on a scratch copy and is not applied, with the
+    // reason it had before it could be sent: the route cannot express it. A
+    // model-fallback attempt is lowered once its switch is applied, on the
+    // route the target's client observes, like the requests that follow on
+    // the target.
+    if route.is_none() && needs_observed_route(provider, level) {
+        use ReasoningEffortRefusalReason as Refusal;
+        let mut scratch = params.clone();
+        return Err(
+            match resolve_reasoning_effort(input, &mut scratch, ReasoningResolveMode::Preference) {
+                // The direct route would take the level.
+                Ok(_) => ReasoningNotAppliedReason::UnsupportedLevel,
+                Err(refusal) => match refusal.reason {
+                    // Refusals only a level the route takes can meet: the
+                    // level is judged before the settings beside it.
+                    Refusal::ConflictingProviderEffort
+                    | Refusal::ConflictingThinkingBudget
+                    | Refusal::ConflictingThinkingType
+                    | Refusal::ConflictingReasoningBody => {
+                        ReasoningNotAppliedReason::UnsupportedLevel
+                    }
+                    Refusal::UnsupportedLevel
+                    | Refusal::SupportedLevelsUnknown
+                    | Refusal::SupportedLevelsUnavailable
+                    | Refusal::ConflictingReasoningMode => not_applied_reason(
+                        refusal.reason,
+                        observation.is_some(),
+                        carries_another_providers_tag(provider, params.as_ref()),
+                    ),
+                },
+            },
+        );
+    }
     match resolve_reasoning_effort(input, params, ReasoningResolveMode::Preference) {
         Ok(resolution) => {
             // The resolved marker tells the Responses client that a source
@@ -254,8 +302,8 @@ pub(crate) fn baseline_effort(
 mod tests {
     use super::*;
     use crate::lifecycle::run_primitive::{
-        AnthropicProviderTag, GeminiProviderTag, GeminiThinkingConfig, GeminiThinkingLevel,
-        OpenAiProviderTag,
+        AnthropicProviderTag, GeminiProviderTag, GeminiResolvedThinkingLevel, GeminiThinkingConfig,
+        GeminiThinkingLevel, OpenAiProviderTag,
     };
 
     fn caps(
@@ -612,6 +660,345 @@ mod tests {
         assert_eq!(
             gemini_tag(absent).thinking_level,
             Some(GeminiThinkingLevel::High)
+        );
+    }
+
+    /// A Gemini row that states `xhigh` lowers a preference for it as the
+    /// tag's request-local level, on a route the serving client observes and
+    /// the provider documents the level for (the Gemini API, Vertex AI): the
+    /// Gemini thinking level has no such value, so the copy carries neither
+    /// the nested nor the flat thinking level, and its other fields stay. A
+    /// later preference for a level the thinking level names takes its
+    /// place.
+    ///
+    /// Everywhere else the preference is not applied and the copy is as it
+    /// was: on the direct route that is only assumed for a client that
+    /// reports none (a client that does not read the request-local level
+    /// would send no level at all), on Code Assist, and on the Copilot Chat
+    /// Completions route, even where the account's entry states the level.
+    /// `high` still applies on each of them.
+    #[test]
+    fn gemini_applies_xhigh_as_the_request_local_level() {
+        use crate::provider_matrix::GoogleBackendKind;
+        use crate::reasoning_effort::ReasoningBackend;
+
+        const LEVELS: &[EffortLevel] = &[
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Xhigh,
+        ];
+        let caps = caps(Provider::Gemini, false, LEVELS);
+        let observed = |kind: GoogleBackendKind, api: ModelApi, account: AccountLevelStatement| {
+            PreferenceRoute {
+                observation: ReasoningRouteObservation {
+                    backend: ReasoningBackend::Google(kind),
+                    api,
+                    account,
+                    operator_levels: None,
+                },
+                default_tag: None,
+            }
+        };
+        let baseline = Some(ProviderParamsOverride {
+            temperature: Some(0.2),
+            provider_tag: Some(ProviderTag::Gemini(GeminiProviderTag {
+                thinking: Some(GeminiThinkingConfig {
+                    include_thoughts: Some(true),
+                    thinking_level: Some(GeminiThinkingLevel::High),
+                    thinking_budget: None,
+                }),
+                thinking_level: Some(GeminiThinkingLevel::Low),
+                top_k: Some(20),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+
+        for kind in [GoogleBackendKind::GoogleGenAi, GoogleBackendKind::VertexAi] {
+            let route = observed(
+                kind,
+                ModelApi::GenerateContent,
+                AccountLevelStatement::NotApplicable,
+            );
+            let mut params = baseline.clone();
+            let (reported, outcome) = lower_reasoning_preference_on_route(
+                Some(&caps),
+                Provider::Gemini,
+                None,
+                Some(&route),
+                EffortLevel::Xhigh,
+                &mut params,
+            );
+            assert_eq!(
+                reported,
+                ReasoningLoweringBaseline::Explicit(EffortLevel::High),
+                "{kind:?}: the nested level is the one the baseline sends"
+            );
+            assert_eq!(
+                outcome,
+                ReasoningLoweringOutcome::Applied(EffortLevel::Xhigh),
+                "{kind:?}"
+            );
+            assert_eq!(params.as_ref().and_then(|p| p.temperature), Some(0.2));
+            assert_eq!(
+                gemini_tag(params.clone()),
+                GeminiProviderTag {
+                    thinking: Some(GeminiThinkingConfig {
+                        include_thoughts: Some(true),
+                        thinking_level: None,
+                        thinking_budget: None,
+                    }),
+                    top_k: Some(20),
+                    resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                    ..Default::default()
+                },
+                "{kind:?}"
+            );
+
+            let (reported, outcome) = lower_reasoning_preference_on_route(
+                Some(&caps),
+                Provider::Gemini,
+                None,
+                Some(&route),
+                EffortLevel::Medium,
+                &mut params,
+            );
+            assert_eq!(
+                reported,
+                ReasoningLoweringBaseline::Explicit(EffortLevel::Xhigh),
+                "{kind:?}: the request-local level is the one the copy sent"
+            );
+            assert_eq!(
+                outcome,
+                ReasoningLoweringOutcome::Applied(EffortLevel::Medium),
+                "{kind:?}"
+            );
+            let tag = gemini_tag(params);
+            assert_eq!(tag.resolved_thinking_level, None, "{kind:?}");
+            assert_eq!(
+                tag.thinking.and_then(|thinking| thinking.thinking_level),
+                Some(GeminiThinkingLevel::Medium),
+                "{kind:?}"
+            );
+
+            let mut absent = None;
+            let (reported, outcome) = lower_reasoning_preference_on_route(
+                Some(&caps),
+                Provider::Gemini,
+                None,
+                Some(&route),
+                EffortLevel::Xhigh,
+                &mut absent,
+            );
+            assert_eq!(reported, ReasoningLoweringBaseline::ProviderDefault);
+            assert_eq!(
+                outcome,
+                ReasoningLoweringOutcome::Applied(EffortLevel::Xhigh),
+                "{kind:?}"
+            );
+            assert_eq!(
+                gemini_tag(absent),
+                GeminiProviderTag {
+                    resolved_thinking_level: Some(GeminiResolvedThinkingLevel::Xhigh),
+                    ..Default::default()
+                },
+                "{kind:?}"
+            );
+        }
+
+        let chat_baseline = Some(ProviderParamsOverride {
+            temperature: Some(0.2),
+            ..Default::default()
+        });
+        for (label, route, baseline) in [
+            (
+                "a route the client does not observe",
+                None,
+                baseline.clone(),
+            ),
+            (
+                "code assist",
+                Some(observed(
+                    GoogleBackendKind::GoogleCodeAssist,
+                    ModelApi::GenerateContent,
+                    AccountLevelStatement::NotApplicable,
+                )),
+                baseline,
+            ),
+            (
+                "copilot chat completions",
+                Some(observed(
+                    GoogleBackendKind::Copilot,
+                    ModelApi::ChatCompletions,
+                    AccountLevelStatement::Stated(LEVELS.to_vec()),
+                )),
+                chat_baseline,
+            ),
+        ] {
+            let mut params = baseline.clone();
+            let (_, outcome) = lower_reasoning_preference_on_route(
+                Some(&caps),
+                Provider::Gemini,
+                None,
+                route.as_ref(),
+                EffortLevel::Xhigh,
+                &mut params,
+            );
+            assert_eq!(
+                outcome,
+                ReasoningLoweringOutcome::NotApplied(ReasoningNotAppliedReason::UnsupportedLevel),
+                "{label}"
+            );
+            assert_eq!(params, baseline, "{label}: the copy is as it was");
+
+            let (_, outcome) = lower_reasoning_preference_on_route(
+                Some(&caps),
+                Provider::Gemini,
+                None,
+                route.as_ref(),
+                EffortLevel::High,
+                &mut params,
+            );
+            assert_eq!(
+                outcome,
+                ReasoningLoweringOutcome::Applied(EffortLevel::High),
+                "{label}: high still applies"
+            );
+        }
+    }
+
+    /// On the direct route that is only assumed, for a client that reports
+    /// no route, a Gemini level the thinking level cannot name is never
+    /// written, whatever the copy carries so far: the row states it and the
+    /// direct route would take it, and still the preference is reported as
+    /// not applied and the copy is as it was. A level the thinking level
+    /// names is applied there as before. Where the direct route refuses the
+    /// level, the reason is the one it reported before the level could be
+    /// sent: a row that does not state it, a model without a row, a baseline
+    /// that turns reasoning off or carries a thinking budget. Another
+    /// family's `xhigh` is its own typed field and is applied on the assumed
+    /// route as before.
+    #[test]
+    fn a_level_only_an_observed_route_can_carry_is_never_written_on_an_assumed_route() {
+        const LOW_TO_XHIGH: &[EffortLevel] = &[
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Xhigh,
+        ];
+        let states_xhigh = caps(Provider::Gemini, false, LOW_TO_XHIGH);
+        let low_to_high = caps(Provider::Gemini, false, GEMINI_LEVELS);
+        let session_level = ProviderParamsOverride {
+            reasoning_effort: Some(EffortLevel::High),
+            ..Default::default()
+        };
+        let explicit_level = ProviderParamsOverride {
+            provider_tag: Some(ProviderTag::Gemini(GeminiProviderTag {
+                thinking_level: Some(GeminiThinkingLevel::Low),
+                top_k: Some(20),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let reasoning_off = ProviderParamsOverride {
+            reasoning: Some(ReasoningMode::Off),
+            ..Default::default()
+        };
+        let budget = ProviderParamsOverride {
+            thinking_budget_tokens: Some(4096),
+            ..Default::default()
+        };
+
+        for (label, capabilities, params, reason) in [
+            (
+                "the row states the level, an absent copy",
+                Some(&states_xhigh),
+                None,
+                ReasoningNotAppliedReason::UnsupportedLevel,
+            ),
+            (
+                "the row states the level, a session level",
+                Some(&states_xhigh),
+                Some(&session_level),
+                ReasoningNotAppliedReason::UnsupportedLevel,
+            ),
+            (
+                "the row states the level, an explicit thinking level",
+                Some(&states_xhigh),
+                Some(&explicit_level),
+                ReasoningNotAppliedReason::UnsupportedLevel,
+            ),
+            (
+                "a row that does not state the level",
+                Some(&low_to_high),
+                None,
+                ReasoningNotAppliedReason::UnsupportedLevel,
+            ),
+            (
+                "a model without a row",
+                None,
+                None,
+                ReasoningNotAppliedReason::NoCatalogFact,
+            ),
+            (
+                "reasoning turned off",
+                Some(&states_xhigh),
+                Some(&reasoning_off),
+                ReasoningNotAppliedReason::ReasoningDisabledByBaseline,
+            ),
+            (
+                "a thinking budget",
+                Some(&states_xhigh),
+                Some(&budget),
+                ReasoningNotAppliedReason::UnsupportedLevel,
+            ),
+        ] {
+            let mut copy = params.cloned();
+            let (_, outcome) = lower_reasoning_preference(
+                capabilities,
+                Provider::Gemini,
+                EffortLevel::Xhigh,
+                &mut copy,
+            );
+            assert_eq!(
+                outcome,
+                ReasoningLoweringOutcome::NotApplied(reason),
+                "{label}"
+            );
+            assert_eq!(copy, params.cloned(), "{label}: the copy is as it was");
+        }
+
+        // A level the thinking level names is applied on the assumed route.
+        for level in [EffortLevel::Low, EffortLevel::Medium, EffortLevel::High] {
+            let mut copy = None;
+            let (_, outcome) =
+                lower_reasoning_preference(Some(&states_xhigh), Provider::Gemini, level, &mut copy);
+            assert_eq!(
+                outcome,
+                ReasoningLoweringOutcome::Applied(level),
+                "{level:?}"
+            );
+            assert_eq!(
+                gemini_tag(copy).thinking_level,
+                GeminiThinkingLevel::from_effort_level(level),
+                "{level:?}"
+            );
+        }
+
+        // Another family's `xhigh` is its own typed field.
+        const OPENAI_XHIGH: &[EffortLevel] = &[EffortLevel::High, EffortLevel::Xhigh];
+        let openai = caps(Provider::OpenAI, true, OPENAI_XHIGH);
+        let mut copy = None;
+        let (_, outcome) = lower_reasoning_preference(
+            Some(&openai),
+            Provider::OpenAI,
+            EffortLevel::Xhigh,
+            &mut copy,
+        );
+        assert_eq!(
+            outcome,
+            ReasoningLoweringOutcome::Applied(EffortLevel::Xhigh)
         );
     }
 

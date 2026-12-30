@@ -6,14 +6,16 @@
  */
 
 // Type-only import (erased at runtime — no module cycle).
-import type { ToolArtifactRef, ToolHandler } from "./models.js";
+import type { ToolArtifactRef, ToolDiscovery, ToolHandler } from "./models.js";
 import {
   parseToolArtifactRef,
   toolArtifactRefToWire,
   validateToolArtifactRef,
+  validateToolDiscovery,
 } from "./models.js";
 // errors.ts imports nothing, so this runtime import adds no cycle.
 import { ContractMismatchError } from "./errors.js";
+import { readPresentationGroup } from "./identities.js";
 
 // -- Helpers (internal) ---------------------------------------------------
 
@@ -190,6 +192,31 @@ export interface StatusResult {
    * could not be read.
    */
   readonly mobAnnouncements?: MobAnnouncementsStatus | null;
+  /**
+   * The members whose last wake ended retryable and that have not come up
+   * since (`retrying_members`): absent when there is none, and for a
+   * gateway that predates the list.
+   */
+  readonly retryingMembers?: readonly RetryingMember[];
+  /**
+   * Present when the gateway could not list those members
+   * (`retrying_members_error`): the list is then unknown, not empty.
+   */
+  readonly retryingMembersError?: string;
+}
+
+/**
+ * A member whose last wake ended with a retryable failure and that has not
+ * come up since. Such a member is not broken: it serves nothing until a wake
+ * of it ends live. The runtime wakes it again itself where it owes the member
+ * its start; a member that is owed none is woken by its next delivery. `kind`
+ * is the kind of that failure, never its text: `resume_gate_unavailable`,
+ * `hosting_claim_held`, `wake_timed_out` or `build_preparation_refused`. A
+ * later gateway may name another kind.
+ */
+export interface RetryingMember {
+  readonly memberId: string;
+  readonly kind: string;
 }
 
 export function parseStatusResult(raw: unknown): StatusResult {
@@ -202,6 +229,17 @@ export function parseStatusResult(raw: unknown): StatusResult {
     ...(storage !== undefined ? { storage } : {}),
     ...(d.mob_announcements !== undefined
       ? { mobAnnouncements: parseOptionalMobAnnouncementsStatus(d.mob_announcements) }
+      : {}),
+    ...(Array.isArray(d.retrying_members)
+      ? {
+          retryingMembers: asRecordArray(d.retrying_members).map((entry) => ({
+            memberId: String(entry.member_id ?? ""),
+            kind: String(entry.kind ?? ""),
+          })),
+        }
+      : {}),
+    ...(typeof d.retrying_members_error === "string"
+      ? { retryingMembersError: d.retrying_members_error }
       : {}),
   };
 }
@@ -357,6 +395,47 @@ export interface SpawnResult {
 /** Alias for backward compatibility. */
 export type SpawnMemberResult = SpawnResult;
 
+/**
+ * Whether the phases of a spawned member's kickoff are told to its wired
+ * peers: `"wired_peers"`, which is what a spawn that states nothing does, or
+ * `"off"`.
+ */
+export type KickoffNotices = "wired_peers" | "off";
+
+/** The values of {@link KickoffNotices}. */
+export const KICKOFF_NOTICES: readonly KickoffNotices[] = [
+  "wired_peers",
+  "off",
+];
+
+/** What `MobHandle.spawnProfileMember` takes beside the profile and the id. */
+export interface ProfileMemberSpawnOptions {
+  /** The member's first message. */
+  readonly initialMessage?: string;
+  /**
+   * Whether the phases of the member's kickoff are told to its wired peers.
+   * Left out, the spawn states nothing and the peers are told.
+   */
+  readonly kickoffNotices?: KickoffNotices;
+}
+
+/** Result of spawning a member from one of the mob's profiles. */
+export interface ProfileMemberSpawnResult {
+  readonly accepted: boolean;
+  /** The member the gateway seated. */
+  readonly meerkatId: string;
+}
+
+export function parseProfileMemberSpawnResult(
+  raw: unknown,
+): ProfileMemberSpawnResult {
+  const d = asRecord(raw);
+  return {
+    accepted: Boolean(d.accepted),
+    meerkatId: String(d.meerkat_id ?? ""),
+  };
+}
+
 export function parseSpawnResult(raw: unknown): SpawnResult {
   const d = asRecord(raw);
   return {
@@ -472,32 +551,71 @@ export function parseRoutingResolution(raw: unknown): RoutingResolution {
 
 // -- DeliveryResult -------------------------------------------------------
 
+export type DeliveryStatus = "sent" | "failed" | "unconfirmed";
+
+export interface DeliveryAttempt {
+  readonly attempt: number;
+  readonly status: DeliveryStatus;
+  readonly backoffMs: number;
+}
+
+/** One dispatch. "sent" confirms acceptance by the adapter only. */
 export interface DeliveryResult {
-  readonly delivered: boolean;
+  /** Null when no supported receipt evidence was supplied. */
+  readonly receiptContract: "adapter_receipt_v1" | null;
   readonly deliveryId: string;
+  readonly status: DeliveryStatus;
+  readonly routeId: string;
+  readonly recipient: string;
+  readonly sink: string;
+  readonly targetModule: string;
+  readonly payload: unknown;
+  readonly attempts: readonly DeliveryAttempt[];
+  readonly firstAttemptMs: number;
+  readonly finalAttemptMs: number;
+  readonly idempotencyKey: string | null;
+  readonly sinkAdapter: string | null;
+  readonly mobId: string | null;
 }
 
 export function parseDeliveryResult(raw: unknown): DeliveryResult {
   const d = asRecord(raw);
+  // Even one plausible attempt could be synthesized by a legacy gateway.
+  // Check each record independently, including rows returned from history.
+  const row = Array.isArray(d.attempts) && d.attempts.length === 1 ? asRecord(d.attempts[0]) : {};
+  const status = d.status;
+  const observed = d.receipt_contract === "adapter_receipt_v1"
+    && (status === "sent" || status === "failed" || status === "unconfirmed")
+    && row.attempt === 1 && row.status === status && row.backoff_ms === 0;
   return {
-    delivered: Boolean(d.delivered),
+    receiptContract: observed ? "adapter_receipt_v1" : null,
     deliveryId: String(d.delivery_id ?? ""),
+    status: observed ? status : "unconfirmed",
+    routeId: String(d.route_id ?? ""),
+    recipient: String(d.recipient ?? ""),
+    sink: String(d.sink ?? ""),
+    targetModule: String(d.target_module ?? ""),
+    payload: d.payload,
+    attempts: observed ? [{ attempt: 1, status, backoffMs: 0 }] : [],
+    firstAttemptMs: Number(d.first_attempt_ms ?? 0),
+    finalAttemptMs: Number(d.final_attempt_ms ?? 0),
+    idempotencyKey: typeof d.idempotency_key === "string" ? d.idempotency_key : null,
+    sinkAdapter: observed && typeof d.sink_adapter === "string" ? d.sink_adapter : null,
+    mobId: typeof d.mob_id === "string" ? d.mob_id : null,
   };
 }
 
 // -- DeliveryHistoryResult ------------------------------------------------
 
 export interface DeliveryHistoryResult {
-  readonly deliveries: readonly Record<string, unknown>[];
+  readonly deliveries: readonly DeliveryResult[];
 }
 
 export function parseDeliveryHistoryResult(
   raw: unknown,
 ): DeliveryHistoryResult {
   const d = asRecord(raw);
-  return {
-    deliveries: asRecordArray(d.deliveries),
-  };
+  return { deliveries: asRecordArray(d.deliveries).map(parseDeliveryResult) };
 }
 
 // -- MemoryQueryResult ----------------------------------------------------
@@ -572,6 +690,25 @@ export interface AgentMemoryRecord {
    * names one version. Absent with a provider that keeps no record ids.
    */
   readonly recordId?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch: the
+   * time after which it is due for a second look. Absent for a record that
+   * holds none.
+   */
+  readonly reviewByMs?: number;
+  /**
+   * Why the review-by time a remember named was not stored. The record was
+   * written all the same. Absent when the time was stored or none was named.
+   */
+  readonly reviewByNotStored?: string;
+  /**
+   * The same reason as a token: `held` (the write gate holds what the
+   * author writes), `storage_of_a_later_version` (the realm's storage of the
+   * times is of a later version than the gateway knows), `not_supported`
+   * (the memory provider keeps no times), `refused` or `failed`. A token of
+   * a gateway newer than this SDK is kept as it is.
+   */
+  readonly reviewByNotStoredKind?: string;
 }
 
 export interface AgentMemoryForgetResult {
@@ -597,6 +734,55 @@ function recordIdMember(
   return { recordId };
 }
 
+/**
+ * The optional `review_by_ms` of an agent memory answer: `undefined` when
+ * the answer names none, `null` when it says the record holds no time now,
+ * and the time otherwise.
+ */
+function reviewByMsOf(
+  d: Record<string, unknown>,
+  context: string,
+): number | null | undefined {
+  const reviewByMs = d.review_by_ms;
+  if (reviewByMs === undefined || reviewByMs === null) return reviewByMs;
+  if (typeof reviewByMs !== "number" || !Number.isInteger(reviewByMs) || reviewByMs < 0) {
+    throw new Error(`${context}.review_by_ms must be a non-negative integer`);
+  }
+  return reviewByMs;
+}
+
+/**
+ * The optional `review_by_not_stored` and `review_by_not_stored_kind` of an
+ * agent memory answer, as `reviewByNotStored` and `reviewByNotStoredKind`
+ * members.
+ */
+function reviewByNotStoredMember(
+  d: Record<string, unknown>,
+  context: string,
+): { readonly reviewByNotStored?: string; readonly reviewByNotStoredKind?: string } {
+  const reason = d.review_by_not_stored;
+  if (reason !== undefined && reason !== null && typeof reason !== "string") {
+    throw new Error(`${context}.review_by_not_stored must be a string`);
+  }
+  const kind = d.review_by_not_stored_kind;
+  if (kind !== undefined && kind !== null && typeof kind !== "string") {
+    throw new Error(`${context}.review_by_not_stored_kind must be a string`);
+  }
+  return {
+    ...(typeof reason === "string" ? { reviewByNotStored: reason } : {}),
+    ...(typeof kind === "string" ? { reviewByNotStoredKind: kind } : {}),
+  };
+}
+
+/** The review-by time a record holds, as a `reviewByMs` member. */
+function heldReviewByMember(
+  d: Record<string, unknown>,
+  context: string,
+): { readonly reviewByMs?: number } {
+  const reviewByMs = reviewByMsOf(d, context);
+  return reviewByMs === undefined || reviewByMs === null ? {} : { reviewByMs };
+}
+
 export interface AgentMemoryRecallResult {
   readonly records: readonly AgentMemoryRecord[];
 }
@@ -620,6 +806,8 @@ export function parseAgentMemoryRecord(raw: unknown): AgentMemoryRecord {
     createdAtMs,
     updatedAtMs,
     ...recordIdMember(d, "agent_memory_record"),
+    ...heldReviewByMember(d, "agent_memory_record"),
+    ...reviewByNotStoredMember(d, "agent_memory_record"),
   };
 }
 
@@ -694,7 +882,8 @@ export interface AgentMemoryVerdict {
  * `explicitRecallCount` counts recalls an agent made on purpose and
  * `judgedUsefulCount` the usage audits that judged the record load-bearing.
  */
-export interface AgentMemoryRecordUsage {
+export type AgentMemoryRecordUsage = {
+  readonly status?: never;
   readonly injectedCount: number;
   readonly turnInjections: number;
   readonly explicitRecallCount: number;
@@ -702,7 +891,17 @@ export interface AgentMemoryRecordUsage {
   readonly lastInjectedAtMs: number | null;
   readonly lastRecalledAtMs: number | null;
   readonly lastUsefulAtMs: number | null;
-}
+} | {
+  /** The independent turn ledger is available even when lifetime counts are absent. */
+  readonly status: "unmeasured" | "unreadable";
+  readonly turnInjections: number;
+  readonly injectedCount: null;
+  readonly explicitRecallCount: null;
+  readonly judgedUsefulCount: null;
+  readonly lastInjectedAtMs: null;
+  readonly lastRecalledAtMs: null;
+  readonly lastUsefulAtMs: null;
+};
 
 /**
  * A memory record that an open usage-audit verdict stands against.
@@ -810,6 +1009,24 @@ function parseAgentMemoryRecordUsage(raw: unknown): AgentMemoryRecordUsage {
   }
   const d = asRecord(raw);
   const label = "agent_memory_record_usage";
+  if ("status" in d) {
+    if (d.status !== "unmeasured" && d.status !== "unreadable") {
+      throw new Error("agent_memory_record_usage.status must be unreadable or unmeasured");
+    }
+    if (Object.keys(d).some((field) => field !== "status" && field !== "turn_injections")) {
+      throw new Error("agent_memory_record_usage cannot report unavailable counters");
+    }
+    return {
+      status: d.status,
+      turnInjections: countField(d, "turn_injections", label),
+      injectedCount: null,
+      explicitRecallCount: null,
+      judgedUsefulCount: null,
+      lastInjectedAtMs: null,
+      lastRecalledAtMs: null,
+      lastUsefulAtMs: null,
+    };
+  }
   return {
     injectedCount: countField(d, "injected_count", label),
     turnInjections: countField(d, "turn_injections", label),
@@ -909,6 +1126,21 @@ export interface AgentMemoryUpdateResult {
    * provider that keeps no record ids.
    */
   readonly recordId?: string;
+  /**
+   * The record's review-by time after an update that named one, in
+   * milliseconds since the Unix epoch: the time it set or moved, or `null`
+   * once it cleared the time. Absent after an update that named no time,
+   * which leaves the record's time as it was.
+   */
+  readonly reviewByMs?: number | null;
+  /**
+   * Why the review-by change an update named was not stored. The update
+   * stands all the same. Absent when the change was stored or none was
+   * named.
+   */
+  readonly reviewByNotStored?: string;
+  /** The same reason as a token (see `AgentMemoryRecord`). */
+  readonly reviewByNotStoredKind?: string;
 }
 
 /** Manifest row: record metadata without the body (an index, not a dump). */
@@ -921,6 +1153,11 @@ export interface AgentMemoryRecordMeta {
   readonly rank: number | null;
   /** The record's id: `id` names the record's active version. */
   readonly recordId?: string;
+  /**
+   * The record's review-by time, in milliseconds since the Unix epoch.
+   * Absent for a record that holds none.
+   */
+  readonly reviewByMs?: number;
 }
 
 export interface AgentMemoryManifestResult {
@@ -929,10 +1166,13 @@ export interface AgentMemoryManifestResult {
 
 export function parseAgentMemoryUpdateResult(raw: unknown): AgentMemoryUpdateResult {
   const d = asRecord(raw);
+  const reviewByMs = reviewByMsOf(d, "agent_memory_update_result");
   return {
     memoryId: requiredStringField(d, "memory_id", "agent_memory_update_result"),
     supersedes: requiredStringField(d, "supersedes", "agent_memory_update_result"),
     ...recordIdMember(d, "agent_memory_update_result"),
+    ...(reviewByMs === undefined ? {} : { reviewByMs }),
+    ...reviewByNotStoredMember(d, "agent_memory_update_result"),
   };
 }
 
@@ -958,6 +1198,7 @@ export function parseAgentMemoryRecordMeta(raw: unknown): AgentMemoryRecordMeta 
     ageDays,
     rank,
     ...recordIdMember(d, "agent_memory_record_meta"),
+    ...heldReviewByMember(d, "agent_memory_record_meta"),
   };
 }
 
@@ -968,6 +1209,130 @@ export function parseAgentMemoryManifestResult(raw: unknown): AgentMemoryManifes
   }
   return {
     records: d.records.map(parseAgentMemoryRecordMeta),
+  };
+}
+
+/** The open gate a promotion into shared memory waits on. */
+export interface PendingPromotionGate {
+  /**
+   * The approver the gate names: the one id whose decision it takes.
+   * `null` names none.
+   */
+  readonly requestedApprover: string | null;
+  /** When the gate ends undecided. A timeout approves nothing. */
+  readonly deadlineAtMs: number;
+}
+
+/**
+ * What a promotion would publish, whole. `form` is `"record"` (a note that
+ * waits for a review in its own scope) or `"proposal"` (a proposal an agent
+ * filed for a shared scope). `owner` is the agent the source belongs to,
+ * where one is named. The title, description and body are content an agent
+ * wrote, possibly from a session that read untrusted material: show them as
+ * data and do not paste them into an agent's ordinary input.
+ */
+export interface PendingPromotionSource {
+  readonly form: string;
+  readonly scopeKind: string;
+  readonly scopeKey: string;
+  readonly owner: string | null;
+  readonly kind: string;
+  readonly title: string;
+  readonly description: string;
+  readonly body: string;
+  /** Why the source was set aside, where a reason is kept. */
+  readonly quarantineReason: string | null;
+}
+
+/**
+ * One promotion into shared memory that waits on a gating decision.
+ * `pendingId` is the gate's id: what a decision names. `recordId` is the id
+ * of the source, and `scopeKind`/`scopeKey` name the scope the promotion
+ * would publish into. `gate` is `null` once the gate has ended and the
+ * promotion is not settled: nothing decides it then. `source` is `null`
+ * when the store no longer holds the source. The rationale is the steward
+ * model's text: data, like the source.
+ */
+export interface PendingMemoryPromotion {
+  readonly pendingId: string;
+  readonly recordId: string;
+  readonly scopeKind: string;
+  readonly scopeKey: string;
+  readonly rationale: string | null;
+  readonly createdAtMs: number;
+  readonly gate: PendingPromotionGate | null;
+  readonly source: PendingPromotionSource | null;
+}
+
+/** Envelope returned by meta/agent_memory/pending_promotions. */
+export interface PendingMemoryPromotionsResult {
+  readonly realm: string;
+  readonly promotions: readonly PendingMemoryPromotion[];
+}
+
+function stringOrNullField(
+  d: Record<string, unknown>,
+  field: string,
+  label: string,
+): string | null {
+  const value = d[field] ?? null;
+  if (value !== null && typeof value !== "string") {
+    throw new Error(`${label}.${field} must be a string or null`);
+  }
+  return value;
+}
+
+export function parsePendingPromotionGate(raw: unknown): PendingPromotionGate {
+  const d = asRecord(raw);
+  return {
+    requestedApprover: stringOrNullField(d, "requested_approver", "pending_promotion_gate"),
+    deadlineAtMs: requiredNumberField(d, "deadline_at_ms", "pending_promotion_gate"),
+  };
+}
+
+export function parsePendingPromotionSource(raw: unknown): PendingPromotionSource {
+  const d = asRecord(raw);
+  const label = "pending_promotion_source";
+  return {
+    form: requiredStringField(d, "form", label),
+    scopeKind: requiredStringField(d, "scope_kind", label),
+    scopeKey: stringField(d, "scope_key", label),
+    owner: stringOrNullField(d, "owner", label),
+    kind: requiredStringField(d, "kind", label),
+    title: stringField(d, "title", label),
+    description: stringField(d, "description", label),
+    body: stringField(d, "body", label),
+    quarantineReason: stringOrNullField(d, "quarantine_reason", label),
+  };
+}
+
+export function parsePendingMemoryPromotion(raw: unknown): PendingMemoryPromotion {
+  const d = asRecord(raw);
+  const label = "pending_memory_promotion";
+  const gate = d.gate ?? null;
+  const source = d.source ?? null;
+  return {
+    pendingId: requiredStringField(d, "pending_id", label),
+    recordId: requiredStringField(d, "record_id", label),
+    scopeKind: requiredStringField(d, "scope_kind", label),
+    scopeKey: stringField(d, "scope_key", label),
+    rationale: stringOrNullField(d, "rationale", label),
+    createdAtMs: requiredNumberField(d, "created_at_ms", label),
+    gate: gate === null ? null : parsePendingPromotionGate(gate),
+    source: source === null ? null : parsePendingPromotionSource(source),
+  };
+}
+
+export function parsePendingMemoryPromotionsResult(
+  raw: unknown,
+): PendingMemoryPromotionsResult {
+  const d = asRecord(raw);
+  if (!Array.isArray(d.promotions)) {
+    throw new Error("pending_memory_promotions_result.promotions must be an array");
+  }
+  return {
+    realm: requiredStringField(d, "realm", "pending_memory_promotions_result"),
+    promotions: d.promotions.map(parsePendingMemoryPromotion),
   };
 }
 
@@ -1351,6 +1716,13 @@ export function parseGatingWithdrawResult(
 }
 
 // -- GatingAuditEntry -----------------------------------------------------
+
+export interface GatingAuditPage {
+  readonly entries: GatingAuditEntry[];
+  readonly nextCursor: string | null;
+  readonly gap: boolean;
+  readonly retention: string;
+}
 
 export interface GatingAuditEntry {
   readonly auditId: string;
@@ -1829,6 +2201,19 @@ export function eventQueryToDict(query: EventQuery): Record<string, unknown> {
   return d;
 }
 
+/** What `MobHandle.queryEvents` takes beside its query. */
+export interface QueryEventsOptions {
+  /**
+   * Refuse the query, instead of answering the rows that are left, when
+   * rows of its selection were dropped before the first row the event log
+   * still holds. It matters to a query with no `afterSeq` (or with 0), which
+   * is otherwise answered whatever the log holds: a caller that needs its
+   * selection from the first row on, to sum it for one, asks for this and
+   * gets an `EventLogHistoryTrimmedError` when the start is gone.
+   */
+  readonly requireComplete?: boolean;
+}
+
 // -- MobStructuralEvent ---------------------------------------------------
 
 /**
@@ -2184,6 +2569,15 @@ export interface RichMemberSnapshot {
   readonly currentSessionId: string | null;
   readonly peerConnectivity: PeerConnectivitySnapshot | null;
   readonly progress: MemberProgressSnapshot | null;
+  /**
+   * The member's kickoff state as the gateway answered it, when the member
+   * has one: `phase` (`pending`, `starting`, `callback_pending`, `started`,
+   * `failed` or `cancelled`), `error` when the kickoff failed, and
+   * `updated_at`. It is the place a host reads a kickoff's outcome for a
+   * member spawned with `kickoffNotices: "off"`, whose peers are told
+   * nothing of it. `null` when the member has no kickoff.
+   */
+  readonly kickoff?: Readonly<Record<string, unknown>> | null;
 }
 
 /**
@@ -2315,6 +2709,12 @@ export function parseRichMemberSnapshot(raw: unknown): RichMemberSnapshot {
     progress:
       typeof d.progress === "object" && d.progress !== null
         ? parseMemberProgressSnapshot(d.progress)
+        : null,
+    kickoff:
+      typeof d.kickoff === "object" &&
+      d.kickoff !== null &&
+      !Array.isArray(d.kickoff)
+        ? { ...(d.kickoff as Record<string, unknown>) }
         : null,
   };
 }
@@ -3281,6 +3681,14 @@ export interface DurableAgentSpec {
   readonly profile: string;
   readonly addressability: string;
   readonly displayName: string | null;
+  /**
+   * The agent's labels. For the keys named here a roster provider's entry
+   * is the authority, also over the value a build customizer gives such a
+   * key: every seat of the agent's member carries them, and at the next
+   * roster pass (a start, or `reconcileIdentity`) each label named here is
+   * set on the member, which keeps its conversation. A label only taken
+   * out stays on the member until the agent is respawned.
+   */
   readonly labels: Readonly<Record<string, string>>;
   readonly context: unknown | null;
   readonly additionalInstructions: readonly string[];
@@ -3573,6 +3981,12 @@ export interface ExternalToolDef {
   readonly inputSchema: Record<string, unknown>;
   /** Installed artifact this handler came from; verified by the gateway. */
   readonly artifact?: ToolArtifactRef;
+  /**
+   * Whether the tool may wait behind the member's deferred tool catalog
+   * (`"deferred"`) or is sent with every request (`"inline"`). Absent: unsaid,
+   * and the gateway sends the tool with every request.
+   */
+  readonly discovery?: ToolDiscovery;
 }
 
 export function parseExternalToolDef(raw: unknown): ExternalToolDef {
@@ -3582,9 +3996,13 @@ export function parseExternalToolDef(raw: unknown): ExternalToolDef {
     description: String(d.description ?? ""),
     inputSchema: asRecord(d.input_schema),
   };
-  return d.artifact !== undefined && d.artifact !== null
-    ? { ...tool, artifact: parseToolArtifactRef(d.artifact) }
-    : tool;
+  const withArtifact: ExternalToolDef =
+    d.artifact !== undefined && d.artifact !== null
+      ? { ...tool, artifact: parseToolArtifactRef(d.artifact) }
+      : tool;
+  return d.discovery !== undefined && d.discovery !== null
+    ? { ...withArtifact, discovery: d.discovery as ToolDiscovery }
+    : withArtifact;
 }
 
 export function externalToolDefToDict(
@@ -3596,6 +4014,7 @@ export function externalToolDefToDict(
     input_schema: tool.inputSchema,
   };
   if (tool.artifact !== undefined) out.artifact = toolArtifactRefToWire(tool.artifact);
+  if (tool.discovery !== undefined) out.discovery = validateToolDiscovery(tool.discovery);
   return out;
 }
 
@@ -3672,6 +4091,12 @@ export interface AgentBuildDraftToolOptions {
   inputSchema?: Record<string, unknown>;
   /** Installed artifact this handler came from; verified by the gateway. */
   artifact?: ToolArtifactRef;
+  /**
+   * `"deferred"` lets the tool wait behind the member's deferred tool
+   * catalog; without it the tool is sent with every request, as before. Only
+   * the options form takes it.
+   */
+  discovery?: ToolDiscovery;
 }
 
 export interface AgentBuildDraft {
@@ -3764,6 +4189,7 @@ export function parseAgentBuildDraft(raw: unknown): AgentBuildDraft {
       const description = options.description ?? "";
       const inputSchema = options.inputSchema ?? { type: "object" };
       const artifact = options.artifact;
+      const discovery = options.discovery;
       if (typeof name !== "string") {
         throw new TypeError(
           `tool name must be a string, got ${typeof name}: ${String(name)}`,
@@ -3775,13 +4201,19 @@ export function parseAgentBuildDraft(raw: unknown): AgentBuildDraft {
         );
       }
       // Build and validate the replacement first: a refused registration
-      // leaves the previous definition, artifact and handler untouched.
-      const replacement: ExternalToolDef =
+      // leaves the previous definition, artifact, discovery and handler
+      // untouched.
+      const described: ExternalToolDef =
         artifact !== undefined
           ? { name, description, inputSchema, artifact: validateToolArtifactRef(artifact) }
           : { name, description, inputSchema };
+      const replacement: ExternalToolDef =
+        discovery !== undefined
+          ? { ...described, discovery: validateToolDiscovery(discovery) }
+          : described;
       // Registering a name again replaces its definition wholesale: a
-      // registration without an artifact never inherits the previous one's.
+      // registration without an artifact never inherits the previous one's,
+      // nor its discovery.
       const existing = externalTools.findIndex((tool) => tool.name === name);
       if (existing >= 0) externalTools.splice(existing, 1);
       externalTools.push(replacement);
@@ -4800,6 +5232,70 @@ function parseIdentityViewParts(d: Record<string, unknown>): {
   };
 }
 
+/**
+ * One member of the roster as the Console lists it
+ * (`meta/console/list_identities`). `sessionId` is the member's current
+ * durable binding, which makes the listing the identity to session map.
+ *
+ * `labels` are display data, as the Console shows them. Under `role` it
+ * lists the member's role in its mob (the name of its profile), whatever
+ * label named `role` the member carries; an agent with no live member is
+ * listed with its profile there, unless its declared labels name a role.
+ * No label is instruction authority: a member's instructions come from the
+ * mob definition the runtime was started with and the projected roster.
+ */
+export interface ConsoleIdentityRecord {
+  readonly identity: string;
+  readonly displayName: string;
+  /** The key of the runtime that holds the member. */
+  readonly runtimeKey: string;
+  /** The member's runtime id there, the `agentRuntimeId` of its status. */
+  readonly runtimeMemberId: string;
+  /** `addressable`, `hidden`, `retired_readable` or `unreachable`. */
+  readonly visibility: string;
+  readonly addressable: boolean;
+  /** The member's health as the gateway words it (`ready`, for one). */
+  readonly health: string;
+  /** The member's current session; `null` when it has none. */
+  readonly sessionId: string | null;
+  /** The members it is wired to. */
+  readonly topologyPeers: readonly string[];
+  readonly labels: Readonly<Record<string, string>>;
+  /**
+   * Core's mob member id of the identity's last binding (Meta's comms-safe
+   * encoding of the identity), as on {@link IdentityStatus.memberId}; `null`
+   * when unknown, and for a raw runtime-alias record.
+   */
+  readonly memberId: string | null;
+  /** Display-only group, independent of the legacy group label. */
+  readonly presentationGroup?: string;
+}
+
+/**
+ * A record of `meta/console/list_identities`. A record that names no
+ * identity is refused: nothing could be addressed by it.
+ */
+export function parseConsoleIdentityRecord(raw: unknown): ConsoleIdentityRecord {
+  const d = asRecord(raw);
+  if (typeof d.identity !== "string") {
+    throw new ContractMismatchError("a Console identity record names no identity");
+  }
+  return {
+    identity: d.identity,
+    displayName: String(d.display_name ?? ""),
+    runtimeKey: String(d.runtime_key ?? ""),
+    runtimeMemberId: String(d.runtime_member_id ?? ""),
+    visibility: String(d.visibility ?? ""),
+    addressable: d.addressable === true,
+    health: String(d.health ?? ""),
+    sessionId: typeof d.session_id === "string" ? d.session_id : null,
+    topologyPeers: asStringArray(d.topology_peers),
+    labels: asStringRecord(d.labels),
+    ...readPresentationGroup(d.presentation_group, "Console identity record"),
+    memberId: typeof d.member_id === "string" ? d.member_id : null,
+  };
+}
+
 export function identityConvergenceToDict(
   convergence: IdentityConvergence,
 ): Record<string, unknown> {
@@ -5101,9 +5597,9 @@ export interface WorkGraphItem {
   readonly externalRefs: readonly WorkGraphExternalRef[];
   readonly evidenceRefs: readonly WorkGraphEvidenceRef[];
   /**
-   * Not a member of the item: set only on the item a write returns (claim,
-   * release, close, block, add evidence, policy escalation), when that write
-   * committed and the item's targets could not be read after it.
+   * The SDK sets this on the returned item when a claim, release, close,
+   * block, unblock, evidence addition or policy escalation committed but
+   * the gateway could not read the item's targets afterward.
    */
   readonly targetsNotRead?: WorkGraphTargetsNotRead;
 }
@@ -6915,6 +7411,30 @@ export function supportsMobAddressing(
 }
 
 /**
+ * The `meta/capabilities` feature capability that says the gateway reads how
+ * much a declared event log keeps.
+ */
+export const EVENT_LOG_RETENTION = "event_log_retention" as const;
+
+/**
+ * Whether this gateway reads how much a declared event log keeps: its
+ * `featureCapabilities` name `"event_log_retention"`. Takes a
+ * {@link CapabilitiesResult} or its `featureCapabilities`. A gateway without
+ * it ignores `max_events`, `max_bytes` and `unbounded` in the event log
+ * declaration and keeps every event, and it never refuses a query's cursor.
+ * A launch that declared one of those keys checks this once `meta/init` has
+ * settled and is refused without it.
+ */
+export function supportsEventLogRetention(
+  capabilities: CapabilitiesResult | readonly string[],
+): boolean {
+  const features = Array.isArray(capabilities)
+    ? (capabilities as readonly string[])
+    : (capabilities as CapabilitiesResult).featureCapabilities;
+  return features.includes(EVENT_LOG_RETENTION);
+}
+
+/**
  * The `meta/capabilities` feature capability that says the gateway serves
  * the hosting calls (`meta/mobs/*`).
  */
@@ -6933,6 +7453,28 @@ export function supportsHostedMobs(
     ? (capabilities as readonly string[])
     : (capabilities as CapabilitiesResult).featureCapabilities;
   return features.includes(HOSTED_MOBS);
+}
+
+/**
+ * The `meta/capabilities` feature capability that says the gateway serves
+ * the Console's MCP door (`POST /console/mcp`).
+ */
+export const CONSOLE_MCP = "console_mcp" as const;
+
+/**
+ * Whether this gateway serves the Console's MCP door: its
+ * `featureCapabilities` name `"console_mcp"`. Takes a
+ * {@link CapabilitiesResult} or its `featureCapabilities`. A gateway serves
+ * the door only when its launch asked for it (`MetaBuilder.consoleMcp`);
+ * `MetaRuntime.consoleMcpUrl` is the door's address.
+ */
+export function supportsConsoleMcp(
+  capabilities: CapabilitiesResult | readonly string[],
+): boolean {
+  const features = Array.isArray(capabilities)
+    ? (capabilities as readonly string[])
+    : (capabilities as CapabilitiesResult).featureCapabilities;
+  return features.includes(CONSOLE_MCP);
 }
 
 /**
@@ -7527,5 +8069,263 @@ export function parseMobDestroyResult(raw: unknown): MobDestroyResult {
   return {
     mobId: answer.mob_id,
     destroyReport: hostingReport(answer.destroy_report, "MobDestroyResult.destroy_report"),
+  };
+}
+
+// -- A mob's member hosts (`meta/mob_hosts/*`) --------------------------------
+
+/**
+ * The bind phases this SDK knows: a host whose bind is open or failed
+ * (`requested`: nothing is committed for it) and a bound host. The mob may
+ * gain phases; a word this SDK does not know is kept as it came.
+ */
+export type MobHostBindPhase = "requested" | "bound";
+
+/**
+ * What a bound member host declared it can do, as the mob recorded it at the
+ * bind.
+ *
+ * `resolvableProviders` names the providers the host can build a member for;
+ * the vocabulary is open, and a name this SDK does not know is kept.
+ * `liveEndpoint` is the host's live base URL, and `null` for a host that
+ * serves no live channel. `trackedInputCancel` is false for a host that did
+ * not state it. `memberWorkOrders` is true for a host that declared that
+ * members placed on it may act on work orders offered to them, and absent
+ * for a host that did not state it.
+ */
+export interface MobHostCapabilities {
+  readonly protocolMin: number;
+  readonly protocolMax: number;
+  readonly engineVersion: string;
+  readonly durableSessions: boolean;
+  readonly autonomousMembers: boolean;
+  readonly hardCancelMember: boolean;
+  readonly trackedInputCancel: boolean;
+  readonly memoryStore: boolean;
+  readonly mcp: boolean;
+  readonly approvalForwarding: boolean;
+  readonly resolvableProviders: readonly string[];
+  readonly liveEndpoint: string | null;
+  readonly memberWorkOrders?: boolean;
+}
+
+/**
+ * One member host a mob tracks, as `meta/mob_hosts/list` answers it.
+ *
+ * `hostId` is the host's id: the value a bind answers, a revoke takes and an
+ * agent's `placement` names. `bindPhase` is `"bound"` or `"requested"` (a
+ * bind that is open, was refused or is unfinished: the mob committed nothing
+ * for the host. A revoke clears the entry of a refused bind; an unfinished
+ * bind, one whose outcome is not known, is settled by binding again); a word
+ * this SDK does not know is kept as it came, and `bound` says whether the mob
+ * holds a committed binding.
+ *
+ * `endpoint`, `authorityEpoch` and `capabilities` are the facts a bind
+ * commits. They are `null` for a host that is not bound: nothing is known of
+ * them, which is not an empty endpoint or a host without capabilities.
+ *
+ * `controlReachability` (`"reachable"`, `"stale"`, `"unreachable"` or
+ * `"unknown"`), `lastSeenMs` and `freshnessReason` are what this gateway
+ * observed of the host since it started; `null` until it has observed the
+ * host once. They are an observation, never a fact of the binding.
+ *
+ * `materializedMemberCount` counts the members the mob placed on the host.
+ */
+export interface MobHostStatus {
+  readonly hostId: string;
+  readonly bindPhase: MobHostBindPhase | (string & {});
+  readonly bound: boolean;
+  readonly materializedMemberCount: number;
+  readonly endpoint: string | null;
+  readonly authorityEpoch: number | null;
+  readonly capabilities: MobHostCapabilities | null;
+  readonly controlReachability: string | null;
+  readonly lastSeenMs: number | null;
+  readonly freshnessReason: string | null;
+}
+
+/**
+ * What `meta/mob_hosts/bind` answers for a committed bind: the host's id (the
+ * `placement` of an agent to be placed on it), the capabilities it declared
+ * and the authority epoch the mob recorded for the binding.
+ */
+export interface MobBindHostResult {
+  readonly hostId: string;
+  readonly capabilities: MobHostCapabilities;
+  readonly authorityEpoch: number;
+}
+
+/**
+ * What `meta/mob_hosts/revoke` answers: the id of the revoked host and the
+ * members that were placed on it, whose materializations the revoke ended.
+ * Their placement stays recorded: the mob does not move them to another host.
+ */
+export interface MobRevokeHostResult {
+  readonly hostId: string;
+  readonly releasedMembers: readonly string[];
+}
+
+/**
+ * An answer of a member host call, or a part of one, as an object. The
+ * request left and the gateway acted on it, so an answer that cannot be read
+ * is a `ContractMismatchError`, never a `TypeError` (that is for the caller's
+ * arguments, refused before anything is sent).
+ */
+function hostAnswer(raw: unknown, owner: string): Record<string, unknown> {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new ContractMismatchError(`${owner} must be an object`);
+  }
+  return raw as Record<string, unknown>;
+}
+
+function hostText(answer: Record<string, unknown>, name: string, owner: string): string {
+  const value = answer[name];
+  if (typeof value !== "string" || value === "") {
+    throw new ContractMismatchError(`${owner}.${name} must be a non-empty string`);
+  }
+  return value;
+}
+
+/**
+ * A member that is a string and may be empty: the wire states no more of it
+ * (a host's engine version, for one).
+ */
+function hostString(answer: Record<string, unknown>, name: string, owner: string): string {
+  const value = answer[name];
+  if (typeof value !== "string") {
+    throw new ContractMismatchError(`${owner}.${name} must be a string`);
+  }
+  return value;
+}
+
+function hostOptionalText(
+  answer: Record<string, unknown>,
+  name: string,
+  owner: string,
+): string | null {
+  const value = answer[name];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new ContractMismatchError(`${owner}.${name} must be a string`);
+  }
+  return value;
+}
+
+function hostCount(answer: Record<string, unknown>, name: string, owner: string): number {
+  const value = answer[name];
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+    throw new ContractMismatchError(`${owner}.${name} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function hostOptionalCount(
+  answer: Record<string, unknown>,
+  name: string,
+  owner: string,
+): number | null {
+  const value = answer[name];
+  if (value === undefined || value === null) return null;
+  return hostCount(answer, name, owner);
+}
+
+function hostFlag(answer: Record<string, unknown>, name: string, owner: string): boolean {
+  const value = answer[name];
+  if (typeof value !== "boolean") {
+    throw new ContractMismatchError(`${owner}.${name} must be a boolean`);
+  }
+  return value;
+}
+
+/** Read a host's declared capabilities. Throws `ContractMismatchError` without a part. */
+export function parseMobHostCapabilities(
+  raw: unknown,
+  owner = "MobHostCapabilities",
+): MobHostCapabilities {
+  const answer = hostAnswer(raw, owner);
+  const providers = answer.resolvable_providers ?? [];
+  if (!Array.isArray(providers) || !providers.every((name) => typeof name === "string")) {
+    throw new ContractMismatchError(`${owner}.resolvable_providers must be a list of strings`);
+  }
+  return {
+    protocolMin: hostCount(answer, "protocol_min", owner),
+    protocolMax: hostCount(answer, "protocol_max", owner),
+    engineVersion: hostString(answer, "engine_version", owner),
+    durableSessions: hostFlag(answer, "durable_sessions", owner),
+    autonomousMembers: hostFlag(answer, "autonomous_members", owner),
+    hardCancelMember: hostFlag(answer, "hard_cancel_member", owner),
+    trackedInputCancel:
+      answer.tracked_input_cancel === undefined || answer.tracked_input_cancel === null
+        ? false
+        : hostFlag(answer, "tracked_input_cancel", owner),
+    memoryStore: hostFlag(answer, "memory_store", owner),
+    mcp: hostFlag(answer, "mcp", owner),
+    approvalForwarding: hostFlag(answer, "approval_forwarding", owner),
+    resolvableProviders: [...(providers as string[])],
+    liveEndpoint: hostOptionalText(answer, "live_endpoint", owner),
+    ...(answer.member_work_orders === undefined
+      ? {}
+      : { memberWorkOrders: hostFlag(answer, "member_work_orders", owner) }),
+  };
+}
+
+/** Read one tracked host. Throws `ContractMismatchError` without its id, phase or count. */
+export function parseMobHostStatus(raw: unknown, owner = "MobHostStatus"): MobHostStatus {
+  const answer = hostAnswer(raw, owner);
+  const bindPhase = hostText(answer, "bind_phase", owner);
+  const capabilities = answer.capabilities;
+  return {
+    hostId: hostText(answer, "host_id", owner),
+    bindPhase,
+    bound: bindPhase === "bound",
+    materializedMemberCount: hostCount(answer, "materialized_member_count", owner),
+    endpoint: hostOptionalText(answer, "endpoint", owner),
+    authorityEpoch: hostOptionalCount(answer, "authority_epoch", owner),
+    capabilities:
+      capabilities === undefined || capabilities === null
+        ? null
+        : parseMobHostCapabilities(capabilities, `${owner}.capabilities`),
+    controlReachability: hostOptionalText(answer, "control_reachability", owner),
+    lastSeenMs: hostOptionalCount(answer, "last_seen_ms", owner),
+    freshnessReason: hostOptionalText(answer, "freshness_reason", owner),
+  };
+}
+
+/**
+ * The hosts of a `meta/mob_hosts/list` answer, in the order it gave them. An
+ * answer without its `hosts` is not read as a mob without hosts.
+ */
+export function parseMobHosts(raw: unknown): MobHostStatus[] {
+  const answer = hostAnswer(raw, "meta/mob_hosts/list");
+  if (!Array.isArray(answer.hosts)) {
+    throw new ContractMismatchError("meta/mob_hosts/list.hosts must be a list");
+  }
+  return answer.hosts.map((host, index) =>
+    parseMobHostStatus(host, `meta/mob_hosts/list.hosts[${index}]`),
+  );
+}
+
+/** Read a `meta/mob_hosts/bind` answer. Throws `ContractMismatchError` without its parts. */
+export function parseMobBindHostResult(raw: unknown): MobBindHostResult {
+  const owner = "MobBindHostResult";
+  const answer = hostAnswer(raw, owner);
+  return {
+    hostId: hostText(answer, "host_id", owner),
+    capabilities: parseMobHostCapabilities(answer.capabilities, `${owner}.capabilities`),
+    authorityEpoch: hostCount(answer, "authority_epoch", owner),
+  };
+}
+
+/** Read a `meta/mob_hosts/revoke` answer. Throws `ContractMismatchError` without its parts. */
+export function parseMobRevokeHostResult(raw: unknown): MobRevokeHostResult {
+  const owner = "MobRevokeHostResult";
+  const answer = hostAnswer(raw, owner);
+  const released = answer.released_members;
+  if (!Array.isArray(released) || !released.every((member) => typeof member === "string")) {
+    throw new ContractMismatchError(`${owner}.released_members must be a list of strings`);
+  }
+  return {
+    hostId: hostText(answer, "host_id", owner),
+    releasedMembers: [...(released as string[])],
   };
 }

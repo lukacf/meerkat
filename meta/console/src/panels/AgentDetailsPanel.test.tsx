@@ -56,6 +56,21 @@ describe("status words", () => {
 });
 
 describe("AgentDetailsPanel", () => {
+  it("does not repeat the role as a group when the gateway supplies both", () => {
+    const view = render(
+      <AgentDetailsPanel
+        identity="identity:coordinator"
+        inspect={inspect()}
+        agent={{ ...agent, group: "coordinators" }}
+        stateLabel="active"
+        actions={{}}
+      />,
+    );
+    const summary = view.getByTestId("inspect-summary:identity:coordinator").textContent;
+    expect(summary).toContain("Coordinator");
+    expect(summary).not.toContain("Coordinators");
+  });
+
   it("leads with the display name and role and keeps IDs in collapsed technical details", () => {
     const retire = vi.fn();
     const view = render(
@@ -140,6 +155,29 @@ describe("AgentDetailsPanel", () => {
     expect(view.getByTestId("inspect-panel:identity:coordinator").querySelector(".cc-panel-head .cc-agent__avatar.is-live") !== null).toBe(true);
   });
 
+  it.each([
+    ["broken", "active", "Broken", "Broken"],
+    ["active", "broken", "Broken", "Broken"],
+    ["active", "needs repair", "Needs repair", "Its saved session"],
+    ["needs_repair", "active", "Needs repair", "Its saved session"],
+    ["stopped", "active", "Stopped", "Retired"],
+    ["active", "retired", "Retired", "Retired"],
+  ])("agrees across the badge and overview with roster %s and details %s", (member, label, badge, summary) => {
+    const busy: ConsoleAgent = {
+      ...agent, state: member, response_phase: "tool-executing",
+      progress: { run_state: "run_open", in_flight_work: 1, last_progress_at_ms: NOW - 30_000, last_progress_event: "became_busy", health: "healthy" },
+    };
+    const view = render(
+      <AgentDetailsPanel identity="identity:coordinator" inspect={inspect({ state: label })} agent={busy} stateLabel={label} actions={{}} />,
+    );
+    expect(view.getByTestId("inspect-status:identity:coordinator").textContent).toBe(badge);
+    expect(view.getByTestId("inspect-state:identity:coordinator").textContent).toBe(badge);
+    const now = view.getByTestId("inspect-now:identity:coordinator").querySelector(".agent-details__now");
+    expect(now?.textContent).toContain(summary);
+    expect(now).not.toHaveAttribute("data-live", "true");
+    expect(view.container.querySelector(".cc-panel-head .cc-agent__avatar.is-live")).toBeNull();
+  });
+
   it("says of a broken agent what may bring it back, and never that a respawn or a reset is what it needs", () => {
     // A broken agent is not always one a respawn or a reset brings back: an
     // agent whose record lacks a label its host requires runs again once
@@ -183,6 +221,34 @@ describe("AgentDetailsPanel", () => {
       expect(noteOf(view)).toHaveLength(0);
       view.unmount();
     }
+  });
+
+  it("limits the connections diagram to the visible results and resets it with the owner", () => {
+    const peers = Array.from({ length: 101 }, (_, index) => `identity:team-${index}`);
+    const panel = (id: string) => (
+      <AgentDetailsPanel
+        identity={id} agent={undefined} inspect={inspect({ identity: id, topology_peers: peers })}
+        stateLabel="active" actions={{}}
+      />
+    );
+    const view = render(panel("identity:coordinator"));
+    const count = () => view.container.querySelectorAll(".agent-connections__peer").length;
+    expect(count()).toBe(16);
+    expect(view.queryByTestId("inspect-ego-graph") === null).toBe(true);
+    fireEvent.change(view.getByLabelText("Select range of connections"), { target: { value: "6" } });
+    expect(count()).toBe(5);
+    fireEvent.click(view.getByRole("button", { name: "Map these 5 connections" }));
+    const map = view.getByTestId("inspect-ego-graph");
+    expect(map.getAttribute("aria-label")?.includes("5 connections")).toBe(true);
+    fireEvent.change(view.getByTestId("connections-search"), { target: { value: "team-25" } });
+    expect(map.getAttribute("aria-label")?.includes("1 connection")).toBe(true);
+    expect(count()).toBe(1);
+    fireEvent.change(view.getByTestId("connections-search"), { target: { value: "no such team" } });
+    expect(count()).toBe(0);
+    expect(view.queryByTestId("inspect-ego-graph") === null).toBe(true);
+    view.rerender(panel("identity:second"));
+    expect(count()).toBe(16);
+    expect(view.queryByTestId("inspect-ego-graph") === null).toBe(true);
   });
 
   it("shows a glance at the day, the recent turns part and the ego graph of its peers", () => {
@@ -232,6 +298,29 @@ describe("AgentDetailsPanel", () => {
     const panel = view.getByTestId("inspect-panel:identity:coordinator");
     expect(panel.textContent?.includes("Started by")).toBe(true);
     expect(view.queryByTestId("inspect-ego-edge:identity:analyst:identity:coordinator:lineage") !== null).toBe(true);
+  });
+
+  it.each(["ready", "failed", "asleep"])("shows one pending refresh when the pane is %s", async state => {
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const refresh = vi.fn(() => pending);
+    const ready = state === "ready";
+    const view = render(
+      <AgentDetailsPanel identity="identity:coordinator" inspect={ready ? inspect() : state === "asleep" ? undefined : null}
+        agent={agent} stateLabel={ready ? "active" : null} actions={{}} onRefresh={refresh}
+        asleepTeam={state === "asleep" ? "Operations" : undefined} readAt={ready ? NOW : undefined} />,
+    );
+    const name = ready ? "Refresh agent details" : state === "asleep" ? "Wake and read details" : "Retry";
+    const button = view.getByRole("button", { name });
+    fireEvent.click(button);
+    expect(button.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(button);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(view.getByTestId("inspect-freshness:identity:coordinator").textContent).toBe("Updating");
+    expect(view.container.querySelector(".cc-panel-head__progress") !== null).toBe(true);
+    finish();
+    await waitFor(() => expect(button.hasAttribute("disabled")).toBe(false));
+    if (ready) expect(view.getByTestId("inspect-freshness:identity:coordinator").textContent).toContain("Updated");
   });
 
   it("explains an inspect answer it could not read, with Retry", () => {
@@ -430,6 +519,40 @@ describe("HealthPanel", () => {
     expect(tile.querySelector('.cc-chip[data-tone="live"]')?.textContent).toBe("Working");
     expect(/unknown/i.test(tile.textContent || "")).toBe(false);
     expect(view.getByTestId("health-summary").textContent?.includes("1 working")).toBe(true);
+  });
+
+  it("pages every health state and can find a worker outside the first 24 on both views", () => {
+    const onOpen = vi.fn();
+    const identities = Array.from({ length: 520 }, (_, i) => ({
+      ...rows[1], identity: `worker-${i}`, role: "analyst",
+      display_name: `Regional transfer worker ${String(i + 1).padStart(3, "0")}`,
+    }));
+    const props = { identities, stateLabel: identityStateLabel, onOpen };
+    const view = render(<HealthPanel {...props} />);
+    const cards = () => view.container.querySelectorAll(".health__cell");
+    expect(cards()).toHaveLength(24);
+    fireEvent.click(view.getByTestId("health-glance:stalled"));
+    expect(cards()).toHaveLength(24);
+    const pager = view.getByRole("combobox", { name: "Select range of agents" });
+    fireEvent.change(pager, { target: { value: "21" } });
+    expect(cards()).toHaveLength(16);
+    expect(view.getByTestId("health-identity:worker-519")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Next agents" }));
+    expect(cards()).toHaveLength(16);
+    fireEvent.change(view.getByTestId("health-search"), { target: { value: "Analyst 520" } });
+    expect(cards()).toHaveLength(1);
+    expect(view.queryByRole("combobox")).toBeNull();
+    fireEvent.click(view.getByTestId("health-view:hourly"));
+    const heat = within(view.getByTestId("health-heat"));
+    expect(heat.getAllByRole("rowheader")).toHaveLength(1);
+    fireEvent.click(heat.getByRole("button", { name: "Regional transfer worker 520" }));
+    expect(onOpen.mock.calls).toEqual([["worker-519"]]);
+    fireEvent.click(view.getByTestId("health-clear"));
+    expect(heat.getAllByRole("rowheader")).toHaveLength(24);
+    fireEvent.click(view.getByRole("button", { name: "Next agents" }));
+    expect(heat.getAllByRole("rowheader")[0].textContent).toBe("Regional transfer worker 025");
+    view.rerender(<HealthPanel {...props} identities={identities.slice(0, 3)} />);
+    expect(heat.getAllByRole("rowheader")).toHaveLength(3);
   });
 
   it("says whether the team runs and which modules it loaded", () => {

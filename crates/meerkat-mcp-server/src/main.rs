@@ -261,6 +261,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
 
+                // A line that uses a reserved JSON key is refused before it
+                // is parsed, so that every form of such a key is refused the
+                // same way: a request is answered under its own id.
+                if let Some(refused) = meerkat::surface::RefusedJsonRpcLine::of(line) {
+                    if let Some(answer) = refused.answer()
+                        && writer.send(answer).await.is_err()
+                    {
+                        break Ok(());
+                    }
+                    continue;
+                }
+
                 let request: Value = match serde_json::from_str(line) {
                     Ok(r) => r,
                     Err(e) => {

@@ -526,6 +526,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `peer_send_last_states_b`: `Map<PeerCorrelationId, PeerSendState>`
 - `peer_sends_recording_b`: `Bool`
 - `recovery_discarded_cursor_inputs`: `Set<String>`
+- `op_left_at_owner_reload`: `Set<String>`
 
 ## Inputs
 - `RegisterSession`(session_id: SessionId, runtime_epoch_id: Option<RuntimeEpochId>, initial_run_start_holds: Set<RunStartHoldReason>)
@@ -1006,6 +1007,10 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `PeerSendRecorded`(corr_id: PeerCorrelationId, addressee: PeerId, sent_at_ms: u64)
 - `PeerSendStateObserved`(corr_id: PeerCorrelationId, responder: PeerId, state: PeerSendState)
 - `RecordRecoveryDiscardedCursorInput`(run_id: RunId, input_id: String)
+- `RecordOperationLeftAtOwnerReload`(operation_id: String)
+- `ObserveBoundaryCancellation`(run_id: RunId)
+- `PlanBoundaryCompletion`(run_id: RunId)
+- `ClassifyBuildReleaseIngress`(input_kind: AdmissionInputKind, input_origin: AdmissionInputOriginKind, has_correlation: Bool, continuation_kind: AdmissionContinuationKind)
 
 ## Signals
 - `Initialize`
@@ -1033,7 +1038,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `DurableTailRecoveryCommitAuthorized`(candidate_id: String, disposition: DurableTailRecoveryDisposition, boundary_sequence: u64)
 - `TurnRunFailed`(run_id: RunId, terminal_cause_kind: TurnTerminalCauseKind, error: String)
 - `TurnRunCancelled`(run_id: RunId, reason: TurnCancellationReason)
-- `TurnCheckCompaction`
+- `TurnCheckCompaction`(run_id: RunId)
 - `RequestCancellationAtBoundary`
 - `BoundaryCancelAlreadyPending`
 - `RunStartsHeld`(current_run: Option<RunId>)
@@ -1091,7 +1096,6 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `CompletionResolved`
 - `IngressNotice`
 - `SilentIntentApplied`
-- `CheckCompaction`
 - `RecordTerminalOutcome`
 - `RecordRunAssociation`
 - `RecordBoundarySequence`
@@ -1300,8 +1304,13 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `AgentCompletionCarryOutstandingClassified`(outstanding: Bool)
 - `InputAcknowledgeResolved`(input_id: String, disposition: InputAcknowledgeDisposition)
 - `CompletionNoticeOwedClassified`(owed: Bool)
+- `LiveHeldProviderTurnAbandoned`(channel_id: String, superseding_interaction_id: String, superseding_provider_turn_ref: String)
+- `TurnBoundaryCompletionPlanned`(run_id: RunId, run_hooks: Bool)
+- `TurnExtractionEntered`(run_id: RunId)
+- `BuildReleaseIngressClassified`(existing_only: Bool)
 
 ## Helpers
+- `turn_cancellable`(phase: TurnPhase) -> `Bool`
 - `agent_completion_told_reach`(applied: u64, carried: u64) -> `u64`
 - `runtime_authority_reconcile_decision`(observation_kind: RuntimeAuthorityObservationKind, state: Option<RuntimeLifecycleObservedState>, agent_runtime_id: Option<AgentRuntimeId>, fence_token: Option<FenceToken>, runtime_generation: Option<Generation>, runtime_epoch_id: Option<RuntimeEpochId>, current_run_id: Option<RunId>, pre_run_phase: Option<PreRunPhase>, malformed_reclaim_safe: Bool) -> `RuntimeAuthorityReconcileDecision`
 - `deferred_authority_has_identity`(witness: ToolVisibilityWitness) -> `Bool`
@@ -1409,11 +1418,11 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `SteerAcceptedRunning`: `not_already_tracked`, `live_admission_authorized_steer_lane`
   - `SteerAcceptedRetired`: `not_already_tracked`, `live_admission_authorized_steer_lane`
   - `SteerAcceptedStopped`: `not_already_tracked`, `live_admission_authorized_steer_lane`
-  - `RecoverInputLifecycleIdle`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`
-  - `RecoverInputLifecycleAttached`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`
-  - `RecoverInputLifecycleRunning`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`
-  - `RecoverInputLifecycleRetired`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`
-  - `RecoverInputLifecycleStopped`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`
+  - `RecoverInputLifecycleIdle`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`, `recovered_staged_input_has_run`
+  - `RecoverInputLifecycleAttached`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`, `recovered_staged_input_has_run`
+  - `RecoverInputLifecycleRunning`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`, `recovered_staged_input_has_run`
+  - `RecoverInputLifecycleRetired`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`, `recovered_staged_input_has_run`
+  - `RecoverInputLifecycleStopped`: `recovered_lifecycle_has_admission_witness`, `recovered_recovery_lane_matches_witness`, `recovered_current_lane_matches_phase`, `recovered_queued_order_has_witness`, `recovered_order_recovery_matches_missing_sequence`, `recovered_grouping_matches_phase`, `recovered_terminal_payload_matches_phase`, `recovered_max_attempts_reason_matches_count`, `recovered_max_attempts_reason_matches_policy`, `recovered_staged_input_has_run`
 - Command Effects: `IngressAccepted`
 - Emitted By Transitions: `IngressAccepted`, `InputLifecycleNotice`
 
@@ -1612,6 +1621,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_assistant_turn_has_frozen_typed_attribution`
 - `live_delegation_items_are_channel_bound_and_capped`
 - `live_channel_state_requires_registered_session`
+- `live_closed_channels_are_revoked_and_unbound`
 - `live_close_settlement_deferral_is_for_closed_channels`
 - `live_close_replay_running_channel_is_bound_or_revoked`
 - `live_close_replay_outcome_is_of_a_gone_channel_whose_replay_ended`
@@ -1635,6 +1645,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `live_context_recovery_is_exact_and_channel_scoped`
 - `runtime_epoch_requires_registered_session`
 - `runtime_binding_identity_is_typed`
+- `finite_pending_switch_excludes_active_turn`
 - `running_has_current_run`
 - `deferred_stop_requires_active_runtime_phase`
 - `unregister_drain_obligations_require_draining`
@@ -1667,6 +1678,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `supervisor_publish_pending_consistency`
 - `supervisor_rotation_receipt_consistency`
 - `supervisor_rotation_terminal_receipts_closed_shape`
+- `supervisor_rotation_pending_excludes_terminal_receipt`
 - `supervisor_rotation_phase_shape`
 - `tool_grant_open_names_are_gated`
 - `tool_grant_not_mounted_are_not_gated`
@@ -2182,6 +2194,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `not_draining`
   - `new_session_binding`
+  - `previous_live_channel_unbound`
+  - `previous_runtime_unbound`
 - To: `Idle`
 
 ### `RegisterSessionAttached`
@@ -2190,6 +2204,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `not_draining`
   - `new_session_binding`
+  - `previous_live_channel_unbound`
+  - `previous_runtime_unbound`
 - To: `Attached`
 
 ### `RegisterSessionRunning`
@@ -2198,6 +2214,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `not_draining`
   - `new_session_binding`
+  - `previous_live_channel_unbound`
+  - `previous_runtime_unbound`
 - To: `Running`
 
 ### `RegisterSessionRetired`
@@ -2206,6 +2224,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `not_draining`
   - `new_session_binding`
+  - `previous_live_channel_unbound`
+  - `previous_runtime_unbound`
 - To: `Retired`
 
 ### `RegisterSessionIdempotentIdle`
@@ -2338,6 +2358,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RegisterSession`(session_id, runtime_epoch_id, initial_run_start_holds)
 - Guards:
   - `new_session_binding`
+  - `previous_live_channel_unbound`
   - `not_draining`
 - Emits: `RuntimeNotice`
 - To: `Idle`
@@ -3333,6 +3354,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `transcript_carried`
   - `held_effort_inspected`
   - `held_effort_not_refused`
+  - `approval_unavailable_not_selected`
+  - `approval_denial_not_selected`
   - `scoped_conflict`
   - `request_not_pending`
 - Emits: `SwitchTurnDenied`
@@ -3346,6 +3369,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `transcript_carried`
   - `held_effort_inspected`
   - `held_effort_not_refused`
+  - `approval_unavailable_not_selected`
+  - `approval_denial_not_selected`
   - `scoped_conflict`
   - `request_not_pending`
 - Emits: `SwitchTurnDenied`
@@ -3359,6 +3384,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `transcript_carried`
   - `held_effort_inspected`
   - `held_effort_not_refused`
+  - `approval_unavailable_not_selected`
+  - `approval_denial_not_selected`
   - `scoped_conflict`
   - `request_not_pending`
 - Emits: `SwitchTurnDenied`
@@ -3948,6 +3975,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AdmitModelRoutingAssistantTurn`()
 - Guards:
   - `pending_finite`
+  - `finite_override_absent`
 - Emits: `SwitchTurnFiniteOverrideActivated`, `ModelRoutingStatusChanged`
 - To: `Idle`
 
@@ -3956,6 +3984,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AdmitModelRoutingAssistantTurn`()
 - Guards:
   - `pending_finite`
+  - `finite_override_absent`
 - Emits: `SwitchTurnFiniteOverrideActivated`, `ModelRoutingStatusChanged`
 - To: `Attached`
 
@@ -3964,6 +3993,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AdmitModelRoutingAssistantTurn`()
 - Guards:
   - `pending_finite`
+  - `finite_override_absent`
 - Emits: `SwitchTurnFiniteOverrideActivated`, `ModelRoutingStatusChanged`
 - To: `Running`
 
@@ -8293,14 +8323,23 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - From: `Initializing`
 - On: `Destroy`(session_id)
 - Guards:
-  - `runtime_is_bound`
+  - `runtime_binding_present`
 - Emits: `RuntimeDestroyed`
 - To: `Destroyed`
 
 ### `Destroy`
 - From: `Idle`, `Attached`, `Running`, `Retired`, `Stopped`
 - On: `Destroy`(session_id)
+- Guards:
+  - `runtime_binding_present`
 - Emits: `RuntimeDestroyed`
+- To: `Destroyed`
+
+### `DestroyUnbound`
+- From: `Idle`, `Attached`, `Running`, `Retired`, `Stopped`
+- On: `Destroy`(session_id)
+- Guards:
+  - `runtime_binding_absent`
 - To: `Destroyed`
 
 ### `RecoverInitializing`
@@ -8345,6 +8384,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Initializing`
 
@@ -8354,6 +8396,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Idle`
 
@@ -8363,6 +8408,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Attached`
 
@@ -8372,6 +8420,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Running`
 
@@ -8381,6 +8432,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Retired`
 
@@ -8390,6 +8444,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Stopped`
 
@@ -8399,6 +8456,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Destroyed`
 
@@ -8408,6 +8468,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Initializing`
 
@@ -8417,6 +8480,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Idle`
 
@@ -8426,6 +8492,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Attached`
 
@@ -8435,6 +8504,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Running`
 
@@ -8444,6 +8516,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Retired`
 
@@ -8453,6 +8528,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Stopped`
 
@@ -8462,6 +8540,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Destroyed`
 
@@ -8471,7 +8552,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Initializing`
 
@@ -8481,7 +8564,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Idle`
 
@@ -8491,7 +8576,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Attached`
 
@@ -8501,7 +8588,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Running`
 
@@ -8511,7 +8600,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Retired`
 
@@ -8521,7 +8612,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Stopped`
 
@@ -8531,7 +8624,9 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `session_registered`
   - `supervisor_unbound`
+  - `no_rotation_pending`
   - `no_pending_revoke`
+  - `no_pending_publish`
   - `no_revoked_receipt`
 - To: `Destroyed`
 
@@ -8540,9 +8635,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Initializing`
 
 ### `RecoverSupervisorRotationOperationIdle`
@@ -8550,9 +8650,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Idle`
 
 ### `RecoverSupervisorRotationOperationAttached`
@@ -8560,9 +8665,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Attached`
 
 ### `RecoverSupervisorRotationOperationRunning`
@@ -8570,9 +8680,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Running`
 
 ### `RecoverSupervisorRotationOperationRetired`
@@ -8580,9 +8695,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Retired`
 
 ### `RecoverSupervisorRotationOperationStopped`
@@ -8590,9 +8710,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Stopped`
 
 ### `RecoverSupervisorRotationOperationDestroyed`
@@ -8600,9 +8725,14 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RecoverSupervisorRotationOperation`(operation_id, phase, rejection, previous_name, previous_peer_id, previous_address, previous_signing_public_key, previous_epoch, next_name, next_peer_id, next_address, next_signing_public_key, next_epoch)
 - Guards:
   - `session_registered`
-  - `no_incomplete_rotation`
   - `supervisor_unbound`
+  - `no_rotation_pending`
+  - `no_pending_revoke`
+  - `no_pending_publish`
+  - `no_revoked_receipt`
   - `rejection_matches_phase`
+  - `pending_operation_not_terminal`
+  - `terminal_operation_matches_receipt`
 - To: `Destroyed`
 
 ### `RecoverSupervisorRotationTerminalReceiptInitializing`
@@ -8612,6 +8742,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Initializing`
 
 ### `RecoverSupervisorRotationTerminalReceiptIdle`
@@ -8621,6 +8752,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Idle`
 
 ### `RecoverSupervisorRotationTerminalReceiptAttached`
@@ -8630,6 +8762,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Attached`
 
 ### `RecoverSupervisorRotationTerminalReceiptRunning`
@@ -8639,6 +8772,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Running`
 
 ### `RecoverSupervisorRotationTerminalReceiptRetired`
@@ -8648,6 +8782,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Retired`
 
 ### `RecoverSupervisorRotationTerminalReceiptStopped`
@@ -8657,6 +8792,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Stopped`
 
 ### `RecoverSupervisorRotationTerminalReceiptDestroyed`
@@ -8666,6 +8802,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `terminal_phase`
   - `rejection_matches_phase`
   - `receipt_not_recovered`
+  - `receipt_does_not_complete_pending_operation`
 - To: `Destroyed`
 
 ### `EnsureSessionWithExecutorIdle`
@@ -10204,6 +10341,12 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Emits: `StoredInputStateSeedAuthorized`
 - To: `Idle`
 
+### `ClassifyBuildReleaseIngressIdle`
+- From: `Idle`
+- On: `ClassifyBuildReleaseIngress`(input_kind, input_origin, has_correlation, continuation_kind)
+- Emits: `BuildReleaseIngressClassified`
+- To: `Idle`
+
 ### `ClassifyRuntimeLifecycleInitializingIdle`
 - From: `Idle`
 - On: `ClassifyRuntimeLifecycleState`(state)
@@ -10523,6 +10666,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `idempotency_key_unclaimed_or_same_input`
+  - `input_unkeyed_or_same_idempotency_key`
 - Emits: `InputLifecycleNotice`
 - To: `Idle`
 
@@ -10532,6 +10676,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `idempotency_key_unclaimed_or_same_input`
+  - `input_unkeyed_or_same_idempotency_key`
 - Emits: `InputLifecycleNotice`
 - To: `Attached`
 
@@ -10541,6 +10686,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `idempotency_key_unclaimed_or_same_input`
+  - `input_unkeyed_or_same_idempotency_key`
 - Emits: `InputLifecycleNotice`
 - To: `Running`
 
@@ -10550,6 +10696,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `idempotency_key_unclaimed_or_same_input`
+  - `input_unkeyed_or_same_idempotency_key`
 - Emits: `InputLifecycleNotice`
 - To: `Retired`
 
@@ -10559,6 +10706,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `idempotency_key_unclaimed_or_same_input`
+  - `input_unkeyed_or_same_idempotency_key`
 - Emits: `InputLifecycleNotice`
 - To: `Stopped`
 
@@ -12280,6 +12428,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `run_matches_current`
   - `turn_draining_boundary`
   - `no_action_not_declared`
+  - `cancel_after_boundary_not_requested`
+- Emits: `TurnExtractionEntered`
 - To: `Running`
 
 ### `ExtractionStart`
@@ -13317,6 +13467,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `recovered_terminal_payload_matches_phase`
   - `recovered_max_attempts_reason_matches_count`
   - `recovered_max_attempts_reason_matches_policy`
+  - `recovered_staged_input_has_run`
 - Emits: `InputLifecycleNotice`
 - To: `Idle`
 
@@ -13333,6 +13484,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `recovered_terminal_payload_matches_phase`
   - `recovered_max_attempts_reason_matches_count`
   - `recovered_max_attempts_reason_matches_policy`
+  - `recovered_staged_input_has_run`
 - Emits: `InputLifecycleNotice`
 - To: `Attached`
 
@@ -13349,6 +13501,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `recovered_terminal_payload_matches_phase`
   - `recovered_max_attempts_reason_matches_count`
   - `recovered_max_attempts_reason_matches_policy`
+  - `recovered_staged_input_has_run`
 - Emits: `InputLifecycleNotice`
 - To: `Running`
 
@@ -13365,6 +13518,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `recovered_terminal_payload_matches_phase`
   - `recovered_max_attempts_reason_matches_count`
   - `recovered_max_attempts_reason_matches_policy`
+  - `recovered_staged_input_has_run`
 - Emits: `InputLifecycleNotice`
 - To: `Retired`
 
@@ -13381,6 +13535,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `recovered_terminal_payload_matches_phase`
   - `recovered_max_attempts_reason_matches_count`
   - `recovered_max_attempts_reason_matches_policy`
+  - `recovered_staged_input_has_run`
 - Emits: `InputLifecycleNotice`
 - To: `Stopped`
 
@@ -13900,6 +14055,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_staged`
+  - `recovery_lane_matches`
 - Emits: `InputLifecycleNotice`
 - To: `Idle`
 
@@ -13909,6 +14066,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_staged`
+  - `recovery_lane_matches`
 - Emits: `InputLifecycleNotice`
 - To: `Attached`
 
@@ -13918,6 +14077,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_staged`
+  - `recovery_lane_matches`
 - Emits: `InputLifecycleNotice`
 - To: `Running`
 
@@ -13927,6 +14088,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_staged`
+  - `recovery_lane_matches`
 - Emits: `InputLifecycleNotice`
 - To: `Retired`
 
@@ -13936,6 +14099,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `input_tracked`
   - `input_not_live_boundary_joined`
+  - `input_staged`
+  - `recovery_lane_matches`
 - Emits: `InputLifecycleNotice`
 - To: `Stopped`
 
@@ -14329,6 +14494,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkApplied`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14339,6 +14505,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkApplied`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14349,6 +14516,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkApplied`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14359,6 +14527,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkApplied`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14369,6 +14538,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkApplied`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14379,6 +14549,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkAppliedPendingConsumption`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14389,6 +14560,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkAppliedPendingConsumption`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14399,6 +14571,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkAppliedPendingConsumption`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14409,6 +14582,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkAppliedPendingConsumption`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -14419,6 +14593,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `MarkAppliedPendingConsumption`(input_id)
 - Guards:
   - `input_tracked`
+  - `input_not_terminal`
   - `live_boundary_join_not_published`
   - `input_controller_not_held`
 - Emits: `InputLifecycleNotice`
@@ -18128,6 +18303,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `pending_receipt_present`
   - `recovery_not_cancelled`
+  - `channel_is_not_revoked`
   - `channel_binding_matches`
   - `execution_mode_is_resolved`
   - `runtime_incarnation_matches`
@@ -18144,6 +18320,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `pending_receipt_present`
   - `recovery_not_cancelled`
+  - `channel_is_not_revoked`
   - `channel_binding_matches`
   - `execution_mode_is_resolved`
   - `runtime_incarnation_matches`
@@ -18160,6 +18337,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `pending_receipt_present`
   - `recovery_not_cancelled`
+  - `channel_is_not_revoked`
   - `channel_binding_matches`
   - `execution_mode_is_resolved`
   - `runtime_incarnation_matches`
@@ -18402,6 +18580,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `execution_binding_absent`
   - `channel_is_not_pending_recovery_replacement`
   - `channel_is_not_staged_experimental`
+  - `channel_is_not_revoked`
 - Emits: `LiveExecutionChannelBound`
 - To: `Idle`
 
@@ -18416,6 +18595,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `execution_binding_absent`
   - `channel_is_not_pending_recovery_replacement`
   - `channel_is_not_staged_experimental`
+  - `channel_is_not_revoked`
 - Emits: `LiveExecutionChannelBound`
 - To: `Attached`
 
@@ -18430,6 +18610,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `execution_binding_absent`
   - `channel_is_not_pending_recovery_replacement`
   - `channel_is_not_staged_experimental`
+  - `channel_is_not_revoked`
 - Emits: `LiveExecutionChannelBound`
 - To: `Running`
 
@@ -18470,6 +18651,54 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `interaction_unique`
   - `channel_has_no_active_provider_turn`
 - Emits: `LiveProviderTurnStarted`
+- To: `Running`
+
+### `ObserveLiveProviderTurnStartedOverHeldTurnIdle`
+- From: `Idle`
+- On: `ObserveLiveProviderTurnStarted`(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+- Guards:
+  - `identities_present`
+  - `runtime_binding_matches`
+  - `fence_binding_matches`
+  - `generation_binding_matches`
+  - `interaction_unique`
+  - `channel_holds_a_provider_turn`
+  - `held_turn_has_an_interaction`
+  - `no_other_interaction_is_active`
+  - `held_interaction_has_no_delegation`
+- Emits: `LiveProviderTurnStarted`, `LiveHeldProviderTurnAbandoned`
+- To: `Idle`
+
+### `ObserveLiveProviderTurnStartedOverHeldTurnAttached`
+- From: `Attached`
+- On: `ObserveLiveProviderTurnStarted`(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+- Guards:
+  - `identities_present`
+  - `runtime_binding_matches`
+  - `fence_binding_matches`
+  - `generation_binding_matches`
+  - `interaction_unique`
+  - `channel_holds_a_provider_turn`
+  - `held_turn_has_an_interaction`
+  - `no_other_interaction_is_active`
+  - `held_interaction_has_no_delegation`
+- Emits: `LiveProviderTurnStarted`, `LiveHeldProviderTurnAbandoned`
+- To: `Attached`
+
+### `ObserveLiveProviderTurnStartedOverHeldTurnRunning`
+- From: `Running`
+- On: `ObserveLiveProviderTurnStarted`(channel_id, runtime_id, fence_token, generation, interaction_id, provider_turn_ref)
+- Guards:
+  - `identities_present`
+  - `runtime_binding_matches`
+  - `fence_binding_matches`
+  - `generation_binding_matches`
+  - `interaction_unique`
+  - `channel_holds_a_provider_turn`
+  - `held_turn_has_an_interaction`
+  - `no_other_interaction_is_active`
+  - `held_interaction_has_no_delegation`
+- Emits: `LiveProviderTurnStarted`, `LiveHeldProviderTurnAbandoned`
 - To: `Running`
 
 ### `ObserveLiveAssistantTurnStartedIdle`
@@ -18709,6 +18938,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_operation_join`
+  - `interaction_not_abandoned`
   - `canonical_final_transcript_confirmed`
   - `worker_unbound`
   - `schedule_state_is_created`
@@ -18725,6 +18955,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_operation_join`
+  - `interaction_not_abandoned`
   - `canonical_final_transcript_confirmed`
   - `worker_unbound`
   - `schedule_state_is_created`
@@ -18741,6 +18972,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_operation_join`
+  - `interaction_not_abandoned`
   - `canonical_final_transcript_confirmed`
   - `worker_unbound`
   - `schedule_state_is_created`
@@ -19088,6 +19320,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_active_terminal_worker`
+  - `cancellation_not_selected`
   - `superseding_interaction_unique`
 - Emits: `LiveInteractionSupersededWithoutCancellation`
 - To: `Idle`
@@ -19102,6 +19335,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_active_terminal_worker`
+  - `cancellation_not_selected`
   - `superseding_interaction_unique`
 - Emits: `LiveInteractionSupersededWithoutCancellation`
 - To: `Attached`
@@ -19116,6 +19350,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_active_terminal_worker`
+  - `cancellation_not_selected`
   - `superseding_interaction_unique`
 - Emits: `LiveInteractionSupersededWithoutCancellation`
 - To: `Running`
@@ -19130,6 +19365,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_active_terminal_worker`
+  - `cancellation_not_selected`
   - `superseding_interaction_unique`
 - Emits: `LiveInteractionSupersededWithoutCancellation`
 - To: `Retired`
@@ -19144,6 +19380,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_active_terminal_worker`
+  - `cancellation_not_selected`
   - `superseding_interaction_unique`
 - Emits: `LiveInteractionSupersededWithoutCancellation`
 - To: `Stopped`
@@ -21702,7 +21939,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_binding_matches`
   - `tail_run_is_the_exact_cursor_range`
   - `head_row_is_the_batch_append`
-  - `every_tail_row_is_a_queued_heard_speech_replay`
+  - `every_batch_row_is_queued_for_the_channel`
+  - `heard_speech_run_or_unsuperseded_text_chat_pair`
   - `channel_has_no_pending_append`
   - `channel_accepts_context_delivery`
   - `safe_provider_turn_boundary`
@@ -21722,7 +21960,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_binding_matches`
   - `tail_run_is_the_exact_cursor_range`
   - `head_row_is_the_batch_append`
-  - `every_tail_row_is_a_queued_heard_speech_replay`
+  - `every_batch_row_is_queued_for_the_channel`
+  - `heard_speech_run_or_unsuperseded_text_chat_pair`
   - `channel_has_no_pending_append`
   - `channel_accepts_context_delivery`
   - `safe_provider_turn_boundary`
@@ -21742,7 +21981,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_binding_matches`
   - `tail_run_is_the_exact_cursor_range`
   - `head_row_is_the_batch_append`
-  - `every_tail_row_is_a_queued_heard_speech_replay`
+  - `every_batch_row_is_queued_for_the_channel`
+  - `heard_speech_run_or_unsuperseded_text_chat_pair`
   - `channel_has_no_pending_append`
   - `channel_accepts_context_delivery`
   - `safe_provider_turn_boundary`
@@ -21878,6 +22118,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `exact_binding`
   - `exact_queued_edge`
   - `conversation_not_started`
+  - `provider_turn_absent`
 - Emits: `LiveContextAppendDeferred`
 - To: `Idle`
 
@@ -21888,6 +22129,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `exact_binding`
   - `exact_queued_edge`
   - `conversation_not_started`
+  - `provider_turn_absent`
 - Emits: `LiveContextAppendDeferred`
 - To: `Attached`
 
@@ -21898,6 +22140,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `exact_binding`
   - `exact_queued_edge`
   - `conversation_not_started`
+  - `provider_turn_absent`
 - Emits: `LiveContextAppendDeferred`
 - To: `Running`
 
@@ -21966,6 +22209,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `exact_binding`
+  - `channel_binding_present`
   - `delivered_edge_is_covered`
 - Emits: `LiveContextAppendAlreadyCovered`
 - To: `Idle`
@@ -21975,6 +22219,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `exact_binding`
+  - `channel_binding_present`
   - `delivered_edge_is_covered`
 - Emits: `LiveContextAppendAlreadyCovered`
 - To: `Attached`
@@ -21984,6 +22229,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `exact_binding`
+  - `channel_binding_present`
   - `delivered_edge_is_covered`
 - Emits: `LiveContextAppendAlreadyCovered`
 - To: `Running`
@@ -28539,6 +28785,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_receipt`
   - `not_authorized_current`
+  - `not_exact_authorized_terminal`
 - Emits: `SupervisorRotationSubmissionResolved`
 - To: `Idle`
 
@@ -28548,6 +28795,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_receipt`
   - `not_authorized_current`
+  - `not_exact_authorized_terminal`
 - Emits: `SupervisorRotationSubmissionResolved`
 - To: `Attached`
 
@@ -28557,6 +28805,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_receipt`
   - `not_authorized_current`
+  - `not_exact_authorized_terminal`
 - Emits: `SupervisorRotationSubmissionResolved`
 - To: `Running`
 
@@ -28566,6 +28815,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_receipt`
   - `not_authorized_current`
+  - `not_exact_authorized_terminal`
 - Emits: `SupervisorRotationSubmissionResolved`
 - To: `Retired`
 
@@ -28575,6 +28825,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_receipt`
   - `not_authorized_current`
+  - `not_exact_authorized_terminal`
 - Emits: `SupervisorRotationSubmissionResolved`
 - To: `Stopped`
 
@@ -28584,6 +28835,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `no_receipt`
   - `not_authorized_current`
+  - `not_exact_authorized_terminal`
 - Emits: `SupervisorRotationSubmissionResolved`
 - To: `Destroyed`
 
@@ -29288,6 +29540,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RevokeSupervisor`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - Emits: `RevokeSupervisorTrustEdge`
@@ -29298,6 +29551,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RevokeSupervisor`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - Emits: `RevokeSupervisorTrustEdge`
@@ -29308,6 +29562,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RevokeSupervisor`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - Emits: `RevokeSupervisorTrustEdge`
@@ -29318,6 +29573,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RevokeSupervisor`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - Emits: `RevokeSupervisorTrustEdge`
@@ -29328,6 +29584,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RevokeSupervisor`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - Emits: `RevokeSupervisorTrustEdge`
@@ -29338,6 +29595,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `RevokeSupervisor`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - Emits: `RevokeSupervisorTrustEdge`
@@ -29480,6 +29738,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `SupervisorTrustEdgeRevoked`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - To: `Idle`
@@ -29489,6 +29748,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `SupervisorTrustEdgeRevoked`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - To: `Attached`
@@ -29498,6 +29758,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `SupervisorTrustEdgeRevoked`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - To: `Running`
@@ -29507,6 +29768,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `SupervisorTrustEdgeRevoked`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - To: `Retired`
@@ -29516,6 +29778,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `SupervisorTrustEdgeRevoked`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - To: `Stopped`
@@ -29525,6 +29788,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `SupervisorTrustEdgeRevoked`(peer_id, epoch)
 - Guards:
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `peer_id_matches_pending_revoke`
   - `epoch_matches_pending_revoke`
 - To: `Destroyed`
@@ -29927,6 +30191,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `revoke_command`
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `pending_revoke_present`
   - `supervisor_peer_id_matches_pending`
   - `supervisor_epoch_matches_pending`
@@ -29940,6 +30205,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `revoke_command`
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `pending_revoke_present`
   - `supervisor_peer_id_matches_pending`
   - `supervisor_epoch_matches_pending`
@@ -29953,6 +30219,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `revoke_command`
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `pending_revoke_present`
   - `supervisor_peer_id_matches_pending`
   - `supervisor_epoch_matches_pending`
@@ -29966,6 +30233,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `revoke_command`
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `pending_revoke_present`
   - `supervisor_peer_id_matches_pending`
   - `supervisor_epoch_matches_pending`
@@ -29979,6 +30247,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `revoke_command`
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `pending_revoke_present`
   - `supervisor_peer_id_matches_pending`
   - `supervisor_epoch_matches_pending`
@@ -29992,6 +30261,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - Guards:
   - `revoke_command`
   - `supervisor_unbound`
+  - `revoke_not_owned_by_rotation`
   - `pending_revoke_present`
   - `supervisor_peer_id_matches_pending`
   - `supervisor_epoch_matches_pending`
@@ -34241,6 +34511,96 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `input_not_tracked`
 - To: `Attached`
 
+### `RecordOperationLeftAtOwnerReloadIdle`
+- From: `Idle`
+- On: `RecordOperationLeftAtOwnerReload`(operation_id)
+- Guards:
+  - `operation_not_ended`
+- To: `Idle`
+
+### `RecordOperationLeftAtOwnerReloadAttached`
+- From: `Attached`
+- On: `RecordOperationLeftAtOwnerReload`(operation_id)
+- Guards:
+  - `operation_not_ended`
+- To: `Attached`
+
+### `RecordOperationLeftAtOwnerReloadRunning`
+- From: `Running`
+- On: `RecordOperationLeftAtOwnerReload`(operation_id)
+- Guards:
+  - `operation_not_ended`
+- To: `Running`
+
+### `RecordOperationLeftAtOwnerReloadRetired`
+- From: `Retired`
+- On: `RecordOperationLeftAtOwnerReload`(operation_id)
+- Guards:
+  - `operation_not_ended`
+- To: `Retired`
+
+### `RecordOperationLeftAtOwnerReloadStopped`
+- From: `Stopped`
+- On: `RecordOperationLeftAtOwnerReload`(operation_id)
+- Guards:
+  - `operation_not_ended`
+- To: `Stopped`
+
+### `ObserveBoundaryCancellation`
+- From: `Running`
+- On: `ObserveBoundaryCancellation`(run_id)
+- To: `Running`
+
+### `ObserveBoundaryCancellationInertInitializing`
+- From: `Initializing`
+- On: `ObserveBoundaryCancellation`(run_id)
+- To: `Initializing`
+
+### `ObserveBoundaryCancellationInertIdle`
+- From: `Idle`
+- On: `ObserveBoundaryCancellation`(run_id)
+- To: `Idle`
+
+### `ObserveBoundaryCancellationInertAttached`
+- From: `Attached`
+- On: `ObserveBoundaryCancellation`(run_id)
+- To: `Attached`
+
+### `ObserveBoundaryCancellationInertRetired`
+- From: `Retired`
+- On: `ObserveBoundaryCancellation`(run_id)
+- To: `Retired`
+
+### `ObserveBoundaryCancellationInertStopped`
+- From: `Stopped`
+- On: `ObserveBoundaryCancellation`(run_id)
+- To: `Stopped`
+
+### `ObserveBoundaryCancellationInertDestroyed`
+- From: `Destroyed`
+- On: `ObserveBoundaryCancellation`(run_id)
+- To: `Destroyed`
+
+### `PlanBoundaryCompletion`
+- From: `Running`
+- On: `PlanBoundaryCompletion`(run_id)
+- Guards:
+  - `run_matches_current`
+  - `turn_draining_boundary`
+- Emits: `TurnBoundaryCompletionPlanned`
+- To: `Running`
+
+### `EnterExtractionCancelled`
+- From: `Running`
+- On: `EnterExtraction`(run_id, max_extraction_retries)
+- Guards:
+  - `run_matches_current`
+  - `turn_draining_boundary`
+  - `no_action_not_declared`
+  - `cancel_after_boundary_requested`
+- Emits: `TurnBoundaryApplied`, `TurnRunCancelled`
+- To: `Running`
+
 ## Coverage
 ### Code Anchors
 - `meerkat_machine_peer_send_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/handles/peer_interaction.rs` — the session's record of its own peer sends: record_peer_send fires PeerSendRecorded when a send returns and observe_peer_send_state fires PeerSendStateObserved for a state its addressee reported, through the generated authority, in every phase and in both generations of the record
@@ -34248,8 +34608,13 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `meerkat_public_surface` (machine `MeerkatMachine`): `crates/meerkat/src/meerkat_machine.rs` — MeerkatMachine snapshot/diagnostic facade
 - `meerkat_untold_end_snapshot_retention` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/session_management.rs` — the unregister's durability verdict asks the session's operations registry whether an end is untold (RuntimeOpsLifecycleRegistry::completion_notice_owed applies ClassifyCompletionNoticeOwed to the registry's own instance) and stages ResolveRuntimeOpsLifecycleDurabilityForUntoldEnd in place of ResolveRuntimeOpsLifecycleDurability when one is, so the operations snapshot is kept for the next registration
 - `recovery_discarded_cursor_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/driver/ephemeral.rs` — the registration's record of the stored run cursor's inputs that its input recovery discarded, taken only for the run the machine has marked resumable and never for an input it tracks (record_recovery_discarded_cursor_input)
+- `meerkat_operation_left_at_owner_reload_record` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the record, on the operations registry of a registration its session's reload replaces, of each operation that has not ended there and that the registry of the registration in its place does not hold, taken where the reload's worker publishes that registration (RuntimeOpsLifecycleRegistry::record_operations_left_at_owner_reload)
+- `meerkat_turn_compaction_grant` (machine `MeerkatMachine`): `crates/meerkat-core/src/agent/compaction_check.rs` — Handoff::issued accepts the check emitted for this run. Handoff::take_for moves it once into the request that supplies the measurements.
+- `meerkat_build_release_ingress` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/dispatch_ingress.rs` — SessionMutationGate::build_release_requires_replay applies ClassifyBuildReleaseIngress before admission with or without wake on the registration awaiting release. For fresh work both drivers must prove a prior admission under the input's key.
+- `meerkat_turn_boundary_cancellation` (machine `MeerkatMachine`): `crates/meerkat-core/src/agent/state.rs` — observe_cancel_after_boundary_request delivers queued commands. complete_terminal_boundary takes the hook plan from the machine and consumes BoundaryComplete's final effects before publishing success.
 - `meerkat_recovered_operation_a_job_record_tells` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/ops_lifecycle.rs` — the recovery of a stored operations snapshot asks ClassifyRecoveredOperationRecord with each record's typed source (RuntimeOpsLifecycleRegistry::from_recovered) and restores neither the record nor the feed row of an ended background tool operation whose source is a detached job: that job's own record tells its end to the session built again
 - `meerkat_live_context_append_ambiguous_after_close` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the resolution of a context append whose delivery was ambiguous on a Live channel whose close custody is already revoked: resolve_live_context_append fires ResolveLiveContextAppend with the Ambiguous observation through the generated authority, and the machine spends the append without advancing the cursor, retrying it or authorizing a replacement channel
+- `meerkat_live_turn_start_over_a_held_turn` (machine `MeerkatMachine`): `crates/meerkat-runtime/src/meerkat_machine/runtime_control.rs` — the start of a user turn on a Live channel that still records an earlier turn as open: observe_live_provider_turn_started fires ObserveLiveProviderTurnStarted through the generated authority, the machine abandons the held turn's interaction and records the new turn in one transition, and the authority the call returns reads that transition's LiveHeldProviderTurnAbandoned effect
 
 ### Scenarios
 - `bind-run-boundary-terminal` — runtime binds, runs work, applies a boundary, and reports a terminal outcome
@@ -34261,6 +34626,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - `ops_completion_and_waiters` — abort, wait, abort all, peer ready operation, request cancellation at boundary, completion produced/resolved, wait all satisfied, collect completed result, recover op record, classify operation terminality, classify recovered operation record, recover ops completion cursor, recover/advance completion consumer cursors, evict completed op, collect completed op, submit op event, resolve op lifecycle transition rejected feedback, notify op watcher, reject surface call, retain discard or evict completed terminal records
 - `realtime_connection_projection` — MCP server connection outcomes and reload, session context advancement, and interaction stream reservation, attachment, completion, expiry, and early closure in the Attached runtime phase
 - `product_turn_streaming` — runtime Reset from Initializing, Idle, Attached, or Retired returns to Idle and emits the Reset runtime notice
-- `recycle_and_compaction` — recycle from idle or retired, initiate recycle, check compaction, and re-enter ready runtime ownership without preserving stale completed records
+- `compaction_at_model_request` — enter a model call from the primitive, recovery, tool resolution, boundary continuation, extraction or extraction retry. Each issues one check for its run. A cancelled boundary issues none.
+- `retire_and_recycle` — retire a runtime, finish any bound run and recycle from idle, attached or retired without preserving stale completed records
 - `model_routing_and_image_operation` — set model routing baseline, request finite switch turn, request until changed switch turn, admit model routing assistant turn, begin image operation, activate image operation override, complete image operation, restore image operation override, project model routing status changed, switch turn denied, switch turn persistent reconfigure requested, switch turn finite override activated/restored, image operation phase changed/denied, and model routing approval terminalized
 - `live_topology_and_supervision` — supervisor trust-edge publication and revocation through PublishSupervisorTrustEdge and RevokeSupervisorTrustEdge

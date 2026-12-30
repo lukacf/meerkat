@@ -58,6 +58,8 @@ function useApprovalAudience(request: PendingApproval): ApprovalAudience | null 
   return viewer ? approvalAudience(request, viewer) : null;
 }
 export interface ApprovalCardProps {
+  /** Open the full review card from a row in a large batch. */
+  onReview?: () => void;
   request: PendingApproval;
   resourceStatus: PendingApprovalSnapshot["status"];
   decision?: ApprovalDecisionState;
@@ -209,8 +211,20 @@ function AskedLine({ request, waiting, testId }: { request: PendingApproval; wai
   );
 }
 
+/** Search only the facts a person can inspect on the card. */
+export function useApprovalSearch() {
+  const directory = useAgentDirectory();
+  return React.useCallback((request: PendingApproval) => [
+    request.pendingId, request.actionId, humanizeEnum(request.actionId), request.action,
+    request.rationale, request.requestedApprover, request.approvalRecipient, request.approvalChannel,
+    request.riskTier, riskTierWord(request.riskTier), request.actorId, request.origin?.identity,
+    request.actorId && agentDisplayName(request.actorId, directory),
+    request.origin && agentDisplayName(request.origin.identity, directory),
+  ].join(" "), [directory]);
+}
+
 /** The same request and decision owner can feed an inbox and several panes. */
-export function ApprovalCard({ request, resourceStatus, decision, readOnly = false, readOnlyReason, decideLinks, onDecide }: ApprovalCardProps) {
+export function ApprovalCard({ onReview, request, resourceStatus, decision, readOnly = false, readOnlyReason, decideLinks, onDecide }: ApprovalCardProps) {
   const now = useApprovalClock([request.deadlineAtMs]);
   const pending = request.status === "pending" && decision?.phase !== "settled";
   const submitting = decision?.phase === "submitting";
@@ -249,6 +263,29 @@ export function ApprovalCard({ request, resourceStatus, decision, readOnly = fal
     ? [...request.actions, "escalate"]
     : [...request.actions];
   const deadline = pending && request.deadlineAtMs !== undefined ? request.deadlineAtMs : undefined;
+  if (onReview) {
+    const actor = request.actorId || request.origin?.identity;
+    return (
+      <button type="button" className="cc-approval-row" data-conversation-reveal="" data-inbox-card={request.pendingId} data-testid={`chat-request:${request.pendingId}`}
+        onClick={onReview}>
+        <span className="cc-approval-row__main">
+          <span className="cc-approval-row__title">
+            <strong title={title}>{title}</strong>
+            {request.rationale ? <span>{request.rationale}</span> : null}
+          </span>
+          <span className="cc-approval-row__facts">
+            {risk ? <Chip tone={riskTone(request.riskTier)} mark title={risk.title}>{risk.text}</Chip> : null}
+            {state !== "pending" ? <Chip tone={words.tone}>{words.text}</Chip> : null}
+            {forYou ? <Chip tone="info">For you</Chip> : null}
+            {actor ? <AgentName id={actor} /> : null}
+            {waitingFor ? <span>Waiting for {waitingFor}</span> : null}
+          </span>
+        </span>
+        {deadline !== undefined ? <DeadlineChip deadlineAtMs={deadline} now={now} /> : null}
+        <span className="cc-approval-row__open">Review <KitGlyph name="chevron" /></span>
+      </button>
+    );
+  }
   const span = deadline !== undefined && request.createdAtMs !== undefined && deadline > request.createdAtMs
     ? deadline - request.createdAtMs
     : null;
@@ -419,6 +456,7 @@ export function HostAttentionCard({ item }: { item: HostAttentionItem }) {
     <article
       className="cc-approval cc-host-attention"
       data-kind="host"
+      data-inbox-card={JSON.stringify([item.sourceId, item.id])}
       data-tone={item.tone || "attention"}
       data-testid={`host-attention:${item.sourceId}:${item.id}`}
     >
@@ -455,8 +493,10 @@ export function HostAttentionCard({ item }: { item: HostAttentionItem }) {
  * read-only console passes no `onDismiss` and offers none. */
 export function PrivateReplyCard({ item, onDismiss }: {
   item: ConsoleAttentionItem;
-  onDismiss?: (item: ConsoleAttentionItem) => void;
+  onDismiss?: (item: ConsoleAttentionItem) => void | Promise<void>;
 }) {
+  const [dismissal, setDismissal] = React.useState<"busy" | "failed" | null>(null);
+  const dismissing = dismissal === "busy";
   const directory = useAgentDirectory();
   const navigation = useConsoleNavigation();
   const identity = item.origin.identity;
@@ -466,6 +506,9 @@ export function PrivateReplyCard({ item, onDismiss }: {
     <article
       className="cc-approval cc-private-reply"
       data-kind="private-reply"
+      data-inbox-card={item.id}
+      tabIndex={-1}
+      aria-label={`Reply from ${name}`}
       data-redacted={item.redacted ? "true" : undefined}
       data-testid={`console-attention:${item.id}`}
     >
@@ -498,13 +541,22 @@ export function PrivateReplyCard({ item, onDismiss }: {
           {onDismiss ? (
             <Button
               size="sm"
-              onClick={() => onDismiss(item)}
+              aria-disabled={dismissing}
+              onClick={() => {
+                if (dismissing) return;
+                const waiting = onDismiss(item);
+                if (waiting) {
+                  setDismissal("busy");
+                  void waiting.then(() => setDismissal(null), () => setDismissal("failed"));
+                }
+              }}
               aria-label={`Dismiss the reply from ${name}`}
               data-testid={`console-attention-dismiss:${item.id}`}
             >
-              Dismiss
+              {dismissing ? "Dismissing…" : "Dismiss"}
             </Button>
           ) : null}
+          {dismissal === "failed" ? <span role="alert">Could not dismiss this reply. Try again.</span> : null}
         </div>
       ) : null}
     </article>

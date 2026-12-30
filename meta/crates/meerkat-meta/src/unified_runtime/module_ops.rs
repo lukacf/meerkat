@@ -36,6 +36,14 @@ where
     })
 }
 
+fn report_module_reap(receipt: crate::ModuleCleanupReapedProcess) {
+    tracing::debug!(
+        module_id = %receipt.module_id,
+        process_id = receipt.process_id,
+        "confirmed module cleanup before restart"
+    );
+}
+
 impl UnifiedRuntime {
     pub async fn module_is_running(&self) -> bool {
         self.module_runtime.lock().await.is_running()
@@ -45,14 +53,17 @@ impl UnifiedRuntime {
         self.module_runtime.lock().await.loaded_modules()
     }
 
-    /// Reconcile modules — runs blocking subprocess I/O via `block_in_place`.
+    /// Reconcile modules on a dedicated blocking thread.
     pub async fn reconcile_modules(
         &self,
         modules: Vec<String>,
         timeout: Duration,
     ) -> Result<usize, RuntimeMutationError> {
         let mut rt = self.module_runtime.lock().await;
-        run_blocking(|| rt.reconcile_modules(modules, timeout))
+        run_blocking(|| {
+            rt.module_edits(Some(report_module_reap))?
+                .reconcile(modules, timeout)
+        })
     }
 
     /// Resolve routing — runs blocking MCP boundary call via `block_in_place`.
@@ -64,13 +75,18 @@ impl UnifiedRuntime {
         run_blocking(|| rt.resolve_routing(request))
     }
 
-    /// Send delivery — runs blocking MCP boundary call via `block_in_place`.
+    /// Reserve an attempt, then await the module without holding the runtime lock.
     pub async fn send_delivery(
         &self,
         request: DeliverySendRequest,
     ) -> Result<DeliveryRecord, DeliverySendError> {
-        let mut rt = self.module_runtime.lock().await;
-        run_blocking(|| rt.send_delivery(request))
+        crate::runtime::MetaRuntimeHandle::send_on(&self.module_runtime, request).await
+    }
+
+    /// Current outstanding adapter calls, even after a shutdown deadline.
+    /// The shutdown report itself remains a snapshot.
+    pub async fn outstanding_deliveries(&self) -> usize {
+        self.module_runtime.lock().await.outstanding_deliveries()
     }
 
     pub async fn list_runtime_routes(&self) -> Vec<RuntimeRoute> {
@@ -126,19 +142,85 @@ impl UnifiedRuntime {
         self.module_runtime.lock().await.memory_query(request)
     }
 
-    /// Evaluate a gating action — the R3 approval-notification path (and the
-    /// R2/R3 memory-conflict probe) performs blocking MCP boundary calls, so
-    /// the evaluation runs on a dedicated thread via `run_blocking`. Without
-    /// it the approval notification silently fails with
-    /// `RuntimeUnavailable("cannot execute blocking MCP boundary call inside
-    /// an active tokio runtime")` and the pending request times out to
-    /// safe_draft.
+    /// Commit a decision before returning it or publishing a notice.
+    /// Memory/routing probes can use blocking modules. Local evaluations
+    /// need neither an OS thread nor an adapter.
+    async fn evaluate_and_commit(
+        &self,
+        request: GatingEvaluateRequest,
+        origin: Option<crate::runtime::GatingOrigin>,
+        mob: Option<&meerkat_mob::MobId>,
+        promotion: bool,
+    ) -> GatingEvaluateResult {
+        use crate::runtime::{GatingOutcome, MetaRuntimeHandle};
+        let (mut result, intent) = MetaRuntimeHandle::prepare_gating_on(
+            &self.module_runtime,
+            request,
+            origin,
+            mob,
+            promotion,
+        )
+        .await;
+        let committed = if let Some(intent) = intent {
+            let owner = std::sync::Arc::clone(&self.module_runtime);
+            let writer = self.gating_state_writer.get().cloned();
+            // The intent and its settlement outlive the requesting socket.
+            // No module or access guard is held across storage or delivery.
+            tokio::spawn(async move {
+                let committed = match &writer {
+                    Some(writer) => writer.persist(&owner).await,
+                    None => true,
+                };
+                let publish = owner
+                    .lock()
+                    .await
+                    .commit_approval_notice(&intent, committed);
+                if !committed {
+                    return false;
+                }
+                if publish {
+                    let sent = MetaRuntimeHandle::send_on(&owner, intent.request).await;
+                    owner
+                        .lock()
+                        .await
+                        .finish_approval_notice(&intent.entry, sent);
+                }
+                if let Some(writer) = &writer
+                    && !writer.persist(&owner).await
+                {
+                    tracing::warn!("approval notice settlement awaits persistence");
+                }
+                true
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            // R0-R2 produce audit telemetry only. Keep the existing
+            // coalesced background write for those high-volume events.
+            result.pending_id.is_none()
+                || self.store_gating_state().await
+                    != crate::gating_persistence::GatingStateStored::NotStored
+        };
+        if !committed {
+            result.pending_id = None;
+            result.outcome = GatingOutcome::SafeDraft;
+            result.fallback_reason = Some("gating_commit_unconfirmed".to_owned());
+        }
+        result
+    }
+
+    pub(crate) async fn evaluate_promotion_gate(
+        &self,
+        request: GatingEvaluateRequest,
+    ) -> GatingEvaluateResult {
+        self.evaluate_and_commit(request, None, None, true).await
+    }
+
     pub async fn evaluate_gating_action(
         &self,
         request: GatingEvaluateRequest,
     ) -> GatingEvaluateResult {
-        let mut rt = self.module_runtime.lock().await;
-        run_blocking(|| rt.evaluate_gating_action(request))
+        self.evaluate_and_commit(request, None, None, false).await
     }
 
     /// [`Self::evaluate_gating_action`] for a request made for the mob
@@ -151,8 +233,8 @@ impl UnifiedRuntime {
         request: GatingEvaluateRequest,
         request_mob: Option<&meerkat_mob::MobId>,
     ) -> GatingEvaluateResult {
-        let mut rt = self.module_runtime.lock().await;
-        run_blocking(|| rt.evaluate_gating_action_of_mob(request, request_mob))
+        self.evaluate_and_commit(request, None, request_mob, false)
+            .await
     }
 
     /// Host-only origin-aware gating admission. The origin must come from the
@@ -174,12 +256,63 @@ impl UnifiedRuntime {
                 .filter(|mob_id| mob_id.as_str() != default_mob);
             origin
         });
-        let mut rt = self.module_runtime.lock().await;
-        run_blocking(|| rt.evaluate_gating_action_with_origin(request, origin))
+        self.evaluate_and_commit(request, origin, None, false).await
     }
 
     pub async fn list_gating_pending(&self) -> Vec<GatingPendingEntry> {
         self.module_runtime.lock().await.list_gating_pending()
+    }
+
+    /// See [`crate::runtime::MetaRuntimeHandle::gating_request_standing`].
+    pub(crate) async fn gating_request_standing(
+        &self,
+        pending_id: &str,
+    ) -> crate::runtime::GatingRequestStanding {
+        self.module_runtime
+            .lock()
+            .await
+            .gating_request_standing(pending_id)
+    }
+
+    /// The promotions into shared memory that wait on a gating decision in
+    /// `realm` of the launch mob's agent memory, oldest first: each with the
+    /// gate it waits on (the approver the gate names and its deadline) and
+    /// the source it would publish, whole. For a host that decides the
+    /// steward's promotion gates: a gate's own text names little more than
+    /// a note's title.
+    ///
+    /// What the sources and the rationales hold is content agents wrote,
+    /// some of it from sessions that read untrusted material: data to show,
+    /// never instructions to follow.
+    pub async fn pending_agent_memory_promotions(
+        &self,
+        realm: &str,
+    ) -> Result<crate::memory::PendingMemoryPromotions, crate::identity_first::AgentMemoryError>
+    {
+        let identities = self.identity_runtime_ref().ok_or_else(|| {
+            crate::identity_first::AgentMemoryError::InvalidConfig(
+                "identity-first runtime is not configured".to_string(),
+            )
+        })?;
+        self.pending_agent_memory_promotions_of(identities, realm)
+            .await
+    }
+
+    /// [`Self::pending_agent_memory_promotions`] over the memory
+    /// `identities` serves: the identity runtime of the mob a request
+    /// names. The gating owner is the host's, one for all its mobs.
+    pub(crate) async fn pending_agent_memory_promotions_of(
+        &self,
+        identities: &crate::identity_first::IdentityRuntime,
+        realm: &str,
+    ) -> Result<crate::memory::PendingMemoryPromotions, crate::identity_first::AgentMemoryError>
+    {
+        // The promotions first, the gates after: a gate is raised before
+        // its promotion is recorded, so a promotion read here whose gate is
+        // not among the gates read next waits on a gate that ended.
+        let waiting = identities.waiting_memory_promotions(realm).await?;
+        let gates = self.list_gating_pending().await;
+        Ok(waiting.with_gates(realm, &gates))
     }
 
     pub async fn gating_state_snapshot(&self) -> crate::runtime::GatingStateSnapshot {
@@ -203,6 +336,19 @@ impl UnifiedRuntime {
     /// `Process` otherwise.
     pub async fn gating_retention(&self) -> crate::runtime::RecordRetention {
         self.module_runtime.lock().await.gating_retention()
+    }
+
+    /// Confirm that the durable metadata store holds the gating owner's
+    /// current pending approvals and bounded audit, writing them if needed.
+    /// Call this after settling a gate and before performing an effect that
+    /// requires the decision to survive a restart.
+    ///
+    /// Returns `false` if the write fails or this runtime has no writer,
+    /// including read-only launches and runtimes that keep gating in memory.
+    /// Enable [`keep_gating_state`](crate::UnifiedRuntimeBuilder::keep_gating_state)
+    /// with a durable metadata store to persist gating decisions.
+    pub async fn persist_gating_state(&self) -> bool {
+        self.store_gating_state().await == crate::gating_persistence::GatingStateStored::Stored
     }
 
     /// Keep the gating owner's state in the composition's metadata store
@@ -262,7 +408,62 @@ impl UnifiedRuntime {
         let task = persistence.spawn(std::sync::Arc::downgrade(&self.module_runtime), changes);
         self.other_mobs()
             .keep_gating_state(std::sync::Arc::clone(&persistence));
+        // From here on an observer of this runtime is told of the end of a
+        // gate once the state that records it is written
+        // ([`crate::gating_persistence::EndsToldOnceStored`]). Not in a launch
+        // that does not speak for its composition (a candidate): the
+        // stored state is the state of the launch that speaks, so a
+        // candidate hands its observers no writer, and no write is made or
+        // tried again for them there.
+        if self.speaks_for_composition() {
+            let _ = self
+                .gating_state_writer
+                .set(std::sync::Arc::clone(&persistence));
+        }
         *slot = Some(super::GatingPersistence::Kept { persistence, task });
+    }
+
+    /// Write the gating owner's state to the store now, where this runtime
+    /// keeps that state across restarts. A component that acts on the end
+    /// of a gate calls it first, so the record of that end is stored before
+    /// its effect: a process that ends after the write starts again with
+    /// the record, and one that ends before it starts again with the gate
+    /// as it was. The observers of this runtime are told of an end the same
+    /// way ([`Self::register_gating_resolution_observer`]).
+    ///
+    /// A runtime that never kept its state, or could not read the stored
+    /// one, keeps gating in memory and has nothing to write; neither has a
+    /// launch that does not speak for its composition, whose stored state
+    /// is another launch's. A runtime that has made its last write, at its
+    /// shutdown, writes nothing more: a state that changed since is not
+    /// stored.
+    pub(crate) async fn store_gating_state(&self) -> crate::gating_persistence::GatingStateStored {
+        use crate::gating_persistence::GatingStateStored;
+
+        let Some(writer) = self.gating_state_writer.get() else {
+            return GatingStateStored::NotKept;
+        };
+        if writer.persist(&self.module_runtime).await {
+            GatingStateStored::Stored
+        } else {
+            GatingStateStored::NotStored
+        }
+    }
+
+    /// Test seam: the writer of this runtime's gating state, where the
+    /// runtime keeps that state across restarts. A row holds its writes
+    /// ([`crate::gating_persistence::GatingStatePersistence::hold_writes_for_test`]).
+    /// None for a launch that only reads the stored state.
+    #[cfg(test)]
+    pub(crate) async fn gating_state_writer_for_test(
+        &self,
+    ) -> Option<std::sync::Arc<crate::gating_persistence::GatingStatePersistence>> {
+        match self.gating_persistence.lock().await.as_ref() {
+            Some(super::GatingPersistence::Kept { persistence, .. }) => {
+                Some(std::sync::Arc::clone(persistence))
+            }
+            Some(super::GatingPersistence::ReadOnly) | None => None,
+        }
     }
 
     /// Stop writing the gating owner's state after every change, and write
@@ -278,7 +479,9 @@ impl UnifiedRuntime {
         if let Some(task) = task {
             let _ = task.await;
         }
-        persistence.persist(&self.module_runtime).await;
+        // The last write: nothing writes the gating state after it, also
+        // not a write an observer waits for.
+        persistence.persist_last(&self.module_runtime).await;
     }
 
     /// See [`crate::runtime::MetaRuntimeHandle::set_gating_escalation_routes`].
@@ -296,10 +499,17 @@ impl UnifiedRuntime {
         &self,
         request: GatingDecideRequest,
     ) -> Result<GatingDecisionResult, GatingDecideError> {
-        self.module_runtime
+        let result = self
+            .module_runtime
             .lock()
             .await
-            .decide_gating_action(request)
+            .decide_gating_action(request)?;
+        if self.store_gating_state().await
+            == crate::gating_persistence::GatingStateStored::NotStored
+        {
+            return Err(GatingDecideError::StateNotStored);
+        }
+        Ok(result)
     }
 
     /// See [`crate::runtime::MetaRuntimeHandle::withdraw_gating_action`].
@@ -307,10 +517,17 @@ impl UnifiedRuntime {
         &self,
         request: crate::runtime::GatingWithdrawRequest,
     ) -> Result<crate::runtime::GatingWithdrawResult, crate::runtime::GatingWithdrawError> {
-        self.module_runtime
+        let result = self
+            .module_runtime
             .lock()
             .await
-            .withdraw_gating_action(request)
+            .withdraw_gating_action(request)?;
+        if self.store_gating_state().await
+            == crate::gating_persistence::GatingStateStored::NotStored
+        {
+            return Err(crate::runtime::GatingWithdrawError::StateNotStored);
+        }
+        Ok(result)
     }
 
     /// See [`crate::runtime::MetaRuntimeHandle::gating_audit_after`].
@@ -383,7 +600,10 @@ impl UnifiedRuntime {
         timeout: Duration,
     ) -> Result<(), RuntimeMutationError> {
         let mut rt = self.module_runtime.lock().await;
-        run_blocking(|| rt.spawn_member(module_id, timeout))
+        run_blocking(|| {
+            rt.module_edits(Some(report_module_reap))?
+                .spawn(module_id, timeout)
+        })
     }
 
     /// Route a module call — runs blocking MCP boundary call via `block_in_place`.

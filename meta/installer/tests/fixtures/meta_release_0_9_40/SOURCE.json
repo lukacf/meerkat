@@ -1,0 +1,82 @@
+{
+  "assets": {
+    "checksums-trailing.sha256": {
+      "bytes": 684,
+      "sha256": "000d4458d1f5e121506ee549c699ae37b9bdf912431faf4a72b0dd5f51d86c7d"
+    },
+    "checksums.sha256": {
+      "bytes": 1062,
+      "sha256": "188137cbfc7304e25c74cfbe4ebe679afff71a51eea1df594d8e736d03887ec3"
+    },
+    "index-trailing.json": {
+      "bytes": 468,
+      "sha256": "4844ffd779f70dc9d7778ee00fcdd7ec39ae9e3181549b7216b4735f743a9839"
+    },
+    "index.json": {
+      "bytes": 656,
+      "sha256": "90a0c6d6df4342026d05d3dec4335a7b4efd10ebc6fb1fee881614886245ecf7"
+    }
+  },
+  "binaries": {
+    "aarch64-apple-darwin": {
+      "rpc_gateway": 594976432
+    },
+    "x86_64-unknown-linux-gnu": {
+      "meta_gateway": 622989304,
+      "rpc_gateway": 641427832
+    }
+  },
+  "guide_gateways": {
+    "aarch64-apple-darwin": {
+      "archive_sha256": "235560e18f236f04477a40b38914fe4237239fbb08c0ac0cd8b37772d03c48fc",
+      "archive_size": 145010542,
+      "member": "rpc_gateway",
+      "sha256": "24fdd24b4fb4135a71dcdf8867c088aaa0b645860ccc06de1088608fb285feea",
+      "size": 594976432,
+      "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.40/meta-rpc-gateway-0.9.40-aarch64-apple-darwin.tar.gz"
+    },
+    "x86_64-unknown-linux-gnu": {
+      "archive_sha256": "cfc6b440fd868b832a3fdea928fe3af46007ab1bf5ee2534100497fdcf0e7c13",
+      "archive_size": 149583020,
+      "member": "rpc_gateway",
+      "sha256": "b097231ae86beb7b01cc28bcfbd5c132989a6dbcf4c3a9588b6b4f6c782b31c0",
+      "size": 641427832,
+      "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.40/meta-rpc-gateway-0.9.40-x86_64-unknown-linux-gnu.tar.gz"
+    }
+  },
+  "release": "https://github.com/lukacf/meerkat/releases/tag/meta-v0.9.40",
+  "storage_reports": {
+    "cases": {
+      "boot-apply": "the same directory, --apply",
+      "boot-dry": "after the first boot of the starter agent team package on the 0.9.40 runtime (rpc_gateway, meerkat-meta 0.9.40), before its --apply, dry run",
+      "boot-dry2": "the same directory after --apply, dry run",
+      "empty-dry": "a new empty state directory, dry run",
+      "predecessor-dry": "a directory holding an empty mobkit_metadata.sqlite3, dry run"
+    },
+    "command": "meta_gateway storage-migrate --state-dir {state_dir} --json [--apply]",
+    "normalized": "the recorded state directory replaced by {state_dir}; re-serialized as indented JSON with ASCII escapes",
+    "recorded": {
+      "boot-apply": {
+        "exit_code": 0,
+        "sha256": "fe083467af614035e83102f2aa08cbe6460a03b115403f245e1179fa87ff2bdb"
+      },
+      "boot-dry": {
+        "exit_code": 0,
+        "sha256": "be0b9550a0fbf404a3c3b7bdceaeed97d4ca21e75604b31366c4eb5b50efaa89"
+      },
+      "boot-dry2": {
+        "exit_code": 0,
+        "sha256": "b693217da51d5076145dfd8cc233a14e6ff839110321db15a683c7944241d2b7"
+      },
+      "empty-dry": {
+        "exit_code": 0,
+        "sha256": "9a06c1accd482da83c72453c233985eaccc17ba52e0e0c0c9433cf7048de033c"
+      },
+      "predecessor-dry": {
+        "exit_code": 1,
+        "sha256": "c25adad12f29803f4c954f5bcc90843fc01d3d31f108be58b2b59834cb367264"
+      }
+    },
+    "tool": "meta_gateway 0.9.40 x86_64-unknown-linux-gnu from meta-gateway-0.9.40-x86_64-unknown-linux-gnu.tar.gz"
+  }
+}

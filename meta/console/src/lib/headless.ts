@@ -10,6 +10,7 @@ import {
   type MemberDoor,
 } from "../../../packages/console-core/src/mob-door";
 import type { ConsoleTimelineSubscriptionOptions, ConsoleTransportState } from "../../../packages/console-core/src/timeline-subscription";
+import { experienceOfListedGateway } from "../../../packages/console-core/src/listed-gateways";
 import {
   type ConsoleTopologyControlCapabilities,
   type ConsoleWorkbenchTarget,
@@ -192,12 +193,21 @@ export const CONSOLE_COMMAND_NAMES = {
   forgetMemoryInScope: "forgetMemoryInScope",
   purgeMemoryRecord: "purgeMemoryRecord",
   workgraphSnapshot: "workgraphSnapshot",
+  decisionLedgerList: "decisionLedgerList",
+  decisionLedgerCreate: "decisionLedgerCreate",
+  decisionLedgerUpdate: "decisionLedgerUpdate",
+  decisionLedgerDelete: "decisionLedgerDelete",
+  decisionLedgerRevoke: "decisionLedgerRevoke",
+  decisionLedgerSpend: "decisionLedgerSpend",
   workgraphEvents: "workgraphEvents",
   workgraphGet: "workgraphGet",
   workgraphGoalStatus: "workgraphGoalStatus",
   workgraphClaim: "workgraphClaim",
   workgraphRelease: "workgraphRelease",
+  workgraphUnblock: "workgraphUnblock",
   workgraphClose: "workgraphClose",
+  workgraphDispose: "workgraphDispose",
+  workgraphUpdate: "workgraphUpdate",
   workgraphGoalConfirm: "workgraphGoalConfirm",
   workgraphGoalRequestClose: "workgraphGoalRequestClose",
   workgraphAttentionPause: "workgraphAttentionPause",
@@ -229,6 +239,8 @@ export const CONSOLE_COMMAND_NAMES = {
   getAgentChange: "getAgentChange",
   listAgentDirectory: "listAgentDirectory",
   getAgentTools: "getAgentTools",
+  getRoutingStatus: "getRoutingStatus",
+  getResolvedTools: "getResolvedTools",
   planAgentChange: "planAgentChange",
 } as const;
 
@@ -490,6 +502,30 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
     method: CONSOLE_RPC_METHODS.agentMemoryPurge,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/memory"]),
   },
+  [CONSOLE_COMMAND_NAMES.decisionLedgerList]: {
+    method: CONSOLE_RPC_METHODS.decisionLedgerList,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.decisionLedgerCreate]: {
+    method: CONSOLE_RPC_METHODS.decisionLedgerCreate,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.decisionLedgerUpdate]: {
+    method: CONSOLE_RPC_METHODS.decisionLedgerUpdate,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.decisionLedgerDelete]: {
+    method: CONSOLE_RPC_METHODS.decisionLedgerDelete,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.decisionLedgerRevoke]: {
+    method: CONSOLE_RPC_METHODS.decisionLedgerRevoke,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.decisionLedgerSpend]: {
+    method: CONSOLE_RPC_METHODS.decisionLedgerSpend,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
   [CONSOLE_COMMAND_NAMES.workgraphSnapshot]: {
     method: CONSOLE_RPC_METHODS.workgraphSnapshot,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
@@ -512,6 +548,18 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
   },
   [CONSOLE_COMMAND_NAMES.workgraphRelease]: {
     method: CONSOLE_RPC_METHODS.workgraphRelease,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workgraphUnblock]: {
+    method: CONSOLE_RPC_METHODS.workgraphUnblock,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workgraphUpdate]: {
+    method: CONSOLE_RPC_METHODS.workgraphUpdate,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workgraphDispose]: {
+    method: CONSOLE_RPC_METHODS.workgraphDispose,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
   },
   [CONSOLE_COMMAND_NAMES.workgraphClose]: {
@@ -617,6 +665,8 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
   [CONSOLE_COMMAND_NAMES.listAgentRecords]: { method: CONSOLE_RPC_METHODS.identityList, targetKinds: IDENTITY_CHANGE_TARGETS },
   [CONSOLE_COMMAND_NAMES.getAgentChange]: { method: CONSOLE_RPC_METHODS.identityOperation, targetKinds: IDENTITY_CHANGE_TARGETS },
   [CONSOLE_COMMAND_NAMES.listAgentDirectory]: { method: CONSOLE_RPC_METHODS.identityDirectory, targetKinds: IDENTITY_CHANGE_TARGETS },
+  [CONSOLE_COMMAND_NAMES.getRoutingStatus]: { method: CONSOLE_RPC_METHODS.identityRoutingStatus, targetKinds: IDENTITY_CHANGE_TARGETS },
+  [CONSOLE_COMMAND_NAMES.getResolvedTools]: { method: CONSOLE_RPC_METHODS.identityResolvedTools, targetKinds: IDENTITY_CHANGE_TARGETS },
   [CONSOLE_COMMAND_NAMES.getAgentTools]: { method: CONSOLE_RPC_METHODS.identityTools, targetKinds: IDENTITY_CHANGE_TARGETS },
   [CONSOLE_COMMAND_NAMES.planAgentChange]: { method: CONSOLE_RPC_METHODS.identityPlan, targetKinds: IDENTITY_CHANGE_TARGETS },
 };
@@ -663,7 +713,8 @@ export interface ConsoleCommandResult {
 export interface MetaConsoleTransport {
   loadExperience(): Promise<ConsoleExperience>;
   loadModules?(): Promise<ConsoleModulesResponse>;
-  capabilities(): Promise<ConsoleCapabilities>;
+  /** With a mob ID, read the methods of that loaded team only. */
+  capabilities(mobId?: string): Promise<ConsoleCapabilities>;
   /// Who the console acts as for this connection. Optional: a transport
   /// without it is never treated as a person, so approvals stay read-only.
   whoami?(): Promise<ConsoleWhoami>;
@@ -680,6 +731,9 @@ export interface MetaConsoleTransport {
   /// names it, and the mob wakes for it. Nothing is sent for a mob that has
   /// no door of its own.
   openMob?(mobId: string): Promise<void>;
+  /** A capability of the mob host. Asks only for the named mob's
+   * caller-visible standing and never opens the mob. */
+  readMobStanding?(mobId: string): Promise<unknown>;
   /// Reads a stored blob's bytes with this transport's own request
   /// authority, the credentials the host gives every Console request.
   /// The Console shows stored images from these bytes; a bare
@@ -733,9 +787,14 @@ export interface ConsoleTimelineController {
 export function createHttpConsoleTransport({
   baseUrl,
   fetchTimeoutMs,
+  listedGateway,
 }: {
   baseUrl: string;
   fetchTimeoutMs?: number | (() => number);
+  /// The transport of a gateway the host lists beside its own (see
+  /// listed-gateways): its experience document is taken without the members
+  /// that are particular to that gateway's own page.
+  listedGateway?: boolean;
 }): MetaConsoleTransport {
   const timeout = () => typeof fetchTimeoutMs === "function" ? fetchTimeoutMs() : fetchTimeoutMs;
   // Who this transport acts as: the caller of its first answered
@@ -778,6 +837,7 @@ export function createHttpConsoleTransport({
   // caller may address, and every frame and acceptance is handed on under
   // the console's own key for its member.
   const mobs = createConsoleMobAddressing();
+  let identityIfLoaded = false;
   const doorOf = (identity: string | undefined): MemberDoor | null => {
     const named = identity?.trim();
     return named ? mobs.door(named) : null;
@@ -785,11 +845,12 @@ export function createHttpConsoleTransport({
   return {
     loadExperience: async () => {
       const asked = mobs.enabled;
-      const experience = await fetchJson<ConsoleExperience>(
+      const answered = await fetchJson<ConsoleExperience>(
         baseUrl,
         `${CONSOLE_REST_PATHS.experience}${asked ? `?${CONSOLE_MOBS_SELECTOR_PARAM}=${CONSOLE_MOBS_SELECTOR_EVERY}` : ""}`,
         timeout(),
       );
+      const experience = listedGateway ? experienceOfListedGateway(answered) : answered;
       // An answer to a read made before the capability was known lists the
       // launch mob alone: it never replaces the doors of a later answer.
       if (asked === mobs.enabled) {
@@ -799,22 +860,39 @@ export function createHttpConsoleTransport({
       return experience;
     },
     loadModules: () => fetchJson<ConsoleModulesResponse>(baseUrl, CONSOLE_REST_PATHS.modules, timeout()),
-    capabilities: async () => {
+    capabilities: async (mobId) => {
+      if (mobId !== undefined) {
+        // A team's methods do not change what the connection knows about
+        // the launch gateway. Never wake a dormant team to probe a grant.
+        if (!mobs.enabled || mobs.table.doors.get(mobId) !== mobId || mobs.table.notLoaded.has(mobId)) {
+          throw new ConsoleMobNotLoadedError(mobId);
+        }
+        return normalizeCapabilities(await callConsoleRpc<unknown>(
+          baseUrl, CONSOLE_RPC_METHODS.capabilities, mobIdParam(mobId), timeout(),
+        ));
+      }
       let answer: unknown;
       try {
         answer = await callConsoleRpc<unknown>(baseUrl, CONSOLE_RPC_METHODS.capabilities, {}, timeout());
       } catch (error) {
         // A gateway that has no such method has answered: it hosts one mob.
         // Any other failure says nothing of what the gateway hosts.
+        identityIfLoaded = false;
         if (isJsonRpcMethodNotFoundError(error)) mobs.noteFeatures(null);
         throw error;
       }
       const capabilities = normalizeCapabilities(answer);
       mobs.noteFeatures(capabilities.featureCapabilities);
+      identityIfLoaded = capabilities.featureCapabilities?.includes("identity_if_loaded") === true;
       return capabilities;
     },
     whoami,
     mobAddressing: mobs,
+    readMobStanding: async (mobId) => {
+      if (!mobId || mobId.trim() !== mobId) throw new Error("A team is required.");
+      return callConsoleRpc<unknown>(baseUrl, "meta/mobs/standing",
+        { mob_id: mobId, ...callerScopeParam(await callerScope(undefined)) }, timeout());
+    },
     openMob: async (mobId) => {
       const door = mobs.table.doors.get(mobId.trim());
       if (!door) return;
@@ -980,6 +1058,17 @@ export function createHttpConsoleTransport({
         params = { ...params, ...mobIdParam(doorMob) };
         doorMobId = doorMob;
       }
+      // A member's team can go to sleep after it was listed. Older
+      // gateways cannot promise a check or change will leave it asleep.
+      const sessionRead = spec.method === CONSOLE_RPC_METHODS.identityRoutingStatus ||
+        spec.method === CONSOLE_RPC_METHODS.identityResolvedTools;
+      const loadedOnly = input.automatic && (spec.method === CONSOLE_RPC_METHODS.identityGet ||
+        spec.method === CONSOLE_RPC_METHODS.identityTools || spec.method === CONSOLE_RPC_METHODS.identityPlan ||
+        spec.method === CONSOLE_RPC_METHODS.identityUpdate);
+      if (doorMobId && (sessionRead || loadedOnly)) {
+        if (!identityIfLoaded) throw new Error("The gateway cannot check this team without loading it.");
+        if (loadedOnly) params.only_if_loaded = true;
+      }
       // A list of the host that names agents answers, of the entries agents
       // made, those of the launch mob's agents alone unless it is asked for
       // every mob. It is asked so wherever the gateway judges a request's
@@ -1001,11 +1090,22 @@ export function createHttpConsoleTransport({
         }
         result = await callConsoleRpc<unknown>(baseUrl, LEGACY_INSPECT_IDENTITY_METHOD, params, timeout(), input.signal);
       }
+      if (doorMobId && sessionRead) {
+        const subject = result as { identity?: unknown; mob_id?: unknown } | null;
+        if (!subject || subject.identity !== params.identity ||
+            (subject.mob_id !== undefined && subject.mob_id !== doorMobId)) {
+          throw new Error("The session observation belongs to another member.");
+        }
+      }
+      // Updates name the member on the wire. A later operation read
+      // carries only its request id, so use the original row's door.
+      const receiptMember = spec.method === CONSOLE_RPC_METHODS.identityUpdate && typeof params.name === "string"
+        ? params.name : spec.method === CONSOLE_RPC_METHODS.identityOperation ? aboutDoor?.identity : undefined;
       return {
         command: input.command,
         accepted: true,
         // The door answered with its members as it knows them.
-        result: doorMobId ? answerUnderRowKeys(result, doorMobId, mobs.table, memberParam) : result,
+        result: doorMobId ? answerUnderRowKeys(result, doorMobId, mobs.table, memberParam, receiptMember) : result,
       };
     },
     upload: async (input) => uploadConsoleBlobMultipart(baseUrl, input, timeout(), await callerScope(input.expectedCallerScope)),
@@ -1103,7 +1203,17 @@ function createConsoleCommandSurface(
       if (!spec.targetKinds.has(input.target.kind)) {
         throw new Error(`target ${input.target.kind} cannot execute command ${input.command}`);
       }
-      await requireFreshCapability(spec.method);
+      // A hosted decision and its explicit claim use the methods offered
+      // to this person by that team, independently of the launch team.
+      const mob = input.params?.mob_id;
+      const decision = spec.method.startsWith("meta/workgraph/decisions/") ||
+        (input.params?.as_decider === true &&
+          (spec.method === CONSOLE_RPC_METHODS.workgraphClaim || spec.method === CONSOLE_RPC_METHODS.workgraphRelease));
+      if (decision && typeof mob === "string") {
+        requireCapability(await transport.capabilities(mob), spec.method);
+      } else {
+        await requireFreshCapability(spec.method);
+      }
       input.signal?.throwIfAborted();
       if (!transport.executeCommand) {
         throw new Error(`transport does not implement command ${input.command}`);

@@ -37,11 +37,10 @@ agent boundaries before investigating API packages.
 Keep a provisional design visible as these facts arrive; installation readiness
 is a later concern. Audience, scale, interfaces, reliability and hosting matter
 when they change ownership or operation. They are adaptive lenses, not a funnel.
-For a guided turn with an edit_base_token, prefer publish_guide_edit: a first
-purpose-specific draft can replace the complete /blueprint and /brief, and later
-changes can use exact localized edits. It validates the complete candidate and
-publishes the next question/message in one checked call. Full propose_blueprint
-and publish_guide_step remain available. Outside guided turns, publish a ready
+For a first guided draft, prefer propose_blueprint followed by
+publish_guide_step with the brief and next question or message. Later
+localized changes can use publish_guide_edit with an array of operations.
+Outside guided turns, publish a ready
 complete candidate with propose_blueprint. Inspect compiler and advisory findings
 from either path. Separate validation is useful for exploring or diagnosing a
 draft before publishing, not as a mandatory repeated emission of the same candidate.

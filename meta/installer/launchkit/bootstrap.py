@@ -51,6 +51,9 @@ class SelectedGuideRuntime:
     core_version: str
     meta_source: str
     core_source: str
+    # Only the foreground launcher owns terminal shutdown. Never export
+    # this setting to workers whose descendants must stay in their group.
+    foreground_terminal: bool = field(default=False, kw_only=True)
     _model_route: dict | None = field(default=None, repr=False)
     _model_custody: object = field(default=None, repr=False, compare=False)
     _route_bytes: bytes | None = field(default=None, init=False, repr=False)
@@ -172,6 +175,21 @@ def selected_guide_runtime():
 def selected_guide_gateway():
     selected = selected_guide_runtime()
     return selected.gateway.path if type(selected) is SelectedGuideRuntime else None
+
+
+def public_guide_runtime():
+    """What Forge reports of the runtime selected for its own agents; None without a selection.
+
+    The Meta and Core versions of the selection and, for a selected gateway file, its digest. Never the
+    gateway's path, a source revision or the model route: those stay in host custody.
+    """
+    from . import guide_sdk
+
+    selected = selected_guide_runtime()
+    if selected is None:
+        return None
+    return {"sdk": guide_sdk.DISTRIBUTION, "version": selected.version, "core_version": selected.core_version,
+            "gateway_sha256": selected.gateway.sha256 if type(selected) is SelectedGuideRuntime else None}
 
 
 def export_selected_guide_context():

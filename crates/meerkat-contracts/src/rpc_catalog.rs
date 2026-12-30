@@ -216,7 +216,7 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
             "session/create",
             "Create session + run first turn",
             "CreateSessionParams",
-            "WireRunResult | DeferredCreateResult",
+            "WireRunAnswer | DeferredCreateResult",
         )
         .with_request_lifecycle(RpcRequestLifecycleRule::SessionCreateInitialTurn),
         RpcMethodDescriptor::typed(
@@ -325,7 +325,7 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
             "turn/start",
             "Start a new turn on existing session",
             "StartTurnParams",
-            "WireRunResult",
+            "WireRunAnswer",
         )
         .with_request_lifecycle(RpcRequestLifecycleRule::LONG_RUNNING_PUBLISH_ON_SUCCESS),
         RpcMethodDescriptor::typed(
@@ -1445,10 +1445,8 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
                 "WorkOrderFilter",
                 "WorkOrdersResult",
             ),
-            // The responsibility register: one read, made for the party the
-            // host bound on the server's register service. No register
-            // input, no list and no succession read is advertised here:
-            // those go through the agent tools.
+            // The responsibility register: history, made for the party the
+            // host bound on the server's register service.
             RpcMethodDescriptor::typed(
                 "workgraph/register/read",
                 "Read one responsibility as the bound party",
@@ -1466,6 +1464,20 @@ pub fn rpc_method_catalog(options: RpcMethodCatalogOptions) -> Vec<RpcMethodDesc
         "SessionGuidanceStatusParams",
         "SessionGuidanceStatusResult",
     ));
+    if options.workgraph_enabled {
+        methods.push(RpcMethodDescriptor::typed(
+            "workgraph/register/cite",
+            "Recheck approved operator words against their source, work and topic",
+            "WorkRegisterCiteParams",
+            "WorkRegisterCitation",
+        ));
+        methods.push(RpcMethodDescriptor::typed(
+            "workgraph/register/input",
+            "Submit one keyed input as the participant the host authorized on this connection",
+            "WorkRegisterInputParams",
+            "WorkRegisterOutcome",
+        ));
+    }
 
     methods
 }
@@ -1745,6 +1757,8 @@ mod tests {
             "workgraph/orders/get",
             "workgraph/orders/list",
             "workgraph/register/read",
+            "workgraph/register/cite",
+            "workgraph/register/input",
         ] {
             assert!(
                 methods.iter().any(|m| m == supported),
@@ -1798,8 +1812,7 @@ mod tests {
             ["workgraph/orders/get", "workgraph/orders/list"],
             "the public RPC advertises the work order reads and nothing else of orders"
         );
-        // The register has one RPC method, its readback: no input, no list
-        // and no succession read is advertised, whatever its name.
+        // A single keyed input. No host grant or succession management.
         let register_methods = methods
             .iter()
             .filter(|method| method.starts_with("workgraph/register/"))
@@ -1807,26 +1820,44 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             register_methods,
-            ["workgraph/register/read"],
-            "the public RPC advertises the register's readback and nothing else of the register"
+            [
+                "workgraph/register/read",
+                "workgraph/register/cite",
+                "workgraph/register/input"
+            ],
+            "two register reads and one participant input"
         );
     }
 
-    /// The register's readback names its wire contracts, and is off with
-    /// the rest of WorkGraph on a build without it.
+    /// Register methods name their contracts and require WorkGraph.
     #[test]
-    fn the_register_read_is_typed_and_follows_the_workgraph_switch() {
+    fn the_register_methods_are_typed_and_follow_the_workgraph_switch() {
         let catalog = rpc_method_catalog(RpcMethodCatalogOptions::documented_surface());
-        let Some(method) = catalog
-            .iter()
-            .find(|method| method.name == "workgraph/register/read")
-        else {
-            panic!("workgraph/register/read must be advertised");
-        };
-        assert_eq!(
-            (method.params_type, method.result_type),
-            (Some("WorkRegisterReadParams"), Some("WorkRegisterReadback"))
-        );
+        for (name, params, result) in [
+            (
+                "workgraph/register/read",
+                "WorkRegisterReadParams",
+                "WorkRegisterReadback",
+            ),
+            (
+                "workgraph/register/cite",
+                "WorkRegisterCiteParams",
+                "WorkRegisterCitation",
+            ),
+            (
+                "workgraph/register/input",
+                "WorkRegisterInputParams",
+                "WorkRegisterOutcome",
+            ),
+        ] {
+            let Some(method) = catalog.iter().find(|method| method.name == name) else {
+                panic!("{name} must be advertised");
+            };
+            assert_eq!(
+                (method.params_type, method.result_type),
+                (Some(params), Some(result))
+            );
+        }
 
         let without = rpc_method_names(RpcMethodCatalogOptions {
             workgraph_enabled: false,
@@ -3091,6 +3122,8 @@ mod tests {
         "workgraph/orders/list",
         "workgraph/register/read",
         "session/guidance_status",
+        "workgraph/register/cite",
+        "workgraph/register/input",
     ];
 
     /// The catalog's order is held. The methods of the last release are an

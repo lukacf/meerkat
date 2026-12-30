@@ -150,6 +150,19 @@ impl ForkMemberError {
     pub fn committed_fork_is_recoverable(&self) -> bool {
         matches!(self, Self::Mob(MobError::ForkMemberProvisionFailed { .. }))
     }
+
+    /// Whether this error is a candidate launch's refusal: the launch does
+    /// not speak for the composition of its mob storage, and refused the
+    /// fork before the durable child session existed. The refusal is a
+    /// session failure whose structured data carries `kind`
+    /// `"candidate_launch"`.
+    #[must_use]
+    pub fn is_candidate_launch_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Mob(error) if crate::mob_handle_runtime::is_candidate_launch_refusal_error(error)
+        )
+    }
 }
 
 /// Reserve the child's raw member alias, then delegate to meerkat's fork.
@@ -352,6 +365,16 @@ pub(crate) async fn fork_member_on_runtime(
     retention: ForkChildRetention,
     on_seat_failure: Option<&(dyn Fn(ErrorEvent) + Send + Sync)>,
 ) -> Result<ForkMemberOutcome, ForkMemberError> {
+    // A candidate launch certifies a composition without acting for it: it
+    // forks no member, and says so before the durable child session, which
+    // a fork commits ahead of the child's seat, exists.
+    if !mob_runtime.speaks_for_composition() {
+        return Err(ForkMemberError::Mob(
+            crate::mob_handle_runtime::candidate_launch_refusal_error(
+                crate::mob_handle_runtime::CANDIDATE_LAUNCH_FORKS_NO_MEMBER,
+            ),
+        ));
+    }
     validate_fork_spec(&spec)?;
     let source_alias = crate::member_comms_id::runtime_alias_str(source_member_alias).into_owned();
     if source_alias.trim().is_empty() {

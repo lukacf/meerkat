@@ -1095,3 +1095,96 @@ async fn a_whole_shutdown_settles_a_member_degraded_between_its_hold_and_its_can
         "member 0's session has no registration left"
     );
 }
+
+// Pause between publication and the teardown seeing the result. A new
+// registration under the same session ID is not the cold successor.
+async fn replace_published_successor_during_teardown(at_boundary: bool) {
+    use crate::runtime::provisioner::{MemberSessionDisposalArc, SessionBackend};
+    use crate::runtime::work_guard::WorkGuardCounter;
+
+    let mob = create_isolation_mob(1).await;
+    mob.degrade_member(0).await;
+    let session = mob.session(0).clone();
+    mob.store.fail_commit(&session, false);
+    let (published, release) = mob
+        .adapter
+        .arm_reload_required_discard_after_successor_publication_test_hook(session.clone());
+    let adapter = Arc::clone(&mob.adapter);
+    let service = mob.service.clone();
+    let target = session.clone();
+    let task = tokio::spawn(async move {
+        if at_boundary {
+            let backend = SessionBackend::new(service, Some(adapter), None);
+            backend.dispose_inline_for_recovery_test(&target).await
+        } else {
+            MemberSessionDisposalArc::cancel_active_runtime_turn_before_retire_with_adapter_until(
+                Some(&adapter),
+                None,
+                &WorkGuardCounter::new(),
+                &target,
+                Instant::now() + STEP,
+            )
+            .await
+        }
+    });
+    tokio::time::timeout(STEP, published)
+        .await
+        .expect("the teardown publishes a replacement")
+        .expect("the discard reaches the publication hook");
+    let successor = mob
+        .adapter
+        .current_session_registration_witness(&session)
+        .await
+        .expect("the cold successor is current");
+    assert!(
+        mob.adapter
+            .unregister_session_registration_until_terminal_if_current(&successor)
+            .await
+            .expect("unregister the published successor")
+    );
+    mob.adapter
+        .register_session(session.clone())
+        .await
+        .expect("a new owner registers its own session");
+    let later = mob
+        .adapter
+        .current_session_registration_witness(&session)
+        .await
+        .expect("the later registration is current");
+    assert_ne!(later, successor);
+    assert!(
+        mob.adapter
+            .registration_is_current_without_runtime_owner(&later)
+            .await
+    );
+    release.send(()).expect("return the settlement");
+    let outcome = tokio::time::timeout(STEP, task)
+        .await
+        .expect("teardown returns")
+        .expect("the teardown task completes");
+    assert_eq!(
+        mob.adapter
+            .current_session_registration_witness(&session)
+            .await
+            .as_ref(),
+        Some(&later),
+        "disposal must not unregister a replacement that arrived after its own reload"
+    );
+    let error = outcome.expect_err("the later registration cannot stand in for the cold successor");
+    assert!(error.to_string().contains("changed"), "{error}");
+    assert!(
+        mob.adapter
+            .registration_is_current_without_runtime_owner(&later)
+            .await
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disposal_boundary_refuses_a_later_ownerless_registration() {
+    replace_published_successor_during_teardown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retirement_cancel_refuses_a_later_ownerless_registration() {
+    replace_published_successor_during_teardown(false).await;
+}

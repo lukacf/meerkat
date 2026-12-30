@@ -11,7 +11,7 @@ What you'll learn:
 - Comparing responses across providers
 - Model selection strategies
 
-The OpenAI path needs a runtime whose catalog includes gpt-6.2-astra.
+The OpenAI path needs a runtime whose catalog includes gpt-6.3-astra.
 
 Run:
     ANTHROPIC_API_KEY=sk-... OPENAI_API_KEY=sk-... python3 main.py
@@ -55,9 +55,9 @@ async def main():
         models = []
 
         if os.environ.get("ANTHROPIC_API_KEY"):
-            models.append("claude-sonnet-5-5")
+            models.append("claude-sonnet-5-6")
         if os.environ.get("OPENAI_API_KEY"):
-            models.append("gpt-6.2-astra")
+            models.append("gpt-6.3-astra")
         if os.environ.get("GEMINI_API_KEY"):
             models.append("gemini-4-hydrogen")
 
@@ -130,7 +130,7 @@ async def main():
             print("--- Anthropic with adaptive thinking ---")
             session = await client.create_session(
                 prompt="What is the optimal data structure for a LRU cache? Think step by step.",
-                model="claude-sonnet-5-5",
+                model="claude-sonnet-5-6",
                 provider_params={
                     # Provider-specific settings travel under the typed
                     # provider_tag. This one asks Anthropic for adaptive
@@ -151,12 +151,12 @@ async def main():
 Model selection strategies:
 
 1. COST OPTIMIZATION
-   - Simple tasks → claude-sonnet-5-5 or gemini-4-hydrogen
-   - Complex tasks → claude-opus-5-5 or gpt-6.2-astra
+   - Simple tasks → claude-sonnet-5-6 or gemini-4-hydrogen
+   - Complex tasks → claude-opus-5-6 or gpt-6.3-astra
 
 2. CAPABILITY-BASED
-   - Code generation → claude-sonnet-5-5 (strong at code)
-   - Reasoning → claude-opus-5-5 or gpt-6.2-astra with reasoning_effort set to high
+   - Code generation → claude-sonnet-5-6 (strong at code)
+   - Reasoning → claude-opus-5-6 or gpt-6.3-astra with reasoning_effort set to high
    - Speed → gemini-4-hydrogen
 
 3. FALLBACK CHAIN
@@ -165,8 +165,8 @@ Model selection strategies:
    - Meerkat's retry policy handles transient failures
 
 4. PER-AGENT ROUTING (in mobs)
-   - Orchestrator: claude-opus-5-5 (complex planning)
-   - Workers: claude-sonnet-5-5 (execution)
+   - Orchestrator: claude-opus-5-6 (complex planning)
+   - Workers: claude-sonnet-5-6 (execution)
    - Validators: gemini-4-hydrogen (fast checks)
 """)
 

@@ -10,6 +10,8 @@ on:
       - main
       - 'release/**'
     paths:
+      - artifacts/schemas/version.json
+      - ci/release-candidate
       - Cargo.toml
       - CHANGELOG.md
   pull_request:
@@ -19,6 +21,8 @@ on:
       - reopened
       - ready_for_review
     paths:
+      - artifacts/schemas/version.json
+      - ci/release-candidate
       - Cargo.toml
       - CHANGELOG.md
   workflow_dispatch:
@@ -51,6 +55,14 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.release_ref || github.sha }}
           fetch-depth: 0
+          # Keep every tag and commit for post-release ancestry. Fetch blobs
+          # for the candidate and any baseline the measurement actually reads.
+          filter: blob:none
+        # Allow checkout's existing fetch retry to recover a stalled
+        # connection without consuming the measurement budget.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+          GIT_HTTP_LOW_SPEED_TIME: "300"
 
       - name: Resolve candidate identity
         id: candidate
@@ -102,8 +114,12 @@ jobs:
           HOME: ${{ runner.temp }}/install-action-home-${{ github.job }}
 
       - name: Measure and verify declared breaks
+        id: measure
         if: ${{ steps.unpublished.outputs.needed == 'true' }}
         env:
+          MEERKAT_KEEP_CORE_RUSTDOC: >-
+            ${{ github.event_name == 'push' &&
+                (github.ref == 'refs/heads/main' || github.ref == format('refs/heads/release/{0}', steps.candidate.outputs.version)) }}
           MEERKAT_SEMVER_REPORT_OUT: ${{ runner.temp }}/semver-evidence/report.txt
         run: make semver-breaks
 
@@ -175,3 +191,17 @@ jobs:
           path: ${{ runner.temp }}/semver-evidence
           if-no-files-found: error
           retention-days: 30
+
+      # Separate from the required attestation. A miss costs the tag its usual build.
+      - name: Retain Core rustdoc for the release tag
+        if: >-
+          github.event_name == 'push' && steps.unpublished.outputs.needed == 'true' &&
+          steps.notes.outputs.baseline == 'published' && steps.measure.outputs.rustdoc_dir != ''
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: core-semver-rustdoc-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ steps.measure.outputs.rustdoc_dir }}
+          if-no-files-found: warn
+          retention-days: 7

@@ -77,7 +77,7 @@ _DOWNSTREAM_MOB_TOML = """\
 id = "example-e2e"
 
 [profiles.personal]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 skills = ["personal_role"]
 external_addressable = true
 
@@ -85,7 +85,7 @@ external_addressable = true
 comms = true
 
 [profiles.triage]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 skills = ["triage_role"]
 external_addressable = false
 
@@ -93,7 +93,7 @@ external_addressable = false
 comms = true
 
 [profiles.calendar]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 skills = ["calendar_role"]
 external_addressable = false
 
@@ -101,7 +101,7 @@ external_addressable = false
 comms = true
 
 [profiles.gatekeeper]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 skills = ["gatekeeper_role"]
 external_addressable = false
 
@@ -563,7 +563,7 @@ class TestDS04HotUpdateAddressability:
 
 
 # ===========================================================================
-# DS-05: Durable Respawn After Wedged Agent
+# DS-05: Durable respawn on the same session
 # ===========================================================================
 
 
@@ -587,19 +587,20 @@ class TestDS05DurableRespawn:
 
             before = await rt.status("domain:calendar")
             assert before.state == "active"
-            before_rt_id = before.agent_runtime_id
-            before_session = before.session_id
-            before_gen = before.generation
+            assert before.agent_runtime_id and before.session_id
+            assert before.generation is not None
 
-            # Respawn — non-destructive recovery
+            # Respawn keeps the session and replaces the live runtime.
             result = await rt.respawn("domain:calendar")
             assert result is not None
 
             after = await rt.status("domain:calendar")
             assert after.state == "active"
-            assert after.agent_runtime_id == before_rt_id
-            assert after.session_id == before_session  # session preserved
-            assert after.generation == before_gen  # generation NOT advanced
+            assert after.identity == before.identity == "domain:calendar"
+            assert after.session_id == before.session_id
+            assert after.generation == before.generation + 1
+            assert after.agent_runtime_id
+            assert after.agent_runtime_id != before.agent_runtime_id
         finally:
             await rt.shutdown()
 
@@ -666,28 +667,37 @@ class TestDS07ResetVsDelete:
     @pytest.mark.asyncio
     @pytest.mark.timeout(120)
     async def test_delete_and_reappearance(self, mob_toml, state_dir):
+        """The live identity keeps its fresh session across a gateway restart."""
         roster = DownstreamRoster(_DEFAULT_ROSTER)
 
         rt = await _boot_identity_runtime(state_dir, mob_toml, roster)
         try:
             before = await rt.status("identity:luka")
-            old_rt_id = before.agent_runtime_id
+            assert before.state == "active"
+            assert before.agent_runtime_id and before.session_id
+            assert before.generation is not None
 
             await rt.delete_identity("identity:luka")
 
-            # identity:luka is gone
-            with pytest.raises(RpcError, match="unknown identity"):
-                await rt.status("identity:luka")
+            fresh = await rt.status("identity:luka")
+            assert fresh.state == "active"
+            assert fresh.identity == before.identity == "identity:luka"
+            assert fresh.generation == before.generation + 1
+            assert fresh.session_id and fresh.session_id != before.session_id
+            assert fresh.agent_runtime_id
+            assert fresh.agent_runtime_id != before.agent_runtime_id
         finally:
             await rt.shutdown()
 
-        # Restart with same roster - luka reappears as fresh
         rt2 = await _boot_identity_runtime(state_dir, mob_toml, roster)
         try:
+            await _wait_for_identity_convergence(rt2)
             after = await rt2.status("identity:luka")
             assert after.state == "active"
-            assert after.generation == 0
-            assert after.session_id != before.session_id
+            assert after.identity == fresh.identity
+            assert after.generation == fresh.generation
+            assert after.agent_runtime_id == fresh.agent_runtime_id
+            assert after.session_id == fresh.session_id
         finally:
             await rt2.shutdown()
 

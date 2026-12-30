@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use crate::test_state_directory::{close_state_directory, new_state_directory, shutdown_runtime};
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,14 +55,67 @@ struct Fixture {
 
 impl Fixture {
     async fn stop(self) {
-        match self.owner {
-            Some(owner) => {
-                let _ = owner.shutdown().await;
-            }
+        let databases = self.owner.as_ref().map(|_| {
+            crate::storage_layout::MetaStorageLayout::with_injected_roots(
+                self._temp_dir.path().to_path_buf(),
+                None,
+            )
+            .event_log_db()
+        });
+        let released = match &self.owner {
+            Some(owner) => Some(shutdown_runtime(owner, Duration::from_secs(30)).await),
             None => {
-                let _ = self.runtime.handle().stop().await;
+                self.runtime.handle().stop().await.unwrap();
+                let mut actor = self.runtime.handle().actor_task_watch();
+                let terminal = self
+                    .runtime
+                    .handle()
+                    .shutdown_with_report(Default::default())
+                    .await
+                    .unwrap();
+                assert!(
+                    terminal.is_clean(),
+                    "test mob retained teardown work: {terminal:?}"
+                );
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(30), actor.wait())
+                        .await
+                        .expect("test mob actor exits within the fixture guard"),
+                    meerkat_mob::MobActorTaskWait::Returned
+                );
+                None
             }
+        };
+        self.aggregator.unregister_runtime("default");
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.aggregator.history_backfill_converged(),
+        )
+        .await
+        .expect("test console history tasks finish after unregistering");
+        let Self {
+            _temp_dir,
+            owner,
+            runtime,
+            aggregator,
+            events,
+            service,
+            identity_runtime,
+        } = self;
+        drop((
+            owner,
+            runtime,
+            aggregator,
+            events,
+            service,
+            identity_runtime,
+        ));
+        if let Some(released) = released {
+            released.wait().await;
         }
+        close_state_directory(_temp_dir, databases, std::time::Duration::from_secs(30))
+            .await
+            .expect("test state retained because its observer did not settle");
     }
 }
 
@@ -94,13 +149,14 @@ fn fixture_over(
 /// [`fixture_over`] with the schedule service the gateway's schedule host
 /// attaches given, for a fixture over a schedule store of the row's own.
 fn fixture_with_service(
-    temp_dir: tempfile::TempDir,
+    mut temp_dir: tempfile::TempDir,
     owner: Option<crate::unified_runtime::UnifiedRuntime>,
     runtime: MobRuntime,
     identity_runtime: Option<Arc<crate::identity_first::IdentityRuntime>>,
     firing: Option<ScheduleFiringHostBinding>,
     service: ScheduleService,
 ) -> Fixture {
+    temp_dir.disable_cleanup(true);
     let aggregator = MetaConsoleAggregator::in_memory();
     let events = ConsoleEventStore::new();
     aggregator.register_runtime_handles_with_policy(
@@ -142,7 +198,7 @@ async fn fixture(
 async fn delivering_fixture(
     mob_id: &str,
 ) -> Result<Fixture, Box<dyn std::error::Error + Send + Sync>> {
-    let temp_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let temp_dir = new_state_directory()?;
     let owner = crate::unified_runtime::UnifiedRuntimeBuilder::default()
         .definition(meerkat_mob::MobDefinition::from_toml(&format!(
             r#"
@@ -184,7 +240,7 @@ async fn identity_first_fixture(
         DurableAgentSpec, IdentityRuntime, IdentityRuntimeConfig, LocalContinuityStore,
         LocalLeaseProvider, MobSessionBridge,
     };
-    let temp_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let temp_dir = new_state_directory()?;
     let owner = crate::unified_runtime::UnifiedRuntimeBuilder::default()
         .definition(meerkat_mob::MobDefinition::from_toml(&format!(
             r#"
@@ -452,9 +508,10 @@ fn enforced(
 #[test]
 fn console_schedules_are_gated_as_view_and_send_on_their_agent() {
     let params = json!({ "identity": "alpha", "schedule_id": "not-read-here" });
+    let alpha = ConsoleRequirementTarget::from("alpha");
     assert_eq!(
         console_rpc_access_requirements("meta/schedule/list", &params),
-        Some(vec![(ACTION_AGENT_VIEW, Some("alpha".to_string()))])
+        Some(vec![(ACTION_AGENT_VIEW, alpha.clone())])
     );
     assert!(!is_console_mutating_rpc_method("meta/schedule/list"));
     assert!(!crate::rpc::CANDIDATE_LAUNCH_REFUSED_METHODS.contains(&"meta/schedule/list"));
@@ -462,8 +519,8 @@ fn console_schedules_are_gated_as_view_and_send_on_their_agent() {
         assert_eq!(
             console_rpc_access_requirements(method, &params),
             Some(vec![
-                (ACTION_AGENT_SEND, Some("alpha".to_string())),
-                (ACTION_SCHEDULE_MANAGE, Some("alpha".to_string())),
+                (ACTION_AGENT_SEND, alpha.clone()),
+                (ACTION_SCHEDULE_MANAGE, alpha.clone()),
             ]),
             "{method}"
         );
@@ -1387,6 +1444,18 @@ async fn fire(
     schedule_id: &str,
     key: &str,
 ) -> Result<(), meerkat::HostRunnableError> {
+    fire_read_by(fixture, doors, schedule_id, key, None).await
+}
+
+/// [`fire`] through a runnable composed with `fires`, what the Console's
+/// send path has a fire read by against the member it sends to.
+async fn fire_read_by(
+    fixture: &Fixture,
+    doors: &ConsoleScheduleDoorSlot,
+    schedule_id: &str,
+    key: &str,
+    fires: Option<crate::schedule_wiring::LaneFires>,
+) -> Result<(), meerkat::HostRunnableError> {
     let stored = fixture
         .service
         .get(&ScheduleId::parse(schedule_id).expect("a schedule id"))
@@ -1395,7 +1464,7 @@ async fn fire(
     let meerkat::TargetBinding::HostRunnable(binding) = &stored.target else {
         panic!("a console schedule targets the console's runnable");
     };
-    let host = with_console_schedule_runnable(None, doors);
+    let host = with_console_schedule_runnable(None, doors, fires);
     host.run_occurrence(HostRunnableInvocation {
         occurrence_id: meerkat::OccurrenceId::new(),
         schedule_id: stored.schedule_id.clone(),
@@ -1559,6 +1628,7 @@ async fn a_fire_sends_as_its_sender_through_the_console_send_gate() -> TestResul
             .await
             .is_empty()
     );
+    drop((writable, read_only));
     fixture.stop().await;
     Ok(())
 }
@@ -1621,6 +1691,7 @@ async fn a_fire_to_a_member_its_sender_may_not_know_is_refused_as_the_rules_refu
         "you are not allowed to send to this agent",
     );
     assert!(sends_under(&fixture, "gamma", &key).await.is_empty());
+    drop((writable,));
     fixture.stop().await;
     Ok(())
 }
@@ -1765,6 +1836,7 @@ async fn scheduled_fire_requester_is_schedule_sender() -> TestResult {
         !labelled_before(&fixture, "alpha", "Post the morning summary.").await,
         "a schedule's fire carries no human sender label"
     );
+    drop((signed_in,));
     fixture.stop().await;
     Ok(())
 }
@@ -1816,6 +1888,7 @@ async fn a_fire_after_its_issuer_turned_shared_names_no_person() -> TestResult {
         None,
         "the fired turn has no requester"
     );
+    drop((signed_in,));
     fixture.stop().await;
     Ok(())
 }
@@ -1863,6 +1936,7 @@ async fn a_fire_on_a_console_without_sign_in_sends_as_its_shared_account() -> Te
         "the agent admitted the scheduled send: {:#?}",
         sends_under(&fixture, "alpha", &key).await
     );
+    drop((open,));
     fixture.stop().await;
     Ok(())
 }
@@ -1924,8 +1998,97 @@ async fn a_fire_takes_the_identity_first_send_and_its_governance() -> TestResult
             .await
             .is_empty()
     );
+    drop((identity_runtime, open, governing));
     fixture.stop().await;
     Ok(())
+}
+
+/// What a fire is read by where the record of who held each name owes a
+/// first read: every read of it answers that the record cannot say yet, so
+/// a lane that has the fire read sends nothing. The owed read is handed
+/// back with it: it holds the record, which the read holds weakly, and the
+/// record owes the read until it is dropped.
+fn a_read_that_cannot_say(
+    fixture: &Fixture,
+) -> (
+    crate::private_owners::OwedFirstReadInTests,
+    crate::schedule_wiring::LaneFires,
+) {
+    let owners = crate::private_owners::PrivateOwners::default();
+    let fires = crate::schedule_wiring::LaneFires::new(
+        crate::schedule_wiring::EndedHolderFires::new(
+            &owners,
+            crate::member_key::DefaultMob::new(fixture.runtime.handle().mob_id().clone()),
+        ),
+        fixture.service.clone(),
+    );
+    (owners.owe_a_first_read_in_tests(), fires)
+}
+
+/// The Console's send path has a fire read against the member it found for
+/// the send, before it reserves or records anything for it: on the member
+/// lane and on the identity-first lane alike, a fire whose read does not
+/// let it through is refused with what the read said, and the Console
+/// holds no send for it. The same fire with no read is sent.
+async fn a_lane_sends_no_fire_its_read_does_not_let_through(fixture: Fixture) -> TestResult {
+    let schedule_id = create_as(&fixture, Caller::human(ERIN)).await?;
+    let open = doors(
+        &fixture,
+        open_decisions(false),
+        None,
+        crate::auth::session_fence::ConsoleSessionFences::detached(),
+        ungoverned(),
+    );
+    let (owed, cannot_say) = a_read_that_cannot_say(&fixture);
+    let key = format!("schedule:{schedule_id}:occurrence:1");
+    let refused = fire_read_by(&fixture, &open, &schedule_id, &key, Some(cannot_say)).await;
+    refused_because(refused, "has not read the mob's journal yet");
+    let held = sends_under(&fixture, "alpha", &key).await;
+    assert!(
+        held.is_empty(),
+        "nothing is reserved or recorded for a fire its read did not let through: {held:#?}"
+    );
+
+    let other_key = format!("schedule:{schedule_id}:occurrence:2");
+    fire(&fixture, &open, &schedule_id, &other_key).await?;
+    assert_eq!(
+        sends_under(&fixture, "alpha", &other_key).await.len(),
+        1,
+        "the same fire with no read is sent"
+    );
+    drop((owed, open));
+    fixture.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_member_lane_sends_no_fire_its_read_does_not_let_through() -> TestResult {
+    a_lane_sends_no_fire_its_read_does_not_let_through(
+        delivering_fixture("console-schedules-read-member-lane").await?,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_identity_first_lane_sends_no_fire_its_read_does_not_let_through() -> TestResult {
+    let fixture = identity_first_fixture("console-schedules-read-identity-first").await?;
+    let identity_runtime = fixture
+        .identity_runtime
+        .clone()
+        .ok_or("an identity-first fixture")?;
+    let alpha = crate::identity_first::AgentIdentity::parse("alpha")
+        .map_err(|error| format!("{error:?}"))?;
+    let status = identity_runtime
+        .status(&alpha)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    assert!(
+        status.agent_runtime_id.is_some() && status.generation.is_some(),
+        "Core holds a member for the identity, so the lane has one to read the fire against: \
+         {status:?}"
+    );
+    drop(identity_runtime);
+    a_lane_sends_no_fire_its_read_does_not_let_through(fixture).await
 }
 
 /// An agent whose input became governed after its schedule was defined
@@ -1948,6 +2111,7 @@ async fn a_fire_to_an_agent_governed_since_is_refused() -> TestResult {
         "a governed agent refuses a fire: {refused:?}"
     );
     assert!(sends_under(&fixture, "alpha", &key).await.is_empty());
+    drop((governing,));
     fixture.stop().await;
     Ok(())
 }
@@ -1994,6 +2158,7 @@ async fn fires_follow_the_consoles_admission_of_their_sender() -> TestResult {
             "{key}"
         );
     }
+    drop((open, signed_in, erin_removed, other_issuer));
     fixture.stop().await;
     Ok(())
 }
@@ -2048,6 +2213,7 @@ async fn a_service_identitys_schedule_stops_with_its_revoked_sessions() -> TestR
             .await
             .is_empty()
     );
+    drop((signed_in,));
     fixture.stop().await;
     Ok(())
 }
@@ -2274,6 +2440,7 @@ async fn mutation_with_other_expected_scope_is_refused() -> TestResult {
         "Post the morning summary.",
         "the schedule is as it was"
     );
+    drop((router,));
     fixture.stop().await;
     Ok(())
 }
@@ -2346,6 +2513,7 @@ async fn mutation_rechecks_caller_after_await() -> TestResult {
         "Post the morning summary.",
         "nothing was written"
     );
+    drop((router,));
     fixture.stop().await;
     Ok(())
 }
@@ -2433,6 +2601,7 @@ async fn sign_out_keeps_schedules() -> TestResult {
             .await
             .is_empty()
     );
+    drop((router, doors));
     fixture.stop().await;
     Ok(())
 }
@@ -4517,6 +4686,7 @@ async fn a_fire_thread_names_the_schedule_sender() -> TestResult {
         "{reference:?}"
     );
     assert_eq!(replies.can_deliver(&interaction).await, Ok(false));
+    drop((signed_in, replies, open));
     fixture.stop().await;
     Ok(())
 }
@@ -4744,7 +4914,14 @@ impl CreatedAgents {
     }
 
     async fn stop(self) {
-        self.fixture.stop().await;
+        let Self {
+            fixture,
+            registry,
+            family,
+            mob,
+        } = self;
+        drop((registry, family, mob));
+        fixture.stop().await;
     }
 }
 
@@ -5321,6 +5498,7 @@ async fn the_schedule_tools_point_no_schedule_at_an_archived_agent() -> TestResu
         tool_schedule("again", identity_tool_target("scout")),
     )
     .await?;
+    drop((tools, service));
     agents.stop().await;
     Ok(())
 }
@@ -5404,6 +5582,7 @@ async fn an_archived_agent_out_of_an_agents_reach_answers_as_a_name_no_agent_hol
         "an update to an archived agent out of reach answers as one to a name no agent holds"
     );
     assert_eq!(service.list().await?, before, "nothing was written");
+    drop((tools, service));
     agents.stop().await;
     Ok(())
 }
@@ -6201,6 +6380,7 @@ async fn due_after(
         after,
         schedule,
     };
+    drop(fired.live);
     fired.agents.stop().await;
     Ok(seen)
 }
@@ -6408,6 +6588,7 @@ async fn member_keyed_schedule_of_another_mobs_agent_is_never_this_mobs() -> Tes
             .len(),
         1
     );
+    drop((open,));
     fixture.stop().await;
     Ok(())
 }
@@ -6487,7 +6668,7 @@ async fn identity_plane_fixture(
     use crate::identity_first::{
         AgentAddressability, AgentIdentity, DurableAgentSpec, MutableRosterProvider,
     };
-    let temp_dir = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let temp_dir = new_state_directory()?;
     let mut roster = Vec::with_capacity(agents.len());
     for (identity, takes_sends) in agents {
         roster.push(DurableAgentSpec {
@@ -7309,6 +7490,7 @@ async fn member_keyed_schedule_door_a_second_mobs_schedule_fires_at_no_launch_mo
             .len(),
         1
     );
+    drop((open,));
     host.stop().await;
     Ok(())
 }
@@ -7577,6 +7759,7 @@ async fn member_keyed_schedule_door_through_the_console_a_second_mobs_schedule_i
             .phase,
         meerkat::SchedulePhase::Active
     );
+    drop((router,));
     second.stop().await;
     launch.stop().await;
     Ok(())
@@ -7761,6 +7944,7 @@ async fn member_keyed_schedule_door_through_the_console_for_signed_in_callers() 
     let send = stored_send(&launch, &of_launch).await?;
     assert_eq!(send.mob_id, None, "a request that names no mob");
     assert_eq!(send.schema, "meta.console.scheduled_send.v1");
+    drop((router,));
     second.stop().await;
     launch.stop().await;
     Ok(())

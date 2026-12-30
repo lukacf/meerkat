@@ -267,6 +267,24 @@ fn validate_config_for_runtime(
                 format!("Invalid config: {err}"),
             )
         })?;
+    // A skill resource declaration that is wrong without a look at the
+    // file system is refused here; nothing was written. The refusal's data
+    // names the configuration key and the reason code.
+    meerkat::validate_skill_resource_declarations(config).map_err(|refused| {
+        match serde_json::to_value(refused.wire()) {
+            Ok(data) => RpcResponse::error_with_data(
+                id.clone(),
+                error::INVALID_PARAMS,
+                format!("Invalid config: {refused}"),
+                data,
+            ),
+            Err(serialize_error) => RpcResponse::error(
+                id.clone(),
+                error::INTERNAL_ERROR,
+                format!("failed to serialize config refusal data: {serialize_error}"),
+            ),
+        }
+    })?;
     build_registry_for_runtime(id, config, runtime).map(|_| ())
 }
 

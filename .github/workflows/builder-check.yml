@@ -1,7 +1,7 @@
 name: Builder check
 
 # The required check on a pull request: the workflow files pass the workflow
-# lint and the code is formatted. It takes under two minutes. A pull
+# lint and the code is formatted. A pull
 # request compiles nothing here, because a whole-product compile does not
 # fit a required check: on the hosted runners
 # it took 32 minutes for Core, 34 for Meta and over 45 for Connect (run
@@ -10,8 +10,8 @@ name: Builder check
 # toolkit-mobkit 9.5, meerkat-mob 7 to 8). The builder compiles and tests its
 # change before it pushes.
 #
-# A push to main compiles every product, so a change that breaks the build
-# shows as a failed run on main after its merge. Release candidates still
+# A push to main checks every product. Only Meta documentation edits
+# can reuse a verified full main build. Release candidates still
 # get the whole plan from ci.yml, and release.yml refuses a tag without that
 # run.
 #
@@ -22,8 +22,12 @@ name: Builder check
 #              targets, one job per product (Core, Meta, Connect), each in
 #              its own Cargo invocation because Cargo unifies features per
 #              invocation
-#   gate     - "Builder check", the one context a ruleset requires: format
-#              succeeded, and on a push the compile did too
+#   gate     - main pushes only. Report the result of format and all products.
+#
+# Each event has exactly one Builder check. On a pull request the format
+# job itself reports it. In run 52466069203 a second job waited 929 seconds
+# for a runner and then spent four seconds reading the result.
+# A skipped push summary must never share the required name on a PR.
 #
 # A push is the only event on which sccache writes the shared bucket
 # (.github/actions/setup-sccache-ci), so each main run starts from the
@@ -71,7 +75,7 @@ env:
 
 jobs:
   format:
-    name: Format
+    name: ${{ github.event_name == 'pull_request' && 'Builder check' || 'Format' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -116,13 +120,34 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 16
+
+      - name: Check for a full main build before Meta documentation edits
+        id: mirror
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Public evidence only. Missing history, a multi-commit push,
+          # an unavailable API or an inconclusive result keeps the build.
+          proof="${RUNNER_TEMP}/ci-builder-docs.mjs"
+          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$BEFORE" == "$(git rev-parse --verify HEAD^1)" ]] \
+            && git show "${BEFORE}:scripts/ci-builder-docs.mjs" > "$proof" \
+            && found="$(node "$proof")" \
+            && [[ "$found" =~ ^[0-9a-f]{40}\ [0-9]+\ [0-9]+$ ]]; then
+            echo "Meta documentation edits only. Reusing Builder commit, run and attempt $found"
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Setup Rust
+        if: ${{ steps.mirror.outputs.reuse != 'true' }}
         uses: ./.github/actions/setup-rust-ci
         with:
           components: rustfmt
 
       - name: Setup sccache
+        if: ${{ steps.mirror.outputs.reuse != 'true' }}
         uses: ./.github/actions/setup-sccache-ci
         with:
           bucket: ${{ env.SCCACHE_GCS_BUCKET_NAME }}
@@ -132,6 +157,7 @@ jobs:
           key_prefix: sccache/${{ env.RUSTUP_TOOLCHAIN }}/linux-x64
 
       - name: Cache cargo registry
+        if: ${{ steps.mirror.outputs.reuse != 'true' }}
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           # Registry index and crate sources only, under the key ci.yml uses.
@@ -141,6 +167,7 @@ jobs:
           cache-on-failure: true
 
       - name: Compile the product
+        if: ${{ steps.mirror.outputs.reuse != 'true' }}
         shell: bash
         env:
           PRODUCT: ${{ matrix.product }}
@@ -155,25 +182,23 @@ jobs:
           ./scripts/repo-cargo check "${packages[@]}"
 
       - name: Report the cache use
-        if: ${{ always() }}
+        if: ${{ always() && steps.mirror.outputs.reuse != 'true' }}
         continue-on-error: true
         run: sccache --show-stats
 
   gate:
-    name: Builder check
+    name: ${{ github.event_name == 'push' && 'Builder check' || 'Main build summary' }}
     needs: [format, compile]
-    if: ${{ always() }}
+    if: ${{ always() && github.event_name == 'push' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require the jobs of this event to have succeeded
+      - name: Require formatting, workflow lint and every product build to pass
         env:
           FORMAT: ${{ needs.format.result }}
           COMPILE: ${{ needs.compile.result }}
-          # A pull request skips the compile. A push must have run it.
-          COMPILE_EXPECTED: ${{ github.event_name == 'push' && 'success' || 'skipped' }}
         run: |
           set -euo pipefail
           echo "format: ${FORMAT}"
-          echo "compile: ${COMPILE} (expected ${COMPILE_EXPECTED})"
-          [[ "${FORMAT}" == "success" && "${COMPILE}" == "${COMPILE_EXPECTED}" ]]
+          echo "compile: ${COMPILE}"
+          [[ "${FORMAT}" == "success" && "${COMPILE}" == "success" ]]

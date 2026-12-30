@@ -91,14 +91,14 @@ pub(crate) use console_ingress::{
 };
 pub use event_transport::normalize_event_line;
 pub(crate) use gating::{
-    APPROVAL_NOTIFICATION_KIND, GATING_REQUEST_MOB_KEY, GatingRequestMob,
-    MEMORY_CONFLICT_LOOKUP_FAILED_EVENT, gating_row_is_an_evaluations,
+    APPROVAL_NOTIFICATION_KIND, GATING_REQUEST_MOB_KEY, GatingDelta, GatingEdits, GatingRequestMob,
+    GatingSnapshotEncoder, MEMORY_CONFLICT_LOOKUP_FAILED_EVENT, gating_row_is_an_evaluations,
     is_legacy_sequential_pending_id,
 };
 pub(crate) use memory::staged_ledger_path;
 pub use metadata::{
-    IdentityRotationIntent, IdentityToolRecord, InMemoryMetadataStore, LabelRpcResult,
-    LifecycleEffectFailure, LifecycleEffectFailureCause, LifecycleEffectIntent,
+    CompactionFloorRecord, IdentityRotationIntent, IdentityToolRecord, InMemoryMetadataStore,
+    LabelRpcResult, LifecycleEffectFailure, LifecycleEffectFailureCause, LifecycleEffectIntent,
     LifecycleEffectKind, LifecycleEffectVerb, LifecycleIntentKey, LifecycleIntentSlot,
     LifecycleProjectionBacklog, LifecycleProjectionCursor, MemberIdleRetireOverrideRecord,
     MetadataScope, MetadataStoreError, MobRecordsRelease, PersistentMetadataStore, RecordRetention,
@@ -126,7 +126,7 @@ pub use session_store::{
 pub use supervisor::{run_discovered_module_once, run_module_boundary_once};
 
 use event_transport::{insert_event_sorted, merge_unified_events};
-use supervisor::supervise_module_start;
+use supervisor::ModuleSlots;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NormalizationError {
@@ -694,12 +694,16 @@ pub struct LifecycleEvent {
     pub stage: LifecycleStage,
 }
 
+/// Historical report for one installation attempt. Process owners report
+/// physical cleanup separately through [MetaRuntimeHandle::module_cleanup_observation].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModuleHealthState {
     Starting,
     Healthy,
     Failed,
     Restarting,
+    /// The installation ended without publishing its candidate. The
+    /// incumbent may still be serving and cleanup can still be outstanding.
     Stopped,
 }
 
@@ -716,12 +720,38 @@ pub struct SupervisorReport {
     pub transitions: Vec<ModuleHealthTransition>,
 }
 
+/// Snapshot of external adapter calls at the module shutdown boundary.
+/// Old reports lacking evidence never imply successful settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DeliverySettlement {
+    Drained,
+    Outstanding {
+        count: u64,
+    },
+    /// An invocation returned without a settled close from the MCP owner.
+    UnsettledClose,
+    #[default]
+    Unknown,
+}
+
+impl DeliverySettlement {
+    pub fn is_drained(self) -> bool {
+        self == Self::Drained
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeShutdownReport {
     pub terminated_modules: Vec<String>,
     /// Module processes whose termination was not confirmed by this shutdown.
     /// They stay owned by the runtime handle (see `physical_cleanup`).
     pub orphan_processes: u32,
+    /// Dispatches whose adapter calls had not settled when shutdown took
+    /// this snapshot. Their tasks retain the runtime and any state directory
+    /// claims until the adapter returns, including after caller cancellation.
+    #[serde(default)]
+    pub delivery_settlement: DeliverySettlement,
     /// The owners' own record of this shutdown: confirmed reaps, and every
     /// process still retained because its termination was not confirmed.
     #[serde(default = "ModuleCleanupObservation::settled")]
@@ -805,15 +835,61 @@ pub struct DeliverySendRequest {
     pub idempotency_key: Option<String>,
 }
 
+/// Evidence returned by a delivery adapter. Even a positive receipt
+/// establishes only acceptance by the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Sent,
+    Failed,
+    Unconfirmed,
+}
+
+impl DeliveryStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Failed => "failed",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+}
+
+impl std::fmt::Display for DeliveryStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A delivery module's answer to one `delivery.send` call. Missing,
+/// invalid and ambiguous answers cannot establish success or refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryReceipt {
+    pub status: DeliveryStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryAttempt {
     pub attempt: u32,
-    pub status: String,
+    pub status: DeliveryStatus,
     pub backoff_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryReceiptContract {
+    /// Exactly one dispatch classified by the adapter receipt protocol.
+    /// Older gateways could synthesize even a one-attempt success.
+    #[serde(rename = "adapter_receipt_v1")]
+    AdapterReceiptV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryRecord {
+    /// Set by the gateway, never inferred from payload or adapter text.
+    pub receipt_contract: DeliveryReceiptContract,
     pub delivery_id: String,
     pub route_id: String,
     /// The mob the delivery was sent for, when it is not the host's default
@@ -826,7 +902,7 @@ pub struct DeliveryRecord {
     pub sink: String,
     pub target_module: String,
     pub payload: Value,
-    pub status: String,
+    pub status: DeliveryStatus,
     pub attempts: Vec<DeliveryAttempt>,
     pub first_attempt_ms: u64,
     pub final_attempt_ms: u64,
@@ -1155,6 +1231,9 @@ pub struct GatingDecider {
 pub(crate) struct GatingDecisionEvidence {
     pub(crate) assurance: meerkat_core::ApprovalAssurance,
     pub(crate) login_scope_digest: String,
+    /// Public credential identifier for a personal MCP decision. Never
+    /// the secret or the interactive login that issued it.
+    pub(crate) mcp_token_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1191,6 +1270,7 @@ pub struct GatingWithdrawResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatingWithdrawError {
+    StateNotStored,
     /// Not pending: unknown, already decided, timed out or withdrawn (an
     /// escalated request is followed to its live successor first).
     UnknownPendingId(String),
@@ -1201,6 +1281,7 @@ pub enum GatingWithdrawError {
 impl std::fmt::Display for GatingWithdrawError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::StateNotStored => f.write_str("approval state not committed"),
             Self::UnknownPendingId(id) => write!(f, "unknown pending id: {id}"),
             Self::IdsUnavailable(reason) => write!(f, "{reason}"),
         }
@@ -1243,6 +1324,7 @@ pub struct GatingAuditEntry {
 ///
 /// Version 1 snapshots hold sequential legacy IDs (`gate-<kind>-<sequence>`).
 /// Version 2 snapshots also hold epoch IDs (`gate-<kind>-v2-<epoch>-<sequence>`).
+/// Version 3 snapshots separate live protocol state from audit retention.
 /// A restoring owner keeps every restored ID as it is and mints new IDs under
 /// its own fresh epoch, so they do not alias restored IDs (barring a random
 /// epoch collision) and never alias legacy IDs.
@@ -1259,6 +1341,10 @@ pub struct GatingStateSnapshot {
     /// In the owner's insertion order, including unattributed legacy records.
     pub pending: Vec<GatingPendingEntry>,
     pub audit: Vec<GatingAuditEntry>,
+    /// Since v3 the pending payloads, lineage, audience bindings, proof
+    /// and notice obligations are one atomic document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<gating::Ledger>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1288,7 +1374,7 @@ impl std::error::Error for GatingStateRestoreError {}
 /// pending entry (the memory steward's quarantine-promotions, §10.2) can
 /// react without polling. Observers must not block — defer real work onto
 /// the runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatingResolutionNotice {
     pub pending_id: String,
     pub action_id: String,
@@ -1298,6 +1384,47 @@ pub struct GatingResolutionNotice {
     /// `approval_decided`, `rejection_decided`, `escalation_decided`,
     /// `timeout_fallback`, or `withdrawn`.
     pub cause: String,
+}
+
+/// Current state or retained evidence for a request. Deadline checks on
+/// this view are observations only. They do not execute transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GatingRequestStanding {
+    /// The request is pending.
+    Held {
+        /// Its deadline has passed, and no call has ended it yet: the next
+        /// call that applies deadlines ends it as a timeout.
+        deadline_passed: bool,
+    },
+    /// The request ended.
+    Ended {
+        /// Typed resolution. Legacy evidence is classified at import.
+        notice: GatingResolutionNotice,
+        /// Evidence of who made an approval. Other outcomes carry `None`.
+        approval: Option<GatingRecordedApproval>,
+    },
+    /// No request or retained resolution under this ID.
+    NotKnown,
+}
+
+/// Evidence that a decision came from the requested approver. The
+/// current owner enforces that rule on the live hop and records
+/// [`Self::AsRequested`]. A v1 or v2 import classifies surviving audit
+/// evidence once, including incomplete records from older hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum GatingRecordedApproval {
+    /// The row of the approval names who made it, and the request named
+    /// that approver or none.
+    AsRequested,
+    /// The approval was made as another id than the request named.
+    NotAsRequested,
+    /// The row of the approval names no approver, or an empty or blank
+    /// one: who made it is not told, whether the request named an approver
+    /// or not.
+    ApproverNotOnRecord,
+    /// The row of the request's creation has left the bounded audit: which
+    /// approver the request named is not told.
+    RequestNotOnRecord,
 }
 
 pub trait GatingResolutionObserver: Send + Sync {
@@ -1322,12 +1449,22 @@ impl GatingResolutionObservers {
     pub(crate) fn observers(&self) -> Vec<Arc<dyn GatingResolutionObserver>> {
         self.0.clone()
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// Resolution notices produced by one owner operation, with the observers
 /// that receive them. Observers may edit access or take other owners, so a
 /// caller holding an access decision fence or the owner must deliver after
 /// releasing them.
+///
+/// The observers are told in the order the batches are delivered. A batch
+/// holds no notice where the owner handed its notices over itself, in the
+/// order they were decided: an owner of a runtime that keeps its gating
+/// state across restarts does, and tells them once that state is written.
+/// Delivering such a batch tells nobody.
 #[must_use = "deliver the notices after releasing guards"]
 pub struct GatingNoticeBatch {
     notices: Vec<GatingResolutionNotice>,
@@ -1380,13 +1517,16 @@ impl std::error::Error for GatingIdUnavailable {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatingDecideError {
+    EscalationLimit,
+    StateNotStored,
     UnknownPendingId(String),
     SelfApprovalForbidden,
     ApproverMismatch {
         expected: String,
         provided: String,
     },
-    /// An authenticated decision named no principal.
+    /// A decision named nobody: an authenticated decision without a
+    /// principal, or a host decision under an empty or blank approver id.
     EmptyPrincipal,
     /// Escalation has no configured successor for this entry; it stays pending.
     NoEscalationRoute {
@@ -1400,6 +1540,8 @@ impl std::fmt::Display for GatingDecideError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownPendingId(id) => write!(f, "unknown pending id: {id}"),
+            Self::EscalationLimit => f.write_str("approval escalation limit reached"),
+            Self::StateNotStored => f.write_str("approval state not committed"),
             Self::SelfApprovalForbidden => write!(f, "self-approval is forbidden"),
             Self::ApproverMismatch { expected, provided } => {
                 write!(f, "approver mismatch: expected {expected}, got {provided}")
@@ -1418,8 +1560,7 @@ impl std::error::Error for GatingDecideError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeliveryIdempotencyEntry {
-    delivery_id: String,
-    payload: Value,
+    record: Arc<DeliveryRecord>,
     canonical_resolution: RoutingResolution,
 }
 
@@ -1433,18 +1574,13 @@ struct RouterBoundaryOverrides {
     rate_limit_per_minute: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct DeliveryBoundaryOutcome {
-    sink_adapter: Option<String>,
-    force_fail: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct DeliveryRateWindowKey {
+    // Primary sort field so pruning visits only expired windows.
+    window_start_ms: u64,
     route_id: String,
     recipient: String,
     sink: String,
-    window_start_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1493,16 +1629,19 @@ pub struct MetaRuntimeHandle {
     /// By mob (none for the host's default mob) and route key.
     runtime_routes: BTreeMap<(Option<String>, String), RuntimeRoute>,
     delivery_sequence: u64,
-    delivery_runtime_epoch_ms: u64,
-    delivery_now_floor_ms: u64,
-    delivery_clock_ms: u64,
+    // Elapsed time controls quotas. Anchor it once to stamp real attempts
+    // in Unix milliseconds. Merged event ordering has a separate clock.
+    delivery_started_at: std::time::Instant,
+    delivery_epoch_ms: u64,
+    delivery_event_clock_ms: u64,
     /// The deliveries the host keeps, by mob (none for the host's default
     /// mob), each mob's oldest first. A mob keeps its newest
     /// `DELIVERY_HISTORY_LIMIT_MAX`: what one mob sends never drops another
     /// mob's deliveries, nor the idempotency entries that go with them.
-    delivery_history: BTreeMap<Option<String>, Vec<DeliveryRecord>>,
+    delivery_history: BTreeMap<Option<String>, std::collections::VecDeque<Arc<DeliveryRecord>>>,
     delivery_idempotency: BTreeMap<String, DeliveryIdempotencyEntry>,
-    delivery_idempotency_by_delivery: BTreeMap<String, Vec<String>>,
+    delivery_replay_order: BTreeMap<Option<String>, std::collections::VecDeque<String>>,
+    delivery_calls: delivery::Calls,
     delivery_rate_window_counts: BTreeMap<DeliveryRateWindowKey, u32>,
     /// This owner's random epoch, carried by every gate identity it mints.
     /// `None` when entropy was unavailable at boot, and on a frozen owner
@@ -1513,12 +1652,26 @@ pub struct MetaRuntimeHandle {
     gating_frozen: bool,
     /// Next sequence under `gating_epoch`; starts at 0 for every owner.
     gating_sequence: u64,
-    gating_pending: BTreeMap<String, GatingPendingEntry>,
-    gating_pending_order: Vec<String>,
+    gates: gating::Book,
+    gating_revision: u64,
+    gating_mob_generation: u64,
+    gating_lookups: Arc<tokio::sync::Semaphore>,
+    gating_store_unavailable: bool,
     gating_audit: Vec<GatingAuditEntry>,
     gating_resolution_observers: GatingResolutionObservers,
+    /// Where this owner hands the ends of its operations over instead of
+    /// telling them, in a runtime that keeps its gating state across
+    /// restarts: they are told once the state that records them is
+    /// written, in the order they were decided
+    /// ([`crate::gating_persistence::EndsToldOnceStored`]). `None` for an
+    /// owner no runtime set it for.
+    gating_ends_told_once_stored: Option<Arc<crate::gating_persistence::EndsToldOnceStored>>,
     /// Notices queued by the current operation; delivered when it finishes.
     gating_notice_queue: Vec<GatingResolutionNotice>,
+    /// The notices of the timeouts a restore applied while no observer was
+    /// registered, held for the first observer. At most one per request the
+    /// restored state held pending.
+    gating_notices_held: Vec<GatingResolutionNotice>,
     gating_escalation_routes: GatingEscalationRoutes,
     /// Wakes live readers when the audit changes. Carries no data.
     gating_changes: tokio::sync::broadcast::Sender<()>,
@@ -1667,6 +1820,11 @@ pub enum DeliverySendError {
     InvalidSink,
     InvalidIdempotencyKey,
     IdempotencyPayloadMismatch,
+    /// The bounded dispatch pool is full, or a synchronous caller cannot
+    /// join an asynchronous dispatch of the same key.
+    DispatchBusy,
+    /// A mob was forgotten while the module held the request.
+    MobRetired,
     RateLimited {
         sink: String,
         window_start_ms: u64,
@@ -1702,6 +1860,10 @@ impl std::fmt::Display for DeliverySendError {
             Self::InvalidSink => write!(f, "invalid sink"),
             Self::InvalidIdempotencyKey => write!(f, "invalid idempotency key"),
             Self::IdempotencyPayloadMismatch => write!(f, "idempotency payload mismatch"),
+            Self::DispatchBusy => f.write_str("delivery in progress, retry with the same key"),
+            Self::MobRetired => {
+                f.write_str("delivery mob retired during dispatch, outcome unknown")
+            }
             Self::RateLimited {
                 sink,
                 window_start_ms,
@@ -1796,6 +1958,8 @@ impl std::error::Error for RpcRouteError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeMutationError {
+    /// A shutdown runtime can finish cleanup but cannot install modules.
+    Stopped,
     Config(ConfigResolutionError),
     Runtime(RuntimeBoundaryError),
 }
@@ -1803,6 +1967,7 @@ pub enum RuntimeMutationError {
 impl std::fmt::Display for RuntimeMutationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Stopped => write!(f, "module runtime has shut down"),
             Self::Config(err) => write!(f, "config resolution: {err}"),
             Self::Runtime(err) => write!(f, "runtime boundary: {err}"),
         }
@@ -1812,6 +1977,7 @@ impl std::fmt::Display for RuntimeMutationError {
 impl std::error::Error for RuntimeMutationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Stopped => None,
             Self::Config(err) => Some(err),
             Self::Runtime(err) => Some(err),
         }
@@ -1899,7 +2065,7 @@ const ROUTING_RESOLUTION_LIMIT_MAX: usize = 512;
 pub const ROUTING_RETRY_MAX_CAP: u32 = 10;
 const DELIVERY_RATE_WINDOW_MS: u64 = 60_000;
 const DELIVERY_RATE_WINDOWS_RETAINED: u64 = 2;
-const DELIVERY_CLOCK_STEP_MS: u64 = 1_000;
+
 const GATING_APPROVAL_TIMEOUT_DEFAULT_MS: u64 = 60_000;
 /// Lower bound on a caller-supplied R3 approval timeout. Without it a value of
 /// `0` (or a few ms) makes `deadline_at_ms == created_at_ms`, so the pending
@@ -1907,13 +2073,13 @@ const GATING_APPROVAL_TIMEOUT_DEFAULT_MS: u64 = 60_000;
 /// next gating RPC and is replaced with a `timeout_fallback` SafeDraft before
 /// any approver can act — R3 approval can never complete. 1 second is the floor
 /// that keeps a `PendingApproval` outcome actually approvable.
-const GATING_APPROVAL_TIMEOUT_MIN_MS: u64 = 1_000;
+pub(crate) const GATING_APPROVAL_TIMEOUT_MIN_MS: u64 = 1_000;
 /// Upper bound on a caller-supplied R3 approval timeout. Without it a huge
 /// `approval_timeout_ms` makes `created_at_ms.saturating_add(timeout_ms)`
 /// saturate to `u64::MAX`, so `now_ms >= deadline_at_ms` is never true and the
 /// pending approval can never time out to a safe draft. 7 days is far beyond
 /// any real human-approval window.
-const GATING_APPROVAL_TIMEOUT_MAX_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+pub(crate) const GATING_APPROVAL_TIMEOUT_MAX_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const GATING_AUDIT_MAX_RETAINED: usize = 512;
 /// Format tag of newly minted gate identities, `gate-<kind>-v2-<epoch>-<sequence>`.
 const GATING_ID_FORMAT: &str = "v2";

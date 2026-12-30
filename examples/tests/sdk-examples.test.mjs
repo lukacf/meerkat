@@ -64,15 +64,15 @@ async function execute(command, args, extraEnv, timeout = RUN_TIMEOUT_MS) {
   }
 }
 
-async function runExample(example, mode = "success", extraEnv = {}, timeout = RUN_TIMEOUT_MS) {
+async function runExample(example, mode = "success", extraEnv = {}, timeout = RUN_TIMEOUT_MS, args = []) {
   const log = join(work, `${example}-${mode}-${randomUUID()}.jsonl`);
   const ts = example.endsWith("-ts");
   const result = await execute(
     ts ? process.execPath : "python3",
     ts
       ? ["--import", join(examples, "node_modules/tsx/dist/loader.mjs"),
-          join(examples, example, "main.ts")]
-      : [join(examples, example, "main.py")],
+          join(examples, example, "main.ts"), ...args]
+      : [join(examples, example, "main.py"), ...args],
     {
       ...extraEnv,
       EXAMPLE_TEST_LOG: log,
@@ -108,6 +108,22 @@ function successful(result) {
   assert.equal(result.timeout, RUN_TIMEOUT_MS, "a run gets the hang detector's timeout unless told otherwise");
 }
 
+for (const example of ["002-hello-meerkat-py", "003-hello-meerkat-ts"]) {
+  it(`${example}: --check connects without starting a session`, async () => {
+    const result = await runExample(example, "success", {}, RUN_TIMEOUT_MS, ["--check"]);
+    successful(result);
+    assert.deepEqual(result.requests.map(r => r.method), ["initialize", "capabilities/get"]);
+    assert.match(result.stdout, /Connected to rkat-rpc\. Capabilities: 1\. No model called\./);
+  });
+  it(`${example}: --check reports a broken binary override`, async () => {
+    const result = await runExample(example, "missing", {}, RUN_TIMEOUT_MS, ["--check"]);
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /MEERKAT_BIN_PATH/);
+    assert.doesNotMatch(result.stderr, /ANTHROPIC_API_KEY/);
+    assert.deepEqual(result.requests, []);
+  });
+}
+
 describe("TypeScript SDK entrypoint lifecycle", { concurrency: 4 }, () => {
   for (const example of typescriptExamples) {
     for (const [mode, diagnostic] of [
@@ -133,7 +149,7 @@ describe("TypeScript SDK entrypoint lifecycle", { concurrency: 4 }, () => {
         ["initialize", "capabilities/get"]);
       const creates = result.requests.filter((r) => r.method === "session/create");
       assert.equal(creates.length, example.startsWith("008") ? 4 : 1);
-      assert.ok(creates.every((r) => r.params.model === "claude-sonnet-5-5"));
+      assert.ok(creates.every((r) => r.params.model === "claude-sonnet-5-6"));
       if (example.startsWith("008")) {
         assert.equal(result.stdout.match(/Confidence:  50%/g)?.length, 4);
         const ajv = new Ajv();
@@ -198,8 +214,8 @@ describe("Python SDK example controls", { concurrency: 4 }, () => {
       if (example.startsWith("021")) {
         const creates = result.requests.filter((r) => r.method === "session/create");
         assert.deepEqual(creates.map((r) => r.params.model),
-          ["claude-sonnet-5-5", "gpt-6.2-astra", "gemini-4-hydrogen",
-            "claude-sonnet-5-5", "gpt-6.2-astra", "gemini-4-hydrogen", "claude-sonnet-5-5"]);
+          ["claude-sonnet-5-6", "gpt-6.3-astra", "gemini-4-hydrogen",
+            "claude-sonnet-5-6", "gpt-6.3-astra", "gemini-4-hydrogen", "claude-sonnet-5-6"]);
         // One provider-neutral level for all three; no provider-specific effort.
         for (const create of creates.slice(3, 6)) {
           assert.equal(create.params.reasoning_effort, "high");
@@ -296,7 +312,7 @@ describe("Mob control examples", { concurrency: 2 }, () => {
       const { profiles } = requests[0].params.definition;
       assert.deepEqual(Object.keys(profiles), ["editor", "researcher"]);
       for (const profile of Object.values(profiles)) {
-        assert.equal(profile.model, "claude-sonnet-5-5");
+        assert.equal(profile.model, "claude-sonnet-5-6");
         assert.equal(profile.tools.comms, true);
       }
       // One entry point: only the editor takes work from outside the mob,

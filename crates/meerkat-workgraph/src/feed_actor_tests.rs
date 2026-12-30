@@ -644,6 +644,229 @@ async fn an_unresolved_caller_refuses_only_what_depends_on_the_caller() {
     }
 }
 
+/// A surface a host built for one agent states that agent as its caller
+/// ([`WorkGraphToolSurface::with_caller`]). A call it dispatches for a
+/// session is then that caller's and the host's resolver is asked nothing.
+/// The resolver of this row cannot say whose session it is: on a surface
+/// that states no caller it refuses every call that depends on the caller,
+/// and on the stating surface over the same service those calls are
+/// answered. Their events name the stated caller, in whichever session the
+/// call is dispatched, and the feed without the caller's own events leaves
+/// them out. A dispatch with no session acts for no caller, as on any
+/// surface.
+#[tokio::test]
+async fn a_surface_that_states_its_caller_asks_the_host_nothing() {
+    for sqlite in [false, true] {
+        let (store, _dir): (Arc<dyn WorkGraphStore>, Option<tempfile::TempDir>) = if sqlite {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let store = SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+                .expect("open store");
+            (Arc::new(store), Some(dir))
+        } else {
+            (Arc::new(MemoryWorkGraphStore::new()), None)
+        };
+        let members = Arc::new(FailingMembers(AtomicUsize::new(0)));
+        let service = WorkGraphService::new(store).with_attention_realm_resolver(members.clone());
+        let stating = WorkGraphToolSurface::new(service.clone()).with_caller(member("a"));
+        let a = member("a").id;
+
+        let made = call(
+            &stating,
+            Some(SESSION_A),
+            "workgraph_create",
+            json!({ "title": "a's item" }),
+        )
+        .await;
+        let a_item = item_id(&made);
+        // Another session's dispatch through the same surface is the stated
+        // caller's too: the surface is one agent's, whatever session it has.
+        call(
+            &stating,
+            Some(SESSION_B),
+            "workgraph_update",
+            json!({
+                "id": a_item,
+                "expected_revision": revision(&made),
+                "title": "a's item, retitled",
+            }),
+        )
+        .await;
+        // No session: no caller.
+        let unbound = call(
+            &stating,
+            None,
+            "workgraph_create",
+            json!({ "title": "nobody's item" }),
+        )
+        .await;
+        let unbound_item = item_id(&unbound);
+
+        let events =
+            events_of(&call(&stating, Some(SESSION_A), "workgraph_events", json!({})).await);
+        let told_of = |item: &str| -> Vec<String> {
+            events
+                .iter()
+                .map(told)
+                .filter(|(of, _, _)| of == item)
+                .map(|(_, _, actor)| actor)
+                .collect()
+        };
+        assert_eq!(
+            told_of(&a_item),
+            vec![a.clone(), a.clone()],
+            "sqlite={sqlite}: both writes name the stated caller as their actor: {:?}",
+            events.iter().map(told).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            told_of(&unbound_item),
+            vec!["-".to_string()],
+            "sqlite={sqlite}: a dispatch with no session acts for no caller: {:?}",
+            events.iter().map(told).collect::<Vec<_>>()
+        );
+
+        let without_own = events_of(
+            &call(
+                &stating,
+                Some(SESSION_A),
+                "workgraph_events",
+                json!({ "exclude_own": true }),
+            )
+            .await,
+        );
+        assert_eq!(
+            without_own
+                .iter()
+                .map(|event| told(event).0)
+                .collect::<Vec<_>>(),
+            vec![unbound_item.clone()],
+            "sqlite={sqlite}: the feed without the caller's own events leaves the stated \
+             caller's writes out and keeps the one with no actor"
+        );
+        assert_eq!(
+            members.0.load(Ordering::SeqCst),
+            0,
+            "sqlite={sqlite}: the host is not asked whose session it is on a surface that \
+             states its caller"
+        );
+
+        // The same service on a surface that states no caller: the host is
+        // asked, and what depends on the caller is refused.
+        let asking = WorkGraphToolSurface::new(service.clone());
+        let refused = try_call(
+            &asking,
+            Some(SESSION_A),
+            "workgraph_create",
+            json!({ "title": "refused" }),
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "sqlite={sqlite}: a surface that states no caller asks the host, which cannot \
+             answer: {refused:?}"
+        );
+        assert_eq!(
+            members.0.load(Ordering::SeqCst),
+            1,
+            "sqlite={sqlite}: the host is asked once for that call"
+        );
+    }
+}
+
+/// With audiences judged per caller every call is bound to a caller, the
+/// reads that depend on no caller included. A surface that states its
+/// caller is judged as that caller for them, by the host's membership
+/// source, without a question to the resolver: it is given the item kept
+/// for the audience the source admits it to, and a surface that states a
+/// caller outside the audience is given nothing of the item.
+#[tokio::test]
+async fn a_surface_that_states_its_caller_is_judged_by_that_callers_audiences() {
+    /// Admits `a` to the audience and nobody else.
+    struct OnlyA(crate::WorkAudience);
+
+    #[async_trait]
+    impl crate::WorkGraphAudienceMembership for OnlyA {
+        async fn grant_for(
+            &self,
+            caller: &WorkOwnerKey,
+        ) -> Result<crate::WorkGraphAudienceGrant, WorkGraphError> {
+            Ok(crate::WorkGraphAudienceGrant::member_of(
+                (*caller == member("a")).then(|| self.0.clone()),
+            ))
+        }
+    }
+
+    const TITLE: &str = "kept for the reviewers";
+    for sqlite in [false, true] {
+        let (store, _dir): (Arc<dyn WorkGraphStore>, Option<tempfile::TempDir>) = if sqlite {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let store = SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+                .expect("open store");
+            (Arc::new(store), Some(dir))
+        } else {
+            (Arc::new(MemoryWorkGraphStore::new()), None)
+        };
+        store
+            .opt_into_named_audiences()
+            .await
+            .expect("enable audiences");
+        let audience = crate::WorkAudience::new("reviewers").expect("valid audience");
+        let members = Arc::new(FailingMembers(AtomicUsize::new(0)));
+        let host = WorkGraphService::new(store);
+        let kept = host.clone().with_audience_grant(
+            crate::WorkGraphAudienceGrant::host().assigning([audience.clone()]),
+        );
+        let item = kept
+            .create(CreateWorkItemRequest {
+                title: TITLE.to_string(),
+                ..Default::default()
+            })
+            .await
+            .expect("the host's own create");
+        kept.set_audience(
+            None,
+            None,
+            item.id.clone(),
+            item.revision,
+            Some(audience.clone()),
+        )
+        .await
+        .expect("the host keeps the item for the audience");
+
+        let judged = host
+            .with_audience_membership(Arc::new(OnlyA(audience.clone())))
+            .with_attention_realm_resolver(members.clone());
+        let inside = WorkGraphToolSurface::new(judged.clone()).with_caller(member("a"));
+        let outside = WorkGraphToolSurface::new(judged).with_caller(member("b"));
+        for (name, args) in [
+            ("workgraph_get", json!({ "id": item.id.as_str() })),
+            ("workgraph_list", json!({})),
+            ("workgraph_ready", json!({})),
+            ("workgraph_snapshot", json!({})),
+        ] {
+            let given = try_call(&inside, Some(SESSION_A), name, args.clone()).await;
+            assert!(
+                given
+                    .as_ref()
+                    .is_ok_and(|given| given.to_string().contains(TITLE)),
+                "sqlite={sqlite}: {name} gives the stated caller in the audience the item \
+                 kept for it: {given:?}"
+            );
+            let withheld = try_call(&outside, Some(SESSION_B), name, args.clone()).await;
+            assert!(
+                !format!("{withheld:?}").contains(TITLE),
+                "sqlite={sqlite}: {name} gives the stated caller outside the audience \
+                 nothing of the item: {withheld:?}"
+            );
+        }
+        assert_eq!(
+            members.0.load(Ordering::SeqCst),
+            0,
+            "sqlite={sqlite}: the host is not asked whose session it is for a read on a \
+             surface that states its caller"
+        );
+    }
+}
+
 /// Binding a caller leaves a claim's owner to the call: the item is claimed
 /// for the owner the call names, and the claim's event names the caller the
 /// host bound as its actor.

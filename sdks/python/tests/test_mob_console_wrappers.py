@@ -989,6 +989,27 @@ def test_host_capabilities_reject_explicit_null_default_collection() -> None:
     assert exc_info.value.code == "INVALID_RESPONSE"
 
 
+def test_host_capabilities_read_a_declared_member_work_orders() -> None:
+    """A host states ``member_work_orders`` only when its operator declared
+    it: an absent member reads as not declared, a stated one is read, and a
+    value that is no boolean is refused."""
+    context = "Invalid mob/hosts response: capabilities"
+    undeclared = MeerkatClient._parse_mob_host_capabilities(_host_capabilities(), context)
+    assert undeclared.member_work_orders is False
+
+    declared = _host_capabilities()
+    declared["member_work_orders"] = True
+    parsed = MeerkatClient._parse_mob_host_capabilities(declared, context)
+    assert parsed.member_work_orders is True
+
+    for invalid in (None, "yes"):
+        capabilities = _host_capabilities()
+        capabilities["member_work_orders"] = invalid
+        with pytest.raises(MeerkatError) as exc_info:
+            MeerkatClient._parse_mob_host_capabilities(capabilities, context)
+        assert exc_info.value.code == "INVALID_RESPONSE"
+
+
 @pytest.mark.parametrize(
     "reason",
     [

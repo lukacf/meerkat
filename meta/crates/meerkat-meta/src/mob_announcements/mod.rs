@@ -38,6 +38,8 @@
 //! per announcement.
 
 pub mod availability;
+mod batch_machine;
+mod decision;
 pub mod declarations;
 pub mod escalations;
 pub(crate) mod faults;
@@ -45,6 +47,7 @@ pub mod handling;
 pub(crate) mod host_store;
 pub mod native;
 pub mod owner;
+mod registration;
 pub mod remote;
 pub mod rpc;
 pub mod sources;
@@ -78,6 +81,7 @@ pub use availability::{
     BlockCause, DepartureEvidence, EvidenceClass, MemberDeparture, NotServedHereCause,
     SuspendCause, SuspendMarker,
 };
+pub use decision::{Decision as BatchDecision, GapDisposition, Obligations as BatchObligations};
 pub use declarations::{
     DeclarationRecordKind, DeclarationRecordView, DeclarationRefusal, DeclarationStatus,
     Declarations, DeclarationsSource, DeclarationsView, DeclaredCollection, DeclaredDelivery,
@@ -88,7 +92,7 @@ pub use escalations::{
     Escalation, EscalationCause, EscalationEvent, EscalationEventKind, EscalationSubject,
     HEALTH_TOPIC, MemberBacklogRead, MemberHandlingRead, MemberRead, QuietEvidence,
 };
-pub use handling::{BatchHandling, HandlingRead, HandlingState, MAX_REDELIVERIES};
+pub use handling::{BatchHandling, HandlingRead, HandlingState, InputReading, MAX_REDELIVERIES};
 pub use native::{
     ANNOUNCEMENT_CONTINUATION_NAMESPACE, AnnouncementNativeDelivery, IdentityService, MemberMobEnd,
     MemberMobScan, MemberProblem, MemberRoute, MobNativeDelivery, MobPresence, NativeDelivery,
@@ -116,12 +120,13 @@ pub use sources::{
 pub use sqlite::{ConnectionGuard, SCHEMA, SCHEMA_V2, SCHEMA_V3, SqliteAnnouncementStore};
 pub use store::{AnnouncementStore, MobRelease, SubmissionCheck};
 pub use types::{
-    AnnounceOutcome, AnnounceRequest, Announcement, AnnouncementRef, AnnouncementStoreError,
-    Announcer, Batch, BatchEvent, BatchEventTag, BatchId, BatchItem, BatchQuery, BatchState,
-    BatchStateTag, ChildMemberLimits, LateOutcome, MAX_ITEM_WIRE_BYTES, MAX_REMOTE_BODY_WIRE_BYTES,
-    Member, MemberBacklog, MemberIdentity, MemberRouteRecord, MobId, NativeReceipt, OperationId,
-    PruneReport, PutSubscription, SOURCE_KEY_PREFIX, SealingPolicy, Selector, Settlement, SourceId,
-    SourceKey, StartFrontier, Subscription, SubscriptionChange, SubscriptionChangeOutcome,
+    AfterCommit, AnnounceOutcome, AnnounceRequest, Announcement, AnnouncementRef,
+    AnnouncementStoreError, Announcer, Batch, BatchEvent, BatchEventTag, BatchId, BatchItem,
+    BatchQuery, BatchState, BatchStateTag, BatchVersion, ChildMemberLimits, CommittedBatch,
+    LateOutcome, MAX_ITEM_WIRE_BYTES, MAX_REMOTE_BODY_WIRE_BYTES, Member, MemberBacklog,
+    MemberIdentity, MemberRouteRecord, MobId, NativeReceipt, OperationId, PruneReport,
+    PutSubscription, SOURCE_KEY_PREFIX, SealingPolicy, Selector, Settlement, SourceId, SourceKey,
+    StartFrontier, Subscription, SubscriptionChange, SubscriptionChangeOutcome,
     SubscriptionDelivery, SubscriptionEnd, SubscriptionId, SubscriptionState, SuccessorBatch,
     Topic,
 };
@@ -476,8 +481,24 @@ impl AnnouncementComposition {
                 let path = layout
                     .mob_announcements_db()
                     .map_err(|error| format!("mob announcement database: {error}"))?;
-                storage::open_disk_store(path)
-                    .map_err(|error| format!("mob announcement database: {error}"))?
+                // A candidate launch makes no store in the directory it
+                // shares with the authoritative launch: where the database
+                // is not there, it reads an empty store kept in memory.
+                let (store, kept) = storage::open_state_directory_store(
+                    path.clone(),
+                    runtime.speaks_for_composition(),
+                )
+                .map_err(|error| format!("mob announcement database: {error}"))?;
+                if kept == storage::StateDirectoryStore::InMemoryOfACandidate {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "candidate launch census: the state directory holds no mob \
+                         announcement store and none is made; this launch reads an empty \
+                         store kept in memory, and the authoritative launch makes the store \
+                         when it starts with mob announcements enabled"
+                    );
+                }
+                store
             }
             StoreLocation::HostStore(store) => store,
         };

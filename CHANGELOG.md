@@ -35,6 +35,31 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Behavior:** A session or local mob member with WorkGraph tools and a
+  read-only tool policy can now read the ledger. Previously the policy
+  refused every WorkGraph call. This applies to `tools.read_only` on a
+  profile and `ToolAccessPolicy::ReadOnly` on a spawn or session. The
+  policy permits these calls when available: `workgraph_get`,
+  `workgraph_list`, `workgraph_ready`, `workgraph_snapshot`,
+  `workgraph_events`, `workgraph_wait_status`, `workgraph_order_get`,
+  `workgraph_order_list`, `workgraph_order_pending`,
+  `workgraph_register_succession` and `workgraph_register_read`.
+  When offered, the other 29 calls, including `workgraph_wait`, still
+  return `access_denied` under this policy. The tool list, audiences, realm,
+  namespace and attention scope are unchanged. Read-only policy alone no
+  longer causes `GrantGateBuildError::PolicyRefused` for a mounted read
+  named in a grant gate. The grant is still required. Forwarded order
+  reads for members placed on another host remain denied under read-only.
+
+### Upgrade notes
+
+- If you relied on read-only policy to block ledger access, disable
+  WorkGraph for the session or set `tools.workgraph = false` in the
+  member's profile. To keep WorkGraph enabled, also deny the available
+  reads listed under Breaking by name (`tools.deny` on a profile).
+
 ## [0.9.41] - 2026-12-29
 
 ### Fixed

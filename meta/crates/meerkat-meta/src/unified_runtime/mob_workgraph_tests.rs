@@ -3004,6 +3004,276 @@ async fn each_mobs_handle_lists_its_own_member_whose_resumed_run_the_gate_holds(
     shut_down(&host, &[]).await;
 }
 
+// ---- A read-only member and the WorkGraph tools ----
+
+/// The text of the message that has [`LedgerCalls`] make its two calls. A
+/// row adds the mob of the member it seats with it, so each member's
+/// session is told from the others'.
+const READ_AND_WRITE_THE_LEDGER: &str = "read the ledger and ask for an item, desk of";
+/// The id of the read [`LedgerCalls`] makes.
+const LEDGER_READ: &str = "call-ledger-read";
+/// The id of the write [`LedgerCalls`] makes.
+const LEDGER_WRITE: &str = "call-ledger-write";
+/// The title of the item the write asks for.
+const ASKED_FOR_BY_A_LEDGER_CALL: &str = "an item a member's ledger call asks for";
+
+/// A model that, in a session that was sent [`READ_AND_WRITE_THE_LEDGER`],
+/// makes two WorkGraph calls in one request, a call that only reads
+/// (`workgraph_list`) and a call that writes (`workgraph_create`), and
+/// answers every other request with text. It keeps every request it was
+/// sent, as JSON.
+#[derive(Default)]
+struct LedgerCalls {
+    sent: std::sync::Mutex<Vec<Value>>,
+}
+
+/// The tool result of the call `id` in `messages`: the first object whose
+/// `tool_use_id` is `id`.
+fn result_of(messages: &Value, id: &str) -> Option<Value> {
+    match messages {
+        Value::Object(fields) => {
+            if fields.get("tool_use_id").and_then(Value::as_str) == Some(id) {
+                return Some(messages.clone());
+            }
+            fields.values().find_map(|value| result_of(value, id))
+        }
+        Value::Array(items) => items.iter().find_map(|value| result_of(value, id)),
+        _ => None,
+    }
+}
+
+impl LedgerCalls {
+    /// The results of the two calls as the session whose messages hold
+    /// `marker` was shown them: the read's, then the write's. `None` when a
+    /// minute passes without such a request.
+    async fn results_shown_to(&self, marker: &str) -> Option<(Value, Value)> {
+        for _ in 0..600 {
+            let shown = self
+                .sent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|messages| messages.to_string().contains(marker))
+                .find_map(|messages| {
+                    Some((
+                        result_of(messages, LEDGER_READ)?,
+                        result_of(messages, LEDGER_WRITE)?,
+                    ))
+                });
+            if shown.is_some() {
+                return shown;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl LlmClient for LedgerCalls {
+    fn project_replay_messages(&self, messages: &[Message]) -> Result<Vec<Message>, LlmError> {
+        Ok(messages.to_vec())
+    }
+
+    fn stream<'a>(&'a self, request: &'a LlmRequest) -> LlmStream<'a> {
+        let messages = serde_json::to_value(&request.messages).unwrap_or(Value::Null);
+        let rendered = messages.to_string();
+        let asked = rendered.contains(READ_AND_WRITE_THE_LEDGER) && !rendered.contains(LEDGER_READ);
+        self.sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(messages);
+        let (mut events, stop_reason) = if asked {
+            (
+                vec![
+                    Ok(LlmEvent::ToolCallComplete {
+                        id: LEDGER_READ.to_string(),
+                        name: "workgraph_list".to_string(),
+                        args: json!({}),
+                        meta: None,
+                    }),
+                    Ok(LlmEvent::ToolCallComplete {
+                        id: LEDGER_WRITE.to_string(),
+                        name: "workgraph_create".to_string(),
+                        args: json!({ "title": ASKED_FOR_BY_A_LEDGER_CALL }),
+                        meta: None,
+                    }),
+                ],
+                StopReason::ToolUse,
+            )
+        } else {
+            (
+                vec![Ok(LlmEvent::TextDelta {
+                    delta: "ok".to_string(),
+                    meta: None,
+                })],
+                StopReason::EndTurn,
+            )
+        };
+        events.push(Ok(crate::mob_handle_runtime::test_llm_usage::usage_event(
+            request,
+            Provider::OpenAI,
+        )));
+        events.push(Ok(LlmEvent::Done {
+            outcome: LlmDoneOutcome::success(stop_reason),
+        }));
+        Box::pin(futures::stream::iter(events))
+    }
+
+    fn provider(&self) -> Provider {
+        Provider::OpenAI
+    }
+
+    async fn health_check(&self) -> Result<(), LlmError> {
+        Ok(())
+    }
+}
+
+/// A definition as [`definition`], with a second profile, `reader`, whose
+/// members have the WorkGraph tools and are read-only.
+fn definition_with_a_read_only_profile(tag: &str) -> MobDefinition {
+    MobDefinition::from_toml(&format!(
+        "[mob]\nid = \"mob-workgraph-{tag}-{}\"\n\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\n[profiles.worker.tools]\ncomms = true\nworkgraph = true\n\n[profiles.reader]\nmodel = \"gpt-5.5\"\n\n[profiles.reader.tools]\ncomms = true\nworkgraph = true\nread_only = true\n",
+        uuid::Uuid::new_v4().simple()
+    ))
+    .expect("a definition with a read-only profile")
+}
+
+/// Seat the member `desk` of the mob `mob_id` on `profile` with the message
+/// that has its model make the two ledger calls, and answer what its
+/// session was shown of them: the read's result, then the write's.
+async fn the_desk_reads_and_writes_the_ledger(
+    host: &UnifiedRuntime,
+    model: &LedgerCalls,
+    mob_id: &MobId,
+    profile: &str,
+) -> (Value, Value) {
+    let marker = format!("{READ_AND_WRITE_THE_LEDGER} {mob_id}");
+    let seated = {
+        let mob = host
+            .resolve_mob(Some(mob_id))
+            .await
+            .expect("the mob of the host resolves");
+        Box::pin(
+            mob.spawn(SpawnMemberSpec::new(profile, "desk").with_initial_message(marker.as_str())),
+        )
+        .await
+    };
+    assert!(
+        seated.is_ok(),
+        "a member of {profile} is seated in {mob_id}: {:?}",
+        seated.as_ref().err()
+    );
+    let shown = model.results_shown_to(&marker).await;
+    assert!(
+        shown.is_some(),
+        "the two calls of the desk of {mob_id} were not answered within a minute"
+    );
+    shown.unwrap_or((Value::Null, Value::Null))
+}
+
+/// A read-only member is answered a WorkGraph call that only reads and
+/// refused one that writes, behind each of the two wrappers this crate
+/// puts in front of a member's WorkGraph tools: a member of the launch mob
+/// (the tools behind the runtime's admission) and a member of a mob the
+/// host builds beside it (the tools that refuse the two guarded calls).
+/// Each member's read shows the item of its own mob's realm and not the
+/// other's, its write comes back as the policy's `access_denied`, and its
+/// realm holds no item the call asked for.
+#[tokio::test]
+async fn a_read_only_member_reads_the_ledger_and_is_refused_a_write_in_either_mob() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let model = Arc::new(LedgerCalls::default());
+    let members_model: Arc<LedgerCalls> = Arc::clone(&model);
+    let host = launch_with(
+        &temp,
+        definition_with_a_read_only_profile("host"),
+        members_model,
+    )
+    .await;
+    let launch_id = host.mob_handle().mob_id().clone();
+    let second_id = second_mob(&host, definition_with_a_read_only_profile("second")).await;
+    let of_the_launch = host
+        .workgraph_service()
+        .expect("the launch has a WorkGraph service");
+    let of_the_second = meerkat_mob::mob_scoped_workgraph_service(&of_the_launch, &second_id)
+        .expect("the second mob has a realm")
+        .expect("the launch's store has a WorkGraph");
+    item(&of_the_launch, IN_THE_LAUNCH).await;
+    item(&of_the_second, IN_THE_SECOND).await;
+
+    let mut wrong = Vec::new();
+    for (mob_id, realm, its_item, the_other_item) in [
+        (&launch_id, &of_the_launch, IN_THE_LAUNCH, IN_THE_SECOND),
+        (&second_id, &of_the_second, IN_THE_SECOND, IN_THE_LAUNCH),
+    ] {
+        let (read, write) =
+            the_desk_reads_and_writes_the_ledger(&host, &model, mob_id, "reader").await;
+        let read_text = read.to_string();
+        if read["is_error"] != json!(false) || !read_text.contains(its_item) {
+            wrong.push(format!(
+                "the read-only desk of {mob_id} is not answered its mob's ledger: {read}"
+            ));
+        }
+        if read_text.contains(the_other_item) {
+            wrong.push(format!(
+                "the read of the desk of {mob_id} shows an item of the other mob: {read}"
+            ));
+        }
+        if write["is_error"] != json!(true) || !write.to_string().contains("access_denied") {
+            wrong.push(format!(
+                "the write of the read-only desk of {mob_id} is not refused by the policy: {write}"
+            ));
+        }
+        if listed(realm).await.contains(ASKED_FOR_BY_A_LEDGER_CALL) {
+            wrong.push(format!(
+                "the refused write of the desk of {mob_id} wrote an item"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    shut_down(&host, &[&second_id]).await;
+}
+
+/// The control of the row above: a member of the same launch mob whose
+/// profile is not read-only makes the same two calls, and its write is
+/// taken and listed.
+#[tokio::test]
+async fn a_member_that_is_not_read_only_makes_the_same_calls_and_its_write_is_taken() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let model = Arc::new(LedgerCalls::default());
+    let members_model: Arc<LedgerCalls> = Arc::clone(&model);
+    let host = launch_with(
+        &temp,
+        definition_with_a_read_only_profile("host"),
+        members_model,
+    )
+    .await;
+    let launch_id = host.mob_handle().mob_id().clone();
+    let of_the_launch = host
+        .workgraph_service()
+        .expect("the launch has a WorkGraph service");
+    item(&of_the_launch, IN_THE_LAUNCH).await;
+
+    let (read, write) =
+        the_desk_reads_and_writes_the_ledger(&host, &model, &launch_id, "worker").await;
+    assert!(
+        read["is_error"] == json!(false) && read.to_string().contains(IN_THE_LAUNCH),
+        "the desk is answered its mob's ledger: {read}"
+    );
+    assert!(
+        write["is_error"] == json!(false),
+        "the desk's write is taken: {write}"
+    );
+    assert!(
+        listed(&of_the_launch)
+            .await
+            .contains(ASKED_FOR_BY_A_LEDGER_CALL),
+        "the item the write asked for is listed"
+    );
+    shut_down(&host, &[]).await;
+}
+
 /// The fixture of the rows for a wait a member opens on a work item.
 #[path = "mob_workgraph_wait_tests.rs"]
 mod waits;

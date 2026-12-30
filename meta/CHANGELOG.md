@@ -7,11 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Breaking
+
+- **Behavior:** A read-only member of the gateway's launch mob or another
+  mob on the same gateway can now use its local WorkGraph reads. Previously
+  the gateway's tool wrappers left every call unclassified, so read-only
+  policy denied even `workgraph_list`. Members can read items, events,
+  wait status, orders and the responsibility register where those tools
+  are available. Each member still reads only within its own scope and
+  audiences. The policy still denies calls to the write tools a member
+  has, including `workgraph_wait`, with `access_denied`. The tool list
+  is unchanged. This does not enable forwarded order reads
+  for read-only members placed on another host.
+
 ### Changed
 
 - Meta gateway builds now use Rust optimization level 3 for `meerkat-core`
   and the memory index crates `meerkat-memory`, `hnsw_rs` and `anndists`.
   This trades additional compilation time for faster session and index operations.
+
+### Upgrade notes
+
+- If `tools.read_only` was meant to keep a member out of the ledger, set
+  `tools.workgraph = false` in its profile. Alternatively, keep read-only
+  enabled and add the available WorkGraph reads to `tools.deny`. The
+  read-only profiles table in Meerkat's mob guide lists the eleven names.
 
 ## [0.9.41] - 2026-12-29
 

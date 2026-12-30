@@ -188,6 +188,15 @@ impl AgentToolDispatcher for SessionOwnedWorkGraphTools {
         self.unattributed.tool_catalog()
     }
 
+    /// What the wrapped tools declare of a call to a tool access policy,
+    /// handed on as it is: each session's surface is the same tools over
+    /// the same service, whatever origin its writes carry. Left to the
+    /// trait's default the answer is "unknown" for every call, and a
+    /// read-only session is refused each of them, the reads included.
+    fn tool_mutation_class(&self, tool_name: &str) -> meerkat_core::ToolMutationClass {
+        self.unattributed.tool_mutation_class(tool_name)
+    }
+
     async fn dispatch(
         &self,
         call: ToolCallView<'_>,

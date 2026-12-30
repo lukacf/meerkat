@@ -137,6 +137,25 @@ impl WorkOrderToolContract {
         Self::iter().find(|contract| contract.name() == name)
     }
 
+    /// What the surface that serves this tool declares of it to a tool
+    /// access policy, as the item tools' catalog does for its calls
+    /// (`WorkGraphToolContract::mutation_class`): the three reads are
+    /// read-only (a read records nothing, and an offer whose time ran out
+    /// is read so while its stored state stays as it was), every input to
+    /// an order is mutating. No wildcard arm: a tool added to the catalog
+    /// declares itself here.
+    pub(crate) const fn mutation_class(self) -> meerkat_core::ToolMutationClass {
+        match self {
+            Self::Get | Self::List | Self::Pending => meerkat_core::ToolMutationClass::ReadOnly,
+            Self::Offer
+            | Self::Accept
+            | Self::Decline
+            | Self::Withdraw
+            | Self::Close
+            | Self::Sever => meerkat_core::ToolMutationClass::Mutating,
+        }
+    }
+
     fn parse(name: &str) -> Result<Self, WorkGraphToolError> {
         Self::from_name(name).ok_or_else(|| {
             WorkGraphToolError::new(

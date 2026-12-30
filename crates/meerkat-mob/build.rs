@@ -2,6 +2,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=MEERKAT_BRIDGE_WORKSPACE");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     let Some(suffix) = generated_authority_bridge_symbol_suffix().or_else(docs_rs_unlinked_suffix)
     else {

@@ -12,6 +12,9 @@
 # Rust's 2 MiB default is the turn/start path through the agent run loop;
 # close that (see issue #301) before deleting this block.
 [env]
+# Cargo can reuse build-script output across worktrees. The bridge symbols
+# depend on the canonical Core source directory, even for identical files.
+MEERKAT_BRIDGE_WORKSPACE = { value = ".", relative = true, force = true }
 RUST_MIN_STACK = "8388608"
 # The bundled SQLite's lock profile, meerkat_sqlite::REQUIRED_LIBSQLITE3_FLAGS:
 # no allocator statistics, one page cache per connection and no page-cache

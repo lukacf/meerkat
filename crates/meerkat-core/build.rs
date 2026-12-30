@@ -2,6 +2,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=MEERKAT_BRIDGE_WORKSPACE");
     if std::env::var_os("CARGO_FEATURE___MEERKAT_FACADE_AGENT_FACTORY_BUILD").is_some() {
         let suffix = agent_factory_policy_bridge_symbol_suffix();
         println!("cargo:rustc-cfg=meerkat_internal_agent_factory_build");

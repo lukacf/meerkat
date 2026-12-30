@@ -152,6 +152,7 @@ binding covers:
   vendored wheels;
 - `meta/crates/meerkat-meta/src/rpc_gateway.rs`, whose advertised shutdown
   horizon a Forge test pins;
+- `meta/scripts/connect-forge-downloads.py`, which the launcher tests import.
 - `meta/scripts/colony-macos-live.py`, the launcher shared by the macOS and
   Slack installer tests, and `connect/crates/meerkat-connect/examples/workbook/xlsx.mjs`,
   the Excel writer used by the installer tests;

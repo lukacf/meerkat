@@ -89,6 +89,19 @@ VOICE_FEATURE = "${{ matrix.part == 'voice' && 'unit-voice' || format('unit-part
 VOICE_PART_NAME = " (part ${{ matrix.part == 'voice' && 'voice' || format('{0}/3', matrix.part) }})"
 VOICE_PART_SELECTION = "unit part ${{ matrix.part == 'voice' && 'voice' || format('{0} of 3', matrix.part) }}"
 VOICE_CASES = "test(console_voice) | test(gateway_openai_live_registration)"
+EXTENSION_PARTS = """${{ fromJSON(needs.changes.outputs.extension_eligible == 'true' && '["extension"]' || '[1,2,3]') }}"""
+EXTENSION_FEATURE = "${{ matrix.part == 'extension' && 'unit-extension' || format('unit-part-{0}', matrix.part) }}"
+EXTENSION_PART_NAME = " (part ${{ matrix.part == 'extension' && 'extension' || format('{0}/3', matrix.part) }})"
+EXTENSION_PART_SELECTION = "unit part ${{ matrix.part == 'extension' && 'extension' || format('{0} of 3', matrix.part) }}"
+EXTENSION_CASES = "test(extension_) | test(document_mcp_child_supply)"
+LIB_LAYOUTS = {
+    "rust-voice-lib": (VOICE_PARTS, VOICE_PART_NAME, VOICE_PART_SELECTION),
+    "rust-extension-state-lib": (EXTENSION_PARTS, EXTENSION_PART_NAME, EXTENSION_PART_SELECTION),
+}
+LIB_FEATURES = {
+    "rust-voice-lib": ("VOICE_FEATURE", VOICE_FEATURE),
+    "rust-extension-state-lib": ("EXTENSION_FEATURE", EXTENSION_FEATURE),
+}
 COMPILE_PATHS = {
     "rust-unit-build": (
         "Build the lib test archive",
@@ -98,8 +111,8 @@ COMPILE_PATHS = {
     ),
     "rust-extension-state-lib": (
         "Build the extension-state lib tests",
-        f'./scripts/repo-cargo test -p meerkat-meta --features "{_EXTENSION_STATE},{UNIT_PART_FEATURES}" --lib --timings --no-run',
-        f"meerkat-meta lib test, features {_EXTENSION_STATE}, filter extension_ document_mcp_child_supply, {UNIT_PART_SELECTION}",
+        f'./scripts/repo-cargo test -p meerkat-meta --features "{_EXTENSION_STATE},unit-split,${{EXTENSION_FEATURE}}" --lib --timings --no-run',
+        f"meerkat-meta lib test, features {_EXTENSION_STATE}, filter extension_ document_mcp_child_supply, {EXTENSION_PART_SELECTION}",
     ),
     "rust-voice-lib": (
         "Build the voice lib tests",
@@ -117,41 +130,49 @@ COMPILE_PATHS = {
 # the tests on that build, and its whole `run` text: the job's cases in
 # nextest, kept to the part's own modules in a part after the first (the
 # first part runs every case it compiles), so a case runs in one leg.
-def _lib_cases(features, cases):
+def _lib_cases(lane, features, cases):
+    selection = f'{features},unit-split,${{{lane.upper()}_FEATURE}}'
     return (
         f"cases='{cases}'\n"
-        'own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"\n'
-        'if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi\n'
-        f'./scripts/repo-cargo nextest run -p meerkat-meta --features "{features},{UNIT_PART_FEATURES}" --lib '
-        '-E "${cases}" --no-tests=fail --no-fail-fast'
+        f'inventory="${{RUNNER_TEMP}}/{lane}-nextest-list.json"\n'
+        'inventory_ok=true\n'
+        f'list_{lane}() {{\n'
+        f'  ./scripts/repo-cargo nextest list -p meerkat-meta --features "{selection}" '
+        '--message-format json --lib -E "${cases}" > "${inventory}"\n'
+        '}\n'
+        f'if [[ "${{PART}}" == {lane} ]]; then\n'
+        f'  list_{lane}\n'
+        f'  python3 -I scripts/unit-test-parts.py {lane}-verify "${{inventory}}"\n'
+        'else\n'
+        '  own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"\n'
+        '  if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi\n'
+        f'  report="${{CARGO_TARGET_DIR}}/cargo-timings/{lane}-${{GITHUB_SHA}}-part${{PART}}.json"\n'
+        f'  if list_{lane} && test -s "${{inventory}}"; then\n'
+        '    if [[ "${REFRESH}" != false ]]; then\n'
+        f'      python3 -I scripts/unit-test-parts.py {lane}-verify "${{inventory}}" "${{PART}}" || inventory_ok=false\n'
+        '    fi\n'
+        f'    mv "${{inventory}}" "${{report}}" || echo "::warning::Could not retain {lane} inventory for part ${{PART}}"\n'
+        '  elif [[ "${REFRESH}" != false ]]; then\n'
+        f'    echo "::error::Missing fresh {lane} inventory for part ${{PART}}"\n'
+        '    inventory_ok=false\n'
+        '  else\n'
+        f'    echo "::warning::Could not list {lane} inventory for part ${{PART}}"\n'
+        '  fi\n'
+        'fi\n'
+        f'./scripts/repo-cargo nextest run -p meerkat-meta --features "{selection}" '
+        '--lib -E "${cases}" --no-tests=fail --no-fail-fast\n'
+        'test "${inventory_ok}" = true'
     )
 
 
 LIB_TEST_STEPS = {
     "rust-extension-state-lib": (
         "Extension-state lib tests",
-        _lib_cases(_EXTENSION_STATE, "test(extension_) | test(document_mcp_child_supply)"),
+        _lib_cases("extension", _EXTENSION_STATE, EXTENSION_CASES),
     ),
     "rust-voice-lib": (
         "Voice lib cases",
-        f"cases='{VOICE_CASES}'\n"
-        'inventory="${RUNNER_TEMP}/voice-nextest-list.json"\n'
-        'list_voice() {\n'
-        '  ./scripts/repo-cargo nextest list -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --message-format json --lib -E "${cases}" > "${inventory}"\n'
-        '}\n'
-        'if [[ "${PART}" == voice ]]; then\n'
-        '  list_voice\n'
-        '  python3 -I scripts/unit-test-parts.py voice-verify "${inventory}"\n'
-        'else\n'
-        '  own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"\n'
-        '  if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi\n'
-        '  report="${CARGO_TARGET_DIR}/cargo-timings/voice-${GITHUB_SHA}-part${PART}.json"\n'
-        '  if ! list_voice || ! test -s "${inventory}" || ! mv "${inventory}" "${report}"; then\n'
-        '    echo "::warning::Could not retain voice inventory for part ${PART}"\n'
-        '  fi\n'
-        'fi\n'
-        './scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" '
-        '--lib -E "${cases}" --no-tests=fail --no-fail-fast',
+        _lib_cases("voice", "openai-live", VOICE_CASES),
     ),
 }
 # The one implementation of the 30-second resource readings and of the
@@ -589,8 +610,8 @@ class CiWorkflowTests(unittest.TestCase):
         # own (each of the two jobs gained one build command), one fewer
         # since the voice lib job runs its two cases in one nextest command,
         # one more for the SDK productization row that ends test-python,
-        # and one inventory command shared by the voice harnesses.
-        self.assertEqual(len(commands), 27, commands)
+        # and an inventory command each for voice and extension-state.
+        self.assertEqual(len(commands), 28, commands)
         self.assertNotIn("repo-cargo", INSTALLER_WORKFLOW.read_text())
 
     def test_the_no_workspace_rule_passes_only_the_archive_remap_flag(self):
@@ -2014,9 +2035,11 @@ class CiWorkflowTests(unittest.TestCase):
                            "CARGO_TARGET_DIR": str(Path(tmp) / "target"), "STAND_IN_ARGUMENTS": str(arguments),
                            "STAND_IN_SECONDS": "2", "STAND_IN_STATUS": str(status), "PART": str(UNIT_PARTS[-1])}
                     self.assertEqual(step["env"]["PART"], UNIT_PART_ENV)
-                    if job_name == "rust-voice-lib":
-                        self.assertEqual(workflow["jobs"][job_name]["env"]["VOICE_FEATURE"], VOICE_FEATURE)
-                        env["VOICE_FEATURE"] = f"unit-part-{env['PART']}"
+                    if job_name in LIB_FEATURES:
+                        variable, expression = LIB_FEATURES[job_name]
+                        self.assertEqual(workflow["jobs"][job_name]["env"][variable], expression)
+                        env[variable] = f"unit-part-{env['PART']}"
+                        command = command.replace("${" + variable + "}", env[variable])
                     sink = open(output, "w") if output else None
                     try:
                         result = subprocess.run([shutil.which("bash"), "-e", str(script)], cwd=tmp, env=env, text=True,
@@ -2027,8 +2050,7 @@ class CiWorkflowTests(unittest.TestCase):
                     self.assertEqual(result.returncode, status, result.stderr)
                     self.assertEqual(arguments.read_text().split("\n"),
                                      shlex.split(command.replace("${RUNNER_TEMP}", str(runner_temp))
-                                                 .replace("${PART}", str(UNIT_PARTS[-1]))
-                                                 .replace("${VOICE_FEATURE}", f"unit-part-{UNIT_PARTS[-1]}"))[1:])
+                                                 .replace("${PART}", str(UNIT_PARTS[-1])))[1:])
                     if output is None:
                         readings = result.stdout.splitlines()
                         self.assertEqual(len(readings), 1, result.stdout)
@@ -2144,10 +2166,9 @@ class CiWorkflowTests(unittest.TestCase):
         cases on that build in nextest, with the same package, features and
         stack, so that it finds the build fresh and compiles nothing again.
         Before the compile one step prints the runner's size; it adds no
-        swap. The harness compiles in parts, a leg per part: the build and
-        the test step add the split feature and the leg's part feature, and
-        a part after the first runs the cases under its own modules, so a
-        case in an ungated module runs in the first part's leg alone.
+        swap. A dedicated harness checks its inventory before running the
+        selected tests. Numbered builds keep the same ownership filters
+        so each matching case runs exactly once.
         Nothing else of the jobs changes: the runner, the limit, the
         condition and the other steps."""
         workflow = load(CI_WORKFLOW)
@@ -2157,10 +2178,10 @@ class CiWorkflowTests(unittest.TestCase):
                 job = workflow["jobs"][name]
                 self.assertEqual((job["runs-on"], job["timeout-minutes"]), ("ubuntu-24.04", 150))
                 self.assertNotIn("continue-on-error", job)
-                voice = name == "rust-voice-lib"
-                parts = VOICE_PARTS if voice else UNIT_PARTS
+                parts, part_name, _ = LIB_LAYOUTS[name]
+                variable, _ = LIB_FEATURES[name]
                 self.assertEqual(job["strategy"], {"fail-fast": False, "matrix": {"part": parts}})
-                self.assertEqual(job["name"], name + (VOICE_PART_NAME if voice else f" (part {UNIT_PART_ENV}/{len(UNIT_PARTS)})"))
+                self.assertEqual(job["name"], name + part_name)
                 steps = steps_of(job)
                 names = [step.get("name") for step in steps]
                 build_name, build, _ = COMPILE_PATHS[name]
@@ -2172,7 +2193,11 @@ class CiWorkflowTests(unittest.TestCase):
                 for step in (compile_step, test_step):
                     self.assertEqual(sorted(step), ["env", "name", "run", "working-directory"])
                     self.assertEqual(step["working-directory"], ".")
-                    self.assertEqual(step["env"], {"RUST_MIN_STACK": stack, "PART": UNIT_PART_ENV})
+                    expected_env = {"RUST_MIN_STACK": stack, "PART": UNIT_PART_ENV}
+                    if step is test_step:
+                        lane = variable.removesuffix("_FEATURE").lower()
+                        expected_env["REFRESH"] = "${{ needs.changes.outputs." + lane + "_refresh }}"
+                    self.assertEqual(step["env"], expected_env)
                 self.assertEqual(compile_step["run"].strip(), f"{READINGS} {build}")
                 self.assertEqual(test_step["run"].strip(), tests)
                 # The same package, features and target in the build and in
@@ -2181,14 +2206,14 @@ class CiWorkflowTests(unittest.TestCase):
                 selection = build.removesuffix(" --timings --no-run")
                 self.assertNotEqual(selection, build)
                 match = re.fullmatch(r'\./scripts/repo-cargo test -p meerkat-meta --features "([a-z,-]+),'
-                                     + re.escape("unit-split,${VOICE_FEATURE}" if voice else UNIT_PART_FEATURES)
+                                     + re.escape("unit-split,${" + variable + "}")
                                      + r'" --lib', selection)
                 self.assertIsNotNone(match, selection)
                 lines = tests.splitlines()
                 self.assertRegex(lines[0], r"^cases='test\([a-z_]+\)( \| test\([a-z_]+\))*'$")
-                self.assertEqual(lines[-1], selection.replace("repo-cargo test ", "repo-cargo nextest run ", 1)
+                self.assertEqual(lines[-2], selection.replace("repo-cargo test ", "repo-cargo nextest run ", 1)
                                  + ' -E "${cases}" --no-tests=fail --no-fail-fast')
-                self.assertEqual(sum("repo-cargo" in line for line in lines), 2 if voice else 1)
+                self.assertEqual(sum("repo-cargo" in line for line in lines), 2)
                 for line in lines:
                     self.assertNotIn("--timings", line)
                     self.assertNotIn("--no-run", line)
@@ -2210,6 +2235,23 @@ class CiWorkflowTests(unittest.TestCase):
         self.assertEqual(step["working-directory"], ".")
         self.assertEqual(step["env"], {"EVENT": "${{ github.event_name }}", "VOICE": "${{ steps.classify.outputs.voice }}"})
         self.assertEqual(jobs["rust-voice-lib"]["strategy"]["matrix"]["part"], VOICE_PARTS)
+        self._check_eligibility(step, "voice")
+
+    def test_only_a_successful_extension_check_selects_the_dedicated_harness(self):
+        jobs = load(CI_WORKFLOW)["jobs"]
+        changes = jobs["changes"]
+        self.assertEqual(changes["outputs"]["extension_eligible"], "${{ steps.extension.outputs.eligible }}")
+        step, = [s for s in steps_of(changes) if s.get("id") == "extension"]
+        self.assertEqual(step["working-directory"], ".")
+        self.assertEqual(step["env"], {"EVENT": "${{ github.event_name }}", "EXTENSION": "${{ steps.classify.outputs.extension_state }}"})
+        self.assertEqual(jobs["rust-extension-state-lib"]["strategy"]["matrix"]["part"], EXTENSION_PARTS)
+        self._check_eligibility(step, "extension")
+
+    def _check_eligibility(self, step, feature):
+        self.assertEqual(load(CI_WORKFLOW)["jobs"]["changes"]["outputs"][feature + "_refresh"],
+                         "${{ steps." + feature + ".outputs.refresh }}")
+        inventory = f"unit-{feature}-tests.json"
+        ownership = "ci/meerkat-meta-unit-parts.json"
         for status, event, lane, changed, expected in (
             (0, "pull_request", "true", None, "true"),
             (1, "pull_request", "true", None, "false"),
@@ -2218,18 +2260,21 @@ class CiWorkflowTests(unittest.TestCase):
             (0, "pull_request", "false", None, "false"),
             (0, "push", "true", None, "false"),
             (0, "pull_request", "true", "unit-test-parts.py", "false"),
-            (0, "pull_request", "true", "unit-voice-tests.json", "false"),
+            (0, "pull_request", "true", inventory, "false"),
+            (0, "pull_request", "true", ownership, "false"),
         ):
             with self.subTest(status=status, event=event, lane=lane, changed=changed), tempfile.TemporaryDirectory() as tmp:
                 output = Path(tmp) / "out"
                 scripts = Path(tmp) / "scripts"
                 scripts.mkdir()
-                (scripts / "unit-voice-tests.json").write_text("{}")
+                (scripts / inventory).write_text("{}")
+                (Path(tmp) / "ci").mkdir()
+                (Path(tmp) / ownership).write_text("{}")
                 if status is not None:
                     (scripts / "unit-test-parts.py").write_text(
-                        "import sys\nassert sys.flags.isolated and sys.argv[1:] == ['voice-eligible']\n"
+                        f"import sys\nassert sys.flags.isolated and sys.argv[1:] == ['{feature}-eligible']\n"
                         f"open('ran', 'w').close()\nprint('eligible=true')\nsys.exit({status})\n")
-                env = dict(PATH=os.environ["PATH"], EVENT=event, VOICE=lane, GITHUB_OUTPUT=str(output),
+                env = dict(PATH=os.environ["PATH"], EVENT=event, GITHUB_OUTPUT=str(output), **{feature.upper(): lane},
                            GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                            GIT_AUTHOR_NAME="ci", GIT_AUTHOR_EMAIL="ci@example.invalid",
                            GIT_COMMITTER_NAME="ci", GIT_COMMITTER_EMAIL="ci@example.invalid")
@@ -2241,12 +2286,14 @@ class CiWorkflowTests(unittest.TestCase):
                 git("add", "-A")
                 git("commit", "--allow-empty", "-q", "-m", "base")
                 if changed:
-                    with (scripts / changed).open("a") as handle:
+                    target = Path(tmp) / ownership if changed == ownership else scripts / changed
+                    with target.open("a") as handle:
                         handle.write("\n")
                 git("add", "-A")
                 git("commit", "--allow-empty", "-q", "-m", "head")
                 subprocess.run(["bash", "-e", "-c", step["run"]], cwd=tmp, check=True, capture_output=True, env=env)
-                self.assertEqual(output.read_text(), f"eligible={expected}\n")
+                refresh = "true" if changed or status is None else "false"
+                self.assertEqual(output.read_text(), f"refresh={refresh}\neligible={expected}\n")
                 if changed:
                     self.assertFalse((Path(tmp) / "ran").exists())
 
@@ -2492,9 +2539,8 @@ class CiWorkflowTests(unittest.TestCase):
                 # it, which the report's selection states too.
                 split = name in WITH_READINGS
                 part_name = f" (part {UNIT_PART_ENV}/{len(UNIT_PARTS)})" if split else ""
-                voice = name == "rust-voice-lib"
-                self.assertEqual(workflow["jobs"][name]["name"], name + (VOICE_PART_NAME if voice else part_name))
-                part_selection = VOICE_PART_SELECTION if voice else UNIT_PART_SELECTION
+                parts, part_name, part_selection = LIB_LAYOUTS.get(name, (UNIT_PARTS, part_name, UNIT_PART_SELECTION))
+                self.assertEqual(workflow["jobs"][name]["name"], name + part_name)
                 self.assertEqual(selection.endswith(f", {part_selection}"), split, selection)
                 before_runs.add(before["run"])
                 after_runs.add(after["run"])
@@ -2515,7 +2561,7 @@ class CiWorkflowTests(unittest.TestCase):
                 })
                 if split:
                     self.assertEqual(workflow["jobs"][name]["strategy"],
-                                     {"fail-fast": False, "matrix": {"part": VOICE_PARTS if voice else UNIT_PARTS}})
+                                     {"fail-fast": False, "matrix": {"part": parts}})
                 else:
                     self.assertNotIn("strategy", workflow["jobs"][name])
         # One text for each added step, whichever job it stands in.

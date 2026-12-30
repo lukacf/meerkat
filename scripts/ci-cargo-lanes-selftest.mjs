@@ -3445,7 +3445,7 @@ if (section()) {
     // build. The plan refuses them in the default set, behind another
     // feature, with an expansion of their own, in a workspace dependency,
     // and when the declared part features are not exactly the planned ones.
-    assert.deepEqual(split.subsets, ["unit-voice"]);
+    assert.deepEqual(split.subsets, ["unit-voice", "unit-extension"]);
     const names = [split.split, ...Array.from({ length: split.parts }, (_, index) => `${split.part}${index + 1}`), ...split.subsets];
     const real = WORKSPACE_BY_NAME.get("meerkat-meta");
     const withFeatures = (features) => new Map([...WORKSPACE_BY_NAME, ["meerkat-meta", { ...real, features }]]);
@@ -3454,12 +3454,16 @@ if (section()) {
     assert.deepEqual(
       Object.keys(real.features).filter((feature) => feature === split.split || feature.startsWith(split.part) || split.subsets.includes(feature)).sort(),
       [...names].sort(),
-      "meerkat-meta declares the split feature, each numbered part and the voice subset",
+      "meerkat-meta declares the split feature, each numbered part and both feature subsets",
     );
     for (const feature of names) assert.deepEqual(real.features[feature], [], `${feature} enables nothing`);
     assert.throws(
       () => checkUnitSplitPackages(withFeatures({ ...real.features, "openai-live": [...real.features["openai-live"], "unit-voice"] }), all),
       /feature openai-live enables unit-voice: a unit split feature is named by a unit row only/,
+    );
+    assert.throws(
+      () => checkUnitSplitPackages(withFeatures({ ...real.features, "extension-state": [...real.features["extension-state"], "unit-extension"] }), all),
+      /feature extension-state enables unit-extension: a unit split feature is named by a unit row only/,
     );
     assert.throws(
       () => checkUnitSplitPackages(withFeatures({ ...real.features, default: [...(real.features.default ?? []), split.split] }), all),

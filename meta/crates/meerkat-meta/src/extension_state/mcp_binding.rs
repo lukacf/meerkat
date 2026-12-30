@@ -354,7 +354,11 @@ fn require_selected_context(
 }
 
 #[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-3",
+    feature = "unit-extension"
+))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

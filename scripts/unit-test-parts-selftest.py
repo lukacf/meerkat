@@ -229,19 +229,61 @@ def main():
                 handle.write(body)
             return target
 
-        def listing(path, names):
+        def listing(path, names, ignored=False):
             testcases = {n: {"filter-match": {"status": "matches"}} for n in names}
+            if ignored is not None:
+                for case in testcases.values():
+                    case["ignored"] = ignored
             return write(path, json.dumps({"rust-suites": {"meerkat-meta": {"status": "listed", "testcases": testcases}}}))
 
         shared = "console_voice_common"
         one, two = listing("one.json", [shared]), listing("two.json", [name])
+        def record(lane, names):
+            with open(fixture.list, encoding="utf-8") as handle:
+                digest = tool.exclusions(tool.Tree(json.load(handle)), lane)
+            write(f"scripts/unit-{lane}-tests.json", json.dumps({"matches": names, "excluded_sha256": digest}))
+
+        record("voice", [shared, name])
         code, inventory = fixture.run("voice-inventory", one, two)
         hold("numbered union", code == 0 and json.loads(inventory)["matches"] == [shared, name], inventory)
-        write("scripts/unit-voice-tests.json", inventory)
+        for part, current in (("1", one), ("2", two)):
+            code, said = fixture.run("voice-verify", current, part)
+            hold(f"voice refresh part {part} agrees", code == 0, said)
+        generated = "one_tests::console_voice_new"
+        stale = listing("fresh.json", [shared, generated])
+        code, said = fixture.run("voice-verify", stale, "1")
+        hold("voice refresh catches a generated case absent from stale evidence", code == 1 and generated in said, said)
+        code, said = fixture.run("voice-verify", two, "1")
+        hold("voice refresh refuses another part's list", code == 1 and shared in said, said)
+        code, said = fixture.run("voice-verify", one, "0")
+        hold("voice refresh rejects invalid part", code == 1 and "invalid unit part" in said, said)
         code, said = fixture.run("voice-eligible")
         hold("numbered evidence enables voice", code == 0, said)
         code, said = fixture.run("voice-verify", listing("both.json", [name, shared]))
         hold("voice covers both parts", code == 0, said)
+        for label, ignored in (("ignored", True), ("missing", None), ("number", 0)):
+            changed = listing("changed.json", [name, shared], ignored)
+            code, said = fixture.run("voice-verify", changed)
+            hold(f"{label} ignore flag refused in smaller voice build", code == 1 and "ignored" in said, said)
+            numbered = listing("part.json", [name], ignored)
+            code, said = fixture.run("voice-inventory", one, numbered)
+            hold(f"{label} ignore flag refused in numbered voice build", code == 1 and "ignored" in said, said)
+        def with_ignored(names, ignored_name):
+            data = {"name": "meerkat-meta", "status": "listed", "testcases": {
+                n: {"filter-match": {"status": "matches"}, "ignored": False} for n in names}}
+            data["testcases"][ignored_name] = {
+                "filter-match": {"status": "mismatch", "reason": "ignored"}, "ignored": True}
+            return write("real-ignored.json", json.dumps({"rust-suites": {"meerkat-meta": data}}))
+
+        probe = tool.LIVE_VOICE_PROBE
+        code, said = fixture.run("voice-verify", with_ignored([name, shared], probe))
+        hold("billed voice probe stays outside CI", code == 0, said)
+        code, said = fixture.run("voice-verify", listing("billable.json", [name, shared, probe]))
+        hold("billed voice probe cannot become runnable", code == 1 and "must remain ignored" in said, said)
+        code, said = fixture.run("voice-verify", with_ignored([name, shared], nested))
+        hold("nextest ignoring a new voice case fails", code == 1 and "ignored" in said, said)
+        code, said = fixture.run("voice-refresh", one, two)
+        hold("refresh never takes archived lists", code == 1 and "takes no archived" in said, said)
         code, said = fixture.run("voice-verify", two)
         hold("missing shared case fails", code == 1 and shared in said, said)
         code, said = fixture.run("voice-verify", listing("extra.json", [name, shared, nested]))
@@ -253,6 +295,8 @@ def main():
         hold("unrelated changes preserve numbered ownership", code == 0, said)
         code, said = fixture.run("voice-eligible")
         hold("changed macro input requires numbered fallback", code == 1 and "exclusions changed" in said, said)
+        code, stale = fixture.run("voice-inventory", one, two)
+        hold("old lists cannot stamp a new voice digest", code == 1 and "voice-refresh" in stale, stale)
         generated = listing("generated.json", ["one_tests::console_voice_generated"])
         code, said = fixture.run("voice-inventory", generated, two)
         hold("a generated case must compile in the voice harness", code == 1 and "voice harness omits" in said, said)
@@ -262,9 +306,73 @@ def main():
         write("crate/src/two_tests.rs", TESTS)
         code, said = fixture.run("apply")
         hold("last match removed", code == 0 and "unit-voice" not in fixture.text("lib.rs"), said)
+        # Both restricted builds can need the same numbered module and helper.
+        write("crate/src/two_tests.rs", "#[test]\nfn extension_console_voice() { super::helper_tests::help(); }\n")
+        code, said = fixture.run("apply")
+        mixed = fixture.text("lib.rs")
+        hold("both gates reach the helper", code == 0 and mixed.count('feature = "unit-extension"') == mixed.count('feature = "unit-voice"') == 2, said)
+        code, said = fixture.run("check")
+        hold("dual gates preserve ownership", code == 0, said)
+        ext_name = "two_tests::extension_console_voice"
+        ext_shared = "document_mcp_child_supply"
+        first = listing("ext-one.json", [ext_shared])
+        second = listing("ext-two.json", [ext_name])
+        record("extension", [ext_shared, ext_name])
+        code, evidence = fixture.run("extension-inventory", first, second)
+        hold("extension inventory from numbered builds", code == 0 and json.loads(evidence)["matches"] == [ext_shared, ext_name], evidence)
+        for part, current in (("1", first), ("2", second)):
+            code, said = fixture.run("extension-verify", current, part)
+            hold(f"extension refresh part {part} agrees", code == 0, said)
+        generated = "one_tests::extension_new"
+        stale = listing("fresh.json", [ext_shared, generated])
+        code, said = fixture.run("extension-verify", stale, "1")
+        hold("extension refresh catches a generated case absent from stale evidence", code == 1 and generated in said, said)
+        code, said = fixture.run("extension-verify", second, "1")
+        hold("extension refresh refuses another part's list", code == 1 and ext_shared in said, said)
+        code, said = fixture.run("extension-verify", first, "0")
+        hold("extension refresh rejects invalid part", code == 1 and "invalid unit part" in said, said)
+        code, said = fixture.run("extension-eligible")
+        hold("extension evidence enables the smaller build", code == 0, said)
+        code, said = fixture.run("extension-verify", listing("all.json", [ext_name, ext_shared]))
+        hold("extension exact selection", code == 0, said)
+        for label, ignored in (("ignored", True), ("missing", None), ("number", 0)):
+            changed = listing("changed.json", [ext_name, ext_shared], ignored)
+            code, said = fixture.run("extension-verify", changed)
+            hold(f"{label} ignore flag refused in smaller build", code == 1 and "ignored" in said, said)
+            numbered = listing("part.json", [ext_name], ignored)
+            code, said = fixture.run("extension-inventory", first, numbered)
+            hold(f"{label} ignore flag refused in numbered build", code == 1 and "ignored" in said, said)
+        code, said = fixture.run("extension-inventory", first, with_ignored([ext_name], "two_tests::extension_new"))
+        hold("nextest ignoring a new extension case fails", code == 1 and "ignored" in said, said)
+        extra = "two_tests::extension_new"
+        code, said = fixture.run("extension-verify", listing("extra.json", [ext_shared, ext_name, extra]))
+        hold("new case in a selected extension module needs evidence", code == 1 and extra in said, said)
+        code, said = fixture.run("extension-verify", first)
+        hold("missing extension test rejected", code == 1 and ext_name in said, said)
+        code, said = fixture.run("extension-verify", listing("wrong.json", [name, ext_shared]))
+        hold("unrelated voice test rejected", code == 1 and "only extension" in said, said)
+        code, said = fixture.run("extension-inventory", second, first)
+        hold("extension owner mismatch rejected", code == 1 and "does not belong" in said, said)
+        write("crate/src/one_tests.rs", TESTS + "generate_tests!(changed);\n")
+        code, said = fixture.run("extension-eligible")
+        hold("changed omitted module disables extension shortcut", code == 1 and "exclusions changed" in said, said)
+        generated = "one_tests::extension_new"
+        fresh = listing("fresh.json", [ext_shared, generated])
+        code, said = fixture.run("extension-inventory", fresh, second)
+        hold("a generated case must compile in the extension harness", code == 1 and "extension harness omits" in said, said)
+        code, stale = fixture.run("extension-inventory", first, second)
+        hold("old lists cannot stamp a new digest", code == 1 and "extension-refresh" in stale, stale)
+        # Even a hand-edited digest must still pass the fresh numbered job.
+        record("extension", [ext_shared, ext_name])
+        code, said = fixture.run("extension-verify", fresh, "1")
+        hold("numbered refresh catches stale lists with a current digest", code == 1 and generated in said, said)
+        write("crate/src/one_tests.rs", TESTS + "#[test]\nfn extension_new() {}\n")
+        code, said = fixture.run("extension-eligible")
+        hold("new literal case needs a new extension gate", code == 1 and "wrong unit-extension gate" in said, said)
     finally:
         fixture.close()
 
+    refused("a stray extension gate", LIB + '#[cfg(feature = "unit-extension")]\nfn f() {}\n', REFUSAL)
     refused("a stray voice gate", LIB + '#[cfg(feature = "unit-voice")]\nfn f() {}\n', REFUSAL)
 
     # A test module is read whatever stands above its `mod` line.

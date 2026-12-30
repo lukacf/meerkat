@@ -4556,7 +4556,11 @@ fn name_a_definition_change_after_the_roster(
     ))
 }
 #[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-1",
+    feature = "unit-extension"
+))]
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

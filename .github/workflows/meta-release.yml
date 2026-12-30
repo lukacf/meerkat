@@ -311,6 +311,38 @@ jobs:
                 throw new ReadTimedOut("its read was abandoned at its bound");
               }
             }
+            // github-script v7's request client replaces a fetch rejection
+            // with its own 500, retaining the request but dropping the cause.
+            // Wrap the method's configured transport (including its proxy).
+            // Keep only a known code, and only for that same unanswered call.
+            async function callAction(target, method, params, signal) {
+              startRequest(signal);
+              const request = { ...params?.request, signal };
+              const transport = request.fetch ?? method.endpoint?.DEFAULTS?.request?.fetch;
+              let lostCode;
+              if (typeof transport === "function") {
+                request.fetch = async (...args) => {
+                  try {
+                    return await transport(...args);
+                  } catch (error) {
+                    if (error?.name !== "AbortError" && !error?.response && error?.status == null) {
+                      const code = transientClass(error);
+                      if (TRANSIENT_CODES.has(code)) lostCode = code;
+                    }
+                    throw error;
+                  }
+                };
+              }
+              try {
+                return await method.call(target, { ...params, request });
+              } catch (error) {
+                if (lostCode && error?.status === 500 && !error.response && !error.cause &&
+                    error.request?.request?.fetch === request.fetch) {
+                  throw new Error("fetch failed before a response", { cause: { code: lostCode } });
+                }
+                throw error;
+              }
+            }
             // `trace`, where given, notes what the artifact download of this
             // read came to: `downloaded` and the answer's `data` once it
             // answered, `gone` with the error when the answer was a 404 or a 410 for
@@ -323,8 +355,7 @@ jobs:
                     return method;
                   }
                   return (params) => {
-                    startRequest(signal);
-                    const sent = method.call(target, { ...params, request: { ...(params && params.request), signal } });
+                    const sent = callAction(target, method, params, signal);
                     if (!trace || name !== "downloadArtifact") {
                       return sent;
                     }
@@ -415,8 +446,7 @@ jobs:
             }
 
             async function exactMainRuns(signal) {
-              startRequest(signal);
-              const { data } = await github.rest.actions.listWorkflowRuns({
+              const { data } = await guardedClient(signal).rest.actions.listWorkflowRuns({
                 owner,
                 repo,
                 workflow_id: "ci.yml",
@@ -424,7 +454,6 @@ jobs:
                 event: "push",
                 head_sha: ref,
                 per_page: 100,
-                request: { signal },
               });
               return listOf(data && data.workflow_runs, "the ci.yml run list").filter(
                 (run) => run.head_sha === ref && run.head_branch === "main" && run.event === "push"
@@ -440,15 +469,13 @@ jobs:
             async function jobsOfAttempt(run, signal) {
               const jobs = [];
               for (let page = 1; ; page += 1) {
-                startRequest(signal);
-                const { data } = await github.rest.actions.listJobsForWorkflowRunAttempt({
+                const { data } = await guardedClient(signal).rest.actions.listJobsForWorkflowRunAttempt({
                   owner,
                   repo,
                   run_id: run.id,
                   attempt_number: run.run_attempt,
                   per_page: jobsPageSize,
                   page,
-                  request: { signal },
                 });
                 const batch = listOf(data && data.jobs, "a page of the job list of a Meta CI run");
                 jobs.push(...batch);
@@ -467,8 +494,7 @@ jobs:
             async function metaEvidence(signal) {
               const metaRuns = [];
               for (const event of ["push", "workflow_dispatch"]) {
-                startRequest(signal);
-                const { data: listing } = await github.rest.actions.listWorkflowRuns({
+                const { data: listing } = await guardedClient(signal).rest.actions.listWorkflowRuns({
                   owner,
                   repo,
                   workflow_id: "meta-ci.yml",
@@ -476,7 +502,6 @@ jobs:
                   event,
                   head_sha: ref,
                   per_page: 100,
-                  request: { signal },
                 });
                 metaRuns.push(...listOf(listing && listing.workflow_runs, "the meta-ci.yml run list")
                   .filter((run) => run.head_sha === ref && run.head_branch === "main"));

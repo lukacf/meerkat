@@ -41,6 +41,9 @@ them.
 
 - When the CLI retires a Mob member, it now keeps the latest saved
   transcript even if the in-memory session missed a recent input.
+- When Cargo reuses a build directory across worktrees, the build scripts
+  now refresh the bridge symbols for the current checkout. This prevents
+  link errors caused by symbols from the previous checkout.
 
 ## [0.9.40] - 2026-12-29
 

@@ -29,6 +29,7 @@ CHECK = HERE / "release-upload-receipt-check.py"
 WRITE = HERE / "release-upload-receipt-write.py"
 CONVERTER = HERE / "privacy-rules-from-names.py"
 TARGET, OTHER_TARGET = "linux-x86_64", "macos-arm64"
+ADDITIONAL_COMPANIONS = ("linux-arm64", "macos-x86_64")
 NAME_LIST, RULES = "a1" * 32, "8b" * 32
 PINNED, CURRENT = "b2" * 32, "c3" * 32
 # The default rules file each made-up build reads with.
@@ -1333,13 +1334,13 @@ class ReceiptWrite(Fixture):
             stream.write(b"changed after the scans\n")
         self.refused(self.check(receipt), "receipt", "payload", self.files[1].name)
 
-    def companion_checkout(self):
+    def companion_checkout(self, *additional):
         tool = self.checkout()
         pins = release_file(tool, "colony/" + PINS_NAME)
         pins.parent.mkdir()
         names = {target: [f"meerkat-connect-forge-<version>-{target}{suffix}"
                           for suffix in (".tar.gz", "-index.json", ".tar.gz.sha256")]
-                 for target in (TARGET, OTHER_TARGET)}
+                 for target in (TARGET, OTHER_TARGET, *additional)}
         pins.write_text(pins_text({target: section(PINS, patterns) for target, patterns in names.items()}))
         commit(tool.parent.parent)
         files = {target: self.named(*(name.replace("<version>", VERSION) for name in patterns))
@@ -1347,8 +1348,9 @@ class ReceiptWrite(Fixture):
         return files, pins, dict(tool=tool, commit=git(tool.parent, "rev-parse", "HEAD"), extra=["--companion"])
 
     def test_companion_receipts_are_specific_to_the_platform_and_release(self):
-        staged, pins, options = self.companion_checkout()
-        for target, other in ((TARGET, OTHER_TARGET), (OTHER_TARGET, TARGET)):
+        staged, pins, options = self.companion_checkout(*ADDITIONAL_COMPANIONS)
+        for target in staged:
+            other = OTHER_TARGET if target == TARGET else TARGET
             with self.subTest(target=target):
                 files = staged[target]
                 done, receipts = self.written_for(files, [target], **options)
@@ -1361,13 +1363,15 @@ class ReceiptWrite(Fixture):
                 for result in (done, checked):
                     self.assertIn("target=" + receipt["target"], result.stdout.split())
                 self.assertIn("pins=" + sha256(pins.read_bytes()), checked.stdout.split())
-                # Both sets of pins agree for Linux. Only the receipt target distinguishes the two modes.
+                # Both sets of pins agree for Linux x86_64. Only the receipt target distinguishes the two modes.
                 standalone = {**options, "extra": []}
                 self.refused(self.check(receipt, files, target=target, **standalone), "receipt", "target")
                 plain = change(receipt, "target", target)
                 self.refused(self.check(plain, files, target=target, **options), "receipt", "target")
                 if target == TARGET:
                     self.passed(self.check(plain, files, target=target, **standalone))
+                elif target in ADDITIONAL_COMPANIONS:
+                    self.refused(self.check(plain, files, target=target, **standalone), "has no pins")
                 self.refused(self.check(receipt, files, target=other, **options), "receipt", "target")
                 self.none_written(*self.written_for(files, [other], **options), "payload")
                 # A receipt and --release-commit that agree on an earlier commit still fail.
@@ -1376,6 +1380,35 @@ class ReceiptWrite(Fixture):
                 stale = {**options, "commit": COMMIT}
                 self.refused(self.check(receipt, files, target=target, **stale), "commit")
                 self.none_written(*self.written_for(files, [target], **stale), "tool_commit")
+
+    def test_additional_companions_require_their_own_exact_pins(self):
+        for target in ADDITIONAL_COMPANIONS:
+            staged, pins, options = self.companion_checkout(target)
+            files = staged[target]
+            done, receipts = self.written_for(files, [target], **options)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            receipt = json.loads(receipts[target].read_text())
+            self.passed(self.check(receipt, files, target=target, **options))
+            good = json.loads(pins.read_text())
+            for field, value, reason in ((target, DROP, "has no pins"),
+                                         (target + ".names", HOLDS, "three exact companion names"),
+                                         (target + ".rules_sha256", None, "not set"),
+                                         (target + ".rules_sha256", OTHER_PINS["rules_sha256"], "not the pinned rules file")):
+                with self.subTest(target=target, field=field, value=value):
+                    pins.write_text(json.dumps(change(good, "targets." + field, value)))
+                    commit(options["tool"].parent.parent)
+                    options["commit"] = git(options["tool"].parent, "rev-parse", "HEAD")
+                    for scan in ("privacy", "credential"):
+                        receipt[scan]["tool_commit"] = options["commit"]
+                    self.refused(self.check(receipt, files, target=target, **options), reason)
+                    # The checker compares scan digests. The writer requires a complete policy.
+                    if value != OTHER_PINS["rules_sha256"]:
+                        self.none_written(*self.written_for(files, [target], **options), reason)
+
+    def test_companion_rejects_unknown_platform_even_with_complete_pins(self):
+        target = "windows-x86_64"
+        staged, _, options = self.companion_checkout(target)
+        self.none_written(*self.written_for(staged[target], [target], **options), "pins")
 
     def test_companion_requires_all_three_files_of_just_one_platform(self):
         staged, _, options = self.companion_checkout()

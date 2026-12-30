@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import ast
+from enum import Enum, auto
 import hashlib
 import json
 import os
@@ -109,6 +110,9 @@ class ServiceQueryUnavailable(RuntimeError):
 
 def private_file(path, *, maximum=4 * 1024 * 1024):
     path = Path(path)
+    if sys.platform == "win32":
+        from .windows_private_storage import read_private
+        return read_private(path, limit=maximum)[0]
     for parent in [path, *path.parents]:
         if parent.is_symlink():
             raise DraftConflict("The service control path cannot contain symbolic links.")
@@ -323,8 +327,13 @@ def service_plan(identity, directory, *, platform=None, home=None):
     if str(uuid.UUID(identity)) != identity:
         raise ValueError("Use the exact owned deployment identity.")
     platform = platform or sys.platform
-    home = Path(home) if home is not None else Path.home()
     label = "ai.mobkit.launch." + identity
+    if platform == "win32":
+        from .windows_launcher_storage import user_sid
+        from .windows_user_service import plan
+        return plan(label, str(Path(directory).absolute()), str(Path(sys.executable).absolute()),
+                    user_sid(), USER_SERVICE_STOP_TIMEOUT)
+    home = Path(home) if home is not None else Path.home()
     if platform == "darwin":
         manager, executable = "launchd", "/bin/launchctl"
         unit = home / "Library/LaunchAgents" / (label + ".plist")
@@ -344,6 +353,9 @@ def service_plan(identity, directory, *, platform=None, home=None):
 
 
 def unit_bytes(plan, *, legacy=False):
+    if plan["manager"] == "windows-task-scheduler":
+        from .windows_user_service import unit_bytes as windows_unit
+        return windows_unit(plan)
     root = Path(plan["receipt_directory"])
     stop_timeout = plan.get("stop_timeout_seconds", LEGACY_USER_SERVICE_STOP_TIMEOUT)
     arguments = [plan["interpreter"], "-I", str(root / "service-host/launcher.py"), str(root)]
@@ -546,7 +558,7 @@ def verify_service(directory, receipt):
     paths = list(host.rglob("*"))
     if any(path.is_symlink() for path in paths):
         raise DraftConflict("The privately snapshotted supervisor cannot contain links.")
-    actual = {str(path.relative_to(host)) for path in paths if path.is_file()}
+    actual = {path.relative_to(host).as_posix() for path in paths if path.is_file()}
     if actual != set(manifest):
         raise DraftConflict("The privately snapshotted supervisor files changed.")
     for name, expected in manifest.items():
@@ -570,7 +582,9 @@ def _service_launcher(bootstrap_owner_source_sha256=None):
     return ("import asyncio, os, pathlib, sys\n"
         "sys.dont_write_bytecode = True\n"
         "allowed = {'PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'SHELL', 'SSL_CERT_FILE', 'SSL_CERT_DIR'}\n"
-        "environment = {key: value for key, value in os.environ.items() if key in allowed}\n"
+        + ("allowed.update({'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'LOCALAPPDATA', 'USERPROFILE'})\n"
+           if sys.platform == "win32" else "")
+        + "environment = {key: value for key, value in os.environ.items() if key in allowed}\n"
         "os.environ.clear(); os.environ.update(environment)\n"
         "sys.path.insert(0, str(pathlib.Path(__file__).parent))\n"
         "from launchkit.deployment_worker import run\n"
@@ -668,7 +682,12 @@ def supervisor_source_files(*, bootstrap_owner_source_sha256=None):
     for path in sorted(source.rglob("*.py")):
         if path.is_symlink() or "__pycache__" in path.parts:
             continue
-        name = "launchkit/" + str(path.relative_to(source))
+        # Desktop entry points and browser reopen transport are not part
+        # of the frozen supervisor. Keep the existing 256-file ceiling.
+        relative = path.relative_to(source).as_posix()
+        if relative in {"source_colony.py", "colony_shortcut.py", "windows_launcher.py", "windows_launcher_pipe.py"}:
+            continue
+        name = "launchkit/" + relative
         content = path.read_bytes()
         if len(content) > 4 * 1024 * 1024 or len(files) >= 255:
             raise ValueError("The trusted supervisor snapshot exceeded its bounds.")
@@ -739,18 +758,23 @@ def prepare_service(directory, receipt, *, bootstrap_selection=None, source_cust
     files = supervisor_source_files(**({"bootstrap_owner_source_sha256": owner_sha256}
         if owner_sha256 is not None else {}))
     host = directory / "service-host"
-    host.mkdir(mode=0o700)
-    for name, content in files.items():
-        target = host / name
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    if plan["manager"] == "windows-task-scheduler":
+        from .windows_user_service import write_snapshot
+        content = unit_bytes(plan)
+        write_snapshot(directory, files, unit, content)
+    else:
+        host.mkdir(mode=0o700)
+        for name, content in files.items():
+            target = host / name
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(content)
+        content = unit_bytes(plan)
+        unit.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor = os.open(unit, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(content)
-    content = unit_bytes(plan)
-    unit.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    descriptor = os.open(unit, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "wb") as stream:
-        stream.write(content)
     service = {**supervisor_metadata({**plan, "unit_sha256": digest(content)}, files),
                **({"folder_evidence_protocol": FOLDER_EVIDENCE_PROTOCOL} if plan["manager"] == "launchd" else {})}
     fields = {"service": service}
@@ -827,6 +851,8 @@ class UserServiceManager:
                     raise RuntimeError("Termination of the owned service-manager command could not be confirmed.") from None
 
     async def capability(self):
+        if sys.platform == "win32":
+            return {"available": False, "detail": "Windows background deployment still needs native validation."}
         try:
             plan = service_plan(str(uuid.UUID(int=0)), Path("/unused"))
             arguments = ([plan["manager_executable"], "print", plan["domain"]] if plan["manager"] == "launchd"
@@ -838,6 +864,9 @@ class UserServiceManager:
             return {"available": False, "detail": "The logged-in user's operating-system service manager is unavailable."}
 
     async def observe(self, service):
+        if service["manager"] == "windows-task-scheduler":
+            from .windows_user_service import operate
+            return await operate(service, "observe", timeout=stop_command_timeout(service))
         executable, label = service["manager_executable"], service["label"]
         if service["manager"] == "launchd":
             code, output = await self.command([executable, "print", service["domain"] + "/" + label], allow_failure=True)
@@ -869,6 +898,9 @@ class UserServiceManager:
                 "state": values.get("ActiveState", "unknown"), "substate": values.get("SubState", "unknown")}
 
     async def start(self, service):
+        if service["manager"] == "windows-task-scheduler":
+            # Saved deployments can restart without a capability probe.
+            raise DraftConflict("Windows background deployment still needs native validation.")
         if not Path(service["interpreter"]).is_file():
             raise DraftConflict("The admitted Python environment is unavailable. Restore it before starting this service.")
         observation = await self.observe(service)
@@ -884,7 +916,12 @@ class UserServiceManager:
             await self.command([executable, "--user", "enable", "--now", label + ".service"])
         return await self.observe(service)
 
-    async def stop(self, service):
+    async def stop(self, service, *, observed=None):
+        if service["manager"] == "windows-task-scheduler":
+            from .windows_user_service import operate
+            expected = ((observed["pid"], observed["scheduler_instance"])
+                        if observed and observed.get("pid") else None)
+            return await operate(service, "stop", timeout=stop_command_timeout(service), expected=expected)
         observation = await self.observe(service)
         executable, label = service["manager_executable"], service["label"]
         if service["manager"] == "launchd":
@@ -897,6 +934,16 @@ class UserServiceManager:
             await self.command([executable, "--user", "disable", "--now", label + ".service"],
                                timeout=stop_command_timeout(service))
         return await self.observe(service)
+
+
+def _matches_supervisor(service, receipt, observation):
+    pid = observation.get("pid")
+    if not pid or pid != receipt.get("service_supervisor_pid"):
+        return False
+    if service["manager"] == "windows-task-scheduler":
+        return bool(observation.get("scheduler_instance")
+                    and observation["scheduler_instance"] == receipt.get("service_instance_id"))
+    return True
 
 
 def _service_health_current(current, expected):
@@ -944,7 +991,7 @@ async def background_status(directory, manager):
         if not _service_health_current(receipt, inspected_receipt):
             return {**receipt, "process_live": False, "health": "unknown", "console_url": None}
         observed_pid = observation.get("pid")
-        matching = bool(observed_pid and observed_pid == receipt.get("service_supervisor_pid"))
+        matching = _matches_supervisor(service, receipt, observation)
         pending = bool(matching and receipt["status"] == "starting" and receipt.get("runtime_pid")
             and receipt.get("process_live") is True and receipt.get("health") == "pending"
             and fresh_pending_admission(receipt) is not None)
@@ -1046,17 +1093,69 @@ def _unregistered_lifetime(service, receipt):
             and service.get("update_worker_sha256") == service.get("host_files", {}).get("launchkit/deployment_worker.py"))
 
 
-def service_process_absent(pid):
-    """True only when no process has this PID; a live, foreign or reused PID keeps custody."""
-    if type(pid) is not int or pid <= 0:
-        return False
+class ProcessPresence(Enum):
+    PRESENT = auto()
+    ABSENT = auto()
+    UNKNOWN = auto()
+
+
+def _windows_process_presence(pid, enumerate_pids):
+    """Only a complete system snapshot containing this observer can prove absence."""
+    import ctypes
+
+    # K32EnumProcesses reports a full buffer even when more PIDs exist.
+    # Bound the allocation and keep custody if no complete result fits.
+    word = ctypes.c_uint32
+    size = ctypes.sizeof(word)
+    observer = os.getpid()
+    for power in range(10, 21):
+        entries = (word * (1 << power))()
+        capacity = ctypes.sizeof(entries)
+        used = word()
+        if not enumerate_pids(entries, capacity, ctypes.byref(used)):
+            return ProcessPresence.UNKNOWN
+        if used.value > capacity or used.value % size:
+            return ProcessPresence.UNKNOWN
+        if used.value == capacity:
+            continue
+        observed_self = False
+        for index in range(used.value // size):
+            if entries[index] == pid:
+                return ProcessPresence.PRESENT
+            observed_self |= entries[index] == observer
+        return ProcessPresence.ABSENT if observed_self else ProcessPresence.UNKNOWN
+    return ProcessPresence.UNKNOWN
+
+
+def supervisor_presence(pid):
+    """Report presence only. Even a reused PID keeps the original owner's custody."""
+    if type(pid) is not int or not 0 < pid <= 0xFFFFFFFF:
+        return ProcessPresence.UNKNOWN
+    if os.name == "nt":
+        # Signal zero is not a read-only existence probe on Windows.
+        try:
+            import ctypes
+
+            word = ctypes.c_uint32
+            query = ctypes.WinDLL("kernel32").K32EnumProcesses
+            query.argtypes = (ctypes.POINTER(word), word, ctypes.POINTER(word))
+            query.restype = ctypes.c_int
+            return _windows_process_presence(pid, query)
+        except (AttributeError, ImportError, OSError):
+            return ProcessPresence.UNKNOWN
+    if os.name != "posix" or pid > 0x7FFFFFFF:
+        return ProcessPresence.UNKNOWN
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
-        return True
-    except OSError:
-        return False
-    return False
+        return ProcessPresence.ABSENT
+    except (OSError, OverflowError):
+        return ProcessPresence.UNKNOWN
+    return ProcessPresence.PRESENT
+
+
+def service_process_absent(pid):
+    return supervisor_presence(pid) is ProcessPresence.ABSENT
 
 
 async def stop_background(directory, manager):
@@ -1076,18 +1175,41 @@ async def stop_background(directory, manager):
     unregistered = _unregistered_lifetime(service, receipt)
     reported = {observation["pid"]} if observation.get("pid") else set()
     had_supervisor = bool(observation.get("pid") or receipt.get("service_supervisor_pid"))
+    if (service["manager"] == "windows-task-scheduler" and observation.get("pid")
+            and instance and not receipt.get("service_cleanup_confirmed")
+            and not _matches_supervisor(service, receipt, observation)):
+        raise DraftConflict("The Windows supervisor changed before stop. Recheck its recorded lifetime.")
     journal(directory, "Stopping the owned operating-system service and its native runtime.", status="stopping",
             console_url=None)
-    await manager.stop(service)
+    draining_instance = None
+    if service["manager"] == "windows-task-scheduler":
+        result = await manager.stop(service, observed=observation)
+        draining_instance = result.get("draining_instance")
+        if result.get("draining_pid"):
+            reported.add(result["draining_pid"])
+    else:
+        await manager.stop(service)
     deadline = asyncio.get_running_loop().time() + SERVICE_TIMEOUT
     stopped_summary = {"manager": service["manager"], "state": "stopped", "pid": None, "definition_verified": True}
     while True:
-        current = read_receipt(directory)
         observation = await manager.observe(service)
+        current = read_receipt(directory)
         if observation.get("pid"):
             reported.add(observation["pid"])
-        cleaned = (not had_supervisor or current.get("service_cleanup_confirmed") is True
-                   and current.get("service_instance_id") == instance)
+        # A queued worker may have registered while stop was in flight.
+        # Only adopt a late registration for cleanup if this exact unit
+        # had no previous lifetime and the manager reported that worker.
+        if (instance is None and unregistered and current.get("service_supervisor_pid") in reported
+                and (service["manager"] != "windows-task-scheduler"
+                     or draining_instance and draining_instance == current.get("service_instance_id"))
+                and isinstance(current.get("service"), dict)
+                and service_binding(current["service"]) == service_binding(service)):
+            instance = current.get("service_instance_id")
+        cleaned = ((not had_supervisor and not reported and current.get("service_supervisor_pid") is None
+                    and current.get("service_instance_id") is None)
+                   or current.get("service_cleanup_confirmed") is True
+                   and current.get("service_instance_id") == instance
+                   and (had_supervisor or instance is not None))
         if manager_stopped(observation) and cleaned:
             return journal(directory, "The operating-system service is stopped. Installed files and native state are preserved.",
                            status="stopped", runtime_pid=None, console_url=None, process_live=False,

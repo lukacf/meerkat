@@ -7,7 +7,6 @@ an offline observation and independent judgment, never live deployment proof.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import hashlib
 import hmac
 import json
@@ -18,6 +17,7 @@ import sys
 import tempfile
 import time
 import uuid
+from .templates.storage_setup import lock_file
 from .generator import PackageFile
 from .dom_check import is_dom_test, run_dom_tests
 
@@ -99,7 +99,7 @@ class SemanticAcceptance:
         try:
             if os.fstat(descriptor).st_nlink != 1:
                 raise WorkspaceError("Acceptance lock cannot be a hard link.")
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            lock_file(descriptor)
             yield
         finally:
             os.close(descriptor)

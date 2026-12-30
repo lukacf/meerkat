@@ -445,6 +445,38 @@ def report_startup_step(step, **detail):
         pass
 
 
+def _install_runtime_stop(stop):
+    loop = asyncio.get_running_loop()
+    pipes = vars(sys).pop("_forge_runtime_pipes", None)
+    if pipes is None:
+        if sys.platform != "win32":
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.add_signal_handler(sig, stop.set)
+        return
+
+    # The Windows supervisor closes its private writer on Stop or owner
+    # loss. A sync inherited pipe cannot be registered on the proactor loop.
+    # Keep this one-shot reader out of asyncio's executor so a failed startup
+    # never waits for its owner to close stdin during executor shutdown.
+    import threading
+    descriptor, ready = pipes
+    os.environ["MOBKIT_LAUNCH_READY_FD"] = str(ready)
+
+    def watch():
+        try:
+            os.read(descriptor, 1)
+        except OSError:
+            pass
+        finally:
+            os.close(descriptor)
+        try:
+            loop.call_soon_threadsafe(stop.set)
+        except RuntimeError:
+            pass  # The application already finished and its loop closed.
+
+    threading.Thread(target=watch, daemon=True, name="forge-runtime-stop").start()
+
+
 async def await_service_shutdown(stop, console_front):
     if console_front is None:
         await stop.wait()
@@ -1665,9 +1697,7 @@ async def run(spec, args, *, application_startup=None):
         **named_accounts, **oidc, **hosted_console) if authenticated_console else None)
     application.context.console_url = f"{hosted_origin or f'http://127.0.0.1:{port}'}/console"
     configured_tools = {}
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
+    _install_runtime_stop(stop)
     classes = {item["id"]: item for item in spec["classes"]}
     by_profile = {item["profile"]: item for item in spec["agents"]}
 

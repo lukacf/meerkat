@@ -1,7 +1,6 @@
 """Private destination keys for the providers named by one reviewed portable team."""
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -12,6 +11,15 @@ from .local_team import SelectedTeam
 from .meta_host_startup import _json
 from .planner import ENV_KEYS
 from .provider_settings import ProviderSettings, _FILENAME
+
+
+def _lock_directory(directory):
+    # A directory descriptor is not a dedicated byte-range lock file.
+    try:
+        import fcntl
+    except ImportError:
+        raise ValueError("Saved provider changes require private directory locking.") from None
+    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _record(directory: int, digest: str, provider: str) -> dict | None:
@@ -71,7 +79,7 @@ def remove_saved(root: Path, *, sha256: str, provider: str, revision: str):
         raise ValueError
     settings = ProviderSettings(root / f"colony-{sha256}-{provider}", environ={})
     with settings._directory() as directory:
-        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _lock_directory(directory)
         row = _record(directory, sha256, provider)
         if not row or row["revision"] != revision:
             raise ValueError
@@ -118,7 +126,7 @@ class ColonyProviders:
             raise ValueError
         with settings._directory(create=True) as directory:
             # Serialize the existing atomic writer and removal across Forge processes.
-            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_directory(directory)
             keys, _ = settings._read(directory)
             if set(keys) - {provider}:
                 raise ValueError

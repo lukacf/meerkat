@@ -9,6 +9,7 @@ import platform
 import subprocess
 import sys
 import tarfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +17,12 @@ from launchkit.guide_sdk import SELECTED_VERSION
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "release/colony"
+TARGETS = {
+    ("linux", "x86_64"): "linux-x86_64",
+    ("linux", "aarch64"): "linux-arm64",
+    ("darwin", "arm64"): "macos-arm64",
+    ("darwin", "x86_64"): "macos-x86_64",
+}
 EXECUTABLES = ("meta-forge", "bin/rpc_gateway", "bin/meerkat-colony", "bin/meerkat-connect")
 DATA = ("launch.py", "launchkit/__init__.py", "python/meerkat_meta/__init__.py",
         "web/freeform-animation.mjs", "web/dist/index.html", "web/dist/app.js", "web/dist/app.css",
@@ -66,6 +73,17 @@ def launcher():
     return module
 
 
+@pytest.fixture
+def builder(monkeypatch):
+    # The build script prepends the Forge source directory to sys.path.
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    script = SOURCE.parents[2] / "scripts/connect-forge-downloads.py"
+    spec = importlib.util.spec_from_file_location("colony_builder", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def save_manifest(root, manifest):
     path = root / "manifest.json"
     path.write_text(json.dumps(manifest))
@@ -74,8 +92,7 @@ def save_manifest(root, manifest):
 
 @pytest.fixture
 def bundle(tmp_path):
-    target = {("darwin", "arm64"): "macos-arm64", ("linux", "x86_64"): "linux-x86_64"}.get(
-        (sys.platform, platform.machine()))
+    target = TARGETS.get((sys.platform, platform.machine()))
     if not target:
         pytest.skip("No colony download for this host")
     root = tmp_path.resolve() / "Forge download"
@@ -295,12 +312,28 @@ def test_shell_entry_refuses_incomplete_download_before_import_or_fallback(bundl
     assert ("manifest.json" if problem == "missing-manifest" else "Missing colony files") in result.stderr
 
 
-def test_manifest_for_the_other_supported_machine_is_refused(launcher, bundle):
+@pytest.mark.parametrize(("system", "machine"), [*TARGETS, ("win32", "AMD64"), ("linux", "riscv64")])
+def test_builder_and_launcher_require_the_same_native_target(
+        launcher, builder, bundle, monkeypatch, system, machine):
     root, manifest = bundle
-    manifest["target"] = "linux-x86_64" if manifest["target"] == "macos-arm64" else "macos-arm64"
-    save_manifest(root, manifest)
-    with pytest.raises(ValueError, match="operating system"):
-        launcher.verify_bundle(root)
+    host = SimpleNamespace(platform=system, version_info=(3, 12), implementation=SimpleNamespace(name="cpython"))
+    for module in (builder, launcher):
+        monkeypatch.setattr(module, "sys", host)
+        monkeypatch.setattr(module, "platform", SimpleNamespace(machine=lambda: machine))
+    expected = TARGETS.get((system, machine))
+    if expected:
+        assert builder.target() == expected
+    else:
+        with pytest.raises(ValueError, match="Unsupported colony build platform"):
+            builder.target()
+    for target in (*TARGETS.values(), "windows-x86_64"):
+        manifest["target"] = target
+        save_manifest(root, manifest)
+        if target == expected:
+            assert launcher.verify_bundle(root) == manifest
+        else:
+            with pytest.raises(ValueError, match="operating system"):
+                launcher.verify_bundle(root)
 
 
 @pytest.mark.parametrize("problem", ["release", "sdk", "empty-model", "invalid-model"])
@@ -389,7 +422,6 @@ def test_prebuilt_terminal_modes_reject_a_missing_tty(launcher, bundle, monkeypa
 
 @pytest.mark.parametrize("action", ["start", "reopen", "prepare", "install"])
 def test_prebuilt_browser_launch_uses_verified_runtime_without_tty(launcher, bundle, monkeypatch, action):
-    from types import SimpleNamespace
     import launchkit
     from launchkit import bootstrap, colony_browser_session, local_team, owned_worker, startup_state
     from launchkit import colony_shortcut
@@ -496,3 +528,55 @@ def test_no_arguments_select_the_same_verified_colony_launcher(bundle):
     result = subprocess.run([root / "meta-forge"], stdin=subprocess.DEVNULL, check=True, text=True,
                             capture_output=True, env={"PYTHON_BIN": str(probe), "PATH": os.defpath})
     assert result.stdout.splitlines() == ["-I", "-B", "-S", str(root / "launch.py"), "serve", "--colony"]
+
+
+@pytest.mark.parametrize("host,machine", list(TARGETS))
+@pytest.mark.parametrize("bad_tool", ["meerkat-connect", "meerkat-colony", "rpc_gateway", None])
+def test_smoke_checks_arch_before_launch(builder, tmp_path, monkeypatch, host, machine, bad_tool):
+    # Use real tar extraction but intercept every external process, including
+    # macOS lipo and codesign. No fixture is executable.
+    python = SimpleNamespace(platform=host, version_info=(3, 12), implementation=SimpleNamespace(name="cpython"),
+                             executable=sys.executable)
+    monkeypatch.setattr(builder, "sys", python)
+    monkeypatch.setattr(builder, "platform", SimpleNamespace(machine=lambda: machine))
+    prefix = "fixture"
+    root = tmp_path / prefix
+    (root / "bin").mkdir(parents=True)
+    tools = set(builder.source_colony.TARGETS)
+    for name in tools:
+        cpu = 62 if machine == "x86_64" else 183
+        if name == bad_tool:
+            cpu = 183 if cpu == 62 else 62
+        header = b"\x7fELF\x02\x01\x01" + bytes(9) + b"\x03\x00" + cpu.to_bytes(2, "little") + bytes(44)
+        (root / "bin" / name).write_bytes(header if host == "linux" else b"Mac fixture")
+    archive = tmp_path / "tools.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(root, arcname=prefix)
+    inspected, signed = set(), set()
+
+    class LaunchReached(Exception):
+        pass
+
+    def intercept(cmd, **kwargs):
+        assert kwargs["check"]
+        if cmd[0] == "/usr/bin/lipo":
+            name = Path(cmd[1]).name
+            assert cmd[2:] == ["-verify_arch", machine]
+            inspected.add(name)
+            if name == bad_tool:
+                raise subprocess.CalledProcessError(1, cmd)
+        elif cmd[0] == "/usr/bin/codesign":
+            assert "--verify" in cmd
+            signed.add(Path(cmd[-1]).name)
+        else:
+            assert Path(cmd[0]).name == "meta-forge"
+            raise LaunchReached
+
+    monkeypatch.setattr(builder.subprocess, "run", intercept)
+    if bad_tool:
+        with pytest.raises(ValueError if host == "linux" else subprocess.CalledProcessError):
+            builder.smoke(archive, tmp_path / "check", prefix)
+    else:
+        with pytest.raises(LaunchReached):
+            builder.smoke(archive, tmp_path / "check", prefix)
+        assert inspected == signed == (tools if host == "darwin" else set())

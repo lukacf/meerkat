@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 import errno
-import fcntl
 import inspect
 import json
 import os
@@ -14,6 +13,38 @@ import stat
 import subprocess
 import tempfile
 import uuid
+
+
+def _windows_lock(fd: int, *, wait: bool) -> None:
+    import msvcrt
+
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise OSError(errno.EINVAL, "A dedicated lock file is required.")
+    # Lock the same byte even for an empty file. Never write or resize the
+    # file because retained build recovery checks that the size is zero.
+    os.lseek(fd, 0, os.SEEK_SET)
+    # Let the CRT bound blocking acquisition. A failed acquisition never
+    # admits the caller and a permanent access failure must not spin.
+    try:
+        msvcrt.locking(fd, msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
+    except OSError as error:
+        if not wait and error.errno == errno.EACCES:
+            raise BlockingIOError(errno.EAGAIN, "Forge lock is busy.") from error
+        raise
+
+
+def lock_file(fd: int, *, wait: bool = True) -> None:
+    """Lock a dedicated regular file until close.
+
+    Directory locks and project leases shared through dup() require different
+    ownership checks and cannot be converted to byte-range locks.
+    """
+    if os.name == "nt":
+        _windows_lock(fd, wait=wait)
+        return
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _open_project_directory(root: Path) -> int:
@@ -140,6 +171,10 @@ class ProjectLockLease:
 @contextmanager
 def project_lock(root: Path):
     """Hold one flock and optionally yield its synchronous currentness token."""
+    if os.name != "posix":
+        raise RuntimeError("This host cannot verify the private project lock directory.")
+    import fcntl
+
     root = Path(root).absolute()
     root_descriptor = directory_descriptor = descriptor = None
     held_descriptors = []
@@ -189,7 +224,35 @@ def project_lock(root: Path):
             _close_project_descriptor(held, identity)
 
 
+# The installed Forge host owns its private Windows implementation. A
+# standalone generated project has no authority to import a different
+# launchkit from the user's environment. Keep that case unavailable.
+_windows = None
+if os.name == "nt" and __package__ == "launchkit.templates":
+    from .. import windows_private_storage as _windows
+    ProjectLockLease = _windows.ProjectLockLease
+    project_lock = _windows.project_lock
+    require_project_directory = _windows.require_project_directory
+
+
 def write_private(path: Path, value: dict):
+    if _windows is not None:
+        with _windows.hold_private_directory(path.parent):
+            # Exclusive random staging leaves an unrelated pending write
+            # untouched. Verify the prior file before replacing its entry.
+            staged = path.with_name(f".{path.name}-{uuid.uuid4()}.pending")
+            try:
+                _windows.read_private(path, limit=64 * 1024 * 1024)
+            except FileNotFoundError:
+                pass
+            _windows.create_private(staged, (json.dumps(value, indent=2) + "\n").encode())
+            try:
+                staged.replace(path)
+            finally:
+                staged.unlink(missing_ok=True)
+        return
+    if os.name == "nt":
+        raise RuntimeError("Private storage requires the Windows Forge host.")
     temporary = path.with_suffix(".pending")
     descriptor = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
     with os.fdopen(descriptor, "w") as stream:

@@ -159,7 +159,6 @@ def prepare(guide_host=None, *, installed_build=None, installed_git=None):
 
 
 def main():
-    from .colony_browser_session import reopen_colony_browser
     from .local_team import serve, valid_model_id
 
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -191,6 +190,12 @@ def main():
     streams = (sys.stdin, sys.stdout, sys.stderr)
     if not browser and not args.prepare_only and not all(stream and stream.isatty() for stream in streams):
         parser.error("Use an interactive terminal for local colony review.")
+    if browser:
+        from .colony_browser_session import reopen_colony_browser, require_browser_host
+        try:
+            require_browser_host()
+        except ValueError as exc:
+            parser.error(str(exc))
     os.umask(0o077)
     os.chdir(FORGE)
     try:

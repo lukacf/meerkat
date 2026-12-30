@@ -97,16 +97,59 @@ app.main()
 ''')
 
 
+_WINDOWS = sys.platform == "win32"
+
+
+# Windows subprocesses inherit the three standard streams. Reserve the
+# original stdout for the existing private readiness protocol, and stdin for
+# the supervisor's lifetime. Normal output (including os.write) goes to stderr.
+# A venv redirector can launch another interpreter. Refuse before importing
+# the application unless the interpreter itself is the admitted process.
+_WINDOWS_RUNTIME_ENTRY = """import os, sys
+admission = sys.stdin.buffer.readline(32)
+if not admission:
+    raise SystemExit(0)
+if admission != (str(os.getpid()) + "\\n").encode("ascii"):
+    print('{"refused":"The selected Python interpreter must run directly without a redirector."}', flush=True)
+    raise SystemExit(1)
+sys._forge_runtime_pipes = (os.dup(0), os.dup(1))
+with open(os.devnull, "rb") as null:
+    os.dup2(null.fileno(), 0)
+os.dup2(2, 1)
+os.environ["MOBKIT_LAUNCH_READY_FD"] = str(sys._forge_runtime_pipes[1])
+"""
+
+
+def _windows_runtime_arguments(arguments):
+    if arguments == ("app.py",):
+        # Match Python's direct script import path only for the ordinary app.
+        script = ('import runpy\nsys.path.insert(0, os.getcwd())\n'
+                  'runpy.run_path("app.py", run_name="__main__")\n')
+        return ("-I", "-B", "-u", "-c", _WINDOWS_RUNTIME_ENTRY + script)
+    if arguments[:2] == ("-I", "-c"):
+        # Restore and update keep their trusted isolated entry and exact pins.
+        return ("-I", "-B", "-u", "-c", _WINDOWS_RUNTIME_ENTRY + arguments[2], *arguments[3:])
+    raise ValueError("Unknown Windows runtime entry.")
+
+
 def clean_environment():
     # Never inherit Forge provider credentials, Python module paths or proxies.
     allowed = {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "SHELL",
                "SSL_CERT_FILE", "SSL_CERT_DIR"}
+    if _WINDOWS:
+        allowed.update({"SYSTEMROOT", "WINDIR", "TEMP", "TMP"})
     values = {key: value for key, value in os.environ.items() if key in allowed}
     values.update(PYTHONUNBUFFERED="1", PYTHONNOUSERSITE="1")
     return values
 
 
 def read_settings(destination):
+    if _WINDOWS:
+        from .deployment import private_configuration_snapshot
+        settings, snapshot = private_configuration_snapshot(destination)
+        if snapshot is None:
+            raise ValueError("The private configuration is unavailable.")
+        return settings
     values = {}
     path = destination / ".env"
     if path.is_symlink() or path.stat().st_size > 256 * 1024:
@@ -354,6 +397,25 @@ class Supervisor:
         process = self.child
         if not process:
             return
+        if _WINDOWS:
+            # Only the runtime has the private stop channel. A command's
+            # stdin can instead contain an installer request. Never signal a
+            # reconstructed PID or substitute Windows TerminateProcess.
+            runtime = getattr(self, "_windows_runtime", None) is process
+            if runtime:
+                process.stdin.close()
+            # run() also settles an unfinished child in its finally block.
+            # A second join must not grant a second gateway stop window.
+            if getattr(self, "_windows_stop_deadline", None) is None:
+                self._windows_stop_deadline = asyncio.get_running_loop().time() + timeout
+            try:
+                async with asyncio.timeout_at(self._windows_stop_deadline):
+                    await process.wait()
+            except TimeoutError:
+                raise RuntimeError("The owned Windows child did not confirm exit. Its handle is retained.") from None
+            if runtime and process.returncode != 0:
+                raise RuntimeError("The owned Windows application did not confirm a clean shutdown.")
+            return
         if process.returncode is None:
             # Let the application close adapters and native state first. Installer
             # commands can terminate their whole owned group immediately.
@@ -476,6 +538,9 @@ class Supervisor:
                     raise failures[0]
                 raise BaseExceptionGroup("Owned child termination and output settlement failed.", failures)
             if self.child is process:
+                if _WINDOWS:
+                    self._windows_runtime = None
+                    self._windows_stop_deadline = None
                 self.child = None
 
         cleanup = asyncio.create_task(finish())
@@ -1552,46 +1617,61 @@ class Supervisor:
             require_bootstrap_history_settled(self.directory, bootstrap_selection=original_bootstrap)
             require_bootstrap_original()
             self.require_child_slot()
-        read_fd, write_fd = os.pipe()
-        # The second variable tells the application that this worker follows
-        # the startup steps it reports on the pipe; without it, it reports none.
-        environment = {**self.environment, "MOBKIT_LAUNCH_READY_FD": str(write_fd), STARTUP_STEPS_VARIABLE: "1"}
-        process = None
-        reader = asyncio.StreamReader(limit=MAX_READY_BYTES)
-        protocol = asyncio.StreamReaderProtocol(reader)
         transport = None
-        pipe = os.fdopen(read_fd, "rb", buffering=0)
-        try:
-            transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, pipe)
+        if _WINDOWS:
             require_bootstrap_history_settled(self.directory, bootstrap_selection=original_bootstrap)
             require_bootstrap_original()
-            process, cancelled = await self.spawn_child(str(self.destination / ".venv/bin/python"), *arguments,
-                cwd=self.destination, env=environment, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT, pass_fds=(write_fd,))
-        except BaseException:
-            if transport:
-                transport.close()
-            else:
-                pipe.close()
-            raise
-        finally:
-            os.close(write_fd)
-        if process is None:
-            if transport:
-                transport.close()
-            else:
-                pipe.close()
-            return
+            process, cancelled = await self.spawn_child(str(self.destination / ".venv/Scripts/python.exe"),
+                *_windows_runtime_arguments(arguments), cwd=self.destination,
+                env={**self.environment, STARTUP_STEPS_VARIABLE: "1"}, limit=MAX_READY_BYTES,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            self._windows_runtime = process
+            reader = process.stdout
+            logs = process.stderr
+        else:
+            read_fd, write_fd = os.pipe()
+            # The second variable tells the application that this worker follows
+            # the startup steps it reports on the pipe; without it, it reports none.
+            environment = {**self.environment, "MOBKIT_LAUNCH_READY_FD": str(write_fd), STARTUP_STEPS_VARIABLE: "1"}
+            process = None
+            reader = asyncio.StreamReader(limit=MAX_READY_BYTES)
+            protocol = asyncio.StreamReaderProtocol(reader)
+            pipe = os.fdopen(read_fd, "rb", buffering=0)
+            try:
+                transport, _ = await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, pipe)
+                require_bootstrap_history_settled(self.directory, bootstrap_selection=original_bootstrap)
+                require_bootstrap_original()
+                process, cancelled = await self.spawn_child(str(self.destination / ".venv/bin/python"), *arguments,
+                    cwd=self.destination, env=environment, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT, pass_fds=(write_fd,))
+            except BaseException:
+                if transport:
+                    transport.close()
+                else:
+                    pipe.close()
+                raise
+            finally:
+                os.close(write_fd)
+            if process is None:
+                if transport:
+                    transport.close()
+                else:
+                    pipe.close()
+                return
+            logs = process.stdout
         # Fresh intentionally changes its working records and current pointer.
         # After entry, the selected child factory and startup retain that owner;
         # the pre-entry observation cannot veto their legitimate publication.
-        output = asyncio.create_task(self.output(process.stdout, "runtime"))
+        output = asyncio.create_task(self.output(logs, "runtime"))
         started = asyncio.create_task(reader.readline())
         exited = asyncio.create_task(self.parent_exit(process))
         stopped = asyncio.create_task(self.stop.wait())
         try:
             if cancelled or self.stop.is_set():
                 raise asyncio.CancelledError
+            if _WINDOWS:
+                process.stdin.write(f"{process.pid}\n".encode("ascii"))
+                await process.stdin.drain()
             clock = asyncio.get_running_loop().time
             # One wait ends at `deadline`. A child that reports nothing has
             # START_TIMEOUT. Each step it reports starts the wait again, for
@@ -2703,7 +2783,9 @@ async def run(directory, mode, *, update_selection=None, bootstrap_selection=Non
                 and receipt.get("service_cleanup_confirmed") is not True):
             raise DraftConflict("The original Restore service instance has not confirmed cleanup. Its lifetime is preserved.")
         # A new lifetime has no folder evidence until it reaches ready itself.
-        update_receipt(directory, service_supervisor_pid=os.getpid(), service_instance_id=str(uuid.uuid4()),
+        lifetime = (observation["scheduler_instance"] if service["manager"] == "windows-task-scheduler"
+                    else str(uuid.uuid4()))
+        update_receipt(directory, service_supervisor_pid=os.getpid(), service_instance_id=lifetime,
                        service_cleanup_confirmed=False, service_folder_evidence=None,
                        service_observation={**observation, "owned": True},
                        status="starting", phase="service", runtime_pid=None, console_url=None, bootstrap=None,
@@ -2732,11 +2814,22 @@ async def run(directory, mode, *, update_selection=None, bootstrap_selection=Non
         supervisor._bootstrap_admission = (
             deepcopy(original_bootstrap), deepcopy(bootstrap_selected), bootstrap_observation)
         supervisor._bootstrap_owner_source = bootstrap_owner_source
-    owner = asyncio.create_task(supervisor.stop.wait() if mode == "service" else owner_input(supervisor))
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, supervisor.stop.set)
+    owner = None
     try:
+        if mode == "service" and sys.platform == "win32":
+            from .windows_user_service import watch_stop
+            ready = asyncio.Event()
+            owner = asyncio.create_task(watch_stop(service, observation, supervisor.stop, ready))
+            await ready.wait()
+            if owner.done():
+                owner.result()
+                return 0
+        else:
+            owner = asyncio.create_task(supervisor.stop.wait() if mode == "service" else owner_input(supervisor))
+            if sys.platform != "win32":
+                loop = asyncio.get_running_loop()
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    loop.add_signal_handler(sig, supervisor.stop.set)
         if mode in {"update", "rollback", "recover-current"}:
             await update_runtime(supervisor, mode, update_id=expected["binding"]["update_id"],
                                  update_selection=update_selection)
@@ -2853,8 +2946,9 @@ async def run(directory, mode, *, update_selection=None, bootstrap_selection=Non
         await supervisor.terminate()
         if mode == "service":
             update_receipt(directory, service_cleanup_confirmed=True)
-        owner.cancel()
-        await asyncio.gather(owner, return_exceptions=True)
+        if owner is not None:
+            owner.cancel()
+            await asyncio.gather(owner, return_exceptions=True)
 
 
 if __name__ == "__main__":

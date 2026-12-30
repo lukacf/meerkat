@@ -1517,9 +1517,9 @@ def test_a_staging_claim_whose_name_was_swept_before_its_lock_is_refused(tmp_pat
             assert claim is not None
             remote_deployment._end_staging(staging, claim)
         return real_flock(descriptor, operation)
-    monkeypatch.setattr(remote_deployment.fcntl, "flock", sweep_first)
+    monkeypatch.setattr(fcntl, "flock", sweep_first)
     claim = remote_deployment._staging_lock(lock_path)
-    monkeypatch.setattr(remote_deployment.fcntl, "flock", real_flock)
+    monkeypatch.setattr(fcntl, "flock", real_flock)
     try:
         assert interleaved and claim is None
     finally:

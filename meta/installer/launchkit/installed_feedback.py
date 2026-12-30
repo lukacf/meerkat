@@ -10,7 +10,6 @@ import stat
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
-import fcntl
 
 from .deployment import ACTIVE
 from .application_first_use import first_use_suggestions
@@ -98,6 +97,8 @@ def _sha(value):
 
 
 def _owned_directory(path):
+    if not hasattr(os, "getuid") or not hasattr(os, "O_NOFOLLOW"):
+        raise DraftConflict(_SUCCESS_ERROR)
     path = Path(path)
     if any(part.is_symlink() for part in (path, *path.parents)):
         raise DraftConflict(_SUCCESS_ERROR)
@@ -141,6 +142,7 @@ def _json_private(path, maximum=MAX_SUCCESS_BYTES):
 
 @contextmanager
 def _success_lock(path):
+    from .templates.storage_setup import lock_file
     path = Path(path)
     _owned_directory(path.parent)
     try:
@@ -153,7 +155,7 @@ def _success_lock(path):
                 or info.st_mode & 0o077):
             raise DraftConflict(_SUCCESS_ERROR)
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(descriptor, wait=False)
         except BlockingIOError:
             raise DraftConflict("This installation report is being updated. Retry after its current operation finishes.") from None
         yield

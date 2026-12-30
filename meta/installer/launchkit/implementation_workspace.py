@@ -12,7 +12,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import hmac
 import json
@@ -29,6 +28,7 @@ import tempfile
 import time
 import uuid
 
+from .templates.storage_setup import lock_file
 from .blueprint import Blueprint
 from .compiler import DECLARATIONS_PATH, continuation_contract, generate_package, generate_runtime_refresh
 from .projects import DraftConflict
@@ -250,12 +250,12 @@ class ImplementationWorkspace:
             if os.fstat(descriptor).st_nlink != 1:
                 raise WorkspaceError("Workspace lock cannot be a hard link.")
             if timeout is None:
-                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                lock_file(descriptor)
             else:
                 deadline = time.monotonic() + timeout
                 while True:
                     try:
-                        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        lock_file(descriptor, wait=False)
                         break
                     except BlockingIOError:
                         if time.monotonic() >= deadline:

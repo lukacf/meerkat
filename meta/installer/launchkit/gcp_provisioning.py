@@ -9,7 +9,6 @@ import asyncio
 import base64
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import ipaddress
 import json
@@ -64,7 +63,13 @@ def _uuid(value):
         raise ValueError("Use the same client-generated UUID for this cloud request.") from None
 
 
+def _require_private_host():
+    if not hasattr(os, "getuid") or not hasattr(os, "O_NOFOLLOW"):
+        raise DraftConflict("Cloud receipts require private directory ownership checks on this host.")
+
+
 def _folder(path):
+    _require_private_host()
     path = Path(path)
     for parent in (*reversed(path.parents), path):
         if parent.is_symlink():
@@ -78,6 +83,8 @@ def _folder(path):
 
 @contextmanager
 def _lock(directory):
+    _require_private_host()
+    from .templates.storage_setup import lock_file
     path = directory / "provision.lock"
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
@@ -85,7 +92,7 @@ def _lock(directory):
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_mode & 0o077:
             raise DraftConflict("The cloud receipt lock must be private and owned.")
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(descriptor, wait=False)
         except BlockingIOError:
             raise DraftConflict("This cloud request is still owned by another coordinator.") from None
         yield

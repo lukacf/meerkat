@@ -48,8 +48,16 @@ def version():
 def target():
     if sys.version_info[:2] != (3, 12) or sys.implementation.name != "cpython":
         raise ValueError("Build with CPython 3.12.")
-    return {("linux", "x86_64"): "linux-x86_64", ("darwin", "arm64"): "macos-arm64"}[
-        sys.platform, platform.machine()]
+    machine = platform.machine()
+    name = {
+        ("linux", "x86_64"): "linux-x86_64",
+        ("linux", "aarch64"): "linux-arm64",
+        ("darwin", "arm64"): "macos-arm64",
+        ("darwin", "x86_64"): "macos-x86_64",
+    }.get((sys.platform, machine))
+    if not name:
+        raise ValueError(f"Unsupported colony build platform: {sys.platform} {machine}")
+    return name
 
 
 def sha256(path):
@@ -163,12 +171,25 @@ def smoke(archive, directory, prefix):
     home.mkdir(mode=0o700)
     bundle = directory / prefix
     env = {"PYTHON_BIN": sys.executable, "HOME": str(home), "PATH": "/usr/bin:/bin"}
-    # Verify the binaries that survived packing. This accepts an ad hoc
-    # signature and says nothing about Gatekeeper on a browser download.
-    if sys.platform == "darwin":
-        for name in source_colony.TARGETS:
-            subprocess.run(["/usr/bin/codesign", "--verify", "--verbose=2", bundle / "bin" / name],
+    # An emulator can run the wrong build. Check each extracted tool before
+    # launching the installer. Retain signature verification on macOS.
+    selected = target()
+    for name in source_colony.TARGETS:
+        tool = bundle / "bin" / name
+        if sys.platform == "darwin":
+            subprocess.run(["/usr/bin/lipo", tool, "-verify_arch", selected.removeprefix("macos-")],
                            env=env, check=True, timeout=60)
+            # Ad hoc signatures are valid here. Browser Gatekeeper checks are separate.
+            subprocess.run(["/usr/bin/codesign", "--verify", "--verbose=2", tool],
+                           env=env, check=True, timeout=60)
+        else:
+            # ELF64 little-endian, then e_machine (EM_X86_64 or EM_AARCH64).
+            expected = {"linux-x86_64": 62, "linux-arm64": 183}[selected]
+            with tool.open("rb") as stream:
+                header = stream.read(64)
+            if (len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01"
+                    or int.from_bytes(header[18:20], "little") != expected):
+                raise ValueError(f"{name} does not match the selected Linux target {selected}.")
     # Installing includes the full prepare-only check. Confirm the ordinary
     # entry point exists in the disposable home before exercising the host.
     subprocess.run([bundle / "meta-forge", "serve", "--colony", "--install-shortcut"],

@@ -1,3 +1,4 @@
+import os
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from uuid import uuid4
@@ -188,3 +189,62 @@ def test_brief_rejects_unattributed_claims_and_disguised_extension():
             'id': 'web_app', 'outcome': 'Staff web app', 'disposition': 'prerequisite',
             'extension': 'Build an authenticated web app', 'source_message_ids': ['real-user-message'],
         }]})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX record locks")
+def test_listing_during_build_keeps_other_process_writers_out(tmp_path):
+    import subprocess
+    import sys
+
+    store = GuideStore(tmp_path)
+    created = store.create(starter_state({}))
+    writer = """
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1], timeout=0) as db:
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as error:
+        if error.sqlite_errorcode != sqlite3.SQLITE_BUSY:
+            raise
+        print("busy")
+    else:
+        print("available")
+"""
+
+    def probe():
+        return subprocess.check_output(
+            [sys.executable, "-c", writer, tmp_path / "guided-setups.sqlite3"], text=True, timeout=10
+        ).strip()
+
+    with store.build_admission(created["id"]):
+        assert store.list()[0]["id"] == created["id"]
+        assert probe() == "busy"
+    assert probe() == "available"
+
+
+@pytest.mark.parametrize("lookup", ["list", "created_request"])
+def test_existing_guide_read_recovers_interrupted_write(tmp_path, lookup):
+    import subprocess
+    import sys
+
+    store = GuideStore(tmp_path)
+    request_id = str(uuid4())
+    created = store.create(starter_state({}), request_id=request_id)
+    # Force dirty pages to disk and exit without committing or rolling back.
+    crash = """
+import os, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("PRAGMA journal_mode=DELETE")
+db.execute("PRAGMA cache_size=2")
+db.execute("BEGIN IMMEDIATE")
+db.execute("UPDATE guided_setups SET body=zeroblob(262144)")
+os._exit(0)
+"""
+    path = tmp_path / "guided-setups.sqlite3"
+    subprocess.run([sys.executable, "-c", crash, path], check=True, timeout=10)
+    assert path.with_name(path.name + "-journal").stat().st_size > 512
+    if lookup == "list":
+        assert store.list()[0]["id"] == created["id"]
+    else:
+        assert store.created_request(request_id) == created
+    assert store.get(created["id"]) == created

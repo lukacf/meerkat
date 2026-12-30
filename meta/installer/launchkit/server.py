@@ -113,7 +113,7 @@ LOG = logging.getLogger(__name__)
 def setup_home():
     """Reuse saved setup state with Forge settings or their existing aliases."""
     from .startup_state import saved_state_root
-    return saved_state_root(APP_ROOT / ".studio")
+    return saved_state_root(APP_ROOT / ".studio", prepare=True)
 
 
 def local_colony_available():
@@ -939,7 +939,8 @@ async def new_guide():
 
 @app.get("/api/guide/list")
 async def list_guides(include_all: bool = False):
-    return {"setups": await asyncio.to_thread(guide.store.list, include_all=include_all)}
+    setups = await guide_result(asyncio.to_thread(guide.store.list, include_all=include_all))
+    return {"setups": setups}
 
 
 @app.post("/api/guide/start")

@@ -18,7 +18,7 @@ import tomllib
 
 
 ROOT = Path(__file__).resolve().parents[2]
-TARGETS = ("linux-x86_64", "macos-arm64")
+TARGETS = ("linux-x86_64", "linux-arm64", "macos-arm64", "macos-x86_64")
 BUNDLE = "provenance.jsonl"
 CHECK = ROOT / "connect/scripts/release-upload-receipt-check.py"
 
@@ -42,6 +42,7 @@ def checkout_version(sha):
 
 
 def inspect(folder, target, sha, version):
+    require(target in TARGETS, "unsupported companion target")
     prefix = f"meerkat-connect-forge-{version}-{target}"
     archive = folder / (prefix + ".tar.gz")
     index = folder / (prefix + "-index.json")

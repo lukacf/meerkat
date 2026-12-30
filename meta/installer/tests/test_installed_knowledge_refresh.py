@@ -205,7 +205,7 @@ async def test_saved_configure_refreshes_owned_knowledge_before_current_worker_a
     if mode == "service":
         update_receipt(installed.directory, execution_mode="background")
         # Service observation is inert; the real run mode still checks exact PID ownership.
-        service = {"fixture": "owned service"}
+        service = {"fixture": "owned service", "manager": "systemd-user"}
         monkeypatch.setattr(services, "verify_service", lambda *args: service)
         class Manager:
             async def observe(self, selected):

@@ -13,6 +13,11 @@ from uuid import uuid4
 from .planner import ENV_KEYS
 from .schema import check_model_provider
 
+if os.name == "nt":
+    from . import windows_private_storage as _windows
+else:
+    _windows = None
+
 MAX_KEY_CHARACTERS = 4096
 MAX_SETTINGS_BYTES = 32 * 1024
 _FILENAME = "provider-settings.json"
@@ -37,6 +42,17 @@ class GuideModelUnavailable(ProviderSettingsUnavailable):
     """An unstarted Guide needs a replacement from the current catalog."""
 
 
+def _setup_identity(path: Path, *, directory=False):
+    """Check a native setup entry without opening a session or following links."""
+    if _windows is not None:
+        return _windows.validate_owned(path, directory=directory)[:2]
+    info = path.stat(follow_symlinks=False)
+    valid = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+    if not valid or info.st_uid != os.getuid():
+        raise ProviderSettingsUnavailable(_SPEC_ERROR)
+    return info.st_dev, info.st_ino, info.st_uid
+
+
 def canonical_setup_settings(runtime_root: Path, *, include_models=False):
     """Project provider, compaction tuning and optional models from the persisted native spec.
 
@@ -50,28 +66,21 @@ def canonical_setup_settings(runtime_root: Path, *, include_models=False):
     try:
         for directory in (root, root / ".mobkit", state):
             try:
-                info = directory.stat(follow_symlinks=False)
+                _setup_identity(directory, directory=True)
             except FileNotFoundError:
                 return None
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-                raise ProviderSettingsUnavailable(_SPEC_ERROR)
         try:
-            info = database.stat(follow_symlinks=False)
+            before = _setup_identity(database)
         except FileNotFoundError:
             if not any(state.iterdir()):
                 return None
             raise ProviderSettingsUnavailable(_SPEC_ERROR) from None
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
-            raise ProviderSettingsUnavailable(_SPEC_ERROR)
         for suffix in ("-wal", "-shm"):
             sidecar = database.with_name(database.name + suffix)
             try:
-                sidecar_info = sidecar.stat(follow_symlinks=False)
+                _setup_identity(sidecar)
             except FileNotFoundError:
                 continue
-            if (not stat.S_ISREG(sidecar_info.st_mode) or sidecar_info.st_uid != os.getuid()
-                    or sidecar_info.st_nlink != 1):
-                raise ProviderSettingsUnavailable(_SPEC_ERROR)
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as connection:
             connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _MAX_SPEC_BYTES + 1024)
             connection.execute("PRAGMA query_only=ON")
@@ -108,8 +117,7 @@ def canonical_setup_settings(runtime_root: Path, *, include_models=False):
             thresholds[name] = threshold
         if len(providers) != 1 or (models and set(models) != _SETUP_PROFILES):
             raise ProviderSettingsUnavailable(_SPEC_ERROR)
-        after = database.stat(follow_symlinks=False)
-        if (after.st_dev, after.st_ino, after.st_uid, after.st_nlink) != (info.st_dev, info.st_ino, info.st_uid, 1):
+        if _setup_identity(database) != before:
             raise ProviderSettingsUnavailable(_SPEC_ERROR)
         settings = {"provider": providers.pop(), "auto_compact_thresholds": thresholds}
         if include_models:
@@ -187,6 +195,12 @@ class ProviderSettings:
 
     @contextmanager
     def _directory(self, *, create=False):
+        if _windows is not None:
+            with _windows.hold_private_directory(self.root, create=create) as directory:
+                yield directory
+            return
+        if not all(hasattr(os, name) for name in ("getuid", "O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")):
+            raise ProviderSettingsUnavailable("Provider settings require an owned private local state directory.")
         if create:
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         descriptor = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -200,13 +214,15 @@ class ProviderSettings:
         finally:
             os.close(descriptor)
 
-    @classmethod
-    def _read_document(cls, directory):
+    @staticmethod
+    def _snapshot_file(directory):
         try:
+            if _windows is not None:
+                return _windows.read_private(directory / _FILENAME, limit=MAX_SETTINGS_BYTES)
             descriptor = os.open(_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                                  dir_fd=directory)
         except FileNotFoundError:
-            return {"version": 1, "keys": {}}, None
+            return None
         try:
             info = os.fstat(descriptor)
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
@@ -221,11 +237,19 @@ class ProviderSettings:
                 raise ProviderSettingsUnavailable(_LOAD_ERROR)
         finally:
             os.close(descriptor)
+        return content, _identity(info)
+
+    @classmethod
+    def _read_document(cls, directory):
+        snapshot = cls._snapshot_file(directory)
+        if snapshot is None:
+            return {"version": 1, "keys": {}}, None
+        content, _ = snapshot
         try:
             data = json.loads(content)
         except RecursionError:
             raise ProviderSettingsUnavailable(_LOAD_ERROR) from None
-        return cls._checked_document(data), (content, _identity(info))
+        return cls._checked_document(data), snapshot
 
     @staticmethod
     def _checked_document(data):
@@ -294,6 +318,39 @@ class ProviderSettings:
     def save(self, provider, api_key, *, runtime_active=False):
         return self._save(provider, api_key, runtime_active=runtime_active)
 
+    @classmethod
+    def _replace_document(cls, directory, content, expected):
+        def check_current():
+            if cls._read(directory)[1] != expected:
+                raise ProviderSettingsUnavailable("Provider settings changed during setup. Reload before saving.")
+
+        temporary = ".provider-settings-" + uuid4().hex + ".pending"
+        if _windows is not None:
+            pending = directory / temporary
+            _windows.create_private(pending, content)
+            try:
+                check_current()
+                os.replace(pending, directory / _FILENAME)
+            except BaseException:
+                pending.unlink(missing_ok=True)
+                raise
+            return
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+            check_current()
+            os.replace(temporary, _FILENAME, src_dir_fd=directory, dst_dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except FileNotFoundError:
+                pass
+
     def _save(self, provider, api_key, *, runtime_active, update_document=None):
         if runtime_active:
             raise ProviderSettingsUnavailable("Stop active setup and application work before changing provider settings.")
@@ -302,7 +359,6 @@ class ProviderSettings:
         key = _checked_key(api_key)
         if self._external(provider)[0]:
             raise ProviderSettingsUnavailable("This provider is configured by the server environment and cannot be replaced here.")
-        temporary = ".provider-settings-" + uuid4().hex + ".pending"
         try:
             with self._directory(create=True) as directory:
                 document, expected = self._read_document(directory)
@@ -313,22 +369,7 @@ class ProviderSettings:
                 content = json.dumps(document, sort_keys=True, ensure_ascii=True).encode("utf-8")
                 if len(content) > MAX_SETTINGS_BYTES:
                     raise ProviderSettingsUnavailable("Provider settings exceed the private file size limit.")
-                descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                     0o600, dir_fd=directory)
-                try:
-                    with os.fdopen(descriptor, "wb") as stream:
-                        stream.write(content)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    if self._read(directory)[1] != expected:
-                        raise ProviderSettingsUnavailable("Provider settings changed during setup. Reload before saving.")
-                    os.replace(temporary, _FILENAME, src_dir_fd=directory, dst_dir_fd=directory)
-                    os.fsync(directory)
-                finally:
-                    try:
-                        os.unlink(temporary, dir_fd=directory)
-                    except FileNotFoundError:
-                        pass
+                self._replace_document(directory, content, expected)
         except ProviderSettingsUnavailable:
             raise
         except (OSError, ValueError, UnicodeError):

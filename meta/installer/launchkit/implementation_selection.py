@@ -4,13 +4,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-import fcntl
 import os
 from pathlib import Path
 import stat
 import tempfile
 import uuid
 
+from .templates.storage_setup import lock_file
 from .artifact_binding import frozen_matches
 from .connect_accepted_source import _File, _directory_identity, _file_identity, _open_directory, _read
 from .connect_installer_caller import CustodyError, MAX_INPUT_BYTES, MAX_RECEIPT_BYTES, _json
@@ -35,6 +35,8 @@ def canonical_id(value):
 
 
 def _directory(path, *, private=False):
+    if os.name != "posix":
+        raise DraftConflict("Saved build recovery requires private directory ownership checks on this host.")
     descriptor = _open_directory(path)
     info = os.fstat(descriptor)
     if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & (0o077 if private else 0o022)
@@ -81,7 +83,7 @@ def _lock(directory, name, *, create=False, optional=False):
                 raise CustodyError(ERROR)
             # A held native/source owner stays held. This metadata operation
             # never waits indefinitely for, stops, or adopts that owner.
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(descriptor, wait=False)
             named = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if _file_identity(named) != _file_identity(before):
                 raise CustodyError(ERROR)

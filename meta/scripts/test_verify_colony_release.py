@@ -24,11 +24,19 @@ VERSION = "1.2.3"
 
 class ColonyRelease(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(check, "checkout_version", return_value=VERSION))
+        self.enterContext(patch.object(rc, "git", return_value=""))
+        self.enterContext(patch.object(fixture.helper, "WORKFLOW", rc.WORKFLOW))
+        self.enterContext(patch.object(rc, "run", side_effect=self.command))
+        self.enterContext(patch.object(rc, "api", side_effect=self.api))
+        self.stage("linux-x86_64")
+
+    def stage(self, target):
         work = tempfile.TemporaryDirectory()
         self.addCleanup(work.cleanup)
         self.folder = Path(work.name) / "candidate"
         self.folder.mkdir()
-        self.args = SimpleNamespace(folder=self.folder, target="linux-x86_64", sha=SHA,
+        self.args = SimpleNamespace(folder=self.folder, target=target, sha=SHA,
                                     ref=rc.MAIN, run_id=101, attempt=2, mode="inspect",
                                     ci_run_id=100, ci_attempt=1, receipt=self.folder.parent / "receipt.json")
         base = f"meerkat-connect-forge-{VERSION}-{self.args.target}"
@@ -44,15 +52,10 @@ class ColonyRelease(unittest.TestCase):
         self.refresh_checksum()
         self.bundle.write_text("bundle")
         self.public = [self.archive, self.index, self.checksum]
-        self.enterContext(patch.object(check, "checkout_version", return_value=VERSION))
-        self.enterContext(patch.object(rc, "git", return_value=""))
-        self.enterContext(patch.object(fixture.helper, "WORKFLOW", rc.WORKFLOW))
         self.receipts = []
         self.calls = []
         self.tags = []
         self.fault = {}
-        self.enterContext(patch.object(rc, "run", side_effect=self.command))
-        self.enterContext(patch.object(rc, "api", side_effect=self.api))
 
     def refresh_checksum(self):
         self.checksum.write_bytes("".join(f"{rc.assets.sha256(p)}  {p.name}\n"
@@ -70,7 +73,8 @@ class ColonyRelease(unittest.TestCase):
         metadata = dict(sha=SHA, run_id=101, attempt=2, ref=self.args.ref)
         metadata.update(self.fault)
         digest = metadata.pop("digest", rc.assets.sha256(path))
-        return json.dumps(fixture.verified_fixture(path.name, digest, **metadata)).encode()
+        subject = metadata.pop("subject", path.name)
+        return json.dumps(fixture.verified_fixture(subject, digest, **metadata)).encode()
 
     def api(self, endpoint):
         if "/git/ref/tags/" in endpoint:
@@ -87,6 +91,13 @@ class ColonyRelease(unittest.TestCase):
 
     def test_inspect_reads_only_local_files(self):
         self.assertEqual(set(check.verify(self.args)["sha256"]), {p.name for p in self.public})
+        self.assertFalse(self.calls or self.tags or self.receipts)
+
+    def test_unknown_platform_rejected_even_with_matching_files(self):
+        self.stage("windows-x86_64")
+        self.args.mode = "candidate"
+        with self.assertRaisesRegex(rc.ProtocolError, "unsupported companion target"):
+            check.verify(self.args)
         self.assertFalse(self.calls or self.tags or self.receipts)
 
     def test_rejects_incomplete_or_changed_files(self):
@@ -152,16 +163,30 @@ class ColonyRelease(unittest.TestCase):
             check.verify(self.args)
         self.assertFalse(self.tags)
 
+    def test_same_digest_attested_for_other_cpu_is_refused(self):
+        for target, other in (("linux-arm64", "linux-x86_64"), ("macos-x86_64", "macos-arm64")):
+            with self.subTest(target=target):
+                self.stage(target)
+                self.args.mode = "release"
+                self.fault = {"subject": self.archive.name.replace(target, other)}
+                with self.assertRaisesRegex(rc.ProtocolError, "attestation subject mismatch"):
+                    check.verify(self.args)
+                self.assertFalse(self.receipts or self.tags)
+
     def test_release_bound_to_all_tags_and_three_scanned_files(self):
-        self.args.mode, self.args.ref = "release", "refs/tags/v" + VERSION
-        self.args.receipt.touch()
-        result = check.verify(self.args)
-        self.assertEqual(self.calls, self.public)
-        self.assertEqual(self.tags, [f"v{VERSION}", f"meta-v{VERSION}", f"colony-v{VERSION}"])
-        self.assertEqual(result["tag"], self.tags[-1])
-        self.assertEqual(self.receipts[0][2:], [str(check.CHECK), "--companion", "--target", self.args.target,
-                         "--receipt", str(self.args.receipt), "--release-commit", SHA, "--version", VERSION,
-                         *map(str, self.public)])
+        for target in ("linux-x86_64", "linux-arm64", "macos-arm64", "macos-x86_64"):
+            with self.subTest(target=target):
+                self.stage(target)
+                self.args.mode, self.args.ref = "release", "refs/tags/v" + VERSION
+                self.args.receipt.touch()
+                result = check.verify(self.args)
+                self.assertEqual(result["target"], target)
+                self.assertEqual(self.calls, self.public)
+                self.assertEqual(self.tags, [f"v{VERSION}", f"meta-v{VERSION}", f"colony-v{VERSION}"])
+                self.assertEqual(result["tag"], self.tags[-1])
+                self.assertEqual(self.receipts[0][2:], [str(check.CHECK), "--companion", "--target", target,
+                                 "--receipt", str(self.args.receipt), "--release-commit", SHA, "--version", VERSION,
+                                 *map(str, self.public)])
 
     def test_mismatched_tag_or_unsuccessful_run_refused(self):
         self.args.mode = "release"

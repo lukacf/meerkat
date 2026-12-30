@@ -360,7 +360,7 @@ async def test_static_service_starts_without_completing_unadmitted_recovery(owne
     async def observe(*args):
         return {"pid": os.getpid(), "status": "running"}
 
-    monkeypatch.setattr(deployment_service, "verify_service", lambda *args: {})
+    monkeypatch.setattr(deployment_service, "verify_service", lambda *args: {"manager": "systemd-user"})
     monkeypatch.setattr(deployment_service.UserServiceManager, "observe", observe)
     assert await deployment_worker.run(directory, "service") is None
     assert entries == [(previous["build_id"], False)]

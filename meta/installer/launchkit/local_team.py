@@ -322,6 +322,9 @@ async def serve(operator: Path | ExactFile, config: Path | None, port: int | Non
     # Importing the server restores Guide settings into the process. The
     # colony keeps the operator's original, separately selected credentials.
     colony_env = dict(os.environ if colony_env is None else colony_env)
+    if browser_mode:
+        from .colony_browser_session import ColonyBrowserSession, require_browser_host
+        require_browser_host()
     import uvicorn
     from .server import STUDIO_ROOT, app
 
@@ -333,7 +336,6 @@ async def serve(operator: Path | ExactFile, config: Path | None, port: int | Non
         if any((read_catalog, playtest_runner, find_reads, web_search, exa_search)):
             raise ValueError("These setup options require the terminal operator.")
         from .browser_colony import BrowserColony
-        from .colony_browser_session import ColonyBrowserSession
         from .colony_client import ColonyClient, ColonyError
         from .server import architect
 
@@ -368,11 +370,15 @@ async def serve(operator: Path | ExactFile, config: Path | None, port: int | Non
             finally:
                 opening.cancel()
                 await asyncio.gather(opening, return_exceptions=True)
-                session.close()
-                del app.state.colony_browser
-                del app.state.browser_colony
-                architect.guide_model_choices = None
-                await host.close()
+                try:
+                    session.close()
+                finally:
+                    if getattr(app.state, "colony_browser", None) is session:
+                        del app.state.colony_browser
+                    if getattr(app.state, "browser_colony", None) is host:
+                        del app.state.browser_colony
+                        architect.guide_model_choices = None
+                    await host.close()
         return
 
     if port is None:

@@ -142,7 +142,10 @@ MAX_AGE_HOURS = 24.0
 TOOL = Path(__file__).resolve()
 RELEASE = TOOL.parent.parent / "release"
 PINS_FILE = RELEASE / "upload-receipt-pins.json"
-COMPANION_TARGETS = ("linux-x86_64", "macos-arm64")
+# Keep the two original sections mandatory. Each additional platform needs
+# its own committed section before either the writer or checker can use it.
+REQUIRED_COMPANION_TARGETS = frozenset({"linux-x86_64", "macos-arm64"})
+COMPANION_TARGETS = REQUIRED_COMPANION_TARGETS | {"linux-arm64", "macos-x86_64"}
 COMPANION_SUFFIXES = (".tar.gz", "-index.json", ".tar.gz.sha256")
 EXCEPTIONS_FILE = RELEASE / "payload-scan-coverage-exceptions.json"
 PINS_SCHEMA = "release-upload-receipt-check/pins/3"
@@ -343,7 +346,7 @@ class Checkout:
             raise Refused(f"pins: {self.pins_label} states an exact file name that holds a platform target's name: "
                           "no file name is a name of two targets")
         if self.companion:
-            if set(value["targets"]) != set(COMPANION_TARGETS):
+            if not REQUIRED_COMPANION_TARGETS <= set(value["targets"]) <= COMPANION_TARGETS:
                 raise problem
             for target, section in value["targets"].items():
                 base = f"meerkat-connect-forge-{VERSION_PLACE}-{target}"

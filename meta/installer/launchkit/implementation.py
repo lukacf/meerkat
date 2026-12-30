@@ -5,7 +5,6 @@ import asyncio
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
-import fcntl
 import io
 import hashlib
 import hmac
@@ -21,7 +20,7 @@ from .blueprint import Blueprint
 from .application_inventory_contract import HELPERLESS_APPLICATION_CONTRACT
 from .architect import ArchitectUnavailable
 from .projects import DraftConflict, fingerprint
-from .templates.storage_setup import write_private
+from .templates.storage_setup import lock_file, write_private
 from .owned_worker import spawn_owned_worker, stop_owned_worker, worker_command
 from .protected_worker import is_protected_worker, selected_worker
 from .deployment_deadlines import WORKER_STOP_TIMEOUT, PROCESS_FORCE_REAP_TIMEOUT
@@ -82,7 +81,7 @@ def _receipt_lock(root):
     # Atomic replace alone cannot prevent a stale read/modify/write overwrite.
     descriptor = os.open(Path(root) / ".receipt.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        lock_file(descriptor)
         yield
     finally:
         os.close(descriptor)

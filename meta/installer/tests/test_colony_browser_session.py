@@ -162,14 +162,16 @@ async def test_failed_binding_does_not_open_browser(tmp_path, monkeypatch):
     assert not browser.reopen_colony_browser(tmp_path)
 
 
-async def test_desktop_process_gets_only_a_file_uri_and_display_environment(tmp_path, monkeypatch):
+@pytest.mark.parametrize("platform, opener", [("linux", "/usr/bin/xdg-open"), ("darwin", "/usr/bin/open")])
+async def test_desktop_process_gets_only_a_file_uri_and_display_environment(tmp_path, monkeypatch, platform, opener):
+    monkeypatch.setattr(browser.sys, "platform", platform)
     path = tmp_path / "launch.html"
 
     async def wait():
         return 0
 
     async def spawn(command, uri, **kwargs):
-        assert command in ("/usr/bin/open", "/usr/bin/xdg-open")
+        assert command == opener
         assert uri == path.as_uri()
         env = kwargs["env"]
         assert env["DISPLAY"] == ":2"
@@ -340,3 +342,57 @@ async def test_gio_opens_only_when_the_linux_desktop_lacks_xdg_open(tmp_path, mo
     assert await browser._open_file(path) is expected
     assert calls[0] == ("/usr/bin/xdg-open", path.as_uri())
     assert calls[1:] == ([("/usr/bin/gio", "open", path.as_uri())] if expected else [])
+
+
+@pytest.mark.parametrize("outcome", ["ok", "refused", "missing", "timeout"])
+async def test_windows_opens_local_page_once_with_isolated_environment(monkeypatch, outcome):
+    import subprocess
+    from pathlib import PureWindowsPath
+
+    path = PureWindowsPath("C:/Users/Zoë/AppData/Local/Forge & Co/page #1.html")
+    monkeypatch.setattr(browser.sys, "platform", "win32")
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+    monkeypatch.setenv("SystemRoot", "C:\\Windows")
+    for key in ("OPENAI_API_KEY", "BROWSER", "PRIVATE_PROVIDER", "PYTHONPATH", "RKAT_GH_TOKEN"):
+        monkeypatch.setenv(key, "never-forward")
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        assert argv[:4] == [browser.sys.executable, "-I", "-S", "-c"]
+        assert argv[5:] == [path.as_uri()]
+        assert "os.startfile(sys.argv[1]" in argv[4]
+        assert kwargs["creationflags"] == subprocess.CREATE_NO_WINDOW
+        assert not kwargs.get("shell")
+        assert kwargs["timeout"] < 5
+        assert all(kwargs[k] == subprocess.DEVNULL for k in ("stdin", "stdout", "stderr"))
+        assert kwargs["env"]["SystemRoot"] == "C:\\Windows"
+        assert "never-forward" not in kwargs["env"].values()
+        if outcome == "missing":
+            raise FileNotFoundError
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return SimpleNamespace(returncode=int(outcome != "ok"))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert await browser._open_file(path) is (outcome == "ok")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("name", ["relative.html", "//host/share/page.html", "C:/apps/launch.exe"])
+def test_windows_opener_requires_a_local_html_file(monkeypatch, name):
+    import subprocess
+    from pathlib import PureWindowsPath
+
+    monkeypatch.setenv("SystemRoot", "C:\\Windows")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected opener"))
+    assert not browser._open_windows_file(PureWindowsPath(name))
+
+
+def test_windows_opener_does_not_inherit_environment_if_system_root_is_missing(monkeypatch):
+    import subprocess
+    from pathlib import PureWindowsPath
+
+    monkeypatch.delenv("SystemRoot", raising=False)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("unexpected opener"))
+    assert not browser._open_windows_file(PureWindowsPath("C:/Forge/page.html"))

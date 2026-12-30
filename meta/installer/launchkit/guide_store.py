@@ -1,16 +1,24 @@
 """Durable setup interviews; native MobKit still owns agent execution state."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
+from threading import Lock
 from uuid import UUID, uuid4
 
 from .projects import DraftConflict
 
+if os.name == "nt":
+    from . import windows_private_storage as _windows
+else:
+    _windows = None
+
 MAX_STATE_BYTES = 1_000_000
+_DATABASE_INIT = Lock()
 
 
 class GuideStore:
@@ -26,24 +34,100 @@ class GuideStore:
             raise ValueError("Invalid guided setup ID.") from None
         return value
 
+    def _store_present(self):
+        # Listing an unused home must not create a database. Distinguish a
+        # missing file from a broken link or unreadable original.
+        try:
+            info = self.root.lstat()
+            if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+                raise DraftConflict("Reopen the original Forge setup directory.")
+            info = (self.root / "guided-setups.sqlite3").lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise DraftConflict("The original Forge setup directory is unavailable.") from None
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_reparse_tag", 0):
+            raise DraftConflict("The original Forge setup database is unavailable.")
+        return True
+
+    @staticmethod
+    def _require_private_storage():
+        if not all(hasattr(os, name) for name in ("fchmod", "getuid", "O_NOFOLLOW")):
+            raise DraftConflict("This host cannot verify private storage for saved setups. Reopen on the original host.")
+
+    @contextmanager
+    def _database_path(self, *, create):
+        path = (self.root / "guided-setups.sqlite3").absolute()
+        if _windows is None:
+            # Closing an unrelated descriptor drops this process's POSIX
+            # SQLite locks. Only open a brand new file and close it before
+            # another thread can hand that file to SQLite.
+            with _DATABASE_INIT:
+                present = self._store_present()
+                if not present and not create:
+                    raise FileNotFoundError(path)
+                self._require_private_storage()
+                if create:
+                    self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    os.chmod(self.root, 0o700)
+                    if not present:
+                        try:
+                            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                        except FileExistsError:
+                            pass  # An independent process created it. Validate below.
+                        else:
+                            try:
+                                os.fchmod(fd, 0o600)
+                            finally:
+                                os.close(fd)
+                info = path.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_uid != os.getuid() or info.st_mode & 0o077):
+                    raise DraftConflict("The original Forge setup database is unavailable.")
+            yield path
+            return
+
+        with ExitStack() as held:
+            held.enter_context(_windows.hold_private_directory(path.parent, create=create))
+            # SQLite creates and removes journals under the private directory.
+            # Validate survivors without keeping deletion-blocking handles.
+            sidecar = False
+            for suffix in ("-journal", "-wal", "-shm"):
+                try:
+                    _windows.validate_sqlite_sidecar(path.with_name(path.name + suffix))
+                    sidecar = True
+                except FileNotFoundError:
+                    continue
+            try:
+                held.enter_context(_windows.hold_private_database(path, create=create and not sidecar))
+            except FileNotFoundError:
+                if sidecar:
+                    raise ValueError("The original Guide database is missing beside its journal.") from None
+                raise
+            yield path
+
+    @contextmanager
+    def _existing_database(self):
+        """Read an existing store without creating its directory, database or schema."""
+        # SQLite may need to roll back an interrupted write before a read.
+        # mode=rw permits recovery but cannot create a missing database.
+        with self._database_path(create=False) as path, closing(
+            sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)
+        ) as db:
+            db.row_factory = sqlite3.Row
+            yield db
+
     @contextmanager
     def _database(self):
-        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(self.root, 0o700)
-        path = self.root / "guided-setups.sqlite3"
-        # Set the mode before SQLite writes any private interview content.
-        descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.fchmod(descriptor, 0o600)
-        os.close(descriptor)
-        db = sqlite3.connect(path, timeout=10)
-        db.row_factory = sqlite3.Row
-        try:
+        # Only the private opener above may create the file.
+        with self._database_path(create=True) as path, closing(
+            sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=10)
+        ) as db:
+            db.row_factory = sqlite3.Row
             db.execute("CREATE TABLE IF NOT EXISTS guided_setups (id TEXT PRIMARY KEY, version INTEGER NOT NULL, body TEXT NOT NULL)")
             db.commit()
             with db:
                 yield db
-        finally:
-            db.close()
 
     @staticmethod
     def _encode(state: dict):
@@ -82,9 +166,11 @@ class GuideStore:
             request_id = self.identity(request_id)
         except ValueError:
             raise ValueError("Invalid setup creation request ID.") from None
-        if not (self.root / "guided-setups.sqlite3").exists():
-            return None
-        with self._database() as db:
+        with ExitStack() as held:
+            try:
+                db = held.enter_context(self._existing_database())
+            except FileNotFoundError:
+                return None
             # A readback must not claim a request or create a correlation table
             # for an older store that has never received a correlated start.
             table = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='guide_creation_requests'").fetchone()
@@ -129,31 +215,28 @@ class GuideStore:
         The caller must not await or start external work inside this context.
         """
         identity = self.identity(identity)
-        db = None
-        try:
-            path = (self.root / "guided-setups.sqlite3").absolute()
-            db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0,
-                                 isolation_level=None)
-            db.execute("BEGIN IMMEDIATE")
-            state = self._admission_state(db, identity)
-        except (sqlite3.Error, ValueError, TypeError, AttributeError):
-            if db is not None:
-                db.close()
-            raise DraftConflict("The saved setup is unavailable or being updated. Reload before building the application.") from None
-        except BaseException:
-            if db is not None:
-                db.close()
-            raise
-        try:
-            yield state
-        finally:
+        with ExitStack() as held:
             try:
-                db.rollback()
+                path = held.enter_context(self._database_path(create=False))
+                db = held.enter_context(closing(sqlite3.connect(
+                    path.as_uri() + "?mode=rw", uri=True, timeout=0, isolation_level=None)))
+                db.execute("BEGIN IMMEDIATE")
+                state = self._admission_state(db, identity)
+            except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
+                raise DraftConflict("The saved setup is unavailable or being updated. Reload before building the application.") from None
+            try:
+                yield state
             finally:
-                db.close()
+                db.rollback()
 
     def list(self, *, include_all=False):
-        with self._database() as db:
+        with ExitStack() as held:
+            try:
+                db = held.enter_context(self._existing_database())
+            except FileNotFoundError:
+                return []
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guided_setups'").fetchone() is None:
+                return []
             rows = db.execute("SELECT body FROM guided_setups ORDER BY rowid DESC"
                               + ("" if include_all else " LIMIT 100")).fetchall()
         result = []

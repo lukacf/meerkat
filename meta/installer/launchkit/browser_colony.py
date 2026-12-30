@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import closing
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network
 import json
@@ -401,18 +400,18 @@ async def _parse(request, origin):
 def _launches(store, identity):
     # A launch ID is only for finding an earlier deployment after an edit or
     # restart. Never reconstruct status, settings or approvals from this index.
-    path = (store.root / "guided-setups.sqlite3").absolute()
-    if not path.exists():
+    try:
+        with store._existing_database() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guide_colony_launches'").fetchone():
+                return {}
+            rows = db.execute("SELECT version, digest, launch FROM guide_colony_launches "
+                              "WHERE guide_id=? ORDER BY rowid DESC", (identity,))
+            launches = {}
+            for version, digest, launch in rows:
+                launches.setdefault((version, digest), []).append(launch)
+            return launches
+    except FileNotFoundError:
         return {}
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guide_colony_launches'").fetchone():
-            return {}
-        rows = db.execute("SELECT version, digest, launch FROM guide_colony_launches "
-                          "WHERE guide_id=? ORDER BY rowid DESC", (identity,))
-        launches = {}
-        for version, digest, launch in rows:
-            launches.setdefault((version, digest), []).append(launch)
-        return launches
 
 
 def _record(store, team, launch):
@@ -441,8 +440,7 @@ def _record_stop(store, launch, instance):
 
 
 def _confirmed_stop(store, launch):
-    path = (store.root / "guided-setups.sqlite3").absolute()
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    with store._existing_database() as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='guide_colony_stops'").fetchone():
             return False
         row = db.execute("SELECT instance FROM guide_colony_stops WHERE launch=?", (launch,)).fetchone()

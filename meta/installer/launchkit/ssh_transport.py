@@ -9,7 +9,6 @@ import json
 import math
 import os
 from pathlib import Path
-import pwd
 import re
 import shlex
 import signal
@@ -429,6 +428,9 @@ def _operation_deadline(timeout, caller_deadline):
 
 
 def _default_known_hosts():
+    if not hasattr(os, "getuid"):
+        raise SshTransportError("configuration_unavailable")
+    import pwd
     # OpenSSH obtains the local account home from passwd, not an arbitrary HOME
     # override. These are the default files for our config-free SSH invocation.
     home = Path(pwd.getpwuid(os.getuid()).pw_dir)

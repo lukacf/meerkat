@@ -5,11 +5,17 @@ does not grant access, transfer native custody or provide a protected runtime.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import stat
 import sys
+
+if os.name == "nt":
+    from . import windows_private_storage as _windows
+else:
+    _windows = None
 
 
 @dataclass(frozen=True)
@@ -57,13 +63,25 @@ def configure_saved_state_root(root):
     _selected = candidate
 
 
-def saved_state_root(default):
-    """Resolve ordinary startup as before, or recheck the selected original."""
-    if _selected is None:
+def saved_state_root(default, *, prepare=False):
+    """Prepare a private Windows home only for app startup, never for lookups."""
+    selection = _selected
+    private = prepare and _windows is not None
+    if selection is None:
         home = os.environ.get("META_FORGE_HOME") or os.environ.get("MOBKIT_LAUNCH_HOME", str(default))
-        return Path(home).expanduser().resolve()
-    info = _directory(_selected.root)
-    if (info.st_dev, info.st_ino) != (_selected.device, _selected.inode):
-        raise ValueError("The original Forge state directory changed before application startup.")
-    _environment_matches(_selected.root)
-    return _selected.root
+        root = Path(home).expanduser()
+        if not private:
+            return root.resolve()
+        # Check the requested path itself before resolving any Windows junction.
+        root = root.absolute()
+    else:
+        root = selection.root
+    # The launcher may only select an existing home. Check its original
+    # identity while Windows prevents renames of the directory and parents.
+    with (_windows.hold_private_directory(root, create=selection is None) if private else nullcontext()):
+        if selection is not None:
+            info = _directory(root)
+            if (info.st_dev, info.st_ino) != (selection.device, selection.inode):
+                raise ValueError("The original Forge state directory changed before application startup.")
+            _environment_matches(root)
+        return root

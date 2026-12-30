@@ -631,27 +631,42 @@ export function latticeInvariants(
     }
   }
   const chainViolations = new Map<string, LatticeViolationRef>();
+  // Every record on a replacement path reaches the same end. Reuse that
+  // verdict for shared tails, but emit evidence in the original row order.
+  // With duplicate IDs a row can point somewhere different from the entry
+  // in byId, so keep checking those listings from each row independently.
+  const outcomes = byId.size === records.length ? new Map<string, boolean>() : null;
   for (const record of records) {
-    // Follow supersede pointers; revisiting a node inside the current path
-    // is a cycle. Pointers that leave the fetched set only count as dangling
-    // when the walk covered the whole store.
-    const path = new Set<string>([record.id]);
-    let cursor = record.supersedes;
-    while (cursor) {
-      if (path.has(cursor)) {
-        chainViolations.set(record.id, { id: record.id, realm: realmOfRecord(record) });
-        break;
-      }
-      const parent = byId.get(cursor);
-      if (!parent) {
-        if (options.complete) {
-          chainViolations.set(record.id, { id: record.id, realm: realmOfRecord(record) });
+    let broken = outcomes?.get(record.id);
+    if (broken === undefined) {
+      broken = false;
+      let cursor = record.supersedes;
+      if (!cursor) continue;
+      const path = new Set([record.id]);
+      while (cursor) {
+        if (path.has(cursor)) {
+          broken = true;
+          break;
         }
-        break;
+        const known = outcomes?.get(cursor);
+        if (known !== undefined) {
+          broken = known;
+          break;
+        }
+        const parent = byId.get(cursor);
+        if (!parent) {
+          // A missing parent could still be on an unread page.
+          broken = options.complete;
+          break;
+        }
+        path.add(cursor);
+        cursor = parent.supersedes;
       }
-      path.add(cursor);
-      cursor = parent.supersedes;
+      if (outcomes) {
+        for (const id of path) outcomes.set(id, broken);
+      }
     }
+    if (broken) chainViolations.set(record.id, { id: record.id, realm: realmOfRecord(record) });
   }
   return {
     llmCeilingViolations,
@@ -667,13 +682,18 @@ export function latticeFingerprint(
   realms: string[],
   baseCursor: string | null,
 ): string {
-  const rows = records
-    .map(
-      (record) =>
-        `${record.id}:${record.supersedes || ""}:${record.trust}:${record.status?.status || ""}:${record.updated_at_ms || 0}`,
-    )
-    .join("|");
-  return `${realms.join(",")}#${baseCursor || ""}#${records.length}#${rows}`;
+  // Include every input to the trust verdict even if updated_at_ms is
+  // absent. Structured keys also keep separators in IDs unambiguous.
+  return JSON.stringify([realms, baseCursor, records.map(record => [
+    record.id,
+    record.scope?.realm,
+    record.supersedes,
+    record.trust,
+    record.provenance?.author?.author,
+    isStewardVerified(record),
+    record.status?.status,
+    record.updated_at_ms,
+  ])]);
 }
 
 /// Walk the store page by page. Single-realm gateways follow the keyset
@@ -722,7 +742,7 @@ export async function runLatticeWalk(
       if (realm) params.realm = realm;
       if (cursor) params.cursor = cursor;
       const page = await fetchPage(params);
-      if (page === null) return null; // access denied → tile renders no access
+      if (page === null || isCancelled()) return null;
       all.push(...(page.records || []));
       if (!page.next_cursor) break; // this realm's cursor is exhausted
       cursor = page.next_cursor;

@@ -6,6 +6,7 @@ import type { WorkDisposition } from "../lib/workgraph-disposition";
 import { readWorkGraphWorkingSet } from "../lib/workgraph-read";
 import type { WorkGraphWireEvent, WorkGraphWireItem } from "../types";
 import { WorkGraphPanel, __workGraphPanelTest, type WorkGraphPanelData } from "./WorkGraphPanel";
+import { WorkGraphQueue } from "./WorkGraphQueue";
 
 afterEach(() => { cleanup(); __workGraphPanelTest.resetPageMemory(); });
 const keys = { realm_id: "main", namespace: "team" };
@@ -31,6 +32,57 @@ function op(id: string, extra: WorkGraphWireItem["operational"] = {}): WorkGraph
 }
 
 describe("operational queue", () => {
+  it("keeps large holder lists bounded and lets the keyboard reach and clear a holder after refresh", () => {
+    const items = Array.from({ length: 1000 }, (_, i) => item("row-" + i, {
+      status: "in_progress", claim: { ...claim("agent-" + i),
+        owner: { ...party("agent-" + i), display_name: "Worker " + i } },
+    }));
+    const queue = (rows: WorkGraphWireItem[]) => <WorkGraphQueue data={data(rows)} scope="current"
+      onScope={vi.fn()} onRefresh={vi.fn()} />;
+    const page = render(queue(items));
+    expect(page.queryByLabelText("Holder")?.querySelectorAll("option").length ?? 0).toBeLessThan(20);
+    fireEvent.click(page.getByRole("button", { name: "Next queue items" }));
+    const trigger = page.getByRole("button", { name: "Filter by holder" });
+    fireEvent.click(trigger);
+    const search = () => page.getByRole("combobox", { name: "Search holders" });
+    const options = page.getByRole("listbox").querySelectorAll('[role="option"]');
+    expect(options.length).toBeLessThan(80);
+    expect(options[0].getAttribute("aria-setsize")).toBe("1001");
+    fireEvent.change(search(), { target: { value: "worker 999" } });
+    fireEvent.keyDown(search(), { key: "Enter" });
+    expect(document.activeElement).toBe(trigger);
+    expect(page.getAllByTestId(/^workgraph-queue-item:/).map(el => el.dataset.testid))
+      .toEqual(["workgraph-queue-item:row-999"]);
+    page.rerender(queue(items.slice(0, -1)));
+    expect(trigger.textContent).toContain("Unavailable");
+    expect(page.queryAllByTestId(/^workgraph-queue-item:/)).toHaveLength(0);
+    fireEvent.click(trigger);
+    fireEvent.keyDown(search(), { key: "Home" });
+    fireEvent.keyDown(search(), { key: "Enter" });
+    expect(page.getAllByTestId(/^workgraph-queue-item:/)).toHaveLength(30);
+    expect(page.getByTestId("workgraph-queue-item:row-0")).toBeTruthy();
+  });
+
+  it("builds search text once per row when needed and replaces it on a fresh snapshot", () => {
+    const items = Array.from({ length: 1000 }, (_, i) => item("row-" + i));
+    let reads = 0;
+    for (const row of items) Object.defineProperty(row, "labels", { get() { reads++; return ["audit"]; } });
+    const queue = (rows: WorkGraphWireItem[]) => <WorkGraphQueue data={data(rows)} scope="current"
+      onScope={vi.fn()} onRefresh={vi.fn()} />;
+    const page = render(queue(items));
+    const search = (value: string) => fireEvent.change(page.getByTestId("workgraph-queue-search"), { target: { value } });
+    reads = 0;
+    search("audit z");
+    expect(reads).toBe(items.length);
+    reads = 0;
+    search("audit ze");
+    search("audit zebra");
+    expect(reads).toBe(0);
+    expect(page.queryAllByTestId(/^workgraph-queue-item:/)).toHaveLength(0);
+    page.rerender(queue([item("row-999", { labels: ["audit", "zebra"] })]));
+    expect(page.getByTestId("workgraph-queue-item:row-999")).toBeTruthy();
+  });
+
   it("separates a manual block from prerequisite waits and only reclaims a server-ready expired lease", () => {
     const rows = [
       item("paused", { status: "blocked", operational: op("paused", { state: "waiting",
@@ -319,6 +371,30 @@ describe("group review", () => {
     actor: { kind: "principal", id: principal }, items: request.items.map(pin => ({ ...pin, revision: pin.expected_revision + 1 })) });
   const snapshot = data([item("one"), item("two"), item("keep"), item("outside", { namespace: "private" }),
     item("missing", { revision: undefined })], { operational: true, supportsDisposition: true });
+  it("pages and searches all group receipts independently of the history rows", () => {
+    const rows = Array.from({ length: 500 }, (_, i) => {
+      const id = "archived-" + i;
+      const record = { ...keys, key: "request-" + i, actor: { kind: "principal", id: principal },
+        action: "cancel", at: at(10), items: [{ id, expected_revision: 2, revision: 3 }], reason: "Review " + i };
+      return item(id, { status: "cancelled", operational: op(id, { state: "terminal", dispositions: [record] }) });
+    });
+    const queue = (observer: string) => <WorkGraphQueue data={data(rows, { supportsDisposition: true })}
+      observer={observer} scope="history" onScope={vi.fn()} onRefresh={vi.fn()} />;
+    const page = render(queue(principal));
+    const history = page.getAllByTestId("workgraph-group-history")[0];
+    expect(history.querySelectorAll("summary")).toHaveLength(8);
+    fireEvent.click(page.getByRole("button", { name: "Next group actions" }));
+    expect(history.textContent).toContain("request-8");
+    const search = page.getByRole("searchbox", { name: "Search group actions" });
+    fireEvent.change(search, { target: { value: "archived-499" } });
+    expect(history.querySelectorAll("summary")).toHaveLength(1);
+    expect(history.textContent).toContain("request-499");
+    expect(page.getAllByTestId(/^workgraph-queue-item:/)).toHaveLength(30);
+    page.rerender(queue("other"));
+    expect(page.queryByTestId("workgraph-group-history")).toBeNull();
+    expect(page.queryByDisplayValue("archived-499")).toBeNull();
+  });
+
   it("shows the operator's historical receipts on current and finished rows without inferring a group from a link", () => {
     const retained = { id: "keep", expected_revision: 2 };
     const group = { ...keys, key: "one", actor: { kind: "principal", id: principal }, action: "consolidate",

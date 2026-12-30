@@ -23972,8 +23972,8 @@ function buildConsoleDockViewState(state, options = {}) {
 function normalizeMeta(meta3) {
   return (meta3 || []).filter((entry) => Boolean(entry?.label));
 }
-function normalizeActions(actions3) {
-  return (actions3 || []).filter((action2) => Boolean(action2?.id && action2?.label));
+function normalizeActions(actions4) {
+  return (actions4 || []).filter((action2) => Boolean(action2?.id && action2?.label));
 }
 function collectNavigationNodeIds(nodes) {
   const ids = [];
@@ -28386,7 +28386,7 @@ function normalizePendingApproval(value) {
   const record15 = raw.origin && typeof raw.origin === "object" ? raw.origin : void 0;
   const identity2 = text3(record15?.identity);
   const supported = Array.isArray(raw.supported_actions) ? raw.supported_actions : null;
-  const actions3 = supported ? APPROVAL_ACTIONS.filter((action2) => supported.includes(action2)) : APPROVAL_ACTIONS;
+  const actions4 = supported ? APPROVAL_ACTIONS.filter((action2) => supported.includes(action2)) : APPROVAL_ACTIONS;
   return {
     pendingId,
     actionId: text3(raw.action_id) || "Unknown action scope",
@@ -28401,7 +28401,7 @@ function normalizePendingApproval(value) {
     approvalRouteId: text3(raw.approval_route_id),
     approvalDeliveryId: text3(raw.approval_delivery_id),
     status: raw.status === "expired" ? "expired" : raw.status === "settled" ? "settled" : "pending",
-    actions: actions3,
+    actions: actions4,
     createdAtMs: millis(raw.created_at_ms),
     deadlineAtMs: millis(raw.deadline_at_ms),
     ...identity2 ? { origin: {
@@ -31294,7 +31294,7 @@ function ListRow({
   title,
   subtitle,
   meta: meta3,
-  actions: actions3,
+  actions: actions4,
   onActivate,
   selected,
   dense,
@@ -31316,13 +31316,13 @@ function ListRow({
     selected && "is-selected",
     className
   );
-  const split = Boolean(onActivate && (actions3 || children));
+  const split = Boolean(onActivate && (actions4 || children));
   const partIds = split ? { sub: "".concat(partId, "-sub"), meta: "".concat(partId, "-meta"), extra: "".concat(partId, "-extra") } : { sub: void 0, meta: void 0, extra: void 0 };
   const titleNode = /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "cc-row__title", title: titleAttr, children: title });
   const leadNode = lead ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "cc-row__lead", children: lead }) : null;
   const subNode = subtitle ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "cc-row__sub", id: partIds.sub, children: subtitle }) : null;
   const metaNode = meta3 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "cc-row__meta", id: partIds.meta, children: meta3 }) : null;
-  const actionsNode = actions3 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "cc-row__actions", onClick: (event) => event.stopPropagation(), onKeyDown: (event) => event.stopPropagation(), children: actions3 }) : null;
+  const actionsNode = actions4 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "cc-row__actions", onClick: (event) => event.stopPropagation(), onKeyDown: (event) => event.stopPropagation(), children: actions4 }) : null;
   const extraNode = children ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("div", { className: "cc-row__extra", id: partIds.extra, children }) : null;
   const common = {
     className: classes,
@@ -32279,7 +32279,7 @@ function PanelHeader({
   title,
   subtitle,
   lead,
-  actions: actions3,
+  actions: actions4,
   scope,
   summary,
   summaryScope,
@@ -32300,7 +32300,7 @@ function PanelHeader({
   const hasSummary = facts.length > 0 || Boolean(freshness && (freshness.updating || freshness.at !== void 0));
   const v2 = Boolean(scope || summary || freshness || view || tools || menu || refreshing !== void 0);
   const heading3 = /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(Heading, { className: "cc-panel-head__title", children: title });
-  const hasRight = Boolean(actions3 || view || tools || menu);
+  const hasRight = Boolean(actions4 || view || tools || menu);
   return /* @__PURE__ */ (0, import_jsx_runtime25.jsxs)(
     "header",
     {
@@ -32334,7 +32334,7 @@ function PanelHeader({
               className: "cc-panel-head__view"
             }
           ) : null,
-          actions3,
+          actions4,
           tools ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("span", { className: "cc-panel-head__tools cc-reveal", children: tools }) : null,
           menu ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(
             OverflowMenu,
@@ -33213,7 +33213,7 @@ function EntityCard({
   figures,
   relations,
   time: time6,
-  actions: actions3,
+  actions: actions4,
   technical,
   selected,
   live,
@@ -33261,7 +33261,7 @@ function EntityCard({
     }
   ) : null;
   const figuresNode = figures?.length ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__figures", children: figures.map((figure, index3) => /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__figure", children: figure }, index3)) }) : null;
-  const actionsNode = actions3 ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__actions cc-reveal", children: actions3 }) : null;
+  const actionsNode = actions4 ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__actions cc-reveal", children: actions4 }) : null;
   const classes = cx(
     "cc-entity",
     row3 ? "cc-entity--row" : "cc-entity--card",
@@ -33920,7 +33920,7 @@ function DetailDrawer({
   closeTestId,
   onOpenInPane,
   openInPaneLabel = "Open in pane",
-  actions: actions3,
+  actions: actions4,
   technical,
   headingLevel = 3,
   titleClassName,
@@ -34005,7 +34005,7 @@ function DetailDrawer({
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime40.jsxs)("div", { className: "cc-drawer__body", children: [
           children,
-          actions3 ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("div", { className: "cc-drawer__actions", children: actions3 }) : null,
+          actions4 ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("div", { className: "cc-drawer__actions", children: actions4 }) : null,
           technical ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)(TechnicalDetails, { items: technical, className: "cc-drawer__tech" }) : null
         ] })
       ]
@@ -53579,10 +53579,10 @@ function itemRowHasDetail(row3) {
 }
 function ItemRow({
   row: row3,
-  actions: actions3
+  actions: actions4
 }) {
   const [expanded, setExpandedState] = (0, import_react42.useState)(() => expandedWorkGraphItems.has(row3.itemId));
-  const onReadItem = actions3?.onReadItem;
+  const onReadItem = actions4?.onReadItem;
   const setExpanded = (update) => {
     setExpandedState((value) => {
       const next = update(value);
@@ -53608,8 +53608,8 @@ function ItemRow({
     onReadItem({ itemId: row3.itemId, revision: row3.revision });
   }, [expanded, detailOwed, onReadItem, row3.itemId, row3.revision]);
   const terminal = row3.status === "completed" || row3.status === "cancelled" || row3.status === "failed";
-  const canClaim = Boolean(actions3?.onClaim) && row3.status === "open" && !row3.ownerLabel;
-  const canClose = Boolean(actions3?.onClose) && !terminal && row3.status !== "blocked";
+  const canClaim = Boolean(actions4?.onClaim) && row3.status === "open" && !row3.ownerLabel;
+  const canClose = Boolean(actions4?.onClose) && !terminal && row3.status !== "blocked";
   const dueDay = formatLocalDay(row3.dueAt);
   const finishDay = formatLocalDay(row3.finishBy);
   const finishPassed = !terminal && isPastTime(row3.finishBy);
@@ -53655,7 +53655,7 @@ function ItemRow({
               "data-testid": "workgraph-action:".concat(row3.itemId, ":claim"),
               onClick: (event) => {
                 event.stopPropagation();
-                actions3?.onClaim?.({ itemId: row3.itemId, revision: row3.revision });
+                actions4?.onClaim?.({ itemId: row3.itemId, revision: row3.revision });
               },
               children: "Claim"
             }
@@ -53669,7 +53669,7 @@ function ItemRow({
               "data-testid": "workgraph-action:".concat(row3.itemId, ":close"),
               onClick: (event) => {
                 event.stopPropagation();
-                actions3?.onClose?.({ itemId: row3.itemId, revision: row3.revision });
+                actions4?.onClose?.({ itemId: row3.itemId, revision: row3.revision });
               },
               children: "Done"
             }
@@ -53725,50 +53725,50 @@ function attentionIsActive(row3) {
 function AttentionRow({
   row: row3,
   goalRevision,
-  actions: actions3
+  actions: actions4
 }) {
   const bindingInput = { bindingId: row3.bindingId, revision: row3.revision };
   const goalInput = { bindingId: row3.bindingId, revision: goalRevision };
   const live = attentionIsActive(row3) || attentionIsPaused(row3);
   const buttons = [];
-  if (actions3?.onAttentionPause && attentionIsActive(row3)) {
+  if (actions4?.onAttentionPause && attentionIsActive(row3)) {
     buttons.push({
       key: "pause",
       label: "Pause",
       title: "Pause this attention binding",
-      onClick: () => actions3.onAttentionPause?.(bindingInput)
+      onClick: () => actions4.onAttentionPause?.(bindingInput)
     });
   }
-  if (actions3?.onAttentionResume && attentionIsPaused(row3)) {
+  if (actions4?.onAttentionResume && attentionIsPaused(row3)) {
     buttons.push({
       key: "resume",
       label: "Resume",
       title: "Resume this attention binding",
-      onClick: () => actions3.onAttentionResume?.(bindingInput)
+      onClick: () => actions4.onAttentionResume?.(bindingInput)
     });
   }
-  if (actions3?.onGoalConfirm && live) {
+  if (actions4?.onGoalConfirm && live) {
     buttons.push({
       key: "confirm",
       label: "Confirm",
       title: "Confirm goal completion",
-      onClick: () => actions3.onGoalConfirm?.(goalInput)
+      onClick: () => actions4.onGoalConfirm?.(goalInput)
     });
   }
-  if (actions3?.onGoalRequestClose && live) {
+  if (actions4?.onGoalRequestClose && live) {
     buttons.push({
       key: "request-close",
       label: "Request close",
       title: "Request goal closure",
-      onClick: () => actions3.onGoalRequestClose?.(goalInput)
+      onClick: () => actions4.onGoalRequestClose?.(goalInput)
     });
   }
-  if (actions3?.onAttentionReassign && live && row3.mode === "coordinate") {
+  if (actions4?.onAttentionReassign && live && row3.mode === "coordinate") {
     buttons.push({
       key: "reassign",
       label: "Reassign",
       title: "Reassign this attention binding",
-      onClick: () => actions3.onAttentionReassign?.(bindingInput)
+      onClick: () => actions4.onAttentionReassign?.(bindingInput)
     });
   }
   return /* @__PURE__ */ (0, import_jsx_runtime69.jsxs)(
@@ -53829,7 +53829,7 @@ function WorkGraphEventLine({
 function WorkGraphCard({
   entry,
   Icon: Icon2,
-  actions: actions3 = null
+  actions: actions4 = null
 }) {
   const uiStateKey = entry.uiStateKey || entry.id;
   const [collapsed, setCollapsedState] = (0, import_react42.useState)(() => collapsedWorkGraphCards.has(uiStateKey));
@@ -53909,7 +53909,7 @@ function WorkGraphCard({
           ) : null
         ] }),
         !collapsed && entry.items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime69.jsxs)("ul", { className: "cc-work-graph__items", children: [
-          entry.items.map((row3) => /* @__PURE__ */ (0, import_jsx_runtime69.jsx)(ItemRow, { row: row3, actions: actions3 }, row3.itemId)),
+          entry.items.map((row3) => /* @__PURE__ */ (0, import_jsx_runtime69.jsx)(ItemRow, { row: row3, actions: actions4 }, row3.itemId)),
           typeof entry.itemOverflowCount === "number" && entry.itemOverflowCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime69.jsxs)(
             "li",
             {
@@ -53928,7 +53928,7 @@ function WorkGraphCard({
           {
             row: row3,
             goalRevision: goalRevisionFor(row3),
-            actions: actions3
+            actions: actions4
           },
           row3.bindingId
         )) }) : null,
@@ -70580,12 +70580,18 @@ function rosterState(row3) {
 }
 function normalizeAgents(experience, modules) {
   const identityStatusRows = Array.isArray(experience?.identity_status?.rows) ? experience.identity_status.rows : [];
-  const normalizedIdentityStatusRows = identityStatusRows.map((entry) => normalizeIdentityStatusRow(entry)).filter((entry) => entry !== null);
-  const identityStatusByIdentity = new Map(
-    normalizedIdentityStatusRows.map((row3) => [row3.identity, row3])
-  );
   const snapshotAgents = experience?.agent_sidebar?.live_snapshot?.agents;
   if (Array.isArray(snapshotAgents) && snapshotAgents.length > 0) {
+    const normalizedIdentityStatusRows = [];
+    const identityStatusByIdentity = /* @__PURE__ */ new Map();
+    const firstRawStatus = /* @__PURE__ */ new Map();
+    for (const entry of identityStatusRows) {
+      const row3 = normalizeIdentityStatusRow(entry);
+      if (!firstRawStatus.has(row3?.identity)) firstRawStatus.set(row3?.identity, entry);
+      if (!row3) continue;
+      normalizedIdentityStatusRows.push(row3);
+      identityStatusByIdentity.set(row3.identity, row3);
+    }
     const agents = snapshotAgents.map((entry) => {
       const entryIdentity = typeof entry.identity === "string" ? entry.identity.trim() : "";
       const entryMemberId = typeof entry.member_id === "string" ? entry.member_id.trim() : "";
@@ -70596,10 +70602,7 @@ function normalizeAgents(experience, modules) {
       const statusRow = identityStatusByIdentity.get(durableAgentIdentity) || identityStatusByIdentity.get(entryIdentity) || identityStatusByIdentity.get(entryMemberId) || normalizeIdentityStatusRow(entry);
       const watchFields = normalizeSidebarWatchFields(entry);
       const responsePhase = normalizeResponsePhase(entry.response_phase);
-      const modelCapabilities = entry.model_capabilities !== void 0 ? normalizeModelCapabilities(entry) : normalizeModelCapabilities(identityStatusRows.find((row3) => {
-        const normalized = normalizeIdentityStatusRow(row3);
-        return normalized?.identity === statusRow?.identity;
-      }));
+      const modelCapabilities = entry.model_capabilities !== void 0 ? normalizeModelCapabilities(entry) : normalizeModelCapabilities(firstRawStatus.get(statusRow?.identity));
       return {
         ...statusRow?.identity ? { identity: statusRow.identity } : durableAgentIdentity ? { identity: durableAgentIdentity } : entry.identity ? { identity: String(entry.identity) } : {},
         agent_id: String(entry.agent_id || statusRow?.identity || durableAgentIdentity || entry.identity || entry.member_id || ""),
@@ -74052,7 +74055,7 @@ function normalizeConsoleTopologyQuery(value, options = {}) {
       toNode,
       query
     );
-    const actions3 = Object.fromEntries(MUTATION_KINDS.map((action2) => {
+    const actions4 = Object.fromEntries(MUTATION_KINDS.map((action2) => {
       const allowed = globalAllowed && crossAuthorityAllowed && endpointAllows(fromNode, action2) && endpointAllows(toNode, action2);
       return [action2, mutationCapability(
         allowed,
@@ -74064,7 +74067,7 @@ function normalizeConsoleTopologyQuery(value, options = {}) {
       edge: { from, to },
       state: connectionState(edge),
       preferredAction: preferredAction2(edge),
-      actions: actions3,
+      actions: actions4,
       message: edge?.suppressed ? "Disconnected by operator. Reconnect restores the declared relationship." : edge?.desired && !edge.actual ? "The desired connection is not currently active." : null
     }];
   });
@@ -81808,7 +81811,7 @@ function TodayDrawer({
 }) {
   const actor2 = row3?.actor ?? span2?.agent ?? null;
   const health = agent ? agentHealth(agent, { openRun: live }) : null;
-  const actions3 = actor2 ? /* @__PURE__ */ (0, import_jsx_runtime106.jsxs)(import_jsx_runtime106.Fragment, { children: [
+  const actions4 = actor2 ? /* @__PURE__ */ (0, import_jsx_runtime106.jsxs)(import_jsx_runtime106.Fragment, { children: [
     onOpenChat ? /* @__PURE__ */ (0, import_jsx_runtime106.jsxs)(Button, { variant: "primary", size: "sm", onClick: () => onOpenChat(actor2), children: [
       /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(KitGlyph, { name: "chat" }),
       "Open chat"
@@ -81834,7 +81837,7 @@ function TodayDrawer({
           health && health.kind !== "healthy" && health.kind !== "working" ? health.word : null
         ]),
         onClose,
-        actions: actions3,
+        actions: actions4,
         technical: [
           { label: "Interaction", value: turn?.interactionId ?? span2?.interactionId },
           { label: "Run", value: turn?.outcome?.runId ?? turn?.entries.find((entry) => entry.runId)?.runId ?? span2?.runId },
@@ -81875,7 +81878,7 @@ function TodayDrawer({
         status: health ? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(StatusPill, { tone: health.tone === "live" ? "live" : health.tone, children: health.word }) : void 0,
         subtitle: joinWords2(["".concat(formatClockTime(fold.startMs), "-").concat(formatClockTime(fold.atMs)), foldFacts(fold, nameOf).join(" \xB7 ")]),
         onClose,
-        actions: actions3,
+        actions: actions4,
         testId: "timeline-drawer",
         children: /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(DrawerSection, { label: "Events", count: entries.length, children: /* @__PURE__ */ (0, import_jsx_runtime106.jsx)("ol", { className: "today__drawer-list", children: entries.slice().reverse().map((entry) => /* @__PURE__ */ (0, import_jsx_runtime106.jsxs)("li", { className: "today__drawer-item", children: [
           /* @__PURE__ */ (0, import_jsx_runtime106.jsx)("time", { className: "today__time", dateTime: new Date(entry.atMs).toISOString(), children: formatClockTime(entry.atMs) }),
@@ -81903,7 +81906,7 @@ function TodayDrawer({
         onClose,
         actions: /* @__PURE__ */ (0, import_jsx_runtime106.jsxs)(import_jsx_runtime106.Fragment, { children: [
           pendingId && onOpenApproval ? /* @__PURE__ */ (0, import_jsx_runtime106.jsx)(Button, { variant: "primary", size: "sm", onClick: () => onOpenApproval(pendingId), children: "Review" }) : null,
-          actions3
+          actions4
         ] }),
         technical: [
           { label: "Event", value: entry.frame.event, plain: true },
@@ -82679,7 +82682,7 @@ function GatingRecordRow({
   kind,
   expanded,
   onToggle,
-  actions: actions3,
+  actions: actions4,
   titles
 }) {
   const directory = useAgentDirectory();
@@ -82707,7 +82710,7 @@ function GatingRecordRow({
           waited !== null ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)("span", { className: "gitem__waited", children: "Waiting ".concat(formatDuration(waited)) }) : null,
           recordedAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime109.jsx)(RelativeTime, { value: recordedAt }) : null
         ] }),
-        actions: actions3,
+        actions: actions4,
         onActivate: onToggle,
         ariaExpanded: expanded
       }
@@ -83760,13 +83763,13 @@ function assignVerdict(matching2) {
   return { action: action2, state: "some", rule, units, ...denies.length ? { except: denies } : {} };
 }
 function cellVerdict(rules, principal2, family) {
-  const actions3 = family.actions.map((action2) => actionVerdict(rules, principal2, action2));
-  const states3 = new Set(actions3.map((verdict) => verdict.state));
+  const actions4 = family.actions.map((action2) => actionVerdict(rules, principal2, action2));
+  const states3 = new Set(actions4.map((verdict) => verdict.state));
   let state;
-  if (actions3.length && actions3.every((verdict) => verdict.state === "all")) state = "all";
-  else if (actions3.every((verdict) => verdict.state === "none" || verdict.state === "denied")) state = states3.has("denied") ? "denied" : "none";
+  if (actions4.length && actions4.every((verdict) => verdict.state === "all")) state = "all";
+  else if (actions4.every((verdict) => verdict.state === "none" || verdict.state === "denied")) state = states3.has("denied") ? "denied" : "none";
   else state = "some";
-  return { state, actions: actions3 };
+  return { state, actions: actions4 };
 }
 function matrixRows(config2) {
   const groups = Object.entries(config2.groups ?? {});
@@ -84055,19 +84058,19 @@ function draftFromRule(rule) {
 }
 function draftActions(draft) {
   const entries = [...new Set(parseListInput(draft.units))].map(toolsAssignEntry);
-  const actions3 = [];
+  const actions4 = [];
   let placed = entries.length === 0;
   for (const action2 of draft.actions) {
     if (toolsAssignEntryTool(action2) !== null) continue;
     if (action2 === TOOLS_ASSIGN_ACTION && entries.length) {
-      if (!placed) actions3.push(...entries);
+      if (!placed) actions4.push(...entries);
       placed = true;
       continue;
     }
-    actions3.push(action2);
+    actions4.push(action2);
   }
-  if (!placed) actions3.push(...entries);
-  return actions3;
+  if (!placed) actions4.push(...entries);
+  return actions4;
 }
 function ruleFromDraft(draft) {
   const rule = {
@@ -84140,7 +84143,7 @@ function RuleCoverageLine({ rule, rules, catalog }) {
   const related = coverage.deniedBy.length ? coverage.deniedBy : coverage.overrides;
   const range = pageRange(related.length, 6, page3 ?? 0);
   const names = (overlap) => '"'.concat(ruleTitle(overlap.rule), '"');
-  const actions3 = (list5) => {
+  const actions4 = (list5) => {
     const words4 = list5.slice(0, 3).map(accessActionLabel);
     return list5.length > 3 ? "".concat(words4.join(", "), " and ").concat(list5.length - 3, " more") : words4.join(", ");
   };
@@ -84162,7 +84165,7 @@ function RuleCoverageLine({ rule, rules, catalog }) {
           overlap.actions.length > 3 ? /* @__PURE__ */ (0, import_jsx_runtime113.jsxs)("details", { children: [
             /* @__PURE__ */ (0, import_jsx_runtime113.jsx)("summary", { children: plural(overlap.actions.length, "permission") }),
             overlap.actions.map(accessActionLabel).join(", ")
-          ] }) : " \xB7 " + actions3(overlap.actions)
+          ] }) : " \xB7 " + actions4(overlap.actions)
         ] }, overlap.rule.id)) })
       ] }) : null
     ] });
@@ -84172,11 +84175,11 @@ function RuleCoverageLine({ rule, rules, catalog }) {
     text24 = "Shadowed by deny rule ".concat(coverage.deniedBy.map(names).join(" and "), ": it grants nothing.");
   } else if (coverage.deniedBy.length) {
     tone = "warn";
-    text24 = coverage.deniedBy.map((overlap) => "".concat(actions3(overlap.actions), " denied by ").concat(names(overlap))).join("; ");
+    text24 = coverage.deniedBy.map((overlap) => "".concat(actions4(overlap.actions), " denied by ").concat(names(overlap))).join("; ");
     text24 = "Partly overridden: ".concat(text24, ".");
   } else if (coverage.overrides.length) {
     tone = "info";
-    text24 = "Overrides ".concat(coverage.overrides.map((overlap) => "".concat(names(overlap), " for ").concat(actions3(overlap.actions))).join("; "), ".");
+    text24 = "Overrides ".concat(coverage.overrides.map((overlap) => "".concat(names(overlap), " for ").concat(actions4(overlap.actions))).join("; "), ".");
   } else {
     return null;
   }
@@ -84189,7 +84192,7 @@ function RuleCard({
   rule,
   rules,
   catalog,
-  actions: actions3,
+  actions: actions4,
   query
 }) {
   const directory = useAgentDirectory();
@@ -84232,7 +84235,7 @@ function RuleCard({
         ]
       }
     ),
-    actions3 ? /* @__PURE__ */ (0, import_jsx_runtime113.jsx)("div", { className: "access-panel__rule-actions", children: actions3 }) : null
+    actions4 ? /* @__PURE__ */ (0, import_jsx_runtime113.jsx)("div", { className: "access-panel__rule-actions", children: actions4 }) : null
   ] });
 }
 var CELL_WORDS = {
@@ -84264,8 +84267,8 @@ function actionWords(verdict) {
       return verdict.action === TOOLS_ASSIGN_ACTION ? "No rule lists a tool to add" : "No rule allows it";
   }
 }
-function partialWords(actions3) {
-  const partial2 = actions3.filter((action2) => action2.state === "some");
+function partialWords(actions4) {
+  const partial2 = actions4.filter((action2) => action2.state === "some");
   const someAgents = partial2.some((action2) => !action2.units);
   const someTools = partial2.some((action2) => action2.units);
   return "".concat(someAgents ? ", some on some agents only" : "").concat(someTools ? ", adding only the tools the rules list" : "");
@@ -84649,7 +84652,7 @@ function AccessPanel({
   const previewSubjectInput = import_react86.default.useRef(null);
   const inspectFocusPending = import_react86.default.useRef(false);
   const actionsLabelId = import_react86.default.useId();
-  const actions3 = status2?.actions ?? [];
+  const actions4 = status2?.actions ?? [];
   const [saving, setSaving] = import_react86.default.useState(false);
   const [confirmation, setConfirmation] = import_react86.default.useState(null);
   const [saveFailure, setSaveFailure] = import_react86.default.useState(null);
@@ -84660,8 +84663,8 @@ function AccessPanel({
   const previewVersion = import_react86.default.useRef(0);
   const mayView = status2?.available === true && status2.can_administer === true;
   const current = mayView && !loading && !error48 && Boolean(config2);
-  const actionCatalogKey = JSON.stringify(actions3);
-  const families = import_react86.default.useMemo(() => familiesFor(actions3), [actionCatalogKey]);
+  const actionCatalogKey = JSON.stringify(actions4);
+  const families = import_react86.default.useMemo(() => familiesFor(actions4), [actionCatalogKey]);
   const rows2 = import_react86.default.useMemo(() => mayView && config2 ? matrixRows(config2) : [], [mayView, config2]);
   const checkedRow = checkId && rows2.find((row3) => row3.id === checkId.row);
   const checkedFamily = checkId && families.find((family) => family.id === checkId.family);
@@ -84713,7 +84716,7 @@ function AccessPanel({
     setPreviewPending(false);
   }, [previewScope]);
   import_react86.default.useEffect(() => {
-    setPreviewAction((value) => actions3.includes(value) ? value : actions3[0] ?? "");
+    setPreviewAction((value) => actions4.includes(value) ? value : actions4[0] ?? "");
   }, [actionCatalogKey]);
   import_react86.default.useEffect(() => () => {
     previewVersion.current += 1;
@@ -84764,7 +84767,7 @@ function AccessPanel({
       focusEditor.current = "access-rule-id";
       setRuleBase(captureBase());
       setEditingRuleId(null);
-      setRuleDraft({ ...emptyRuleDraft(), actions: actions3.slice(0, 1) });
+      setRuleDraft({ ...emptyRuleDraft(), actions: actions4.slice(0, 1) });
     }, children: "New rule" }) : null
   });
   if (confirmation && (!canEdit || editScope !== scope || status2?.revision !== confirmation.base.revision || status2?.owner_instance !== confirmation.base.owner_instance)) {
@@ -84852,7 +84855,7 @@ function AccessPanel({
   }
   async function runPreview() {
     const subject = previewSubject.trim();
-    if (!current || !subject || !agentListed || !actions3.includes(previewAction) || previewPending) return;
+    if (!current || !subject || !agentListed || !actions4.includes(previewAction) || previewPending) return;
     const version3 = ++previewVersion.current;
     const requestedScope = previewScope;
     setPreviewPending(true);
@@ -84968,8 +84971,8 @@ function AccessPanel({
       groupBase ? /* @__PURE__ */ (0, import_jsx_runtime113.jsx)(Button, { variant: "ghost", onClick: closeGroupEditor, disabled: !canEdit, children: "Cancel" }) : null
     ] })
   ] });
-  const extraActions = ruleDraft ? ruleDraft.actions.filter((action2) => !actions3.includes(action2)) : [];
-  const unknownActions = extraActions.filter((action2) => !actionPatternIsKnown(action2, actions3));
+  const extraActions = ruleDraft ? ruleDraft.actions.filter((action2) => !actions4.includes(action2)) : [];
+  const unknownActions = extraActions.filter((action2) => !actionPatternIsKnown(action2, actions4));
   const withoutAction = (draft, action2) => ({
     ...draft,
     actions: draft.actions.filter((candidate) => candidate !== action2),
@@ -85045,7 +85048,7 @@ function AccessPanel({
     /* @__PURE__ */ (0, import_jsx_runtime113.jsx)(SectionHeader, { as: "h4", id: actionsLabelId, label: "What", className: "access-panel__form-head" }),
     /* @__PURE__ */ (0, import_jsx_runtime113.jsxs)("div", { className: "access-panel__actions", role: "group", "aria-labelledby": actionsLabelId, children: [
       extraActions.map((action2) => {
-        const unknown2 = !actionPatternIsKnown(action2, actions3);
+        const unknown2 = !actionPatternIsKnown(action2, actions4);
         return /* @__PURE__ */ (0, import_jsx_runtime113.jsxs)(
           "button",
           {
@@ -85066,7 +85069,7 @@ function AccessPanel({
           action2
         );
       }),
-      actions3.map((action2) => {
+      actions4.map((action2) => {
         const selected = ruleDraft.actions.includes(action2);
         return /* @__PURE__ */ (0, import_jsx_runtime113.jsxs)(
           "button",
@@ -85126,7 +85129,7 @@ function AccessPanel({
       )
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime113.jsx)("p", { className: "access-panel__form-note", children: "Leave agents, roles and labels empty to cover every agent." }),
-    actions3.includes(TOOLS_ASSIGN_ACTION) && ruleNamesToolsAssign(ruleDraft) || ruleDraft.units.trim() ? /* @__PURE__ */ (0, import_jsx_runtime113.jsxs)(import_jsx_runtime113.Fragment, { children: [
+    actions4.includes(TOOLS_ASSIGN_ACTION) && ruleNamesToolsAssign(ruleDraft) || ruleDraft.units.trim() ? /* @__PURE__ */ (0, import_jsx_runtime113.jsxs)(import_jsx_runtime113.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime113.jsx)(SectionHeader, { as: "h4", label: "Tools", className: "access-panel__form-head" }),
       /* @__PURE__ */ (0, import_jsx_runtime113.jsx)("div", { className: "access-panel__form", children: /* @__PURE__ */ (0, import_jsx_runtime113.jsx)(
         TextField,
@@ -85299,7 +85302,7 @@ function AccessPanel({
               rule,
               rules,
               query: ruleList.query,
-              catalog: actions3,
+              catalog: actions4,
               actions: canEdit && !ruleDraft ? /* @__PURE__ */ (0, import_jsx_runtime113.jsxs)(import_jsx_runtime113.Fragment, { children: [
                 /* @__PURE__ */ (0, import_jsx_runtime113.jsx)(
                   Button,
@@ -85353,7 +85356,7 @@ function AccessPanel({
               testId: "access-preview-action",
               value: previewAction,
               onChange: (value) => setPreviewAction(value),
-              options: actions3.map((action2) => ({ value: action2, label: accessActionLabel(action2) }))
+              options: actions4.map((action2) => ({ value: action2, label: accessActionLabel(action2) }))
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime113.jsx)(
@@ -85371,7 +85374,7 @@ function AccessPanel({
           {
             variant: "primary",
             "data-testid": "access-preview-run",
-            disabled: !current || !previewSubject.trim() || !agentListed || !actions3.includes(previewAction) || previewPending,
+            disabled: !current || !previewSubject.trim() || !agentListed || !actions4.includes(previewAction) || previewPending,
             onClick: () => void runPreview(),
             children: "Evaluate"
           }
@@ -86072,24 +86075,37 @@ function latticeInvariants(records, options) {
     }
   }
   const chainViolations = /* @__PURE__ */ new Map();
+  const outcomes = byId.size === records.length ? /* @__PURE__ */ new Map() : null;
   for (const record15 of records) {
-    const path2 = /* @__PURE__ */ new Set([record15.id]);
-    let cursor = record15.supersedes;
-    while (cursor) {
-      if (path2.has(cursor)) {
-        chainViolations.set(record15.id, { id: record15.id, realm: realmOfRecord(record15) });
-        break;
-      }
-      const parent = byId.get(cursor);
-      if (!parent) {
-        if (options.complete) {
-          chainViolations.set(record15.id, { id: record15.id, realm: realmOfRecord(record15) });
+    let broken = outcomes?.get(record15.id);
+    if (broken === void 0) {
+      broken = false;
+      let cursor = record15.supersedes;
+      if (!cursor) continue;
+      const path2 = /* @__PURE__ */ new Set([record15.id]);
+      while (cursor) {
+        if (path2.has(cursor)) {
+          broken = true;
+          break;
         }
-        break;
+        const known = outcomes?.get(cursor);
+        if (known !== void 0) {
+          broken = known;
+          break;
+        }
+        const parent = byId.get(cursor);
+        if (!parent) {
+          broken = options.complete;
+          break;
+        }
+        path2.add(cursor);
+        cursor = parent.supersedes;
       }
-      path2.add(cursor);
-      cursor = parent.supersedes;
+      if (outcomes) {
+        for (const id of path2) outcomes.set(id, broken);
+      }
     }
+    if (broken) chainViolations.set(record15.id, { id: record15.id, realm: realmOfRecord(record15) });
   }
   return {
     llmCeilingViolations,
@@ -86097,10 +86113,16 @@ function latticeInvariants(records, options) {
   };
 }
 function latticeFingerprint(records, realms, baseCursor) {
-  const rows2 = records.map(
-    (record15) => "".concat(record15.id, ":").concat(record15.supersedes || "", ":").concat(record15.trust, ":").concat(record15.status?.status || "", ":").concat(record15.updated_at_ms || 0)
-  ).join("|");
-  return "".concat(realms.join(","), "#").concat(baseCursor || "", "#").concat(records.length, "#").concat(rows2);
+  return JSON.stringify([realms, baseCursor, records.map((record15) => [
+    record15.id,
+    record15.scope?.realm,
+    record15.supersedes,
+    record15.trust,
+    record15.provenance?.author?.author,
+    isStewardVerified(record15),
+    record15.status?.status,
+    record15.updated_at_ms
+  ])]);
 }
 async function runLatticeWalk(fetchPage, options) {
   const max = options.maxRecords ?? LATTICE_WALK_MAX_RECORDS;
@@ -86123,7 +86145,7 @@ async function runLatticeWalk(fetchPage, options) {
       if (realm) params.realm = realm;
       if (cursor) params.cursor = cursor;
       const page3 = await fetchPage(params);
-      if (page3 === null) return null;
+      if (page3 === null || isCancelled()) return null;
       all2.push(...page3.records || []);
       if (!page3.next_cursor) break;
       cursor = page3.next_cursor;
@@ -90565,37 +90587,37 @@ function MemoryPanel({
   const [latticeError, setLatticeError] = import_react99.default.useState(null);
   const [latticeRunning, setLatticeRunning] = import_react99.default.useState(false);
   const [knowledgeIdentity, setKnowledgeIdentity] = import_react99.default.useState("");
-  const latticeRanForRef = import_react99.default.useRef(null);
+  const latticeWalkRef = import_react99.default.useRef(null);
+  import_react99.default.useEffect(() => () => {
+    latticeWalkRef.current = null;
+  }, []);
   import_react99.default.useEffect(() => {
-    if (tab2 !== "holdings" || !onQueryRecords || recordsDenied || !loaded2 || unavailable2) return;
+    if (tab2 !== "holdings" || !onQueryRecords || recordsDenied || !loaded2 || unavailable2) {
+      if (!latticeWalkRef.current?.covered) latticeWalkRef.current = null;
+      setLatticeRunning(false);
+      return;
+    }
     const fingerprint2 = latticeFingerprint(records, realms, nextCursor);
-    if (latticeRanForRef.current === fingerprint2) return;
-    latticeRanForRef.current = fingerprint2;
+    if (latticeWalkRef.current?.fingerprint === fingerprint2) return;
+    const walk = { fingerprint: fingerprint2, covered: false };
+    latticeWalkRef.current = walk;
+    const isCancelled = () => latticeWalkRef.current !== walk;
     setLatticeRunning(true);
     setLatticeError(null);
-    let cancelled = false;
-    let covered = false;
-    void runLatticeWalk((params) => onQueryRecords(params), {
-      realms,
-      isCancelled: () => cancelled
-    }).then((result) => {
-      if (cancelled) return;
-      covered = result !== null;
+    void runLatticeWalk(onQueryRecords, { realms, isCancelled }).then((result) => {
+      if (isCancelled()) return;
+      walk.covered = result !== null;
       setLattice(result);
     }).catch((error49) => {
-      if (cancelled) return;
+      if (isCancelled()) return;
       setLattice(null);
       setLatticeError(errorMessage(error49));
     }).finally(() => {
-      if (!cancelled) setLatticeRunning(false);
+      if (isCancelled()) return;
+      if (!walk.covered) latticeWalkRef.current = null;
+      setLatticeRunning(false);
     });
-    return () => {
-      cancelled = true;
-      if (!covered && latticeRanForRef.current === fingerprint2) {
-        latticeRanForRef.current = null;
-      }
-    };
-  }, [tab2, records, recordsDenied, realms, nextCursor, loaded2, unavailable2]);
+  }, [tab2, onQueryRecords, records, recordsDenied, realms, nextCursor, loaded2, unavailable2]);
   const updatedAt = import_react99.default.useMemo(() => loaded2 ? Date.now() : null, [records, loaded2]);
   const overviewScopes = import_react99.default.useMemo(
     () => overview ? sortOverviewScopes(visibleOverviewScopes(overview.scopes || [], { operatorScopeDenied, mobScopeDenied })) : null,
@@ -90660,7 +90682,8 @@ function MemoryPanel({
   function refreshAfterWrite(epoch2) {
     if (!mounted.current) return false;
     setLattice(null);
-    latticeRanForRef.current = null;
+    setLatticeRunning(false);
+    latticeWalkRef.current = null;
     void pager.applyFilter(pager.appliedFilter());
     return epoch2 === detailEpoch.current;
   }
@@ -90688,7 +90711,7 @@ function MemoryPanel({
   import_react99.default.useEffect(() => {
     if (!recordsDenied) return;
     setLattice(null);
-    latticeRanForRef.current = null;
+    latticeWalkRef.current = null;
     setFilter({});
     void pager.applyFilter({});
   }, [recordsDenied, pager]);
@@ -91380,13 +91403,9 @@ var EMPTY_COUNTS = { turnsStarted: 0, turnsFinished: 0, failures: 0, toolCalls: 
 function hourCeiling(nowMs) {
   return Math.ceil(nowMs / HOUR_MS2) * HOUR_MS2;
 }
-function agentActivity(ledger2, agent, nowMs) {
+function agentLiveActivity(ledger2, agent) {
   const key = agentKey(agent);
-  const endMs = hourCeiling(nowMs);
-  const window2 = { bins: 24, binMs: HOUR_MS2, endMs };
   const live = ledger2 && key ? ledger2.liveState(key) : { openRun: null, openTool: null, callingModel: false };
-  const today = ledger2 && key ? ledger2.totals(key, { sinceMs: localDayStart(nowMs), untilMs: nowMs }) : EMPTY_COUNTS;
-  const series = (metric) => ledger2 && key ? ledger2.series(key, metric, window2) : new Array(24).fill(0);
   const candidates = [
     agent.last_activity_ms,
     agent.progress && agent.progress.last_progress_at_ms > 0 ? agent.progress.last_progress_at_ms : void 0,
@@ -91394,12 +91413,23 @@ function agentActivity(ledger2, agent, nowMs) {
   ].filter((value) => typeof value === "number" && Number.isFinite(value) && value > 0);
   return {
     key,
-    today,
-    hourly: series("events"),
-    hourlyTurns: series("turnsStarted"),
     live,
     openRun: Boolean(ledger2 && key && ledger2.hasOpenRun(key)),
-    lastActivityMs: candidates.length ? Math.max(...candidates) : null,
+    lastActivityMs: candidates.length ? Math.max(...candidates) : null
+  };
+}
+function hourlyActivity(ledger2, key, metric, endMs) {
+  return ledger2 && key ? ledger2.series(key, metric, { bins: 24, binMs: HOUR_MS2, endMs }) : new Array(24).fill(0);
+}
+function agentActivity(ledger2, agent, nowMs) {
+  const activity2 = agentLiveActivity(ledger2, agent);
+  const { key } = activity2;
+  const endMs = hourCeiling(nowMs);
+  return {
+    ...activity2,
+    today: ledger2 && key ? ledger2.totals(key, { sinceMs: localDayStart(nowMs), untilMs: nowMs }) : EMPTY_COUNTS,
+    hourly: hourlyActivity(ledger2, key, "events", endMs),
+    hourlyTurns: hourlyActivity(ledger2, key, "turnsStarted", endMs),
     endMs
   };
 }
@@ -97056,31 +97086,45 @@ function peerKey2(peer) {
 function spawnedByOf(agent, lineage) {
   return (lineage?.[agentKey(agent)] || agent.labels?.spawned_by || "").trim();
 }
-function rosterEntry(agent, section, ledger2, nowMs, spawnedBy, byReference) {
-  const parent = agentParentReference(agent, spawnedBy);
-  const knownParent = parent && byReference.get(parent);
+function rosterActivitySummary(directory, ledger2) {
+  let members = 0, working = 0, problems = 0, critical = 0, idle = 0;
+  let helpers = 0, workingLongLived = 0, degradedCount = 0, repairCount = 0, brokenCount = 0;
+  const states3 = directory.map(({ agent, key, retired, parent }) => {
+    const run = { openRun: Boolean(key && ledger2.hasOpenRun(key)) };
+    const health = agentHealthOf(agent, run);
+    const busy = agentWorking(agent, run);
+    if (!retired) {
+      members++;
+      if (parent) helpers++;
+      if (busy) {
+        working++;
+        if (!parent) workingLongLived++;
+      } else if (!health.problem) idle++;
+      if (health.problem) {
+        problems++;
+        if (health.tone === "crit") critical++;
+        if (health.kind === "degraded") degradedCount++;
+        if (health.kind === "needs_repair") repairCount++;
+        if (health.kind === "broken") brokenCount++;
+      }
+    }
+    return { health, working: busy };
+  });
+  return { states: states3, members, working, problems, critical, idle, helpers, workingLongLived, degradedCount, repairCount, brokenCount };
+}
+function rosterDetails(entry, state, ledger2, nowMs) {
+  const { agent } = entry;
   const activity2 = agentActivity(ledger2, agent, nowMs);
-  const health = agentHealthOf(agent, activity2);
-  const working = agentWorking(agent, activity2);
   return {
-    agent,
-    key: agentKey(agent),
-    name: agentDisplayTitle(agent),
-    bucket: section,
+    ...entry,
+    ...state,
+    status: rosterStatus(state.health, agent, state.working),
     activity: activity2,
-    health,
-    working,
-    retired: isAgentRetired(agent),
-    parent: knownParent ? agentKey(knownParent) : parent,
-    status: rosterStatus(health, agent, working),
     now: agentNowLine(agent, activity2, nowMs),
-    peers: [...new Set((agent.wired_to || []).map(peerKey2).filter(Boolean))],
-    spawnedBy
+    peers: [...new Set((agent.wired_to || []).map(peerKey2).filter(Boolean))]
   };
 }
 function matchesState(entry, filter) {
-  if (!filter) return true;
-  if (entry.retired) return false;
   if (filter === "working") return entry.working;
   if (filter === "attention") return entry.health.problem;
   return !entry.working && !entry.health.problem;
@@ -97130,7 +97174,7 @@ function RosterPanel({
   }, [selectedMemberId]);
   const sectionRule = agentSectionRuleFor(agentListConfig);
   const findPeer = import_react110.default.useMemo(() => peerDirectory(agents), [agents]);
-  const entries = import_react110.default.useMemo(() => {
+  const directory = import_react110.default.useMemo(() => {
     const byReference = /* @__PURE__ */ new Map();
     for (const agent of agents) {
       for (const reference of [agentKey(agent), agent.member_id, agent.identity]) {
@@ -97143,41 +97187,61 @@ function RosterPanel({
       const parent2 = agent ? byReference.get(spawnedByOf(agent, lineage)) : void 0;
       return parent2 && parent2.member_id !== memberId ? parent2 : void 0;
     };
-    return agents.map((agent) => rosterEntry(agent, sectionRule.sectionOf(spawnChain(agent, parentOf)), ledger2, nowMs, spawnedByOf(agent, lineage), byReference));
-  }, [agents, ledger2.version, nowMs, lineage, sectionRule]);
+    return agents.map((agent, index3) => {
+      const spawnedBy = spawnedByOf(agent, lineage);
+      const parent2 = agentParentReference(agent, spawnedBy);
+      const knownParent = parent2 && byReference.get(parent2);
+      return {
+        index: index3,
+        agent,
+        key: agentKey(agent),
+        name: agentDisplayTitle(agent),
+        bucket: sectionRule.sectionOf(spawnChain(agent, parentOf)),
+        retired: isAgentRetired(agent),
+        parent: knownParent ? agentKey(knownParent) : parent2,
+        spawnedBy
+      };
+    });
+  }, [agents, lineage, sectionRule]);
   const buckets = import_react110.default.useMemo(() => {
     const counts = /* @__PURE__ */ new Map();
-    for (const entry of entries) counts.set(entry.bucket, (counts.get(entry.bucket) || 0) + 1);
+    for (const entry of directory) counts.set(entry.bucket, (counts.get(entry.bucket) || 0) + 1);
     return orderSections(counts.keys(), sectionRule.order).map((bucket) => ({ bucket, count: counts.get(bucket) || 0 }));
-  }, [entries, sectionRule]);
+  }, [directory, sectionRule]);
+  const {
+    states: states3,
+    members,
+    working,
+    problems,
+    critical,
+    idle,
+    helpers,
+    workingLongLived,
+    degradedCount,
+    repairCount,
+    brokenCount
+  } = import_react110.default.useMemo(() => rosterActivitySummary(directory, ledger2), [directory, ledger2]);
+  const filterStates = stateFilter ? states3 : null;
+  const searching = Boolean(query.trim());
+  const searchIndex = import_react110.default.useMemo(() => searching ? directory.map(
+    ({ agent, name: name2, bucket }) => "".concat(name2, " ").concat(agent.label, " ").concat(agent.role || "", " ").concat(agent.kind || "", " ").concat(agent.group || "", " ").concat(agent.presentation_group || "", " ").concat(bucket, " ").concat(agent.labels?.console_group || "", " ").concat(agent.labels?.group || "", " ").concat(agent.member_id, " ").concat(agent.identity || "").toLowerCase()
+  ) : null, [directory, searching]);
   const rows2 = import_react110.default.useMemo(() => {
+    if (!searchIndex && membership === "all" && !group && !stateFilter) return directory;
     const words4 = query.toLowerCase().split(/\s+/).filter(Boolean);
-    return entries.filter((entry) => {
+    return directory.filter((entry, index3) => {
       if (membership === "retired" && !entry.retired) return false;
       if (membership === "long-lived" && (entry.retired || entry.parent)) return false;
       if (membership === "helpers" && (entry.retired || !entry.parent || parent && parent !== entry.parent)) return false;
       if (group && entry.bucket !== group) return false;
-      if (!matchesState(entry, stateFilter)) return false;
-      if (!words4.length) return true;
-      const agent = entry.agent;
-      const hay = "".concat(entry.name, " ").concat(agent.label, " ").concat(agent.role || "", " ").concat(agent.kind || "", " ").concat(agent.group || "", " ").concat(agent.presentation_group || "", " ").concat(entry.bucket, " ").concat(agent.labels?.console_group || "", " ").concat(agent.labels?.group || "", " ").concat(agent.member_id, " ").concat(agent.identity || "").toLowerCase();
-      return words4.every((word2) => hay.includes(word2));
+      if (stateFilter && filterStates && (entry.retired || !matchesState(filterStates[index3], stateFilter))) return false;
+      return !searchIndex || words4.every((word2) => searchIndex[index3].includes(word2));
     });
-  }, [entries, query, group, stateFilter, membership, parent]);
-  const members = entries.filter((entry) => !entry.retired);
-  const working = members.filter((entry) => entry.working);
-  const problems = members.filter((entry) => entry.health.problem);
-  const critical = problems.filter((entry) => entry.health.tone === "crit").length;
-  const warning = problems.length - critical;
-  const degradedCount = problems.filter((entry) => entry.health.kind === "degraded").length;
-  const repairCount = problems.filter((entry) => entry.health.kind === "needs_repair").length;
-  const brokenCount = problems.filter((entry) => entry.health.kind === "broken").length;
+  }, [directory, query, searchIndex, group, stateFilter, filterStates, membership, parent]);
+  const warning = problems - critical;
   const stalledCount = critical - brokenCount;
-  const idle = members.filter((entry) => !entry.working && !entry.health.problem).length;
-  const retiredCount = entries.length - members.length;
-  const helpers = members.filter((entry) => entry.parent).length;
-  const longLived = members.length - helpers;
-  const workingLongLived = working.filter((entry) => !entry.parent).length;
+  const retiredCount = directory.length - members;
+  const longLived = members - helpers;
   const teamEnd = hourCeiling(nowMs);
   const teamTurnsToday = import_react110.default.useMemo(
     () => ledger2.totals(null, { sinceMs: localDayStart(nowMs), untilMs: nowMs }).turnsStarted,
@@ -97189,7 +97253,8 @@ function RosterPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ledger2.version, teamEnd]
   );
-  const active = entries.find((entry) => entry.agent.member_id === sel) ?? null;
+  const active = import_react110.default.useMemo(() => directory.find((entry) => entry.agent.member_id === sel), [directory, sel]);
+  const detailsFor = (member) => rosterDetails(member, states3[member.index], ledger2, nowMs);
   const select = (agent) => {
     setSel(agent.member_id);
     setDetailOpen(true);
@@ -97219,7 +97284,7 @@ function RosterPanel({
     setMembership(next);
   };
   const showTypes = helpers > 0 || retiredCount > 0 || membership !== "all";
-  const byType = { all: entries.length, "long-lived": longLived, helpers, retired: retiredCount };
+  const byType = { all: directory.length, "long-lived": longLived, helpers, retired: retiredCount };
   const types = Object.keys(byType).filter((id) => byType[id] || membership === id).map((id) => ({
     id,
     label: AGENT_TYPE_NAMES[id],
@@ -97232,7 +97297,7 @@ function RosterPanel({
   }, [findPeer]);
   const parentChoices = import_react110.default.useCallback(() => {
     const counts = /* @__PURE__ */ new Map();
-    for (const entry of entries) {
+    for (const entry of directory) {
       if (!entry.retired && entry.parent) counts.set(entry.parent, (counts.get(entry.parent) || 0) + 1);
     }
     return Array.from(counts, ([key, count6]) => {
@@ -97240,9 +97305,9 @@ function RosterPanel({
       const detail = label2 === key ? void 0 : key;
       return { key, label: label2, detail, count: count6, search: "".concat(label2, " ").concat(key, " ").concat(findPeer(key)?.member_id || "").toLowerCase() };
     }).sort((a2, b2) => compareDisplayNames(a2.label, b2.label));
-  }, [entries, findPeer, parentName]);
+  }, [directory, findPeer, parentName]);
   const groups = [
-    { id: "", label: "All", ariaLabel: "All", count: entries.length, testId: "roster-group:all" },
+    { id: "", label: "All", ariaLabel: "All", count: directory.length, testId: "roster-group:all" },
     ...buckets.map(({ bucket, count: count6 }) => ({ id: bucket, label: bucket, ariaLabel: bucket, count: count6, testId: "roster-group:".concat(bucket.toLowerCase()) }))
   ];
   const showGroups = buckets.length > 1 || group !== "";
@@ -97263,9 +97328,9 @@ function RosterPanel({
   }] : [];
   const summary = [
     filtered ? { key: "matches", text: plural(rows2.length, "match", "matches"), testId: "roster-summary:matches" } : null,
-    { key: "agents", text: plural(members.length, "agent") + (retiredCount ? " on team" : ""), testId: "roster-summary:agents" },
-    working.length ? { key: "working", text: "".concat(working.length, " working"), tone: "live", testId: "roster-summary:working" } : null,
-    problems.length ? { key: "attention", text: "".concat(problems.length, " need").concat(problems.length === 1 ? "s" : "", " attention"), tone: critical ? "crit" : "warn", testId: "roster-summary:attention" } : null,
+    { key: "agents", text: plural(members, "agent") + (retiredCount ? " on team" : ""), testId: "roster-summary:agents" },
+    working ? { key: "working", text: "".concat(working, " working"), tone: "live", testId: "roster-summary:working" } : null,
+    problems ? { key: "attention", text: "".concat(problems, " need").concat(problems === 1 ? "s" : "", " attention"), tone: critical ? "crit" : "warn", testId: "roster-summary:attention" } : null,
     retiredCount ? { key: "retired", text: "".concat(retiredCount, " retired"), testId: "roster-summary:retired" } : null
   ];
   const menuItems = standardPanelMenu({
@@ -97273,18 +97338,24 @@ function RosterPanel({
     onDensityChange: setDensity,
     showTechnicalIds: showIds,
     onShowTechnicalIdsChange: setShowIds,
-    getCopyData: () => entries.map((entry) => ({
-      identity: entry.agent.identity,
-      member_id: entry.agent.member_id,
-      name: entry.name,
-      status: entry.status.word,
-      health: entry.health.kind,
-      working: entry.working,
-      today: entry.activity.today
-    })),
+    getCopyData: () => {
+      const window2 = { sinceMs: localDayStart(nowMs), untilMs: nowMs };
+      return directory.map(({ agent, name: name2, key, index: index3 }) => {
+        const { health, working: working2 } = states3[index3];
+        return {
+          identity: agent.identity,
+          member_id: agent.member_id,
+          name: name2,
+          status: rosterStatus(health, agent, working2).word,
+          health: health.kind,
+          working: working2,
+          today: key ? ledger2.totals(key, window2) : agentActivity(null, agent, nowMs).today
+        };
+      });
+    },
     testIdPrefix: "roster"
   });
-  const empty4 = rows2.length === 0 ? entries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
+  const empty4 = rows2.length === 0 ? directory.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
     EmptyState,
     {
       illustration: "agents",
@@ -97308,7 +97379,7 @@ function RosterPanel({
   const cardFor = (entry) => /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
     RosterCard,
     {
-      entry,
+      entry: detailsFor(entry),
       findPeer,
       selected: detailOpen && active?.agent.member_id === entry.agent.member_id,
       onSelect: () => select(entry.agent),
@@ -97321,7 +97392,10 @@ function RosterPanel({
     entry.agent.member_id
   );
   const rowFor = (entry) => {
-    const { agent, activity: activity2 } = entry;
+    const { agent } = entry;
+    const { health, working: working2 } = states3[entry.index];
+    const status2 = rosterStatus(health, agent, working2);
+    const activity2 = agentActivity(ledger2, agent, nowMs);
     const identity2 = agent.identity || agent.member_id;
     return /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
       EntityRow,
@@ -97329,15 +97403,15 @@ function RosterPanel({
         kind: "agent",
         testId: "roster-row:".concat(agent.member_id),
         className: entry.retired ? "roster__row is-retired" : "roster__row",
-        dataAttributes: { "data-state": agentStateWord(agent) || "unknown", "data-health": agent.progress?.health || void 0, "data-status": entry.health.kind },
-        mark: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(AgentAvatar, { name: entry.name, size: 22, live: entry.working }),
+        dataAttributes: { "data-state": agentStateWord(agent) || "unknown", "data-health": agent.progress?.health || void 0, "data-status": health.kind },
+        mark: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(AgentAvatar, { name: entry.name, size: 22, live: working2 }),
         title: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)("span", { title: identity2, children: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(NumberedName, { children: entry.name }) }),
         activateLabel: entry.name,
         subtitle: joinMeta(roleWords(agent), rosterActivity(agent)) || void 0,
         trend: {
           values: activity2.hourly,
           label: seriesWords(activity2.hourly, activity2.endMs, "event"),
-          live: entry.working,
+          live: working2,
           kind: "bars"
         },
         figures: showIds ? [
@@ -97352,19 +97426,19 @@ function RosterPanel({
             "id"
           )
         ] : void 0,
-        status: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(StatusPill, { tone: entry.status.tone, variant: "quiet", children: entry.status.word }),
+        status: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(StatusPill, { tone: status2.tone, variant: "quiet", children: status2.word }),
         time: activity2.lastActivityMs ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(RelativeTime, { value: activity2.lastActivityMs }) : void 0,
         selected: detailOpen && active?.agent.member_id === agent.member_id,
-        live: entry.working,
+        live: working2,
         onActivate: () => select(agent)
       },
       agent.member_id
     );
   };
-  const agentDrawer = active ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
+  const agentDrawer = active && detailOpen ? /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
     RosterDrawer,
     {
-      entry: active,
+      entry: detailsFor(active),
       findPeer,
       nowMs,
       canResetLifecycle,
@@ -97503,13 +97577,13 @@ function RosterPanel({
         menu: { label: "More actions for Roster", items: menuItems, triggerTestId: "roster-menu" }
       }
     ),
-    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(GlanceStrip, { ariaLabel: "Roster at a glance", testId: "roster-glance", children: [
+    directory.length ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(GlanceStrip, { ariaLabel: "Roster at a glance", testId: "roster-glance", children: [
       /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
         FigureTile,
         {
           hero: true,
           label: "Agents",
-          value: members.length,
+          value: members,
           meter: ({ width: room }) => {
             const meterWidth = Math.min(132, room);
             return /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(
@@ -97518,14 +97592,14 @@ function RosterPanel({
                 filled: longLived,
                 outlined: helpers,
                 live: workingLongLived,
-                liveOutlined: working.length - workingLongLived,
+                liveOutlined: working - workingLongLived,
                 width: meterWidth,
                 segments: meterWidth / 4,
-                label: "".concat(plural(members.length, "agent"), ": ").concat(longLived, " long-lived, ").concat(plural(helpers, "helper"), ", ").concat(working.length, " working now")
+                label: "".concat(plural(members, "agent"), ": ").concat(longLived, " long-lived, ").concat(plural(helpers, "helper"), ", ").concat(working, " working now")
               }
             );
           },
-          foot: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(BarcodeLegend, { filled: longLived, outlined: helpers, live: working.length, labels: { live: "working" } }),
+          foot: /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(BarcodeLegend, { filled: longLived, outlined: helpers, live: working, labels: { live: "working" } }),
           testId: "roster-glance:agents"
         }
       ),
@@ -97533,9 +97607,9 @@ function RosterPanel({
         FigureTile,
         {
           label: "Working",
-          value: working.length,
-          of: members.length,
-          live: working.length > 0,
+          value: working,
+          of: members,
+          live: working > 0,
           foot: "".concat(countWords2(teamTurnsToday, "turn"), " today"),
           title: "Show only the agents working now. ".concat(seriesWords(teamTurns, teamEnd, "turn"), "."),
           onActivate: () => toggleState("working"),
@@ -97558,9 +97632,9 @@ function RosterPanel({
         FigureTile,
         {
           label: "Need attention",
-          value: problems.length,
+          value: problems,
           tone: critical ? "crit" : warning ? "warn" : void 0,
-          foot: problems.length ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "roster__attention-foot", children: [
+          foot: problems ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { className: "roster__attention-foot", children: [
             degradedCount ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)("span", { children: [
               /* @__PURE__ */ (0, import_jsx_runtime138.jsx)(StatusMark, { tone: "warn" }),
               " ",
@@ -97595,7 +97669,7 @@ function RosterPanel({
         }
       )
     ] }) : null,
-    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(
+    directory.length ? /* @__PURE__ */ (0, import_jsx_runtime138.jsxs)(
       FilterBar,
       {
         ariaLabel: "Roster filters",
@@ -97669,7 +97743,7 @@ function RosterPanel({
               noun: "group",
               label: "Filter agents by group",
               caption: group || "All groups",
-              reset: { key: "", label: "All groups", count: entries.length },
+              reset: { key: "", label: "All groups", count: directory.length },
               choices: groupChoices,
               value: group,
               onChange: setGroup,
@@ -98473,7 +98547,7 @@ function AgentDetailsPanel({
   inspect,
   agent,
   stateLabel,
-  actions: actions3,
+  actions: actions4,
   onOpenChat,
   openChatLabel = "Open chat",
   onRefresh,
@@ -98554,14 +98628,14 @@ function AgentDetailsPanel({
   const roleGroup = [roleWords2, distinctAgentGroup(roleWords2, humanizeEnum(displayAgentGroup(agent) || ""))].filter(Boolean).join(" \xB7 ");
   const sideChatOf = agent?.side_chat_of || agent?.labels?.side_chat_of;
   const menuItems = [];
-  if (actions3.respawn) {
-    menuItems.push({ kind: "item", id: "respawn", label: actions3.respawn.label, onSelect: actions3.respawn.onClick, testId: "inspect-action:".concat(identity2, ":respawn") });
+  if (actions4.respawn) {
+    menuItems.push({ kind: "item", id: "respawn", label: actions4.respawn.label, onSelect: actions4.respawn.onClick, testId: "inspect-action:".concat(identity2, ":respawn") });
   }
-  if (actions3.reset) {
-    menuItems.push({ kind: "item", id: "reset", label: "".concat(actions3.reset.label, "\u2026"), textValue: actions3.reset.label, onSelect: () => setConfirming("reset"), testId: "inspect-action:".concat(identity2, ":reset") });
+  if (actions4.reset) {
+    menuItems.push({ kind: "item", id: "reset", label: "".concat(actions4.reset.label, "\u2026"), textValue: actions4.reset.label, onSelect: () => setConfirming("reset"), testId: "inspect-action:".concat(identity2, ":reset") });
   }
-  if (actions3.retire) {
-    menuItems.push({ kind: "item", id: "retire", label: "".concat(actions3.retire.label, "\u2026"), textValue: actions3.retire.label, destructive: true, onSelect: () => setConfirming("retire"), testId: "inspect-action:".concat(identity2, ":retire") });
+  if (actions4.retire) {
+    menuItems.push({ kind: "item", id: "retire", label: "".concat(actions4.retire.label, "\u2026"), textValue: actions4.retire.label, destructive: true, onSelect: () => setConfirming("retire"), testId: "inspect-action:".concat(identity2, ":retire") });
   }
   if (menuItems.length) menuItems.push({ kind: "separator", id: "lifecycle" });
   const sessionReads = observationApi ?? identityChanges?.api;
@@ -98597,7 +98671,7 @@ function AgentDetailsPanel({
   );
   const toolNames2 = recentToolNames(view);
   const reachable = typeof view?.peer_reachable_count === "number" ? view.peer_reachable_count : null;
-  const confirmAction = confirming ? actions3[confirming] : void 0;
+  const confirmAction = confirming ? actions4[confirming] : void 0;
   return /* @__PURE__ */ (0, import_jsx_runtime139.jsxs)(PanelShell, { className: "agent-details", testId: "inspect-panel:".concat(identity2), showTechnicalIds: showIds, children: [
     /* @__PURE__ */ (0, import_jsx_runtime139.jsx)(
       PanelHeader,
@@ -99164,8 +99238,32 @@ function teamFact(team) {
   if (team.running === null) return { key: "team", text: "team not observed", tone: "locked", testId: "health-summary:team" };
   return null;
 }
+function HealthUnavailable({ onRetry }) {
+  const [state, setState] = import_react113.default.useState("idle");
+  const retry = async () => {
+    if (!onRetry || state === "pending") return;
+    setState("pending");
+    try {
+      await onRetry();
+      setState("idle");
+    } catch {
+      setState("failed");
+    }
+  };
+  return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    EmptyState,
+    {
+      kind: state === "failed" ? "error" : "unavailable",
+      role: "status",
+      title: "Agent health is unavailable",
+      body: state === "failed" ? "Couldn\u2019t refresh health. Check your connection and try again." : "The latest update didn\u2019t include agent health.",
+      action: onRetry && /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", onClick: retry, disabled: state === "pending", children: state === "pending" ? "Retrying\u2026" : "Retry" })
+    }
+  );
+}
 function HealthPanel({
   identities,
+  onRetry,
   stateLabel,
   onOpen,
   canOpen,
@@ -99174,7 +99272,8 @@ function HealthPanel({
   now: now3
 }) {
   const directory = useAgentDirectory();
-  const ledger2 = useActivityLedger({ tickMs: 3e4 });
+  const rows2 = team?.unobserved?.fields.includes("identities") ? void 0 : identities;
+  const ledger2 = useActivityLedger({ tickMs: 3e4, paused: !rows2?.length });
   const nowMs = now3 ? now3() : ledger2.nowMs;
   const [density, setDensity] = usePanelDensity("health");
   const [showIds, setShowIds] = useShowTechnicalIds("health");
@@ -99190,19 +99289,20 @@ function HealthPanel({
     return displayName && displayName !== row3.identity ? displayName : identityDisplayTitle(row3.identity, directory.nestedMobIds, { role: row3.role });
   };
   const entries = import_react113.default.useMemo(() => {
+    if (!rows2?.length) return [];
     const byKey = /* @__PURE__ */ new Map();
     for (const agent of agents || []) {
       for (const key of [agent.identity, agent.member_id, agent.agent_id]) if (key) byKey.set(key, agent);
     }
-    return identities.map((row3) => {
+    return rows2.map((row3) => {
       const agent = byKey.get(row3.identity);
-      const activity2 = agentActivity(ledger2, {
+      const activity2 = agentLiveActivity(ledger2, {
         identity: row3.identity,
         member_id: agent?.member_id || row3.identity,
         agent_id: agent?.agent_id || row3.identity,
         last_activity_ms: row3.last_activity_ms ?? agent?.last_activity_ms,
         progress: row3.progress ?? agent?.progress
-      }, nowMs);
+      });
       const health = healthOf(row3, stateLabel(row3), agent, activity2);
       const progress = row3.progress ?? agent?.progress;
       return {
@@ -99210,7 +99310,7 @@ function HealthPanel({
         identity: row3.identity,
         name: titleOf(row3),
         health,
-        activity: activity2,
+        activityKey: activity2.key,
         reason: healthReason(health, {
           progress,
           unobserved: row3.unobserved,
@@ -99220,21 +99320,28 @@ function HealthPanel({
         })
       };
     }).sort((left, right) => KIND_ORDER[left.health.kind] - KIND_ORDER[right.health.kind] || compareDisplayNames(left.name, right.name));
-  }, [identities, agents, ledger2.version, nowMs, directory, stateLabel]);
-  const count6 = (...kinds) => entries.filter((entry) => kinds.includes(entry.health.kind)).length;
-  const healthy = count6("healthy");
-  const working = count6("working");
-  const degraded = count6("degraded");
-  const stalled = count6("stalled");
-  const broken = count6("broken");
-  const repair = count6("needs_repair");
-  const unobserved = count6("unobserved");
-  const retired = count6("retired", "retiring");
-  const members = entries.length - retired;
+  }, [rows2, agents, ledger2, nowMs, directory, stateLabel]);
+  const counts = import_react113.default.useMemo(() => {
+    const totals = {
+      healthy: 0,
+      working: 0,
+      degraded: 0,
+      stalled: 0,
+      broken: 0,
+      needs_repair: 0,
+      unobserved: 0,
+      retired: 0,
+      retiring: 0
+    };
+    for (const entry of entries) totals[entry.health.kind]++;
+    return totals;
+  }, [entries]);
+  const { healthy, working, degraded, stalled, broken, needs_repair: repair, unobserved } = counts;
+  const members = entries.length - counts.retired - counts.retiring;
   const modules = moduleNames(team?.loadedModules);
   const moduleCount = team?.loadedModuleCount ?? (team?.loadedModules ? modules.length : void 0);
   const summary = [
-    { key: "agents", text: plural(entries.length, "agent"), testId: "health-summary:agents" },
+    rows2 ? { key: "agents", text: plural(entries.length, "agent"), testId: "health-summary:agents" } : null,
     healthy ? { key: "healthy", text: "".concat(healthy, " healthy"), testId: "health-summary:healthy" } : null,
     working ? { key: "working", text: "".concat(working, " working"), tone: "live", testId: "health-summary:working" } : null,
     degraded ? { key: "degraded", text: "".concat(degraded, " degraded"), tone: "warn", testId: "health-summary:degraded" } : null,
@@ -99258,7 +99365,6 @@ function HealthPanel({
     });
   }, [entries, filter, query]);
   const range = pageRange(filtered.length, PAGE_SIZE3, page3);
-  const tiles = filtered.slice(range.start, range.end);
   import_react113.default.useLayoutEffect(() => {
     if (page3 !== range.index) setPage(range.index);
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
@@ -99266,20 +99372,29 @@ function HealthPanel({
   const [heatRef, heatWidth] = useMeasuredWidth2();
   const heatCell = heatWidth > 0 ? Math.max(12, Math.min(20, Math.floor((heatWidth - HEAT_LABEL_WIDTH) / 24) - 3)) : 12;
   const endMs = hourCeiling(nowMs);
-  const scale = import_react113.default.useMemo(() => hourly ? heatLevels(filtered.flatMap((entry) => entry.activity.hourly)) : void 0, [filtered, hourly]);
-  const heat = import_react113.default.useMemo(() => {
+  const start2 = hourly ? 0 : range.start;
+  const end = hourly ? filtered.length : range.end;
+  const tiles = import_react113.default.useMemo(() => filtered.slice(start2, end).map((entry) => ({
+    entry,
+    values: hourlyActivity(ledger2, entry.activityKey, "events", endMs)
+  })), [filtered, start2, end, ledger2, endMs]);
+  const scale = import_react113.default.useMemo(() => hourly ? heatLevels(tiles.flatMap((tile) => tile.values)) : void 0, [tiles, hourly]);
+  const ranked = import_react113.default.useMemo(() => {
     if (large && !hourly) return null;
-    const ranked = filtered.map((entry) => ({ entry, total: entry.activity.hourly.reduce((sum, value) => sum + value, 0) })).sort((left, right) => right.total - left.total || compareDisplayNames(left.entry.name, right.entry.name)).slice(range.start, range.end);
+    return tiles.map((tile) => ({ ...tile, total: tile.values.reduce((sum, value) => sum + value, 0) })).sort((left, right) => right.total - left.total || compareDisplayNames(left.entry.name, right.entry.name));
+  }, [tiles, large, hourly]);
+  const heat = import_react113.default.useMemo(() => {
+    if (!ranked) return null;
     return {
-      rows: ranked.map(({ entry }) => ({
+      rows: ranked.slice(range.start, range.end).map(({ entry, values }) => ({
         key: entry.identity,
         label: entry.name,
-        values: entry.activity.hourly,
+        values,
         onOpen: hourly && onOpen && (!canOpen || canOpen(entry.identity)) ? () => onOpen(entry.identity) : void 0
       })),
-      busiest: ranked[0]
+      busiest: ranked[range.start]
     };
-  }, [filtered, large, hourly, range.start, range.end, onOpen, canOpen]);
+  }, [ranked, hourly, range.start, range.end, onOpen, canOpen]);
   const heatColumns = import_react113.default.useMemo(
     () => Array.from({ length: 24 }, (_2, index3) => hourLabel(endMs - (24 - index3) * HOUR_MS2)),
     [endMs]
@@ -99311,10 +99426,10 @@ function HealthPanel({
     onDensityChange: setDensity,
     showTechnicalIds: showIds,
     onShowTechnicalIdsChange: setShowIds,
-    getCopyData: () => ({
+    getCopyData: rows2 ? () => ({
       team: team ?? null,
       agents: entries.map((entry) => ({ identity: entry.identity, name: entry.name, health: entry.health.kind, reason: entry.reason }))
-    }),
+    }) : void 0,
     testIdPrefix: "health"
   });
   const pager = /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(RangePager, { range, label: "agents", onChange: setPage });
@@ -99326,7 +99441,7 @@ function HealthPanel({
         title: "Health",
         summary,
         summaryTestId: "health-summary",
-        view: large || hourly ? {
+        view: large || hourly && entries.length > 0 ? {
           ariaLabel: "Health view",
           value: view,
           onChange: (next) => {
@@ -99370,7 +99485,7 @@ function HealthPanel({
         children: filter && hourly && /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "health__filter", children: sectionName })
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(PanelBody, { className: "health__body", scrollRef: bodyRef, children: entries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(PanelBody, { className: "health__body", scrollRef: bodyRef, children: !rows2 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(HealthUnavailable, { onRetry }) : entries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
       EmptyState,
       {
         illustration: "agents",
@@ -99395,7 +99510,7 @@ function HealthPanel({
               title: query.trim() ? "No matching agents" : "No agents in this state right now.",
               action: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", onClick: clear, children: "Clear filters" })
             }
-          ) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("ul", { className: "health__tiles", children: tiles.map((entry) => {
+          ) : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("ul", { className: "health__tiles", children: tiles.map(({ entry, values }) => {
             const openable = Boolean(onOpen) && (canOpen ? canOpen(entry.identity) : true);
             const unobservedReason = entry.health.kind === "unobserved" && entry.row.unobserved?.reason;
             return /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("li", { className: "health__cell", "data-testid": "health-tile:".concat(entry.identity), "data-health": entry.health.kind, children: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
@@ -99412,8 +99527,8 @@ function HealthPanel({
                 status: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(StatusPill, { tone: entry.health.tone, children: entry.health.word }),
                 now: { text: unobservedReason ? "Not observed: ".concat(String(unobservedReason).replace(/_/g, " ")) : entry.reason, live: entry.health.kind === "working" },
                 trend: {
-                  values: entry.activity.hourly,
-                  label: seriesWords(entry.activity.hourly, entry.activity.endMs, "event"),
+                  values,
+                  label: seriesWords(values, endMs, "event"),
                   live: entry.health.kind === "working",
                   kind: "bars"
                 },
@@ -101396,7 +101511,10 @@ function SchedulesPanel({
     return (schedule) => {
       const known = cache2.get(schedule);
       if (known) return known;
-      const plan = planScheduleRuns(schedule, nowMinute, SCHEDULE_RUN_WINDOW_MS);
+      const week2 = planScheduleRuns(schedule, nowMinute, SCHEDULE_RUN_WINDOW_MS);
+      const dayEnd = nowMinute + DAY_MS6;
+      const dayRuns = schedule.phase !== "active" ? 0 : week2.truncated ? countRunsBetween([week2], nowMinute, dayEnd) : week2.runs.filter((run2) => run2 <= dayEnd).length;
+      const plan = { ...week2, dayRuns };
       cache2.set(schedule, plan);
       return plan;
     };
@@ -101420,14 +101538,12 @@ function SchedulesPanel({
   const pageInfo = groupedPageRange(pages, page3);
   const groups = pages[pageInfo.index]?.groups ?? [];
   const total = schedules.length;
-  const active = schedules.filter((schedule) => schedule.phase === "active").length;
+  const { active, next, nextDay } = import_react117.default.useMemo(() => ({
+    active: plans.filter((plan) => plan.schedule.phase === "active").length,
+    next: nextPlannedRun(plans),
+    nextDay: plans.reduce((sum, plan) => sum + plan.dayRuns, 0)
+  }), [plans]);
   const paused = total - active;
-  const next = nextPlannedRun(plans);
-  const nextDay = import_react117.default.useMemo(() => plans.reduce((sum, plan) => {
-    if (plan.schedule.phase !== "active") return sum;
-    if (plan.truncated) return sum + countRunsBetween([plan], nowMinute, nowMinute + DAY_MS6);
-    return sum + plan.runs.filter((run2) => run2 <= nowMinute + DAY_MS6).length;
-  }, 0), [plans, nowMinute]);
   const refused2 = shown.filter((identity2) => entries[identity2]?.status === "refused").length;
   const failed = shown.filter((identity2) => entries[identity2]?.status === "failed");
   const updatedAt = shown.reduce((latest2, identity2) => {
@@ -101680,135 +101796,23 @@ function SchedulesPanel({
       }
     )
   ] });
-  const windowMs = range === "week" ? SCHEDULE_RUN_WINDOW_MS : DAY_MS6;
-  const windowEnd = nowMinute + windowMs;
   const selectedKey = drawer?.kind === "detail" ? scheduleKey(drawer.identity, drawer.scheduleId) : null;
-  const rangeWords = range === "week" ? "the next 7 days" : "the next 24 hours";
-  let agendaRuns = 0;
-  const countInGroup = ({ plans: plans2, total: total2, offset }) => plans2.length < total2 ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "schedules__group-range", children: [
-    offset + 1,
-    "\u2013",
-    offset + plans2.length,
-    " of ",
-    total2
-  ] }) : /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(Count, { value: total2 });
-  const agendaRows = view !== "agenda" ? [] : groups.flatMap((group) => {
-    const { identity: identity2, plans: agentPlans, total: total2 } = group;
-    const shared2 = total2 > 1;
-    return agentPlans.map(({ schedule, runs, kind, next: next2, truncated }, index3) => {
-      const key = scheduleKey(identity2, schedule.scheduleId);
-      const name2 = schedule.name || "Untitled schedule";
-      const paused2 = schedule.phase !== "active";
-      const inWindow2 = runs.filter((t) => t <= windowEnd);
-      const trigger = schedule.trigger;
-      const count6 = truncated && inWindow2.length === runs.length ? countRuns(trigger, nowMinute, windowEnd) : inWindow2.length;
-      if (!paused2) agendaRuns += count6;
-      const marks = [];
-      const bands = [];
-      if (count6 > BAND_THRESHOLD && inWindow2.length) {
-        const interval3 = trigger?.type === "interval" ? trigger : null;
-        const endAt = interval3?.end_at_utc ? Date.parse(interval3.end_at_utc) : Number.NaN;
-        const words4 = interval3 ? shortIntervalWords(interval3.every_seconds) : plural(count6, "run");
-        const detail = interval3 ? words4 + ", " : "";
-        bands.push({
-          id: "".concat(schedule.scheduleId, ":band"),
-          from: inWindow2[0],
-          to: Number.isFinite(endAt) ? Math.min(windowEnd, endAt) : windowEnd,
-          words: words4,
-          count: count6,
-          label: "".concat(name2, " \xB7 ").concat(detail).concat(plural(count6, "run"), " in ").concat(rangeWords).concat(paused2 ? " (paused)" : ""),
-          paused: paused2,
-          data: schedule
-        });
-      } else {
-        inWindow2.forEach((t, i2) => marks.push({
-          id: "".concat(schedule.scheduleId, ":").concat(i2),
-          t,
-          shape: AGENDA_SHAPE[kind],
-          next: !paused2 && next2 === t,
-          paused: paused2,
-          label: "".concat(name2, " \xB7 ").concat(formatRunTime(t, schedule)).concat(paused2 ? " (paused)" : ""),
-          data: schedule
-        }));
-      }
-      const label2 = /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "schedules__lane", children: [
-        !shared2 && /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(AgentName, { id: identity2, link: true, avatar: 18 }),
-        /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
-          "button",
-          {
-            type: "button",
-            className: "schedules__lane-name",
-            title: name2,
-            "aria-label": "Open ".concat(name2, " for ").concat(nameOf(identity2)).concat(paused2 ? " (paused)" : ""),
-            "aria-current": key === selectedKey ? "true" : void 0,
-            onClick: () => openDetail(schedule),
-            children: [
-              paused2 && /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "schedules__paused-mark", "aria-hidden": "true" }),
-              /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(NumberedName, { children: name2 })
-            ]
-          }
-        )
-      ] });
-      return {
-        key,
-        label: label2,
-        labelText: nameOf(identity2) + " \xB7 " + name2,
-        testId: index3 === 0 ? "schedules-agenda-row:".concat(identity2) : void 0,
-        groupLabel: shared2 && index3 === 0 ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "schedules__group-head", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(AgentName, { id: identity2, link: true, avatar: 18 }),
-          countInGroup(group)
-        ] }) : null,
-        height: shared2 ? density === "compact" ? 29 : 36 : void 0,
-        runs: marks,
-        bands
-      };
-    });
-  });
-  const agendaLabel = "".concat(plural(agendaRuns, "planned run"), " in ").concat(rangeWords, " across ").concat(plural(groups.length, "agent")) + (pageInfo.total > 1 ? " on this page" : "");
-  const agenda = /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "schedules__agenda", "data-testid": "schedules-agenda-view", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "schedules__toolbar", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
-        SegmentedControl,
-        {
-          ariaLabel: "Agenda range",
-          value: range,
-          onChange: setRange,
-          options: [
-            { id: "day", label: "24 hours", testId: "schedules-range:day" },
-            { id: "week", label: "7 days", testId: "schedules-range:week" }
-          ],
-          className: "schedules__range"
-        }
-      ),
-      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(AgendaLegend, {})
-    ] }),
-    agendaRows.length ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
-      Agenda,
-      {
-        rows: agendaRows,
-        start: nowMinute,
-        end: windowEnd,
-        label: agendaLabel,
-        onSelect: (item, row3) => openDetail(item.data, "".concat(row3.key, ":").concat(item.id)),
-        selectedId: drawer?.kind === "detail" ? drawer.mark : null,
-        testIdPrefix: "schedules-agenda-run",
-        rowTestIdPrefix: "schedules-agenda-row",
-        testId: "schedules-agenda",
-        rowHeight: density === "compact" ? 42 : 50,
-        emptyText: "No runs in range",
-        className: selectedKey ? "has-selection" : void 0
-      }
-    ) : /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
-      EmptyState,
-      {
-        inline: true,
-        illustration: "timeline",
-        title: phaseFilter === "all" ? "Nothing runs in ".concat(rangeWords, ".") : "No schedules match this filter.",
-        body: range === "day" && phaseFilter === "all" ? "Switch to 7 days to see what runs later this week." : void 0,
-        testId: "schedules-agenda-empty"
-      }
-    )
-  ] });
+  const agenda = /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+    ScheduleAgenda,
+    {
+      groups,
+      paged: pageInfo.total > 1,
+      nowMinute,
+      density,
+      range,
+      setRange,
+      phaseFilter,
+      nameOf,
+      selectedKey,
+      selectedMark: drawer?.kind === "detail" ? drawer.mark : null,
+      openDetail
+    }
+  );
   const week = /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
     ScheduleWeek,
     {
@@ -101845,7 +101849,7 @@ function SchedulesPanel({
     const working = busy !== null;
     const sender2 = schedule.senderHidden ? null : describeScheduleSender(schedule.sender, senderLabelOf(schedule.identity));
     const pauseReason = describeSchedulePause(schedule);
-    const actions3 = editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "schedules__actions", children: [
+    const actions4 = editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "schedules__actions", children: [
       confirmingDelete !== key && /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(import_jsx_runtime144.Fragment, { children: [
         /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(Button, { size: "sm", variant: "ghost", "aria-label": "Edit ".concat(name2), "data-testid": "schedules-edit:".concat(id), disabled: working, onClick: () => openEdit(schedule), children: "Edit" }),
         isPaused ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
@@ -101890,7 +101894,7 @@ function SchedulesPanel({
         ] }),
         status: /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(StatusPill, { tone: isPaused ? "warn" : "ok", variant: "quiet", testId: "schedules-phase:".concat(id), children: describeSchedulePhase(schedule.phase) }),
         time: plan.next !== null ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(Countdown, { to: plan.next, now: now3 ? nowMs : void 0, testId: "schedules-next:".concat(id) }) : isPaused ? void 0 : /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "schedules__no-run", children: "No run planned" }),
-        actions: actions3,
+        actions: actions4,
         selected: selectedKey === key,
         onActivate: () => openDetail(schedule),
         activateLabel: "".concat(name2, ", ").concat(scheduleKindWords(plan.kind).toLowerCase(), ", ").concat(describeSchedulePhase(schedule.phase).toLowerCase())
@@ -102139,6 +102143,150 @@ function SchedulesPanel({
     ] })
   ] });
 }
+function countInGroup({ plans, total, offset }) {
+  return plans.length < total ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "schedules__group-range", children: [
+    offset + 1,
+    "\u2013",
+    offset + plans.length,
+    " of ",
+    total
+  ] }) : /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(Count, { value: total });
+}
+var ScheduleAgenda = import_react117.default.memo(function ScheduleAgenda2({
+  groups,
+  paged,
+  nowMinute,
+  density,
+  range,
+  setRange,
+  phaseFilter,
+  nameOf,
+  selectedKey,
+  selectedMark,
+  openDetail
+}) {
+  const windowMs = range === "week" ? SCHEDULE_RUN_WINDOW_MS : DAY_MS6;
+  const windowEnd = nowMinute + windowMs;
+  const rangeWords = range === "week" ? "the next 7 days" : "the next 24 hours";
+  let agendaRuns = 0;
+  const agendaRows = groups.flatMap((group) => {
+    const { identity: identity2, plans: agentPlans, total } = group;
+    const shared2 = total > 1;
+    return agentPlans.map(({ schedule, runs, kind, next, truncated }, index3) => {
+      const key = scheduleKey(identity2, schedule.scheduleId);
+      const name2 = schedule.name || "Untitled schedule";
+      const paused = schedule.phase !== "active";
+      const inWindow2 = runs.filter((t) => t <= windowEnd);
+      const trigger = schedule.trigger;
+      const count6 = truncated && inWindow2.length === runs.length ? countRuns(trigger, nowMinute, windowEnd) : inWindow2.length;
+      if (!paused) agendaRuns += count6;
+      const marks = [];
+      const bands = [];
+      if (count6 > BAND_THRESHOLD && inWindow2.length) {
+        const interval3 = trigger?.type === "interval" ? trigger : null;
+        const endAt = interval3?.end_at_utc ? Date.parse(interval3.end_at_utc) : Number.NaN;
+        const words4 = interval3 ? shortIntervalWords(interval3.every_seconds) : plural(count6, "run");
+        const detail = interval3 ? words4 + ", " : "";
+        bands.push({
+          id: "".concat(schedule.scheduleId, ":band"),
+          from: inWindow2[0],
+          to: Number.isFinite(endAt) ? Math.min(windowEnd, endAt) : windowEnd,
+          words: words4,
+          count: count6,
+          label: "".concat(name2, " \xB7 ").concat(detail).concat(plural(count6, "run"), " in ").concat(rangeWords).concat(paused ? " (paused)" : ""),
+          paused,
+          data: schedule
+        });
+      } else {
+        inWindow2.forEach((t, i2) => marks.push({
+          id: "".concat(schedule.scheduleId, ":").concat(i2),
+          t,
+          shape: AGENDA_SHAPE[kind],
+          next: !paused && next === t,
+          paused,
+          label: "".concat(name2, " \xB7 ").concat(formatRunTime(t, schedule)).concat(paused ? " (paused)" : ""),
+          data: schedule
+        }));
+      }
+      const label2 = /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("span", { className: "schedules__lane", children: [
+        !shared2 && /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(AgentName, { id: identity2, link: true, avatar: 18 }),
+        /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)(
+          "button",
+          {
+            type: "button",
+            className: "schedules__lane-name",
+            title: name2,
+            "aria-label": "Open ".concat(name2, " for ").concat(nameOf(identity2)).concat(paused ? " (paused)" : ""),
+            "aria-current": key === selectedKey ? "true" : void 0,
+            onClick: () => openDetail(schedule),
+            children: [
+              paused && /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("span", { className: "schedules__paused-mark", "aria-hidden": "true" }),
+              /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(NumberedName, { children: name2 })
+            ]
+          }
+        )
+      ] });
+      return {
+        key,
+        label: label2,
+        labelText: nameOf(identity2) + " \xB7 " + name2,
+        testId: index3 === 0 ? "schedules-agenda-row:".concat(identity2) : void 0,
+        groupLabel: shared2 && index3 === 0 ? /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "schedules__group-head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(AgentName, { id: identity2, link: true, avatar: 18 }),
+          countInGroup(group)
+        ] }) : null,
+        height: shared2 ? density === "compact" ? 29 : 36 : void 0,
+        runs: marks,
+        bands
+      };
+    });
+  });
+  const agendaLabel = "".concat(plural(agendaRuns, "planned run"), " in ").concat(rangeWords, " across ").concat(plural(groups.length, "agent")) + (paged ? " on this page" : "");
+  return /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "schedules__agenda", "data-testid": "schedules-agenda-view", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { className: "schedules__toolbar", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+        SegmentedControl,
+        {
+          ariaLabel: "Agenda range",
+          value: range,
+          onChange: setRange,
+          options: [
+            { id: "day", label: "24 hours", testId: "schedules-range:day" },
+            { id: "week", label: "7 days", testId: "schedules-range:week" }
+          ],
+          className: "schedules__range"
+        }
+      ),
+      /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(AgendaLegend, {})
+    ] }),
+    agendaRows.length ? /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+      Agenda,
+      {
+        rows: agendaRows,
+        start: nowMinute,
+        end: windowEnd,
+        label: agendaLabel,
+        onSelect: (item, row3) => openDetail(item.data, "".concat(row3.key, ":").concat(item.id)),
+        selectedId: selectedMark,
+        testIdPrefix: "schedules-agenda-run",
+        rowTestIdPrefix: "schedules-agenda-row",
+        testId: "schedules-agenda",
+        rowHeight: density === "compact" ? 42 : 50,
+        emptyText: "No runs in range",
+        className: selectedKey ? "has-selection" : void 0
+      }
+    ) : /* @__PURE__ */ (0, import_jsx_runtime144.jsx)(
+      EmptyState,
+      {
+        inline: true,
+        illustration: "timeline",
+        title: phaseFilter === "all" ? "Nothing runs in ".concat(rangeWords, ".") : "No schedules match this filter.",
+        body: range === "day" && phaseFilter === "all" ? "Switch to 7 days to see what runs later this week." : void 0,
+        testId: "schedules-agenda-empty"
+      }
+    )
+  ] });
+});
 
 // console/src/lib/work-order-observations.tsx
 var import_react118 = __toESM(require("react"));
@@ -103178,7 +103326,7 @@ function size(bytes2) {
     value /= 1024;
   }
 }
-function Storage({ usage: usage2 }) {
+var Storage = import_react122.default.memo(function Storage2({ usage: usage2 }) {
   if (usage2 === "unreadable") return /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("p", { role: "status", children: "Storage usage \xB7 UNREADABLE" });
   return /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("dl", { className: "files-storage", "aria-label": "Storage usage", children: [
     /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { children: [
@@ -103198,7 +103346,7 @@ function Storage({ usage: usage2 }) {
       /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("dd", { children: size(usage2.reclaimable_bytes) })
     ] })
   ] });
-}
+});
 function LinkList({ label: label2, refs, open }) {
   if (!refs?.length) return null;
   return /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("section", { children: [
@@ -103261,23 +103409,13 @@ function RecordDetails({ item, open, openOrder }) {
     /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(LinkList, { label: "Derived files", refs: item.derived, open })
   ] });
 }
-function Rows({ page: page3, view, open, navigate }) {
+var Rows = import_react122.default.memo(function Rows2({ page: page3, view, open, navigate }) {
   const [query, setQuery] = import_react122.default.useState("");
-  const rows2 = page3.files.filter((item) => item.filename.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
-  return /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("section", { children: [
-    view.file ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("h4", { children: "Versions" }) : /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
-      SearchField,
-      {
-        label: "Filter this page by name",
-        placeholder: "Filter this page by name",
-        value: query,
-        onChange: setQuery
-      }
-    ),
-    rows2.length === 0 && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("p", { role: "status", children: query ? "No matching files on this page." : "No files to show." }),
-    rows2.map((item) => {
-      const current = view.file && sameRevision(item.file, view.file);
-      return /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(
+  const entries = import_react122.default.useMemo(() => page3.files.map((item) => {
+    const current = view.file && sameRevision(item.file, view.file);
+    return {
+      name: item.filename.toLocaleLowerCase(),
+      button: /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(
         "button",
         {
           type: "button",
@@ -103302,14 +103440,37 @@ function Rows({ page: page3, view, open, navigate }) {
           ]
         },
         JSON.stringify(item.file)
-      );
-    }),
+      )
+    };
+  }), [page3.files, view.file, open]);
+  const filter = query.trim().toLocaleLowerCase();
+  const rows2 = filter ? entries.filter((entry) => entry.name.includes(filter)) : entries;
+  const previous3 = view.previous;
+  return /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("section", { children: [
+    view.file ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("h4", { children: "Versions" }) : /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(
+      SearchField,
+      {
+        label: "Filter this page by name",
+        placeholder: "Filter this page by name",
+        value: query,
+        onChange: setQuery
+      }
+    ),
+    rows2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("p", { role: "status", children: filter ? "No matching files on this page." : "No files to show." }) : !view.file && /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("p", { role: "status", children: [
+      filter && "".concat(rows2.length, " of "),
+      entries.length,
+      " ",
+      entries.length === 1 ? "file" : "files",
+      " on this page"
+    ] }),
+    rows2.map((entry) => entry.button),
     /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "files-actions", children: [
       view.after && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Button, { size: "sm", onClick: () => navigate({ file: view.file }), children: "First page" }),
-      page3.next_cursor && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Button, { size: "sm", onClick: () => navigate({ file: view.file, after: page3.next_cursor }), children: "Next page" })
+      previous3?.after && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Button, { size: "sm", onClick: () => navigate(previous3), children: "Previous page" }),
+      page3.next_cursor && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Button, { size: "sm", onClick: () => navigate({ file: view.file, after: page3.next_cursor, previous: view }), children: "Next page" })
     ] })
   ] });
-}
+});
 function Upload({ head, onCancel, send }) {
   const title = import_react122.default.useId();
   const input = import_react122.default.useRef(null);
@@ -103378,12 +103539,14 @@ function FilesPanel({ writable, sendScope, openOrder, agents, launchMob, baseUrl
     task.current?.abort();
     task.current = null;
   }, [api]);
-  function navigate(next) {
+  const lastList = import_react122.default.useRef({});
+  const navigate = import_react122.default.useCallback((next) => {
+    if (!next.file) lastList.current = next;
     setView(next);
     setNotice(void 0);
     if (body.current) body.current.scrollTop = 0;
-  }
-  const open = (file2) => navigate({ file: file2 });
+  }, []);
+  const open = import_react122.default.useCallback((file2) => navigate({ file: file2 }), [navigate]);
   async function run(action2, receipt) {
     if (task.current) return;
     const request = new AbortController();
@@ -103445,7 +103608,7 @@ function FilesPanel({ writable, sendScope, openOrder, agents, launchMob, baseUrl
         title: "Files",
         subtitle: writable ? "Versions, access and storage" : "Read only",
         actions: /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(import_jsx_runtime148.Fragment, { children: [
-          view.file && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Button, { disabled: busy, onClick: () => navigate({}), children: "All files" }),
+          view.file && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Button, { disabled: busy, onClick: () => navigate(lastList.current), children: "All files" }),
           /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Button, { disabled: busy, onClick: () => navigate({ ...view }), children: "Refresh" }),
           writable && !view.file && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Button, { variant: "primary", disabled: busy, onClick: () => setUpload({}), children: "Upload" })
         ] })
@@ -103466,7 +103629,10 @@ function FilesPanel({ writable, sendScope, openOrder, agents, launchMob, baseUrl
         !transfer.verifying && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Button, { size: "sm", onClick: () => task.current?.abort(), children: "Cancel transfer" })
       ] }),
       !read3 && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("p", { role: "status", children: "Checking access\u2026" }),
-      read3?.error && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("p", { role: "alert", children: read3.error }),
+      read3?.error && /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(import_jsx_runtime148.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("p", { role: "alert", children: read3.error }),
+        view.after && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Button, { size: "sm", disabled: busy, onClick: () => navigate({ file: view.file }), children: "First page" })
+      ] }),
       page3 && /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("fieldset", { disabled: busy, className: "files-content", children: [
         usage2 && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Storage, { usage: usage2 }),
         item && /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)(import_jsx_runtime148.Fragment, { children: [
@@ -103487,7 +103653,7 @@ function FilesPanel({ writable, sendScope, openOrder, agents, launchMob, baseUrl
         item && writable && sendScope && item.rights.includes("read") && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(SendToAgent, { item, api, agents, launchMob, scope: sendScope }),
         /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Rows, { page: page3, view, open, navigate }),
         item?.can_delete && writable && /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Delete, { item, onDelete: () => change((signal) => api.delete(item.file, signal), "Version deleted.", true) })
-      ] }, JSON.stringify(view))
+      ] }, JSON.stringify([view.file, view.after]))
     ] })
   ] });
 }
@@ -107456,7 +107622,7 @@ function WorkOrdersPanel({
     const handoff2 = report?.rows.get(order2.id);
     const result = order2.closure?.result;
     const work = order2.subject.kind === "proposed" ? order2.subject.description : order2.subject.kind === "item" ? description ?? void 0 : void 0;
-    const actions3 = actionsOf(listed2).filter(Boolean);
+    const actions4 = actionsOf(listed2).filter(Boolean);
     const technical = [
       { label: "Work order", value: order2.id },
       order2.subject.kind === "item" ? { label: "Item", value: order2.subject.itemId } : null,
@@ -107475,7 +107641,7 @@ function WorkOrdersPanel({
         onClose: () => select(null),
         testId: "work-order-detail:".concat(order2.id),
         closeTestId: "work-order-detail-close",
-        actions: actions3.length ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { className: "work-orders__blocks", children: actions3 }) : void 0,
+        actions: actions4.length ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { className: "work-orders__blocks", children: actions4 }) : void 0,
         technical,
         children: [
           /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(DrawerSection, { label: "Who", testId: "work-order-detail-who", children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
@@ -110771,7 +110937,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
   const goal = entry && (entry.isGoal || entry.isNestedGoal) ? model.frames.find((candidate) => candidate.id === entry.id) : void 0;
   const subtitle = goal ? "Goal \xB7 ".concat(workGraphProgressText(goal.progress, model.historyComplete)) : frame2 ? frame2.label : entry?.isGoal ? "Goal" : void 0;
   const select = onFollow ?? (onSelect ? (id) => onSelect(id) : void 0);
-  const actions3 = item && canManage ? workGraphItemActions(item, itemId2, canManage, handlers2, { variant: "default", release: true }) : null;
+  const actions4 = item && canManage ? workGraphItemActions(item, itemId2, canManage, handlers2, { variant: "default", release: true }) : null;
   const blockers = entry?.blockerIds ?? [];
   const dependents = entry?.dependentIds.filter((id) => model.items.has(id)) ?? [];
   const ownerValue = owner ? /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(WorkGraphPerson, { person: owner, avatar: 18 }) : status2 === "completed" ? doneBy.get(itemId2) ? "Done by ".concat(doneBy.get(itemId2)) : "Done" : isWorkGraphTerminal(status2) ? workGraphStatusWord(status2) : "Unassigned";
@@ -110879,7 +111045,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
         ) }),
         /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(DrawerSection, { label: "Evidence", count: item?.evidence_refs?.length || void 0, children: item?.evidence_refs?.length ? /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(WorkGraphEvidence, { records: item.evidence_refs }) : /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("p", { className: "workgraph-drawer__empty", children: "None yet" }) }),
         /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(DrawerSection, { label: "Activity", children: /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(ItemActivity, { events, activity: activity2, itemId: itemId2, titleOf }) }),
-        actions3 ? /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("div", { className: "cc-drawer__actions workgraph-drawer__actions", children: actions3 }) : null,
+        actions4 ? /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("div", { className: "cc-drawer__actions workgraph-drawer__actions", children: actions4 }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(ItemDetails, { itemId: itemId2, item, bindings: entry?.bindings ?? [] })
       ]
     },
@@ -111914,12 +112080,45 @@ function searchable(row3) {
     ...row3.item.labels ?? []
   ].join(" ");
 }
-function GroupHistory({ receipts, itemId: itemId2 }) {
-  if (!receipts?.length) return null;
-  const actions3 = { consolidate: "Consolidation", supersede: "Supersession", cancel: "Cancellation" };
+function useSearchText(describe4) {
+  return import_react138.default.useMemo(() => {
+    const labels2 = /* @__PURE__ */ new WeakMap();
+    return (row3) => {
+      let label2 = labels2.get(row3);
+      if (label2 === void 0) {
+        label2 = describe4(row3).toLowerCase();
+        labels2.set(row3, label2);
+      }
+      return label2;
+    };
+  }, [describe4]);
+}
+var actions3 = { consolidate: "Consolidation", supersede: "Supersession", cancel: "Cancellation" };
+function receiptText(receipt) {
+  return [
+    actions3[receipt.action],
+    stamp(receipt.at),
+    receipt.reason,
+    receipt.namespace,
+    receipt.key,
+    receipt.retained?.id,
+    ...receipt.items.map((pin) => pin.id)
+  ].join(" ");
+}
+function PagedHistory({ receipts }) {
+  const pages = useRecordPages(receipts, useSearchText(receiptText), {
+    label: "group actions",
+    size: 8,
+    testId: "workgraph-group-search",
+    placeholder: "Find action, reason or item"
+  });
+  return /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("div", { ref: pages.section, children: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(GroupHistory, { receipts: pages.visible, children: pages.filters }) });
+}
+function GroupHistory({ receipts, itemId: itemId2, children }) {
   return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("section", { className: "work-queue__history", "data-testid": "workgraph-group-history", children: [
     /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("strong", { children: "Your recent group actions" }),
     " \xB7 Historical receipts from the loaded snapshot",
+    children,
     receipts.map((receipt) => /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("details", { children: [
       /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("summary", { children: [
         actions3[receipt.action],
@@ -112053,34 +112252,51 @@ function QueueItem({ row: row3, receipts, editor }) {
         "Guidance only. No automatic wake."
       ] }) : null,
       editor,
-      /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(GroupHistory, { receipts, itemId: row3.id })
+      receipts?.length ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(GroupHistory, { receipts, itemId: row3.id }) : null
     ] })
   ] });
 }
 function QueueList({ rows: rows2, scope, control, history, editor }) {
   const [priority2, setPriority] = import_react138.default.useState("");
   const [holder, setHolder] = import_react138.default.useState("");
-  const holders = /* @__PURE__ */ new Map();
-  for (const row3 of rows2) if (row3.scopes.includes(scope) && row3.holder) holders.set(row3.holder.key, row3.holder.name);
-  if (holder && !holders.has(holder)) holders.set(holder, "Unavailable");
+  const holders = import_react138.default.useMemo(() => {
+    const options = /* @__PURE__ */ new Map();
+    for (const row3 of rows2) if (row3.scopes.includes(scope) && row3.holder) options.set(row3.holder.key, row3.holder.name);
+    if (holder && !options.has(holder)) options.set(holder, "Unavailable");
+    return options;
+  }, [rows2, scope, holder]);
   const list5 = import_react138.default.useMemo(() => rows2.filter((row3) => row3.scopes.includes(scope) && (!holder || row3.holder?.key === holder) && (!priority2 || row3.item.priority === priority2)).sort(queueOrder), [rows2, priority2, holder, scope]);
-  const pages = useRecordPages(list5, searchable, {
+  const changeHolder = (value) => {
+    setHolder(value);
+    pages.goToPage(0);
+  };
+  const pages = useRecordPages(list5, useSearchText(searchable), {
     label: list5.length === 1 ? "queue item" : "queue items",
     size: 30,
     searchable: true,
     placeholder: "Find work, holder or label",
     testId: "workgraph-queue-search",
     action: /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)(import_jsx_runtime162.Fragment, { children: [
-      holders.size ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+      holders.size > 12 ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+        SearchPicker,
+        {
+          noun: "holder",
+          label: "Filter by holder",
+          value: holder,
+          className: "cc-filter-chip workgraph__facet",
+          testId: "workgraph-queue-holder",
+          caption: holders.get(holder) ?? "All holders",
+          reset: { key: "", label: "All holders" },
+          choices: () => Array.from(holders, ([key, label2]) => ({ key, label: label2 })),
+          onChange: changeHolder
+        }
+      ) : holders.size ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
         SelectField,
         {
           label: "Holder",
           value: holder,
           options: [{ value: "", label: "All holders" }, ...Array.from(holders, ([value, label2]) => ({ value, label: label2 }))],
-          onChange: (value) => {
-            setHolder(value);
-            pages.goToPage(0);
-          }
+          onChange: changeHolder
         }
       ) : null,
       /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
@@ -112108,21 +112324,35 @@ function QueueList({ rows: rows2, scope, control, history, editor }) {
   ] });
 }
 function WorkGraphQueue({ data, scope, onScope, onReadActivity, disposition: disposition2, onRefresh, observer, updateWait, recovery }) {
-  const result = import_react138.default.useMemo(() => workQueue(data), [data]);
-  if (!result) return /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("p", { className: "work-queue__note", role: "status", children: "Queue unavailable. Refresh the snapshot before comparing claims." });
-  const counts = /* @__PURE__ */ new Map();
-  for (const row3 of result.rows) for (const key of row3.scopes) counts.set(key, (counts.get(key) ?? 0) + 1);
-  const missingHistory = data.finishedHeld === false;
-  const held = result.rows.filter((row3) => row3.scopes.includes("held"));
-  const next = result.rows.filter((row3) => row3.scopes.includes("ready")).sort(queueOrder)[0];
-  const holders = new Set(held.map((row3) => row3.holder?.key));
-  const keys2 = new Set(held.map((row3) => row3.originalHolder?.key));
-  const history = groupHistory(
-    result.rows,
-    data.supportsDisposition === true ? observer : void 0,
-    data.capturedAt,
-    data.unreadableItemIds
+  const result = import_react138.default.useMemo(() => {
+    const queue = workQueue(data);
+    if (!queue) return null;
+    const counts2 = /* @__PURE__ */ new Map();
+    const holders = /* @__PURE__ */ new Set();
+    const keys2 = /* @__PURE__ */ new Set();
+    let next2;
+    for (const row3 of queue.rows) {
+      for (const key of row3.scopes) counts2.set(key, (counts2.get(key) ?? 0) + 1);
+      if (row3.scopes.includes("held") && row3.holder && row3.originalHolder) {
+        holders.add(row3.holder.key);
+        keys2.add(row3.originalHolder.key);
+      }
+      if (row3.scopes.includes("ready") && (!next2 || queueOrder(row3, next2) < 0)) next2 = row3;
+    }
+    return { ...queue, counts: counts2, holderCount: holders.size, keyCount: keys2.size, next: next2 };
+  }, [data]);
+  const history = import_react138.default.useMemo(
+    () => groupHistory(
+      result?.rows ?? [],
+      data.supportsDisposition === true ? observer : void 0,
+      data.capturedAt,
+      data.unreadableItemIds
+    ),
+    [result, data.supportsDisposition, observer, data.capturedAt, data.unreadableItemIds]
   );
+  if (!result) return /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("p", { className: "work-queue__note", role: "status", children: "Queue unavailable. Refresh the snapshot before comparing claims." });
+  const { counts, holderCount, keyCount, next } = result;
+  const missingHistory = data.finishedHeld === false;
   const editor = (row3) => /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)(import_jsx_runtime162.Fragment, { children: [
     recovery?.(row3),
     updateWait ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
@@ -112167,11 +112397,11 @@ function WorkGraphQueue({ data, scope, onScope, onReadActivity, disposition: dis
       " ",
       scope !== "history" ? "Higher priority and recent progress come first within each state. " : "",
       "Only observed runs count as executing. Evidence times cover the activity window.",
-      held.length ? /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("strong", { children: [
+      holderCount ? /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("strong", { children: [
         " ",
-        plural(holders.size, "holder"),
+        plural(holderCount, "holder"),
         " across ",
-        plural(keys2.size, "claim key"),
+        plural(keyCount, "claim key"),
         "."
       ] }) : null,
       result.incomplete || data.truncated || data.liveComplete === false ? " Counts cover only loaded, identifiable items." : null,
@@ -112188,7 +112418,7 @@ function WorkGraphQueue({ data, scope, onScope, onReadActivity, disposition: dis
         }
       ) : null
     ] }),
-    scope === "history" ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(GroupHistory, { receipts: history.recent }) : null,
+    scope === "history" && history.recent.length ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(PagedHistory, { receipts: history.recent }, observer) : null,
     scope === "history" && missingHistory ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("p", { className: "work-queue__note", role: "status", children: "Finished rows are not loaded yet." }) : disposition2 && scope !== "history" ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
       WorkGraphDisposition,
       {
@@ -112324,7 +112554,7 @@ function ItemRow2({
   const { item, itemId: itemId2, depth } = row3;
   const status2 = item.status || "open";
   const owner = workGraphItemOwner(item, directory);
-  const actions3 = context ? null : workGraphItemActions(item, itemId2, canManage, handlers2);
+  const actions4 = context ? null : workGraphItemActions(item, itemId2, canManage, handlers2);
   const age = workGraphAge(item.created_at, Math.floor(now3 / 6e4) * 6e4);
   return /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
     ListRow,
@@ -112349,7 +112579,7 @@ function ItemRow2({
         owner ? /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-row__owner" }) : isWorkGraphTerminal(status2) ? null : /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "workgraph-row__owner workgraph-row__unassigned", children: "Unassigned" }),
         age ? /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "workgraph-row__age", title: item.created_at ? "Created ".concat(formatAbsoluteTime(item.created_at)) : void 0, children: age }) : null
       ] }),
-      actions: actions3 ?? void 0,
+      actions: actions4 ?? void 0,
       children: bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
         WorkGraphAgents,
         {
@@ -112383,7 +112613,7 @@ function GoalCard({
   const { item, itemId: itemId2 } = group.root;
   const status2 = item.status || "open";
   const owner = workGraphItemOwner(item, directory);
-  const actions3 = context ? null : workGraphItemActions(item, itemId2, canManage, handlers2);
+  const actions4 = context ? null : workGraphItemActions(item, itemId2, canManage, handlers2);
   const goalBlockers = blockers.get(itemId2);
   const frame2 = model.frames.find((candidate) => candidate.id === itemId2);
   const progress = frame2?.progress ?? group.progress;
@@ -112442,7 +112672,7 @@ function GoalCard({
             status2 === "in_progress" && model.items.get(itemId2)?.ready ? /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(StatusPill, { tone: "ok", children: "Ready to reclaim" }) : null,
             /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(StatusPill, { tone: statusTone(status2), children: workGraphStatusWord(status2) })
           ] }),
-          actions3 ? /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "workgraph-goal__actions", children: actions3 }) : null,
+          actions4 ? /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "workgraph-goal__actions", children: actions4 }) : null,
           owner ? /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-goal__owner" }) : null
         ] }),
         goalBlockers?.length && !isWorkGraphTerminal(status2) ? /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("p", { className: "workgraph-goal__blocked", children: workGraphBlockedByText(goalBlockers) }) : model.items.get(itemId2)?.waitsUnseen ? /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("p", { className: "workgraph-goal__blocked", children: WORKGRAPH_WAITS_UNSEEN_TEXT }) : null,
@@ -115403,6 +115633,96 @@ function logWords(entry, actor2, sentence3, nameOf) {
   const predicate = sentence3.slice(nameOf(actor2).length);
   return predicate.startsWith(" ") && predicate.trim() ? predicate.trimStart() : sentence3;
 }
+var LogCells = import_react142.default.memo(function LogCells2({ entry, nameOf }) {
+  const frame2 = entry.frame;
+  const identity2 = frame2.identity?.trim() || "";
+  const source = identity2 && identity2 !== "_system" ? nameOf(identity2) : null;
+  const rowLevel = logLevel(entry);
+  const sentence3 = entrySentence(entry, nameOf);
+  const duration4 = formatLogDuration(entry.durationMs);
+  return /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)(import_jsx_runtime166.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__t", title: formatAbsoluteTime(entry.atMs) || void 0, children: formatLogTime(entry.atMs) }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(rowLevel), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(StatusMark, { tone: levelTone(rowLevel) }),
+      LEVEL_WORDS[rowLevel]
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "cc-agent logline__src", title: identity2 || void 0, children: [
+      source ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(AgentAvatar, { name: source, size: 18 }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(NumberedName, { children: source ?? "System" }) })
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__fam", title: frame2.event, children: entry.familyWord }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "logline__msg", title: entry.snippet ? "".concat(sentence3, ": ").concat(entry.snippet) : sentence3, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__sentence", children: logWords(entry, identity2, sentence3, nameOf) }),
+      entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null,
+      hasStructuredOutput(frame2) ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__badge", title: "Carries structured output", children: "structured" }) : null
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__dur", children: duration4 })
+  ] });
+});
+var LogDetail = import_react142.default.memo(function LogDetail2({ entry, nameOf, agentDirectory, onOpenAgent }) {
+  const navigation = useConsoleNavigation();
+  const frame2 = entry.frame;
+  const identity2 = frame2.identity?.trim() || "";
+  const lineId = frame2.id || entry.rowKey;
+  const sentence3 = entrySentence(entry, nameOf);
+  const openChat = (identity3) => {
+    if (navigation?.openAgent) navigation.openAgent(identity3, "chat");
+    else onOpenAgent?.(identity3, "chat");
+  };
+  const canOpenChat = Boolean(navigation?.openAgent || onOpenAgent);
+  return /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("div", { className: "logline__detail", "data-testid": "log-line:".concat(lineId, ":detail"), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(DetailFacts, { entry, directory: agentDirectory }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("p", { className: "logline__words", children: [
+      sentence3,
+      entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("code", { className: "logline__summary", children: summarizeLogFrame(frame2) }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("pre", { className: "logline__data", children: formatFrameData(frame2) }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("div", { className: "logline__actions", children: [
+      canOpenChat && identity2 && identity2 !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)(Button, { size: "sm", onClick: () => openChat(identity2), "data-testid": "log-line:".concat(lineId, ":chat"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(KitGlyph, { name: "chat" }),
+        "Open in chat"
+      ] }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
+        TechnicalDetails,
+        {
+          className: "logline__tech",
+          items: [
+            { label: "Frame", value: frame2.id },
+            { label: "Version", value: frame2.frameVersion ?? null, plain: true },
+            { label: "Cursor", value: frame2.cursor },
+            { label: "Run", value: entry.runId },
+            { label: "Session", value: frame2.sessionId },
+            { label: "Source", value: frame2.sourceKind, plain: true },
+            entry.frames.length > 1 ? { label: "Copies", value: "".concat(entry.frames.length, ": ").concat(entry.frames.map((copy) => copy.sourceKind || "live").join(", ")), plain: true } : null
+          ]
+        }
+      )
+    ] })
+  ] });
+});
+var GroupCells = import_react142.default.memo(function GroupCells2({ lead, actor: actor2, level, endMs, startMs, count: count6, nameOf }) {
+  const source = actor2 ? nameOf(actor2) : null;
+  const span2 = endMs - startMs;
+  return /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)(import_jsx_runtime166.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__t", children: formatLogTime(endMs) }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(level), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(StatusMark, { tone: levelTone(level) }),
+      LEVEL_WORDS[level]
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "cc-agent logline__src", children: [
+      source ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(AgentAvatar, { name: source, size: 18 }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(NumberedName, { children: source ?? "System" }) })
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logs__group-words", children: logWords(lead, actor2, entrySentence(lead, nameOf), nameOf) }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "logs__group-meta", children: [
+      plural(count6, "event"),
+      span2 >= 1e3 ? " \xB7 ".concat(formatLogDuration(span2)) : ""
+    ] })
+  ] });
+});
 function LogsPanel({ historyFrames: source, ...props }) {
   const [internal, setInternal] = usePanelPreference("meta-console-logs-internal", "off", ["on", "off"]);
   const historyFrames = typeof source === "function" ? source(internal === "on") : source;
@@ -115420,7 +115740,6 @@ var LogEvents = import_react142.default.memo(function LogEvents2({
   loadedMobs,
   onOpenAgent
 }) {
-  const navigation = useConsoleNavigation();
   const [density, setDensity] = usePanelDensity("logs");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("logs");
   const [grouped, setGrouped] = usePanelPreference("meta-console-logs-group", "off", ["on", "off"]);
@@ -115515,10 +115834,11 @@ var LogEvents = import_react142.default.memo(function LogEvents2({
     warn: counts2.warn + bin.warn,
     error: counts2.error + bin.crit
   }), { events: 0, warn: 0, error: 0 }), [bins]);
+  const groups = import_react142.default.useMemo(() => grouped === "on" ? groupByInteraction(rows2) : null, [rows2, grouped]);
   const items = import_react142.default.useMemo(() => {
-    if (grouped !== "on") return rows2.map((entry) => ({ kind: "row", key: entry.rowKey, entry }));
+    if (!groups) return rows2.map((entry) => ({ kind: "row", key: entry.rowKey, entry }));
     const list5 = [];
-    for (const group of groupByInteraction(rows2)) {
+    for (const group of groups) {
       if (group.entries.length === 1) {
         list5.push({ kind: "row", key: group.entries[0].rowKey, entry: group.entries[0] });
         continue;
@@ -115529,7 +115849,7 @@ var LogEvents = import_react142.default.memo(function LogEvents2({
       }
     }
     return list5;
-  }, [rows2, grouped, openGroups]);
+  }, [rows2, groups, openGroups]);
   const [measureBody, width] = useMeasuredWidth2();
   const rowHeight = (width > 0 && width < 560 ? NARROW_ROW_HEIGHT : ROW_HEIGHT)[density];
   const estimate2 = import_react142.default.useCallback((item) => item.kind === "row" && expanded.has(item.key) ? rowHeight + 320 : rowHeight, [rowHeight, expanded]);
@@ -115544,15 +115864,15 @@ var LogEvents = import_react142.default.memo(function LogEvents2({
     const timer3 = setTimeout(() => setTarget(null), 1600);
     return () => clearTimeout(timer3);
   }, [target2]);
-  const makeRoom = (item, button) => {
+  const makeRoom = (index3, button) => {
     const stream = streamRef.current;
     if (!stream || !apiRef.current) return;
     const viewport = stream.getBoundingClientRect();
     const row3 = button.getBoundingClientRect();
+    const item = items[index3];
     const needed = item.kind === "group" ? Math.min(3, item.group.entries.length) * rowHeight : 180;
     if (row3.top >= viewport.top && row3.bottom + needed <= viewport.bottom) return;
-    const index3 = items.indexOf(item);
-    if (index3 >= 0) apiRef.current.scrollToIndex(index3);
+    apiRef.current.scrollToIndex(index3);
   };
   const toggle2 = (key) => setExpanded((prev) => {
     const next = new Set(prev);
@@ -115566,11 +115886,6 @@ var LogEvents = import_react142.default.memo(function LogEvents2({
     else next.add(key);
     return next;
   });
-  const openChat = (identity2) => {
-    if (navigation?.openAgent) navigation.openAgent(identity2, "chat");
-    else onOpenAgent?.(identity2, "chat");
-  };
-  const canOpenChat = Boolean(navigation?.openAgent || onOpenAgent);
   const showBin = (index3) => {
     const bin = bins[index3];
     if (!bin) return;
@@ -115624,15 +115939,12 @@ var LogEvents = import_react142.default.memo(function LogEvents2({
     onRefresh: loadHistory && !paused ? history.refresh : void 0,
     testIdPrefix: "logs"
   });
-  const renderRow = (item) => {
+  const renderRow = (item, index3) => {
     const { entry } = item;
     const frame2 = entry.frame;
     const rowLevel = logLevel(entry);
     const isOpen = expanded.has(item.key);
-    const identity2 = frame2.identity?.trim() || "";
     const lineId = frame2.id || item.key;
-    const sentence3 = entrySentence(entry, nameOf);
-    const duration4 = formatLogDuration(entry.durationMs);
     return /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)(
       "div",
       {
@@ -115645,104 +115957,50 @@ var LogEvents = import_react142.default.memo(function LogEvents2({
         ].filter(Boolean).join(" "),
         "data-testid": "log-line:".concat(lineId),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
             "button",
             {
               type: "button",
               className: "logline__row",
               onClick: (event) => {
-                if (!isOpen) makeRoom(item, event.currentTarget);
+                if (!isOpen) makeRoom(index3, event.currentTarget);
                 toggle2(item.key);
               },
               "aria-expanded": isOpen,
               "data-testid": "log-line:".concat(lineId, ":toggle"),
-              children: [
-                /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
-                /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__t", title: formatAbsoluteTime(entry.atMs) || void 0, children: formatLogTime(entry.atMs) }),
-                /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(rowLevel), children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(StatusMark, { tone: levelTone(rowLevel) }),
-                  LEVEL_WORDS[rowLevel]
-                ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "cc-agent logline__src", title: identity2 || void 0, children: [
-                  identity2 && identity2 !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(AgentAvatar, { name: nameOf(identity2), size: 18 }) : null,
-                  /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(NumberedName, { children: identity2 && identity2 !== "_system" ? nameOf(identity2) : "System" }) })
-                ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__fam", title: frame2.event, children: entry.familyWord }),
-                /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "logline__msg", title: entry.snippet ? "".concat(sentence3, ": ").concat(entry.snippet) : sentence3, children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__sentence", children: logWords(entry, identity2, sentence3, nameOf) }),
-                  entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null,
-                  hasStructuredOutput(frame2) ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__badge", title: "Carries structured output", children: "structured" }) : null
-                ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__dur", children: duration4 })
-              ]
+              children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(LogCells, { entry, nameOf })
             }
           ),
-          isOpen ? /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("div", { className: "logline__detail", "data-testid": "log-line:".concat(lineId, ":detail"), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(DetailFacts, { entry, directory: agentDirectory }),
-            /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("p", { className: "logline__words", children: [
-              sentence3,
-              entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null
-            ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("code", { className: "logline__summary", children: summarizeLogFrame(frame2) }),
-            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("pre", { className: "logline__data", children: formatFrameData(frame2) }),
-            /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("div", { className: "logline__actions", children: [
-              canOpenChat && identity2 && identity2 !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)(Button, { size: "sm", onClick: () => openChat(identity2), "data-testid": "log-line:".concat(lineId, ":chat"), children: [
-                /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(KitGlyph, { name: "chat" }),
-                "Open in chat"
-              ] }) : null,
-              /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
-                TechnicalDetails,
-                {
-                  className: "logline__tech",
-                  items: [
-                    { label: "Frame", value: frame2.id },
-                    { label: "Version", value: frame2.frameVersion ?? null, plain: true },
-                    { label: "Cursor", value: frame2.cursor },
-                    { label: "Run", value: entry.runId },
-                    { label: "Session", value: frame2.sessionId },
-                    { label: "Source", value: frame2.sourceKind, plain: true },
-                    entry.frames.length > 1 ? { label: "Copies", value: "".concat(entry.frames.length, ": ").concat(entry.frames.map((copy) => copy.sourceKind || "live").join(", ")), plain: true } : null
-                  ]
-                }
-              )
-            ] })
-          ] }) : null
+          isOpen ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(LogDetail, { entry, nameOf, agentDirectory, onOpenAgent }) : null
         ]
       },
       item.key
     );
   };
-  const renderGroup = (item) => {
+  const renderGroup = (item, index3) => {
     const { group } = item;
     const open = openGroups.has(group.key);
     const lead = group.entries[group.entries.length - 1];
-    const actor2 = group.actor;
-    const span2 = group.endMs - group.startMs;
     return /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
       "div",
       {
         className: ["logs__group", "logs__group--".concat(group.level), open ? "is-open" : "", target2 === item.key ? "is-target" : ""].filter(Boolean).join(" "),
         "data-testid": "logs-group:".concat(group.interactionId ?? group.key),
-        children: /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("button", { type: "button", className: "logs__group-row", "aria-expanded": open, onClick: (event) => {
-          if (!open) makeRoom(item, event.currentTarget);
+        children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("button", { type: "button", className: "logs__group-row", "aria-expanded": open, onClick: (event) => {
+          if (!open) makeRoom(index3, event.currentTarget);
           toggleGroup(group.key);
-        }, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
-          /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logline__t", children: formatLogTime(group.endMs) }),
-          /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(group.level), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(StatusMark, { tone: levelTone(group.level) }),
-            LEVEL_WORDS[group.level]
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "cc-agent logline__src", children: [
-            actor2 ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(AgentAvatar, { name: nameOf(actor2), size: 18 }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(NumberedName, { children: actor2 ? nameOf(actor2) : "System" }) })
-          ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "logs__group-words", children: logWords(lead, actor2, entrySentence(lead, nameOf), nameOf) }),
-          /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "logs__group-meta", children: [
-            plural(group.entries.length, "event"),
-            span2 >= 1e3 ? " \xB7 ".concat(formatLogDuration(span2)) : ""
-          ] })
-        ] })
+        }, children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
+          GroupCells,
+          {
+            lead,
+            actor: group.actor,
+            level: group.level,
+            startMs: group.startMs,
+            endMs: group.endMs,
+            count: group.entries.length,
+            nameOf
+          }
+        ) })
       },
       item.key
     );
@@ -115893,7 +116151,7 @@ var LogEvents = import_react142.default.memo(function LogEvents2({
       setReading(away ? rows2 : null);
     }, children: items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef: streamRef, apiRef, preserveAnchor: true, children: ({ start: start2, end, padTop, padBottom, minHeight, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("div", { className: "logs__list", role: "list", "aria-label": "Events, newest first", style: { minHeight }, children: [
       /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("div", { className: "logs__pad", style: { height: padTop }, "aria-hidden": "true" }),
-      items.slice(start2, end).map((item, index3) => /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("div", { role: "listitem", ref: measureRef(item.key), className: "logs__item", "aria-posinset": start2 + index3 + 1, "aria-setsize": items.length, children: item.kind === "row" ? renderRow(item) : renderGroup(item) }, item.key)),
+      items.slice(start2, end).map((item, index3) => /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("div", { role: "listitem", ref: measureRef(item.key), className: "logs__item", "aria-posinset": start2 + index3 + 1, "aria-setsize": items.length, children: item.kind === "row" ? renderRow(item, start2 + index3) : renderGroup(item, start2 + index3) }, item.key)),
       /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("div", { className: "logs__pad", style: { height: padBottom }, "aria-hidden": "true" })
     ] }) }) : filtered ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
       EmptyState,
@@ -116001,22 +116259,22 @@ var import_react145 = __toESM(require("react"));
 var import_jsx_runtime168 = require("react/jsx-runtime");
 function words3(permissions2) {
   const reads = [];
-  const actions3 = [];
+  const actions4 = [];
   for (const group of permissionGroups) {
     if (permissions2.includes(group.read)) reads.push(group.title);
-    if ("write" in group && permissions2.includes(group.write)) actions3.push(group.write === "messages_send" ? "Send messages and stop turns" : group.act);
+    if ("write" in group && permissions2.includes(group.write)) actions4.push(group.write === "messages_send" ? "Send messages and stop turns" : group.act);
   }
-  return { reads, actions: actions3 };
+  return { reads, actions: actions4 };
 }
 function AccessSummary({ permissions: permissions2 }) {
-  const { reads, actions: actions3 } = words3(permissions2);
+  const { reads, actions: actions4 } = words3(permissions2);
   return /* @__PURE__ */ (0, import_jsx_runtime168.jsxs)("dl", { className: "mcp-meta", children: [
     reads.length ? /* @__PURE__ */ (0, import_jsx_runtime168.jsxs)(import_jsx_runtime168.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime168.jsx)("dt", { children: "Read" }),
       /* @__PURE__ */ (0, import_jsx_runtime168.jsx)("dd", { children: reads.join(", ") })
     ] }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime168.jsx)("dt", { children: "Actions" }),
-    /* @__PURE__ */ (0, import_jsx_runtime168.jsx)("dd", { children: actions3.length ? actions3.join(", ") : "None" })
+    /* @__PURE__ */ (0, import_jsx_runtime168.jsx)("dd", { children: actions4.length ? actions4.join(", ") : "None" })
   ] });
 }
 function ScopeNotes({ permissions: permissions2 }) {
@@ -117433,21 +117691,26 @@ function sidebarParents(agents) {
 }
 function sidebarPinnedFamilyPinIds(agent, agents) {
   const { parentById } = sidebarParents(agents);
+  return familyPinIds(agent, agents.map((candidate) => ({
+    agent: candidate,
+    parentMemberId: parentById.get(candidate.member_id)
+  })));
+}
+function familyPinIds(agent, rows2) {
   const childrenById = /* @__PURE__ */ new Map();
-  for (const candidate of agents) {
-    const parent = parentById.get(candidate.member_id);
+  for (const { agent: candidate, parentMemberId: parent } of rows2) {
     if (!parent) continue;
     if (!childrenById.has(parent)) childrenById.set(parent, []);
     childrenById.get(parent).push(candidate);
   }
   const ids = /* @__PURE__ */ new Set();
-  const visit2 = (current) => {
-    if (!current || ids.has(current.member_id)) return;
+  const pending = [agent];
+  while (pending.length) {
+    const current = pending.pop();
     ids.add(sidebarAgentPinId2(current));
     ids.add(current.member_id);
-    for (const child of childrenById.get(current.member_id) || []) visit2(child);
-  };
-  visit2(agent);
+    for (const child of childrenById.get(current.member_id) || []) pending.push(child);
+  }
   return ids;
 }
 function configuredSelectors(config2, key) {
@@ -117971,29 +118234,6 @@ function orderRowsBySubgroupOrder(rows2, bucket, subgroupOrder) {
   for (const root4 of roots) visit2(root4);
   return ordered;
 }
-function sidebarFamilyPinIdsByMemberId(grouped) {
-  const rows2 = Array.from(grouped.values()).flat();
-  const rowById = new Map(rows2.map((row3) => [row3.agent.member_id, row3]));
-  const childrenById = /* @__PURE__ */ new Map();
-  for (const row3 of rows2) {
-    if (!row3.parentMemberId) continue;
-    if (!childrenById.has(row3.parentMemberId)) childrenById.set(row3.parentMemberId, []);
-    childrenById.get(row3.parentMemberId).push(row3);
-  }
-  const familyById = /* @__PURE__ */ new Map();
-  const visit2 = (row3, ids) => {
-    if (!row3 || ids.has(row3.agent.member_id)) return;
-    ids.add(sidebarAgentPinId2(row3.agent));
-    ids.add(row3.agent.member_id);
-    for (const child of childrenById.get(row3.agent.member_id) || []) visit2(rowById.get(child.agent.member_id), ids);
-  };
-  for (const row3 of rows2) {
-    const ids = /* @__PURE__ */ new Set();
-    visit2(row3, ids);
-    familyById.set(row3.agent.member_id, ids);
-  }
-  return familyById;
-}
 function sidebarAgentContainer(bucket, subgroup, parentMemberId) {
   return JSON.stringify([bucket, subgroup, parentMemberId]);
 }
@@ -118312,14 +118552,13 @@ function buildStockSidebarNavigationModel(args) {
   return sidebarNavigationModelFromRows(buildSidebarVirtualRows(args));
 }
 function sidebarNavigationRows(model) {
-  const normalized = normalizeConsoleNavigationModel(model);
   const rows2 = [];
   const visit2 = (node2) => {
     if (node2.target) rows2.push(node2.target);
     if (node2.type !== "group" || !node2.expanded) return;
     for (const child of node2.children) visit2(child);
   };
-  for (const node2 of normalized.nodes) visit2(node2);
+  for (const node2 of model.nodes) visit2(node2);
   return rows2;
 }
 function deriveStateAttr(agent) {
@@ -118549,7 +118788,6 @@ function renderAgentRow({
   pinnedAgentIds,
   onSelect,
   onTogglePinnedAgent,
-  familyPinIds,
   lastActivityMs,
   activity: activity2,
   status: status2,
@@ -118707,7 +118945,7 @@ function renderAgentRow({
               title,
               identity: identity2,
               pinned,
-              toggle: onTogglePinnedAgent ? () => onTogglePinnedAgent(agent, familyPinIds) : void 0
+              toggle: onTogglePinnedAgent ? () => onTogglePinnedAgent(agent) : void 0
             }
           )
         ] }) : /* @__PURE__ */ (0, import_jsx_runtime172.jsxs)("span", { className: "agent__actions", children: [
@@ -118740,7 +118978,7 @@ function renderAgentRow({
               onClick: (event) => {
                 event.preventDefault();
                 event.stopPropagation();
-                onTogglePinnedAgent(agent, familyPinIds);
+                onTogglePinnedAgent(agent);
               },
               children: /* @__PURE__ */ (0, import_jsx_runtime172.jsx)(Icon, { name: "i-pin", className: "agent__pin-icon" })
             }
@@ -119109,7 +119347,6 @@ var Sidebar = import_react148.default.memo(function Sidebar2({
     }
     return !flat && categoryGrouped ? categoryGrouped : orderFlatSidebarGroup(classified, categorySequence, sortContext);
   }, [byMob, categoryGrouped, categorySequence, chosenMobTree, classified, flat, primaryMobId, sortContext]);
-  const familyPinIdsByMemberId = import_react148.default.useMemo(() => sidebarFamilyPinIdsByMemberId(grouped), [grouped]);
   const sectionNames = import_react148.default.useMemo(
     () => byMob ? chosenMobTree.map((mob) => sidebarMobBucket(mob.mobId)) : flat ? grouped.has(FLAT_SECTION_NAME) ? [FLAT_SECTION_NAME] : [] : orderedSectionNames(grouped, grouping),
     [byMob, chosenMobTree, flat, grouped, grouping]
@@ -119389,21 +119626,29 @@ var Sidebar = import_react148.default.memo(function Sidebar2({
   }, [virtualRows]);
   const virtualOffsets = import_react148.default.useMemo(() => sidebarVirtualOffsets(virtualRows, density), [virtualRows, density]);
   const [listRef, listHeight, shortActions] = useRosterSize(collapsed);
-  const [scrollTop, setScrollTop] = import_react148.default.useState(0);
+  const [scrollTop, setWindowTop] = import_react148.default.useState(0);
+  const exactTop = import_react148.default.useRef(0);
+  const requestedTop = import_react148.default.useRef(0);
+  const setScrollTop = import_react148.default.useCallback((top, nativeScroll = false) => {
+    exactTop.current = top;
+    if (nativeScroll && Math.abs(top - requestedTop.current) < SIDEBAR_OVERSCAN_PX / 3) return;
+    requestedTop.current = top;
+    setWindowTop(top);
+  }, []);
   const wasCollapsed = import_react148.default.useRef(collapsed);
   import_react148.default.useLayoutEffect(() => {
     if (collapsed) setViewMenuOpen(false);
     else if (wasCollapsed.current && listRef.current) {
-      listRef.current.scrollTop = scrollTop;
+      listRef.current.scrollTop = exactTop.current;
       setScrollTop(listRef.current.scrollTop);
     }
     wasCollapsed.current = collapsed;
-  }, [collapsed, listRef, scrollTop]);
+  }, [collapsed, listRef, setScrollTop]);
   const pickedGroupBy = storedView?.groupBy ?? null;
   import_react148.default.useEffect(() => {
     setScrollTop(0);
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [q2, activityFilter, typeFilter, grouping, pickedGroupBy, view.sortBy, selectedMobId, listRef]);
+  }, [q2, activityFilter, typeFilter, grouping, pickedGroupBy, view.sortBy, selectedMobId, listRef, setScrollTop]);
   import_react148.default.useEffect(() => {
     if (!draggingOrder || typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") return void 0;
     let frame2 = 0;
@@ -119434,7 +119679,7 @@ var Sidebar = import_react148.default.memo(function Sidebar2({
     };
     frame2 = window.requestAnimationFrame(step2);
     return () => window.cancelAnimationFrame(frame2);
-  }, [draggingOrder, listRef, updatePointerOrderTarget]);
+  }, [draggingOrder, listRef, updatePointerOrderTarget, setScrollTop]);
   const visibleRange = import_react148.default.useMemo(() => sidebarVisibleRange({
     rowCount: virtualRows.length,
     offsets: virtualOffsets.offsets,
@@ -119468,7 +119713,7 @@ var Sidebar = import_react148.default.memo(function Sidebar2({
       if (nextTop !== currentTop) {
         list5.scrollTop = nextTop;
         setScrollTop(nextTop);
-        return;
+        if (nextTop !== scrollTop) return;
       }
     }
     const restoreFocus = () => {
@@ -119483,7 +119728,7 @@ var Sidebar = import_react148.default.memo(function Sidebar2({
     }
     const timer3 = window.setTimeout(restoreFocus, 0);
     return () => window.clearTimeout(timer3);
-  }, [density, listHeight, listRef, scrollTop, virtualOffsets, virtualRows]);
+  }, [density, listHeight, listRef, scrollTop, setScrollTop, virtualOffsets, virtualRows]);
   const dragPreviewRows = import_react148.default.useMemo(
     () => sidebarDragPreviewRows(virtualRows, draggingOrder),
     [virtualRows, draggingOrder]
@@ -120184,7 +120429,7 @@ var Sidebar = import_react148.default.memo(function Sidebar2({
         className: "sidebar__virtual-list",
         ref: listRef,
         onKeyDown: handleRosterKeys,
-        onScroll: (event) => setScrollTop(event.currentTarget.scrollTop),
+        onScroll: (event) => setScrollTop(event.currentTarget.scrollTop, true),
         "data-testid": "sidebar-agent-list",
         children: [
           filtered.length === 0 && (searchActive || chosenMob) ? (
@@ -120354,11 +120599,10 @@ var Sidebar = import_react148.default.memo(function Sidebar2({
                       grouping,
                       pinnedAgentIds,
                       onSelect: selectUnlessDropped,
-                      onTogglePinnedAgent: onTogglePinnedAgent && ((agent, familyIds) => {
+                      onTogglePinnedAgent: onTogglePinnedAgent && ((agent) => {
                         pendingOrderFocusRef.current = { kind: "pin", id: agent.member_id, index: rowIndex };
-                        onTogglePinnedAgent(agent, familyIds);
+                        onTogglePinnedAgent(agent, familyPinIds(agent, Array.from(grouped.values()).flat()));
                       }),
-                      familyPinIds: familyPinIdsByMemberId.get(row3.row.agent.member_id),
                       lastActivityMs: liveActivity.get(row3.row.agent.member_id),
                       activity: agentActivitySeries(ledger2, row3.row.agent.identity || row3.row.agent.member_id, ledger2.nowMs),
                       status: statuses2[index3],
@@ -121026,6 +121270,7 @@ var SignalsRail = import_react149.default.memo(function SignalsRail2({
   onPresetChange,
   onSelect,
   onOpenMemory,
+  routingOffered = true,
   onOpenAgent,
   onOpenApproval,
   onOpenPanel
@@ -121144,7 +121389,7 @@ var SignalsRail = import_react149.default.memo(function SignalsRail2({
       case "memory":
         return Boolean(openMemory);
       case "routing":
-        return Boolean(target2.routeKey && navigation?.openRoute || navigation?.openPanel || onOpenPanel);
+        return routingOffered && Boolean(target2.routeKey && navigation?.openRoute || navigation?.openPanel || onOpenPanel);
     }
   };
   const open = (target2) => {
@@ -123725,6 +123970,7 @@ function extendChatMessages(previous3, entries, options = {}) {
     startEntry = Math.max(0, same - 1);
     cut = previous3.spans.findIndex((span2) => span2.end >= startEntry);
     if (cut < 0) cut = previous3.messages.length;
+    else startEntry = Math.min(startEntry, previous3.spans[cut].start);
     while (cut > 0 && (previous3.messages[cut - 1].kind === "tool" || previous3.spans[cut - 1].end >= startEntry)) {
       cut -= 1;
       startEntry = Math.min(startEntry, previous3.spans[cut].start);
@@ -123739,18 +123985,21 @@ function extendChatMessages(previous3, entries, options = {}) {
   }
   const merged = previous3 && cut > 0 ? previous3.messages.slice(0, cut) : [];
   const spans = previous3 && cut > 0 ? previous3.spans.slice(0, cut) : [];
+  let group = null;
   for (let entryIndex = startEntry; entryIndex < entries.length; entryIndex += 1) {
     for (const m3 of entryRows(entries[entryIndex], options)) {
       const last = merged[merged.length - 1];
-      const lastBlocks = last?.blocks;
-      const mBlocks = m3.blocks;
-      const sameName = !!(last && last.interactionId === m3.interactionId && last.kind === "tool" && m3.kind === "tool" && Array.isArray(lastBlocks) && lastBlocks.length > 0 && Array.isArray(mBlocks) && mBlocks.length > 0 && lastBlocks.every((b2) => b2.type === "tool-call") && mBlocks.every((b2) => b2.type === "tool-call") && lastBlocks[0].type === "tool-call" && mBlocks[0].type === "tool-call" && lastBlocks.every((b2) => b2.type === "tool-call" && b2.name === mBlocks[0].name) && mBlocks.every((b2) => b2.type === "tool-call" && b2.name === mBlocks[0].name));
-      const peerCompatible = !sameName ? false : !mBlocks[0].peerTarget ? true : Boolean(lastBlocks[0].peerIncoming) === Boolean(mBlocks[0].peerIncoming);
-      if (sameName && peerCompatible && last && lastBlocks && mBlocks) {
-        last.blocks = [...lastBlocks, ...mBlocks];
-        last.id = "".concat(last.id, "+").concat(m3.id);
-        spans[spans.length - 1].end = entryIndex;
+      const first = m3.kind === "tool" ? m3.blocks?.[0] : void 0;
+      if (first?.type === "tool-call" && m3.blocks && (m3.blocks.length === 1 || m3.blocks.every((b2) => b2.type === "tool-call" && b2.name === first.name))) {
+        if (group && last.interactionId === m3.interactionId && group.first.name === first.name && (!first.peerTarget || Boolean(group.first.peerIncoming) === Boolean(first.peerIncoming))) {
+          for (const block of m3.blocks) group.blocks.push(block);
+          last.id = "".concat(last.id, "+").concat(m3.id);
+          spans[spans.length - 1].end = entryIndex;
+          continue;
+        }
+        group = { first, blocks: m3.blocks.slice() };
       } else {
+        group = null;
         const canDedupeAdjacent = last?.id === m3.id && (m3.kind === "user" && last.kind === "user" || m3.kind === "agent" && last.kind === "agent" && last.who === m3.who);
         if (last && canDedupeAdjacent) {
           const lastSignature = textSignatureForMsg(last);
@@ -123759,9 +124008,9 @@ function extendChatMessages(previous3, entries, options = {}) {
             continue;
           }
         }
-        merged.push({ ...m3 });
-        spans.push({ start: entryIndex, end: entryIndex });
       }
+      merged.push(group ? { ...m3, blocks: group.blocks } : { ...m3 });
+      spans.push({ start: entryIndex, end: entryIndex });
     }
   }
   for (let index3 = Math.max(1, cut); index3 < merged.length; index3 += 1) {
@@ -124064,7 +124313,7 @@ var TranscriptTurn = import_react156.default.memo(function TranscriptTurn2({
   identity: identity2,
   previousDay,
   dayLabelNow,
-  suppressWorkedId,
+  suppressWorkedFor,
   workGraphActions,
   markdownUrlPolicy,
   approvalSnapshot,
@@ -124125,7 +124374,7 @@ var TranscriptTurn = import_react156.default.memo(function TranscriptTurn2({
         renderRowsWithReceipts(turn.messages, receipts, (rows2) => groupRoutineToolRows(rows2, (message) => message.kind === "tool" ? message.blocks : void 0).map((run) => {
           const rows3 = run.rows.map((m3) => /* @__PURE__ */ (0, import_jsx_runtime179.jsxs)(import_react156.default.Fragment, { children: [
             daySeparator(m3),
-            /* @__PURE__ */ (0, import_jsx_runtime179.jsx)(MessageRow, { message: m3, suppressWorked: m3.id === suppressWorkedId, workGraphActions, markdownUrlPolicy })
+            /* @__PURE__ */ (0, import_jsx_runtime179.jsx)(MessageRow, { message: m3, suppressWorked: m3 === suppressWorkedFor, workGraphActions, markdownUrlPolicy })
           ] }, m3.scrollRowId ?? m3.id));
           return /* @__PURE__ */ (0, import_jsx_runtime179.jsx)(import_react156.default.Fragment, { children: run.tools.length >= 2 ? /* @__PURE__ */ (0, import_jsx_runtime179.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: rows3 }) : rows3 }, run.rows[0].scrollRowId ?? run.rows[0].id);
         })),
@@ -124154,7 +124403,7 @@ var EarlierMessages = import_react156.default.memo(function EarlierMessages2({ e
       identity: identity2,
       previousDay: days[index3],
       dayLabelNow: now3,
-      suppressWorkedId: null,
+      suppressWorkedFor: null,
       workGraphActions: null,
       markdownUrlPolicy,
       approvalInteractionIds: NO_INTERACTIONS,
@@ -124188,7 +124437,6 @@ var TranscriptView = import_react156.default.memo(function TranscriptView2({
   messages,
   phase: phase2,
   liveSpeech,
-  lastAgentMessageId,
   workGraphActions,
   isLoadingHistory,
   hasOlderHistory,
@@ -124214,6 +124462,19 @@ var TranscriptView = import_react156.default.memo(function TranscriptView2({
   const receipts = useConversationReceipts(identity2, turns, turnMessages);
   const todayKey = transcriptDayKey((/* @__PURE__ */ new Date()).toISOString());
   const dayLabelNow = import_react156.default.useMemo(() => /* @__PURE__ */ new Date(), [todayKey]);
+  const working = import_react156.default.useMemo(() => {
+    if (!phase2) return null;
+    for (let i2 = turns.length - 1; i2 >= 0; i2--) {
+      const turn = turns[i2];
+      for (let j2 = turn.messages.length - 1; j2 >= 0; j2--) {
+        const message = turn.messages[j2];
+        if (message.kind === "agent" && message.source?.kind === "assistant") {
+          return message.workedFor ? { turn, message } : null;
+        }
+      }
+    }
+    return null;
+  }, [phase2, turns]);
   const setSize = windowStart > 0 || hasOlderHistory ? -1 : turns.length;
   const renderTurn = (offset, parkedHeight) => {
     const turn = windowedTurns[offset];
@@ -124225,7 +124486,7 @@ var TranscriptView = import_react156.default.memo(function TranscriptView2({
         identity: identity2,
         previousDay: previousDays[offset],
         dayLabelNow,
-        suppressWorkedId: phase2 ? lastAgentMessageId : null,
+        suppressWorkedFor: working?.turn === turn ? working.message : null,
         workGraphActions,
         markdownUrlPolicy,
         approvalSnapshot: approvalInteractions.has(offset) ? approvalSnapshot : void 0,
@@ -124736,12 +124997,6 @@ function ChatPane({
   const revealEarlier = import_react156.default.useCallback(() => {
     revealTurnsFrom(windowStart - TRANSCRIPT_WINDOW_STEP);
   }, [revealTurnsFrom, windowStart]);
-  const lastAgentMessageId = import_react156.default.useMemo(() => {
-    for (let i2 = messages.length - 1; i2 >= 0; i2 -= 1) {
-      if (messages[i2].kind === "agent" && messages[i2].source?.kind === "assistant") return messages[i2].id;
-    }
-    return null;
-  }, [messages]);
   revealScrollAnchorRef.current = (rowId) => {
     const index3 = turns.findIndex((turn) => turn.messages.some((message) => (message.scrollRowId ?? message.id) === rowId));
     if (index3 < 0) return false;
@@ -125194,7 +125449,6 @@ function ChatPane({
               messages,
               phase: phase2,
               liveSpeech: visibleLiveSpeech,
-              lastAgentMessageId,
               workGraphActions,
               isLoadingHistory,
               hasOlderHistory,
@@ -125929,6 +126183,7 @@ function PaneMenuIdentity({ value }) {
 }
 var PANE_MENU_ROW_HEIGHT = 30;
 var PANE_MENU_LABEL_HEIGHT = 28;
+var PANE_MENU_MARGIN = 4;
 var PANE_MENU_FALLBACK_HEIGHT = 440;
 var PANE_MENU_OVERSCAN = 6;
 var NO_PANELS = [];
@@ -125961,16 +126216,41 @@ function PaneMenuBody({
   const prompt = agentsOnly ? "Find an agent" : "Find a view or an agent";
   const navKinds = import_react157.default.useMemo(() => agentsOnly ? [] : workbenchNavKinds(visibleControls), [agentsOnly, visibleControls]);
   const operatorPanels = import_react157.default.useMemo(() => (sidebarButtons ?? []).filter((button) => button.id && button.label && operatorPanelPath(button.panel)), [sidebarButtons]);
-  const titledAgents = import_react157.default.useMemo(() => agents.map((agent) => {
-    const title = agentDisplayTitle(agent);
-    const search2 = [title, agent.label, agent.identity, agent.member_id, agent.role].join("\n").toLowerCase();
-    return { agent, title, search: search2 };
-  }), [agents]);
+  const searching = Boolean(needle);
+  const agentIndex = import_react157.default.useMemo(() => searching ? agents.map((agent) => {
+    const name2 = agentDisplayTitle(agent).toLowerCase();
+    const search2 = [
+      name2,
+      agent.label,
+      agent.identity,
+      agent.member_id,
+      agent.role,
+      agent.group,
+      agent.presentation_group,
+      agent.labels?.console_group,
+      agent.labels?.group,
+      agent.mob_id
+    ].join(" ").toLowerCase();
+    return { agent, name: name2, search: search2 };
+  }) : null, [agents, searching]);
   const rows2 = import_react157.default.useMemo(() => {
-    const views = navKinds.filter((kind) => !needle || NAV_LABEL[kind].toLowerCase().includes(needle));
-    const panels = agentsOnly ? [] : customPanels.filter((panel) => !needle || panel.title.toLowerCase().includes(needle));
-    const operators = agentsOnly ? [] : operatorPanels.filter((button) => !needle || button.label.toLowerCase().includes(needle));
-    const matching2 = needle ? titledAgents.filter((entry) => entry.search.includes(needle)) : titledAgents;
+    const words4 = needle.split(/\s+/);
+    const text24 = words4.join(" ");
+    const matches = (value) => words4.every((word2) => value.includes(word2));
+    const views = navKinds.filter((kind) => !needle || matches(NAV_LABEL[kind].toLowerCase()));
+    const panels = agentsOnly ? [] : customPanels.filter((panel) => !needle || matches(panel.title.toLowerCase()));
+    const operators = agentsOnly ? [] : operatorPanels.filter((button) => !needle || matches(button.label.toLowerCase()));
+    let matching2 = agents;
+    if (agentIndex) {
+      const exact = [];
+      const partial2 = [];
+      for (const { agent, name: name2, search: search2 } of agentIndex) {
+        if (!matches(search2)) continue;
+        const full = name2 === text24 || agent.identity?.toLowerCase() === text24 || agent.member_id.toLowerCase() === text24;
+        (full ? exact : partial2).push(agent);
+      }
+      matching2 = exact.concat(partial2);
+    }
     const out = [];
     if (views.length || panels.length || operators.length) {
       out.push({ kind: "label", key: "label:views", text: "Views" });
@@ -125980,10 +126260,10 @@ function PaneMenuBody({
     }
     if (matching2.length > 0) {
       out.push({ kind: "label", key: "label:agents", text: "Agents", count: matching2.length });
-      for (const { agent, title } of matching2) out.push({ kind: "agent", key: "agent:".concat(agent.identity || agent.member_id), agent, title });
+      for (const agent of matching2) out.push({ kind: "agent", key: "agent:".concat(agent.identity || agent.member_id), agent });
     }
     return out;
-  }, [agentsOnly, customPanels, navKinds, needle, operatorPanels, titledAgents]);
+  }, [agentsOnly, customPanels, navKinds, needle, operatorPanels, agents, agentIndex]);
   const { options, tops, optionIndexes, byKey, total } = import_react157.default.useMemo(() => {
     const options2 = [];
     const optionIndexes2 = [];
@@ -126017,9 +126297,12 @@ function PaneMenuBody({
   const viewport = listHeight || PANE_MENU_FALLBACK_HEIGHT;
   const activeTop = activeOption ? tops[activeOption.index] : void 0;
   import_react157.default.useLayoutEffect(() => {
+    pointer.current = false;
+  }, [viewport]);
+  import_react157.default.useLayoutEffect(() => {
     const list5 = listRef.current;
     if (!list5 || activeTop === void 0 || pointer.current) return;
-    const bottom = activeTop + PANE_MENU_ROW_HEIGHT + 8;
+    const bottom = activeTop + PANE_MENU_ROW_HEIGHT + 2 * PANE_MENU_MARGIN;
     if (activeTop < list5.scrollTop) list5.scrollTop = activeIndex === 0 ? 0 : activeTop;
     else if (bottom > list5.scrollTop + viewport) list5.scrollTop = bottom - viewport;
     setScrollTop(list5.scrollTop);
@@ -126034,7 +126317,23 @@ function PaneMenuBody({
     else onPick(buildDockTarget2(row3.agent));
   };
   const optionId = (index3) => "".concat(id, "-option-").concat(index3);
+  const followScroll = (event) => {
+    const scroll = event.currentTarget.scrollTop;
+    setScrollTop(scroll);
+    if (activeTop === void 0) return;
+    const first = scroll - PANE_MENU_MARGIN;
+    const last = first + viewport - PANE_MENU_ROW_HEIGHT;
+    if (activeTop >= first && activeTop <= last) return;
+    const above = activeTop < first;
+    const edge = lowerBound(tops, above ? first : Math.floor(last) + 1);
+    const next = (optionIndexes[edge] ?? options.length) - (above ? 0 : 1);
+    if (options[next] && next !== activeIndex) {
+      pointer.current = true;
+      setActive(next);
+    }
+  };
   const onSearchKeyDown = (event) => {
+    if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey) return;
     if (event.nativeEvent.isComposing || event.keyCode === 229 || options.length === 0) return;
     pointer.current = false;
     if (!query && (event.key === "Home" || event.key === "End")) {
@@ -126077,6 +126376,7 @@ function PaneMenuBody({
           {
             label: prompt,
             placeholder: prompt,
+            autoComplete: "off",
             value: query,
             onChange: (value) => {
               setQuery(value);
@@ -126102,7 +126402,7 @@ function PaneMenuBody({
             className: "pane-menu__list",
             role: rows2.length ? "listbox" : void 0,
             "aria-label": rows2.length ? agentsOnly ? "Agents" : "Views and agents" : void 0,
-            onScroll: (event) => setScrollTop(event.currentTarget.scrollTop),
+            onScroll: followScroll,
             children: rows2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime180.jsx)("div", { className: "pane-menu__empty", role: "status", children: needle ? 'Nothing matches "'.concat(query.trim(), '".') : agentsOnly ? "No agents available." : "No views or agents available." }) : /* @__PURE__ */ (0, import_jsx_runtime180.jsx)("div", { className: "pane-menu__space", style: { height: "".concat(total, "px") }, children: rows2.slice(start2, end).map((row3, offset) => {
               const index3 = start2 + offset;
               const top = tops[index3] ?? 0;
@@ -126166,7 +126466,7 @@ function PaneMenuBody({
                         className: "pane-menu__mark"
                       }
                     ),
-                    /* @__PURE__ */ (0, import_jsx_runtime180.jsx)("span", { className: "pane-menu__name", children: /* @__PURE__ */ (0, import_jsx_runtime180.jsx)(NumberedName, { children: row3.title }) }),
+                    /* @__PURE__ */ (0, import_jsx_runtime180.jsx)("span", { className: "pane-menu__name", children: /* @__PURE__ */ (0, import_jsx_runtime180.jsx)(NumberedName, { children: agentDisplayTitle(row3.agent) }) }),
                     /* @__PURE__ */ (0, import_jsx_runtime180.jsx)(PaneMenuIdentity, { value: row3.agent.identity || row3.agent.member_id })
                   ]
                 },
@@ -126857,8 +127157,8 @@ function besideActions(state, target2) {
 }
 function buildConsoleNavigation(host, offered) {
   const offers = new Set(offered);
-  const run = (current, actions3) => {
-    for (const action2 of actions3) current.dispatch(action2);
+  const run = (current, actions4) => {
+    for (const action2 of actions4) current.dispatch(action2);
   };
   const showView = (current, kind) => run(current, showViewActions(current.dockState(), current.viewTarget(kind)));
   const navigation = {
@@ -127008,7 +127308,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "1ff185adbf92".trim() : "";
+  const named = true ? "bb37c750a6f1".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page3) {
@@ -129757,12 +130057,12 @@ function normalizeConsoleVariant(value) {
 function normalizeDockPreset(value) {
   return value === "single" || value === "two_columns" || value === "two_rows" || value === "grid" ? value : null;
 }
-function actionLabel(actions3, key, fallback) {
-  const value = actions3?.[key];
+function actionLabel(actions4, key, fallback) {
+  const value = actions4?.[key];
   return typeof value === "string" && value.trim() ? value.trim() : fallback;
 }
-function actionVisible(actions3, key) {
-  return actions3?.[key] !== false;
+function actionVisible(actions4, key) {
+  return actions4?.[key] !== false;
 }
 function normalizeConsoleInspectResult(value) {
   const view = normalizeConsoleInspectView(value);
@@ -130834,10 +131134,10 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const togglePinnedAgent = import_react164.default.useCallback((agent, renderedFamilyPinIds) => {
     const pinId = sidebarAgentPinId2(agent);
     const next = new Set(readSidebarStringSet(browserLocalStorage(), sidebarAgentPinsStorageKey) ?? pinnedAgentIdsRef.current);
-    const familyPinIds = renderedFamilyPinIds && renderedFamilyPinIds.size > 0 ? renderedFamilyPinIds : sidebarPinnedFamilyPinIds(agent, agents);
-    const familyPinned = Array.from(familyPinIds).some((id) => next.has(id));
+    const familyPinIds2 = renderedFamilyPinIds && renderedFamilyPinIds.size > 0 ? renderedFamilyPinIds : sidebarPinnedFamilyPinIds(agent, agents);
+    const familyPinned = Array.from(familyPinIds2).some((id) => next.has(id));
     if (next.has(pinId) || next.has(agent.member_id) || familyPinned) {
-      for (const id of familyPinIds) next.delete(id);
+      for (const id of familyPinIds2) next.delete(id);
     } else {
       next.add(pinId);
     }
@@ -132042,10 +132342,18 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       const logVersionsAtRequest = new Map(
         Object.entries(identityLogRef.current).map(([identity2, log]) => [identity2, log.version])
       );
+      const parallelModules = consoleTransport.mobAddressing?.enabled || !agentsRef.current.some((agent) => agent.identity);
       const [experienceJson, modulesJson] = await Promise.all([
         consoleTransport.loadExperience(),
-        consoleTransport.loadModules?.() ?? Promise.resolve({ modules: [] })
+        parallelModules ? consoleTransport.loadModules?.() : void 0
       ]);
+      let nextAgents = normalizeAgents(experienceJson, []);
+      if (!nextAgents.length) {
+        const fallback = parallelModules ? modulesJson : await consoleTransport.loadModules?.();
+        if (Array.isArray(fallback?.modules) && fallback.modules.length) {
+          nextAgents = normalizeAgents(experienceJson, fallback.modules.map(String));
+        }
+      }
       if (!observeScope(experienceJson.storage_scope?.trim() || void 0)) return [];
       if (answeredAgain) {
         instanceCaller.bind(answeredAgain.whoami);
@@ -132055,8 +132363,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       if (typeof configuredTimeoutMs === "number" && Number.isFinite(configuredTimeoutMs) && configuredTimeoutMs > 0) {
         consoleFetchTimeoutMsRef.current = configuredTimeoutMs;
       }
-      const loadedModules = Array.isArray(modulesJson.modules) ? modulesJson.modules.map(String) : [];
-      const nextAgents = normalizeAgents(experienceJson, loadedModules);
       setError(null);
       setExperience(experienceJson);
       setTopologyRosterFailure(null);
@@ -133923,8 +134229,24 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   );
   const refreshMemoryDataRef = import_react164.default.useRef(refreshMemoryData);
   refreshMemoryDataRef.current = refreshMemoryData;
-  const memoryPanelDockedRef = import_react164.default.useRef(false);
-  memoryPanelDockedRef.current = visiblePanelTargets.some((target2) => target2.kind === "memory");
+  const memoryOnScreen = visiblePanelTargets.some((target2) => target2.kind === "memory");
+  const scheduleMemoryRefreshRef = import_react164.default.useRef(null);
+  import_react164.default.useLayoutEffect(() => {
+    if (!memoryOnScreen) return;
+    let timer3 = null;
+    scheduleMemoryRefreshRef.current = () => {
+      if (timer3 !== null) return;
+      timer3 = window.setTimeout(() => {
+        timer3 = null;
+        void refreshMemoryDataRef.current().catch(() => {
+        });
+      }, 250);
+    };
+    return () => {
+      scheduleMemoryRefreshRef.current = null;
+      if (timer3 !== null) window.clearTimeout(timer3);
+    };
+  }, [memoryOnScreen, teamVisit]);
   const dockedChatIdentitiesRef = import_react164.default.useRef([]);
   dockedChatIdentitiesRef.current = dock.viewState.panels.flatMap((panel) => {
     const target2 = panel.target;
@@ -133932,7 +134254,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   });
   const visibleTargetsRef = import_react164.default.useRef(visiblePanelTargets);
   visibleTargetsRef.current = visiblePanelTargets;
-  const memoryRefreshTimerRef = import_react164.default.useRef(null);
   const workGraphPanelDockedRef = import_react164.default.useRef(false);
   workGraphPanelDockedRef.current = visiblePanelTargets.some((target2) => target2.kind === "workgraph");
   const timelineScopeRef = import_react164.default.useRef(null);
@@ -134044,13 +134365,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         notePanelEvent();
         scheduleExperienceRefreshRef.current(signal, visibleTurn);
       }
-      if (frame2.event.startsWith("memory.") && memoryPanelDockedRef.current && memoryRefreshTimerRef.current === null) {
-        memoryRefreshTimerRef.current = window.setTimeout(() => {
-          memoryRefreshTimerRef.current = null;
-          void refreshMemoryDataRef.current().catch(() => {
-          });
-        }, 250);
-      }
+      if (frame2.event.startsWith("memory.")) scheduleMemoryRefreshRef.current?.();
       if (isWorkGraphSignalFrame(frame2) && workGraphPanelDockedRef.current) {
         workGraphRefreshScheduleRef.current?.signal("ledger");
       }
@@ -134099,8 +134414,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         window.clearTimeout(timer3);
       for (const timer3 of Object.values(refreshTimersRef.current))
         window.clearTimeout(timer3);
-      if (memoryRefreshTimerRef.current !== null)
-        window.clearTimeout(memoryRefreshTimerRef.current);
     };
   }, []);
   function scheduleMember(link3) {
@@ -135633,7 +135946,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     return /* @__PURE__ */ (0, import_jsx_runtime182.jsx)(
       HealthPanel,
       {
-        identities: snapshot?.identities || [],
+        identities: snapshot?.identities,
+        onRetry: loadExperience,
         stateLabel: identityStateLabel,
         agents,
         team: snapshot ? {
@@ -136401,6 +136715,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
               railVisible ? /* @__PURE__ */ (0, import_jsx_runtime182.jsx)(
                 SignalsRail,
                 {
+                  routingOffered: visibleControls.includes("routing"),
                   onExpand: layout.toggleRail,
                   onNavigate: layout.drawer ? layout.navigate : void 0,
                   frames: timelineScope.activity.recent(),

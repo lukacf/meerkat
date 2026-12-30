@@ -146,15 +146,20 @@ export function normalizeAgents(
   const identityStatusRows = Array.isArray(experience?.identity_status?.rows)
     ? experience.identity_status.rows
     : [];
-  const normalizedIdentityStatusRows = identityStatusRows
-    .map((entry) => normalizeIdentityStatusRow(entry))
-    .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
-  const identityStatusByIdentity = new Map(
-    normalizedIdentityStatusRows.map((row) => [row.identity, row] as const),
-  );
-
   const snapshotAgents = experience?.agent_sidebar?.live_snapshot?.agents;
   if (Array.isArray(snapshotAgents) && snapshotAgents.length > 0) {
+    const normalizedIdentityStatusRows: IdentityStatusRow[] = [];
+    const identityStatusByIdentity = new Map<string, IdentityStatusRow>();
+    // Model capabilities only exist on the raw status. Preserve the first
+    // matching row for them and the last matching row for normalized fields.
+    const firstRawStatus = new Map<string | undefined, IdentityStatusRow>();
+    for (const entry of identityStatusRows) {
+      const row = normalizeIdentityStatusRow(entry);
+      if (!firstRawStatus.has(row?.identity)) firstRawStatus.set(row?.identity, entry);
+      if (!row) continue;
+      normalizedIdentityStatusRows.push(row);
+      identityStatusByIdentity.set(row.identity, row);
+    }
     const agents: ConsoleAgent[] = snapshotAgents.map((entry: ConsoleExperienceAgentSnapshotRow) => {
       const entryIdentity = typeof entry.identity === "string" ? entry.identity.trim() : "";
       const entryMemberId = typeof entry.member_id === "string" ? entry.member_id.trim() : "";
@@ -181,10 +186,7 @@ export function normalizeAgents(
       const responsePhase = normalizeResponsePhase(entry.response_phase);
       const modelCapabilities = entry.model_capabilities !== undefined
         ? normalizeModelCapabilities(entry)
-        : normalizeModelCapabilities(identityStatusRows.find((row) => {
-          const normalized = normalizeIdentityStatusRow(row);
-          return normalized?.identity === statusRow?.identity;
-        }));
+        : normalizeModelCapabilities(firstRawStatus.get(statusRow?.identity));
 
       return {
         ...(statusRow?.identity

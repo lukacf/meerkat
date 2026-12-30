@@ -34,7 +34,7 @@ import { reachabilityWords } from "./AgentDetailsPanel";
 import type { ConsoleAgent } from "../types";
 import { agentHealth, type AgentHealth, type AgentHealthKind } from "../lib/agent-status";
 import { useActivityLedger } from "../lib/activity-ledger";
-import { HOUR_MS, agentActivity, healthReason, hourCeiling, hourLabel, seriesWords, type AgentActivity } from "../lib/agent-activity";
+import { HOUR_MS, agentLiveActivity, healthReason, hourCeiling, hourLabel, hourlyActivity, seriesWords, type AgentLiveActivity } from "../lib/agent-activity";
 import { useMeasuredWidth } from "../lib/use-element-width";
 
 /** The team facts Health reads besides its agents (`health_overview.live_snapshot`). */
@@ -79,14 +79,14 @@ interface HealthEntry {
   identity: string;
   name: string;
   health: AgentHealth;
-  activity: AgentActivity;
+  activityKey: string;
   reason: string;
 }
 
 /** The status fields of a health row, with the member state the console
  * shows (the repair hold reads "needs repair") and, from the roster, the
  * response phase that says a busy agent is working. */
-function healthOf(row: IdentityStatusRow, label: string, agent: ConsoleAgent | undefined, activity: AgentActivity): AgentHealth {
+function healthOf(row: IdentityStatusRow, label: string, agent: ConsoleAgent | undefined, activity: AgentLiveActivity): AgentHealth {
   const state = label.trim().toLowerCase() === "needs repair" ? "needs_repair" : label;
   return agentHealth(
     {
@@ -131,6 +131,29 @@ function teamFact(team: HealthTeamSnapshot | null | undefined): SummaryFact | nu
   return null;
 }
 
+function HealthUnavailable({ onRetry }: { onRetry?: () => Promise<unknown> }) {
+  const [state, setState] = React.useState<"idle" | "pending" | "failed">("idle");
+  const retry = async () => {
+    if (!onRetry || state === "pending") return;
+    setState("pending");
+    try {
+      await onRetry();
+      setState("idle");
+    } catch {
+      setState("failed");
+    }
+  };
+  return (
+    <EmptyState
+      kind={state === "failed" ? "error" : "unavailable"}
+      role="status"
+      title="Agent health is unavailable"
+      body={state === "failed" ? "Couldn’t refresh health. Check your connection and try again." : "The latest update didn’t include agent health."}
+      action={onRetry && <Button size="sm" onClick={retry} disabled={state === "pending"}>{state === "pending" ? "Retrying…" : "Retry"}</Button>}
+    />
+  );
+}
+
 /**
  * Health (console v2 spec B11): is every agent healthy, and if not, which
  * and since when. A glance strip of counts by health, one tile per agent
@@ -140,6 +163,7 @@ function teamFact(team: HealthTeamSnapshot | null | undefined): SummaryFact | nu
  */
 export function HealthPanel({
   identities,
+  onRetry,
   stateLabel,
   onOpen,
   canOpen,
@@ -147,7 +171,9 @@ export function HealthPanel({
   team,
   now,
 }: {
-  identities: IdentityStatusRow[];
+  /** A missing list is an unavailable observation. An empty list is a real count. */
+  identities: IdentityStatusRow[] | undefined;
+  onRetry?: () => Promise<unknown>;
   stateLabel: (row: IdentityStatusRow) => string;
   onOpen?: (identity: string) => void;
   /** Whether a row's agent has details to open; rows that cannot open are
@@ -160,7 +186,8 @@ export function HealthPanel({
   now?: () => number;
 }): React.JSX.Element {
   const directory = useAgentDirectory();
-  const ledger = useActivityLedger({ tickMs: 30_000 });
+  const rows = team?.unobserved?.fields.includes("identities") ? undefined : identities;
+  const ledger = useActivityLedger({ tickMs: 30_000, paused: !rows?.length });
   const nowMs = now ? now() : ledger.nowMs;
   const [density, setDensity] = usePanelDensity("health");
   const [showIds, setShowIds] = useShowTechnicalIds("health");
@@ -181,20 +208,21 @@ export function HealthPanel({
   };
 
   const entries = React.useMemo(() => {
+    if (!rows?.length) return [];
     const byKey = new Map<string, ConsoleAgent>();
     for (const agent of agents || []) {
       for (const key of [agent.identity, agent.member_id, agent.agent_id]) if (key) byKey.set(key, agent);
     }
-    return identities
+    return rows
       .map((row): HealthEntry => {
         const agent = byKey.get(row.identity);
-        const activity = agentActivity(ledger, {
+        const activity = agentLiveActivity(ledger, {
           identity: row.identity,
           member_id: agent?.member_id || row.identity,
           agent_id: agent?.agent_id || row.identity,
           last_activity_ms: row.last_activity_ms ?? agent?.last_activity_ms,
           progress: row.progress ?? agent?.progress,
-        }, nowMs);
+        });
         const health = healthOf(row, stateLabel(row), agent, activity);
         const progress = row.progress ?? agent?.progress;
         return {
@@ -202,7 +230,7 @@ export function HealthPanel({
           identity: row.identity,
           name: titleOf(row),
           health,
-          activity,
+          activityKey: activity.key,
           reason: healthReason(health, {
             progress,
             unobserved: row.unobserved,
@@ -214,23 +242,22 @@ export function HealthPanel({
       })
       .sort((left, right) => KIND_ORDER[left.health.kind] - KIND_ORDER[right.health.kind] || compareDisplayNames(left.name, right.name));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [identities, agents, ledger.version, nowMs, directory, stateLabel]);
+  }, [rows, agents, ledger, nowMs, directory, stateLabel]);
 
-  const count = (...kinds: AgentHealthKind[]) => entries.filter((entry) => kinds.includes(entry.health.kind)).length;
-  const healthy = count("healthy");
-  const working = count("working");
-  const degraded = count("degraded");
-  const stalled = count("stalled");
-  const broken = count("broken");
-  const repair = count("needs_repair");
-  const unobserved = count("unobserved");
-  const retired = count("retired", "retiring");
-  const members = entries.length - retired;
+  const counts = React.useMemo(() => {
+    const totals: Record<AgentHealthKind, number> = {
+      healthy: 0, working: 0, degraded: 0, stalled: 0, broken: 0, needs_repair: 0, unobserved: 0, retired: 0, retiring: 0,
+    };
+    for (const entry of entries) totals[entry.health.kind]++;
+    return totals;
+  }, [entries]);
+  const { healthy, working, degraded, stalled, broken, needs_repair: repair, unobserved } = counts;
+  const members = entries.length - counts.retired - counts.retiring;
   const modules = moduleNames(team?.loadedModules);
   const moduleCount = team?.loadedModuleCount ?? (team?.loadedModules ? modules.length : undefined);
 
   const summary: Array<SummaryFact | null> = [
-    { key: "agents", text: plural(entries.length, "agent"), testId: "health-summary:agents" },
+    rows ? { key: "agents", text: plural(entries.length, "agent"), testId: "health-summary:agents" } : null,
     healthy ? { key: "healthy", text: `${healthy} healthy`, testId: "health-summary:healthy" } : null,
     working ? { key: "working", text: `${working} working`, tone: "live", testId: "health-summary:working" } : null,
     degraded ? { key: "degraded", text: `${degraded} degraded`, tone: "warn", testId: "health-summary:degraded" } : null,
@@ -255,7 +282,6 @@ export function HealthPanel({
     });
   }, [entries, filter, query]);
   const range = pageRange(filtered.length, PAGE_SIZE, page);
-  const tiles = filtered.slice(range.start, range.end);
   // A new query, view or status starts at the first results. A refresh
   // with fewer rows clamps the page without resetting a reader mid-page.
   React.useLayoutEffect(() => {
@@ -268,21 +294,30 @@ export function HealthPanel({
     ? Math.max(12, Math.min(20, Math.floor((heatWidth - HEAT_LABEL_WIDTH) / 24) - 3))
     : 12;
   const endMs = hourCeiling(nowMs);
-  const scale = React.useMemo(() => hourly ? heatLevels(filtered.flatMap(entry => entry.activity.hourly)) : undefined, [filtered, hourly]);
-  const heat = React.useMemo(() => {
+  // Only the hourly view ranks and scales across pages. Card trends
+  // read just the visible agents, including the small team's shared chart.
+  const start = hourly ? 0 : range.start;
+  const end = hourly ? filtered.length : range.end;
+  const tiles = React.useMemo(() => filtered.slice(start, end).map(entry => ({
+    entry, values: hourlyActivity(ledger, entry.activityKey, "events", endMs),
+  })), [filtered, start, end, ledger, endMs]);
+  const scale = React.useMemo(() => hourly ? heatLevels(tiles.flatMap(tile => tile.values)) : undefined, [tiles, hourly]);
+  const ranked = React.useMemo(() => {
     if (large && !hourly) return null;
-    const ranked = filtered
-      .map(entry => ({ entry, total: entry.activity.hourly.reduce((sum, value) => sum + value, 0) }))
-      .sort((left, right) => right.total - left.total || compareDisplayNames(left.entry.name, right.entry.name))
-      .slice(range.start, range.end);
+    return tiles
+      .map(tile => ({ ...tile, total: tile.values.reduce((sum, value) => sum + value, 0) }))
+      .sort((left, right) => right.total - left.total || compareDisplayNames(left.entry.name, right.entry.name));
+  }, [tiles, large, hourly]);
+  const heat = React.useMemo(() => {
+    if (!ranked) return null;
     return {
-      rows: ranked.map(({ entry }) => ({
-        key: entry.identity, label: entry.name, values: entry.activity.hourly,
+      rows: ranked.slice(range.start, range.end).map(({ entry, values }) => ({
+        key: entry.identity, label: entry.name, values,
         onOpen: hourly && onOpen && (!canOpen || canOpen(entry.identity)) ? () => onOpen(entry.identity) : undefined,
       })),
-      busiest: ranked[0],
+      busiest: ranked[range.start],
     };
-  }, [filtered, large, hourly, range.start, range.end, onOpen, canOpen]);
+  }, [ranked, hourly, range.start, range.end, onOpen, canOpen]);
   const heatColumns = React.useMemo(
     () => Array.from({ length: 24 }, (_, index) => hourLabel(endMs - (24 - index) * HOUR_MS)),
     [endMs],
@@ -311,10 +346,10 @@ export function HealthPanel({
     onDensityChange: setDensity,
     showTechnicalIds: showIds,
     onShowTechnicalIdsChange: setShowIds,
-    getCopyData: () => ({
+    getCopyData: rows ? () => ({
       team: team ?? null,
       agents: entries.map((entry) => ({ identity: entry.identity, name: entry.name, health: entry.health.kind, reason: entry.reason })),
-    }),
+    }) : undefined,
     testIdPrefix: "health",
   });
 
@@ -326,7 +361,7 @@ export function HealthPanel({
         title="Health"
         summary={summary}
         summaryTestId="health-summary"
-        view={large || hourly ? {
+        view={large || (hourly && entries.length > 0) ? {
           ariaLabel: "Health view",
           value: view,
           onChange: (next: "cards" | "hourly") => { setPage(0); setView(next); },
@@ -363,7 +398,9 @@ export function HealthPanel({
         </FilterBar>
       )}
       <PanelBody className="health__body" scrollRef={bodyRef}>
-        {entries.length === 0 ? (
+        {!rows ? (
+          <HealthUnavailable onRetry={onRetry} />
+        ) : entries.length === 0 ? (
           <EmptyState
             illustration="agents"
             title="No agents to report on yet"
@@ -387,7 +424,7 @@ export function HealthPanel({
                 />
               ) : (
                 <ul className="health__tiles">
-                  {tiles.map((entry) => {
+                  {tiles.map(({ entry, values }) => {
                     const openable = Boolean(onOpen) && (canOpen ? canOpen(entry.identity) : true);
                     const unobservedReason = entry.health.kind === "unobserved" && entry.row.unobserved?.reason;
                     return (
@@ -404,8 +441,8 @@ export function HealthPanel({
                           status={<StatusPill tone={entry.health.tone}>{entry.health.word}</StatusPill>}
                           now={{ text: unobservedReason ? `Not observed: ${String(unobservedReason).replace(/_/g, " ")}` : entry.reason, live: entry.health.kind === "working" }}
                           trend={{
-                            values: entry.activity.hourly,
-                            label: seriesWords(entry.activity.hourly, entry.activity.endMs, "event"),
+                            values,
+                            label: seriesWords(values, endMs, "event"),
                             live: entry.health.kind === "working",
                             kind: "bars",
                           }}

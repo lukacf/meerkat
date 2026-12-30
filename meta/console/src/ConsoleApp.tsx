@@ -3821,10 +3821,23 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       const logVersionsAtRequest = new Map(
         Object.entries(identityLogRef.current).map(([identity, log]) => [identity, log.version] as const),
       );
+      // Keep startup and module-only rosters parallel. On a gateway hosting
+      // multiple mobs the connection takes the new doors before the page
+      // takes both answers, so preserve that handoff too. For a single mob
+      // with a populated roster the modules are only an empty-list fallback.
+      const parallelModules = consoleTransport.mobAddressing?.enabled ||
+        !agentsRef.current.some(agent => agent.identity);
       const [experienceJson, modulesJson] = await Promise.all([
         consoleTransport.loadExperience(),
-        consoleTransport.loadModules?.() ?? Promise.resolve({ modules: [] }),
+        parallelModules ? consoleTransport.loadModules?.() : undefined,
       ]);
+      let nextAgents = normalizeAgents(experienceJson, []);
+      if (!nextAgents.length) {
+        const fallback = parallelModules ? modulesJson : await consoleTransport.loadModules?.();
+        if (Array.isArray(fallback?.modules) && fallback.modules.length) {
+          nextAgents = normalizeAgents(experienceJson, fallback.modules.map(String));
+        }
+      }
       if (!observeScope(experienceJson.storage_scope?.trim() || undefined)) return [];
       if (answeredAgain) {
         instanceCaller.bind(answeredAgain.whoami);
@@ -3838,10 +3851,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       ) {
         consoleFetchTimeoutMsRef.current = configuredTimeoutMs;
       }
-      const loadedModules = Array.isArray(modulesJson.modules)
-        ? modulesJson.modules.map(String)
-        : [];
-      const nextAgents = normalizeAgents(experienceJson, loadedModules);
       // A periodic refresh can recover a failed initial read without
       // requiring a manual retry or a page reload.
       setError(null);
@@ -6307,8 +6316,25 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   // one re-read, and gated on a memory panel actually being docked.
   const refreshMemoryDataRef = React.useRef(refreshMemoryData);
   refreshMemoryDataRef.current = refreshMemoryData;
-  const memoryPanelDockedRef = React.useRef(false);
-  memoryPanelDockedRef.current = visiblePanelTargets.some((target) => target.kind === "memory");
+  const memoryOnScreen = visiblePanelTargets.some((target) => target.kind === "memory");
+  const scheduleMemoryRefreshRef = React.useRef<(() => void) | null>(null);
+  React.useLayoutEffect(() => {
+    if (!memoryOnScreen) return;
+    // The timer belongs to this visit. Do not spend a burst from one
+    // team on another, or delay the next team's first event behind it.
+    let timer: number | null = null;
+    scheduleMemoryRefreshRef.current = () => {
+      if (timer !== null) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        void refreshMemoryDataRef.current().catch(() => {});
+      }, 250);
+    };
+    return () => {
+      scheduleMemoryRefreshRef.current = null;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [memoryOnScreen, teamVisit]);
   // Identities with a docked chat, read by the mount-scoped stream
   // subscription when it repairs after a replay gap.
   const dockedChatIdentitiesRef = React.useRef<string[]>([]);
@@ -6318,7 +6344,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   });
   const visibleTargetsRef = React.useRef(visiblePanelTargets);
   visibleTargetsRef.current = visiblePanelTargets;
-  const memoryRefreshTimerRef = React.useRef<number | null>(null);
   // The WorkGraph panel is refreshed by its schedule while it is docked:
   // live workgraph signals (workgraph.* frames or workgraph_* tool
   // completions) owe it a refresh, and so, less often, does other activity.
@@ -6488,16 +6513,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         notePanelEvent();
         scheduleExperienceRefreshRef.current(signal, visibleTurn);
       }
-      if (
-        frame.event.startsWith("memory.") &&
-        memoryPanelDockedRef.current &&
-        memoryRefreshTimerRef.current === null
-      ) {
-        memoryRefreshTimerRef.current = window.setTimeout(() => {
-          memoryRefreshTimerRef.current = null;
-          void refreshMemoryDataRef.current().catch(() => {});
-        }, 250);
-      }
+      if (frame.event.startsWith("memory.")) scheduleMemoryRefreshRef.current?.();
       if (isWorkGraphSignalFrame(frame) && workGraphPanelDockedRef.current) {
         // The ledger changed: the schedule owes the docked panel a refresh
         // (one in flight, one owed, a floor between two).
@@ -6558,8 +6574,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         window.clearTimeout(timer);
       for (const timer of Object.values(refreshTimersRef.current))
         window.clearTimeout(timer);
-      if (memoryRefreshTimerRef.current !== null)
-        window.clearTimeout(memoryRefreshTimerRef.current);
     };
   }, []);
 
@@ -8541,7 +8555,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     const openable = new Set(agents.flatMap(agent => [agent.identity, agent.member_id]));
     return (
       <HealthPanel
-        identities={snapshot?.identities || []}
+        identities={snapshot?.identities}
+        onRetry={loadExperience}
         stateLabel={identityStateLabel}
         agents={agents}
         team={snapshot ? {
@@ -9366,6 +9381,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         </main>
         {railVisible ? (
           <SignalsRail
+            routingOffered={visibleControls.includes("routing")}
             onExpand={layout.toggleRail}
             onNavigate={layout.drawer ? layout.navigate : undefined}
             frames={timelineScope.activity.recent()}

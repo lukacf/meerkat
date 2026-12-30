@@ -400,6 +400,57 @@ describe("empty shared-console panels", () => {
     };
   }
 
+  it.each(["stay", "hide", "switch"])("scopes delayed memory events to the visible team (%s)", async (action) => {
+    const harness = transport();
+    harness.loadExperience = async () => ({
+      ...experience(),
+      panel_runtimes: ["alpha", "beta"].map(key => ({ key, label: key, namespace: key, memory: true, workgraph: true })),
+      memory: { available: true, can_read: true },
+      workgraph: { available: true, can_view: true, can_manage: false },
+    }) as never;
+    const run = harness.executeCommand;
+    const reads: unknown[] = [];
+    harness.executeCommand = async input => {
+      // Count full reads, excluding the two one-row permission probes.
+      if (input.command === "listMemoryRecords" && !input.params?.scope) reads.push(input.params?.runtime_key);
+      return run(input);
+    };
+    const view = render(<ConsoleApp baseUrl="" transport={harness} />);
+    fireEvent.click(await view.findByRole("button", { name: "Memory" }));
+    await view.findByTestId("memory-refresh");
+    expect(reads).toContain("alpha");
+    vi.useFakeTimers();
+    try {
+      const burst = async (start: number) => act(async () => {
+        for (let i = start; i < start + 5; i++) {
+          harness.live?.({
+            id: `commit-${i}`, event: "memory.committed", identity: CHAT, interactionId: "memory",
+            timestampMs: Date.now(), cursor: `console:${i}`, data: {},
+          });
+        }
+      });
+      await burst(2000);
+      await wait(100);
+      if (action === "hide") {
+        await act(async () => { fireEvent.click(view.getByTestId("nav:workgraph")); });
+        expect(view.queryByTestId("memory-refresh")).toBeNull();
+      }
+      if (action === "switch") {
+        await act(async () => { fireEvent.change(view.getByRole("combobox", { name: "Memory team" }), { target: { value: "beta" } }); });
+        expect(reads).toContain("beta");
+        await burst(3000);
+      }
+      reads.length = 0;
+      await wait(150);
+      expect(reads).toEqual(action === "stay" ? ["alpha"] : []);
+      await wait(100);
+      if (action === "switch") expect(reads).toEqual(["beta"]);
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     ["Memory", "Memory team", "listMemoryRecords", "memory-refresh"],
     ["WorkGraph", "Work Graph team", "workgraphSnapshot", "workgraph-panel-refresh"],

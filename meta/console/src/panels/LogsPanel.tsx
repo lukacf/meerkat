@@ -80,6 +80,7 @@ interface LogsPanelProps {
 }
 
 type LevelFilter = "all" | LogLevel;
+type NameOf = (key: string) => string;
 
 // Internal boundaries belong to the following bar. Only the end of the
 // last bar is inclusive. Remember that end even while live time advances.
@@ -140,12 +141,128 @@ function DetailFacts({ entry, directory }: { entry: ActivityEntry; directory: Ag
 
 /** The source already has a column. Keep other speakers and recipients
  * in the sentence, including an operator asking the source to act. */
-function logWords(entry: ActivityEntry, actor: string | null, sentence: string, nameOf: (id: string) => string) {
+function logWords(entry: ActivityEntry, actor: string | null, sentence: string, nameOf: NameOf) {
   const subject = entry.segments[0];
   if (!actor || !subject || typeof subject === "string" || subject.agent !== actor) return sentence;
   const predicate = sentence.slice(nameOf(actor).length);
   return predicate.startsWith(" ") && predicate.trim() ? predicate.trimStart() : sentence;
 }
+
+// New events shift the visible positions and the indexes used on click.
+// Keep those on the wrappers so the cells only need the immutable entry
+// and the current directory.
+const LogCells = React.memo(function LogCells({ entry, nameOf }: { entry: ActivityEntry; nameOf: NameOf }) {
+  const frame = entry.frame;
+  const identity = frame.identity?.trim() || "";
+  const source = identity && identity !== "_system" ? nameOf(identity) : null;
+  const rowLevel = logLevel(entry);
+  const sentence = entrySentence(entry, nameOf);
+  const duration = formatLogDuration(entry.durationMs);
+  return (
+    <>
+      <span className="logline__chevron" aria-hidden="true" />
+      <span className="logline__t" title={formatAbsoluteTime(entry.atMs) || undefined}>{formatLogTime(entry.atMs)}</span>
+      <span className={`logline__lvl logline__lvl--${rowLevel}`}>
+        <StatusMark tone={levelTone(rowLevel)} />
+        {LEVEL_WORDS[rowLevel]}
+      </span>
+      <span className="cc-agent logline__src" title={identity || undefined}>
+        {source ? <AgentAvatar name={source} size={18} /> : null}
+        <span className="cc-agent__name"><NumberedName>{source ?? "System"}</NumberedName></span>
+      </span>
+      <span className="logline__fam" title={frame.event}>{entry.familyWord}</span>
+      <span className="logline__msg" title={entry.snippet ? `${sentence}: ${entry.snippet}` : sentence}>
+        <span className="logline__sentence">{logWords(entry, identity, sentence, nameOf)}</span>
+        {entry.snippet ? <span className="logline__snippet">{`: ${entry.snippet}`}</span> : null}
+        {hasStructuredOutput(frame) ? <span className="logline__badge" title="Carries structured output">structured</span> : null}
+      </span>
+      <span className="logline__dur">{duration}</span>
+    </>
+  );
+});
+
+const LogDetail = React.memo(function LogDetail({ entry, nameOf, agentDirectory, onOpenAgent }: {
+  entry: ActivityEntry;
+  nameOf: NameOf;
+  agentDirectory: AgentDirectory;
+  onOpenAgent?: LogsPanelProps["onOpenAgent"];
+}) {
+  const navigation = useConsoleNavigation();
+  const frame = entry.frame;
+  const identity = frame.identity?.trim() || "";
+  const lineId = frame.id || entry.rowKey;
+  const sentence = entrySentence(entry, nameOf);
+  const openChat = (identity: string) => {
+    if (navigation?.openAgent) navigation.openAgent(identity, "chat");
+    else onOpenAgent?.(identity, "chat");
+  };
+  const canOpenChat = Boolean(navigation?.openAgent || onOpenAgent);
+  return (
+    <div className="logline__detail" data-testid={`log-line:${lineId}:detail`}>
+      <DetailFacts entry={entry} directory={agentDirectory} />
+      <p className="logline__words">
+        {sentence}
+        {entry.snippet ? <span className="logline__snippet">{`: ${entry.snippet}`}</span> : null}
+      </p>
+      <code className="logline__summary">{summarizeLogFrame(frame)}</code>
+      <pre className="logline__data">{formatFrameData(frame)}</pre>
+      <div className="logline__actions">
+        {canOpenChat && identity && identity !== "_system" ? (
+          <Button size="sm" onClick={() => openChat(identity)} data-testid={`log-line:${lineId}:chat`}>
+            <KitGlyph name="chat" />
+            Open in chat
+          </Button>
+        ) : null}
+        <TechnicalDetails
+          className="logline__tech"
+          items={[
+            { label: "Frame", value: frame.id },
+            { label: "Version", value: frame.frameVersion ?? null, plain: true },
+            { label: "Cursor", value: frame.cursor },
+            { label: "Run", value: entry.runId },
+            { label: "Session", value: frame.sessionId },
+            { label: "Source", value: frame.sourceKind, plain: true },
+            entry.frames.length > 1 ? { label: "Copies", value: `${entry.frames.length}: ${entry.frames.map((copy) => copy.sourceKind || "live").join(", ")}`, plain: true } : null,
+          ]}
+        />
+      </div>
+    </div>
+  );
+});
+
+// A live update rebuilds group objects. Only their summary fields and
+// the lead event determine the contents of a collapsed group.
+type GroupCellsProps = Pick<LogGroup, "actor" | "level" | "startMs" | "endMs"> & {
+  lead: ActivityEntry;
+  count: number;
+  nameOf: NameOf;
+};
+
+const GroupCells = React.memo(function GroupCells({ lead, actor, level, endMs, startMs, count, nameOf }: GroupCellsProps) {
+  const source = actor ? nameOf(actor) : null;
+  const span = endMs - startMs;
+  return (
+    <>
+      <span className="logline__chevron" aria-hidden="true" />
+      <span className="logline__t">{formatLogTime(endMs)}</span>
+      <span className={`logline__lvl logline__lvl--${level}`}>
+        <StatusMark tone={levelTone(level)} />
+        {LEVEL_WORDS[level]}
+      </span>
+      <span className="cc-agent logline__src">
+        {source ? <AgentAvatar name={source} size={18} /> : null}
+        <span className="cc-agent__name"><NumberedName>{source ?? "System"}</NumberedName></span>
+      </span>
+      <span className="logs__group-words">
+        {logWords(lead, actor, entrySentence(lead, nameOf), nameOf)}
+      </span>
+      <span className="logs__group-meta">
+        {plural(count, "event")}
+        {span >= 1000 ? ` · ${formatLogDuration(span)}` : ""}
+      </span>
+    </>
+  );
+});
 
 // Resolve the requested projection outside the expensive panel. When a
 // neighbouring chat streams, its hidden text fragments do not render Logs.
@@ -172,7 +289,6 @@ const LogEvents = React.memo(function LogEvents({
   internal: "on" | "off";
   setInternal: (value: "on" | "off") => void;
 }): React.JSX.Element {
-  const navigation = useConsoleNavigation();
   const [density, setDensity] = usePanelDensity("logs");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("logs");
   const [grouped, setGrouped] = usePanelPreference<"on" | "off">("meta-console-logs-group", "off", ["on", "off"]);
@@ -289,10 +405,11 @@ const LogEvents = React.memo(function LogEvents({
     error: counts.error + bin.crit,
   }), { events: 0, warn: 0, error: 0 }), [bins]);
 
+  const groups = React.useMemo(() => grouped === "on" ? groupByInteraction(rows) : null, [rows, grouped]);
   const items = React.useMemo<ListItem[]>(() => {
-    if (grouped !== "on") return rows.map((entry) => ({ kind: "row" as const, key: entry.rowKey, entry }));
+    if (!groups) return rows.map((entry) => ({ kind: "row" as const, key: entry.rowKey, entry }));
     const list: ListItem[] = [];
-    for (const group of groupByInteraction(rows)) {
+    for (const group of groups) {
       if (group.entries.length === 1) {
         list.push({ kind: "row", key: group.entries[0].rowKey, entry: group.entries[0] });
         continue;
@@ -303,7 +420,7 @@ const LogEvents = React.memo(function LogEvents({
       }
     }
     return list;
-  }, [rows, grouped, openGroups]);
+  }, [rows, groups, openGroups]);
 
   const [measureBody, width] = useMeasuredWidth<HTMLDivElement>();
   const rowHeight = (width > 0 && width < 560 ? NARROW_ROW_HEIGHT : ROW_HEIGHT)[density];
@@ -325,15 +442,15 @@ const LogEvents = React.memo(function LogEvents({
 
   // A group or detail at the bottom can be taller than the viewport.
   // Align its header before expanding so it keeps focus as rows mount.
-  const makeRoom = (item: ListItem, button: HTMLButtonElement) => {
+  const makeRoom = (index: number, button: HTMLButtonElement) => {
     const stream = streamRef.current;
     if (!stream || !apiRef.current) return;
     const viewport = stream.getBoundingClientRect();
     const row = button.getBoundingClientRect();
+    const item = items[index];
     const needed = item.kind === "group" ? Math.min(3, item.group.entries.length) * rowHeight : 180;
     if (row.top >= viewport.top && row.bottom + needed <= viewport.bottom) return;
-    const index = items.indexOf(item);
-    if (index >= 0) apiRef.current.scrollToIndex(index);
+    apiRef.current.scrollToIndex(index);
   };
   const toggle = (key: string) =>
     setExpanded((prev) => {
@@ -349,11 +466,6 @@ const LogEvents = React.memo(function LogEvents({
       else next.add(key);
       return next;
     });
-  const openChat = (identity: string) => {
-    if (navigation?.openAgent) navigation.openAgent(identity, "chat");
-    else onOpenAgent?.(identity, "chat");
-  };
-  const canOpenChat = Boolean(navigation?.openAgent || onOpenAgent);
   const showBin = (index: number) => {
     const bin = bins[index];
     if (!bin) return;
@@ -411,15 +523,12 @@ const LogEvents = React.memo(function LogEvents({
     testIdPrefix: "logs",
   });
 
-  const renderRow = (item: Extract<ListItem, { kind: "row" }>) => {
+  const renderRow = (item: Extract<ListItem, { kind: "row" }>, index: number) => {
     const { entry } = item;
     const frame = entry.frame;
     const rowLevel = logLevel(entry);
     const isOpen = expanded.has(item.key);
-    const identity = frame.identity?.trim() || "";
     const lineId = frame.id || item.key;
-    const sentence = entrySentence(entry, nameOf);
-    const duration = formatLogDuration(entry.durationMs);
     return (
       <div
         key={item.key}
@@ -436,71 +545,25 @@ const LogEvents = React.memo(function LogEvents({
           type="button"
           className="logline__row"
           onClick={event => {
-            if (!isOpen) makeRoom(item, event.currentTarget);
+            if (!isOpen) makeRoom(index, event.currentTarget);
             toggle(item.key);
           }}
           aria-expanded={isOpen}
           data-testid={`log-line:${lineId}:toggle`}
         >
-          <span className="logline__chevron" aria-hidden="true" />
-          <span className="logline__t" title={formatAbsoluteTime(entry.atMs) || undefined}>{formatLogTime(entry.atMs)}</span>
-          <span className={`logline__lvl logline__lvl--${rowLevel}`}>
-            <StatusMark tone={levelTone(rowLevel)} />
-            {LEVEL_WORDS[rowLevel]}
-          </span>
-          <span className="cc-agent logline__src" title={identity || undefined}>
-            {identity && identity !== "_system" ? <AgentAvatar name={nameOf(identity)} size={18} /> : null}
-            <span className="cc-agent__name"><NumberedName>{identity && identity !== "_system" ? nameOf(identity) : "System"}</NumberedName></span>
-          </span>
-          <span className="logline__fam" title={frame.event}>{entry.familyWord}</span>
-          <span className="logline__msg" title={entry.snippet ? `${sentence}: ${entry.snippet}` : sentence}>
-            <span className="logline__sentence">{logWords(entry, identity, sentence, nameOf)}</span>
-            {entry.snippet ? <span className="logline__snippet">{`: ${entry.snippet}`}</span> : null}
-            {hasStructuredOutput(frame) ? <span className="logline__badge" title="Carries structured output">structured</span> : null}
-          </span>
-          <span className="logline__dur">{duration}</span>
+          <LogCells entry={entry} nameOf={nameOf} />
         </button>
         {isOpen ? (
-          <div className="logline__detail" data-testid={`log-line:${lineId}:detail`}>
-            <DetailFacts entry={entry} directory={agentDirectory} />
-            <p className="logline__words">
-              {sentence}
-              {entry.snippet ? <span className="logline__snippet">{`: ${entry.snippet}`}</span> : null}
-            </p>
-            <code className="logline__summary">{summarizeLogFrame(frame)}</code>
-            <pre className="logline__data">{formatFrameData(frame)}</pre>
-            <div className="logline__actions">
-              {canOpenChat && identity && identity !== "_system" ? (
-                <Button size="sm" onClick={() => openChat(identity)} data-testid={`log-line:${lineId}:chat`}>
-                  <KitGlyph name="chat" />
-                  Open in chat
-                </Button>
-              ) : null}
-              <TechnicalDetails
-                className="logline__tech"
-                items={[
-                  { label: "Frame", value: frame.id },
-                  { label: "Version", value: frame.frameVersion ?? null, plain: true },
-                  { label: "Cursor", value: frame.cursor },
-                  { label: "Run", value: entry.runId },
-                  { label: "Session", value: frame.sessionId },
-                  { label: "Source", value: frame.sourceKind, plain: true },
-                  entry.frames.length > 1 ? { label: "Copies", value: `${entry.frames.length}: ${entry.frames.map((copy) => copy.sourceKind || "live").join(", ")}`, plain: true } : null,
-                ]}
-              />
-            </div>
-          </div>
+          <LogDetail entry={entry} nameOf={nameOf} agentDirectory={agentDirectory} onOpenAgent={onOpenAgent} />
         ) : null}
       </div>
     );
   };
 
-  const renderGroup = (item: Extract<ListItem, { kind: "group" }>) => {
+  const renderGroup = (item: Extract<ListItem, { kind: "group" }>, index: number) => {
     const { group } = item;
     const open = openGroups.has(group.key);
     const lead = group.entries[group.entries.length - 1];
-    const actor = group.actor;
-    const span = group.endMs - group.startMs;
     return (
       <div
         key={item.key}
@@ -508,26 +571,11 @@ const LogEvents = React.memo(function LogEvents({
         data-testid={`logs-group:${group.interactionId ?? group.key}`}
       >
         <button type="button" className="logs__group-row" aria-expanded={open} onClick={event => {
-          if (!open) makeRoom(item, event.currentTarget);
+          if (!open) makeRoom(index, event.currentTarget);
           toggleGroup(group.key);
         }}>
-          <span className="logline__chevron" aria-hidden="true" />
-          <span className="logline__t">{formatLogTime(group.endMs)}</span>
-          <span className={`logline__lvl logline__lvl--${group.level}`}>
-            <StatusMark tone={levelTone(group.level)} />
-            {LEVEL_WORDS[group.level]}
-          </span>
-          <span className="cc-agent logline__src">
-            {actor ? <AgentAvatar name={nameOf(actor)} size={18} /> : null}
-            <span className="cc-agent__name"><NumberedName>{actor ? nameOf(actor) : "System"}</NumberedName></span>
-          </span>
-          <span className="logs__group-words">
-            {logWords(lead, actor, entrySentence(lead, nameOf), nameOf)}
-          </span>
-          <span className="logs__group-meta">
-            {plural(group.entries.length, "event")}
-            {span >= 1000 ? ` · ${formatLogDuration(span)}` : ""}
-          </span>
+          <GroupCells lead={lead} actor={group.actor} level={group.level} startMs={group.startMs}
+            endMs={group.endMs} count={group.entries.length} nameOf={nameOf} />
         </button>
       </div>
     );
@@ -663,7 +711,7 @@ const LogEvents = React.memo(function LogEvents({
                   <div className="logs__pad" style={{ height: padTop }} aria-hidden="true" />
                   {items.slice(start, end).map((item, index) => (
                     <div role="listitem" key={item.key} ref={measureRef(item.key)} className="logs__item" aria-posinset={start + index + 1} aria-setsize={items.length}>
-                      {item.kind === "row" ? renderRow(item) : renderGroup(item)}
+                      {item.kind === "row" ? renderRow(item, start + index) : renderGroup(item, start + index)}
                     </div>
                   ))}
                   <div className="logs__pad" style={{ height: padBottom }} aria-hidden="true" />

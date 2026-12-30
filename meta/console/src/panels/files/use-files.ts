@@ -7,6 +7,7 @@ export type Api = ReturnType<typeof filesClient>;
 export type View = {
   file?: FileRevision;
   after?: FileRevision;
+  previous?: View;
 };
 type Projection = {
   item?: FileVersion;

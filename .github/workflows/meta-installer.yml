@@ -13,6 +13,8 @@ on:
       - 'meta/installer/**'
       # Shared launcher used by the macOS and Slack installer harnesses.
       - 'meta/scripts/colony-macos-live.py'
+      # test_colony_download imports the native download builder.
+      - 'meta/scripts/connect-forge-downloads.py'
       - 'connect/crates/meerkat-connect/examples/workbook/xlsx.mjs'
       # The backend checks the recording workflow and compares Connect exports.
       - '.github/workflows/meta-installer-record.yml'

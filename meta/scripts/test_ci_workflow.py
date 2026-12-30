@@ -3395,8 +3395,16 @@ class InstallerWorkflowTests(unittest.TestCase):
         attestations) names meta/ or the runner's temp directory."""
         for path in (INSTALLER_WORKFLOW, INSTALLER_RELEASE_WORKFLOW):
             with self.subTest(workflow=path.name):
-                self.assertNotIn("forge", path.read_text().lower())
                 workflow = load(path)
+                # The PR filter must name the download builder imported by
+                # the installer tests. Only that literal input may name Forge.
+                source = path.read_text()
+                if path == INSTALLER_WORKFLOW:
+                    builder = "meta/scripts/connect-forge-downloads.py"
+                    paths = triggers(workflow)["pull_request"]["paths"]
+                    self.assertEqual(paths.count(builder), 1)
+                    source = source.replace(builder, "", 1)
+                self.assertNotIn("forge", source.lower())
                 self.assertEqual(workflow["defaults"]["run"]["working-directory"], "meta")
                 for name, job in workflow["jobs"].items():
                     for step in steps_of(job):

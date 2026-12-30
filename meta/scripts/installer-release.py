@@ -167,6 +167,8 @@ EVIDENCE_FILES = (INSTALLER_CI, WORKBOOK_ENCODER, *BACKEND_INPUTS, *(META_DIR + 
     "crates/meerkat-meta/src/rpc_gateway.rs",
     # The macOS and Slack installer harnesses share this launcher.
     "scripts/colony-macos-live.py",
+    # The launcher tests import the native download builder.
+    "scripts/connect-forge-downloads.py",
 )))
 EVIDENCE_JOBS = ("backend", "frontend")
 TOOLCHAIN_FILE = "installer-toolchain.json"

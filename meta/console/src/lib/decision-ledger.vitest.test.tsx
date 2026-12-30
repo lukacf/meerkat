@@ -50,6 +50,17 @@ afterEach(() => {
 });
 
 describe("Decision Ledger command flow", () => {
+  it("opens with one operative request and fetches history only on demand", async () => {
+    const run = runCommand();
+    const { result } = await mount(run);
+    expect(run).toHaveBeenCalledOnce();
+    expect(run.mock.calls[0]![1]).toEqual({ state: "operative", limit: 50 });
+    expect(result.current.state).toBe("operative");
+    await act(async () => result.current.onFilter("", ""));
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls[1]![1]).toEqual({ limit: 50 });
+  });
+
   it("requires the genuine list method and intersects row, method, caller and read-only permissions", async () => {
     expect(decisionLedgerOffer({ methods: [rpc.decisionsList, rpc.decisionLedgerRevoke] }).list).toBe(false);
     expect(decisionLedgerOffer({ methods: rpc.decisionLedgerList as unknown as string[] }).list).toBe(false);
@@ -178,7 +189,7 @@ describe("Decision Ledger command flow", () => {
     let finish!: (page: unknown) => void;
     run.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
     act(() => result.current.onLoadMore());
-    expect(run.mock.calls[1]![1]).toEqual({ cursor: "a", limit: 50 });
+    expect(run.mock.calls[1]![1]).toEqual({ state: "operative", cursor: "a", limit: 50 });
     run.mockResolvedValueOnce({ ...first, decisions: [{ ...row, id: "new" }] });
     await act(async () => result.current.onFilter("  new  ", "operative"));
     expect(run.mock.calls[2]![1]).toEqual({ query: "new", state: "operative", limit: 50 });
@@ -455,7 +466,7 @@ it("checks capabilities for the selected mob when only that team grants decision
     await screen.findByTestId("decision-ledger-row:launch");
     expect(screen.queryByRole("button", { name: "New decision" })).toBeNull();
     expect(hostedCapabilities).toBe(0);
-    expect(sent[0]!.params).toEqual({ limit: 50, expected_caller_scope: "caller-operator" });
+    expect(sent[0]!.params).toEqual({ state: "operative", limit: 50, expected_caller_scope: "caller-operator" });
     fireEvent.click(screen.getByTestId("sidebar-view-menu"));
     fireEvent.change(screen.getByTestId("sidebar-view-mob"), { target: { value: HOSTED_MOB } });
     fireEvent.click(await screen.findByTestId("decision-ledger-row:hosted"));
@@ -466,7 +477,7 @@ it("checks capabilities for the selected mob when only that team grants decision
     fireEvent.click(screen.getByRole("button", { name: "Confirm revocation" }));
     await waitFor(() => expect(sent).toHaveLength(4));
     const team = { mob_id: HOSTED_MOB, expected_caller_scope: "caller-operator" };
-    const list = { method: rpc.decisionLedgerList, params: { ...team, limit: 50 } };
+    const list = { method: rpc.decisionLedgerList, params: { ...team, state: "operative", limit: 50 } };
     expect(sent.slice(1)).toEqual([
       list,
       { method: rpc.decisionLedgerRevoke, params: {

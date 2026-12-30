@@ -190,7 +190,7 @@ type View = Pick<DecisionLedgerPanelProps,
 > & { cursor?: string | null };
 
 const initial: View = {
-  query: "", state: "", rows: [], canCreate: false, capturedAt: null, loading: true, error: null, saving: null,
+  query: "", state: "operative", rows: [], canCreate: false, capturedAt: null, loading: true, error: null, saving: null,
 };
 
 const noActions = { can_create: false, can_update: false, can_delete: false, can_revoke: false, can_spend: false };

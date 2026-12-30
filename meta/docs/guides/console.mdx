@@ -2226,16 +2226,24 @@ confirming.
 
 #### Find a ruling and follow its history
 
+The ledger opens on **Active**. It requests only operative decisions for
+the selected team. Both approvals and rejections can still apply.
+Choose **All & history** to include past decisions and see each state
+beside its verdict. Switching views keeps your search.
+
 Search by words, person, topic or ID. For example, `release pilot`
 matches a ruling with `release` in its scope and “pilot” in the question.
-Choose a single state to narrow the search and choose it again to see all
-states. Use **Load more decisions** to continue. **Spent** marks a recorded
+In **All & history**, choose a historical state to narrow the search.
+Choose it again to see all states. **Clear** resets the search and returns
+to **Active**. Use **Load more decisions** to continue. **Spent** marks a recorded
 use of a one-time approval. Check **Lifecycle** for the actor, time and
 action ID. **Expired** marks a decision that reached its deadline.
 
 Select a row to read its reason, scope, affected work and exceptions.
 **Lifecycle** shows who decided, when, and any replacement, revocation
-or deletion. **Copy citation** copies the responsibility and ruling IDs
+or deletion. Select a decision ID under **Replaces** or **Replaced by** to
+search all states for that ID. Check the responsibility in the results.
+**Copy citation** copies the responsibility and ruling IDs
 for an authorized `workgraph_register_read` in the same team if member
 tools are enabled. A citation conveys no access. Search for the ID under
 **Replaced by** to follow a replacement.

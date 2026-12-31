@@ -116,7 +116,7 @@ FLOOR_CARGO_STUB = r'''
 import io, json, os, pathlib, sys, tarfile
 args, cwd = sys.argv[1:], pathlib.Path.cwd()
 with open(os.environ["FLOOR_STUB_LOG"], "a") as log:
-    log.write(json.dumps({"args": args, "cwd": str(cwd)}) + "\n")
+    log.write(json.dumps({"args": args, "cwd": str(cwd), "parent": os.getppid()}) + "\n")
 root = pathlib.Path(os.environ["FLOOR_STUB_ROOT"])
 pad = dict(item.split("=") for item in os.environ.get("FLOOR_STUB_PAD", "").split(",") if item)
 crates = {"meta-extension-state": root / "meta/crates/meta-extension-state",
@@ -136,6 +136,10 @@ elif args[:1] == ["tree"]:
         print(error, file=sys.stderr)
         sys.exit(101)
     sys.stdout.write(os.environ.get("FLOOR_STUB_TREE", ""))
+elif args[:3] == ["package", "--list", "-p"]:
+    if args[3] == os.environ.get("GUARD_LIST_ERROR"):
+        sys.exit("listing unavailable")
+    print("src/lib.rs")
 elif args[:1] == ["package"]:
     target = pathlib.Path(os.environ["CARGO_TARGET_DIR"]) / "package"
     target.mkdir(parents=True, exist_ok=True)
@@ -633,6 +637,64 @@ class PullRequestLaneWeighsThePackages(unittest.TestCase):
         self.assertNotIn("continue-on-error", steps[size[0]])
         self.assertNotIn("\n        if:", steps[size[0]])
         self.assertEqual(self.job().count("cargo package"), 0)
+
+
+class Guard(FloorFixture, unittest.TestCase):
+    # Release order differs from both metadata order and lexical order.
+    CRATES = ["meerkat-meta", "meta-extension-state", "meerkat-core"]
+
+    def setUp(self):
+        super().setUp()
+        (self.root / pcs.MANIFEST).write_text("")
+        for path, source in {
+            "meta/crates/meerkat-meta": '#[path = "../../outside.rs"] mod outside;',
+            "meta/crates/meta-extension-state": "pub fn local() {}",
+            "crates/meerkat-core": "fn repo_root() {}",
+        }.items():
+            (self.root / path / "src").mkdir()
+            (self.root / path / "src/lib.rs").write_text(source)
+
+    def run_guard(self, cpus, error=""):
+        self.log.write_text("")
+        # Spawned workers need to import the script even under python -m unittest.
+        with (
+            unittest.mock.patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]),
+            unittest.mock.patch.dict(os.environ, self.env, GUARD_LIST_ERROR=error),
+            unittest.mock.patch.object(os, "cpu_count", return_value=cpus),
+            unittest.mock.patch.object(pcs, "ROOT", self.root),
+            unittest.mock.patch.object(pcs, "release_crates", return_value=self.CRATES),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            status = pcs.main(["guard"])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_serial_and_parallel_report_every_crate_in_release_order(self):
+        for cpus in (1, 2):
+            with self.subTest(cpus=cpus):
+                status, stdout, stderr = self.run_guard(cpus)
+                self.assertEqual(status, 1)
+                self.assertEqual([line.split() for line in stdout.splitlines()], [
+                    ["meerkat-meta", "FAIL"], ["meta-extension-state", "OK"], ["meerkat-core", "FAIL"],
+                ])
+                self.assertEqual(stderr.splitlines(), [
+                    'FAIL meerkat-meta: src/lib.rs:1: path-escape: #[path = "../../outside.rs"]',
+                    "FAIL meerkat-core: src/lib.rs:1: root-helper: fn repo_root(",
+                ])
+                calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+                listings = [c for c in calls if c["args"][:2] == ["package", "--list"]]
+                self.assertCountEqual([c["args"][3] for c in listings], self.CRATES)
+                parents = {c["parent"] for c in listings}
+                if cpus == 1:
+                    self.assertEqual(parents, {os.getpid()})
+                else:
+                    self.assertNotIn(os.getpid(), parents)
+                    self.assertLessEqual(len(parents), cpus)
+
+    def test_worker_listing_error_is_a_usage_error(self):
+        status, _, stderr = self.run_guard(2, error="meta-extension-state")
+        self.assertEqual(status, 2)
+        self.assertIn("cargo package --list -p meta-extension-state failed:\nlisting unavailable", stderr)
 
 
 class StripComments(unittest.TestCase):

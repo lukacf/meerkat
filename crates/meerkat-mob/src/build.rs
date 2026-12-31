@@ -4721,9 +4721,9 @@ pub(crate) mod tests {
     /// A read-only member counts as a holder: read-only intent is decided per
     /// call on each dispatcher's declaration, so a member whose WorkGraph
     /// switch is on and whose profile is read-only is given the WorkGraph
-    /// texts, although every WorkGraph call it makes is refused: the
-    /// WorkGraph tools declare none of their calls read-only. This
-    /// pins what such a member is given; it is a stated limit, not a cure.
+    /// texts. Of the WorkGraph calls it may make those that only read, which
+    /// the WorkGraph tools declare read-only; a call that writes is refused
+    /// (the row after the next).
     #[tokio::test]
     async fn test_a_read_only_member_is_given_the_workgraph_texts() {
         let mut profile = lead_profile_with(true, false, Vec::new());
@@ -4756,32 +4756,31 @@ pub(crate) mod tests {
         );
     }
 
-    /// The limit above, by a run: under a read-only policy a WorkGraph READ
-    /// is refused with the access refusal, because the WorkGraph tools
-    /// declare none of their calls read-only; without the policy the same
-    /// call is taken.
+    /// What a read-only policy admits of the WorkGraph tools, by a run: a
+    /// call that only reads is taken, because the WorkGraph tools declare it
+    /// read-only, and a call that writes is refused with the access refusal
+    /// and writes nothing; without the policy the same write is taken.
     #[tokio::test]
-    async fn test_a_read_only_policy_refuses_a_workgraph_read() {
+    async fn test_a_read_only_policy_admits_a_workgraph_read_and_refuses_a_write() {
         let grant = meerkat::WorkGraphNamespaceGrant::new("mob.test-mob", "default")
             .expect("test WorkGraph grant must match the mob realm");
         let tools = test_workgraph_tools(grant);
-        let args =
+        let no_arguments =
             serde_json::value::RawValue::from_string("{}".to_string()).expect("empty arguments");
-        let call = || meerkat_core::ToolCallView {
-            id: "call-1",
+        let a_title = serde_json::value::RawValue::from_string(
+            r#"{"title":"an item a read-only member asks for"}"#.to_string(),
+        )
+        .expect("create arguments");
+        let read = || meerkat_core::ToolCallView {
+            id: "call-read",
             name: "workgraph_list",
-            args: &args,
+            args: &no_arguments,
         };
-
-        let taken = tools
-            .dispatch(call())
-            .await
-            .expect("without a policy the read is taken");
-        assert!(
-            !taken.result.is_error,
-            "without a policy the read answers without a tool error: {taken:?}"
-        );
-
+        let write = || meerkat_core::ToolCallView {
+            id: "call-write",
+            name: "workgraph_create",
+            args: &a_title,
+        };
         let gated = meerkat_core::ExecutionPolicyGatedDispatcher::new(
             Arc::clone(&tools),
             meerkat_core::ToolExecutionPolicy::resolve(
@@ -4789,12 +4788,45 @@ pub(crate) mod tests {
             )
             .expect("read-only resolves"),
         );
-        let err = meerkat_core::AgentToolDispatcher::dispatch(&gated, call())
+        // How many items the read under the policy lists. The call names
+        // no `answer`, as a model's does, and a member's tools then answer a
+        // list as `rows`, one short row for each item.
+        let listed = || async {
+            let answer = meerkat_core::AgentToolDispatcher::dispatch(&gated, read())
+                .await
+                .expect("a read-only policy admits the WorkGraph read");
+            assert!(
+                !answer.result.is_error,
+                "the read under the policy answers without a tool error: {answer:?}"
+            );
+            serde_json::from_str::<serde_json::Value>(&answer.result.text_content())
+                .expect("the list answers JSON")["rows"]
+                .as_array()
+                .map(Vec::len)
+        };
+        assert_eq!(listed().await, Some(0), "nothing is listed yet");
+
+        let refused = meerkat_core::AgentToolDispatcher::dispatch(&gated, write())
             .await
-            .expect_err("a read-only policy refuses the WorkGraph read");
+            .expect_err("a read-only policy refuses the WorkGraph write");
         assert_eq!(
-            err,
-            meerkat_core::ToolError::access_denied("workgraph_list")
+            refused,
+            meerkat_core::ToolError::access_denied("workgraph_create")
+        );
+        assert_eq!(listed().await, Some(0), "the refused write wrote nothing");
+
+        let taken = tools
+            .dispatch(write())
+            .await
+            .expect("without a policy the write is taken");
+        assert!(
+            !taken.result.is_error,
+            "without a policy the write answers without a tool error: {taken:?}"
+        );
+        assert_eq!(
+            listed().await,
+            Some(1),
+            "the write without the policy is listed"
         );
     }
 

@@ -439,6 +439,8 @@ What the declaration covers, and what it cannot:
 |------------|-------------------|-----|
 | Built-ins that declare read-only (`datetime`, `no_action`, `task_get`, `task_list`, `peers`, `blob_inspect`, skill browsing/reads, `view_image`, `web_search`, shell job status/list) | Permitted | The owning tool declares `ReadOnly` |
 | Built-ins that mutate (`apply_patch`, `shell`, `blob_save_file`, `generate_image`, `task_create`/`task_update`, `send_message`, `monitor_start`) | Denied | Declared `Mutating` |
+| Local WorkGraph reads (`workgraph_get`, `workgraph_list`, `workgraph_ready`, `workgraph_snapshot`, `workgraph_events`, `workgraph_wait_status`, `workgraph_order_get`, `workgraph_order_list`, `workgraph_order_pending`, `workgraph_register_succession`, `workgraph_register_read`) | Permitted when offered | Declared `ReadOnly`. The member's realm, namespace, audiences and attention scope still apply |
+| All other local WorkGraph calls, including `workgraph_wait` | Denied | Declared `Mutating`. Opening a wait records it, unlike checking its status |
 | `shell` specifically | Denied, always | Nothing classifies a command line, so there is no read-only shell. File reads in-tree go through `shell`, so a read-only member cannot read files unless the host supplies a dispatcher that declares its own read tools |
 | MCP tools | Denied | `readOnlyHint` is a hint from the server being gated, not a proof. Audit the tool and use an explicit allow-list policy instead |
 | Host rust bundles / external tool surfaces | Denied until they declare | Undeclared is `Unknown`, and `Unknown` is never admitted |
@@ -447,6 +449,14 @@ What the declaration covers, and what it cannot:
 Anything undeclared is denied: over-denial is honest, silent admission would be
 a false guarantee. Hosts widen the read surface by implementing
 `AgentToolDispatcher::tool_mutation_class` on their own dispatcher.
+
+To keep a read-only member from reading the ledger, set `tools.workgraph = false`
+in its profile or add the WorkGraph reads available to that member to
+`tools.deny`. The deny list and `read_only` apply together.
+
+The [work order tools for a placed member](#work-order-tools-for-a-placed-member)
+forward calls to another host without declaring a mutation class, so
+`read_only` still denies even their reads.
 
 ### Denying individual tools
 

@@ -302,6 +302,29 @@ impl WorkRegisterToolContract {
         Self::iter().find(|contract| contract.name() == name)
     }
 
+    /// What the surface that serves this tool declares of it to a tool
+    /// access policy, as the item tools' catalog does for its calls
+    /// (`WorkGraphToolContract::mutation_class`): the two reads are
+    /// read-only (each reads the register and asks the host its own facts,
+    /// and writes no step), every step of the register is mutating. No
+    /// wildcard arm: a tool added to the catalog declares itself here.
+    pub(crate) const fn mutation_class(self) -> meerkat_core::ToolMutationClass {
+        match self {
+            Self::Succession | Self::Read => meerkat_core::ToolMutationClass::ReadOnly,
+            Self::Open
+            | Self::Delegate
+            | Self::Name
+            | Self::BindDecider
+            | Self::Propose
+            | Self::Answer
+            | Self::Rule
+            | Self::Revoke
+            | Self::Spend
+            | Self::Delete
+            | Self::TakeOver => meerkat_core::ToolMutationClass::Mutating,
+        }
+    }
+
     fn parse(name: &str) -> Result<Self, WorkGraphToolError> {
         Self::from_name(name).ok_or_else(|| {
             WorkGraphToolError::new(

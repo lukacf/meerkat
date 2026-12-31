@@ -495,6 +495,30 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             .into()
     }
 
+    /// What this surface declares of a call to a tool access policy: a call
+    /// that only reads is read-only, every other call it serves is
+    /// mutating. Nothing is declared for a name this surface has no
+    /// definition of, which is the test its dispatch routes a name by: a
+    /// surface built without the work order or the register tools, or
+    /// scoped to an attention projection, declares nothing for the tools it
+    /// does not serve. A hosted tool it has and does not offer at the
+    /// moment keeps its declaration; a call of one that reaches this
+    /// surface is answered "unavailable" here, under a policy as without
+    /// one.
+    ///
+    /// A read-only policy admits a call only for a positive read-only
+    /// declaration, so this is what lets a read-only session read the
+    /// ledger. It widens nothing a call answers: a call declared read-only
+    /// is dispatched as every call is, for the same caller and under the
+    /// same audiences and attention scope.
+    fn tool_mutation_class(&self, tool_name: &str) -> meerkat_core::ToolMutationClass {
+        if self.tool_defs.iter().any(|tool| tool.name == tool_name) {
+            crate::tools::workgraph_tool_mutation_class(tool_name)
+        } else {
+            meerkat_core::ToolMutationClass::Unknown
+        }
+    }
+
     async fn dispatch(
         &self,
         call: ToolCallView<'_>,

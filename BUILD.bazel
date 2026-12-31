@@ -1353,6 +1353,7 @@ test_suite(
         "//crates/meerkat-mob:placed_spawn_carrier_store_test",
         "//crates/meerkat-mob:profile_tool_deny_test",
         "//crates/meerkat-mob:profile_tool_discovery_exports_test",
+        "//crates/meerkat-mob:read_only_member_workgraph_test",
         "//crates/meerkat-mob:released_reader_refuses_new_stored_event_kinds_test",
         "//crates/meerkat-mob:remote_spawn_ladder_test",
         "//crates/meerkat-mob:remote_spawn_materialization_test",

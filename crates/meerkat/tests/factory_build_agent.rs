@@ -5400,6 +5400,113 @@ async fn read_only_intent_leaves_tools_visible_and_refuses_at_call_time() {
     assert!(dispatched.lock().unwrap().is_empty());
 }
 
+/// A session outside a mob on a stock host's WorkGraph tools
+/// (`session_workgraph_tools`), built under a read-only tool access policy:
+/// a WorkGraph call that only reads is answered, because the WorkGraph tools
+/// declare it read-only and every dispatcher between them and the gate hands
+/// the declaration on; a call that writes is refused with `access_denied`
+/// and writes nothing. Without the policy the same session's write is taken.
+#[tokio::test]
+async fn a_read_only_session_reads_the_workgraph_and_is_refused_a_write() {
+    let store: Arc<dyn meerkat_workgraph::WorkGraphStore> =
+        Arc::new(meerkat::MemoryWorkGraphStore::new());
+    let host = meerkat::WorkGraphService::new(Arc::clone(&store));
+    // How many items the host's own read lists.
+    let items = || async {
+        meerkat::handle_unscoped_workgraph_tools_call(&host, "workgraph_list", &json!({}))
+            .await
+            .expect("the host lists its items")["items"]
+            .as_array()
+            .map(Vec::len)
+    };
+    let read = || {
+        meerkat_core::ToolCall::new(
+            "call-read".to_string(),
+            "workgraph_list".to_string(),
+            json!({}),
+        )
+    };
+    let write = || {
+        meerkat_core::ToolCall::new(
+            "call-write".to_string(),
+            "workgraph_create".to_string(),
+            json!({ "title": "an item a session asks for" }),
+        )
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut read_only = temp_factory(&temp)
+        .workgraph(true)
+        .build_agent(
+            AgentBuildConfig {
+                llm_client_override: Some(Arc::new(MockLlmClient)),
+                tool_access_policy: Some(meerkat_core::ops::ToolAccessPolicy::ReadOnly),
+                ..workgraph_build_config(meerkat::surface::session_workgraph_tools(host.clone()))
+            },
+            &Config::default(),
+        )
+        .await
+        .expect("a read-only session with the WorkGraph tools builds");
+    let visible = visible_tool_names(&read_only);
+    assert!(
+        visible.iter().any(|name| name == "workgraph_list")
+            && visible.iter().any(|name| name == "workgraph_create"),
+        "read-only intent hides no WorkGraph tool; saw {visible:?}"
+    );
+
+    let answered = read_only
+        .dispatch_external_tool_call(read())
+        .await
+        .expect("the read dispatches");
+    assert!(
+        !answered.result.is_error,
+        "a read-only session's WorkGraph read is answered: {}",
+        answered.result.text_content()
+    );
+
+    let refused = read_only
+        .dispatch_external_tool_call(write())
+        .await
+        .expect("policy denial is a tool result, not a dispatch fault");
+    assert!(
+        refused.result.is_error
+            && refused
+                .result
+                .text_content()
+                .contains("\"error\":\"access_denied\""),
+        "a read-only session's WorkGraph write is refused: {}",
+        refused.result.text_content()
+    );
+    assert_eq!(items().await, Some(0), "the refused write wrote nothing");
+
+    let second_temp = tempfile::tempdir().unwrap();
+    let mut unrestricted = temp_factory(&second_temp)
+        .workgraph(true)
+        .build_agent(
+            AgentBuildConfig {
+                llm_client_override: Some(Arc::new(MockLlmClient)),
+                ..workgraph_build_config(meerkat::surface::session_workgraph_tools(host.clone()))
+            },
+            &Config::default(),
+        )
+        .await
+        .expect("a session with the WorkGraph tools builds");
+    let written = unrestricted
+        .dispatch_external_tool_call(write())
+        .await
+        .expect("the write dispatches");
+    assert!(
+        !written.result.is_error,
+        "without the policy the write is taken: {}",
+        written.result.text_content()
+    );
+    assert_eq!(
+        items().await,
+        Some(1),
+        "the write without the policy is listed"
+    );
+}
+
 /// An unresolved `Inherit` reaching the factory is a wiring fault (the spawn
 /// chain owns Inherit resolution) and must fail the build closed with a typed
 /// error — never silently build an ungated agent or persist `Inherit`.
@@ -6614,6 +6721,47 @@ mod scoped_tool_grants {
             .tool_scope()
             .apply_tool_grant_open_set(open.into_inner().into_iter().collect())
             .expect("the open set applies");
+    }
+
+    #[tokio::test]
+    async fn read_only_workgraph_list_stays_closed_without_a_tool_grant() {
+        const READ: &str = "workgraph_list";
+        let temp = tempfile::tempdir().unwrap();
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let mut build = gated_runtime_build(
+            &machine,
+            Session::new(),
+            meerkat_core::SessionBuildIntent::Mint,
+            Some(GrantGatedTools::default().with_tool(READ)),
+        )
+        .await;
+        let graph = workgraph_build_config(test_workgraph_tools());
+        build.workgraph_tools = graph.workgraph_tools;
+        build.workgraph_namespace_grant = graph.workgraph_namespace_grant;
+        build.realm_id = graph.realm_id;
+        build.tool_access_policy = Some(meerkat_core::ops::ToolAccessPolicy::ReadOnly);
+        let mut agent = temp_factory(&temp)
+            .workgraph(true)
+            .build_agent(build, &Config::default())
+            .await
+            .expect("a read-only policy permits a grant gate on a WorkGraph read");
+
+        let (base, visible) = names(&agent);
+        assert!(base.iter().any(|name| name == READ));
+        assert!(!visible.contains(READ));
+        let refused = agent
+            .dispatch_external_tool_call(meerkat_core::ToolCall::new(
+                "call-closed-read".to_string(),
+                READ.to_string(),
+                json!({}),
+            ))
+            .await
+            .expect("a closed gate returns a tool result");
+        assert!(refused.result.is_error);
+        let payload: serde_json::Value =
+            serde_json::from_str(&refused.result.text_content()).expect("grant refusal");
+        assert_eq!(payload["error"], "policy_denied");
+        assert_eq!(payload["data"]["code"], "tool_grant_required");
     }
 
     #[tokio::test]

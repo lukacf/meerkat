@@ -16,6 +16,8 @@ use crate::{WorkGraphError, WorkGraphFeedFilter, WorkGraphService};
 mod evidence_page;
 mod links;
 #[cfg(test)]
+mod mutation_class_rows;
+#[cfg(test)]
 mod order_rows;
 mod orders;
 mod receipt;
@@ -241,6 +243,30 @@ impl WorkGraphToolContract {
         !matches!(self, Self::AttentionReassign | Self::PolicyEscalate)
     }
 
+    /// What the surface that serves this call declares of it to a tool
+    /// access policy ([`meerkat_core::ToolMutationClass`]): read-only for a
+    /// call that only reads, mutating for every other. A call that only
+    /// reads writes nothing to a store: no item, no edge and no event. The
+    /// match has no wildcard arm, so a call added to the catalog does not
+    /// compile until it declares itself here.
+    pub(crate) const fn mutation_class(self) -> meerkat_core::ToolMutationClass {
+        match self {
+            Self::Get | Self::List | Self::Ready | Self::Snapshot | Self::Events => {
+                meerkat_core::ToolMutationClass::ReadOnly
+            }
+            Self::Create
+            | Self::Claim
+            | Self::Release
+            | Self::Update
+            | Self::PolicyEscalate
+            | Self::Block
+            | Self::Close
+            | Self::Link
+            | Self::AddEvidence
+            | Self::AttentionReassign => meerkat_core::ToolMutationClass::Mutating,
+        }
+    }
+
     fn parse(name: &str) -> Result<Self, WorkGraphToolError> {
         Self::iter()
             .find(|contract| contract.name() == name)
@@ -317,6 +343,18 @@ impl WorkGraphHostedToolContract {
     pub const fn is_unscoped_surface_allowed(self) -> bool {
         match self {
             Self::Wait | Self::WaitStatus | Self::Unblock => true,
+        }
+    }
+
+    /// What the surface that serves this tool declares of it to a tool
+    /// access policy, as the released catalog does for its calls
+    /// (`WorkGraphToolContract::mutation_class`): the wait stores a wait and
+    /// arms a host's timer, the status read opens and fires nothing and
+    /// leaves every wait as it is stored.
+    pub(crate) const fn mutation_class(self) -> meerkat_core::ToolMutationClass {
+        match self {
+            Self::Wait | Self::Unblock => meerkat_core::ToolMutationClass::Mutating,
+            Self::WaitStatus => meerkat_core::ToolMutationClass::ReadOnly,
         }
     }
 
@@ -433,6 +471,26 @@ pub fn workgraph_hosted_tool_names() -> Vec<&'static str> {
     WorkGraphHostedToolContract::iter()
         .map(|contract| contract.name())
         .collect()
+}
+
+/// What the WorkGraph call `name` is declared as to a tool access policy,
+/// whichever catalog holds it: the released item tools, the hosted tools,
+/// the work order tools or the register tools. Nothing is declared for a
+/// name of no catalog.
+pub(crate) fn workgraph_tool_mutation_class(name: &str) -> meerkat_core::ToolMutationClass {
+    if let Some(contract) = WorkGraphToolContract::iter().find(|contract| contract.name() == name) {
+        return contract.mutation_class();
+    }
+    if let Some(contract) = WorkGraphHostedToolContract::from_name(name) {
+        return contract.mutation_class();
+    }
+    if let Some(contract) = WorkOrderToolContract::from_name(name) {
+        return contract.mutation_class();
+    }
+    if let Some(contract) = WorkRegisterToolContract::from_name(name) {
+        return contract.mutation_class();
+    }
+    meerkat_core::ToolMutationClass::Unknown
 }
 
 /// The definitions of every tool of the released WorkGraph catalog. This is

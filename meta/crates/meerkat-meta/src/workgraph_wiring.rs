@@ -1220,6 +1220,12 @@ impl meerkat_core::AgentToolDispatcher for ScopePinnedWorkGraphTools {
         self.inner.tool_catalog()
     }
 
+    /// Pinning the scope changes the arguments, not whether the call writes.
+    /// Read-only policies need the inner tool's explicit declaration.
+    fn tool_mutation_class(&self, tool_name: &str) -> meerkat_core::ToolMutationClass {
+        self.inner.tool_mutation_class(tool_name)
+    }
+
     async fn dispatch(
         &self,
         call: meerkat_core::types::ToolCallView<'_>,
@@ -1544,6 +1550,12 @@ impl meerkat_core::AgentToolDispatcher for HostedMemberWorkGraphTools {
 
     fn tool_catalog(&self) -> Arc<[meerkat_core::ToolCatalogEntry]> {
         self.inner.tool_catalog()
+    }
+
+    /// The member's own tools classify calls. Dispatch still checks the two
+    /// guarded calls and resolves the acceptor of an order offer.
+    fn tool_mutation_class(&self, tool_name: &str) -> meerkat_core::ToolMutationClass {
+        self.inner.tool_mutation_class(tool_name)
     }
 
     async fn dispatch(
@@ -2754,6 +2766,91 @@ mod tests {
                 .map(|entry| entry.tool.name.as_str())
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// The same rule for what a call is declared as to a tool access policy:
+    /// each wrapper this module puts in front of WorkGraph tools answers the
+    /// mutation class of the tools it wraps, for every tool it lists. A
+    /// wrapper that leaves the question to the trait's default answers
+    /// "unknown" for every call, and a read-only policy then refuses its
+    /// member every WorkGraph call, the reads included, whatever the wrapped
+    /// tools declare.
+    ///
+    /// Parity alone would pass if the wrapped tools declared nothing, so the
+    /// row holds two literals for each wrapper as well: a call that only
+    /// reads is read-only, and a call that writes is mutating.
+    #[test]
+    fn each_wrapper_declares_the_mutation_class_of_the_tools_it_wraps() {
+        use meerkat_core::{AgentToolDispatcher, ToolMutationClass};
+
+        let service = ephemeral_workgraph_service("mob-realm");
+        let members_own: Arc<dyn AgentToolDispatcher> =
+            Arc::new(WorkGraphToolSurface::new(service.clone()).with_order_tools());
+        let factory_default = ScopePinnedWorkGraphTools::new(&service);
+        let member = ScopePinnedWorkGraphTools::over_member_tools(
+            Arc::clone(&members_own),
+            &service,
+            Arc::new(std::sync::RwLock::new(None)),
+            None,
+        );
+        let hosted_member = HostedMemberWorkGraphTools {
+            inner: Arc::clone(&members_own),
+            mob_id: None,
+        };
+        let wrappers: [(&str, &dyn AgentToolDispatcher, &dyn AgentToolDispatcher); 3] = [
+            (
+                "the factory default",
+                &factory_default,
+                factory_default.inner.as_ref(),
+            ),
+            ("a launch mob member's tools", &member, members_own.as_ref()),
+            (
+                "a hosted mob member's tools",
+                &hosted_member,
+                members_own.as_ref(),
+            ),
+        ];
+        for (which, wrapper, wrapped) in wrappers {
+            let tools = wrapper.tools();
+            assert!(!tools.is_empty(), "{which} lists the wrapped tools");
+            for tool in tools.iter() {
+                assert_eq!(
+                    wrapper.tool_mutation_class(tool.name.as_str()),
+                    wrapped.tool_mutation_class(tool.name.as_str()),
+                    "{which}: {}",
+                    tool.name
+                );
+            }
+            assert_eq!(
+                wrapper.tool_mutation_class("workgraph_list"),
+                ToolMutationClass::ReadOnly,
+                "{which}: a call that only reads"
+            );
+            assert_eq!(
+                wrapper.tool_mutation_class("workgraph_create"),
+                ToolMutationClass::Mutating,
+                "{which}: a call that writes"
+            );
+        }
+        // A member's own tools hold the work order tools too.
+        for (which, wrapper) in [
+            (
+                "a launch mob member's tools",
+                &member as &dyn AgentToolDispatcher,
+            ),
+            ("a hosted mob member's tools", &hosted_member),
+        ] {
+            assert_eq!(
+                wrapper.tool_mutation_class("workgraph_order_pending"),
+                ToolMutationClass::ReadOnly,
+                "{which}: an order read"
+            );
+            assert_eq!(
+                wrapper.tool_mutation_class("workgraph_order_offer"),
+                ToolMutationClass::Mutating,
+                "{which}: an order write"
+            );
+        }
     }
 
     /// Live-fire regression (2026-07-08): the upstream tool schema exposes

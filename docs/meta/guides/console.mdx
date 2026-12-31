@@ -4,7 +4,7 @@ description: "Embedded Meta console with configurable branding, grouped roster, 
 icon: "desktop"
 ---
 
-*Mirrored from Meerkat Meta main at [1404cbceca73](https://github.com/lukacf/meerkat/commit/1404cbceca73dc686921e5fed831edb9a54597f1) on 2026-12-29; Meta version 0.9.40 at that commit.*
+*Mirrored from Meerkat Meta main at [c770a0946a39](https://github.com/lukacf/meerkat/commit/c770a0946a394000cb01564554c9a6fa50952487) on 2026-12-31; Meta version 0.9.41 at that commit.*
 
 <Note>
 Folded Q&A history and the chat-only reasoning-notice filter are available starting in Meta 0.9.19. In Meta 0.9.18, neither feature is available.
@@ -2228,16 +2228,28 @@ confirming.
 
 #### Find a ruling and follow its history
 
+In Meta 0.9.41, the ledger shows all states by default. Choose a state
+again to clear its filter. The following instructions describe newer
+builds with an **Active** view.
+
+The ledger opens on **Active**. It requests only operative decisions for
+the selected team. Both approvals and rejections can still apply.
+Choose **All & history** to include past decisions and see each state
+beside its verdict. Switching views keeps your search.
+
 Search by words, person, topic or ID. For example, `release pilot`
 matches a ruling with `release` in its scope and “pilot” in the question.
-Choose a single state to narrow the search and choose it again to see all
-states. Use **Load more decisions** to continue. **Spent** marks a recorded
+In **All & history**, choose a historical state to narrow the search.
+Choose it again to see all states. **Clear** resets the search and returns
+to **Active**. Use **Load more decisions** to continue. **Spent** marks a recorded
 use of a one-time approval. Check **Lifecycle** for the actor, time and
 action ID. **Expired** marks a decision that reached its deadline.
 
 Select a row to read its reason, scope, affected work and exceptions.
 **Lifecycle** shows who decided, when, and any replacement, revocation
-or deletion. **Copy citation** copies the responsibility and ruling IDs
+or deletion. Select a decision ID under **Replaces** or **Replaced by** to
+search all states for that ID. Check the responsibility in the results.
+**Copy citation** copies the responsibility and ruling IDs
 for an authorized `workgraph_register_read` in the same team if member
 tools are enabled. A citation conveys no access. Search for the ID under
 **Replaced by** to follow a replacement.
@@ -2506,6 +2518,22 @@ partial-results notice before treating a row as the next item to take.
 the initial view depends on the item count, links and pane width.
 
 #### Read the queue
+
+Choose a scope first. For example, use **History** for completed work.
+In **Find work, holder or label**, enter an item ID or combine words.
+For example, `invoice review` can match `invoice` in the title and
+`review` in a label. Every word must match, regardless of case. The
+search also checks wait notes, but not the full item description.
+
+Narrow the results by **Holder** (when available) and **Priority**.
+Use the page controls to browse up to 30 matches at a time. Search
+covers all pages in the selected scope, but only within the loaded
+snapshot. If results are partial, a missing item may still exist.
+
+In Meta 0.9.41, choose a holder from the list. In newer builds with a
+searchable picker, open **All holders** when there are more than 12
+holders. Type part of a name, move through matches with Up or Down,
+and press Enter to select. Choose **All holders** to clear that filter.
 
 - **Queued** means a live flow task for the current attempt is pending.
   A queued message alone says nothing about that task.

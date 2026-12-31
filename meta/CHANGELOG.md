@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Meta gateway builds now use Rust optimization level 3 for `meerkat-core`
+  and the memory index crates `meerkat-memory`, `hnsw_rs` and `anndists`.
+  This trades additional compilation time for faster session and index operations.
+
 ## [0.9.41] - 2026-12-29
 
 ### Changed

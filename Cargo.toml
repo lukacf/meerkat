@@ -193,16 +193,10 @@ opt-level = 1
 codegen-units = 16
 strip = "symbols"
 
-# Meta's gateways keep
-# the release profile Meta shipped with: its own workspace's [profile.release]
-# was opt-level 1, with opt-level 0 for the mega crates (and its candidate
-# legs appended opt-level 0 for meerkat-core, meerkat-runtime, meerkat-mob and
-# meerkat-live). One workspace has one [profile.release], which stays Core's,
-# so Meta's settings become this named profile; meta-release.yml builds the
-# gateways with `--profile release-meta` (output under target/<triple>/release-meta/).
-# Evidence for keeping it: Meta's 0.9.5 x86_64-apple-darwin leg built all three
-# gateways (Core's runtime and mob inside) in 43.7 min on macos-15, against
-# 81-106 min per Core binary at opt-level 3 on the same label.
+# Meta builds meta_gateway, rpc_gateway and meta_repair with this profile.
+# Optimize the Core code used on each turn and the memory index path (#3313).
+# Keep the large machine catalog, runtime, mob and live at level 0 to limit
+# release build cost. Core's own release profile is independent.
 [profile.release-meta]
 inherits = "release"
 opt-level = 1
@@ -211,7 +205,16 @@ opt-level = 1
 opt-level = 0
 
 [profile.release-meta.package.meerkat-core]
-opt-level = 0
+opt-level = 3
+
+[profile.release-meta.package.hnsw_rs]
+opt-level = 3
+
+[profile.release-meta.package.anndists]
+opt-level = 3
+
+[profile.release-meta.package.meerkat-memory]
+opt-level = 3
 
 [profile.release-meta.package.meerkat-runtime]
 opt-level = 0

@@ -178,6 +178,26 @@ describe("Signals lead somewhere", () => {
     expect(view.queryByText("No signals match this search.")).toBeNull();
   });
 
+  it("keeps route changes readable without an action when Routing is hidden", () => {
+    const openPanel = vi.fn();
+    const onNavigate = vi.fn();
+    const events = [{ id: "route", event: "route_changed", timestampMs: now, data: { reason: "Handoff updated" } }];
+    const rail = (routingOffered: boolean) => (
+      <ConsoleNavigationProvider value={{ openPanel }}>
+        <SignalsRail frames={events} collapsed={false} onNavigate={onNavigate} routingOffered={routingOffered} />
+      </ConsoleNavigationProvider>
+    );
+    const view = render(rail(false));
+    fireEvent.click(view.getByText("Handoff updated"));
+    expect(view.queryByRole("button", { name: "Open Routing" })).toBeNull();
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(openPanel).not.toHaveBeenCalled();
+    view.rerender(rail(true));
+    fireEvent.click(view.getByRole("button", { name: "Open Routing" }));
+    expect(openPanel).toHaveBeenCalledWith("routing");
+    expect(onNavigate).toHaveBeenCalledTimes(1);
+  });
+
   it("opens a turn's chat through the console's navigation", () => {
     const openAgent = vi.fn();
     const view = render(

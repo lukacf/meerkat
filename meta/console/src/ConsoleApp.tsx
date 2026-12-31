@@ -29,6 +29,7 @@ import {
   type ConsolePanelContext,
   type ConsolePanelService,
 } from "@console-core";
+import { createScheduleReads } from "./lib/schedule-reads";
 import { ScheduleLinkReview } from "./panels/ScheduleLinkReview";
 import { scheduleRecipient, type ScheduleLink } from "./lib/schedule-link";
 import { agentDirectoryBehindDoor } from "./lib/door-agent-directory";
@@ -207,6 +208,7 @@ import {
 } from "./lib/side-chat";
 import {
   NO_CONSOLE_SCHEDULES,
+  CONSOLE_SCHEDULE_COMMANDS,
   consoleScheduleEditing,
   consoleScheduleOffer,
   scheduleErrorOfAnotherTeam,
@@ -1584,6 +1586,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
           return operation(callerScope);
         });
       };
+      const scheduleReads = createScheduleReads(source);
       const scoped: MetaConsoleTransport = {
         loadExperience: () => call(() => source.loadExperience()),
         loadModules: source.loadModules ? () => call(() => source.loadModules!()) : undefined,
@@ -1591,7 +1594,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         queryTimeline: input => call(() => source.queryTimeline(input)),
         send: input => change(expectedCallerScope => source.send({ ...input, expectedCallerScope })),
         executeCommand: source.executeCommand
-          ? input => change(expectedCallerScope => source.executeCommand!({ ...input, expectedCallerScope }))
+          ? input => change(expectedCallerScope => scheduleReads.execute({ ...input, expectedCallerScope }, lifetimeRef.current.generation))
           : undefined,
         upload: source.upload ? input => change(expectedCallerScope => source.upload!({ ...input, expectedCallerScope })) : undefined,
         openMob: source.openMob ? mobId => call(() => source.openMob!(mobId)) : undefined,
@@ -1618,7 +1621,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
             { ...options, onTransportState: state => { if (active()) { options?.onTransportState?.(state); watch(state); } } });
         },
       };
-      return { transport: scoped, caller };
+      return { transport: scoped, caller, scheduleReads };
     },
     [baseUrl, transport, reportCallerFailure, listedGateway],
   );
@@ -2268,19 +2271,28 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     });
   }
 
+  // A successful write can outlive the pane that issued it. Peers with
+  // an older list in flight must check its freshness before publishing.
+  const scheduleWrites = React.useMemo(() => new Map<string, symbol>(), [consoleConnection, teamVisit]);
+
   async function runScheduleCommand(
     identity: string,
     command: ConsoleScheduleCommand,
     params: Record<string, unknown>,
     by?: ConsoleRequestBy,
+    shareList = false,
   ): Promise<unknown> {
     try {
-      return await executeHeadlessCommand(
+      const target = identityWorkbenchTarget(identity, "inspect");
+      if (shareList) consoleConnection.scheduleReads.allow(target, teamVisit);
+      const result = await executeHeadlessCommand(
         CONSOLE_COMMAND_NAMES[command],
-        identityWorkbenchTarget(identity, "inspect"),
+        target,
         { ...params, identity },
         by,
       );
+      if (command !== CONSOLE_SCHEDULE_COMMANDS.list) scheduleWrites.set(identity, Symbol());
+      return result;
     } catch (error) {
       // For an agent of a team beside the console's own, a refusal reads
       // with that in mind: "no schedule would be sent" is said of that team.
@@ -3821,10 +3833,23 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       const logVersionsAtRequest = new Map(
         Object.entries(identityLogRef.current).map(([identity, log]) => [identity, log.version] as const),
       );
+      // Keep startup and module-only rosters parallel. On a gateway hosting
+      // multiple mobs the connection takes the new doors before the page
+      // takes both answers, so preserve that handoff too. For a single mob
+      // with a populated roster the modules are only an empty-list fallback.
+      const parallelModules = consoleTransport.mobAddressing?.enabled ||
+        !agentsRef.current.some(agent => agent.identity);
       const [experienceJson, modulesJson] = await Promise.all([
         consoleTransport.loadExperience(),
-        consoleTransport.loadModules?.() ?? Promise.resolve({ modules: [] }),
+        parallelModules ? consoleTransport.loadModules?.() : undefined,
       ]);
+      let nextAgents = normalizeAgents(experienceJson, []);
+      if (!nextAgents.length) {
+        const fallback = parallelModules ? modulesJson : await consoleTransport.loadModules?.();
+        if (Array.isArray(fallback?.modules) && fallback.modules.length) {
+          nextAgents = normalizeAgents(experienceJson, fallback.modules.map(String));
+        }
+      }
       if (!observeScope(experienceJson.storage_scope?.trim() || undefined)) return [];
       if (answeredAgain) {
         instanceCaller.bind(answeredAgain.whoami);
@@ -3838,10 +3863,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       ) {
         consoleFetchTimeoutMsRef.current = configuredTimeoutMs;
       }
-      const loadedModules = Array.isArray(modulesJson.modules)
-        ? modulesJson.modules.map(String)
-        : [];
-      const nextAgents = normalizeAgents(experienceJson, loadedModules);
       // A periodic refresh can recover a failed initial read without
       // requiring a manual retry or a page reload.
       setError(null);
@@ -6307,8 +6328,25 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   // one re-read, and gated on a memory panel actually being docked.
   const refreshMemoryDataRef = React.useRef(refreshMemoryData);
   refreshMemoryDataRef.current = refreshMemoryData;
-  const memoryPanelDockedRef = React.useRef(false);
-  memoryPanelDockedRef.current = visiblePanelTargets.some((target) => target.kind === "memory");
+  const memoryOnScreen = visiblePanelTargets.some((target) => target.kind === "memory");
+  const scheduleMemoryRefreshRef = React.useRef<(() => void) | null>(null);
+  React.useLayoutEffect(() => {
+    if (!memoryOnScreen) return;
+    // The timer belongs to this visit. Do not spend a burst from one
+    // team on another, or delay the next team's first event behind it.
+    let timer: number | null = null;
+    scheduleMemoryRefreshRef.current = () => {
+      if (timer !== null) return;
+      timer = window.setTimeout(() => {
+        timer = null;
+        void refreshMemoryDataRef.current().catch(() => {});
+      }, 250);
+    };
+    return () => {
+      scheduleMemoryRefreshRef.current = null;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [memoryOnScreen, teamVisit]);
   // Identities with a docked chat, read by the mount-scoped stream
   // subscription when it repairs after a replay gap.
   const dockedChatIdentitiesRef = React.useRef<string[]>([]);
@@ -6318,7 +6356,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   });
   const visibleTargetsRef = React.useRef(visiblePanelTargets);
   visibleTargetsRef.current = visiblePanelTargets;
-  const memoryRefreshTimerRef = React.useRef<number | null>(null);
   // The WorkGraph panel is refreshed by its schedule while it is docked:
   // live workgraph signals (workgraph.* frames or workgraph_* tool
   // completions) owe it a refresh, and so, less often, does other activity.
@@ -6488,16 +6525,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         notePanelEvent();
         scheduleExperienceRefreshRef.current(signal, visibleTurn);
       }
-      if (
-        frame.event.startsWith("memory.") &&
-        memoryPanelDockedRef.current &&
-        memoryRefreshTimerRef.current === null
-      ) {
-        memoryRefreshTimerRef.current = window.setTimeout(() => {
-          memoryRefreshTimerRef.current = null;
-          void refreshMemoryDataRef.current().catch(() => {});
-        }, 250);
-      }
+      if (frame.event.startsWith("memory.")) scheduleMemoryRefreshRef.current?.();
       if (isWorkGraphSignalFrame(frame) && workGraphPanelDockedRef.current) {
         // The ledger changed: the schedule owes the docked panel a refresh
         // (one in flight, one owed, a floor between two).
@@ -6558,8 +6586,6 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         window.clearTimeout(timer);
       for (const timer of Object.values(refreshTimersRef.current))
         window.clearTimeout(timer);
-      if (memoryRefreshTimerRef.current !== null)
-        window.clearTimeout(memoryRefreshTimerRef.current);
     };
   }, []);
 
@@ -8541,7 +8567,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     const openable = new Set(agents.flatMap(agent => [agent.identity, agent.member_id]));
     return (
       <HealthPanel
-        identities={snapshot?.identities || []}
+        identities={snapshot?.identities}
+        onRetry={loadExperience}
         stateLabel={identityStateLabel}
         agents={agents}
         team={snapshot ? {
@@ -9176,12 +9203,16 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     }
     if (target.kind === "schedules")
       return (
+        // A change of caller or access must discard old rows and pending reads.
+        // The Memory and WorkGraph runtime selector does not scope schedules.
         <SchedulesPanel
+          key={accessScope}
           agents={agents}
           offer={scheduleOffer}
           readOnly={consoleReadOnly}
           accessEnforcing={accessEnforcing}
           run={runScheduleCommand}
+          writes={scheduleWrites}
           // The names inside an agent's schedules are that agent's door's.
           directoryFor={(identity) => agentDirectoryOfDoor(memberDoorForRequest(identity).mobId)}
           // Lists older than 15 s are read again at most once a minute while
@@ -9366,6 +9397,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         </main>
         {railVisible ? (
           <SignalsRail
+            routingOffered={visibleControls.includes("routing")}
             onExpand={layout.toggleRail}
             onNavigate={layout.drawer ? layout.navigate : undefined}
             frames={timelineScope.activity.recent()}

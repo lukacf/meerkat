@@ -26,20 +26,24 @@ export function localDayStart(nowMs: number): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
 
-/** One agent's activity: today's counts, the last day by hour, what runs now. */
-export interface AgentActivity {
+/** Status and reasons need no daily totals or chart data. */
+export interface AgentLiveActivity {
   key: string;
+  live: LedgerLiveState;
+  /** A run the console saw start and not end. */
+  openRun: boolean;
+  /** The newest time anything said the agent acted (ms), or null. */
+  lastActivityMs: number | null;
+}
+
+/** One agent's activity: today's counts, the last day by hour, what runs now. */
+export interface AgentActivity extends AgentLiveActivity {
   /** Since local midnight. */
   today: LedgerCounts;
   /** Events per hour over the last 24 hours, oldest first (24 bins). */
   hourly: number[];
   /** Turns started per hour over the last 24 hours, oldest first. */
   hourlyTurns: number[];
-  live: LedgerLiveState;
-  /** A run the console saw start and not end. */
-  openRun: boolean;
-  /** The newest time anything said the agent acted (ms), or null. */
-  lastActivityMs: number | null;
   /** The hourly series ends here. */
   endMs: number;
 }
@@ -51,19 +55,16 @@ export function hourCeiling(nowMs: number): number {
   return Math.ceil(nowMs / HOUR_MS) * HOUR_MS;
 }
 
-export function agentActivity(
+type ActivityAgent = Pick<ConsoleAgent, "identity" | "member_id" | "agent_id" | "last_activity_ms" | "progress">;
+
+export function agentLiveActivity(
   ledger: ActivityLedgerReader | null | undefined,
-  agent: Pick<ConsoleAgent, "identity" | "member_id" | "agent_id" | "last_activity_ms" | "progress">,
-  nowMs: number,
-): AgentActivity {
+  agent: ActivityAgent,
+): AgentLiveActivity {
   const key = agentKey(agent);
-  const endMs = hourCeiling(nowMs);
-  const window = { bins: 24, binMs: HOUR_MS, endMs };
   const live: LedgerLiveState = ledger && key
     ? ledger.liveState(key)
     : { openRun: null, openTool: null, callingModel: false };
-  const today = ledger && key ? ledger.totals(key, { sinceMs: localDayStart(nowMs), untilMs: nowMs }) : EMPTY_COUNTS;
-  const series = (metric: LedgerMetric) => (ledger && key ? ledger.series(key, metric, window) : new Array<number>(24).fill(0));
   const candidates = [
     agent.last_activity_ms,
     agent.progress && agent.progress.last_progress_at_ms > 0 ? agent.progress.last_progress_at_ms : undefined,
@@ -71,12 +72,34 @@ export function agentActivity(
   ].filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
   return {
     key,
-    today,
-    hourly: series("events"),
-    hourlyTurns: series("turnsStarted"),
     live,
     openRun: Boolean(ledger && key && ledger.hasOpenRun(key)),
     lastActivityMs: candidates.length ? Math.max(...candidates) : null,
+  };
+}
+
+export function hourlyActivity(
+  ledger: ActivityLedgerReader | null | undefined,
+  key: string,
+  metric: LedgerMetric,
+  endMs: number,
+): number[] {
+  return ledger && key ? ledger.series(key, metric, { bins: 24, binMs: HOUR_MS, endMs }) : new Array<number>(24).fill(0);
+}
+
+export function agentActivity(
+  ledger: ActivityLedgerReader | null | undefined,
+  agent: ActivityAgent,
+  nowMs: number,
+): AgentActivity {
+  const activity = agentLiveActivity(ledger, agent);
+  const { key } = activity;
+  const endMs = hourCeiling(nowMs);
+  return {
+    ...activity,
+    today: ledger && key ? ledger.totals(key, { sinceMs: localDayStart(nowMs), untilMs: nowMs }) : EMPTY_COUNTS,
+    hourly: hourlyActivity(ledger, key, "events", endMs),
+    hourlyTurns: hourlyActivity(ledger, key, "turnsStarted", endMs),
     endMs,
   };
 }

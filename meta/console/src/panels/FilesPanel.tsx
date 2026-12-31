@@ -27,7 +27,7 @@ function size(bytes: number | null) {
   }
 }
 
-function Storage({ usage }: { usage: FileUsage }) {
+const Storage = React.memo(function Storage({ usage }: { usage: FileUsage }) {
   if (usage === "unreadable") return <p role="status">Storage usage · UNREADABLE</p>;
   return (
     <dl className="files-storage" aria-label="Storage usage">
@@ -37,7 +37,7 @@ function Storage({ usage }: { usage: FileUsage }) {
       <div><dt>Reclaimable</dt><dd>{size(usage.reclaimable_bytes)}</dd></div>
     </dl>
   );
-}
+});
 
 function LinkList({ label, refs, open }: { label: string; refs?: FileRevision[]; open: (file: FileRevision) => void }) {
   if (!refs?.length) return null;
@@ -87,34 +87,47 @@ function RecordDetails({ item, open, openOrder }: { item: FileVersion; open: (fi
   </>;
 }
 
-function Rows({ page, view, open, navigate }: {
+const Rows = React.memo(function Rows({ page, view, open, navigate }: {
   page: FilePage; view: View; open: (file: FileRevision) => void; navigate: (view: View) => void;
 }) {
   const [query, setQuery] = React.useState("");
-  const rows = page.files.filter(item => item.filename.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
+  // Prepare names and localized labels once per authorized page. Typing
+  // only changes which buttons are visible.
+  const entries = React.useMemo(() => page.files.map(item => {
+    const current = view.file && sameRevision(item.file, view.file);
+    return {
+      name: item.filename.toLocaleLowerCase(),
+      button: <button type="button" className="files-row" key={JSON.stringify(item.file)}
+        aria-current={current ? "true" : undefined} disabled={current} onClick={() => open(item.file)}>
+        <span>
+          <strong><bdi>{item.filename}</bdi></strong>
+          <small>{item.owner.id} · {new Date(item.created_at_ms).toLocaleString()}</small>
+        </span>
+        <span>v{item.file.revision}<small>{size(item.size_bytes)}</small></span>
+      </button>,
+    };
+  }), [page.files, view.file, open]);
+  const filter = query.trim().toLocaleLowerCase();
+  const rows = filter ? entries.filter(entry => entry.name.includes(filter)) : entries;
+  const previous = view.previous;
   return (
     <section>
       {view.file ? <h4>Versions</h4> : <SearchField label="Filter this page by name" placeholder="Filter this page by name"
         value={query} onChange={setQuery} />}
-      {rows.length === 0 && <p role="status">{query ? "No matching files on this page." : "No files to show."}</p>}
-      {rows.map(item => {
-        const current = view.file && sameRevision(item.file, view.file);
-        return <button type="button" className="files-row" key={JSON.stringify(item.file)}
-          aria-current={current ? "true" : undefined} disabled={current} onClick={() => open(item.file)}>
-          <span>
-            <strong><bdi>{item.filename}</bdi></strong>
-            <small>{item.owner.id} · {new Date(item.created_at_ms).toLocaleString()}</small>
-          </span>
-          <span>v{item.file.revision}<small>{size(item.size_bytes)}</small></span>
-        </button>;
-      })}
+      {rows.length === 0
+        ? <p role="status">{filter ? "No matching files on this page." : "No files to show."}</p>
+        : !view.file && <p role="status">
+          {filter && `${rows.length} of `}{entries.length} {entries.length === 1 ? "file" : "files"} on this page
+        </p>}
+      {rows.map(entry => entry.button)}
       <div className="files-actions">
         {view.after && <Button size="sm" onClick={() => navigate({ file: view.file })}>First page</Button>}
-        {page.next_cursor && <Button size="sm" onClick={() => navigate({ file: view.file, after: page.next_cursor })}>Next page</Button>}
+        {previous?.after && <Button size="sm" onClick={() => navigate(previous)}>Previous page</Button>}
+        {page.next_cursor && <Button size="sm" onClick={() => navigate({ file: view.file, after: page.next_cursor, previous: view })}>Next page</Button>}
       </div>
     </section>
   );
-}
+});
 
 function Upload({ head, onCancel, send }: {
   head?: FileRevision;
@@ -180,12 +193,15 @@ export function FilesPanel({ writable, sendScope, openOrder, agents, launchMob, 
     task.current = null;
   }, [api]);
 
-  function navigate(next: View) {
+  // Remember cursors only. Returning from details still requires a new read.
+  const lastList = React.useRef<View>({});
+  const navigate = React.useCallback((next: View) => {
+    if (!next.file) lastList.current = next;
     setView(next);
     setNotice(undefined);
     if (body.current) body.current.scrollTop = 0;
-  }
-  const open = (file: FileRevision) => navigate({ file });
+  }, []);
+  const open = React.useCallback((file: FileRevision) => navigate({ file }), [navigate]);
 
   async function run(action: (signal: AbortSignal) => Promise<View>, receipt: string) {
     if (task.current) return;
@@ -248,7 +264,7 @@ export function FilesPanel({ writable, sendScope, openOrder, agents, launchMob, 
     <PanelShell className="files-panel" testId="files-panel" ariaLabel="Files">
       <PanelHeader title="Files" subtitle={writable ? "Versions, access and storage" : "Read only"}
         actions={<>
-          {view.file && <Button disabled={busy} onClick={() => navigate({})}>All files</Button>}
+          {view.file && <Button disabled={busy} onClick={() => navigate(lastList.current)}>All files</Button>}
           <Button disabled={busy} onClick={() => navigate({ ...view })}>Refresh</Button>
           {writable && !view.file && <Button variant="primary" disabled={busy} onClick={() => setUpload({})}>Upload</Button>}
         </>} />
@@ -261,8 +277,11 @@ export function FilesPanel({ writable, sendScope, openOrder, agents, launchMob, 
           {!transfer.verifying && <Button size="sm" onClick={() => task.current?.abort()}>Cancel transfer</Button>}
         </div>}
         {!read && <p role="status">Checking access…</p>}
-        {read?.error && <p role="alert">{read.error}</p>}
-        {page && <fieldset disabled={busy} className="files-content" key={JSON.stringify(view)}>
+        {read?.error && <>
+          <p role="alert">{read.error}</p>
+          {view.after && <Button size="sm" disabled={busy} onClick={() => navigate({ file: view.file })}>First page</Button>}
+        </>}
+        {page && <fieldset disabled={busy} className="files-content" key={JSON.stringify([view.file, view.after])}>
           {usage && <Storage usage={usage} />}
           {item && <>
             <h3><bdi>{item.filename}</bdi></h3>

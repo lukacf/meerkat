@@ -14,6 +14,7 @@ import React from "react";
 import type {
   ConversationTimelineEntry,
   ConversationRichBlock,
+  ConversationRichToolCallBlock,
   ConversationCouncilEntry,
   ConversationEntrySource,
   ConversationEntrySourceOptions,
@@ -930,7 +931,10 @@ function extendChatMessages(
     if (same === entries.length && same === previous.entries.length) return previous;
     startEntry = Math.max(0, same - 1);
     cut = previous.spans.findIndex((span) => span.end >= startEntry);
+    // The first row being rebuilt can itself span several entries. Replay
+    // that entire group or appending a call drops every call but the last.
     if (cut < 0) cut = previous.messages.length;
+    else startEntry = Math.min(startEntry, previous.spans[cut].start);
     // A kept row must hold only earlier entries and must not be a tool group,
     // which the next row could merge into.
     while (cut > 0 && (previous.messages[cut - 1].kind === "tool" || previous.spans[cut - 1].end >= startEntry)) {
@@ -948,43 +952,27 @@ function extendChatMessages(
   }
   const merged: Msg[] = previous && cut > 0 ? previous.messages.slice(0, cut) : [];
   const spans = previous && cut > 0 ? previous.spans.slice(0, cut) : [];
-  // Defensive cross-entry merge: the adapter already groups
-  // consecutive same-name tool calls into one entry, but the
-  // merge breaks if a non-tool entry slips between adjacent tool
-  // entries (e.g., a meta event the adapter rendered as its own
-  // bubble). Walk the flattened message list and fold neighbouring
-  // tool messages whose blocks all share the same tool `name` —
-  // and, for peer tools, the same direction.
+  // Presentation can split a batch into a row per call. Check each incoming
+  // row once and accumulate compatible calls in a private array. The cut
+  // above never leaves a tool at the end of the shared prefix.
+  let group: { first: ConversationRichToolCallBlock; blocks: ConversationRichBlock[] } | null = null;
   for (let entryIndex = startEntry; entryIndex < entries.length; entryIndex += 1) {
     for (const m of entryRows(entries[entryIndex], options)) {
       const last = merged[merged.length - 1];
-      const lastBlocks = last?.blocks;
-      const mBlocks = m.blocks;
-      const sameName = !!(
-        last
-        && last.interactionId === m.interactionId
-        && last.kind === "tool"
-        && m.kind === "tool"
-        && Array.isArray(lastBlocks) && lastBlocks.length > 0
-        && Array.isArray(mBlocks) && mBlocks.length > 0
-        && lastBlocks.every((b) => b.type === "tool-call")
-        && mBlocks.every((b) => b.type === "tool-call")
-        && lastBlocks[0].type === "tool-call"
-        && mBlocks[0].type === "tool-call"
-        && lastBlocks.every((b) => b.type === "tool-call" && b.name === mBlocks[0].name)
-        && mBlocks.every((b) => b.type === "tool-call" && b.name === mBlocks[0].name)
-      );
-      const peerCompatible = !sameName
-        ? false
-        : !((mBlocks![0] as { peerTarget?: unknown }).peerTarget)
-          ? true
-          : Boolean((lastBlocks![0] as { peerIncoming?: unknown }).peerIncoming)
-            === Boolean((mBlocks![0] as { peerIncoming?: unknown }).peerIncoming);
-      if (sameName && peerCompatible && last && lastBlocks && mBlocks) {
-        last.blocks = [...lastBlocks, ...mBlocks];
-        last.id = `${last.id}+${m.id}`;
-        spans[spans.length - 1].end = entryIndex;
+      const first = m.kind === "tool" ? m.blocks?.[0] : undefined;
+      if (first?.type === "tool-call" && m.blocks
+        && (m.blocks.length === 1 || m.blocks.every(b => b.type === "tool-call" && b.name === first.name))) {
+        if (group && last.interactionId === m.interactionId && group.first.name === first.name
+          && (!first.peerTarget || Boolean(group.first.peerIncoming) === Boolean(first.peerIncoming))) {
+          for (const block of m.blocks) group.blocks.push(block);
+          last.id = `${last.id}+${m.id}`;
+          spans[spans.length - 1].end = entryIndex;
+          continue;
+        }
+        // entryRows is cached. Never extend its array in place.
+        group = { first, blocks: m.blocks.slice() };
       } else {
+        group = null;
         const canDedupeAdjacent =
           last?.id === m.id && (
             (m.kind === "user" && last.kind === "user")
@@ -997,9 +985,9 @@ function extendChatMessages(
             continue;
           }
         }
-        merged.push({ ...m });
-        spans.push({ start: entryIndex, end: entryIndex });
       }
+      merged.push(group ? { ...m, blocks: group.blocks } : { ...m });
+      spans.push({ start: entryIndex, end: entryIndex });
     }
   }
   // One header per owned run of assistant output. Another interaction or
@@ -1484,7 +1472,7 @@ const TranscriptTurn = React.memo(function TranscriptTurn({
   identity,
   previousDay,
   dayLabelNow,
-  suppressWorkedId,
+  suppressWorkedFor,
   workGraphActions,
   markdownUrlPolicy,
   approvalSnapshot,
@@ -1500,7 +1488,7 @@ const TranscriptTurn = React.memo(function TranscriptTurn({
   identity: string;
   previousDay: string | null;
   dayLabelNow: Date;
-  suppressWorkedId: string | null;
+  suppressWorkedFor: Msg | null;
   workGraphActions: WorkGraphCardActions | null;
   markdownUrlPolicy?: MarkdownUrlPolicy;
   approvalSnapshot?: ConversationApprovalProps["approvalSnapshot"];
@@ -1573,7 +1561,7 @@ const TranscriptTurn = React.memo(function TranscriptTurn({
       {renderRowsWithReceipts(turn.messages, receipts, rows => groupRoutineToolRows(rows, (message) => message.kind === "tool" ? message.blocks : undefined).map((run) => {
         const rows = run.rows.map((m) => <React.Fragment key={m.scrollRowId ?? m.id}>
           {daySeparator(m)}
-          <MessageRow message={m} suppressWorked={m.id === suppressWorkedId} workGraphActions={workGraphActions} markdownUrlPolicy={markdownUrlPolicy} />
+          <MessageRow message={m} suppressWorked={m === suppressWorkedFor} workGraphActions={workGraphActions} markdownUrlPolicy={markdownUrlPolicy} />
         </React.Fragment>);
         return <React.Fragment key={run.rows[0].scrollRowId ?? run.rows[0].id}>{run.tools.length >= 2 ? <CompletedToolDisclosure blocks={run.tools}>{rows}</CompletedToolDisclosure> : rows}</React.Fragment>;
       }))}
@@ -1612,7 +1600,7 @@ const EarlierMessages = React.memo(function EarlierMessages({ entries, identity,
           identity={identity}
           previousDay={days[index]}
           dayLabelNow={now}
-          suppressWorkedId={null}
+          suppressWorkedFor={null}
           workGraphActions={null}
           markdownUrlPolicy={markdownUrlPolicy}
           approvalInteractionIds={NO_INTERACTIONS}
@@ -1644,7 +1632,6 @@ const TranscriptView = React.memo(function TranscriptView({
   messages,
   phase,
   liveSpeech,
-  lastAgentMessageId,
   workGraphActions,
   isLoadingHistory,
   hasOlderHistory,
@@ -1673,7 +1660,6 @@ const TranscriptView = React.memo(function TranscriptView({
   messages: Msg[];
   phase: ChatPaneProps["phase"];
   liveSpeech: readonly LiveSpeechItem[] | undefined;
-  lastAgentMessageId: string | null;
   workGraphActions: WorkGraphCardActions | null;
   isLoadingHistory: boolean;
   hasOlderHistory: boolean;
@@ -1701,6 +1687,22 @@ const TranscriptView = React.memo(function TranscriptView({
   const receipts = useConversationReceipts(identity, turns, turnMessages);
   const todayKey = transcriptDayKey(new Date().toISOString());
   const dayLabelNow = React.useMemo(() => new Date(), [todayKey]);
+  // Only the turn holding the latest assistant reply may need to hide
+  // its duration while working. Sending that ID to every mounted turn
+  // invalidates them all whenever the phase or the reply changes.
+  const working = React.useMemo(() => {
+    if (!phase) return null;
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const turn = turns[i];
+      for (let j = turn.messages.length - 1; j >= 0; j--) {
+        const message = turn.messages[j];
+        if (message.kind === "agent" && message.source?.kind === "assistant") {
+          return message.workedFor ? { turn, message } : null;
+        }
+      }
+    }
+    return null;
+  }, [phase, turns]);
   // Earlier turns can still load (revealed or from the server): size unknown.
   const setSize = windowStart > 0 || hasOlderHistory ? -1 : turns.length;
   const renderTurn = (offset: number, parkedHeight?: number) => {
@@ -1713,7 +1715,7 @@ const TranscriptView = React.memo(function TranscriptView({
         identity={identity}
         previousDay={previousDays[offset]}
         dayLabelNow={dayLabelNow}
-        suppressWorkedId={phase ? lastAgentMessageId : null}
+        suppressWorkedFor={working?.turn === turn ? working.message : null}
         workGraphActions={workGraphActions}
         markdownUrlPolicy={markdownUrlPolicy}
         approvalSnapshot={approvalInteractions.has(offset) ? approvalSnapshot : undefined}
@@ -2323,16 +2325,6 @@ export function ChatPane({
   const revealEarlier = React.useCallback(() => {
     revealTurnsFrom(windowStart - TRANSCRIPT_WINDOW_STEP);
   }, [revealTurnsFrom, windowStart]);
-  // The id of the in-progress (latest) agent turn. While `phase` is non-null the
-  // turn is still working, so we suppress that turn's "Worked for Ns" summary —
-  // otherwise it renders alongside the "working…" indicator (the done + working
-  // contradiction). Earlier, completed turns keep their summary regardless.
-  const lastAgentMessageId = React.useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      if (messages[i].kind === "agent" && messages[i].source?.kind === "assistant") return messages[i].id;
-    }
-    return null;
-  }, [messages]);
 
   // Restoration uses stable row IDs, while the host retains its bounded
   // turn window. Revealing a saved anchor is an explicit navigation request.
@@ -2828,7 +2820,6 @@ export function ChatPane({
         messages={messages}
         phase={phase}
         liveSpeech={visibleLiveSpeech}
-        lastAgentMessageId={lastAgentMessageId}
         workGraphActions={workGraphActions}
         isLoadingHistory={isLoadingHistory}
         hasOlderHistory={hasOlderHistory}

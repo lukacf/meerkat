@@ -601,13 +601,14 @@ type PaneMenuRow =
   | { kind: "view"; key: string; nav: NavKind }
   | { kind: "custom"; key: string; panel: ConsolePanelDefinition }
   | { kind: "operator"; key: string; button: ConsoleSidebarButtonConfig }
-  | { kind: "agent"; key: string; agent: ConsoleAgent; title: string };
+  | { kind: "agent"; key: string; agent: ConsoleAgent };
 
 type PaneMenuOption = Exclude<PaneMenuRow, { kind: "label" }>;
 
 /** Row heights the menu's list lays out with; dock.css matches them. */
 const PANE_MENU_ROW_HEIGHT = 30;
 const PANE_MENU_LABEL_HEIGHT = 28;
+const PANE_MENU_MARGIN = 4;
 /** The list's height when it cannot be measured (no layout). */
 const PANE_MENU_FALLBACK_HEIGHT = 440;
 const PANE_MENU_OVERSCAN = 6;
@@ -668,16 +669,35 @@ function PaneMenuBody({
   const navKinds = React.useMemo(() => agentsOnly ? [] : workbenchNavKinds(visibleControls), [agentsOnly, visibleControls]);
   const operatorPanels = React.useMemo(() => (sidebarButtons ?? []).filter(button =>
     button.id && button.label && operatorPanelPath(button.panel)), [sidebarButtons]);
-  const titledAgents = React.useMemo(() => agents.map(agent => {
-    const title = agentDisplayTitle(agent);
-    const search = [title, agent.label, agent.identity, agent.member_id, agent.role].join("\n").toLowerCase();
-    return { agent, title, search };
-  }), [agents]);
+  // Opening a large roster only needs names for the visible rows. Build the
+  // search index once the user starts typing, then reuse it across keys.
+  const searching = Boolean(needle);
+  const agentIndex = React.useMemo(() => searching ? agents.map(agent => {
+    const name = agentDisplayTitle(agent).toLowerCase();
+    const search = [name, agent.label, agent.identity, agent.member_id, agent.role, agent.group,
+      agent.presentation_group, agent.labels?.console_group, agent.labels?.group, agent.mob_id].join(" ").toLowerCase();
+    return { agent, name, search };
+  }) : null, [agents, searching]);
   const rows = React.useMemo<PaneMenuRow[]>(() => {
-    const views = navKinds.filter((kind) => !needle || NAV_LABEL[kind].toLowerCase().includes(needle));
-    const panels = agentsOnly ? [] : customPanels.filter((panel) => !needle || panel.title.toLowerCase().includes(needle));
-    const operators = agentsOnly ? [] : operatorPanels.filter(button => !needle || button.label.toLowerCase().includes(needle));
-    const matching = needle ? titledAgents.filter(entry => entry.search.includes(needle)) : titledAgents;
+    const words = needle.split(/\s+/);
+    const text = words.join(" ");
+    const matches = (value: string) => words.every(word => value.includes(word));
+    const views = navKinds.filter(kind => !needle || matches(NAV_LABEL[kind].toLowerCase()));
+    const panels = agentsOnly ? [] : customPanels.filter(panel => !needle || matches(panel.title.toLowerCase()));
+    const operators = agentsOnly ? [] : operatorPanels.filter(button => !needle || matches(button.label.toLowerCase()));
+    let matching = agents;
+    if (agentIndex) {
+      // Enter chooses the first match. Keep exact names and IDs ahead of
+      // longer prefixes, retaining roster order within each group.
+      const exact: ConsoleAgent[] = [];
+      const partial: ConsoleAgent[] = [];
+      for (const { agent, name, search } of agentIndex) {
+        if (!matches(search)) continue;
+        const full = name === text || agent.identity?.toLowerCase() === text || agent.member_id.toLowerCase() === text;
+        (full ? exact : partial).push(agent);
+      }
+      matching = exact.concat(partial);
+    }
     const out: PaneMenuRow[] = [];
     if (views.length || panels.length || operators.length) {
       out.push({ kind: "label", key: "label:views", text: "Views" });
@@ -687,10 +707,10 @@ function PaneMenuBody({
     }
     if (matching.length > 0) {
       out.push({ kind: "label", key: "label:agents", text: "Agents", count: matching.length });
-      for (const { agent, title } of matching) out.push({ kind: "agent", key: `agent:${agent.identity || agent.member_id}`, agent, title });
+      for (const agent of matching) out.push({ kind: "agent", key: `agent:${agent.identity || agent.member_id}`, agent });
     }
     return out;
-  }, [agentsOnly, customPanels, navKinds, needle, operatorPanels, titledAgents]);
+  }, [agentsOnly, customPanels, navKinds, needle, operatorPanels, agents, agentIndex]);
   const { options, tops, optionIndexes, byKey, total } = React.useMemo(() => {
     const options: Array<{ row: PaneMenuOption; index: number }> = [];
     const optionIndexes: number[] = [];
@@ -725,12 +745,14 @@ function PaneMenuBody({
 
   const viewport = listHeight || PANE_MENU_FALLBACK_HEIGHT;
   const activeTop = activeOption ? tops[activeOption.index] : undefined;
-  // A change in the live agent list must not undo the operator's own scroll.
-  // Reveal the choice on movement or resize, not on every new snapshot.
+  // After a wheel or touch scroll, shrinking the viewport can hide the
+  // selected row. Reveal it again only on resize or keyboard movement,
+  // leaving the operator's scroll alone while the live roster updates.
+  React.useLayoutEffect(() => { pointer.current = false; }, [viewport]);
   React.useLayoutEffect(() => {
     const list = listRef.current;
     if (!list || activeTop === undefined || pointer.current) return;
-    const bottom = activeTop + PANE_MENU_ROW_HEIGHT + 8;
+    const bottom = activeTop + PANE_MENU_ROW_HEIGHT + 2 * PANE_MENU_MARGIN;
     if (activeTop < list.scrollTop) list.scrollTop = activeIndex === 0 ? 0 : activeTop;
     else if (bottom > list.scrollTop + viewport) list.scrollTop = bottom - viewport;
     setScrollTop(list.scrollTop);
@@ -747,7 +769,28 @@ function PaneMenuBody({
   };
   const optionId = (index: number) => `${id}-option-${index}`;
 
+  // Wheel and touch scrolling can unmount the active option. Follow the
+  // closest fully visible choice so Enter always opens a visible result.
+  const followScroll = (event: React.UIEvent<HTMLDivElement>) => {
+    const scroll = event.currentTarget.scrollTop;
+    setScrollTop(scroll);
+    if (activeTop === undefined) return;
+    const first = scroll - PANE_MENU_MARGIN;
+    const last = first + viewport - PANE_MENU_ROW_HEIGHT;
+    if (activeTop >= first && activeTop <= last) return;
+    // optionIndexes maps a group heading to its following option. Looking
+    // just past the last fitting row also skips headings at the lower edge.
+    const above = activeTop < first;
+    const edge = lowerBound(tops, above ? first : Math.floor(last) + 1);
+    const next = (optionIndexes[edge] ?? options.length) - (above ? 0 : 1);
+    if (options[next] && next !== activeIndex) {
+      pointer.current = true;
+      setActive(next);
+    }
+  };
+
   const onSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey) return;
     if (event.nativeEvent.isComposing || event.keyCode === 229 || options.length === 0) return;
     pointer.current = false;
     if (!query && (event.key === "Home" || event.key === "End")) {
@@ -789,6 +832,7 @@ function PaneMenuBody({
         <SearchField
           label={prompt}
           placeholder={prompt}
+          autoComplete="off"
           value={query}
           onChange={(value) => {
             setQuery(value);
@@ -813,7 +857,7 @@ function PaneMenuBody({
         className="pane-menu__list"
         role={rows.length ? "listbox" : undefined}
         aria-label={rows.length ? (agentsOnly ? "Agents" : "Views and agents") : undefined}
-        onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+        onScroll={followScroll}
       >
         {rows.length === 0 ? (
           <div className="pane-menu__empty" role="status">
@@ -889,7 +933,7 @@ function PaneMenuBody({
                     tone={health.problem ? health.tone : working ? "live" : health.tone}
                     className="pane-menu__mark"
                   />
-                  <span className="pane-menu__name"><NumberedName>{row.title}</NumberedName></span>
+                  <span className="pane-menu__name"><NumberedName>{agentDisplayTitle(row.agent)}</NumberedName></span>
                   <PaneMenuIdentity value={row.agent.identity || row.agent.member_id} />
                 </div>
               );

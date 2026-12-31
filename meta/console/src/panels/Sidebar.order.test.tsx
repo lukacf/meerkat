@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { Profiler, useState } from "react";
 import { Sidebar } from "./Sidebar";
 import type { ConsoleAgent } from "../types";
 
@@ -130,7 +131,7 @@ describe("Roster manual order", () => {
     expect(rows(view.container)).toEqual(["c", "a", "b"]);
   });
 
-  it("shows a human detail line and keeps the identity in the tooltip and a copy action", () => {
+  it("shows a human detail line and keeps the identity in the tooltip and a copy action", async () => {
     const onSelect = vi.fn();
     const view = render(<Sidebar {...props} onSelect={onSelect}
       agents={[agent("a", "Alpha", { role: "router", response_phase: "generating" })]} />);
@@ -145,7 +146,9 @@ describe("Roster manual order", () => {
     expect(row.getAttribute("title")).toBe("Identity: agent:a");
     expect((row.textContent || "").includes("agent:a")).toBe(false);
 
-    fireEvent.click(view.getByRole("button", { name: "Copy the identity of Alpha" }));
+    const copy = view.getByRole("button", { name: "Copy the identity of Alpha" });
+    fireEvent.click(copy);
+    await waitFor(() => expect(copy.hasAttribute("data-copy-outcome")).toBe(true));
     expect(onSelect).not.toHaveBeenCalled();
     fireEvent.click(row);
     expect(onSelect).toHaveBeenCalledTimes(1);
@@ -200,6 +203,93 @@ describe("Roster manual order", () => {
     expect(rows(view.container)).toEqual(["b", "a"]);
     fireEvent.click(view.getByRole("button", { name: "All", exact: true }));
     expect(rows(view.container)).toEqual(["c", "b", "a"]);
+  });
+
+  it("scrolls within the overscan without rerendering and restores the exact position on reopen", () => {
+    const agents = Array.from({ length: 500 }, (_, i) => agent(`w${i}`, `Agent ${i}`));
+    const commits = vi.fn();
+    const roster = (collapsed: boolean) => (
+      <Profiler id="sidebar" onRender={commits}>
+        <Sidebar {...props} agents={agents} collapsed={collapsed} />
+      </Profiler>
+    );
+    const view = render(roster(false));
+    const list = view.getByTestId("sidebar-agent-list");
+    commits.mockClear();
+    for (let top = 10; top <= 250; top += 10) {
+      list.scrollTop = top;
+      fireEvent.scroll(list);
+    }
+    expect(commits.mock.calls.length).toBeLessThanOrEqual(3);
+    view.rerender(roster(true));
+    view.rerender(roster(false));
+    expect(view.getByTestId("sidebar-agent-list").scrollTop).toBe(250);
+    const first = view.getByTestId("sidebar-agent:w0");
+    first.focus();
+    fireEvent.keyDown(first, { key: "End" });
+    expect(document.activeElement).toBe(view.getByTestId("sidebar-agent:w499"));
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(document.activeElement).toBe(view.getByTestId("sidebar-section-toggle:Team"));
+  });
+
+  it.each(["during", "after"])("keeps focus on the same agent when a rename reorders the roster %s End", (timing) => {
+    localStorage.setItem(VIEW_KEY, JSON.stringify({ v: 1, group_by: "none", sort_by: "name" }));
+    const others = Array.from({ length: 120 }, (_, i) => agent(`w${i}`, `Coral Member ${i}`));
+    const excluded = agent("excluded", "Zinc");
+    const onSelect = vi.fn();
+    function Roster({ renamed = false }) {
+      const [renameOnEnd, setRenameOnEnd] = useState(false);
+      const target = agent("target", renamed || renameOnEnd ? "Coral Alpha" : "Coral Zulu");
+      // A bubbling handler batches the rename with the pending jump to an unmounted row.
+      return (
+        <div onKeyDown={event => {
+          if (event.key === "End" && timing === "during") setRenameOnEnd(true);
+        }}>
+          <Sidebar {...props} agents={[...others, target, excluded]} onSelect={onSelect} />
+        </div>
+      );
+    }
+
+    const view = render(<Roster />);
+    const search = view.getByTestId("sidebar-search");
+    search.focus();
+    fireEvent.change(search, { target: { value: "Coral" } });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(document.activeElement?.getAttribute("data-testid")).toBe("sidebar-agent:w0");
+    expect(view.queryByTestId("sidebar-agent:target")).toBeNull();
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    if (timing === "after") {
+      expect(document.activeElement?.getAttribute("data-testid")).toBe("sidebar-agent:target");
+      view.rerender(<Roster renamed />);
+    }
+
+    expect(document.activeElement?.getAttribute("data-testid")).toBe("sidebar-agent:target");
+    expect(rows(view.container)[0]).toBe("target");
+    fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+    expect(onSelect.mock.calls.map(([item]) => item.member_id)).toEqual(["target"]);
+  });
+
+  it("collects a nested family's pin ids only when pinning, even beyond the virtual window", () => {
+    let reads = 0;
+    const agents = Array.from({ length: 120 }, (_, i) => agent(`w${i}`, `Agent ${i}`, {
+      identity: undefined,
+      labels: {
+        ...(i ? { spawned_by: `w${i - 1}` } : {}),
+        get agent_identity() { reads++; return `durable-${i}`; },
+      },
+    }));
+    const onTogglePinnedAgent = vi.fn();
+    const view = render(<Sidebar {...props} agents={agents} onTogglePinnedAgent={onTogglePinnedAgent} />);
+    expect(reads).toBeLessThan(agents.length * 5);
+    expect(view.queryByTestId("sidebar-agent:w119")).toBeNull();
+    fireEvent.click(view.getByTestId("sidebar-agent-pin:w1"));
+    const ids = onTogglePinnedAgent.mock.calls[0][1];
+    expect(ids.size).toBe(2 * (agents.length - 1));
+    expect(ids.has("w0")).toBe(false);
+    expect(ids.has("w119") && ids.has("durable-119")).toBe(true);
+    fireEvent.change(view.getByTestId("sidebar-search"), { target: { value: "w1" } });
+    fireEvent.click(view.getByTestId("sidebar-agent-pin:w1"));
+    expect(onTogglePinnedAgent.mock.calls[1][1]).toEqual(new Set(["w1", "durable-1"]));
   });
 
   it("keeps the pin button focused as a worker changes sections", async () => {

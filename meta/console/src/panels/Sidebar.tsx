@@ -621,22 +621,29 @@ function sidebarParents(agents: ConsoleAgent[]) {
 
 export function sidebarPinnedFamilyPinIds(agent: ConsoleAgent, agents: ConsoleAgent[]): Set<string> {
   const { parentById } = sidebarParents(agents);
+  return familyPinIds(agent, agents.map(candidate => ({
+    agent: candidate,
+    parentMemberId: parentById.get(candidate.member_id),
+  })));
+}
+
+// Build the child index only when a pin is toggled. Materializing a set
+// for every possible target on each render costs quadratic space in a chain.
+function familyPinIds(agent: ConsoleAgent, rows: Pick<AgentRow, "agent" | "parentMemberId">[]): Set<string> {
   const childrenById = new Map<string, ConsoleAgent[]>();
-  for (const candidate of agents) {
-    const parent = parentById.get(candidate.member_id);
+  for (const { agent: candidate, parentMemberId: parent } of rows) {
     if (!parent) continue;
     if (!childrenById.has(parent)) childrenById.set(parent, []);
     childrenById.get(parent)!.push(candidate);
   }
-
   const ids = new Set<string>();
-  const visit = (current: ConsoleAgent | undefined): void => {
-    if (!current || ids.has(current.member_id)) return;
+  const pending = [agent];
+  while (pending.length) {
+    const current = pending.pop()!;
     ids.add(sidebarAgentPinId(current));
     ids.add(current.member_id);
-    for (const child of childrenById.get(current.member_id) || []) visit(child);
-  };
-  visit(agent);
+    for (const child of childrenById.get(current.member_id) || []) pending.push(child);
+  }
   return ids;
 }
 
@@ -1420,30 +1427,6 @@ function orderRowsBySubgroupOrder(rows: AgentRow[], bucket: string, subgroupOrde
   return ordered;
 }
 
-function sidebarFamilyPinIdsByMemberId(grouped: Map<string, AgentRow[]>): Map<string, Set<string>> {
-  const rows = Array.from(grouped.values()).flat();
-  const rowById = new Map(rows.map((row) => [row.agent.member_id, row]));
-  const childrenById = new Map<string, AgentRow[]>();
-  for (const row of rows) {
-    if (!row.parentMemberId) continue;
-    if (!childrenById.has(row.parentMemberId)) childrenById.set(row.parentMemberId, []);
-    childrenById.get(row.parentMemberId)!.push(row);
-  }
-  const familyById = new Map<string, Set<string>>();
-  const visit = (row: AgentRow | undefined, ids: Set<string>): void => {
-    if (!row || ids.has(row.agent.member_id)) return;
-    ids.add(sidebarAgentPinId(row.agent));
-    ids.add(row.agent.member_id);
-    for (const child of childrenById.get(row.agent.member_id) || []) visit(rowById.get(child.agent.member_id), ids);
-  };
-  for (const row of rows) {
-    const ids = new Set<string>();
-    visit(row, ids);
-    familyById.set(row.agent.member_id, ids);
-  }
-  return familyById;
-}
-
 /** The siblings an agent row can trade places with: same section, subgroup and parent. */
 function sidebarAgentContainer(bucket: string, subgroup: string | null, parentMemberId: string | null): string {
   return JSON.stringify([bucket, subgroup, parentMemberId]);
@@ -1835,14 +1818,14 @@ function buildStockSidebarNavigationModel(args: Parameters<typeof buildSidebarVi
 }
 
 function sidebarNavigationRows(model: SidebarNavigationModel): SidebarVirtualRow[] {
-  const normalized = normalizeConsoleNavigationModel(model);
+  // sidebarNavigationModelFromRows has already normalized this tree.
   const rows: SidebarVirtualRow[] = [];
   const visit = (node: SidebarNavigationNode): void => {
     if (node.target) rows.push(node.target);
     if (node.type !== "group" || !node.expanded) return;
     for (const child of node.children) visit(child);
   };
-  for (const node of normalized.nodes) visit(node);
+  for (const node of model.nodes) visit(node);
   return rows;
 }
 
@@ -2099,8 +2082,7 @@ interface AgentRowRender {
   grouping: ConsoleAgentListConfig | undefined;
   pinnedAgentIds: Set<string> | undefined;
   onSelect: (agent: ConsoleAgent) => void;
-  onTogglePinnedAgent: ((agent: ConsoleAgent, familyPinIds?: Set<string>) => void) | undefined;
-  familyPinIds?: Set<string>;
+  onTogglePinnedAgent: ((agent: ConsoleAgent) => void) | undefined;
   lastActivityMs?: number;
   /** What the agent did in the last 15 minutes, a count a minute (the activity ledger). */
   activity: readonly number[];
@@ -2152,7 +2134,6 @@ function renderAgentRow({
   pinnedAgentIds,
   onSelect,
   onTogglePinnedAgent,
-  familyPinIds,
   lastActivityMs,
   activity,
   status,
@@ -2302,7 +2283,7 @@ function renderAgentRow({
             title={title}
             identity={identity}
             pinned={pinned}
-            toggle={onTogglePinnedAgent ? () => onTogglePinnedAgent(agent, familyPinIds) : undefined}
+            toggle={onTogglePinnedAgent ? () => onTogglePinnedAgent(agent) : undefined}
           />
         </span>
       ) : (
@@ -2330,7 +2311,7 @@ function renderAgentRow({
               onClick={(event) => {
                 event.preventDefault();
                 event.stopPropagation();
-                onTogglePinnedAgent(agent, familyPinIds);
+                onTogglePinnedAgent(agent);
               }}
             >
               <Icon name="i-pin" className="agent__pin-icon" />
@@ -2759,7 +2740,6 @@ export const Sidebar = React.memo(function Sidebar({
     }
     return !flat && categoryGrouped ? categoryGrouped : orderFlatSidebarGroup(classified, categorySequence, sortContext);
   }, [byMob, categoryGrouped, categorySequence, chosenMobTree, classified, flat, primaryMobId, sortContext]);
-  const familyPinIdsByMemberId = React.useMemo(() => sidebarFamilyPinIdsByMemberId(grouped), [grouped]);
   const sectionNames = React.useMemo(
     () => byMob
       ? chosenMobTree.map((mob) => sidebarMobBucket(mob.mobId))
@@ -3103,18 +3083,28 @@ export const Sidebar = React.memo(function Sidebar({
   }, [virtualRows]);
   const virtualOffsets = React.useMemo(() => sidebarVirtualOffsets(virtualRows, density), [virtualRows, density]);
   const [listRef, listHeight, shortActions] = useRosterSize<HTMLDivElement>(collapsed);
-  const [scrollTop, setScrollTop] = React.useState(0);
+  const [scrollTop, setWindowTop] = React.useState(0);
+  const exactTop = React.useRef(0);
+  const requestedTop = React.useRef(0);
+  // Native scrolling can use a third of the overscan before we need
+  // another window. Keyboard jumps, pinning and dragging move it at once.
+  const setScrollTop = React.useCallback((top: number, nativeScroll = false) => {
+    exactTop.current = top;
+    if (nativeScroll && Math.abs(top - requestedTop.current) < SIDEBAR_OVERSCAN_PX / 3) return;
+    requestedTop.current = top;
+    setWindowTop(top);
+  }, []);
   // Collapsing unmounts the list but keeps the virtual window. Restore
   // its DOM offset before paint so the visible rows line up on reopening.
   const wasCollapsed = React.useRef(collapsed);
   React.useLayoutEffect(() => {
     if (collapsed) setViewMenuOpen(false);
     else if (wasCollapsed.current && listRef.current) {
-      listRef.current.scrollTop = scrollTop;
+      listRef.current.scrollTop = exactTop.current;
       setScrollTop(listRef.current.scrollTop);
     }
     wasCollapsed.current = collapsed;
-  }, [collapsed, listRef, scrollTop]);
+  }, [collapsed, listRef, setScrollTop]);
   // A search, a filter, a grouping or a sort the person picks, or another
   // mob choice, starts the list at its top. The default grouping settling
   // with the first mob list does not: it is no choice of the person's.
@@ -3122,7 +3112,7 @@ export const Sidebar = React.memo(function Sidebar({
   React.useEffect(() => {
     setScrollTop(0);
     if (listRef.current) listRef.current.scrollTop = 0;
-  }, [q, activityFilter, typeFilter, grouping, pickedGroupBy, view.sortBy, selectedMobId, listRef]);
+  }, [q, activityFilter, typeFilter, grouping, pickedGroupBy, view.sortBy, selectedMobId, listRef, setScrollTop]);
   // A drag near the list's top or bottom edge scrolls the list, so a row
   // can move past what is on screen.
   React.useEffect(() => {
@@ -3155,7 +3145,7 @@ export const Sidebar = React.memo(function Sidebar({
     };
     frame = window.requestAnimationFrame(step);
     return () => window.cancelAnimationFrame(frame);
-  }, [draggingOrder, listRef, updatePointerOrderTarget]);
+  }, [draggingOrder, listRef, updatePointerOrderTarget, setScrollTop]);
   const visibleRange = React.useMemo(() => sidebarVisibleRange({
     rowCount: virtualRows.length,
     offsets: virtualOffsets.offsets,
@@ -3195,7 +3185,9 @@ export const Sidebar = React.memo(function Sidebar({
       if (nextTop !== currentTop) {
         list.scrollTop = nextTop;
         setScrollTop(nextTop);
-        return;
+        // A small native scroll may still be using the destination
+        // window. In that case no new commit will restore focus for us.
+        if (nextTop !== scrollTop) return;
       }
     }
     const restoreFocus = () => {
@@ -3214,7 +3206,7 @@ export const Sidebar = React.memo(function Sidebar({
     }
     const timer = window.setTimeout(restoreFocus, 0);
     return () => window.clearTimeout(timer);
-  }, [density, listHeight, listRef, scrollTop, virtualOffsets, virtualRows]);
+  }, [density, listHeight, listRef, scrollTop, setScrollTop, virtualOffsets, virtualRows]);
   const dragPreviewRows = React.useMemo(
     () => sidebarDragPreviewRows(virtualRows, draggingOrder),
     [virtualRows, draggingOrder],
@@ -3229,7 +3221,10 @@ export const Sidebar = React.memo(function Sidebar({
 
   // Arrow through the displayed roster in its actual order, including group
   // toggles. Home/End and a search can jump beyond the mounted window.
-  const pendingRow = React.useRef<number | null>(null);
+  // Keep the target's identity across a live sort, even if the window
+  // unmounts it. A scroll alone must never pull the user back to a row.
+  const pendingRow = React.useRef<{ key: string; origin: Element | null } | null>(null);
+  const focusedAgent = React.useRef<{ key: string; element: HTMLElement; index: number } | null>(null);
   const focusRow = React.useCallback((index: number) => {
     const list = listRef.current;
     const target = list?.querySelector<HTMLElement>(
@@ -3239,10 +3234,28 @@ export const Sidebar = React.memo(function Sidebar({
     return !!target;
   }, [listRef]);
   React.useLayoutEffect(() => {
-    if (pendingRow.current === null) return;
-    focusRow(pendingRow.current);
+    const list = listRef.current;
+    const focused = focusedAgent.current;
+    let pending = pendingRow.current;
     pendingRow.current = null;
-  }, [visibleRows, focusRow]);
+    if (focused?.element.isConnected) {
+      focused.index = Number(focused.element.closest<HTMLElement>("[data-roster-index]")?.dataset.rosterIndex);
+    } else if (focused) {
+      focusedAgent.current = null;
+      if (!pending && virtualRows[focused.index]?.key !== focused.key) {
+        pending = { key: focused.key, origin: focused.element };
+      }
+    }
+    if (!list || !pending || pendingOrderFocusRef.current) return;
+    const active = list.ownerDocument.activeElement;
+    if (active !== pending.origin && active !== list.ownerDocument.body) return;
+    const index = virtualRows.findIndex(row => row.key === pending.key);
+    if (index < 0 || focusRow(index)) return;
+    list.scrollTop = virtualOffsets.offsets[index] ?? 0;
+    if (list.scrollTop === scrollTop) return;
+    pendingRow.current = pending;
+    setScrollTop(list.scrollTop);
+  }, [visibleRows, focusRow, listRef, virtualRows, virtualOffsets, scrollTop, setScrollTop]);
 
   function handleRosterKeys(event: React.KeyboardEvent<HTMLElement>) {
     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
@@ -3283,7 +3296,7 @@ export const Sidebar = React.memo(function Sidebar({
     }
     event.preventDefault();
     if (focusRow(index)) return;
-    pendingRow.current = index;
+    pendingRow.current = { key: virtualRows[index]!.key, origin: list.ownerDocument.activeElement };
     list.scrollTop = virtualOffsets.offsets[index] ?? 0;
     setScrollTop(list.scrollTop);
   }
@@ -3941,8 +3954,23 @@ export const Sidebar = React.memo(function Sidebar({
       <div
         className="sidebar__virtual-list"
         ref={listRef}
+        onFocusCapture={event => {
+          const element = event.target;
+          const index = Number(element.closest<HTMLElement>("[data-roster-index]")?.dataset.rosterIndex);
+          const row = virtualRows[index];
+          focusedAgent.current = element.matches(".agent") && row?.kind === "agent"
+            ? { key: row.key, element, index } : null;
+        }}
+        onBlurCapture={event => {
+          const focused = focusedAgent.current;
+          if (!focused || focused.element !== event.target) return;
+          // A removal may fire blur before the layout effect can recover focus.
+          queueMicrotask(() => {
+            if (focusedAgent.current === focused) focusedAgent.current = null;
+          });
+        }}
         onKeyDown={handleRosterKeys}
-        onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+        onScroll={(event) => setScrollTop(event.currentTarget.scrollTop, true)}
         data-testid="sidebar-agent-list"
       >
         {filtered.length === 0 && (searchActive || chosenMob) ? (
@@ -4109,11 +4137,12 @@ export const Sidebar = React.memo(function Sidebar({
                     grouping,
                     pinnedAgentIds,
                     onSelect: selectUnlessDropped,
-                    onTogglePinnedAgent: onTogglePinnedAgent && ((agent, familyIds) => {
+                    onTogglePinnedAgent: onTogglePinnedAgent && ((agent) => {
                       pendingOrderFocusRef.current = { kind: "pin", id: agent.member_id, index: rowIndex };
-                      onTogglePinnedAgent(agent, familyIds);
+                      // Use the complete filtered family, including unmounted
+                      // descendants, with the current view's mob boundaries.
+                      onTogglePinnedAgent(agent, familyPinIds(agent, Array.from(grouped.values()).flat()));
                     }),
-                    familyPinIds: familyPinIdsByMemberId.get(row.row.agent.member_id),
                     lastActivityMs: liveActivity.get(row.row.agent.member_id),
                     activity: agentActivitySeries(ledger, row.row.agent.identity || row.row.agent.member_id, ledger.nowMs),
                     status: statuses[index]!,

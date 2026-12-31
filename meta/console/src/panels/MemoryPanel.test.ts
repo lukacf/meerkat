@@ -390,6 +390,42 @@ test("lattice invariants catch supersede cycles; dangling only when complete", (
   assert.deepEqual(partial.chainViolations, []);
 });
 
+test("trust checks follow long shared histories once and report every affected record in listing order", () => {
+  const scope = { scope: "realm" as const, realm: "default" };
+  let reads = 0;
+  const chain = Array.from({ length: 2000 }, (_, index) => ({
+    ...record({ id: String(index), scope }),
+    get supersedes() {
+      reads++;
+      return String(index + 1);
+    },
+  }));
+  const result = latticeInvariants(chain, { complete: true });
+  assert.ok(reads <= chain.length * 2, `read ${reads} pointers for ${chain.length} records`);
+  assert.deepEqual(result.chainViolations.map(ref => ref.id), chain.map(row => row.id));
+  assert.deepEqual(latticeInvariants(chain, { complete: false }).chainViolations, []);
+
+  const cycle = [
+    record({ id: "first", scope, supersedes: "loop" }),
+    record({ id: "other", scope, supersedes: "loop" }),
+    record({ id: "loop", scope, supersedes: "first" }),
+    record({ id: "safe", scope }),
+  ];
+  assert.deepEqual(
+    latticeInvariants(cycle, { complete: false }).chainViolations.map(ref => ref.id),
+    ["first", "other", "loop"],
+  );
+});
+
+test("a duplicate record ID cannot reuse a different row’s chain verdict", () => {
+  const scope = { scope: "realm" as const, realm: "default" };
+  const result = latticeInvariants([
+    record({ id: "duplicate", scope, supersedes: "missing" }),
+    record({ id: "duplicate", scope: { scope: "realm", realm: "second" } }),
+  ], { complete: true });
+  assert.deepEqual(result.chainViolations, [{ id: "duplicate", realm: "default" }]);
+});
+
 test("lattice walk pages a single realm with the keyset cursor", async () => {
   const pageA: MemoryPanelRecordsResult = {
     records: [record({ id: "r1", scope: { scope: "realm", realm: "default" } })],
@@ -726,6 +762,17 @@ test("lattice fingerprint is stable across content-identical refreshes", () => {
   assert.notEqual(
     latticeFingerprint(rows, ["default"], "c-1"),
     latticeFingerprint(changed, ["default"], "c-1"),
+  );
+});
+
+test("trust checks restart when an agent record loses its verification exemption", () => {
+  const verified = record({
+    id: "reviewed", scope: { scope: "realm", realm: "default" }, trust: "agent_verified",
+    provenance: { author: { author: "agent", identity: "billing" }, verification: {} },
+  });
+  assert.notEqual(
+    latticeFingerprint([verified], ["default"], null),
+    latticeFingerprint([{ ...verified, ever_quarantined: true }], ["default"], null),
   );
 });
 

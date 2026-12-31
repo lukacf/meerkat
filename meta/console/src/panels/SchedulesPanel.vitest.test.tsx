@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SchedulesPanel, type SchedulesPanelProps } from "./SchedulesPanel";
 import { DEMO_SCHEDULE_AGENTS, createDemoScheduleTransport, demoScheduleRows } from "./schedule-fixtures";
 import { agentDirectoryEntry } from "../lib/agents";
+import * as scheduleRuns from "../lib/schedule-runs";
 import type { ConsoleAgent } from "../types";
 import type { ConsoleScheduleCommand } from "../lib/schedules";
 import { AgentDirectoryProvider, createAgentDirectory } from "../../../packages/console-components/src/panel-kit";
@@ -154,6 +155,33 @@ describe("SchedulesPanel", () => {
     expect(run.mock.calls.length).toBe(5);
   });
 
+  it("counts a dense repeat once as more agents arrive, then slides the 24-hour window", async () => {
+    const count = vi.spyOn(scheduleRuns, "countRunsBetween");
+    let clock = NOW.getTime();
+    const now = () => new Date(clock);
+    const template = demoScheduleRows(NOW)[0];
+    const trigger = {
+      type: "interval", start_at_utc: NOW.toISOString(), every_seconds: 60,
+      end_at_utc: new Date(clock + 24 * 3_600_000).toISOString(),
+    };
+    const run = async (identity: string) => ({
+      identity,
+      schedules: [{ ...template, identity, trigger, next_due_at_utc: null }],
+    });
+    const agents = DEMO_SCHEDULE_AGENTS.slice(0, 2);
+    const view = render(panel({ run, now }, agents.slice(0, 1)));
+    await loaded(view);
+    const day = () => view.getByTestId("schedules-glance:day").textContent;
+    expect(day()).toContain("1,440");
+    count.mockClear();
+    view.rerender(panel({ run, now }, agents));
+    await waitFor(() => expect(day()).toContain("2,880"));
+    expect(count).toHaveBeenCalledTimes(1);
+    clock += 60_000;
+    view.rerender(panel({ run, now }, agents));
+    expect(day()).toContain("2,878");
+  });
+
   it("keeps every schedule selectable when one agent owns many simultaneous repeats", async () => {
     const agent = DEMO_SCHEDULE_AGENTS[0];
     const template = demoScheduleRows(NOW).find(row => row.schedule_id === "sch_heartbeat");
@@ -177,6 +205,36 @@ describe("SchedulesPanel", () => {
     const band = view.getByTestId("schedules-agenda-run:check_51:band");
     fireEvent.click(band.querySelector("text")!);
     expect(view.getByTestId("schedules-detail:check_51").textContent?.includes("Check 51")).toBe(true);
+  });
+
+  it("reuses agenda marks while typing but advances the window at the next minute", async () => {
+    const format = vi.spyOn(scheduleRuns, "formatRunTime");
+    let clock = NOW.getTime();
+    const first = new Date(clock + 60_000).toISOString();
+    const template = demoScheduleRows(NOW)[0];
+    const run = async (identity: string) => ({
+      identity,
+      schedules: [{
+        ...template, identity, schedule_id: "hourly", next_due_at_utc: first,
+        trigger: { type: "interval", start_at_utc: first, every_seconds: 3600,
+          end_at_utc: new Date(clock + 24 * 3_600_000).toISOString() },
+      }],
+    });
+    const view = render(panel({ run, now: () => new Date(clock) }, [DEMO_SCHEDULE_AGENTS[0]]));
+    await loaded(view);
+    const marks = () => view.getAllByTestId(/^schedules-agenda-run:hourly:/).length;
+    expect(marks()).toBe(24);
+    fireEvent.click(view.getByTestId("schedules-new-tool"));
+    const message = view.getByTestId("schedule-form-content");
+    format.mockClear();
+    clock += 15_000;
+    fireEvent.change(message, { target: { value: "Check" } });
+    // The next-run tile may still format its one title.
+    expect(format.mock.calls.length).toBeLessThanOrEqual(1);
+    clock += 45_000;
+    fireEvent.change(message, { target: { value: "Check queue" } });
+    expect(marks()).toBe(23);
+    expect((message as HTMLTextAreaElement).value).toBe("Check queue");
   });
 
   it("scopes details and delete confirmation to the owner even when IDs coincide", async () => {

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createAgentDirectory } from "../../../packages/console-components/src/panel-kit/agents";
 import type { ConsoleFrame } from "../types";
+import * as logs from "./activity/logs-model";
 import { LogsPanel } from "./LogsPanel";
 
 afterEach(() => { cleanup(); });
@@ -50,6 +51,46 @@ describe("Logs v2", () => {
     const detail = view.getByTestId("log-line:done:detail");
     expect(detail.textContent).toContain("result=Visible answer.");
     expect(detail.textContent).toContain("interaction_complete");
+  });
+
+  it("formats only the new row when events arrive above an expanded, focused detail", () => {
+    const event = (i: number): ConsoleFrame => ({
+      id: `event-${i}`, interactionId: `turn-${i}`, identity: "billing",
+      timestampMs: at(i), event: "interaction_complete", data: { result: `Response ${i}` },
+    });
+    const history = Array.from({ length: 2_000 }, (_, i) => event(i + 1));
+    const open = vi.fn();
+    const view = render(<LogsPanel frames={history} agentDirectory={directory} onOpenAgent={open} />);
+    fireEvent.click(view.getByTestId("log-line:event-2:toggle"));
+    const chat = view.getByTestId("log-line:event-2:chat");
+    chat.focus();
+
+    const times = vi.spyOn(logs, "formatLogTime");
+    const details = vi.spyOn(logs, "formatFrameData");
+    const updated = [event(0), ...history];
+    view.rerender(<LogsPanel frames={updated} agentDirectory={directory} onOpenAgent={open} />);
+    expect(view.getByTestId("log-line:event-0").textContent).toContain("Response 0");
+    expect({ times: times.mock.calls.length, details: details.mock.calls.length }).toEqual({ times: 1, details: 0 });
+    expect(document.activeElement).toBe(chat);
+    const position = chat.closest('[role="listitem"]');
+    expect(position?.getAttribute("aria-posinset")).toBe("3");
+    expect(position?.getAttribute("aria-setsize")).toBe("2001");
+    fireEvent.click(chat);
+    expect(open).toHaveBeenCalledWith("billing", "chat");
+
+    const nextOpen = vi.fn();
+    view.rerender(<LogsPanel frames={updated} agentDirectory={directory} onOpenAgent={nextOpen} />);
+    fireEvent.click(chat);
+    expect(nextOpen).toHaveBeenCalledWith("billing", "chat");
+
+    // Even a correction with the same row key must replace the visible data.
+    const corrected = updated.slice();
+    corrected[2] = { ...corrected[2], data: { result: "Corrected response" } };
+    view.rerender(<LogsPanel frames={corrected} agentDirectory={directory} onOpenAgent={nextOpen} />);
+    expect(view.getByTestId("log-line:event-2:toggle").textContent).toContain("Corrected response");
+    expect(view.getByTestId("log-line:event-2:detail").textContent).toContain("Corrected response");
+    fireEvent.change(view.getByTestId("logs-search"), { target: { value: "Response 2000" } });
+    expect(rows(view.container)).toEqual([view.getByTestId("log-line:event-2000")]);
   });
 
   it("orders numbered agents by name and keeps an active filter when its entries leave the live window", () => {
@@ -185,6 +226,26 @@ describe("Logs v2", () => {
     fireEvent.click(view.getByRole("button", { name: /^Resume live updates/ }));
     expect(view.getByTestId("log-line:after")).toBeTruthy();
     window.localStorage.removeItem("meta-console-logs-internal:default");
+  });
+
+  it("expands an interaction without regrouping history and updates only changed group summaries", () => {
+    window.localStorage.setItem("meta-console-logs-group:default", "on");
+    try {
+      const view = render(<LogsPanel frames={frames} agentDirectory={directory} />);
+      const regroup = vi.spyOn(logs, "groupByInteraction");
+      const group = view.getByTestId("logs-group:turn-b");
+      fireEvent.click(within(group).getByRole("button"));
+      const regroupings = regroup.mock.calls.length;
+      const times = vi.spyOn(logs, "formatLogTime");
+      const extra = { ...frames[1], id: "retry", timestampMs: at(1), data: { name: "retry", id: "call-2" } };
+      view.rerender(<LogsPanel frames={[extra, ...frames]} agentDirectory={directory} />);
+      expect(group.textContent).toContain("3 events");
+      expect(view.getByTestId("log-line:retry")).toBeTruthy();
+      // Format the new event and its group.
+      expect({ regroupings, times: times.mock.calls.length }).toEqual({ regroupings: 0, times: 2 });
+    } finally {
+      window.localStorage.removeItem("meta-console-logs-group:default");
+    }
   });
 
   it("groups a turn's events by interaction", () => {

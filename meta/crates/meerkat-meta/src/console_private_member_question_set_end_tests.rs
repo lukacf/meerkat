@@ -17,35 +17,9 @@ use meerkat_runtime::ask_user::{AskUserNotice, AskUserNotices, ask_user_result_o
 use super::record_behind::{HeldReader, comes, ends, seat_private};
 use super::*;
 use crate::ask_user::{AskUserSurface, MemberAskUserHost, MemberKeyedNotices, open_question_sets};
-use crate::console_schedules::{
-    ConsoleScheduleDoor, ConsoleScheduleDoorSlot, ConsoleScheduledSend,
-};
+use crate::console_schedules::{ConsoleScheduleDoorSlot, QuestionTestDoor};
 use crate::durable_decisions::RuntimeDecisions;
 use crate::private_owners::EndedPrivateMember;
-
-/// A Console send path that sends nothing: installed, it says the runtime
-/// serves a Console on which a person can decide.
-struct APersonDecides;
-
-#[async_trait::async_trait]
-impl ConsoleScheduleDoor for APersonDecides {
-    fn takes_a_persons_decision(&self) -> bool {
-        true
-    }
-
-    fn refuses_every_caller(&self) -> bool {
-        false
-    }
-
-    async fn send(
-        &self,
-        _send: &ConsoleScheduledSend,
-        _delivery_key: &str,
-        _fire: Option<crate::schedule_wiring::ConsoleFireOf>,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-}
 
 /// The notices the executor handed over, each settled as failed for good:
 /// what a notice for a name no member holds settles as.
@@ -99,7 +73,9 @@ fn serve_questions(mob: &MobRuntime) -> Questions {
         true,
     );
     let doors = ConsoleScheduleDoorSlot::default();
-    doors.install(Arc::new(APersonDecides));
+    doors.install(Arc::new(QuestionTestDoor::NoSends {
+        a_person_decides: true,
+    }));
     let questions = Questions {
         decisions,
         mob_id,

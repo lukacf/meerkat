@@ -17,7 +17,7 @@ use meerkat_core::ask_user::ASK_USER_TOOL;
 use super::mob_memory_tests::{
     DESK, config_of_the_launch, desk, launch_with_memory, with_a_second_mob,
 };
-use crate::console_schedules::{ConsoleScheduleDoor, ConsoleScheduledSend};
+use crate::console_schedules::QuestionTestDoor;
 use crate::durable_decisions::RuntimeDecisions;
 
 /// What the row sends the launch mob's `desk` to make it ask.
@@ -33,30 +33,6 @@ fn call_id_of(ask: &str) -> String {
         "call-{}",
         ask.split(':').next().unwrap_or_default().to_lowercase()
     )
-}
-
-/// A Console send path that sends nothing: installed, it says the launch
-/// serves a Console on which a person decides.
-struct APersonDecides;
-
-#[async_trait::async_trait]
-impl ConsoleScheduleDoor for APersonDecides {
-    fn takes_a_persons_decision(&self) -> bool {
-        true
-    }
-
-    fn refuses_every_caller(&self) -> bool {
-        false
-    }
-
-    async fn send(
-        &self,
-        _send: &ConsoleScheduledSend,
-        _delivery_key: &str,
-        _fire: Option<crate::schedule_wiring::ConsoleFireOf>,
-    ) -> Result<(), String> {
-        Ok(())
-    }
 }
 
 /// A members' model that calls its member's `ask_user` tool once for the
@@ -194,7 +170,9 @@ async fn a_second_mobs_agent_that_asks_a_person_in_a_turn_is_answered_that_none_
     std::fs::create_dir_all(&state_dir).expect("the state directory");
     kept.host
         .console_schedule_doors()
-        .install(Arc::new(APersonDecides));
+        .install(Arc::new(QuestionTestDoor::NoSends {
+            a_person_decides: true,
+        }));
     let decisions = RuntimeDecisions::in_state_dir(
         &state_dir,
         meerkat_core::RealmId::parse("team").expect("realm"),

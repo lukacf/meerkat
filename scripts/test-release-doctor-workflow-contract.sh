@@ -2794,6 +2794,7 @@ expect_fail_named() {
   fi
 }
 
+workflow_cases() {
 # 1. The committed workflow satisfies both contracts.
 expect_pass committed "$WORKFLOW" all
 
@@ -3115,6 +3116,16 @@ expect_fail_named readback-step-removed "${TEST_ROOT}/readback-step-removed.yml"
 mutate slo-before-sdk "${TEST_ROOT}/slo-before-sdk.yml"
 expect_fail_named slo-before-sdk "${TEST_ROOT}/slo-before-sdk.yml" \
   "SDK publication must not wait on the publication SLO" registry-slo
+}
+
+# The doctor's environment probes are outside the workflow contract.
+# Share the level-plan test's failing stubs so no workers probe accounts.
+probe_bin="${TEST_ROOT}/probe-bin"
+mkdir "$probe_bin"
+for tool in gh npm; do
+  printf '#!/usr/bin/env bash\nexit 1\n' >"${probe_bin}/${tool}"
+  chmod +x "${probe_bin}/${tool}"
+done
 
 # 4. The doctor itself binds to the checker: its PASS/FAIL lines follow the
 #    workflow it is pointed at. Environment checks (gh, npm) are ignored; only
@@ -3123,10 +3134,11 @@ run_doctor() {
   local workflow="$1"
   local log="$2"
   set +e
-  RELEASE_WORKFLOW_FILE="$workflow" "$DOCTOR" >"$log" 2>&1
+  PATH="${probe_bin}:${PATH}" RELEASE_WORKFLOW_FILE="$workflow" "$DOCTOR" >"$log" 2>&1
   set -e
 }
 
+doctor_cases() {
 run_doctor "$WORKFLOW" "${TEST_ROOT}/doctor-committed.log"
 for line in "$SEMVER_PASS" "$SLO_PASS" "$DISPATCH_PASS" "$TAG_VALIDATION_PASS" "$PREBUILD_PASS" "$NON_INPUTS_PASS" "$MACOS_X86_PASS" "$REGISTRATIONS_PASS" "$ARCHIVE_SHAPE_PASS" "$CLOSURES_PASS" "$BASELINE_PASS" "$TRAILING_PASS" "$WINDOWS_PASS" "$TOKEN_PASS" "$WEB_TOOLS_PASS" "$CACHES_PASS"; do
   if ! grep -Fxq "$line" "${TEST_ROOT}/doctor-committed.log"; then
@@ -3189,7 +3201,9 @@ expect_fail_named macos-x86-gates-critical "${TEST_ROOT}/doctor-macos-x86-gates-
   "job \`build_binaries_critical_gate\` waits for \`build_binaries_buildbuddy_macos_x86\`" buildbuddy-macos-x86
 expect_fail_named macos-x86-unverified "${TEST_ROOT}/doctor-macos-x86-unverified.yml" \
   "0 macOS runner jobs run \`scripts/check-macos-x86-release-binary\`" buildbuddy-macos-x86
+}
 
+registration_cases() {
 # Every release binary is asked for its link-time registrations before it is
 # published: by the critical publisher on the archives it publishes, and, for
 # the arm64 targets the BuildBuddy lane cannot run where it packages them, by
@@ -3228,7 +3242,9 @@ expect_tree_fail_named macos-x86-minimum-unset "${TEST_ROOT}/macos-x86-minimum-u
 mutate_tree macos-x86-minimum-too-new "${TEST_ROOT}/macos-x86-minimum-too-new"
 expect_tree_fail_named macos-x86-minimum-too-new "${TEST_ROOT}/macos-x86-minimum-too-new" \
   "release-build-macos-x86 targets macOS 13.0, newer than the 11.0" buildbuddy-macos-x86
+}
 
+archive_and_closure_cases() {
 # Every archive a build job packs is read back with the SDKs' own reader in
 # the step that packs it, before a later step stamps, attests or uploads it.
 # A published archive is never replaced and the SDK packages of its version
@@ -3923,7 +3939,9 @@ if ! grep -Fq "$CACHES_FAIL" "${TEST_ROOT}/doctor-caches.log"; then
   fail "doctor does not report \`${CACHES_FAIL}\` for a workflow whose Windows SDK cache is saved by a dispatch" \
     "$(cat "${TEST_ROOT}/doctor-caches.log")"
 fi
+}
 
+level_cases() {
 # 5. The crate level-plan check follows the product-aware publisher (0.9.9:
 #    scripts/release-publish-rust-crates.sh walks the levels of the list
 #    MEERKAT_RELEASE_CRATE_LIST names, Core's by default, Meta's in
@@ -3956,10 +3974,7 @@ names = [line.strip() for line in sys.stdin if line.strip() and line.strip() not
 print(json.dumps({"packages": [{"name": name, "version": "0.0.0", "dependencies": []} for name in names]}))
 '
 STUB
-for tool in gh npm; do
-  printf '#!/usr/bin/env bash\nexit 1\n' >"${level_bin}/${tool}"
-done
-chmod +x "${level_bin}/cargo" "${level_bin}/gh" "${level_bin}/npm"
+chmod +x "${level_bin}/cargo"
 
 # mutate_publisher <name> <destination>: a mutated copy of the publisher.
 mutate_publisher() {
@@ -3998,7 +4013,7 @@ run_level_doctor() {
   local log="$1"
   shift
   set +e
-  env PATH="${level_bin}:${PATH}" STUB_REPO_ROOT="${REPO_ROOT}" STUB_PYTHON="${PYTHON}" "$@" \
+  env PATH="${level_bin}:${probe_bin}:${PATH}" STUB_REPO_ROOT="${REPO_ROOT}" STUB_PYTHON="${PYTHON}" "$@" \
     RELEASE_WORKFLOW_FILE="$WORKFLOW" "$DOCTOR" >"$log" 2>&1
   set -e
 }
@@ -4023,7 +4038,9 @@ if ! grep -Fq "$LEVELS_LIST_FAIL" "${TEST_ROOT}/doctor-levels-meta.log" ||
   fail "doctor does not report \`${LEVELS_LIST_FAIL}\` naming the crate when Meta's list has no level plan" \
     "$(cat "${TEST_ROOT}/doctor-levels-meta.log")"
 fi
+}
 
+tool_cases() {
 # 6. Connect's tag gates wait, bounded, instead of refusing, so a Connect tag
 #    can be pushed together with Core's and Meta's: the CI gate polls
 #    exact-main CI for up to 120 minutes, and the published-floor check first
@@ -4078,5 +4095,40 @@ if ! macos_sampler_log="$("$PYTHON" "${REPO_ROOT}/scripts/test_sample_build_memo
   fail "scripts/sample-build-memory-macos does not keep the contract scripts/test_sample_build_memory_macos.py requires" \
     "${macos_sampler_log}"
 fi
+}
 
+# Four independent workers. Keep each mutation with all its readers, and
+# run each group as a plain command so errexit still catches fixture drift.
+run_cases() {
+  # On a group signal, let the current foreground command return first.
+  trap 'exit 1' HUP INT TERM
+  local TEST_ROOT="${TEST_ROOT}/$1"
+  local group
+  mkdir "$TEST_ROOT"
+  for group in "$@"; do
+    "$group"
+  done
+}
+
+# A signal sent just to the parent interrupts wait. Drain all workers
+# before the EXIT trap removes their fixtures and PATH stubs.
+trap 'trap "" HUP INT TERM; wait; exit 1' HUP INT TERM
+
+run_cases workflow_cases level_cases &
+workflow_pid=$!
+run_cases doctor_cases &
+doctor_pid=$!
+run_cases registration_cases tool_cases &
+registration_pid=$!
+run_cases archive_and_closure_cases &
+archive_pid=$!
+
+# Wait for every worker before cleanup, including when an earlier one failed.
+failed=0
+for pid in "$workflow_pid" "$doctor_pid" "$registration_pid" "$archive_pid"; do
+  wait "$pid" || failed=1
+done
+if ((failed)); then
+  exit 1
+fi
 echo "release doctor workflow contract holds"

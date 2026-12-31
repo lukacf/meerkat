@@ -162,6 +162,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import multiprocessing
 import os
 import pathlib
 import re
@@ -170,6 +171,9 @@ import subprocess
 import sys
 import tarfile
 import zlib
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
+from functools import partial
 
 try:
     import tomllib
@@ -1067,43 +1071,56 @@ def workspace_only_gate_failures(crate: str, entry: dict, manifest: dict, packag
     return failures
 
 
+def _guard_crate(root: pathlib.Path, dirs: dict[str, pathlib.Path], manifest: dict, crate: str) -> list[str]:
+    entry = manifest.get(crate) or {}
+    package_root = dirs[crate]
+    failures: list[str] = []
+    cargo_manifest = tomllib.loads((package_root / "Cargo.toml").read_text())
+    excludes = set((cargo_manifest.get("package") or {}).get("exclude") or [])
+    declared = {item["path"] for item in entry.get("excluded") or []}
+    for path in sorted(excludes - declared):
+        failures.append(f"{crate}: [package] exclude {path} is not in {MANIFEST} excluded")
+    for path in sorted(declared - excludes):
+        failures.append(f"{crate}: {MANIFEST} excluded {path} is not in [package] exclude")
+    for path in sorted(declared):
+        if not (package_root / path).exists():
+            failures.append(f"{crate}: excluded {path} does not exist")
+    allowed = {(item["path"], item["kind"]) for item in entry.get("guard_allow") or []}
+    used: set[tuple[str, str]] = set()
+    packaged = set(packaged_files(root, crate))
+    for relative in sorted(packaged):
+        if not relative.endswith(".rs"):
+            continue
+        text = strip_comments((package_root / relative).read_text(errors="replace"))
+        for kind, line, excerpt in scan_source(packaged, relative, text):
+            if (relative, kind) in allowed:
+                used.add((relative, kind))
+                continue
+            failures.append(f"{crate}: {relative}:{line}: {kind}: {excerpt}")
+    for path, kind in sorted(allowed - used):
+        failures.append(f"{crate}: guard_allow {path} {kind} matches nothing (stale entry)")
+    failures.extend(published_test_contract_failures(crate, cargo_manifest, package_root, packaged))
+    failures.extend(bazel_workspace_tests_failures(crate, cargo_manifest, package_root))
+    failures.extend(canary_failures(crate, cargo_manifest, package_root))
+    failures.extend(self_dev_dependency_failures(crate, cargo_manifest))
+    failures.extend(workspace_only_gate_failures(crate, entry, cargo_manifest, package_root))
+    return failures
+
+
 def guard(root: pathlib.Path, crates: list[str]) -> int:
     manifest = load_manifest(root)
     dirs = crate_dirs(root)
     failures: list[str] = []
-    for crate in crates:
-        entry = manifest.get(crate) or {}
-        package_root = dirs[crate]
-        cargo_manifest = tomllib.loads((package_root / "Cargo.toml").read_text())
-        excludes = set((cargo_manifest.get("package") or {}).get("exclude") or [])
-        declared = {item["path"] for item in entry.get("excluded") or []}
-        for path in sorted(excludes - declared):
-            failures.append(f"{crate}: [package] exclude {path} is not in {MANIFEST} excluded")
-        for path in sorted(declared - excludes):
-            failures.append(f"{crate}: {MANIFEST} excluded {path} is not in [package] exclude")
-        for path in sorted(declared):
-            if not (package_root / path).exists():
-                failures.append(f"{crate}: excluded {path} does not exist")
-        allowed = {(item["path"], item["kind"]) for item in entry.get("guard_allow") or []}
-        used: set[tuple[str, str]] = set()
-        packaged = set(packaged_files(root, crate))
-        for relative in sorted(packaged):
-            if not relative.endswith(".rs"):
-                continue
-            text = strip_comments((package_root / relative).read_text(errors="replace"))
-            for kind, line, excerpt in scan_source(packaged, relative, text):
-                if (relative, kind) in allowed:
-                    used.add((relative, kind))
-                    continue
-                failures.append(f"{crate}: {relative}:{line}: {kind}: {excerpt}")
-        for path, kind in sorted(allowed - used):
-            failures.append(f"{crate}: guard_allow {path} {kind} matches nothing (stale entry)")
-        failures.extend(published_test_contract_failures(crate, cargo_manifest, package_root, packaged))
-        failures.extend(bazel_workspace_tests_failures(crate, cargo_manifest, package_root))
-        failures.extend(canary_failures(crate, cargo_manifest, package_root))
-        failures.extend(self_dev_dependency_failures(crate, cargo_manifest))
-        failures.extend(workspace_only_gate_failures(crate, entry, cargo_manifest, package_root))
-        print(f"  {crate:<36}{'FAIL' if any(f.startswith(crate + ':') for f in failures) else 'OK'}")
+    check = partial(_guard_crate, root, dirs, manifest)
+    workers = min(4, len(crates), os.cpu_count() or 1)
+    # Spawn inherits this invocation's Cargo environment. A forkserver may
+    # have started earlier. Ordered map keeps findings and errors in release order.
+    with (ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
+          if workers > 1 else nullcontext()) as pool:
+        results = pool.map(check, crates) if pool else map(check, crates)
+        for crate, findings in zip(crates, results, strict=True):
+            failures.extend(findings)
+            print(f"  {crate:<36}{'FAIL' if findings else 'OK'}")
     for failure in failures:
         print(f"FAIL {failure}", file=sys.stderr)
     return 1 if failures else 0

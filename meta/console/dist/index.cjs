@@ -64171,6 +64171,496 @@ function bindConsolePanelService(service, authoritySignal) {
   };
 }
 
+// console/src/lib/schedules.ts
+var CONSOLE_SCHEDULE_COMMANDS = {
+  list: "listSchedules",
+  create: "createSchedule",
+  update: "updateSchedule",
+  pause: "pauseSchedule",
+  resume: "resumeSchedule",
+  delete: "deleteSchedule"
+};
+var CONSOLE_SCHEDULE_WRITE_METHODS = [
+  CONSOLE_RPC_METHODS2.scheduleCreate,
+  CONSOLE_RPC_METHODS2.scheduleUpdate,
+  CONSOLE_RPC_METHODS2.schedulePause,
+  CONSOLE_RPC_METHODS2.scheduleResume,
+  CONSOLE_RPC_METHODS2.scheduleDelete
+];
+var NO_CONSOLE_SCHEDULES = { list: false, write: false };
+function consoleScheduleOffer(methods) {
+  const offered = new Set((Array.isArray(methods) ? methods : []).filter(
+    (method) => typeof method === "string"
+  ));
+  const list5 = offered.has(CONSOLE_RPC_METHODS2.scheduleList);
+  return {
+    list: list5,
+    write: list5 && CONSOLE_SCHEDULE_WRITE_METHODS.every((method) => offered.has(method))
+  };
+}
+function consoleScheduleEditing(input) {
+  if (input.readOnly) {
+    return { canChange: false, note: "This console is read-only, so schedules can be viewed but not changed." };
+  }
+  if (!input.offer.write) {
+    return { canChange: false, note: "Schedules can be viewed but not changed on this console." };
+  }
+  if (input.agent?.affordances?.can_send_message === false) {
+    return {
+      canChange: false,
+      note: input.accessEnforcing ? "You may view this agent but not message it, so you cannot change its schedules." : "This agent takes no console messages, so it cannot be scheduled."
+    };
+  }
+  if (input.agent?.affordances?.can_manage_schedules === false) {
+    return { canChange: false, note: "You may message this agent but not change its schedules." };
+  }
+  return { canChange: true, note: null };
+}
+function scheduleKey(identity2, scheduleId) {
+  return JSON.stringify([identity2, scheduleId]);
+}
+function record10(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+function nonEmptyString(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+function wholeNumber(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+function parseCalendarField(value) {
+  if (value === void 0 || value === null) return { kind: "any" };
+  const field = record10(value);
+  if (field?.kind === "any") return { kind: "any" };
+  if (field?.kind === "values" && Array.isArray(field.values)) {
+    const values = field.values.map(wholeNumber);
+    if (values.some((entry) => entry === null)) return null;
+    return { kind: "values", values };
+  }
+  return null;
+}
+function parseScheduleTrigger(value) {
+  const trigger = record10(value);
+  if (trigger?.type === "once") {
+    const due = nonEmptyString(trigger.due_at_utc);
+    return due ? { type: "once", due_at_utc: due } : null;
+  }
+  if (trigger?.type === "interval") {
+    const start2 = nonEmptyString(trigger.start_at_utc);
+    const every = wholeNumber(trigger.every_seconds);
+    if (!start2 || !every) return null;
+    const end = nonEmptyString(trigger.end_at_utc);
+    return { type: "interval", start_at_utc: start2, every_seconds: every, ...end ? { end_at_utc: end } : {} };
+  }
+  if (trigger?.type === "calendar") {
+    const timezone = nonEmptyString(trigger.timezone);
+    const minute = parseCalendarField(trigger.minute);
+    const hour = parseCalendarField(trigger.hour);
+    const dayOfMonth = parseCalendarField(trigger.day_of_month);
+    const month = parseCalendarField(trigger.month);
+    const dayOfWeek = parseCalendarField(trigger.day_of_week);
+    const year = trigger.year === void 0 || trigger.year === null ? void 0 : parseCalendarField(trigger.year);
+    if (!timezone || !minute || !hour || !dayOfMonth || !month || !dayOfWeek || year === null) return null;
+    return {
+      type: "calendar",
+      timezone,
+      minute,
+      hour,
+      day_of_month: dayOfMonth,
+      month,
+      day_of_week: dayOfWeek,
+      ...year ? { year } : {}
+    };
+  }
+  return null;
+}
+function parseFormerSenders(value, hidden) {
+  if (hidden || !Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    const former = record10(entry);
+    if (!former) return [];
+    return [{
+      sender: nonEmptyString(former.sender),
+      definedAt: nonEmptyString(former.defined_at_utc),
+      replacedAt: nonEmptyString(former.replaced_at_utc)
+    }];
+  });
+}
+function parseConsoleSchedule(value) {
+  const item = record10(value);
+  const scheduleId = nonEmptyString(item?.schedule_id);
+  const identity2 = nonEmptyString(item?.identity);
+  if (!item || !scheduleId || !identity2 || typeof item.content !== "string") return null;
+  const senderHidden = item.sender_hidden === true;
+  return {
+    scheduleId,
+    identity: identity2,
+    name: nonEmptyString(item.name),
+    content: item.content,
+    trigger: parseScheduleTrigger(item.trigger),
+    phase: nonEmptyString(item.phase) ?? "unknown",
+    pausedForTarget: item.paused_for_target === true,
+    revision: wholeNumber(item.revision),
+    sender: senderHidden ? null : nonEmptyString(item.sender),
+    senderHidden,
+    senderHistory: parseFormerSenders(item.sender_history, senderHidden),
+    definedAt: nonEmptyString(item.defined_at_utc),
+    createdAt: nonEmptyString(item.created_at_utc),
+    updatedAt: nonEmptyString(item.updated_at_utc),
+    nextDueAt: nonEmptyString(item.next_due_at_utc)
+  };
+}
+function parseConsoleScheduleList(value) {
+  const schedules = record10(value)?.schedules;
+  if (!Array.isArray(schedules)) return [];
+  return schedules.map(parseConsoleSchedule).filter((schedule) => schedule !== null);
+}
+var WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+function plural2(count6, unit) {
+  return "".concat(count6, " ").concat(unit).concat(count6 === 1 ? "" : "s");
+}
+function describeInterval(seconds) {
+  if (seconds % 86400 === 0) return plural2(seconds / 86400, "day");
+  if (seconds % 3600 === 0) return plural2(seconds / 3600, "hour");
+  if (seconds % 60 === 0) return plural2(seconds / 60, "minute");
+  return plural2(seconds, "second");
+}
+function twoDigits(value) {
+  return String(value).padStart(2, "0");
+}
+function dailyCalendarParts(trigger) {
+  if (trigger?.type !== "calendar") return null;
+  if (trigger.minute.kind !== "values" || trigger.minute.values.length !== 1 || trigger.hour.kind !== "values" || trigger.hour.values.length !== 1 || trigger.day_of_month.kind !== "any" || trigger.month.kind !== "any" || trigger.year) {
+    return null;
+  }
+  const minute = trigger.minute.values[0];
+  const hour = trigger.hour.values[0];
+  if (minute > 59 || hour > 23) return null;
+  const weekdays = trigger.day_of_week.kind === "any" ? [] : [...new Set(trigger.day_of_week.values)].sort((left, right) => left - right);
+  if (weekdays.some((day) => day > 6)) return null;
+  return { hour, minute, weekdays: weekdays.length === 7 ? [] : weekdays, timezone: trigger.timezone };
+}
+function describeWeekdays(weekdays) {
+  if (weekdays.length === 0) return "Daily";
+  if (weekdays.join(",") === "1,2,3,4,5") return "Weekdays";
+  if (weekdays.join(",") === "0,6") return "Weekends";
+  return weekdays.map((day) => WEEKDAY_NAMES[day]).join(", ");
+}
+function formatScheduleTime(iso) {
+  const date7 = new Date(iso);
+  if (Number.isNaN(date7.getTime())) return iso;
+  return date7.toLocaleString(void 0, { dateStyle: "medium", timeStyle: "short" });
+}
+function describeScheduleTrigger(trigger, format2 = formatScheduleTime) {
+  if (!trigger) return "A timing this console cannot show";
+  if (trigger.type === "once") return "Once at ".concat(format2(trigger.due_at_utc));
+  if (trigger.type === "interval") {
+    const until = trigger.end_at_utc ? " until ".concat(format2(trigger.end_at_utc)) : "";
+    return "Every ".concat(describeInterval(trigger.every_seconds), " from ").concat(format2(trigger.start_at_utc)).concat(until);
+  }
+  const daily = dailyCalendarParts(trigger);
+  if (daily) {
+    return "".concat(describeWeekdays(daily.weekdays), " at ").concat(twoDigits(daily.hour), ":").concat(twoDigits(daily.minute), " (").concat(daily.timezone, ")");
+  }
+  return "On a calendar (".concat(trigger.timezone, ")");
+}
+function describeSchedulePhase(phase2) {
+  if (phase2 === "active") return "Active";
+  if (phase2 === "paused") return "Paused";
+  return phase2;
+}
+function describeSchedulePause(schedule) {
+  if (schedule.phase !== "paused" || !schedule.pausedForTarget) return null;
+  return "Paused because its agent is archived. It resumes when the agent is unarchived.";
+}
+function describeScheduleSender(sender2, agentName = () => void 0) {
+  const raw = typeof sender2 === "string" ? sender2.trim() : "";
+  if (!raw) return "this console";
+  const named = agentName(raw)?.trim();
+  if (named) return named;
+  const consoleIdentity = /^console:(.+)$/i.exec(raw);
+  if (consoleIdentity) {
+    const words4 = consoleIdentity[1].replace(/[_\-.:]+/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+    if (words4) return "the ".concat(words4, " console identity");
+  }
+  return raw;
+}
+function describeLatestTakeover(history, agentName = () => void 0, format2 = formatScheduleTime) {
+  const latest = history[history.length - 1];
+  if (!latest) return null;
+  const when2 = latest.replacedAt ? " on ".concat(format2(latest.replacedAt)) : "";
+  return "Taken over from ".concat(describeScheduleSender(latest.sender, agentName)).concat(when2);
+}
+function describeFormerSender(former, agentName = () => void 0, format2 = formatScheduleTime) {
+  const until = former.replacedAt ? " until ".concat(format2(former.replacedAt)) : "";
+  return "Sent as ".concat(describeScheduleSender(former.sender, agentName)).concat(until);
+}
+function describeScheduleSenderHistory(history, agentName = () => void 0, format2 = formatScheduleTime) {
+  return history.map((former) => describeFormerSender(former, agentName, format2)).join("\n");
+}
+var UNIT_SECONDS = {
+  minutes: 60,
+  hours: 3600,
+  days: 86400
+};
+function localDateTimeInput(date7) {
+  return "".concat(String(date7.getFullYear()).padStart(4, "0"), "-").concat(twoDigits(date7.getMonth() + 1), "-").concat(twoDigits(date7.getDate())) + "T".concat(twoDigits(date7.getHours()), ":").concat(twoDigits(date7.getMinutes()));
+}
+function viewerTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+function emptyScheduleDraft(now3, timezone) {
+  const inAnHour = new Date(now3.getTime() + 36e5);
+  inAnHour.setSeconds(0, 0);
+  return {
+    name: "",
+    content: "",
+    timing: "once",
+    at: localDateTimeInput(inAnHour),
+    every: "1",
+    unit: "hours",
+    start: "",
+    time: "".concat(twoDigits(inAnHour.getHours()), ":00"),
+    weekdays: [],
+    timezone
+  };
+}
+function scheduleDraftFromSchedule(schedule, now3, timezone) {
+  const draft = emptyScheduleDraft(now3, timezone);
+  draft.name = schedule.name ?? "";
+  draft.content = schedule.content;
+  draft.timing = "keep";
+  const trigger = schedule.trigger;
+  if (trigger?.type === "once") {
+    const due = new Date(trigger.due_at_utc);
+    if (!Number.isNaN(due.getTime())) draft.at = localDateTimeInput(due);
+  } else if (trigger?.type === "interval") {
+    const unit = ["days", "hours", "minutes"].find(
+      (candidate) => trigger.every_seconds % UNIT_SECONDS[candidate] === 0
+    );
+    if (unit) {
+      draft.unit = unit;
+      draft.every = String(trigger.every_seconds / UNIT_SECONDS[unit]);
+    }
+    const start2 = new Date(trigger.start_at_utc);
+    if (!Number.isNaN(start2.getTime())) draft.start = localDateTimeInput(start2);
+  } else {
+    const daily = dailyCalendarParts(trigger);
+    if (daily) {
+      draft.time = "".concat(twoDigits(daily.hour), ":").concat(twoDigits(daily.minute));
+      draft.weekdays = daily.weekdays;
+      draft.timezone = daily.timezone;
+    }
+  }
+  return draft;
+}
+function parseLocalDateTime(value) {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(value.trim())) return null;
+  const input = value.trim();
+  const date7 = new Date(input);
+  return localDateTimeInput(date7) === input.slice(0, 16) ? date7 : null;
+}
+function scheduleDraftTrigger(draft, now3) {
+  if (draft.timing === "once") {
+    const at = parseLocalDateTime(draft.at);
+    if (!at) return { field: "at", error: "Pick the date and time to send at." };
+    if (at.getTime() <= now3.getTime()) return { field: "at", error: "Pick a time in the future." };
+    return { trigger: { type: "once", due_at_utc: at.toISOString() } };
+  }
+  if (draft.timing === "interval") {
+    const every = Number(draft.every.trim());
+    if (!Number.isSafeInteger(every) || every < 1) return { field: "every", error: "Repeat at least every 1 " + draft.unit.replace(/s$/, "") + "." };
+    const seconds = every * UNIT_SECONDS[draft.unit];
+    let start2;
+    if (draft.start.trim()) {
+      const parsed = parseLocalDateTime(draft.start);
+      if (!parsed) return { field: "start", error: "Pick the date and time of the first send." };
+      start2 = parsed;
+    } else {
+      start2 = new Date(now3.getTime() + seconds * 1e3);
+      start2.setMilliseconds(0);
+    }
+    if (!Number.isSafeInteger(seconds) || !Number.isFinite(new Date(start2.getTime() + seconds * 1e3).getTime())) {
+      return { field: "every", error: "Choose a shorter interval." };
+    }
+    return { trigger: { type: "interval", start_at_utc: start2.toISOString(), every_seconds: seconds } };
+  }
+  if (draft.timing === "daily") {
+    const time6 = /^(\d{1,2}):(\d{2})$/.exec(draft.time.trim());
+    const hour = time6 ? Number(time6[1]) : Number.NaN;
+    const minute = time6 ? Number(time6[2]) : Number.NaN;
+    if (!time6 || hour > 23 || minute > 59) return { field: "time", error: "Pick the time of day to send at." };
+    const timezone = draft.timezone.trim();
+    if (!timezone) return { field: "timezone", error: "Name the time zone, for example UTC or Europe/Paris." };
+    const weekdays = [...new Set(draft.weekdays)].filter((day) => day >= 0 && day <= 6).sort((left, right) => left - right);
+    return {
+      trigger: {
+        type: "calendar",
+        timezone,
+        minute: { kind: "values", values: [minute] },
+        hour: { kind: "values", values: [hour] },
+        day_of_month: { kind: "any" },
+        month: { kind: "any" },
+        day_of_week: weekdays.length === 0 || weekdays.length === 7 ? { kind: "any" } : { kind: "values", values: weekdays }
+      }
+    };
+  }
+  return { field: "timing", error: "Pick when to send." };
+}
+function scheduleCreateParams(draft, now3) {
+  const content3 = draft.content.trim();
+  if (!content3) return { field: "content", error: "Write the message to send." };
+  if (draft.timing === "keep") return { field: "timing", error: "Pick when to send." };
+  const timing2 = scheduleDraftTrigger(draft, now3);
+  if ("error" in timing2) return timing2;
+  const name2 = draft.name.trim();
+  return { params: { content: content3, trigger: timing2.trigger, ...name2 ? { name: name2 } : {} } };
+}
+function scheduleUpdateParams(schedule, draft, now3) {
+  const content3 = draft.content.trim();
+  if (!content3) return { field: "content", error: "Write the message to send." };
+  const params = { schedule_id: schedule.scheduleId, content: content3 };
+  const name2 = draft.name.trim();
+  if (name2 !== (schedule.name ?? "")) params.name = name2;
+  if (draft.timing !== "keep") {
+    const timing2 = scheduleDraftTrigger(draft, now3);
+    if ("error" in timing2) return timing2;
+    params.trigger = timing2.trigger;
+  }
+  return { params: { ...params, ...observedRevision(schedule) } };
+}
+function scheduleResumeParams(schedule) {
+  return { schedule_id: schedule.scheduleId, ...observedRevision(schedule) };
+}
+function observedRevision(schedule) {
+  return schedule.revision === null ? {} : { expected_revision: schedule.revision };
+}
+function scheduleTakeover(error48) {
+  const rpc2 = rpcErrorOf(error48);
+  if (rpc2?.kind !== "sender_takeover_required") return null;
+  const data = record10(error48.rpcError?.data);
+  return { sender: nonEmptyString(data?.sender) };
+}
+function scheduleTakeoverParams(params) {
+  return { ...params, take_over_sender: true };
+}
+function describeScheduleTakeover(takeover, command, agentName = () => void 0) {
+  const who = describeScheduleSender(takeover.sender, agentName);
+  const change = command === CONSOLE_SCHEDULE_COMMANDS.resume ? "Resuming it" : "Saving your change";
+  return "This schedule sends as ".concat(who, ". ").concat(change, " makes you its sender: it sends as you from then on.");
+}
+function scheduleTakeoverConfirmLabel(command) {
+  return command === CONSOLE_SCHEDULE_COMMANDS.resume ? "Take over and resume" : "Take over and save";
+}
+function rpcErrorOf(error48) {
+  const rpc2 = record10(error48?.rpcError);
+  if (!rpc2) return null;
+  const data = record10(rpc2.data);
+  return { code: rpc2.code, message: rpc2.message, kind: nonEmptyString(data?.kind), action: nonEmptyString(data?.action) };
+}
+function scheduleErrorOfAnotherTeam(error48, team) {
+  if (error48 && typeof error48 === "object") {
+    Object.defineProperty(error48, "scheduleAgentTeam", { value: team ?? "", configurable: true, enumerable: false });
+  }
+  return error48;
+}
+function scheduleErrorMessage(error48, command) {
+  const rpc2 = rpcErrorOf(error48);
+  switch (rpc2?.kind) {
+    case "read_only":
+      return "This console is read-only, so schedules cannot be changed.";
+    case "access_denied":
+      if (command === CONSOLE_SCHEDULE_COMMANDS.list) return "You may not view this agent's schedules.";
+      return rpc2.action === "schedule.manage" ? "You may not change this agent's schedules." : "You may not message this agent, so you cannot change its schedules.";
+    case "candidate_launch":
+      return "This console runs a candidate launch, which changes no schedules.";
+    case "schedule_not_found":
+      return "This schedule no longer exists.";
+    case "schedule_revision_conflict":
+      return "This schedule changed meanwhile, so nothing was changed. Check it and try again.";
+    case "sender_takeover_required":
+      return "This schedule sends as someone else, so nothing was changed. Take it over to change it.";
+    case "unknown_identity":
+      return "The console does not know this agent.";
+    case "identity_archived":
+      return "This agent is archived, so its schedules cannot be created or changed until it is unarchived.";
+    case "not_addressable":
+      return "This agent takes no console messages, so it cannot be scheduled.";
+    case "governed_target":
+      return "This agent admits only governed input, which needs you present, so a schedule cannot send to it.";
+    case "schedule_host_unavailable": {
+      const team = error48?.scheduleAgentTeam;
+      if (typeof team === "string") {
+        const nothing = command === CONSOLE_SCHEDULE_COMMANDS.create ? "Nothing was saved." : "Nothing was changed.";
+        return "This gateway sends no schedules for agents of ".concat(team.trim() || "this agent's team", ", so a schedule for this agent would never be sent. ").concat(nothing);
+      }
+      return "No schedule host sends this gateway's schedules, so a schedule would never be sent.";
+    }
+    default:
+      break;
+  }
+  if (rpc2?.code === -32602) {
+    const detail = nonEmptyString(rpc2.message);
+    return detail ? "The gateway refused the schedule: ".concat(detail) : "The gateway refused the schedule as invalid.";
+  }
+  if (rpc2?.code === -32601) return "This console no longer offers schedules.";
+  if (rpc2) return "The gateway could not complete the schedule request.";
+  if (error48 instanceof Error && error48.message) return error48.message;
+  return "The schedule request failed.";
+}
+function scheduleIsGone(error48) {
+  return rpcErrorOf(error48)?.kind === "schedule_not_found";
+}
+
+// console/src/lib/schedule-reads.ts
+var scheduleCommands = new Set(Object.values(CONSOLE_SCHEDULE_COMMANDS));
+function createScheduleReads(source) {
+  const visits = /* @__PURE__ */ new WeakMap();
+  const pending = /* @__PURE__ */ new Map();
+  return {
+    allow(target2, visit2) {
+      visits.set(target2, visit2);
+    },
+    execute(input, generation) {
+      const send = () => source.executeCommand(input);
+      if (!scheduleCommands.has(input.command)) return send();
+      const visit2 = visits.get(input.target);
+      const identity2 = input.params?.identity;
+      if (!visit2 || input.command !== CONSOLE_SCHEDULE_COMMANDS.list || !input.automatic || input.signal || input.about || input.launchDoor || typeof identity2 !== "string" || Object.keys(input.params).length !== 1) {
+        pending.clear();
+        return send().finally(() => pending.clear());
+      }
+      const mobs = source.mobAddressing;
+      if (mobs?.heldBack(identity2) || mobs?.sharedKey(identity2)) {
+        pending.clear();
+        return send();
+      }
+      const door = mobs?.door(identity2);
+      const key = JSON.stringify([
+        generation,
+        input.expectedCallerScope,
+        visit2,
+        identity2,
+        mobs?.enabled,
+        mobs?.table.launchMobId,
+        door?.mobId,
+        door?.identity
+      ]);
+      const existing = pending.get(key);
+      if (existing && existing.roster === mobs?.listedSource && existing.table === mobs?.table) return existing.read;
+      const read3 = send().finally(() => {
+        if (pending.get(key)?.read === read3) pending.delete(key);
+      });
+      pending.set(key, { roster: mobs?.listedSource, table: mobs?.table, read: read3 });
+      return read3;
+    }
+  };
+}
+
 // console/src/panels/ScheduleLinkReview.tsx
 var import_react67 = __toESM(require("react"));
 
@@ -65872,7 +66362,7 @@ function councilArgsByCallId(frames) {
 function recordOf4(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
-function nonEmptyString(value) {
+function nonEmptyString2(value) {
   return typeof value === "string" && value.trim() ? value : "";
 }
 function summarizeFailureData(data) {
@@ -65880,8 +66370,8 @@ function summarizeFailureData(data) {
   if (!record15) return { message: "", reasonType: "" };
   const report = recordOf4(record15.error_report);
   const reason = recordOf4(report?.reason) ?? recordOf4(record15.reason);
-  const reasonType = nonEmptyString(reason?.reason_type) || nonEmptyString(record15.reason) || nonEmptyString(reason?.kind);
-  const message = nonEmptyString(report?.message) || nonEmptyString(record15.error) || nonEmptyString(record15.message);
+  const reasonType = nonEmptyString2(reason?.reason_type) || nonEmptyString2(record15.reason) || nonEmptyString2(reason?.kind);
+  const message = nonEmptyString2(report?.message) || nonEmptyString2(record15.error) || nonEmptyString2(record15.message);
   return { message, reasonType };
 }
 function describeFailure(data, fallback = "error") {
@@ -74948,14 +75438,14 @@ var SIDE_CHAT_FORK_REFUSED_CODE = -32055;
 var FORK_INSTRUCTION_REFUSED_CODE = -32037;
 var ALIAS_BASE_MAX_CHARS = 40;
 var ALIAS_NONCE_MAX_CHARS = 12;
-function record10(value) {
+function record11(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
-function nonEmptyString2(value) {
+function nonEmptyString3(value) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 function sideChatSource(agent) {
-  return nonEmptyString2(agent?.side_chat_of);
+  return nonEmptyString3(agent?.side_chat_of);
 }
 function sideChatAudienceText(agent, sourceLabel2) {
   switch (agent?.side_chat_audience) {
@@ -75000,20 +75490,20 @@ function sideChatForkBlockedReason(input) {
   return null;
 }
 function parseSideChatForkResult(result) {
-  const body = record10(result);
-  const agentIdentity2 = nonEmptyString2(body?.agent_identity);
-  const sideChatOf = nonEmptyString2(body?.side_chat_of);
+  const body = record11(result);
+  const agentIdentity2 = nonEmptyString3(body?.agent_identity);
+  const sideChatOf = nonEmptyString3(body?.side_chat_of);
   if (!body || !agentIdentity2 || !sideChatOf) {
     throw new Error("invalid meta/fork_member result: missing agent_identity or side_chat_of");
   }
   const instructions = [];
   for (const entry of Array.isArray(body.instructions) ? body.instructions : []) {
-    const row3 = record10(entry);
-    const namespace = nonEmptyString2(row3?.namespace);
-    const key = nonEmptyString2(row3?.key);
+    const row3 = record11(entry);
+    const namespace = nonEmptyString3(row3?.namespace);
+    const key = nonEmptyString3(row3?.key);
     if (!row3 || !namespace || !key) continue;
     const state = row3.state === "inherited" ? "inherited" : "inactive";
-    const reasonKind = nonEmptyString2(record10(row3.reason)?.kind);
+    const reasonKind = nonEmptyString3(record11(row3.reason)?.kind);
     instructions.push({
       namespace,
       key,
@@ -75024,8 +75514,8 @@ function parseSideChatForkResult(result) {
   return {
     agentIdentity: agentIdentity2,
     sideChatOf,
-    displayName: nonEmptyString2(body.display_name) ?? agentIdentity2,
-    ...nonEmptyString2(body.session_id) ? { sessionId: nonEmptyString2(body.session_id) } : {},
+    displayName: nonEmptyString3(body.display_name) ?? agentIdentity2,
+    ...nonEmptyString3(body.session_id) ? { sessionId: nonEmptyString3(body.session_id) } : {},
     instructions
   };
 }
@@ -75046,7 +75536,7 @@ function inactiveInstructionNotice(instructions) {
 }
 function sideChatForkErrorMessage(error48) {
   const rpc2 = error48?.rpcError;
-  const data = record10(rpc2?.data);
+  const data = record11(rpc2?.data);
   if (rpc2?.code === SIDE_CHAT_FORK_REFUSED_CODE && data) {
     if (data.kind === "fork_source_unavailable") {
       switch (data.cause) {
@@ -75079,451 +75569,6 @@ function findSideChatAgent(agents, alias) {
   return agents.find(
     (agent) => [agent.identity, agent.member_id, agent.agent_id].some((key) => key?.trim().toLowerCase() === wanted)
   ) ?? null;
-}
-
-// console/src/lib/schedules.ts
-var CONSOLE_SCHEDULE_COMMANDS = {
-  list: "listSchedules",
-  create: "createSchedule",
-  update: "updateSchedule",
-  pause: "pauseSchedule",
-  resume: "resumeSchedule",
-  delete: "deleteSchedule"
-};
-var CONSOLE_SCHEDULE_WRITE_METHODS = [
-  CONSOLE_RPC_METHODS2.scheduleCreate,
-  CONSOLE_RPC_METHODS2.scheduleUpdate,
-  CONSOLE_RPC_METHODS2.schedulePause,
-  CONSOLE_RPC_METHODS2.scheduleResume,
-  CONSOLE_RPC_METHODS2.scheduleDelete
-];
-var NO_CONSOLE_SCHEDULES = { list: false, write: false };
-function consoleScheduleOffer(methods) {
-  const offered = new Set((Array.isArray(methods) ? methods : []).filter(
-    (method) => typeof method === "string"
-  ));
-  const list5 = offered.has(CONSOLE_RPC_METHODS2.scheduleList);
-  return {
-    list: list5,
-    write: list5 && CONSOLE_SCHEDULE_WRITE_METHODS.every((method) => offered.has(method))
-  };
-}
-function consoleScheduleEditing(input) {
-  if (input.readOnly) {
-    return { canChange: false, note: "This console is read-only, so schedules can be viewed but not changed." };
-  }
-  if (!input.offer.write) {
-    return { canChange: false, note: "Schedules can be viewed but not changed on this console." };
-  }
-  if (input.agent?.affordances?.can_send_message === false) {
-    return {
-      canChange: false,
-      note: input.accessEnforcing ? "You may view this agent but not message it, so you cannot change its schedules." : "This agent takes no console messages, so it cannot be scheduled."
-    };
-  }
-  if (input.agent?.affordances?.can_manage_schedules === false) {
-    return { canChange: false, note: "You may message this agent but not change its schedules." };
-  }
-  return { canChange: true, note: null };
-}
-function scheduleKey(identity2, scheduleId) {
-  return JSON.stringify([identity2, scheduleId]);
-}
-function record11(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
-}
-function nonEmptyString3(value) {
-  return typeof value === "string" && value.trim() ? value.trim() : null;
-}
-function wholeNumber(value) {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
-}
-function parseCalendarField(value) {
-  if (value === void 0 || value === null) return { kind: "any" };
-  const field = record11(value);
-  if (field?.kind === "any") return { kind: "any" };
-  if (field?.kind === "values" && Array.isArray(field.values)) {
-    const values = field.values.map(wholeNumber);
-    if (values.some((entry) => entry === null)) return null;
-    return { kind: "values", values };
-  }
-  return null;
-}
-function parseScheduleTrigger(value) {
-  const trigger = record11(value);
-  if (trigger?.type === "once") {
-    const due = nonEmptyString3(trigger.due_at_utc);
-    return due ? { type: "once", due_at_utc: due } : null;
-  }
-  if (trigger?.type === "interval") {
-    const start2 = nonEmptyString3(trigger.start_at_utc);
-    const every = wholeNumber(trigger.every_seconds);
-    if (!start2 || !every) return null;
-    const end = nonEmptyString3(trigger.end_at_utc);
-    return { type: "interval", start_at_utc: start2, every_seconds: every, ...end ? { end_at_utc: end } : {} };
-  }
-  if (trigger?.type === "calendar") {
-    const timezone = nonEmptyString3(trigger.timezone);
-    const minute = parseCalendarField(trigger.minute);
-    const hour = parseCalendarField(trigger.hour);
-    const dayOfMonth = parseCalendarField(trigger.day_of_month);
-    const month = parseCalendarField(trigger.month);
-    const dayOfWeek = parseCalendarField(trigger.day_of_week);
-    const year = trigger.year === void 0 || trigger.year === null ? void 0 : parseCalendarField(trigger.year);
-    if (!timezone || !minute || !hour || !dayOfMonth || !month || !dayOfWeek || year === null) return null;
-    return {
-      type: "calendar",
-      timezone,
-      minute,
-      hour,
-      day_of_month: dayOfMonth,
-      month,
-      day_of_week: dayOfWeek,
-      ...year ? { year } : {}
-    };
-  }
-  return null;
-}
-function parseFormerSenders(value, hidden) {
-  if (hidden || !Array.isArray(value)) return [];
-  return value.flatMap((entry) => {
-    const former = record11(entry);
-    if (!former) return [];
-    return [{
-      sender: nonEmptyString3(former.sender),
-      definedAt: nonEmptyString3(former.defined_at_utc),
-      replacedAt: nonEmptyString3(former.replaced_at_utc)
-    }];
-  });
-}
-function parseConsoleSchedule(value) {
-  const item = record11(value);
-  const scheduleId = nonEmptyString3(item?.schedule_id);
-  const identity2 = nonEmptyString3(item?.identity);
-  if (!item || !scheduleId || !identity2 || typeof item.content !== "string") return null;
-  const senderHidden = item.sender_hidden === true;
-  return {
-    scheduleId,
-    identity: identity2,
-    name: nonEmptyString3(item.name),
-    content: item.content,
-    trigger: parseScheduleTrigger(item.trigger),
-    phase: nonEmptyString3(item.phase) ?? "unknown",
-    pausedForTarget: item.paused_for_target === true,
-    revision: wholeNumber(item.revision),
-    sender: senderHidden ? null : nonEmptyString3(item.sender),
-    senderHidden,
-    senderHistory: parseFormerSenders(item.sender_history, senderHidden),
-    definedAt: nonEmptyString3(item.defined_at_utc),
-    createdAt: nonEmptyString3(item.created_at_utc),
-    updatedAt: nonEmptyString3(item.updated_at_utc),
-    nextDueAt: nonEmptyString3(item.next_due_at_utc)
-  };
-}
-function parseConsoleScheduleList(value) {
-  const schedules = record11(value)?.schedules;
-  if (!Array.isArray(schedules)) return [];
-  return schedules.map(parseConsoleSchedule).filter((schedule) => schedule !== null);
-}
-var WEEKDAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-function plural2(count6, unit) {
-  return "".concat(count6, " ").concat(unit).concat(count6 === 1 ? "" : "s");
-}
-function describeInterval(seconds) {
-  if (seconds % 86400 === 0) return plural2(seconds / 86400, "day");
-  if (seconds % 3600 === 0) return plural2(seconds / 3600, "hour");
-  if (seconds % 60 === 0) return plural2(seconds / 60, "minute");
-  return plural2(seconds, "second");
-}
-function twoDigits(value) {
-  return String(value).padStart(2, "0");
-}
-function dailyCalendarParts(trigger) {
-  if (trigger?.type !== "calendar") return null;
-  if (trigger.minute.kind !== "values" || trigger.minute.values.length !== 1 || trigger.hour.kind !== "values" || trigger.hour.values.length !== 1 || trigger.day_of_month.kind !== "any" || trigger.month.kind !== "any" || trigger.year) {
-    return null;
-  }
-  const minute = trigger.minute.values[0];
-  const hour = trigger.hour.values[0];
-  if (minute > 59 || hour > 23) return null;
-  const weekdays = trigger.day_of_week.kind === "any" ? [] : [...new Set(trigger.day_of_week.values)].sort((left, right) => left - right);
-  if (weekdays.some((day) => day > 6)) return null;
-  return { hour, minute, weekdays: weekdays.length === 7 ? [] : weekdays, timezone: trigger.timezone };
-}
-function describeWeekdays(weekdays) {
-  if (weekdays.length === 0) return "Daily";
-  if (weekdays.join(",") === "1,2,3,4,5") return "Weekdays";
-  if (weekdays.join(",") === "0,6") return "Weekends";
-  return weekdays.map((day) => WEEKDAY_NAMES[day]).join(", ");
-}
-function formatScheduleTime(iso) {
-  const date7 = new Date(iso);
-  if (Number.isNaN(date7.getTime())) return iso;
-  return date7.toLocaleString(void 0, { dateStyle: "medium", timeStyle: "short" });
-}
-function describeScheduleTrigger(trigger, format2 = formatScheduleTime) {
-  if (!trigger) return "A timing this console cannot show";
-  if (trigger.type === "once") return "Once at ".concat(format2(trigger.due_at_utc));
-  if (trigger.type === "interval") {
-    const until = trigger.end_at_utc ? " until ".concat(format2(trigger.end_at_utc)) : "";
-    return "Every ".concat(describeInterval(trigger.every_seconds), " from ").concat(format2(trigger.start_at_utc)).concat(until);
-  }
-  const daily = dailyCalendarParts(trigger);
-  if (daily) {
-    return "".concat(describeWeekdays(daily.weekdays), " at ").concat(twoDigits(daily.hour), ":").concat(twoDigits(daily.minute), " (").concat(daily.timezone, ")");
-  }
-  return "On a calendar (".concat(trigger.timezone, ")");
-}
-function describeSchedulePhase(phase2) {
-  if (phase2 === "active") return "Active";
-  if (phase2 === "paused") return "Paused";
-  return phase2;
-}
-function describeSchedulePause(schedule) {
-  if (schedule.phase !== "paused" || !schedule.pausedForTarget) return null;
-  return "Paused because its agent is archived. It resumes when the agent is unarchived.";
-}
-function describeScheduleSender(sender2, agentName = () => void 0) {
-  const raw = typeof sender2 === "string" ? sender2.trim() : "";
-  if (!raw) return "this console";
-  const named = agentName(raw)?.trim();
-  if (named) return named;
-  const consoleIdentity = /^console:(.+)$/i.exec(raw);
-  if (consoleIdentity) {
-    const words4 = consoleIdentity[1].replace(/[_\-.:]+/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
-    if (words4) return "the ".concat(words4, " console identity");
-  }
-  return raw;
-}
-function describeLatestTakeover(history, agentName = () => void 0, format2 = formatScheduleTime) {
-  const latest = history[history.length - 1];
-  if (!latest) return null;
-  const when2 = latest.replacedAt ? " on ".concat(format2(latest.replacedAt)) : "";
-  return "Taken over from ".concat(describeScheduleSender(latest.sender, agentName)).concat(when2);
-}
-function describeFormerSender(former, agentName = () => void 0, format2 = formatScheduleTime) {
-  const until = former.replacedAt ? " until ".concat(format2(former.replacedAt)) : "";
-  return "Sent as ".concat(describeScheduleSender(former.sender, agentName)).concat(until);
-}
-function describeScheduleSenderHistory(history, agentName = () => void 0, format2 = formatScheduleTime) {
-  return history.map((former) => describeFormerSender(former, agentName, format2)).join("\n");
-}
-var UNIT_SECONDS = {
-  minutes: 60,
-  hours: 3600,
-  days: 86400
-};
-function localDateTimeInput(date7) {
-  return "".concat(String(date7.getFullYear()).padStart(4, "0"), "-").concat(twoDigits(date7.getMonth() + 1), "-").concat(twoDigits(date7.getDate())) + "T".concat(twoDigits(date7.getHours()), ":").concat(twoDigits(date7.getMinutes()));
-}
-function viewerTimeZone() {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-  } catch {
-    return "UTC";
-  }
-}
-function emptyScheduleDraft(now3, timezone) {
-  const inAnHour = new Date(now3.getTime() + 36e5);
-  inAnHour.setSeconds(0, 0);
-  return {
-    name: "",
-    content: "",
-    timing: "once",
-    at: localDateTimeInput(inAnHour),
-    every: "1",
-    unit: "hours",
-    start: "",
-    time: "".concat(twoDigits(inAnHour.getHours()), ":00"),
-    weekdays: [],
-    timezone
-  };
-}
-function scheduleDraftFromSchedule(schedule, now3, timezone) {
-  const draft = emptyScheduleDraft(now3, timezone);
-  draft.name = schedule.name ?? "";
-  draft.content = schedule.content;
-  draft.timing = "keep";
-  const trigger = schedule.trigger;
-  if (trigger?.type === "once") {
-    const due = new Date(trigger.due_at_utc);
-    if (!Number.isNaN(due.getTime())) draft.at = localDateTimeInput(due);
-  } else if (trigger?.type === "interval") {
-    const unit = ["days", "hours", "minutes"].find(
-      (candidate) => trigger.every_seconds % UNIT_SECONDS[candidate] === 0
-    );
-    if (unit) {
-      draft.unit = unit;
-      draft.every = String(trigger.every_seconds / UNIT_SECONDS[unit]);
-    }
-    const start2 = new Date(trigger.start_at_utc);
-    if (!Number.isNaN(start2.getTime())) draft.start = localDateTimeInput(start2);
-  } else {
-    const daily = dailyCalendarParts(trigger);
-    if (daily) {
-      draft.time = "".concat(twoDigits(daily.hour), ":").concat(twoDigits(daily.minute));
-      draft.weekdays = daily.weekdays;
-      draft.timezone = daily.timezone;
-    }
-  }
-  return draft;
-}
-function parseLocalDateTime(value) {
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(value.trim())) return null;
-  const input = value.trim();
-  const date7 = new Date(input);
-  return localDateTimeInput(date7) === input.slice(0, 16) ? date7 : null;
-}
-function scheduleDraftTrigger(draft, now3) {
-  if (draft.timing === "once") {
-    const at = parseLocalDateTime(draft.at);
-    if (!at) return { field: "at", error: "Pick the date and time to send at." };
-    if (at.getTime() <= now3.getTime()) return { field: "at", error: "Pick a time in the future." };
-    return { trigger: { type: "once", due_at_utc: at.toISOString() } };
-  }
-  if (draft.timing === "interval") {
-    const every = Number(draft.every.trim());
-    if (!Number.isSafeInteger(every) || every < 1) return { field: "every", error: "Repeat at least every 1 " + draft.unit.replace(/s$/, "") + "." };
-    const seconds = every * UNIT_SECONDS[draft.unit];
-    let start2;
-    if (draft.start.trim()) {
-      const parsed = parseLocalDateTime(draft.start);
-      if (!parsed) return { field: "start", error: "Pick the date and time of the first send." };
-      start2 = parsed;
-    } else {
-      start2 = new Date(now3.getTime() + seconds * 1e3);
-      start2.setMilliseconds(0);
-    }
-    if (!Number.isSafeInteger(seconds) || !Number.isFinite(new Date(start2.getTime() + seconds * 1e3).getTime())) {
-      return { field: "every", error: "Choose a shorter interval." };
-    }
-    return { trigger: { type: "interval", start_at_utc: start2.toISOString(), every_seconds: seconds } };
-  }
-  if (draft.timing === "daily") {
-    const time6 = /^(\d{1,2}):(\d{2})$/.exec(draft.time.trim());
-    const hour = time6 ? Number(time6[1]) : Number.NaN;
-    const minute = time6 ? Number(time6[2]) : Number.NaN;
-    if (!time6 || hour > 23 || minute > 59) return { field: "time", error: "Pick the time of day to send at." };
-    const timezone = draft.timezone.trim();
-    if (!timezone) return { field: "timezone", error: "Name the time zone, for example UTC or Europe/Paris." };
-    const weekdays = [...new Set(draft.weekdays)].filter((day) => day >= 0 && day <= 6).sort((left, right) => left - right);
-    return {
-      trigger: {
-        type: "calendar",
-        timezone,
-        minute: { kind: "values", values: [minute] },
-        hour: { kind: "values", values: [hour] },
-        day_of_month: { kind: "any" },
-        month: { kind: "any" },
-        day_of_week: weekdays.length === 0 || weekdays.length === 7 ? { kind: "any" } : { kind: "values", values: weekdays }
-      }
-    };
-  }
-  return { field: "timing", error: "Pick when to send." };
-}
-function scheduleCreateParams(draft, now3) {
-  const content3 = draft.content.trim();
-  if (!content3) return { field: "content", error: "Write the message to send." };
-  if (draft.timing === "keep") return { field: "timing", error: "Pick when to send." };
-  const timing2 = scheduleDraftTrigger(draft, now3);
-  if ("error" in timing2) return timing2;
-  const name2 = draft.name.trim();
-  return { params: { content: content3, trigger: timing2.trigger, ...name2 ? { name: name2 } : {} } };
-}
-function scheduleUpdateParams(schedule, draft, now3) {
-  const content3 = draft.content.trim();
-  if (!content3) return { field: "content", error: "Write the message to send." };
-  const params = { schedule_id: schedule.scheduleId, content: content3 };
-  const name2 = draft.name.trim();
-  if (name2 !== (schedule.name ?? "")) params.name = name2;
-  if (draft.timing !== "keep") {
-    const timing2 = scheduleDraftTrigger(draft, now3);
-    if ("error" in timing2) return timing2;
-    params.trigger = timing2.trigger;
-  }
-  return { params: { ...params, ...observedRevision(schedule) } };
-}
-function scheduleResumeParams(schedule) {
-  return { schedule_id: schedule.scheduleId, ...observedRevision(schedule) };
-}
-function observedRevision(schedule) {
-  return schedule.revision === null ? {} : { expected_revision: schedule.revision };
-}
-function scheduleTakeover(error48) {
-  const rpc2 = rpcErrorOf(error48);
-  if (rpc2?.kind !== "sender_takeover_required") return null;
-  const data = record11(error48.rpcError?.data);
-  return { sender: nonEmptyString3(data?.sender) };
-}
-function scheduleTakeoverParams(params) {
-  return { ...params, take_over_sender: true };
-}
-function describeScheduleTakeover(takeover, command, agentName = () => void 0) {
-  const who = describeScheduleSender(takeover.sender, agentName);
-  const change = command === CONSOLE_SCHEDULE_COMMANDS.resume ? "Resuming it" : "Saving your change";
-  return "This schedule sends as ".concat(who, ". ").concat(change, " makes you its sender: it sends as you from then on.");
-}
-function scheduleTakeoverConfirmLabel(command) {
-  return command === CONSOLE_SCHEDULE_COMMANDS.resume ? "Take over and resume" : "Take over and save";
-}
-function rpcErrorOf(error48) {
-  const rpc2 = record11(error48?.rpcError);
-  if (!rpc2) return null;
-  const data = record11(rpc2.data);
-  return { code: rpc2.code, message: rpc2.message, kind: nonEmptyString3(data?.kind), action: nonEmptyString3(data?.action) };
-}
-function scheduleErrorOfAnotherTeam(error48, team) {
-  if (error48 && typeof error48 === "object") {
-    Object.defineProperty(error48, "scheduleAgentTeam", { value: team ?? "", configurable: true, enumerable: false });
-  }
-  return error48;
-}
-function scheduleErrorMessage(error48, command) {
-  const rpc2 = rpcErrorOf(error48);
-  switch (rpc2?.kind) {
-    case "read_only":
-      return "This console is read-only, so schedules cannot be changed.";
-    case "access_denied":
-      if (command === CONSOLE_SCHEDULE_COMMANDS.list) return "You may not view this agent's schedules.";
-      return rpc2.action === "schedule.manage" ? "You may not change this agent's schedules." : "You may not message this agent, so you cannot change its schedules.";
-    case "candidate_launch":
-      return "This console runs a candidate launch, which changes no schedules.";
-    case "schedule_not_found":
-      return "This schedule no longer exists.";
-    case "schedule_revision_conflict":
-      return "This schedule changed meanwhile, so nothing was changed. Check it and try again.";
-    case "sender_takeover_required":
-      return "This schedule sends as someone else, so nothing was changed. Take it over to change it.";
-    case "unknown_identity":
-      return "The console does not know this agent.";
-    case "identity_archived":
-      return "This agent is archived, so its schedules cannot be created or changed until it is unarchived.";
-    case "not_addressable":
-      return "This agent takes no console messages, so it cannot be scheduled.";
-    case "governed_target":
-      return "This agent admits only governed input, which needs you present, so a schedule cannot send to it.";
-    case "schedule_host_unavailable": {
-      const team = error48?.scheduleAgentTeam;
-      if (typeof team === "string") {
-        const nothing = command === CONSOLE_SCHEDULE_COMMANDS.create ? "Nothing was saved." : "Nothing was changed.";
-        return "This gateway sends no schedules for agents of ".concat(team.trim() || "this agent's team", ", so a schedule for this agent would never be sent. ").concat(nothing);
-      }
-      return "No schedule host sends this gateway's schedules, so a schedule would never be sent.";
-    }
-    default:
-      break;
-  }
-  if (rpc2?.code === -32602) {
-    const detail = nonEmptyString3(rpc2.message);
-    return detail ? "The gateway refused the schedule: ".concat(detail) : "The gateway refused the schedule as invalid.";
-  }
-  if (rpc2?.code === -32601) return "This console no longer offers schedules.";
-  if (rpc2) return "The gateway could not complete the schedule request.";
-  if (error48 instanceof Error && error48.message) return error48.message;
-  return "The schedule request failed.";
-}
-function scheduleIsGone(error48) {
-  return rpcErrorOf(error48)?.kind === "schedule_not_found";
 }
 
 // console/src/lib/read-only-override.ts
@@ -101353,6 +101398,7 @@ function SchedulesPanel({
   accessEnforcing,
   run,
   refreshToken,
+  writes,
   now: now3,
   timezone,
   formatTime: formatTime2 = formatScheduleTime,
@@ -101403,6 +101449,7 @@ function SchedulesPanel({
   const enqueue = import_react117.default.useMemo(scheduleReadPool, []);
   const latest = import_react117.default.useRef(/* @__PURE__ */ new Map());
   const loading = import_react117.default.useRef(/* @__PURE__ */ new Map());
+  const postWrite = import_react117.default.useRef(/* @__PURE__ */ new Set());
   const publishTimer = import_react117.default.useRef(null);
   const alive = import_react117.default.useRef(true);
   import_react117.default.useEffect(() => {
@@ -101446,7 +101493,9 @@ function SchedulesPanel({
       const pending = loading.current.get(identity2);
       if (pending) {
         if (!afterWrite) continue;
+        postWrite.current.add(identity2);
         await pending;
+        postWrite.current.delete(identity2);
         if (!alive.current || !enabled.current || !scope.current.has(identity2)) continue;
       }
       const previous3 = latest.current.get(identity2);
@@ -101456,7 +101505,13 @@ function SchedulesPanel({
         if (!inScope()) return;
         let entry;
         try {
-          const result = await runRef.current(identity2, CONSOLE_SCHEDULE_COMMANDS.list, {}, AUTOMATIC);
+          let result;
+          for (; ; ) {
+            const revision3 = writes?.get(identity2);
+            result = await runRef.current(identity2, CONSOLE_SCHEDULE_COMMANDS.list, {}, AUTOMATIC, !force);
+            if (revision3 === writes?.get(identity2)) break;
+            if (!inScope() || postWrite.current.has(identity2)) return;
+          }
           const at = clock4();
           entry = { status: "ready", schedules: parseConsoleScheduleList(result), error: null, at, okAt: at };
         } catch (error48) {
@@ -101486,7 +101541,7 @@ function SchedulesPanel({
     if (!reads.length) return;
     setInFlight(loading.current.size);
     await Promise.all(reads);
-  }, [enqueue, publish]);
+  }, [enqueue, publish, writes]);
   import_react117.default.useEffect(() => {
     const previousSize = latest.current.size;
     for (const identity2 of latest.current.keys()) {
@@ -103773,7 +103828,7 @@ var actions = {
 var workActions = { claim: CONSOLE_COMMAND_NAMES2.workgraphClaim, release: CONSOLE_COMMAND_NAMES2.workgraphRelease };
 var initial = {
   query: "",
-  state: "",
+  state: "operative",
   rows: [],
   canCreate: false,
   capturedAt: null,
@@ -104681,7 +104736,7 @@ function DecisionLedgerForm({
 
 // console/src/panels/DecisionLedgerPanel.tsx
 var import_jsx_runtime151 = require("react/jsx-runtime");
-var STATES = ["operative", "superseded", "revoked", "spent", "expired", "deleted"];
+var HISTORICAL_STATES = ["superseded", "revoked", "spent", "expired", "deleted"];
 function stateTone(state) {
   if (state === "operative") return "ok";
   if (state === "deleted") return "locked";
@@ -104938,8 +104993,9 @@ function ExportDecision({ row: row3, blocked, onExport }) {
     failed && !blocked && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Notice, { role: "alert", tone: "warn", children: "Couldn\u2019t export this decision. Refresh and try again." })
   ] });
 }
-function DecisionDetails({ row: row3, canManage, canCreate, spend, blocked, onReview, onExport, onClose }) {
+function DecisionDetails({ row: row3, canManage, canCreate, spend, blocked, onReview, onFind, onExport, onClose }) {
   const copy = canCreate && canCopy(row3);
+  const related = (id) => id && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { size: "sm", className: "decision-ledger__related", disabled: blocked, onClick: () => onFind(id), "aria-label": "Search for decision ".concat(id), children: id });
   return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
     DetailDrawer,
     {
@@ -104973,8 +105029,8 @@ function DecisionDetails({ row: row3, canManage, canCreate, spend, blocked, onRe
           { label: "Duration", value: durationLabel(row3.duration) },
           { label: "Review date", value: formatAbsoluteTime(row3.review_at) },
           { label: row3.state === "expired" ? "Expired" : "Expires", value: formatAbsoluteTime(row3.expires_at) },
-          { label: "Replaces", value: row3.supersedes },
-          { label: "Replaced by", value: row3.superseded_by },
+          { label: "Replaces", value: related(row3.supersedes) },
+          { label: "Replaced by", value: related(row3.superseded_by) },
           { label: "Spent", value: formatAbsoluteTime(row3.spent_at) },
           { label: "Spent by", value: actorDetails(row3.spent_by) },
           { label: "Action ID", value: row3.spent_action_id },
@@ -105049,7 +105105,7 @@ function DecisionLedgerPanel({
     return ok3;
   };
   const searching = draft.trim() !== query;
-  const filtered = Boolean(query || state);
+  const active = state === "operative";
   const busy = loading || Boolean(saving) || searching;
   const detail = selected && rows2.find((row3) => citation(row3) === selected);
   function staleReview(action2) {
@@ -105080,11 +105136,16 @@ function DecisionLedgerPanel({
   import_react125.default.useLayoutEffect(() => {
     filter.current = onFilter;
   }, [onFilter]);
-  const clear = () => {
+  function show(nextState, text24 = draft.trim()) {
+    if (nextState === state && text24 === query) {
+      setDraft(text24);
+      return;
+    }
     close();
-    setDraft("");
-    onFilter("", "");
-  };
+    setDraft(text24);
+    onFilter(text24, nextState);
+  }
+  const clear = () => show("operative", "");
   import_react125.default.useEffect(() => {
     if (!searching || saving) return;
     const timer3 = window.setTimeout(() => filter.current(draft.trim(), state), 250);
@@ -105105,7 +105166,7 @@ function DecisionLedgerPanel({
     } else if (!canManage || (review.kind === "create" ? !canCreate : !detail)) setReview(null);
   }, [review, loading, saving, canManage, canCreate, canRelease, detail]);
   const retry = /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { size: "sm", disabled: busy, onClick: onRefresh, children: "Try again" });
-  const resultCount = hasMore ? "".concat(plural(rows2.length, "decision"), " loaded") : filtered ? plural(rows2.length, "match", "matches") : plural(rows2.length, "decision");
+  const resultCount = hasMore ? "".concat(plural(rows2.length, "decision"), " loaded") : query ? plural(rows2.length, "match", "matches") : active ? plural(rows2.length, "active decision") : plural(rows2.length, "decision");
   const body = searching || loading && !rows2.length ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(LoadingState, { label: "Loading decisions" }) : error48 && !rows2.length ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
     EmptyState,
     {
@@ -105116,7 +105177,17 @@ function DecisionLedgerPanel({
       body: error48,
       action: retry
     }
-  ) : !rows2.length && !hasMore ? filtered ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+  ) : !rows2.length && !hasMore ? active ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+    EmptyState,
+    {
+      kind: "filtered",
+      illustration: "search",
+      role: "status",
+      title: query ? "No active decisions match" : "No active decisions",
+      body: query ? "Check earlier decisions with the same search." : "You can still check previous decisions for this team.",
+      action: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { onClick: () => show(""), children: query ? "Search all states" : "View all decisions" })
+    }
+  ) : query || state ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
     EmptyState,
     {
       kind: "filtered",
@@ -105147,9 +105218,12 @@ function DecisionLedgerPanel({
           ListRow,
           {
             title: row3.statement,
-            subtitle: joinMeta(humanizeEnum(row3.verdict), actorLabel(row3.decider), row3.scope.join(", ")),
+            subtitle: joinMeta(row3.scope.join(", "), actorLabel(row3.decider)),
             meta: /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(import_jsx_runtime151.Fragment, { children: [
-              statePill(row3.state),
+              /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { className: "decision-ledger__outcome", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("strong", { "data-verdict": row3.verdict, children: humanizeEnum(row3.verdict) }),
+                (!active || row3.state !== "operative") && statePill(row3.state)
+              ] }),
               /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(RelativeTime, { value: row3.ruled_at })
             ] }),
             selected: detail === row3,
@@ -105170,6 +105244,7 @@ function DecisionLedgerPanel({
           spend: canSpend(detail, grants),
           blocked: busy || Boolean(error48),
           onReview: begin,
+          onFind: (id) => show("", id),
           onExport,
           onClose: close
         },
@@ -105219,16 +105294,23 @@ function DecisionLedgerPanel({
           },
           testId: "decision-ledger-search"
         },
-        chips: STATES.map((value) => ({
+        afterSearch: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+          SegmentedControl,
+          {
+            ariaLabel: "Decision view",
+            value: active ? "operative" : "",
+            options: [{ id: "operative", label: "Active" }, { id: "", label: "All & history" }],
+            onChange: (value) => show(value)
+          }
+        ),
+        chips: active ? void 0 : HISTORICAL_STATES.map((value) => ({
           key: value,
           label: humanizeEnum(value),
           tone: stateTone(value),
           pressed: state === value,
-          onToggle: (on) => {
-            close();
-            onFilter(draft.trim(), on ? value : "");
-          }
+          onToggle: (on) => show(on ? value : "")
         })),
+        modified: Boolean(draft || !active),
         onClear: clear
       }
     ) }),
@@ -105237,10 +105319,8 @@ function DecisionLedgerPanel({
       " Showing the last available results."
     ] }),
     lastCreated && !review ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(Notice, { flush: true, tone: "ok", role: "status", action: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { size: "sm", disabled: busy, onClick: () => {
-      close();
       setSuccess("");
-      setDraft(lastCreated.id);
-      onFilter(lastCreated.id, "");
+      show("", lastCreated.id);
     }, children: "Find decision" }), children: [
       "Created decision ",
       lastCreated.id,
@@ -119739,6 +119819,7 @@ var Sidebar = import_react148.default.memo(function Sidebar2({
     onSelect(agent);
   }, [onSelect]);
   const pendingRow = import_react148.default.useRef(null);
+  const focusedAgent = import_react148.default.useRef(null);
   const focusRow = import_react148.default.useCallback((index3) => {
     const list5 = listRef.current;
     const target2 = list5?.querySelector(
@@ -119748,10 +119829,28 @@ var Sidebar = import_react148.default.memo(function Sidebar2({
     return !!target2;
   }, [listRef]);
   import_react148.default.useLayoutEffect(() => {
-    if (pendingRow.current === null) return;
-    focusRow(pendingRow.current);
+    const list5 = listRef.current;
+    const focused = focusedAgent.current;
+    let pending = pendingRow.current;
     pendingRow.current = null;
-  }, [visibleRows, focusRow]);
+    if (focused?.element.isConnected) {
+      focused.index = Number(focused.element.closest("[data-roster-index]")?.dataset.rosterIndex);
+    } else if (focused) {
+      focusedAgent.current = null;
+      if (!pending && virtualRows[focused.index]?.key !== focused.key) {
+        pending = { key: focused.key, origin: focused.element };
+      }
+    }
+    if (!list5 || !pending || pendingOrderFocusRef.current) return;
+    const active = list5.ownerDocument.activeElement;
+    if (active !== pending.origin && active !== list5.ownerDocument.body) return;
+    const index3 = virtualRows.findIndex((row3) => row3.key === pending.key);
+    if (index3 < 0 || focusRow(index3)) return;
+    list5.scrollTop = virtualOffsets.offsets[index3] ?? 0;
+    if (list5.scrollTop === scrollTop) return;
+    pendingRow.current = pending;
+    setScrollTop(list5.scrollTop);
+  }, [visibleRows, focusRow, listRef, virtualRows, virtualOffsets, scrollTop, setScrollTop]);
   function handleRosterKeys(event) {
     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
     const fromSearch = event.target === searchRef.current;
@@ -119788,7 +119887,7 @@ var Sidebar = import_react148.default.memo(function Sidebar2({
     }
     event.preventDefault();
     if (focusRow(index3)) return;
-    pendingRow.current = index3;
+    pendingRow.current = { key: virtualRows[index3].key, origin: list5.ownerDocument.activeElement };
     list5.scrollTop = virtualOffsets.offsets[index3] ?? 0;
     setScrollTop(list5.scrollTop);
   }
@@ -120428,6 +120527,19 @@ var Sidebar = import_react148.default.memo(function Sidebar2({
       {
         className: "sidebar__virtual-list",
         ref: listRef,
+        onFocusCapture: (event) => {
+          const element2 = event.target;
+          const index3 = Number(element2.closest("[data-roster-index]")?.dataset.rosterIndex);
+          const row3 = virtualRows[index3];
+          focusedAgent.current = element2.matches(".agent") && row3?.kind === "agent" ? { key: row3.key, element: element2, index: index3 } : null;
+        },
+        onBlurCapture: (event) => {
+          const focused = focusedAgent.current;
+          if (!focused || focused.element !== event.target) return;
+          queueMicrotask(() => {
+            if (focusedAgent.current === focused) focusedAgent.current = null;
+          });
+        },
         onKeyDown: handleRosterKeys,
         onScroll: (event) => setScrollTop(event.currentTarget.scrollTop, true),
         "data-testid": "sidebar-agent-list",
@@ -127308,7 +127420,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "bb37c750a6f1".trim() : "";
+  const named = true ? "79a41898374f".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page3) {
@@ -130738,13 +130850,14 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
           return operation2(callerScope);
         });
       };
+      const scheduleReads = createScheduleReads(source);
       const scoped = {
         loadExperience: () => call(() => source.loadExperience()),
         loadModules: source.loadModules ? () => call(() => source.loadModules()) : void 0,
         capabilities: (mobId) => call(() => source.capabilities(mobId)),
         queryTimeline: (input) => call(() => source.queryTimeline(input)),
         send: (input) => change((expectedCallerScope) => source.send({ ...input, expectedCallerScope })),
-        executeCommand: source.executeCommand ? (input) => change((expectedCallerScope) => source.executeCommand({ ...input, expectedCallerScope })) : void 0,
+        executeCommand: source.executeCommand ? (input) => change((expectedCallerScope) => scheduleReads.execute({ ...input, expectedCallerScope }, lifetimeRef.current.generation)) : void 0,
         upload: source.upload ? (input) => change((expectedCallerScope) => source.upload({ ...input, expectedCallerScope })) : void 0,
         openMob: source.openMob ? (mobId) => call(() => source.openMob(mobId)) : void 0,
         readMobStanding: source.readMobStanding ? (mobId) => call(() => source.readMobStanding(mobId)) : void 0,
@@ -130783,7 +130896,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
           );
         }
       };
-      return { transport: scoped, caller: caller2 };
+      return { transport: scoped, caller: caller2, scheduleReads };
     },
     [baseUrl, transport, reportCallerFailure, listedGateway]
   );
@@ -131250,14 +131363,19 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       return updated;
     });
   }
-  async function runScheduleCommand(identity2, command, params, by) {
+  const scheduleWrites = import_react164.default.useMemo(() => /* @__PURE__ */ new Map(), [consoleConnection, teamVisit]);
+  async function runScheduleCommand(identity2, command, params, by, shareList = false) {
     try {
-      return await executeHeadlessCommand(
+      const target2 = identityWorkbenchTarget(identity2, "inspect");
+      if (shareList) consoleConnection.scheduleReads.allow(target2, teamVisit);
+      const result = await executeHeadlessCommand(
         CONSOLE_COMMAND_NAMES2[command],
-        identityWorkbenchTarget(identity2, "inspect"),
+        target2,
         { ...params, identity: identity2 },
         by
       );
+      if (command !== CONSOLE_SCHEDULE_COMMANDS.list) scheduleWrites.set(identity2, Symbol());
+      return result;
     } catch (error49) {
       if (!memberDoorForRequest(identity2).mobId) throw error49;
       const doorMob = memberDoorForRequest(identity2).mobId;
@@ -136512,17 +136630,23 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       );
     }
     if (target2.kind === "schedules")
-      return /* @__PURE__ */ (0, import_jsx_runtime182.jsx)(
-        SchedulesPanel,
-        {
-          agents,
-          offer: scheduleOffer,
-          readOnly: consoleReadOnly,
-          accessEnforcing,
-          run: runScheduleCommand,
-          directoryFor: (identity2) => agentDirectoryOfDoor(memberDoorForRequest(identity2).mobId),
-          refreshToken: Math.floor(Date.now() / 6e4)
-        }
+      return (
+        // A change of caller or access must discard old rows and pending reads.
+        // The Memory and WorkGraph runtime selector does not scope schedules.
+        /* @__PURE__ */ (0, import_jsx_runtime182.jsx)(
+          SchedulesPanel,
+          {
+            agents,
+            offer: scheduleOffer,
+            readOnly: consoleReadOnly,
+            accessEnforcing,
+            run: runScheduleCommand,
+            writes: scheduleWrites,
+            directoryFor: (identity2) => agentDirectoryOfDoor(memberDoorForRequest(identity2).mobId),
+            refreshToken: Math.floor(Date.now() / 6e4)
+          },
+          accessScope
+        )
       );
     return /* @__PURE__ */ (0, import_jsx_runtime182.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime182.jsx)(EmptyState, { kind: "unavailable", title: "This panel isn't available in this console" }) });
   }

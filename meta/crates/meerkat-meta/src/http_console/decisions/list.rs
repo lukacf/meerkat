@@ -251,18 +251,23 @@ impl Ledger {
         // A page may end within a responsibility. Re-read that one through
         // the same authorization path, even when the cursor was forged.
         let mut resume = after.clone();
+        const PAGE_SIZE: usize = 64;
+        let realm = self.graph.default_realm_id();
+        let namespace = self.graph.default_namespace();
         let more = 'scan: loop {
-            let mut ids = self
-                .store
-                .responsibility_page(
-                    self.graph.default_realm_id(),
-                    self.graph.default_namespace(),
-                    after.as_ref(),
-                    64,
-                )
-                .await
-                .map_err(|_| internal())?;
-            let end = ids.len() < 64;
+            // Discovery can discard history-only owners. The register
+            // still checks visibility and expiry for every candidate.
+            let mut ids = if search.state.as_deref() == Some("operative") {
+                self.store
+                    .operative_candidate_page(realm, namespace, after.as_ref(), PAGE_SIZE)
+                    .await
+            } else {
+                self.store
+                    .responsibility_page(realm, namespace, after.as_ref(), PAGE_SIZE)
+                    .await
+            }
+            .map_err(|_| internal())?;
+            let end = ids.len() < PAGE_SIZE;
             after = ids.last().cloned();
             if let Some(first) = resume.take() {
                 ids.insert(0, first);

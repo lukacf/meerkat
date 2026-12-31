@@ -5476,7 +5476,9 @@ jobs:
         # The execution path of a lane is its own run time plus the change
         # classification's (every lane but the root jobs, ROOT_JOB_NAMES below,
         # waits for the plan) and, for a lane that waits for the
-        # stagger job, the stagger job's. The budgets:
+        # stagger job, the stagger job's. On pushes and dispatches each
+        # archive partition instead waits for the whole build matrix.
+        # The budgets:
         #   - execution path <= CI_MAX_EXEC_SECONDS: fails (exec_over_budget)
         #   - terminal minus path queue <= CI_MAX_TERMINAL_SECONDS: fails
         #     (runaway); runner queue never counts toward a failure, and
@@ -5521,6 +5523,10 @@ jobs:
           # The jobs that wait for no plan, by exact name.
           ROOT_JOB_NAMES: Change classification,Format + governance,CI lane classifier selftest,Path classifier selftest,TLC lane selftest
           STAGGER_JOB_NAME: Stagger the short rows
+          # Only these planned partitions wait for the archive builds.
+          # The ordinary unit waves have the same job name template.
+          MAIN_ARCHIVE_BUILD_MATRIX: ${{ needs.changes.outputs.main_archive_build_matrix }}
+          MAIN_ARCHIVE_RUN_MATRIX: ${{ needs.changes.outputs.main_archive_run_matrix }}
           # Why the plan ran each exact-profile lane, and those lanes' job
           # names (exact matches).
           GUARD_LANE_REASONS: ${{ needs.changes.outputs.guard_lane_reasons }}
@@ -5732,12 +5738,27 @@ jobs:
               return lanes
 
 
+          def archive_names(matrix, label):
+              # Core alone supplies these matrices, and archives run only
+              # on pushes and dispatches. Match complete planned row names.
+              raw = os.environ.get(matrix)
+              if enforce or not raw:
+                  return set()
+              return {label + " (" + row["name"] + ")" for row in json.loads(raw)["include"]}
+
+
           # Measurement needs the Actions API. A failure to measure fails a
           # pull request, whose budget is enforced, but only warns on a push
           # or a dispatch, where the budget is a report: a transient API error
           # must not turn main's CI gate red and block release readiness.
           try:
               lanes = collect_lanes()
+              build_names = archive_names("MAIN_ARCHIVE_BUILD_MATRIX", "Main unit build")
+              run_names = archive_names("MAIN_ARCHIVE_RUN_MATRIX", "Main unit tests")
+              builds = [lane for lane in lanes if lane["name"] in build_names]
+              if any(lane["name"] in run_names for lane in lanes):
+                  if not builds or {job["name"] for job in builds} != build_names:
+                      raise ValueError("missing completed main unit archive build")
           except (subprocess.CalledProcessError, KeyError, IndexError, TypeError, ValueError) as error:
               detail = (getattr(error, "stderr", None) or str(error)).strip()
               if enforce:
@@ -5755,10 +5776,10 @@ jobs:
           # and its queue includes the classification's queue. The rest wave
           # of a two-wave lane and the short lanes also wait for the stagger
           # job. The jobs API does not list a job's needs, but it creates a
-          # job when they complete: a lane created no earlier than the
-          # stagger job completed, in the same attempt, waited for it (the
-          # other lanes are created with the stagger job itself, when the
-          # classification completes).
+          # job when they complete. Except for the archive jobs, a lane
+          # created when or after the stagger job completed in the same
+          # attempt waited for it. Other lanes are created with the stagger
+          # job itself when the classification completes.
           classification = next((lane for lane in lanes if lane["name"] == classification_name), None)
           stagger = next((lane for lane in lanes if lane["name"] == stagger_name), None)
           if classification is None and enforce:
@@ -5769,6 +5790,8 @@ jobs:
               if (
                   stagger is not None
                   and lane is not stagger
+                  and lane["name"] not in build_names
+                  and lane["name"] not in run_names
                   and lane["attempt"] == stagger["attempt"]
                   and lane["created"] >= stagger["completed"]
               ):
@@ -5779,17 +5802,25 @@ jobs:
               lane["path_queued"] = lane["queued"] + sum(
                   job["queued"] for job in upstream if job["attempt"] == lane["attempt"]
               )
+              if lane["name"] in run_names:
+                  # Each partition needs every build. The longest compile
+                  # sets the execution path. The last build to finish freed
+                  # the partition to run, so only its queue lies on the
+                  # observed terminal path. Classification is already counted.
+                  lane["exec_path"] += max(job["duration"] for job in builds)
+                  last = max(builds, key=lambda job: (job["completed"], job["duration"]))
+                  if last["attempt"] == lane["attempt"]:
+                      lane["path_queued"] += last["queued"]
               # The runaway ceiling is measured without runner queue: the
               # 40-job account cap is shared, so queue is reported, never
               # budgeted. Neither is the attempt's held time, before its first
               # job existed.
               lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"] - lane["held"])
 
-          # Lanes that also wait for other lanes (LANE_UPSTREAMS; this
-          # workflow's lanes wait for none and leave it unset; Meta CI, which
-          # runs this same step, sets it): "lane=upstream|upstream;..." by job
-          # name, where a name ending in "*" also matches a matrix job's legs
-          # ("name (...)"). Such a lane's execution path is its own run time
+          # Meta CI supplies other dependencies as LANE_UPSTREAMS.
+          # Entries are by job name ("lane=upstream|upstream;...") where a
+          # name ending in "*" also matches a matrix job's legs ("name (...)").
+          # Such a lane's execution path is its own run time
           # plus the longest path among the lanes it waits for, whose own
           # paths hold the classification's, and its path queue is that
           # path's queue in the lane's attempt.

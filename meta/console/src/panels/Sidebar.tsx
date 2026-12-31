@@ -3221,7 +3221,10 @@ export const Sidebar = React.memo(function Sidebar({
 
   // Arrow through the displayed roster in its actual order, including group
   // toggles. Home/End and a search can jump beyond the mounted window.
-  const pendingRow = React.useRef<number | null>(null);
+  // Keep the target's identity across a live sort, even if the window
+  // unmounts it. A scroll alone must never pull the user back to a row.
+  const pendingRow = React.useRef<{ key: string; origin: Element | null } | null>(null);
+  const focusedAgent = React.useRef<{ key: string; element: HTMLElement; index: number } | null>(null);
   const focusRow = React.useCallback((index: number) => {
     const list = listRef.current;
     const target = list?.querySelector<HTMLElement>(
@@ -3231,10 +3234,28 @@ export const Sidebar = React.memo(function Sidebar({
     return !!target;
   }, [listRef]);
   React.useLayoutEffect(() => {
-    if (pendingRow.current === null) return;
-    focusRow(pendingRow.current);
+    const list = listRef.current;
+    const focused = focusedAgent.current;
+    let pending = pendingRow.current;
     pendingRow.current = null;
-  }, [visibleRows, focusRow]);
+    if (focused?.element.isConnected) {
+      focused.index = Number(focused.element.closest<HTMLElement>("[data-roster-index]")?.dataset.rosterIndex);
+    } else if (focused) {
+      focusedAgent.current = null;
+      if (!pending && virtualRows[focused.index]?.key !== focused.key) {
+        pending = { key: focused.key, origin: focused.element };
+      }
+    }
+    if (!list || !pending || pendingOrderFocusRef.current) return;
+    const active = list.ownerDocument.activeElement;
+    if (active !== pending.origin && active !== list.ownerDocument.body) return;
+    const index = virtualRows.findIndex(row => row.key === pending.key);
+    if (index < 0 || focusRow(index)) return;
+    list.scrollTop = virtualOffsets.offsets[index] ?? 0;
+    if (list.scrollTop === scrollTop) return;
+    pendingRow.current = pending;
+    setScrollTop(list.scrollTop);
+  }, [visibleRows, focusRow, listRef, virtualRows, virtualOffsets, scrollTop, setScrollTop]);
 
   function handleRosterKeys(event: React.KeyboardEvent<HTMLElement>) {
     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
@@ -3275,7 +3296,7 @@ export const Sidebar = React.memo(function Sidebar({
     }
     event.preventDefault();
     if (focusRow(index)) return;
-    pendingRow.current = index;
+    pendingRow.current = { key: virtualRows[index]!.key, origin: list.ownerDocument.activeElement };
     list.scrollTop = virtualOffsets.offsets[index] ?? 0;
     setScrollTop(list.scrollTop);
   }
@@ -3933,6 +3954,21 @@ export const Sidebar = React.memo(function Sidebar({
       <div
         className="sidebar__virtual-list"
         ref={listRef}
+        onFocusCapture={event => {
+          const element = event.target;
+          const index = Number(element.closest<HTMLElement>("[data-roster-index]")?.dataset.rosterIndex);
+          const row = virtualRows[index];
+          focusedAgent.current = element.matches(".agent") && row?.kind === "agent"
+            ? { key: row.key, element, index } : null;
+        }}
+        onBlurCapture={event => {
+          const focused = focusedAgent.current;
+          if (!focused || focused.element !== event.target) return;
+          // A removal may fire blur before the layout effect can recover focus.
+          queueMicrotask(() => {
+            if (focusedAgent.current === focused) focusedAgent.current = null;
+          });
+        }}
         onKeyDown={handleRosterKeys}
         onScroll={(event) => setScrollTop(event.currentTarget.scrollTop, true)}
         data-testid="sidebar-agent-list"

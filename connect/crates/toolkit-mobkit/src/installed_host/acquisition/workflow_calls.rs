@@ -8,9 +8,12 @@ use meerkat_core::{
 };
 
 // A view of the existing host owner, not a new source or grant registry.
-struct WorkflowCalls {
+// Keep the concrete source at construction. The dispatcher can then use
+// its Send + Sync bounds for every forwarded future without walking the
+// host runtime behind InstalledServiceTaskSource for each method.
+struct WorkflowCalls<S> {
     inner: Arc<dyn AgentToolDispatcher>,
-    source: InstalledServiceTaskSource,
+    source: S,
 }
 
 /// A source owner's refusal at the workflow call gate: its own refusal
@@ -112,7 +115,7 @@ fn known_refusal(error: &ToolError) -> bool {
     )
 }
 
-impl WorkflowCalls {
+impl<S: std::borrow::Borrow<InstalledServiceTaskSource>> WorkflowCalls<S> {
     fn stage(
         &self,
         call: ToolCallView<'_>,
@@ -138,7 +141,10 @@ impl WorkflowCalls {
                 })
             };
         }
-        let staged = self.source.stage_workflow_call(call, context, plan);
+        let staged = self
+            .source
+            .borrow()
+            .stage_workflow_call(call, context, plan);
         staged.map_err(|error| stage_refusal(call.name, error))
     }
 }
@@ -161,7 +167,10 @@ fn stage_refusal(name: &str, error: PrivateOriginalError) -> ToolExecutionResolu
 }
 
 #[async_trait]
-impl AgentToolDispatcher for WorkflowCalls {
+impl<S> AgentToolDispatcher for WorkflowCalls<S>
+where
+    S: std::borrow::Borrow<InstalledServiceTaskSource> + Send + Sync + 'static,
+{
     fn tools(&self) -> Arc<[Arc<ToolDef>]> {
         self.inner.tools()
     }
@@ -251,6 +260,7 @@ impl AgentToolDispatcher for WorkflowCalls {
         // waiter gate across the actual request/review and synchronous result.
         let entry = self
             .source
+            .borrow()
             .workflow_entry(call, context, plan)
             .await
             .map_err(|refusal| match refusal {
@@ -297,6 +307,7 @@ impl AgentToolDispatcher for WorkflowCalls {
         }
         result.map_err(|error| {
             self.source
+                .borrow()
                 .settle_workflow_dispatch_refusal(call, context, Some(plan), error)
         })
     }

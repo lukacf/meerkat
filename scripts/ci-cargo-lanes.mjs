@@ -471,7 +471,7 @@ export const UNIT_ROWS_APART = [{ keep: "meerkat-core", builds: "meerkat-runtime
 // its features, or is requested by a workspace dependency, and the lanes
 // self-test fails when a release workflow names one.
 export const UNIT_SPLIT_PACKAGES = [
-  { package: "meerkat-meta", parts: 3, split: "unit-split", part: "unit-part-", subsets: ["unit-voice"], list: "ci/meerkat-meta-unit-parts.json" },
+  { package: "meerkat-meta", parts: 3, split: "unit-split", part: "unit-part-", subsets: ["unit-voice", "unit-extension"], list: "ci/meerkat-meta-unit-parts.json" },
 ];
 const HEAVY_ANCHOR = "meerkat-mob";
 

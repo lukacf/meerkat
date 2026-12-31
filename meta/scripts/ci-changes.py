@@ -170,9 +170,19 @@ AREAS = (
     ("installer/tests/test_gateway_shutdown_horizon.py", EVERY_LANE),
 )
 
+# Root inputs consumed by the unit partitions and their feature inventories.
+# A version-stamp PR can change these without changing any file under meta/.
+MONOREPO_UNIT_LANES = {
+    "scripts/unit-test-parts.py": frozenset({"rust", "voice", "extension_state"}),
+    "ci/meerkat-meta-unit-parts.json": frozenset({"rust", "voice", "extension_state"}),
+    "scripts/unit-voice-tests.json": frozenset({"voice"}),
+    "scripts/unit-extension-tests.json": frozenset({"extension_state"}),
+}
+
 # Single files -> the lanes a change to them can reach. They take precedence
 # over the rules for their directory.
 AREA_FILES = {
+    **MONOREPO_UNIT_LANES,
     # The Console contract test and the Python SDK's real-gateway test
     # both compare MCP tools and permissions with the guide's inventory.
     "docs/guides/console-mcp.mdx": frozenset({"console", "python"}),
@@ -354,7 +364,7 @@ MONOREPO_MARK = "//"
 # --bin list and the root MODULE.bazel's libsqlite3-sys flags. meta-release.yml
 # keeps its own name: Meta's previous release workflow still sits in
 # meta/.github/workflows/release.yml, which Meta's release contract tests read.
-MONOREPO_READ_FILES = frozenset({".github/workflows/meta-release.yml", "MODULE.bazel"})
+MONOREPO_READ_FILES = frozenset({".github/workflows/meta-release.yml", "MODULE.bazel", *MONOREPO_UNIT_LANES})
 # The root file a change edits only to declare its head a release candidate
 # (one of the two paths in meta-ci.yml's and ci.yml's trigger filters). A
 # Meta release requires a green Meta CI run with meta-checks at its commit,

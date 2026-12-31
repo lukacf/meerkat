@@ -185,9 +185,11 @@ export interface SchedulesPanelProps {
    * error. `by` is passed for the panel's own reads of each agent's list:
    * the console does not make those for an agent whose mob is not loaded.
    */
-  run: (identity: string, command: ConsoleScheduleCommand, params: Record<string, unknown>, by?: ConsoleRequestBy) => Promise<unknown>;
+  run: (identity: string, command: ConsoleScheduleCommand, params: Record<string, unknown>, by?: ConsoleRequestBy, shareList?: boolean) => Promise<unknown>;
   /** Changes when the pane refreshes: stale lists are read again. */
   refreshToken?: unknown;
+  /** Last acknowledged write per agent in this team visit. */
+  writes?: ReadonlyMap<string, symbol>;
   now?: () => Date;
   timezone?: string;
   formatTime?: (iso: string) => string;
@@ -291,6 +293,7 @@ export function SchedulesPanel({
   accessEnforcing,
   run,
   refreshToken,
+  writes,
   now,
   timezone,
   formatTime = formatScheduleTime,
@@ -347,6 +350,7 @@ export function SchedulesPanel({
   const enqueue = React.useMemo(scheduleReadPool, []);
   const latest = React.useRef(new Map<string, AgentSchedules>());
   const loading = React.useRef(new Map<string, Promise<void>>());
+  const postWrite = React.useRef(new Set<string>());
   const publishTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const alive = React.useRef(true);
   React.useEffect(() => {
@@ -398,7 +402,9 @@ export function SchedulesPanel({
       const pending = loading.current.get(identity);
       if (pending) {
         if (!afterWrite) continue;
+        postWrite.current.add(identity);
         await pending;
+        postWrite.current.delete(identity);
         if (!alive.current || !enabled.current || !scope.current.has(identity)) continue;
       }
       const previous = latest.current.get(identity);
@@ -409,7 +415,15 @@ export function SchedulesPanel({
         if (!inScope()) return;
         let entry: AgentSchedules;
         try {
-          const result = await runRef.current(identity, CONSOLE_SCHEDULE_COMMANDS.list, {}, AUTOMATIC);
+          let result: unknown;
+          for (;;) {
+            const revision = writes?.get(identity);
+            result = await runRef.current(identity, CONSOLE_SCHEDULE_COMMANDS.list, {}, AUTOMATIC, !force);
+            if (revision === writes?.get(identity)) break;
+            // The writing pane already owes a forced read. Surviving
+            // peers retry in their own slot through the full command path.
+            if (!inScope() || postWrite.current.has(identity)) return;
+          }
           const at = clock();
           entry = { status: "ready", schedules: parseConsoleScheduleList(result), error: null, at, okAt: at };
         } catch (error) {
@@ -443,7 +457,7 @@ export function SchedulesPanel({
     await Promise.all(reads);
     // clock reads a ref.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enqueue, publish]);
+  }, [enqueue, publish, writes]);
 
   React.useEffect(() => {
     const previousSize = latest.current.size;

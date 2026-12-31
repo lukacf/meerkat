@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { Profiler } from "react";
+import { Profiler, useState } from "react";
 import { Sidebar } from "./Sidebar";
 import type { ConsoleAgent } from "../types";
 
@@ -230,6 +230,43 @@ describe("Roster manual order", () => {
     expect(document.activeElement).toBe(view.getByTestId("sidebar-agent:w499"));
     fireEvent.keyDown(document.activeElement!, { key: "Home" });
     expect(document.activeElement).toBe(view.getByTestId("sidebar-section-toggle:Team"));
+  });
+
+  it.each(["during", "after"])("keeps focus on the same agent when a rename reorders the roster %s End", (timing) => {
+    localStorage.setItem(VIEW_KEY, JSON.stringify({ v: 1, group_by: "none", sort_by: "name" }));
+    const others = Array.from({ length: 120 }, (_, i) => agent(`w${i}`, `Coral Member ${i}`));
+    const excluded = agent("excluded", "Zinc");
+    const onSelect = vi.fn();
+    function Roster({ renamed = false }) {
+      const [renameOnEnd, setRenameOnEnd] = useState(false);
+      const target = agent("target", renamed || renameOnEnd ? "Coral Alpha" : "Coral Zulu");
+      // A bubbling handler batches the rename with the pending jump to an unmounted row.
+      return (
+        <div onKeyDown={event => {
+          if (event.key === "End" && timing === "during") setRenameOnEnd(true);
+        }}>
+          <Sidebar {...props} agents={[...others, target, excluded]} onSelect={onSelect} />
+        </div>
+      );
+    }
+
+    const view = render(<Roster />);
+    const search = view.getByTestId("sidebar-search");
+    search.focus();
+    fireEvent.change(search, { target: { value: "Coral" } });
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(document.activeElement?.getAttribute("data-testid")).toBe("sidebar-agent:w0");
+    expect(view.queryByTestId("sidebar-agent:target")).toBeNull();
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    if (timing === "after") {
+      expect(document.activeElement?.getAttribute("data-testid")).toBe("sidebar-agent:target");
+      view.rerender(<Roster renamed />);
+    }
+
+    expect(document.activeElement?.getAttribute("data-testid")).toBe("sidebar-agent:target");
+    expect(rows(view.container)[0]).toBe("target");
+    fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+    expect(onSelect.mock.calls.map(([item]) => item.member_id)).toEqual(["target"]);
   });
 
   it("collects a nested family's pin ids only when pinning, even beyond the virtual window", () => {

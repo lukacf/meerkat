@@ -782,6 +782,36 @@ impl SqliteWorkGraphStore {
         })
     }
 
+    async fn read_responsibility_ids(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        after: Option<&WorkResponsibilityId>,
+        limit: usize,
+        sql: &'static str,
+    ) -> Result<Vec<WorkResponsibilityId>, WorkGraphError> {
+        validate_page_limit(limit)?;
+        self.read_register(
+            realm_id,
+            namespace,
+            after.cloned(),
+            move |conn, realm, ns, after| {
+                let mut stmt = conn.prepare(sql).map_err(store_error)?;
+                let cursor = after.as_ref().map_or("", WorkResponsibilityId::as_str);
+                let ids = stmt
+                    .query_map(params![realm, ns.as_str(), cursor, limit], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .map_err(store_error)?;
+                ids.map(|id| {
+                    WorkResponsibilityId::new(id.map_err(store_error)?).map_err(store_error)
+                })
+                .collect()
+            },
+        )
+        .await
+    }
+
     async fn read_register_events(
         &self,
         realm_id: &str,
@@ -870,30 +900,44 @@ impl WorkRegisterStore for SqliteWorkGraphStore {
         after: Option<&WorkResponsibilityId>,
         limit: usize,
     ) -> Result<Vec<WorkResponsibilityId>, WorkGraphError> {
-        validate_page_limit(limit)?;
-        self.read_register(
+        self.read_responsibility_ids(
             realm_id,
             namespace,
-            after.cloned(),
-            move |conn, realm, ns, after| {
-                let mut stmt = conn
-                    .prepare(
-                        "SELECT responsibility_id FROM workgraph_register_responsibilities
-                         WHERE realm_id = ?1 AND namespace = ?2 AND responsibility_id > ?3
-                         ORDER BY responsibility_id ASC LIMIT ?4",
-                    )
-                    .map_err(store_error)?;
-                let cursor = after.as_ref().map_or("", WorkResponsibilityId::as_str);
-                let ids = stmt
-                    .query_map(params![realm, ns.as_str(), cursor, limit], |row| {
-                        row.get::<_, String>(0)
-                    })
-                    .map_err(store_error)?;
-                ids.map(|id| {
-                    WorkResponsibilityId::new(id.map_err(store_error)?).map_err(store_error)
-                })
-                .collect()
-            },
+            after,
+            limit,
+            "SELECT responsibility_id FROM workgraph_register_responsibilities
+             WHERE realm_id = ?1 AND namespace = ?2 AND responsibility_id > ?3
+             ORDER BY responsibility_id ASC LIMIT ?4",
+        )
+        .await
+    }
+
+    async fn operative_candidate_page(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        after: Option<&WorkResponsibilityId>,
+        limit: usize,
+    ) -> Result<Vec<WorkResponsibilityId>, WorkGraphError> {
+        // The index groups local rulings by scope and responsibility.
+        // Skip only known historical states where the column agrees with
+        // the JSON read by rulings_of. A stale column, unreadable JSON or
+        // unknown state must reach the normal authorized readback.
+        // Compare whole keys, since json_extract can treat an escaped
+        // NUL in a future field name as the end of the key.
+        self.read_responsibility_ids(
+            realm_id,
+            namespace,
+            after,
+            limit,
+            "SELECT DISTINCT responsibility_id FROM workgraph_register_rulings
+             WHERE realm_id = ?1 AND namespace = ?2 AND responsibility_id > ?3
+               AND CASE WHEN state IN ('superseded', 'revoked', 'spent', 'deleted')
+                             AND json_valid(ruling_json)
+                        THEN (SELECT count(*) != 1 OR min(value) IS NOT state
+                              FROM json_each(ruling_json) WHERE key = 'state')
+                        ELSE 1 END
+             ORDER BY responsibility_id ASC LIMIT ?4",
         )
         .await
     }

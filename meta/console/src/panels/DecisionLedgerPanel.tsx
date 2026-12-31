@@ -3,7 +3,7 @@ import { CopyButton } from "../../../packages/console-components/src/copy-button
 import {
   Button, DetailDrawer, DrawerLayout, DrawerSection, EmptyState, FilterBar, IconButton,
   KeyValueList, KitGlyph, ListRow, LoadingState, Notice, PanelBody, PanelHeader, PanelShell,
-  RelativeTime, RowList, StatusMark, StatusPill, TechnicalId, formatAbsoluteTime,
+  RelativeTime, RowList, SegmentedControl, StatusMark, StatusPill, TechnicalId, formatAbsoluteTime,
   humanizeEnum, joinMeta, plural, type Tone,
 } from "../../../packages/console-components/src/panel-kit";
 import { useModalDialog } from "../../../packages/console-components/src/panel-kit/use-modal-dialog";
@@ -14,7 +14,7 @@ import { durationLabel, GrantTerms } from "./DecisionLedgerTerms";
 import { DecisionLedgerForm } from "./DecisionLedgerForm";
 import "./DecisionLedgerPanel.css";
 
-const STATES = ["operative", "superseded", "revoked", "spent", "expired", "deleted"];
+const HISTORICAL_STATES = ["superseded", "revoked", "spent", "expired", "deleted"];
 
 function stateTone(state: string): Tone {
   if (state === "operative") return "ok";
@@ -275,17 +275,23 @@ function ExportDecision({ row, blocked, onExport }: {
   );
 }
 
-function DecisionDetails({ row, canManage, canCreate, spend, blocked, onReview, onExport, onClose }: {
+function DecisionDetails({ row, canManage, canCreate, spend, blocked, onReview, onFind, onExport, onClose }: {
   row: DecisionLedgerRow;
   canManage: boolean;
   canCreate: boolean;
   spend: boolean;
   blocked: boolean;
   onReview: (review: Review) => void;
+  onFind: (id: string) => void;
   onExport: DecisionLedgerPanelProps["onExport"];
   onClose: () => void;
 }) {
   const copy = canCreate && canCopy(row);
+  const related = (id?: string) => id && (
+    <Button size="sm" className="decision-ledger__related" disabled={blocked} onClick={() => onFind(id)} aria-label={`Search for decision ${id}`}>
+      {id}
+    </Button>
+  );
   return (
     <DetailDrawer title={humanizeEnum(row.verdict)} status={statePill(row.state)}
       subtitle={actorLabel(row.decider)} ariaLabel="Decision details" onClose={onClose} testId="decision-ledger-details">
@@ -315,8 +321,8 @@ function DecisionDetails({ row, canManage, canCreate, spend, blocked, onReview, 
           { label: "Duration", value: durationLabel(row.duration) },
           { label: "Review date", value: formatAbsoluteTime(row.review_at) },
           { label: row.state === "expired" ? "Expired" : "Expires", value: formatAbsoluteTime(row.expires_at) },
-          { label: "Replaces", value: row.supersedes },
-          { label: "Replaced by", value: row.superseded_by },
+          { label: "Replaces", value: related(row.supersedes) },
+          { label: "Replaced by", value: related(row.superseded_by) },
           { label: "Spent", value: formatAbsoluteTime(row.spent_at) },
           { label: "Spent by", value: actorDetails(row.spent_by) },
           { label: "Action ID", value: row.spent_action_id },
@@ -374,7 +380,7 @@ export function DecisionLedgerPanel({
     return ok;
   };
   const searching = draft.trim() !== query;
-  const filtered = Boolean(query || state);
+  const active = state === "operative";
   const busy = loading || Boolean(saving) || searching;
   const detail = selected && rows.find(row => citation(row) === selected);
   function staleReview(action: Review | null): boolean {
@@ -410,11 +416,16 @@ export function DecisionLedgerPanel({
   // without postponing the search every time another event arrives.
   const filter = React.useRef(onFilter);
   React.useLayoutEffect(() => { filter.current = onFilter; }, [onFilter]);
-  const clear = () => {
+  function show(nextState: string, text = draft.trim()) {
+    if (nextState === state && text === query) {
+      setDraft(text);
+      return;
+    }
     close();
-    setDraft("");
-    onFilter("", "");
-  };
+    setDraft(text);
+    onFilter(text, nextState);
+  }
+  const clear = () => show("operative", "");
   React.useEffect(() => {
     if (!searching || saving) return;
     const timer = window.setTimeout(() => filter.current(draft.trim(), state), 250);
@@ -439,14 +450,20 @@ export function DecisionLedgerPanel({
 
   const retry = <Button size="sm" disabled={busy} onClick={onRefresh}>Try again</Button>;
   const resultCount = hasMore ? `${plural(rows.length, "decision")} loaded`
-    : filtered ? plural(rows.length, "match", "matches") : plural(rows.length, "decision");
+    : query ? plural(rows.length, "match", "matches")
+    : active ? plural(rows.length, "active decision") : plural(rows.length, "decision");
   const body = searching || (loading && !rows.length) ? (
     <LoadingState label="Loading decisions" />
   ) : error && !rows.length ? (
     <EmptyState role="alert" kind="error" illustration="error" title="Couldn’t load decisions"
       body={error} action={retry} />
   ) : !rows.length && !hasMore ? (
-    filtered ? (
+    active ? (
+      <EmptyState kind="filtered" illustration="search" role="status"
+        title={query ? "No active decisions match" : "No active decisions"}
+        body={query ? "Check earlier decisions with the same search." : "You can still check previous decisions for this team."}
+        action={<Button onClick={() => show("")}>{query ? "Search all states" : "View all decisions"}</Button>} />
+    ) : query || state ? (
       <EmptyState kind="filtered" illustration="search" role="status" title="No matching decisions"
         body="Try a different name, scope or work ID." action={<Button onClick={clear}>Clear filters</Button>} />
     ) : (
@@ -461,8 +478,14 @@ export function DecisionLedgerPanel({
           <RowList className="decision-ledger__list">
             {rows.map(row => (
               <ListRow key={citation(row)} title={row.statement}
-                subtitle={joinMeta(humanizeEnum(row.verdict), actorLabel(row.decider), row.scope.join(", "))}
-                meta={<>{statePill(row.state)}<RelativeTime value={row.ruled_at} /></>}
+                subtitle={joinMeta(row.scope.join(", "), actorLabel(row.decider))}
+                meta={<>
+                  <span className="decision-ledger__outcome">
+                    <strong data-verdict={row.verdict}>{humanizeEnum(row.verdict)}</strong>
+                    {(!active || row.state !== "operative") && statePill(row.state)}
+                  </span>
+                  <RelativeTime value={row.ruled_at} />
+                </>}
                 selected={detail === row} ariaExpanded={detail === row}
                 testId={`decision-ledger-row:${row.id}`} onActivate={() => setSelected(citation(row))} />
             ))}
@@ -476,7 +499,8 @@ export function DecisionLedgerPanel({
       )}
       drawer={detail && (
         <DecisionDetails key={citation(detail)} row={detail} canManage={canManage} canCreate={canCreate}
-          spend={canSpend(detail, grants)} blocked={busy || Boolean(error)} onReview={begin} onExport={onExport} onClose={close} />
+          spend={canSpend(detail, grants)} blocked={busy || Boolean(error)} onReview={begin}
+          onFind={id => show("", id)} onExport={onExport} onClose={close} />
       )}
     />
   );
@@ -503,11 +527,15 @@ export function DecisionLedgerPanel({
             label: "Search decisions", placeholder: "Words, scope, name or ID", value: draft,
             onChange: value => { close(); setDraft(value); }, testId: "decision-ledger-search",
           }}
-          chips={STATES.map(value => ({
+          afterSearch={<SegmentedControl ariaLabel="Decision view"
+            value={active ? "operative" : ""}
+            options={[{ id: "operative", label: "Active" }, { id: "", label: "All & history" }]}
+            onChange={value => show(value)} />}
+          chips={active ? undefined : HISTORICAL_STATES.map(value => ({
             key: value, label: humanizeEnum(value), tone: stateTone(value), pressed: state === value,
-            onToggle: on => { close(); onFilter(draft.trim(), on ? value : ""); },
+            onToggle: on => show(on ? value : ""),
           }))}
-          onClear={clear}
+          modified={Boolean(draft || !active)} onClear={clear}
         />
       </fieldset>
       {error && !review && rows.length > 0 && (
@@ -516,10 +544,8 @@ export function DecisionLedgerPanel({
       {lastCreated && !review ? (
         <Notice flush tone="ok" role="status" action={(
           <Button size="sm" disabled={busy} onClick={() => {
-            close();
             setSuccess("");
-            setDraft(lastCreated.id);
-            onFilter(lastCreated.id, "");
+            show("", lastCreated.id);
           }}>Find decision</Button>
         )}>
           Created decision {lastCreated.id} at responsibility revision {lastCreated.version}.

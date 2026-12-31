@@ -1915,7 +1915,11 @@ impl ToolCallerResolver for NativeCallerResolver {
 }
 
 #[cfg(test)]
-#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[cfg(any(
+    not(feature = "unit-split"),
+    feature = "unit-part-1",
+    feature = "unit-extension"
+))]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;

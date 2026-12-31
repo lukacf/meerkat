@@ -1,0 +1,41 @@
+name: Forge Windows imports
+
+# Build from this checkout. No release downloads, credentials or desktop session.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/forge-windows-imports.yml'
+      - 'Cargo.toml'
+      - 'meta/scripts/forge-windows-imports.py'
+      - 'meta/scripts/check-windows-worker-imports.py'
+      - 'meta/scripts/colony_windows_dependencies.py'
+      - 'meta/scripts/connect-forge-downloads.py'
+      - 'meta/sdk/python/pyproject.toml'
+      - 'meta/sdk/python/meerkat_meta/**'
+      - 'meta/installer/launchkit/**'
+      - 'meta/installer/pyproject.toml'
+      - 'meta/installer/requirements-standalone.txt'
+      - 'meta/installer/release/colony/launch.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forge-windows-imports-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  imports:
+    name: Import the staged Forge libraries in a Windows worker
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build the local SDK, stage Windows libraries and check the worker
+        run: python -I -B -S meta/scripts/forge-windows-imports.py

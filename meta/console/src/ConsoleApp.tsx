@@ -29,6 +29,7 @@ import {
   type ConsolePanelContext,
   type ConsolePanelService,
 } from "@console-core";
+import { createScheduleReads } from "./lib/schedule-reads";
 import { ScheduleLinkReview } from "./panels/ScheduleLinkReview";
 import { scheduleRecipient, type ScheduleLink } from "./lib/schedule-link";
 import { agentDirectoryBehindDoor } from "./lib/door-agent-directory";
@@ -207,6 +208,7 @@ import {
 } from "./lib/side-chat";
 import {
   NO_CONSOLE_SCHEDULES,
+  CONSOLE_SCHEDULE_COMMANDS,
   consoleScheduleEditing,
   consoleScheduleOffer,
   scheduleErrorOfAnotherTeam,
@@ -1584,6 +1586,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
           return operation(callerScope);
         });
       };
+      const scheduleReads = createScheduleReads(source);
       const scoped: MetaConsoleTransport = {
         loadExperience: () => call(() => source.loadExperience()),
         loadModules: source.loadModules ? () => call(() => source.loadModules!()) : undefined,
@@ -1591,7 +1594,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         queryTimeline: input => call(() => source.queryTimeline(input)),
         send: input => change(expectedCallerScope => source.send({ ...input, expectedCallerScope })),
         executeCommand: source.executeCommand
-          ? input => change(expectedCallerScope => source.executeCommand!({ ...input, expectedCallerScope }))
+          ? input => change(expectedCallerScope => scheduleReads.execute({ ...input, expectedCallerScope }, lifetimeRef.current.generation))
           : undefined,
         upload: source.upload ? input => change(expectedCallerScope => source.upload!({ ...input, expectedCallerScope })) : undefined,
         openMob: source.openMob ? mobId => call(() => source.openMob!(mobId)) : undefined,
@@ -1618,7 +1621,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
             { ...options, onTransportState: state => { if (active()) { options?.onTransportState?.(state); watch(state); } } });
         },
       };
-      return { transport: scoped, caller };
+      return { transport: scoped, caller, scheduleReads };
     },
     [baseUrl, transport, reportCallerFailure, listedGateway],
   );
@@ -2268,19 +2271,28 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     });
   }
 
+  // A successful write can outlive the pane that issued it. Peers with
+  // an older list in flight must check its freshness before publishing.
+  const scheduleWrites = React.useMemo(() => new Map<string, symbol>(), [consoleConnection, teamVisit]);
+
   async function runScheduleCommand(
     identity: string,
     command: ConsoleScheduleCommand,
     params: Record<string, unknown>,
     by?: ConsoleRequestBy,
+    shareList = false,
   ): Promise<unknown> {
     try {
-      return await executeHeadlessCommand(
+      const target = identityWorkbenchTarget(identity, "inspect");
+      if (shareList) consoleConnection.scheduleReads.allow(target, teamVisit);
+      const result = await executeHeadlessCommand(
         CONSOLE_COMMAND_NAMES[command],
-        identityWorkbenchTarget(identity, "inspect"),
+        target,
         { ...params, identity },
         by,
       );
+      if (command !== CONSOLE_SCHEDULE_COMMANDS.list) scheduleWrites.set(identity, Symbol());
+      return result;
     } catch (error) {
       // For an agent of a team beside the console's own, a refusal reads
       // with that in mind: "no schedule would be sent" is said of that team.
@@ -9191,12 +9203,16 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     }
     if (target.kind === "schedules")
       return (
+        // A change of caller or access must discard old rows and pending reads.
+        // The Memory and WorkGraph runtime selector does not scope schedules.
         <SchedulesPanel
+          key={accessScope}
           agents={agents}
           offer={scheduleOffer}
           readOnly={consoleReadOnly}
           accessEnforcing={accessEnforcing}
           run={runScheduleCommand}
+          writes={scheduleWrites}
           // The names inside an agent's schedules are that agent's door's.
           directoryFor={(identity) => agentDirectoryOfDoor(memberDoorForRequest(identity).mobId)}
           // Lists older than 15 s are read again at most once a minute while

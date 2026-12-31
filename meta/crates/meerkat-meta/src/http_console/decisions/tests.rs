@@ -27,6 +27,15 @@ async fn console(
     authority: CompositionAuthority,
     enabled: bool,
 ) -> (tempfile::TempDir, axum::Router) {
+    console_with_stores(mob, authority, enabled, WorkGraphStores::ephemeral()).await
+}
+
+async fn console_with_stores(
+    mob: &str,
+    authority: CompositionAuthority,
+    enabled: bool,
+    stores: WorkGraphStores,
+) -> (tempfile::TempDir, axum::Router) {
     let dir = tempfile::tempdir().expect("sessions");
     let sessions = build_ephemeral_service(
         AgentFactory::new(dir.path()).comms(true),
@@ -36,7 +45,6 @@ async fn console(
     let definition = MobDefinition::from_toml(&format!(
         "[mob]\nid = \"{mob}\"\n[profiles.worker]\nmodel = \"gpt-5.5\"\n[profiles.worker.tools]\ncomms = true\n"
     )).expect("definition");
-    let stores = WorkGraphStores::ephemeral();
     let graph = stores.service(mob);
     let spec =
         crate::MobBootstrapSpec::new(definition, MobStorage::in_memory(), Arc::new(sessions))
@@ -346,6 +354,99 @@ async fn signed_in_decider_records_one_use_with_current_terms_and_can_retry() {
             second["error"]["data"]["kind"], "ruling_not_operative",
             "{second}"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn operative_page_skips_withdrawn_history_without_hiding_grants_or_leaking_a_cursor() {
+    let mob = ledger_mob();
+    let db = tempfile::tempdir().expect("graph directory");
+    let stores = WorkGraphStores::open(db.path()).expect("graph");
+    let (_dir, app) =
+        console_with_stores(&mob, CompositionAuthority::Authoritative, true, stores).await;
+    let mut grants = Vec::new();
+    let mut live = Vec::new();
+    for i in 0..3 {
+        let created = result(
+            &app,
+            "meta/workgraph/create",
+            json!({"title":format!("Release {i}")}),
+        )
+        .await;
+        let item = &created["item"];
+        let grant = json!({
+            "issuer":"https://trusted.meta.localhost","subject":"oidc-sub-7",
+            "mob_id":mob, "work_id":item["id"], "scope":["release"], "duration":"standing", "reference":format!("release-{i}")
+        });
+        with_test_grants(&json!([grant]).to_string(), async {
+            result(&app, "meta/workgraph/claim", json!({
+                "id":item["id"], "expected_revision":item["revision"], "as_decider":true
+            })).await;
+            let made = result(&app, CREATE, json!({
+                "work_id":item["id"], "input_key":format!("draft-{i}"), "scope":["release"], "question":"Release now?",
+                "verdict":"approved","statement": format!("Release {i}")
+            })).await;
+            let receipt = &made["receipt"];
+            if i == 0 {
+                result(&app, REVOKE, json!({
+                    "responsibility":receipt["responsibility_id"], "ruling":receipt["ruling_id"],
+                    "expected_version":receipt["responsibility_version"], "reason":"Replaced"
+                })).await;
+            } else {
+                live.push(receipt["ruling_id"].clone());
+            }
+        }).await;
+        grants.push(grant);
+    }
+    with_test_grants("[]", async {
+        let page = result(&app, LIST, json!({"state":"operative"})).await;
+        assert_eq!(
+            page["decisions"].as_array().expect("rows").len(),
+            live.len()
+        );
+        assert!(page["next_cursor"].is_null());
+        assert_eq!(page["can_create"], false);
+        assert!(page.get("grants").is_none());
+    })
+    .await;
+    with_test_grants(&json!(grants).to_string(), async {
+        let first = result(&app, LIST, json!({"state":"operative","limit":1})).await;
+        let cursor = &first["next_cursor"];
+        assert!(cursor.is_string());
+        let second = result(
+            &app,
+            LIST,
+            json!({"state":"operative","limit":1,"cursor":cursor}),
+        )
+        .await;
+        let a = &first["decisions"][0];
+        let b = &second["decisions"][0];
+        assert_ne!(a["id"], b["id"]);
+        assert!(live.contains(&a["id"]) && live.contains(&b["id"]));
+        assert!(second["next_cursor"].is_null());
+        for page in [&first, &second] {
+            let offered = page["grants"].as_array().expect("grants");
+            assert_eq!(offered.len(), grants.len());
+            assert!(
+                offered
+                    .iter()
+                    .all(|g| g["responsibility_version"].is_number())
+            );
+        }
+        let mut other = human_claims();
+        other["sub"] = json!("another-person");
+        let outsider = token(other, Some(chrono::Utc::now().timestamp() as u64 + 3600));
+        let hidden = console_rpc(
+            &app,
+            &outsider,
+            LIST,
+            json!({"state":"operative","cursor":cursor}),
+        )
+        .await;
+        assert_eq!(hidden["result"]["decisions"], json!([]), "{hidden}");
+        assert!(hidden["result"]["next_cursor"].is_null());
+        assert!(hidden["result"].get("grants").is_none());
     })
     .await;
 }

@@ -91,6 +91,68 @@ email, payment or other action. Resolve uncertain outcomes before retrying.
 Use the matching older binaries and SDKs to check the restored session
 history before allowing new work.
 
+## Upgrading to 0.9.42
+
+[Check availability](#how-to-upgrade) and [upgrade Core and Meta together](#steps).
+Before restarting, review which read-only members should have access to WorkGraph.
+To roll back, restore the pre-upgrade backup with the matching 0.9.41 binaries and SDKs.
+
+### Review read-only WorkGraph access before upgrading
+
+In 0.9.41, read-only tool policy denied every WorkGraph call. With this
+change, a session or local member can use the WorkGraph reads it already
+has permission to perform. If you relied on that blanket denial, update
+your configuration before upgrading.
+
+- **Core**. Check sessions and spawns using `ToolAccessPolicy::ReadOnly`
+  and profiles using `tools.read_only`. Disable WorkGraph for the session
+  or set `tools.workgraph = false` on the member profile to prevent access.
+  A mounted read can now pass policy validation in a grant gate. The call
+  still requires its grant.
+- **Meta**. Check the gateway's launch mob and other mobs running on the
+  same gateway. Set `tools.workgraph = false` in each affected member's
+  profile to keep that member out of the ledger.
+
+To keep WorkGraph enabled while blocking ledger reads, retain read-only
+policy and add the following names to the existing deny list. On member
+profiles use `tools.deny`. Preserve any other denials.
+
+| What the call reads | Tool names |
+| --- | --- |
+| Items and events | `workgraph_get`, `workgraph_list`, `workgraph_ready`, `workgraph_snapshot`, `workgraph_events` |
+| Wait status | `workgraph_wait_status` |
+| Orders | `workgraph_order_get`, `workgraph_order_list`, `workgraph_order_pending` |
+| Responsibility register | `workgraph_register_succession`, `workgraph_register_read` |
+
+Read-only members remain subject to realm, namespace, audience and
+attention restrictions. Opening a wait with `workgraph_wait` writes a
+record and remains denied. Read-only members placed on another host
+still cannot use forwarded order reads.
+
+### Dependencies and builds
+
+- Pin the Meerkat Rust crates you use to the same exact release
+  (`=0.9.42`). Keep the Meta gateway and its SDKs on matching versions.
+- If you build gateways with the `release-meta` profile, allow extra
+  compile time. The profile uses optimization level 3 for `meerkat-core`,
+  `meerkat-memory`, `hnsw_rs` and `anndists`.
+- Forge ships separately. Its recorded Guide inputs in this snapshot
+  select the published 0.9.41 gateway, model catalog and Python SDK.
+  Packaging a 0.9.42 Guide requires matching inputs after publication.
+
+### Decision Ledger
+
+The Decision Ledger opens on **Active**, which includes current approvals and
+rejections. Choose **All & history** for earlier decisions. Use **Replaces**
+or **Replaced by** to follow an individual decision across states.
+
+Clients calling `meta/workgraph/decisions/list` can request
+`state: "operative"` to match **Active**. Omitting `state` includes all
+visible states. Custom `WorkRegisterStore` implementations inherit an
+`operative_candidate_page` method that delegates to `responsibility_page`.
+Overrides must include every potentially operative responsibility in the
+requested scope. Keep the register's visibility and expiry checks.
+
 ## Upgrading to 0.9.41
 
 [Check availability](#how-to-upgrade) and [upgrade Core and Meta together](#steps).

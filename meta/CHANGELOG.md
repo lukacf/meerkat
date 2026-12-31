@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.42] - 2026-12-31
+
 ### Breaking
 
 - **Behavior:** A read-only member of the gateway's launch mob or another
@@ -22,9 +24,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- The Console's Decision Ledger opens on **Active**, showing approvals
+  and rejections that still apply. Choose **All & history** to include
+  earlier decisions without losing your search. Select an ID under
+  **Replaces** or **Replaced by** to search all states for that decision.
+- Busy chats and logs reuse unchanged rows as new events arrive. Roster
+  searches can combine words from an agent's name, team and role.
+- When the WorkGraph queue lists more than 12 holders, you can search
+  the holder list and choose a match with the keyboard. You can also
+  search and page through recent group actions separately from the queue.
+
 - Meta gateway builds now use Rust optimization level 3 for `meerkat-core`
   and the memory index crates `meerkat-memory`, `hnsw_rs` and `anndists`.
   This trades additional compilation time for faster session and index operations.
+
+### Fixed
+
+- Chat keeps earlier tool calls visible when a new call joins a group.
+- Returning from file details reopens the page you were browsing.
+- Health distinguishes unavailable data from a team with zero agents.
+- The Schedules panel ignores late replies after an access change and
+  keeps drafts when only the Memory or WorkGraph runtime changes.
 
 ### Upgrade notes
 

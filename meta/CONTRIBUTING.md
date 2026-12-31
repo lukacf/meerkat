@@ -272,54 +272,56 @@ a test module by it still do.
   planner refuses them behind another feature or in a dependency, and no
   release workflow may name them.
 
-#### Voice library tests
+#### Voice and extension-state library tests
 
-The pull request voice lane can build a single harness with
-`--features openai-live,unit-split,unit-voice`. Its filter still selects
-`test(console_voice) | test(gateway_openai_live_registration)`. The split
-tool adds a `unit-voice` branch to the gates of matching modules and the
-helpers they use, recursively. Every test keeps its original numbered
-part. Shared tests still compile and run when they match.
+The voice and extension-state pull request jobs each have a smaller
+test harness. The split tool adds the harness feature to the gates of
+matching modules and the helpers they use, recursively. Each test keeps
+its numbered part. Shared tests still compile and run when they match.
 
-`python3 -I scripts/unit-test-parts.py voice-eligible` checks the gates and
-the recorded exclusions. CI uses all three numbered parts if this check
-fails or the PR changes the selector or its recorded inventory. An
+| Lane | Feature set in addition to `unit-split` | Dedicated harness | Nextest filter |
+| --- | --- | --- | --- |
+| `voice` | `openai-live` | `unit-voice` | `test(console_voice) \| test(gateway_openai_live_registration)` |
+| `extension` | `extension-state,announcement-test-faults,console-test-faults` | `unit-extension` | `test(extension_) \| test(document_mcp_child_supply)` |
+
+`python3 -I scripts/unit-test-parts.py <lane>-eligible` checks the gates and
+the lane's recorded exclusions. CI uses all three numbered parts if this check
+fails or the PR changes the selector, module ownership map or inventory. An
 edit to an omitted module or a local macro can generate a new test name
 that a source scan would miss. The fast lane also checks the selected
-names against the recorded union before running tests.
+names against the recorded union before running tests. A mismatch
+fails the job. Both lists also require every match to be
+runnable. Review any change to an ignore flag before updating evidence.
 
-When the numbered jobs run, their existing timing artifacts also retain
-`voice-<GITHUB_SHA>-part<N>.json` for seven days. For a refresh on the
-same tested tree, use those three lists from one successful run and
-attempt as `1.json`, `2.json` and `3.json` below and skip the numbered
-build loop. Check the PR merge tree against your checkout first. If a
-list is missing or stale, build it locally. PASS logs omit ignored tests.
+When any of those three inputs changes, each numbered job checks its own
+fresh nextest list against the proposed inventory. Part 1 also owns shared
+cases. A missing list or a mismatch fails the refresh even if the tests
+pass. This prevents an old list from certifying a newly generated case
+that the smaller harness would omit. A change to excluded source alone
+can still use the numbered builds while the inventory awaits a refresh.
 
-To refresh that evidence, run the following from the repository root
-on Linux after `scripts/unit-test-parts.py apply`. Review the resulting
-diff and commit the inventory with the change. If a generated name
-would be omitted, put it under a matching module before refreshing.
+The numbered jobs also retain `<lane>-<GITHUB_SHA>-part<N>.json` with
+their timing reports for seven days. Use `<lane>-inventory` to inspect
+archived lists from the same tree and attempt. This command only confirms
+an existing inventory. Use the refresh command to create a new one.
+The explicitly ignored, billed voice latency probe stays outside CI.
+
+Ordinary PRs do not start Meta CI. For a local refresh on Linux, run
+`python3 -I scripts/unit-test-parts.py apply` from the repository root,
+then run the command below for each affected lane. A gate change for
+one harness can change the exclusions recorded for the other.
 
 ```bash
-set -euo pipefail
-tmp=$(mktemp -d)
-cases='test(console_voice) | test(gateway_openai_live_registration)'
-for part in 1 2 3; do
-  own=$(python3 -I scripts/unit-test-parts.py filter "$part")
-  selected="$cases"
-  if [[ -n "$own" ]]; then selected="($cases) & ($own)"; fi
-  ./scripts/repo-cargo nextest list --locked -p meerkat-meta --lib \
-    --features "openai-live,unit-split,unit-part-$part" \
-    -E "$selected" --message-format json > "$tmp/$part.json"
-done
-python3 -I scripts/unit-test-parts.py voice-inventory \
-  "$tmp/1.json" "$tmp/2.json" "$tmp/3.json" > "$tmp/union.json"
-mv "$tmp/union.json" scripts/unit-voice-tests.json
-./scripts/repo-cargo nextest list --locked -p meerkat-meta --lib \
-  --features openai-live,unit-split,unit-voice \
-  -E "$cases" --message-format json > "$tmp/voice.json"
-python3 -I scripts/unit-test-parts.py voice-verify "$tmp/voice.json"
+python3 -I scripts/unit-test-parts.py extension-refresh
+python3 -I scripts/unit-test-parts.py voice-refresh
 ```
+
+Each refresh calls nextest on the three numbered builds and on the
+dedicated build. It replaces the inventory only when the fresh selections
+agree and all matching tests are runnable. If a generated name is missing
+from the dedicated build, put it under a matching module before
+refreshing. Review the resulting diff and commit the inventory with the
+change. Run the selected tests separately.
 
 ### Dependency builds for a Meerkat Core bump
 

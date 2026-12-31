@@ -1099,3 +1099,21 @@ async def test_options_unpack_leaves_the_event_loop_free(tmp_path, monkeypatch):
         await probe
     assert options["current"] and stalls and max(stalls) < 0.5
     await service.shutdown()
+
+
+async def test_queued_supervisor_registering_during_stop_must_confirm_cleanup(owned, monkeypatch):
+    from launchkit import deployment_service as services
+    _, manager, directory, _ = owned
+    admitted_unregistered(directory)
+    manager.observation = {"loaded": True, "pid": None, "state": "waiting"}
+    monkeypatch.setattr(services, "SERVICE_TIMEOUT", 0)
+
+    async def raced_stop(service):
+        update_receipt(directory, service_supervisor_pid=4567, service_instance_id="late",
+                       service_cleanup_confirmed=False)
+        manager.observation = {"loaded": False, "pid": None, "state": "stopped"}
+
+    monkeypatch.setattr(manager, "stop", raced_stop)
+    stopped = await stop_background(directory, manager)
+    assert stopped["status"] == "interrupted"
+    assert stopped["service_cleanup_confirmed"] is False

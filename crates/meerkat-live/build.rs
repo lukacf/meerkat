@@ -2,6 +2,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=MEERKAT_BRIDGE_WORKSPACE");
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rustc-check-cfg=cfg(meerkat_internal_generated_authority_bridge)");
     if std::env::var_os("CARGO_FEATURE___MEERKAT_GENERATED_AUTHORITY_BRIDGE").is_some() {

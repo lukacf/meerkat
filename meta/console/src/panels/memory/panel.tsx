@@ -396,54 +396,41 @@ export function MemoryPanel({
   // make the first page's arrival walk the same store a second time, in the
   // middle of whatever the operator does next. The walk's records also draw
   // the landscape's ticks and widen the Records search.
-  const latticeRanForRef = React.useRef<string | null>(null);
+  // An identical refresh can arrive before the last page. Keep that walk
+  // running: restarting on each new records array can starve the check.
+  const latticeWalkRef = React.useRef<{ fingerprint: string; covered: boolean } | null>(null);
+  React.useEffect(() => () => { latticeWalkRef.current = null; }, []);
   React.useEffect(() => {
-    // A runtime without a memory store has nothing to walk.
-    if (tab !== "holdings" || !onQueryRecords || recordsDenied || !loaded || unavailable) return;
+    if (tab !== "holdings" || !onQueryRecords || recordsDenied || !loaded || unavailable) {
+      if (!latticeWalkRef.current?.covered) latticeWalkRef.current = null;
+      setLatticeRunning(false);
+      return;
+    }
     const fingerprint = latticeFingerprint(records, realms, nextCursor);
-    if (latticeRanForRef.current === fingerprint) return;
-    latticeRanForRef.current = fingerprint;
+    if (latticeWalkRef.current?.fingerprint === fingerprint) return;
+    const walk = { fingerprint, covered: false };
+    latticeWalkRef.current = walk;
+    const isCancelled = () => latticeWalkRef.current !== walk;
     setLatticeRunning(true);
     setLatticeError(null);
-    let cancelled = false;
-    let covered = false;
-    void runLatticeWalk((params) => onQueryRecords(params), {
-      realms,
-      isCancelled: () => cancelled,
-    })
-      .then((result) => {
-        // null means denied or cancelled; keep the prior verdict on cancel,
-        // clear it on a real walk that came back denied.
-        if (cancelled) return;
-        // Only a settled verdict covers this content; a denied walk walks
-        // again with the next refresh, as a failed one does.
-        covered = result !== null;
+    void runLatticeWalk(onQueryRecords, { realms, isCancelled })
+      .then(result => {
+        if (isCancelled()) return;
+        walk.covered = result !== null;
         setLattice(result);
       })
       .catch(error => {
-        if (cancelled) return;
+        if (isCancelled()) return;
         setLattice(null);
         setLatticeError(errorMessage(error));
       })
       .finally(() => {
-        if (!cancelled) setLatticeRunning(false);
+        if (isCancelled()) return;
+        // Failed and denied checks can try again on the next refresh.
+        if (!walk.covered) latticeWalkRef.current = null;
+        setLatticeRunning(false);
       });
-    return () => {
-      cancelled = true;
-      // A walk that did not settle a verdict never covered this fingerprint,
-      // so un-mark it and the dep change that cancelled us starts a fresh walk
-      // instead of skipping. Without this, a refresh landing mid-walk
-      // (re-dock, the 250ms memory.* debounce) leaves the tile checking
-      // forever: the fingerprint reads as already-checked while lattice is
-      // still null and latticeRunning was never cleared (its finally is
-      // cancellation-guarded). A covered fingerprint stays marked, so a
-      // refresh that brings the same records does not walk them again.
-      if (!covered && latticeRanForRef.current === fingerprint) {
-        latticeRanForRef.current = null;
-      }
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, records, recordsDenied, realms, nextCursor, loaded, unavailable]);
+  }, [tab, onQueryRecords, records, recordsDenied, realms, nextCursor, loaded, unavailable]);
 
   // When the data last landed: each good refresh delivers new record arrays,
   // a failed one keeps the old ones (and shows its error instead).
@@ -531,7 +518,8 @@ export function MemoryPanel({
     // older search results and reload the current filter, which may have
     // changed while the write was in flight.
     setLattice(null);
-    latticeRanForRef.current = null;
+    setLatticeRunning(false);
+    latticeWalkRef.current = null;
     void pager.applyFilter(pager.appliedFilter());
     return epoch === detailEpoch.current;
   }
@@ -566,7 +554,7 @@ export function MemoryPanel({
   React.useEffect(() => {
     if (!recordsDenied) return;
     setLattice(null);
-    latticeRanForRef.current = null;
+    latticeWalkRef.current = null;
     setFilter({});
     void pager.applyFilter({});
   }, [recordsDenied, pager]);

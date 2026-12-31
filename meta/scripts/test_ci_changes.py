@@ -140,6 +140,11 @@ WILDCARD = re.compile(r"[*?\[{]")
 # the reading file runs in them. A pair missing here is a new cross-area
 # read: decide its lanes in ci-changes.py and add it.
 CROSS_AREA_READS = {
+    # The classifier names these root files. The unit jobs consume them.
+    ("scripts/", "scripts/unit-extension-tests.json"): {"extension_state"},
+    ("scripts/", "scripts/unit-voice-tests.json"): {"voice"},
+    ("scripts/", "scripts/unit-test-parts.py"): {"rust", "voice", "extension_state"},
+    ("scripts/", "ci/meerkat-meta-unit-parts.json"): {"rust", "voice", "extension_state"},
     # Both tests read the MCP tool inventory. The classifier itself names
     # this file in AREA_FILES and its tests run in meta-checks.
     ("console/", "docs/guides/console-mcp.mdx"): {"console"},
@@ -1160,6 +1165,19 @@ class MonorepoTests(unittest.TestCase):
     @staticmethod
     def classify(event, *paths):
         return ci_changes.monorepo_classify(event, list(paths), no_gates)
+
+    def test_unit_selection_inputs_reach_the_jobs_that_read_them(self):
+        stamp = "artifacts/schemas/version.json"
+        for path, lanes in (
+            ("scripts/unit-extension-tests.json", {"extension_state"}),
+            ("scripts/unit-voice-tests.json", {"voice"}),
+            ("scripts/unit-test-parts.py", {"rust", "voice", "extension_state"}),
+            ("ci/meerkat-meta-unit-parts.json", {"rust", "voice", "extension_state"}),
+        ):
+            with self.subTest(path=path):
+                self.assertTrue((MONOREPO / path).is_file())
+                self.assertEqual(self.classify("pull_request", stamp, path), (True, lanes, set()))
+                self.assertEqual(self.classify("push", stamp, path), (True, ci_changes.EVERY_LANE, set()))
 
     def test_monorepo_paths_take_their_meta_names(self):
         for path, name in (

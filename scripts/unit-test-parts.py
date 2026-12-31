@@ -24,9 +24,9 @@ so a build without the split feature and a build with every feature compile
 every test, and the test attribute stays what every reader of the source
 knows a test module by. A module with no part attribute is in every part.
 A test module that holds no test (test support) is never assigned: it is
-counted with the modules of every part. For voice cases and their helpers,
-apply adds `feature = "unit-voice"` to the same any(), preserving numbered
-ownership. See meta/CONTRIBUTING.md for the numbered fallback and refresh.
+counted with the modules of every part. For voice and extension-state tests and their helpers, apply adds the
+corresponding unit-voice or unit-extension feature to the same any().
+Numbered ownership remains unchanged. See meta/CONTRIBUTING.md for the numbered fallback and refresh.
 
 Only a test build reads a test module's files: the compiler does not look
 for the file of a `mod` that its cfg leaves out. So the crate's package
@@ -46,8 +46,10 @@ input of the Bazel module lock (`make buildbuddy-lock-update`).
                                  forget the current parts and assign afresh
     unit-test-parts.py plan      print what apply would do, change nothing
     unit-test-parts.py voice-eligible  use the numbered parts on failure
-    unit-test-parts.py voice-inventory LIST...  print the numbered union
+    unit-test-parts.py voice-inventory LIST...  inspect an archived numbered union
+    unit-test-parts.py voice-refresh   rebuild the inventory from fresh nextest lists
     unit-test-parts.py voice-verify LIST  compare the voice harness to it
+    The same commands with extension- use the extension-state inventory.
     unit-test-parts.py filter N  print the nextest filter of part N's row
                                  (nothing for the first part), from the list
 
@@ -112,7 +114,9 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import tomllib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -121,8 +125,11 @@ LIST = os.path.join(ROOT, "ci", "meerkat-meta-unit-parts.json")
 VOICE_NAMES = ("console_voice", "gateway_openai_live_registration")
 
 
-def matches_voice(name):
-    return any(fragment in name for fragment in VOICE_NAMES)
+SELECTORS = {"voice": VOICE_NAMES, "extension": ("extension_", "document_mcp_child_supply")}
+
+
+def name_matches(lane, name):
+    return any(fragment in name for fragment in SELECTORS[lane])
 
 
 WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -312,11 +319,11 @@ class Source:
             gated = tree.gated.match(self.lines[first])
             if gated:
                 found["part"] = int(gated.group(2))
-        elif found["alone"] and name == "cfg" and last - first == 4:
-            # Rustfmt puts the extra branch of a voice gate on its own line.
+        elif found["alone"] and name == "cfg" and last - first in (4, 5):
+            # Rustfmt puts each extra feature of a restricted gate on its own line.
             indent = re.match(r"^\s*", self.lines[first]).group()
             gate = "\n".join(line.removeprefix(indent) for line in self.lines[first:last + 1])
-            found["part"] = tree.voice_gates.get(gate)
+            found["part"] = tree.multi_gates.get(gate)
         return found
 
     def read(self, tree, lo, hi, items, inner, blocked):
@@ -528,7 +535,11 @@ class Tree:
             r"^(\s*)#\[cfg\(any\(not\(feature = \"" + re.escape(self.split)
             + r"\"\), feature = \"" + re.escape(self.prefix) + r"(\d+)\"\)\)\]\s*$"
         )
-        self.voice_gates = {self.gate_text("", part, True): part for part in range(1, self.parts + 1)}
+        self.multi_gates = {
+            self.gate_text("", part, lanes): part
+            for part in range(1, self.parts + 1)
+            for lanes in (("voice",), ("extension",), tuple(SELECTORS))
+        }
         self.files = {}
         self.sources = {}
         for base, dirs, names in os.walk(self.src):
@@ -564,7 +575,7 @@ class Tree:
         self.words = {path: set(WORD.findall("\n".join(lines))) for path, lines in self.files.items()}
         self.settle()
         self.find_uses()
-        self.voice = self.voice_modules()
+        self.selected = {lane: self.selected_modules(lane) for lane in SELECTORS}
         self.package = Package(config) if config.get("package_manifest") else None
 
     def rel(self, path):
@@ -580,13 +591,13 @@ class Tree:
             self.sources[path] = Source(self, path, self.files[path])
         return True
 
-    def gate_text(self, indent, part, voice=False):
-        if voice:
+    def gate_text(self, indent, part, lanes=()):
+        if lanes:
             return "\n".join([
                 f'{indent}#[cfg(any(',
                 f'{indent}    not(feature = "{self.split}"),',
                 f'{indent}    feature = "{self.prefix}{part}",',
-                f'{indent}    feature = "unit-voice"',
+                ",\n".join(f'{indent}    feature = "unit-{lane}"' for lane in lanes),
                 f'{indent}))]',
             ])
         return f'{indent}#[cfg(any(not(feature = "{self.split}"), feature = "{self.prefix}{part}"))]'
@@ -854,19 +865,19 @@ class Tree:
             for user in its_users:
                 self.needs[user].add(provider)
 
-    def voice_modules(self):
+    def selected_modules(self, lane):
         """Apply nextest's two substring filters to module paths and function names.
 
         Include dependencies recursively, even if they have no matching tests.
         A generated name may not occur literally. A new exclusion must still
         pass the numbered inventory comparison before we use the fast lane.
         """
-        selected = {id(c) for c in self.candidates if matches_voice(c["module"])}
+        selected = {id(c) for c in self.candidates if name_matches(lane, c["module"])}
         for path, source in self.sources.items():
-            if not any(matches_voice(word) for word in self.words[path]):
+            if not any(name_matches(lane, word) for word in self.words[path]):
                 continue
             for index, token in enumerate(source.tokens):
-                if index and source.tokens[index - 1][1] in ("fn", "mod") and matches_voice(token[1]):
+                if index and source.tokens[index - 1][1] in ("fn", "mod") and name_matches(lane, token[1]):
                     candidate = self.owner(path, token[2])
                     if candidate:
                         selected.add(id(candidate))
@@ -878,8 +889,15 @@ class Tree:
         return selected
 
 
-def has_voice_gate(candidate):
-    return candidate["part_end"] != candidate["part_line"]
+def gated_lanes(tree, candidate):
+    if candidate["part_line"] is None:
+        return ()
+    gate = tree.files[candidate["path"]][candidate["part_line"]:candidate["part_end"] + 1]
+    return tuple(lane for lane in SELECTORS if any(f'feature = "unit-{lane}"' in line for line in gate))
+
+
+def required_lanes(tree, candidate):
+    return tuple(lane for lane in SELECTORS if id(candidate) in tree.selected[lane])
 
 
 def every_part_lines(tree, parts_of):
@@ -902,8 +920,9 @@ def violations(tree):
         )
     for candidate in tree.candidates:
         part = candidate["part"]
-        if part is not None and has_voice_gate(candidate) != (id(candidate) in tree.voice):
-            found.append(f"{candidate['key']} has the wrong unit-voice gate; run `scripts/unit-test-parts.py apply`")
+        if part is not None:
+            for lane in sorted(set(gated_lanes(tree, candidate)) ^ set(required_lanes(tree, candidate))):
+                found.append(f"{candidate['key']} has the wrong unit-{lane} gate; run `scripts/unit-test-parts.py apply`")
         if part is not None and not 1 <= part <= tree.parts:
             found.append(f"{candidate['key']} is gated to part {part}; the list has {tree.parts} parts")
         if part is not None and id(candidate) in tree.outside:
@@ -1088,7 +1107,7 @@ def unread_feature_lines(tree):
     of a module the tool read, or a line of the crate root's lint attribute,
     which is compared whole.
     """
-    names = re.compile(r'"(?:' + re.escape(tree.split) + "|" + re.escape(tree.prefix) + r'\d+|unit-voice)"')
+    names = re.compile(r'"(?:' + re.escape(tree.split) + "|" + re.escape(tree.prefix) + r'\d+|unit-voice|unit-extension)"')
     read = {
         (c["path"], line) for c in [*tree.candidates, *tree.not_library, *tree.nested]
         if c["part_line"] is not None for line in range(c["part_line"], c["part_end"] + 1)
@@ -1250,7 +1269,7 @@ def summary(tree, parts_of):
     return lines
 
 
-def voice_exclusions(tree):
+def exclusions(tree, lane):
     """Invalidate the shortcut on a change to an omitted module or local macro.
 
     A macro can manufacture a name the source scan never saw. Refresh the
@@ -1261,9 +1280,9 @@ def voice_exclusions(tree):
     def add(*values):
         digest.update(json.dumps(values).encode() + b"\n")
 
-    add(VOICE_NAMES)
+    add(SELECTORS[lane])
     for candidate in sorted(tree.candidates, key=lambda c: c["module"]):
-        if candidate["part"] is None or id(candidate) in tree.voice:
+        if candidate["part"] is None or id(candidate) in tree.selected[lane]:
             continue
         path = candidate["path"]
         end = candidate["body"][1] if candidate["body"] else candidate["decl_line"] + 1
@@ -1276,69 +1295,140 @@ def voice_exclusions(tree):
     return digest.hexdigest()
 
 
-def voice_selection(path):
+# This probe makes billed calls and is intentionally outside the CI suite.
+# A default nextest listing marks ignored cases as mismatches, even when
+# their names fit the filter. Check them before collecting runnable cases.
+LIVE_VOICE_PROBE = "console_voice::summary::tests::console_voice_summary_live_latency_and_context_retention"
+
+
+def selection(path, lane):
     with open(path, encoding="utf-8") as handle:
         suites = json.load(handle)["rust-suites"]
     if set(suites) != {"meerkat-meta"} or suites["meerkat-meta"]["status"] != "listed":
         raise ValueError(f"{path} must list just the meerkat-meta library")
     cases = suites["meerkat-meta"]["testcases"]
+    for name, case in cases.items():
+        if not name_matches(lane, name):
+            continue
+        if lane == "voice" and name == LIVE_VOICE_PROBE:
+            if case.get("ignored") is not True or case["filter-match"]["status"] != "mismatch":
+                raise ValueError(f"{path}: the billed voice probe must remain ignored")
+        elif case.get("ignored") is not False or case["filter-match"].get("reason") == "ignored":
+            raise ValueError(f"{path}: {name} is ignored or lacks a valid ignored flag")
     matches = [name for name, case in cases.items() if case["filter-match"]["status"] == "matches"]
-    if not matches or not all(map(matches_voice, matches)):
-        raise ValueError(f"{path} must select only voice cases, at least one")
+    if not matches or not all(name_matches(lane, name) for name in matches):
+        raise ValueError(f"{path} must select only {lane} cases, at least one")
     return matches
 
 
-def voice_inventory():
-    with open(os.path.join(ROOT, "scripts", "unit-voice-tests.json"), encoding="utf-8") as handle:
+def inventory_for(lane):
+    with open(os.path.join(ROOT, "scripts", f"unit-{lane}-tests.json"), encoding="utf-8") as handle:
         inventory = json.load(handle)
     tests = inventory["matches"]
-    if not tests or tests != sorted(set(tests)) or not all(map(matches_voice, tests)):
-        raise ValueError("expected a sorted, unique, nonempty voice inventory")
+    if not tests or tests != sorted(set(tests)) or not all(name_matches(lane, name) for name in tests):
+        raise ValueError(f"expected a sorted, unique, nonempty {lane} inventory")
     return inventory
 
 
-def verify_voice(path):
-    expected = voice_inventory()["matches"]
-    actual = sorted(voice_selection(path))
+def verify_selection(path, lane, part=None):
+    expected = inventory_for(lane)["matches"]
+    if part is not None:
+        # Verify fresh numbered results against the proposed inventory. A
+        # stale listing used to refresh an exclusion digest must never hide
+        # a newly generated case. Shared modules run only in the first part.
+        with open(LIST, encoding="utf-8") as handle:
+            config = json.load(handle)
+        if part not in {str(i) for i in range(1, config["parts"] + 1)}:
+            raise ValueError(f"invalid unit part {part}")
+        owners = {module: number for number, modules in config["modules"].items() for module in modules}
+
+        def owner(name):
+            return next((number for module, number in owners.items() if name.startswith(module + "::")), "1")
+
+        expected = [name for name in expected if owner(name) == part]
+    actual = sorted(selection(path, lane))
     if actual != expected:
         missing = sorted(set(expected) - set(actual))
         extra = sorted(set(actual) - set(expected))
-        raise ValueError(f"voice inventory mismatch: missing {missing}, extra {extra}")
-    print(f"unit-test-parts: verified {len(actual)} voice cases")
+        raise ValueError(f"{lane} inventory mismatch: missing {missing}, extra {extra}")
+    print(f"unit-test-parts: verified {len(actual)} {lane} cases")
     return 0
 
 
-def print_voice_inventory(tree, paths):
+def numbered_inventory(tree, paths, lane):
     if len(paths) != tree.parts:
         raise ValueError("supply a filtered nextest JSON list from each numbered part, in order")
     names = []
     for part, path in enumerate(paths, 1):
-        for name in voice_selection(path):
+        for name in selection(path, lane):
             owner = next((c for c in tree.candidates if name.startswith(c["module"] + "::")), None)
             if ((owner and owner["part"]) or 1) != part:
                 raise ValueError(f"{name} does not belong to part {part}")
-            if owner and owner["part"] and id(owner) not in tree.voice:
-                raise ValueError(f"voice harness omits {name} from part {part}")
+            if owner and owner["part"] and id(owner) not in tree.selected[lane]:
+                raise ValueError(f"{lane} harness omits {name} from part {part}")
             names.append(name)
     if len(names) != len(set(names)):
-        raise ValueError("numbered parts selected duplicate voice tests")
-    print(json.dumps({"excluded_sha256": voice_exclusions(tree), "matches": sorted(names)}, indent=2))
+        raise ValueError(f"numbered parts selected duplicate {lane} tests")
+    return {"excluded_sha256": exclusions(tree, lane), "matches": sorted(names)}
+
+
+def part_filter(config, part):
+    if part == 1:
+        return ""
+    modules = config["modules"].get(str(part))
+    if not modules:
+        raise ValueError(f"the list holds no module for part {part}")
+    return f"test(/^({'|'.join(modules)})::/)"
+
+
+def refresh_inventory(tree, lane):
+    """Only publish after fresh numbered and dedicated binaries agree."""
+    features = {"voice": "openai-live", "extension": "extension-state,announcement-test-faults,console-test-faults"}
+    cases = " | ".join(f"test({name})" for name in SELECTORS[lane])
+    scripts = os.path.join(ROOT, "scripts")
+    target = os.path.join(scripts, f"unit-{lane}-tests.json")
+    with tempfile.TemporaryDirectory(dir=scripts) as tmp:
+        def listing(feature, own=""):
+            path = os.path.join(tmp, feature + ".json")
+            with open(path, "w", encoding="utf-8") as handle:
+                subprocess.run([
+                    os.path.join(scripts, "repo-cargo"), "nextest", "list", "--locked", "-p", "meerkat-meta",
+                    "--lib", "--features", f"{features[lane]},unit-split,{feature}",
+                    "-E", f"({cases}) & ({own})" if own else cases, "--message-format", "json",
+                ], cwd=ROOT, stdout=handle, check=True)
+            return path
+
+        paths = [listing(f"unit-part-{n}", part_filter(tree.config, n)) for n in range(1, tree.parts + 1)]
+        proposed = numbered_inventory(tree, paths, lane)
+        selected = sorted(selection(listing(f"unit-{lane}"), lane))
+        if selected != proposed["matches"]:
+            raise ValueError(f"{lane} dedicated selection differs from the numbered union")
+        with open(LIST, encoding="utf-8") as handle:
+            current = Tree(json.load(handle))
+        if current.config != tree.config or current.files != tree.files:
+            raise ValueError("source or ownership changed during refresh")
+        path = os.path.join(tmp, "inventory.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            print(json.dumps(proposed, indent=2), file=handle)
+        os.replace(path, target)
+        print(f"unit-test-parts: refreshed {len(selected)} {lane} cases")
     return 0
 
 
 def main(argv):
-    if len(argv) > 1 and argv[1].startswith("voice-"):
+    if len(argv) > 1 and argv[1].startswith(("voice-", "extension-")):
         try:
             return run(argv)
-        except (KeyError, OSError, TypeError, ValueError) as error:
+        except (KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError) as error:
             sys.stderr.write(f"unit-test-parts: {error}\n")
             return 1
     return run(argv)
 
 
 def run(argv):
-    if len(argv) == 3 and argv[1] == "voice-verify":
-        return verify_voice(argv[2])
+    lane = argv[1].split("-")[0] if len(argv) > 1 else None
+    if len(argv) in (3, 4) and lane in SELECTORS and argv[1] == f"{lane}-verify":
+        return verify_selection(argv[2], lane, argv[3] if len(argv) == 4 else None)
     if len(argv) == 3 and argv[1] == "filter":
         # The nextest filter of a part's row, from the list alone (no scan):
         # nothing for the first part, the part's own modules for the others.
@@ -1347,34 +1437,46 @@ def run(argv):
         if not argv[2].isdigit() or not 1 <= int(argv[2]) <= config["parts"]:
             sys.stderr.write(f"unit-test-parts: part must be 1 to {config['parts']}\n")
             return 2
-        modules = config["modules"].get(argv[2]) or []
-        if int(argv[2]) > 1:
-            if not modules:
-                sys.stderr.write(f"unit-test-parts: the list holds no module for part {argv[2]}\n")
-                return 1
-            print(f"test(/^({'|'.join(modules)})::/)")
+        try:
+            own = part_filter(config, int(argv[2]))
+        except ValueError as error:
+            sys.stderr.write(f"unit-test-parts: {error}\n")
+            return 1
+        if own:
+            print(own)
         return 0
-    if len(argv) < 2 or argv[1] not in ("check", "apply", "plan", "voice-eligible", "voice-inventory"):
-        sys.stderr.write("usage: unit-test-parts.py check | apply [--rebalance] | plan [--rebalance] [--list] | filter PART | voice-eligible | voice-inventory LIST... | voice-verify LIST\n")
+    inspect = {f"{feature}-{mode}" for feature in SELECTORS for mode in ("eligible", "inventory", "refresh")}
+    if len(argv) < 2 or argv[1] not in {"check", "apply", "plan"} | inspect:
+        sys.stderr.write("usage: unit-test-parts.py check | apply [--rebalance] | plan [--rebalance] [--list] | filter PART | {voice,extension}-eligible | {voice,extension}-inventory LIST... | {voice,extension}-refresh | {voice,extension}-verify LIST [PART]\n")
         return 2
     mode = argv[1]
     with open(LIST, encoding="utf-8") as handle:
         config = json.load(handle)
     tree = Tree(config)
-    if mode in ("check", "voice-eligible", "voice-inventory"):
+    if mode == "check" or mode in inspect:
         found = violations(tree)
         now = {id(c): c["part"] for c in tree.candidates}
         if modules_by_part(tree, now) != config["modules"]:
             found.append(f"{os.path.relpath(LIST, ROOT)} `modules` is not the tree's gated modules by part; run `scripts/unit-test-parts.py apply`")
-        if mode == "voice-eligible" and not found and voice_inventory()["excluded_sha256"] != voice_exclusions(tree):
-            found.append("voice exclusions changed; use the numbered parts until their inventory is refreshed")
-        if mode == "voice-inventory" and not found:
-            return print_voice_inventory(tree, argv[2:])
+        if mode == f"{lane}-eligible" and not found and inventory_for(lane)["excluded_sha256"] != exclusions(tree, lane):
+            found.append(f"{lane} exclusions changed; use the numbered parts until their inventory is refreshed")
+        if mode == f"{lane}-inventory" and not found:
+            # Archived lists can corroborate a recorded inventory, but
+            # cannot establish a new exclusion digest for changed source.
+            archived = numbered_inventory(tree, argv[2:], lane)
+            if archived != inventory_for(lane):
+                raise ValueError(f"archived lists cannot certify a new inventory; run {lane}-refresh")
+            print(json.dumps(archived, indent=2))
+            return 0
+        if mode == f"{lane}-refresh" and not found:
+            if len(argv) != 2:
+                raise ValueError("refresh takes no archived lists")
+            return refresh_inventory(tree, lane)
         for line in summary(tree, now):
-            print(line, file=sys.stderr if mode == "voice-inventory" else sys.stdout)
+            print(line, file=sys.stderr if mode == f"{lane}-inventory" else sys.stdout)
         for item in found:
             sys.stderr.write(f"unit-test-parts: {item}\n")
-        print("unit-test-parts: " + ("ok" if not found else f"{len(found)} problem(s)"), file=sys.stderr if mode == "voice-inventory" else sys.stdout)
+        print("unit-test-parts: " + ("ok" if not found else f"{len(found)} problem(s)"), file=sys.stderr if mode == f"{lane}-inventory" else sys.stdout)
         return 1 if found else 0
     if tree.unread:
         # Nothing is assigned or written over source this tool cannot read.
@@ -1401,11 +1503,11 @@ def run(argv):
         edits.setdefault(gate["path"], []).append((gate["part_line"], gate["part_end"] + 1, []))
     for candidate in tree.candidates:
         part = parts_of[id(candidate)]
-        voice = part is not None and id(candidate) in tree.voice
-        if part == candidate["part"] and has_voice_gate(candidate) == voice:
+        lanes = required_lanes(tree, candidate) if part is not None else ()
+        if part == candidate["part"] and gated_lanes(tree, candidate) == lanes:
             continue
         indent = re.match(r"^(\s*)", tree.files[candidate["path"]][candidate["gate_first"]]).group(1)
-        replacement = tree.gate_text(indent, part, voice).splitlines() if part is not None else []
+        replacement = tree.gate_text(indent, part, lanes).splitlines() if part is not None else []
         if candidate["part_line"] is None:
             start = end = candidate["gate_line"] + 1
         else:

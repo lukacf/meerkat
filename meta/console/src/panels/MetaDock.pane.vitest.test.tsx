@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { buildConsoleDockViewState, createConsoleDockState, splitConsoleDockPanel } from "@console-core";
@@ -9,7 +9,7 @@ import type { NavKind } from "./Sidebar";
 
 // DOM assertions compare booleans and strings, never elements.
 
-afterEach(() => { cleanup(); });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 const agent = (id: string, label: string, extra: Partial<ConsoleAgent> = {}): ConsoleAgent => ({
   agent_id: id, member_id: id, identity: id, label, kind: "mob_agent", role: "analyst", state: "active", ...extra,
@@ -165,6 +165,80 @@ describe("MetaDock pane menu (B16)", () => {
     expect(document.activeElement?.getAttribute("data-testid")).toBe(`pane-title:${chatPaneId}`);
   });
 
+  it("finds agents by words across name, team and role, and prefers an exact name or ID", () => {
+    const partial = agent("worker-120", "Case 120", { group: "West" });
+    const exact = agent("worker-12", "Case 12", { group: "East" });
+    const { view, chatPaneId, handlers } = renderDock([partial, exact], ["workorders"]);
+    fireEvent.click(view.getByTestId(`pane-title:${chatPaneId}`));
+    const input = view.getByRole("combobox");
+    const search = (value: string) => fireEvent.change(input, { target: { value } });
+    search("orders  work");
+    expect(ids(view.container, "pane-menu-view:")).toEqual(["workorders"]);
+    search("EAST  analyst case");
+    expect(ids(view.container, "pane-menu-agent:")).toEqual(["worker-12"]);
+    for (const text of ["Case 12", "worker-12"]) {
+      search(text);
+      expect(ids(view.container, "pane-menu-agent:")).toEqual(["worker-12", "worker-120"]);
+    }
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(handlers.onOpenTargetInPanel).toHaveBeenCalledWith(chatPaneId, buildDockTarget(exact));
+  });
+
+  it("keeps the active option in view when scrolling a virtual roster in either direction", () => {
+    const agents = Array.from({ length: 300 }, (_, i) => agent(`member-${i}`, `Agent ${i}`));
+    const { view, chatPaneId, handlers } = renderDock(agents, []);
+    fireEvent.click(view.getByTestId(`pane-title:${chatPaneId}`));
+    const input = view.getByRole("combobox");
+    const list = view.getByRole("listbox");
+    const selected = () => view.getByRole("option", { selected: true });
+    // The first row starts below the 28px group label and 4px margin.
+    fireEvent.scroll(list, { target: { scrollTop: 3033 } });
+    expect(selected().getAttribute("aria-posinset")).toBe("102");
+    expect(input.getAttribute("aria-activedescendant")).toBe(selected().id);
+    expect(list.scrollTop).toBe(3033);
+    fireEvent.scroll(list, { target: { scrollTop: 0 } });
+    // The 440px fallback viewport fits thirteen complete options.
+    expect(selected().getAttribute("aria-posinset")).toBe("13");
+    expect(input.getAttribute("aria-activedescendant")).toBe(selected().id);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(handlers.onOpenTargetInPanel).toHaveBeenCalledWith(chatPaneId, buildDockTarget(agents[12]!));
+  });
+
+  it("reveals the same pointer selection when a smaller viewport would hide it", () => {
+    let resizeList: () => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private notify: () => void) {}
+      observe(node: Element) {
+        if (node.classList.contains("pane-menu__list")) resizeList = this.notify;
+      }
+      disconnect() {}
+    });
+    const agents = Array.from({ length: 100 }, (_, i) => agent(`member-${i}`, `Agent ${i}`));
+    const { view, chatPaneId, handlers } = renderDock(agents, []);
+    fireEvent.click(view.getByTestId(`pane-title:${chatPaneId}`));
+    const list = view.getByRole("listbox");
+    fireEvent.scroll(list, { target: { scrollTop: 1200 } });
+    fireEvent.scroll(list, { target: { scrollTop: 0 } });
+    const selected = view.getByRole("option", { selected: true });
+    Object.defineProperty(list, "clientHeight", { value: 120 });
+    act(() => resizeList());
+    expect(list.scrollTop).toBeGreaterThan(0);
+    expect(view.getByRole("option", { selected: true }).id).toBe(selected.id);
+    fireEvent.keyDown(view.getByRole("combobox"), { key: "Enter" });
+    expect(handlers.onOpenTargetInPanel).toHaveBeenCalledWith(chatPaneId, buildDockTarget(agents[12]!));
+  });
+
+  it("leaves modified and composing keys alone in the picker", () => {
+    const { view, chatPaneId, handlers } = renderDock([agent("a", "Alice"), agent("b", "Bob")], []);
+    fireEvent.click(view.getByTestId(`pane-title:${chatPaneId}`));
+    const input = view.getByRole("combobox");
+    expect(fireEvent.keyDown(input, { key: "ArrowDown", altKey: true })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: "Enter", ctrlKey: true })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: "Enter", isComposing: true })).toBe(true);
+    expect(handlers.onOpenTargetInPanel).not.toHaveBeenCalled();
+    expect(view.getByTestId("pane-menu-agent:a").getAttribute("aria-selected")).toBe("true");
+  });
+
   it("keeps an explicit keyboard selection when the live roster reorders", () => {
     const anna = agent("anna", "Anna");
     const ben = agent("ben", "Ben");
@@ -205,13 +279,23 @@ describe("MetaDock pane menu (B16)", () => {
 
   it("renders only the rows in sight of a long roster, and every agent stays findable", () => {
     const agents = Array.from({ length: 300 }, (_, index) => agent(`agent-${String(index).padStart(3, "0")}`, `Agent ${index}`));
+    // A distant, non-matching agent only needs its name read when building
+    // the index, never when opening the menu or refining the search.
+    const distantName = vi.fn(() => "Agent 298");
+    Object.defineProperty(agents[298]!, "label", { get: distantName });
     const { view, chatPaneId } = renderDock(agents, ALL_VIEWS);
     fireEvent.click(view.getByTestId(`pane-title:${chatPaneId}`));
+    expect(distantName).not.toHaveBeenCalled();
     const rendered = ids(view.container, "pane-menu-agent:");
     expect(rendered.length > 0 && rendered.length < 40).toBe(true);
     expect(view.container.querySelector(".pane-menu__count")?.textContent).toBe("300");
-    fireEvent.change(view.getByTestId("pane-menu-search"), { target: { value: "Agent 299" } });
+    const input = view.getByTestId("pane-menu-search");
+    fireEvent.change(input, { target: { value: "299" } });
+    expect(distantName).toHaveBeenCalled();
+    distantName.mockClear();
+    fireEvent.change(input, { target: { value: "Agent 299" } });
     expect(ids(view.container, "pane-menu-agent:")).toEqual(["agent-299"]);
+    expect(distantName).not.toHaveBeenCalled();
   });
 });
 

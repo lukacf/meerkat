@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ConsoleAgent } from "../types";
 import { agentDirectoryEntry } from "../lib/agents";
+import { ActivityLedgerProvider, createActivityLedger } from "../lib/activity-ledger";
 import { RosterPanel, rosterActivity, rosterDotTone, rosterHealthChip, rosterStatus } from "./RosterPanel";
 import { agentHealth } from "../lib/agent-status";
 import { AgentDirectoryProvider, createAgentDirectory } from "../../../packages/console-components/src/panel-kit";
@@ -448,6 +449,39 @@ describe("RosterPanel", () => {
     fireEvent.click(view.getByTestId("roster-type:all"));
     expect(view.queryByTestId("roster-row:identity:coordinator") !== null).toBe(true);
     expect(view.queryByTestId("roster-type:helpers") === null).toBe(true);
+  });
+
+  it("reads charts only for mounted agents while tracking offscreen activity and search", () => {
+    const agents = Array.from({ length: 1000 }, (_, i) => agent({ member_id: `a${i}`, label: `Agent ${i}` }));
+    const clock = new Date(2026, 1, 10, 12, 30).getTime();
+    const ledger = createActivityLedger({ now: () => clock, notifyMs: 0 });
+    const series = vi.spyOn(ledger, "series");
+    const totals = vi.spyOn(ledger, "totals");
+    const view = render(
+      <ActivityLedgerProvider ledger={ledger}>
+        <RosterPanel agents={agents} now={() => clock} onSelect={vi.fn()} onChat={vi.fn()} onDetails={vi.fn()} onLifecycle={vi.fn()} />
+      </ActivityLedgerProvider>,
+    );
+    series.mockClear();
+    totals.mockClear();
+    act(() => {
+      ledger.ingest({ id: "started", identity: "a999", event: "run_started", runId: "run", timestampMs: clock - 1000, data: {} });
+    });
+    const mounted = view.queryAllByTestId(/^roster-row:/).length;
+    expect(mounted).toBeLessThan(60);
+    expect(series.mock.calls.length).toBeLessThanOrEqual(2 * mounted + 1);
+    expect(totals.mock.calls.length).toBeLessThanOrEqual(mounted + 1);
+    expect(view.getByTestId("roster-summary:working").textContent).toBe("1 working");
+    expect(view.queryByTestId("roster-row:a999")).toBeNull();
+    fireEvent.change(view.getByTestId("roster-search"), { target: { value: "Agent 999" } });
+    fireEvent.click(view.getByTestId("roster-glance:working"));
+    expect(view.getByTestId("roster-row:a999").textContent).toContain("Working");
+    fireEvent.click(view.getByTestId("roster-view:cards"));
+    expect(view.getByTestId("roster-card:a999").textContent).toContain("1 turn today");
+    act(() => {
+      ledger.ingest({ id: "ended", identity: "a999", event: "interaction_complete", runId: "run", timestampMs: clock, data: {} });
+    });
+    expect(view.getByTestId("roster-summary:matches").textContent).toBe("0 matches");
   });
 
   it("renders only the rows in view for a very large team", () => {

@@ -6,7 +6,6 @@ from copy import deepcopy
 from contextlib import contextmanager, nullcontext
 import ctypes
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import io
 import json
@@ -23,7 +22,7 @@ import zipfile
 from urllib.parse import quote, urlencode
 
 from .projects import DraftConflict, fingerprint
-from .templates.storage_setup import project_lock, write_private
+from .templates.storage_setup import lock_file, project_lock, write_private
 from .templates_v2.application_configuration import validate_application_fields, validate_configuration_values
 from .templates_v2.console_configuration import (console_authentication_choice, console_configuration,
     console_authentication as declared_console_authentication, validate_console_configuration_values)
@@ -258,6 +257,9 @@ def new_installation_receipt(identity, guide_id, source, version, build_id, dige
 
 
 def read_receipt(root):
+    if sys.platform == "win32":
+        from .windows_private_storage import read_private
+        return json.loads(read_private(Path(root) / "receipt.json", limit=MAX_PACKAGE_BYTES)[0])
     return json.loads((Path(root) / "receipt.json").read_text())
 
 
@@ -279,7 +281,7 @@ def worker_stop_timeout(root):
 def receipt_lock(root):
     descriptor = os.open(Path(root) / "journal.lock", os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        lock_file(descriptor)
         yield
     finally:
         os.close(descriptor)
@@ -748,7 +750,7 @@ def owned_destination(value):
     if not path.is_absolute():
         raise ValueError("Use an absolute destination, such as ~/src/my-team.")
     path = Path(os.path.abspath(path))
-    if path in {Path("/"), Path.home()}:
+    if path == path.parent or path == Path.home():
         raise ValueError("Choose a project folder inside a directory you own.")
     for part in [*reversed(path.parents), path]:
         if part.is_symlink():
@@ -756,7 +758,10 @@ def owned_destination(value):
         if part.exists() and not part.is_dir():
             raise ValueError("The destination must be a folder.")
     existing = next(part for part in [path, *path.parents] if part.exists())
-    if existing.stat().st_uid != os.getuid():
+    if sys.platform == "win32":
+        from .windows_private_storage import validate_owned
+        validate_owned(existing, directory=True)
+    elif existing.stat().st_uid != os.getuid():
         raise ValueError("Choose a destination inside a folder owned by your user.")
     return path
 
@@ -1011,23 +1016,33 @@ def prepare_private_settings(destination, fields, submitted, use_host, *, port=N
 def private_configuration_snapshot(destination):
     """Read bounded private values and file identity only inside the host boundary."""
     path = destination / ".env"
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return {}, None
-    except OSError:
-        raise DraftConflict("The private configuration is not an owned ordinary file. No values were changed.") from None
-    try:
-        info = os.fstat(descriptor)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
-                or info.st_mode & 0o077 or info.st_size > 256 * 1024):
-            raise DraftConflict("The private configuration is not an owned private ordinary file. No values were changed.")
-        with os.fdopen(descriptor, "rb", closefd=False) as stream:
-            original = stream.read(256 * 1024 + 1)
-        if len(original) > 256 * 1024:
-            raise DraftConflict("The private configuration exceeded its safe size. No values were changed.")
-    finally:
-        os.close(descriptor)
+    if sys.platform == "win32":
+        from .windows_private_storage import read_private
+        try:
+            original, identity = read_private(path, limit=256 * 1024)
+        except FileNotFoundError:
+            return {}, None
+        except (OSError, ValueError):
+            raise DraftConflict("The private configuration is not an owned private ordinary file. No values were changed.") from None
+    else:
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return {}, None
+        except OSError:
+            raise DraftConflict("The private configuration is not an owned ordinary file. No values were changed.") from None
+        try:
+            info = os.fstat(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or info.st_mode & 0o077 or info.st_size > 256 * 1024):
+                raise DraftConflict("The private configuration is not an owned private ordinary file. No values were changed.")
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                original = stream.read(256 * 1024 + 1)
+            if len(original) > 256 * 1024:
+                raise DraftConflict("The private configuration exceeded its safe size. No values were changed.")
+        finally:
+            os.close(descriptor)
+        identity = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink, info.st_mtime_ns)
     values = {}
     try:
         for line in original.decode("utf-8").splitlines():
@@ -1043,7 +1058,6 @@ def private_configuration_snapshot(destination):
             values[key] = value
     except (ValueError, UnicodeError):
         raise DraftConflict("Existing private configuration could not be read safely. No values were changed.") from None
-    identity = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink, info.st_mtime_ns)
     return values, (original, identity)
 
 
@@ -1061,6 +1075,18 @@ def replace_private_configuration(destination, values, expected):
     content = _serialized_private_configuration(values)
     if private_configuration_snapshot(destination)[1] != expected:
         raise DraftConflict("Private settings changed during setup. Reload; the newer values were preserved.")
+    if sys.platform == "win32":
+        from .windows_private_storage import create_private, hold_private_directory
+        with hold_private_directory(destination):
+            temporary = destination / f".env.{uuid.uuid4()}.pending"
+            create_private(temporary, content.encode())
+            try:
+                if private_configuration_snapshot(destination)[1] != expected:
+                    raise DraftConflict("Private settings changed during setup. Reload the newer values.")
+                os.replace(temporary, destination / ".env")
+            finally:
+                temporary.unlink(missing_ok=True)
+        return
     descriptor, name = tempfile.mkstemp(prefix=".env.", suffix=".pending", dir=destination)
     temporary = Path(name)
     try:
@@ -1076,6 +1102,8 @@ def replace_private_configuration(destination, values, expected):
 
 
 def write_private_settings(destination, values):
+    if sys.platform == "win32":
+        return replace_private_configuration(destination, values, private_configuration_snapshot(destination)[1])
     content = _serialized_private_configuration(values)
     temporary = destination / ".env.launch-pending"
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -1286,11 +1314,11 @@ class DeploymentService:
         cleanup = receipt.get("interactive_cleanup") or {}
         if cleanup.get("boundary") == "worker-not-admitted":
             return
-        try:
-            os.kill(cleanup["supervisor_pid"], 0)
-        except ProcessLookupError:
+        from .deployment_service import ProcessPresence, supervisor_presence
+        presence = supervisor_presence(cleanup.get("supervisor_pid"))
+        if presence is ProcessPresence.ABSENT:
             return
-        except (OSError, OverflowError, KeyError):
+        if presence is not ProcessPresence.PRESENT:
             raise DraftConflict("The original owned supervisor's exit could not be observed. Preserve this folder; cleanup remains unconfirmed.") from None
         raise DraftConflict("The original owned supervisor has not confirmed absence. Wait for cleanup before settings or a fresh start.")
 
@@ -1967,18 +1995,33 @@ class DeploymentService:
                 require_available_console_port(int(values["MOBKIT_PORT"]))
                 try:
                     if not same:
-                        directory.mkdir(parents=True, mode=0o700)
-                        created_directories.append(directory)
-                        target.mkdir(parents=True, exist_ok=True, mode=0o700)
-                        (target / ".mobkit").mkdir(mode=0o700)
+                        if sys.platform == "win32":
+                            from .windows_private_storage import hold_private_directory, create_private
+                            with hold_private_directory(directory, create=True, exclusive=True):
+                                created_directories.append(directory)
+                            with hold_private_directory(target, create=True):
+                                with hold_private_directory(target / ".mobkit", create=True, exclusive=True):
+                                    pass
+                        else:
+                            directory.mkdir(parents=True, mode=0o700)
+                            created_directories.append(directory)
+                            target.mkdir(parents=True, exist_ok=True, mode=0o700)
+                            (target / ".mobkit").mkdir(mode=0o700)
                         created_directories.append(target / ".mobkit")
                         for path in (directory / "receipt.json", target / OWNER_FILE):
-                            created_paths.extend([path, path.with_suffix(".pending")])
+                            if sys.platform != "win32":
+                                created_paths.extend([path, path.with_suffix(".pending")])
                             write_private(path, receipt if path.parent == directory else ownership(receipt))
-                        created_paths.append(directory / "package.zip")
-                        descriptor = os.open(directory / "package.zip", os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
-                        with os.fdopen(descriptor, "wb") as stream:
-                            stream.write(payload)
+                            if sys.platform == "win32":
+                                created_paths.append(path)
+                        if sys.platform == "win32":
+                            create_private(directory / "package.zip", payload)
+                            created_paths.append(directory / "package.zip")
+                        else:
+                            created_paths.append(directory / "package.zip")
+                            descriptor = os.open(directory / "package.zip", os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600)
+                            with os.fdopen(descriptor, "wb") as stream:
+                                stream.write(payload)
                         created_paths.extend([target / ".env", target / ".env.launch-pending", directory / "journal.lock"])
                     if background_receipt:
                         if values != existing:
@@ -1990,7 +2033,8 @@ class DeploymentService:
                             startup_attempt_id=None, startup_console_health=None, startup_port_observation=None,
                             health="unknown", health_checked_at=None, process_live=False)
                     if not same:
-                        created_paths.append((directory.parent / "latest.json").with_suffix(".pending"))
+                        if sys.platform != "win32":
+                            created_paths.append((directory.parent / "latest.json").with_suffix(".pending"))
                         write_private(directory.parent / "latest.json", {"deployment_id": identity})
                 except OSError:
                     if same:

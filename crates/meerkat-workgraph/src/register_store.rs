@@ -19,7 +19,7 @@
 //! is made beside the in-memory WorkGraph store whose items it reads
 //! ([`MemoryWorkRegisterStore::beside`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -263,6 +263,22 @@ pub trait WorkRegisterStore: Send + Sync {
         Err(WorkGraphError::UnsupportedBackend(
             "register responsibility page".into(),
         ))
+    }
+
+    /// Like [Self::responsibility_page], but may omit responsibilities
+    /// with no locally recorded operative ruling. A candidate can still
+    /// be hidden or have lapsed. Only the actor-bound register readback
+    /// can establish visibility and effective state. Stores without a
+    /// narrower index can safely return every responsibility.
+    async fn operative_candidate_page(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        after: Option<&WorkResponsibilityId>,
+        limit: usize,
+    ) -> Result<Vec<WorkResponsibilityId>, WorkGraphError> {
+        self.responsibility_page(realm_id, namespace, after, limit)
+            .await
     }
 
     /// Host-only ledger page in commit order, strictly after `after_seq`.
@@ -803,6 +819,33 @@ impl WorkRegisterStore for MemoryWorkRegisterStore {
             .take(limit)
             .map(|(id, _)| id.clone())
             .collect())
+    }
+
+    async fn operative_candidate_page(
+        &self,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        after: Option<&WorkResponsibilityId>,
+        limit: usize,
+    ) -> Result<Vec<WorkResponsibilityId>, WorkGraphError> {
+        validate_page_limit(limit)?;
+        let scope = scope_of(realm_id, namespace);
+        let state = self.state();
+        // Rulings are keyed by ruling ID, so keep just the first page
+        // of distinct responsibility IDs while scanning current records.
+        let mut ids = BTreeSet::new();
+        for ((stored_scope, _), ruling) in &state.rulings {
+            if *stored_scope == scope
+                && ruling.state == crate::WorkRulingState::Operative
+                && after.is_none_or(|cursor| &ruling.responsibility > cursor)
+            {
+                ids.insert(&ruling.responsibility);
+                if ids.len() > limit {
+                    ids.pop_last();
+                }
+            }
+        }
+        Ok(ids.into_iter().cloned().collect())
     }
 
     async fn responsibility_events(

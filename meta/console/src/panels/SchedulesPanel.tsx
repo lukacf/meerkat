@@ -97,6 +97,7 @@ import {
   usePanelPreference,
   useShowTechnicalIds,
   type AgentDirectory,
+  type PanelDensity,
   type SummaryFact,
 } from "../../../packages/console-components/src/panel-kit";
 
@@ -184,9 +185,11 @@ export interface SchedulesPanelProps {
    * error. `by` is passed for the panel's own reads of each agent's list:
    * the console does not make those for an agent whose mob is not loaded.
    */
-  run: (identity: string, command: ConsoleScheduleCommand, params: Record<string, unknown>, by?: ConsoleRequestBy) => Promise<unknown>;
+  run: (identity: string, command: ConsoleScheduleCommand, params: Record<string, unknown>, by?: ConsoleRequestBy, shareList?: boolean) => Promise<unknown>;
   /** Changes when the pane refreshes: stale lists are read again. */
   refreshToken?: unknown;
+  /** Last acknowledged write per agent in this team visit. */
+  writes?: ReadonlyMap<string, symbol>;
   now?: () => Date;
   timezone?: string;
   formatTime?: (iso: string) => string;
@@ -290,6 +293,7 @@ export function SchedulesPanel({
   accessEnforcing,
   run,
   refreshToken,
+  writes,
   now,
   timezone,
   formatTime = formatScheduleTime,
@@ -346,6 +350,7 @@ export function SchedulesPanel({
   const enqueue = React.useMemo(scheduleReadPool, []);
   const latest = React.useRef(new Map<string, AgentSchedules>());
   const loading = React.useRef(new Map<string, Promise<void>>());
+  const postWrite = React.useRef(new Set<string>());
   const publishTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const alive = React.useRef(true);
   React.useEffect(() => {
@@ -397,7 +402,9 @@ export function SchedulesPanel({
       const pending = loading.current.get(identity);
       if (pending) {
         if (!afterWrite) continue;
+        postWrite.current.add(identity);
         await pending;
+        postWrite.current.delete(identity);
         if (!alive.current || !enabled.current || !scope.current.has(identity)) continue;
       }
       const previous = latest.current.get(identity);
@@ -408,7 +415,15 @@ export function SchedulesPanel({
         if (!inScope()) return;
         let entry: AgentSchedules;
         try {
-          const result = await runRef.current(identity, CONSOLE_SCHEDULE_COMMANDS.list, {}, AUTOMATIC);
+          let result: unknown;
+          for (;;) {
+            const revision = writes?.get(identity);
+            result = await runRef.current(identity, CONSOLE_SCHEDULE_COMMANDS.list, {}, AUTOMATIC, !force);
+            if (revision === writes?.get(identity)) break;
+            // The writing pane already owes a forced read. Surviving
+            // peers retry in their own slot through the full command path.
+            if (!inScope() || postWrite.current.has(identity)) return;
+          }
           const at = clock();
           entry = { status: "ready", schedules: parseConsoleScheduleList(result), error: null, at, okAt: at };
         } catch (error) {
@@ -442,7 +457,7 @@ export function SchedulesPanel({
     await Promise.all(reads);
     // clock reads a ref.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enqueue, publish]);
+  }, [enqueue, publish, writes]);
 
   React.useEffect(() => {
     const previousSize = latest.current.size;
@@ -469,13 +484,19 @@ export function SchedulesPanel({
     [entries, identitiesKey],
   );
   // A new list only changes that identity's schedule objects. Reuse plans
-  // for unchanged schedules until the clock crosses a minute boundary.
+  // and their exact 24-hour counts for unchanged schedules until the clock
+  // crosses a minute boundary. A truncated calendar takes a second scan.
   const planFor = React.useMemo(() => {
-    const cache = new WeakMap<ConsoleSchedule, ScheduleRunPlan>();
+    const cache = new WeakMap<ConsoleSchedule, ScheduleRunPlan & { dayRuns: number }>();
     return (schedule: ConsoleSchedule) => {
       const known = cache.get(schedule);
       if (known) return known;
-      const plan = planScheduleRuns(schedule, nowMinute, SCHEDULE_RUN_WINDOW_MS);
+      const week = planScheduleRuns(schedule, nowMinute, SCHEDULE_RUN_WINDOW_MS);
+      const dayEnd = nowMinute + DAY_MS;
+      const dayRuns = schedule.phase !== "active" ? 0 : week.truncated
+        ? countRunsBetween([week], nowMinute, dayEnd)
+        : week.runs.filter(run => run <= dayEnd).length;
+      const plan = { ...week, dayRuns };
       cache.set(schedule, plan);
       return plan;
     };
@@ -494,14 +515,12 @@ export function SchedulesPanel({
   const pageInfo = groupedPageRange(pages, page);
   const groups = pages[pageInfo.index]?.groups ?? [];
   const total = schedules.length;
-  const active = schedules.filter((schedule) => schedule.phase === "active").length;
+  const { active, next, nextDay } = React.useMemo(() => ({
+    active: plans.filter(plan => plan.schedule.phase === "active").length,
+    next: nextPlannedRun(plans),
+    nextDay: plans.reduce((sum, plan) => sum + plan.dayRuns, 0),
+  }), [plans]);
   const paused = total - active;
-  const next = nextPlannedRun(plans);
-  const nextDay = React.useMemo(() => plans.reduce((sum, plan) => {
-    if (plan.schedule.phase !== "active") return sum;
-    if (plan.truncated) return sum + countRunsBetween([plan], nowMinute, nowMinute + DAY_MS);
-    return sum + plan.runs.filter(run => run <= nowMinute + DAY_MS).length;
-  }, 0), [plans, nowMinute]);
   const refused = shown.filter((identity) => entries[identity]?.status === "refused").length;
   const failed = shown.filter((identity) => entries[identity]?.status === "failed");
   const updatedAt = shown.reduce<number | null>((latest, identity) => {
@@ -783,118 +802,14 @@ export function SchedulesPanel({
   );
 
   // ── Agenda ──────────────────────────────────────────────────────────
-  const windowMs = range === "week" ? SCHEDULE_RUN_WINDOW_MS : DAY_MS;
-  const windowEnd = nowMinute + windowMs;
   const selectedKey = drawer?.kind === "detail" ? scheduleKey(drawer.identity, drawer.scheduleId) : null;
-  const rangeWords = range === "week" ? "the next 7 days" : "the next 24 hours";
-  // A single agent can run several schedules at exactly the same times.
-  // Give each schedule its own hit targets, retaining the agent grouping.
-  let agendaRuns = 0;
-  const countInGroup = ({ plans, total, offset }: Group) => plans.length < total
-    ? <span className="schedules__group-range">{offset + 1}–{offset + plans.length} of {total}</span>
-    : <Count value={total} />;
-  const agendaRows: AgendaRow[] = view !== "agenda" ? [] : groups.flatMap(group => {
-    const { identity, plans: agentPlans, total } = group;
-    const shared = total > 1;
-    return agentPlans.map(({ schedule, runs, kind, next, truncated }, index) => {
-      const key = scheduleKey(identity, schedule.scheduleId);
-      const name = schedule.name || "Untitled schedule";
-      const paused = schedule.phase !== "active";
-      const inWindow = runs.filter(t => t <= windowEnd);
-      const trigger = schedule.trigger;
-      const count = truncated && inWindow.length === runs.length
-        ? countRuns(trigger, nowMinute, windowEnd) : inWindow.length;
-      if (!paused) agendaRuns += count;
-      const marks: AgendaRun[] = [];
-      const bands: AgendaBand[] = [];
-      if (count > BAND_THRESHOLD && inWindow.length) {
-        const interval = trigger?.type === "interval" ? trigger : null;
-        const endAt = interval?.end_at_utc ? Date.parse(interval.end_at_utc) : Number.NaN;
-        const words = interval ? shortIntervalWords(interval.every_seconds) : plural(count, "run");
-        const detail = interval ? words + ", " : "";
-        bands.push({
-          id: `${schedule.scheduleId}:band`,
-          from: inWindow[0],
-          to: Number.isFinite(endAt) ? Math.min(windowEnd, endAt) : windowEnd,
-          words, count,
-          label: `${name} · ${detail}${plural(count, "run")} in ${rangeWords}${paused ? " (paused)" : ""}`,
-          paused, data: schedule,
-        });
-      } else {
-        inWindow.forEach((t, i) => marks.push({
-          id: `${schedule.scheduleId}:${i}`, t,
-          shape: AGENDA_SHAPE[kind], next: !paused && next === t, paused,
-          label: `${name} · ${formatRunTime(t, schedule)}${paused ? " (paused)" : ""}`,
-          data: schedule,
-        }));
-      }
-      const label = (
-        <span className="schedules__lane">
-          {!shared && <AgentName id={identity} link avatar={18} />}
-          <button type="button" className="schedules__lane-name" title={name}
-            aria-label={`Open ${name} for ${nameOf(identity)}${paused ? " (paused)" : ""}`} aria-current={key === selectedKey ? "true" : undefined}
-            onClick={() => openDetail(schedule)}>
-            {paused && <span className="schedules__paused-mark" aria-hidden="true" />}
-            <NumberedName>{name}</NumberedName>
-          </button>
-        </span>
-      );
-      return {
-        key, label, labelText: nameOf(identity) + " · " + name,
-        testId: index === 0 ? `schedules-agenda-row:${identity}` : undefined,
-        groupLabel: shared && index === 0 ? (
-          <div className="schedules__group-head">
-            <AgentName id={identity} link avatar={18} />
-            {countInGroup(group)}
-          </div>
-        ) : null,
-        height: shared ? (density === "compact" ? 29 : 36) : undefined,
-        runs: marks, bands,
-      };
-    });
-  });
-  const agendaLabel = `${plural(agendaRuns, "planned run")} in ${rangeWords} across ${plural(groups.length, "agent")}`
-    + (pageInfo.total > 1 ? " on this page" : "");
   const agenda = (
-    <div className="schedules__agenda" data-testid="schedules-agenda-view">
-      <div className="schedules__toolbar">
-        <SegmentedControl
-          ariaLabel="Agenda range"
-          value={range}
-          onChange={setRange}
-          options={[
-            { id: "day", label: "24 hours", testId: "schedules-range:day" },
-            { id: "week", label: "7 days", testId: "schedules-range:week" },
-          ]}
-          className="schedules__range"
-        />
-        <AgendaLegend />
-      </div>
-      {agendaRows.length ? (
-        <Agenda
-          rows={agendaRows}
-          start={nowMinute}
-          end={windowEnd}
-          label={agendaLabel}
-          onSelect={(item, row) => openDetail(item.data as ConsoleSchedule, `${row.key}:${item.id}`)}
-          selectedId={drawer?.kind === "detail" ? drawer.mark : null}
-          testIdPrefix="schedules-agenda-run"
-          rowTestIdPrefix="schedules-agenda-row"
-          testId="schedules-agenda"
-          rowHeight={density === "compact" ? 42 : 50}
-          emptyText="No runs in range"
-          className={selectedKey ? "has-selection" : undefined}
-        />
-      ) : (
-        <EmptyState
-          inline
-          illustration="timeline"
-          title={phaseFilter === "all" ? `Nothing runs in ${rangeWords}.` : "No schedules match this filter."}
-          body={range === "day" && phaseFilter === "all" ? "Switch to 7 days to see what runs later this week." : undefined}
-          testId="schedules-agenda-empty"
-        />
-      )}
-    </div>
+    <ScheduleAgenda
+      groups={groups} paged={pageInfo.total > 1} nowMinute={nowMinute} density={density}
+      range={range} setRange={setRange} phaseFilter={phaseFilter} nameOf={nameOf}
+      selectedKey={selectedKey} selectedMark={drawer?.kind === "detail" ? drawer.mark : null}
+      openDetail={openDetail}
+    />
   );
 
   const week = (
@@ -1274,3 +1189,137 @@ export function SchedulesPanel({
     </PanelShell>
   );
 }
+
+function countInGroup({ plans, total, offset }: Group) {
+  return plans.length < total
+    ? <span className="schedules__group-range">{offset + 1}–{offset + plans.length} of {total}</span>
+    : <Count value={total} />;
+}
+
+// A full page can contain hundreds of labelled marks and matching table
+// entries. Draft keystrokes and clock ticks within a minute leave them alone.
+const ScheduleAgenda = React.memo(function ScheduleAgenda({
+  groups, paged, nowMinute, density, range, setRange, phaseFilter, nameOf, selectedKey, selectedMark, openDetail,
+}: {
+  groups: Group[];
+  paged: boolean;
+  nowMinute: number;
+  density: PanelDensity;
+  range: AgendaRange;
+  setRange: (range: AgendaRange) => void;
+  phaseFilter: PhaseFilter;
+  nameOf: (identity: string) => string;
+  selectedKey: string | null;
+  selectedMark: string | null | undefined;
+  openDetail: (schedule: ConsoleSchedule, mark?: string) => void;
+}) {
+  const windowMs = range === "week" ? SCHEDULE_RUN_WINDOW_MS : DAY_MS;
+  const windowEnd = nowMinute + windowMs;
+  const rangeWords = range === "week" ? "the next 7 days" : "the next 24 hours";
+  // A single agent can run several schedules at exactly the same times.
+  // Give each schedule its own hit targets, retaining the agent grouping.
+  let agendaRuns = 0;
+  const agendaRows: AgendaRow[] = groups.flatMap(group => {
+    const { identity, plans: agentPlans, total } = group;
+    const shared = total > 1;
+    return agentPlans.map(({ schedule, runs, kind, next, truncated }, index) => {
+      const key = scheduleKey(identity, schedule.scheduleId);
+      const name = schedule.name || "Untitled schedule";
+      const paused = schedule.phase !== "active";
+      const inWindow = runs.filter(t => t <= windowEnd);
+      const trigger = schedule.trigger;
+      const count = truncated && inWindow.length === runs.length
+        ? countRuns(trigger, nowMinute, windowEnd) : inWindow.length;
+      if (!paused) agendaRuns += count;
+      const marks: AgendaRun[] = [];
+      const bands: AgendaBand[] = [];
+      if (count > BAND_THRESHOLD && inWindow.length) {
+        const interval = trigger?.type === "interval" ? trigger : null;
+        const endAt = interval?.end_at_utc ? Date.parse(interval.end_at_utc) : Number.NaN;
+        const words = interval ? shortIntervalWords(interval.every_seconds) : plural(count, "run");
+        const detail = interval ? words + ", " : "";
+        bands.push({
+          id: `${schedule.scheduleId}:band`,
+          from: inWindow[0],
+          to: Number.isFinite(endAt) ? Math.min(windowEnd, endAt) : windowEnd,
+          words, count,
+          label: `${name} · ${detail}${plural(count, "run")} in ${rangeWords}${paused ? " (paused)" : ""}`,
+          paused, data: schedule,
+        });
+      } else {
+        inWindow.forEach((t, i) => marks.push({
+          id: `${schedule.scheduleId}:${i}`, t,
+          shape: AGENDA_SHAPE[kind], next: !paused && next === t, paused,
+          label: `${name} · ${formatRunTime(t, schedule)}${paused ? " (paused)" : ""}`,
+          data: schedule,
+        }));
+      }
+      const label = (
+        <span className="schedules__lane">
+          {!shared && <AgentName id={identity} link avatar={18} />}
+          <button type="button" className="schedules__lane-name" title={name}
+            aria-label={`Open ${name} for ${nameOf(identity)}${paused ? " (paused)" : ""}`} aria-current={key === selectedKey ? "true" : undefined}
+            onClick={() => openDetail(schedule)}>
+            {paused && <span className="schedules__paused-mark" aria-hidden="true" />}
+            <NumberedName>{name}</NumberedName>
+          </button>
+        </span>
+      );
+      return {
+        key, label, labelText: nameOf(identity) + " · " + name,
+        testId: index === 0 ? `schedules-agenda-row:${identity}` : undefined,
+        groupLabel: shared && index === 0 ? (
+          <div className="schedules__group-head">
+            <AgentName id={identity} link avatar={18} />
+            {countInGroup(group)}
+          </div>
+        ) : null,
+        height: shared ? (density === "compact" ? 29 : 36) : undefined,
+        runs: marks, bands,
+      };
+    });
+  });
+  const agendaLabel = `${plural(agendaRuns, "planned run")} in ${rangeWords} across ${plural(groups.length, "agent")}`
+    + (paged ? " on this page" : "");
+  return (
+    <div className="schedules__agenda" data-testid="schedules-agenda-view">
+      <div className="schedules__toolbar">
+        <SegmentedControl
+          ariaLabel="Agenda range"
+          value={range}
+          onChange={setRange}
+          options={[
+            { id: "day", label: "24 hours", testId: "schedules-range:day" },
+            { id: "week", label: "7 days", testId: "schedules-range:week" },
+          ]}
+          className="schedules__range"
+        />
+        <AgendaLegend />
+      </div>
+      {agendaRows.length ? (
+        <Agenda
+          rows={agendaRows}
+          start={nowMinute}
+          end={windowEnd}
+          label={agendaLabel}
+          onSelect={(item, row) => openDetail(item.data as ConsoleSchedule, `${row.key}:${item.id}`)}
+          selectedId={selectedMark}
+          testIdPrefix="schedules-agenda-run"
+          rowTestIdPrefix="schedules-agenda-row"
+          testId="schedules-agenda"
+          rowHeight={density === "compact" ? 42 : 50}
+          emptyText="No runs in range"
+          className={selectedKey ? "has-selection" : undefined}
+        />
+      ) : (
+        <EmptyState
+          inline
+          illustration="timeline"
+          title={phaseFilter === "all" ? `Nothing runs in ${rangeWords}.` : "No schedules match this filter."}
+          body={range === "day" && phaseFilter === "all" ? "Switch to 7 days to see what runs later this week." : undefined}
+          testId="schedules-agenda-empty"
+        />
+      )}
+    </div>
+  );
+});

@@ -1,5 +1,6 @@
 import React from "react";
 import { Button, SelectField, StatusPill, formatAbsoluteTime, humanizeEnum, plural } from "../../../packages/console-components/src/panel-kit";
+import { SearchPicker } from "../../../packages/console-components/src/panel-kit/search-picker";
 import { QUEUE_HINTS, QUEUE_SCOPES, queueOrder, workQueue, type QueueRow, type QueueScope } from "../lib/workgraph-queue";
 import { formatWorkGraphTimestamp } from "../lib/workgraph-time";
 import { useRecordPages } from "./record-pages";
@@ -29,12 +30,48 @@ function searchable(row: QueueRow) {
     row.assigned?.name, row.item.priority, ...(row.item.labels ?? [])].join(" ");
 }
 
-function GroupHistory({ receipts, itemId }: { receipts?: GroupReceipt[]; itemId?: string }) {
-  if (!receipts?.length) return null;
-  const actions = { consolidate: "Consolidation", supersede: "Supersession", cancel: "Cancellation" };
+// Format times, notes and source IDs on the first search. A refresh
+// supplies fresh rows, even for work items with the same ID.
+function useSearchText<T extends object>(describe: (row: T) => string) {
+  return React.useMemo(() => {
+    const labels = new WeakMap<T, string>();
+    return (row: T) => {
+      let label = labels.get(row);
+      if (label === undefined) {
+        label = describe(row).toLowerCase();
+        labels.set(row, label);
+      }
+      return label;
+    };
+  }, [describe]);
+}
+
+const actions = { consolidate: "Consolidation", supersede: "Supersession", cancel: "Cancellation" };
+function receiptText(receipt: GroupReceipt) {
+  return [actions[receipt.action], stamp(receipt.at), receipt.reason, receipt.namespace, receipt.key,
+    receipt.retained?.id, ...receipt.items.map(pin => pin.id)].join(" ");
+}
+
+// Each item has at most eight receipts. The independent history above
+// the queue can include receipts for every item in the snapshot.
+function PagedHistory({ receipts }: { receipts: GroupReceipt[] }) {
+  const pages = useRecordPages(receipts, useSearchText(receiptText), {
+    label: "group actions", size: 8, testId: "workgraph-group-search", placeholder: "Find action, reason or item",
+  });
+  return (
+    <div ref={pages.section}>
+      <GroupHistory receipts={pages.visible}>{pages.filters}</GroupHistory>
+    </div>
+  );
+}
+
+function GroupHistory({ receipts, itemId, children }: {
+  receipts: GroupReceipt[]; itemId?: string; children?: React.ReactNode;
+}) {
   return (
     <section className="work-queue__history" data-testid="workgraph-group-history">
       <strong>Your recent group actions</strong> · Historical receipts from the loaded snapshot
+      {children}
       {receipts.map(receipt => (
         <details key={JSON.stringify([receipt.realm_id, receipt.namespace, receipt.key])}>
           <summary>
@@ -89,7 +126,7 @@ function QueueItem({ row, receipts, editor }: { row: QueueRow; receipts?: GroupR
         {item.description ? <p>{item.description}</p> : null}
         {note ? <p>Operator wait note · {note.reason}{"\n"}Resume when · {note.resume_when}{"\n"}Guidance only. No automatic wake.</p> : null}
         {editor}
-        <GroupHistory receipts={receipts} itemId={row.id} />
+        {receipts?.length ? <GroupHistory receipts={receipts} itemId={row.id} /> : null}
       </div>
     </details>
   );
@@ -101,19 +138,27 @@ function QueueList({ rows, scope, control, history, editor }: {
 }) {
   const [priority, setPriority] = React.useState("");
   const [holder, setHolder] = React.useState("");
-  const holders = new Map<string, string>();
-  for (const row of rows) if (row.scopes.includes(scope) && row.holder) holders.set(row.holder.key, row.holder.name);
-  if (holder && !holders.has(holder)) holders.set(holder, "Unavailable");
+  const holders = React.useMemo(() => {
+    const options = new Map<string, string>();
+    for (const row of rows) if (row.scopes.includes(scope) && row.holder) options.set(row.holder.key, row.holder.name);
+    if (holder && !options.has(holder)) options.set(holder, "Unavailable");
+    return options;
+  }, [rows, scope, holder]);
   const list = React.useMemo(() => rows.filter(row => row.scopes.includes(scope)
     && (!holder || row.holder?.key === holder)
     && (!priority || row.item.priority === priority)).sort(queueOrder), [rows, priority, holder, scope]);
-  const pages = useRecordPages(list, searchable, {
+  const changeHolder = (value: string) => { setHolder(value); pages.goToPage(0); };
+  const pages = useRecordPages(list, useSearchText(searchable), {
     label: list.length === 1 ? "queue item" : "queue items", size: 30, searchable: true,
     placeholder: "Find work, holder or label", testId: "workgraph-queue-search",
     action: <>
-      {holders.size ? <SelectField label="Holder" value={holder}
+      {holders.size > 12 ? <SearchPicker noun="holder" label="Filter by holder" value={holder}
+        className="cc-filter-chip workgraph__facet" testId="workgraph-queue-holder"
+        caption={holders.get(holder) ?? "All holders"} reset={{ key: "", label: "All holders" }}
+        choices={() => Array.from(holders, ([key, label]) => ({ key, label }))}
+        onChange={changeHolder} /> : holders.size ? <SelectField label="Holder" value={holder}
         options={[{ value: "", label: "All holders" }, ...Array.from(holders, ([value, label]) => ({ value, label }))]}
-        onChange={value => { setHolder(value); pages.goToPage(0); }} /> : null}
+        onChange={changeHolder} /> : null}
       <SelectField label="Priority" value={priority} testId="workgraph-queue-priority"
       options={[{ value: "", label: "All priorities" }, ...["high", "medium", "low"].map(value => ({ value, label: humanizeEnum(value) }))]}
       onChange={value => { setPriority(value); pages.goToPage(0); }} />
@@ -143,17 +188,29 @@ export function WorkGraphQueue({ data, scope, onScope, onReadActivity, dispositi
   disposition?: DispositionApi;
   onRefresh: () => void;
 }) {
-  const result = React.useMemo(() => workQueue(data), [data]);
+  const result = React.useMemo(() => {
+    const queue = workQueue(data);
+    if (!queue) return null;
+    const counts = new Map<QueueScope, number>();
+    const holders = new Set<string>();
+    const keys = new Set<string>();
+    let next: QueueRow | undefined;
+    for (const row of queue.rows) {
+      for (const key of row.scopes) counts.set(key, (counts.get(key) ?? 0) + 1);
+      if (row.scopes.includes("held") && row.holder && row.originalHolder) {
+        holders.add(row.holder.key);
+        keys.add(row.originalHolder.key);
+      }
+      if (row.scopes.includes("ready") && (!next || queueOrder(row, next) < 0)) next = row;
+    }
+    return { ...queue, counts, holderCount: holders.size, keyCount: keys.size, next };
+  }, [data]);
+  const history = React.useMemo(() => groupHistory(result?.rows ?? [],
+    data.supportsDisposition === true ? observer : undefined, data.capturedAt, data.unreadableItemIds),
+    [result, data.supportsDisposition, observer, data.capturedAt, data.unreadableItemIds]);
   if (!result) return <p className="work-queue__note" role="status">Queue unavailable. Refresh the snapshot before comparing claims.</p>;
-  const counts = new Map<QueueScope, number>();
-  for (const row of result.rows) for (const key of row.scopes) counts.set(key, (counts.get(key) ?? 0) + 1);
+  const { counts, holderCount, keyCount, next } = result;
   const missingHistory = data.finishedHeld === false;
-  const held = result.rows.filter(row => row.scopes.includes("held"));
-  const next = result.rows.filter(row => row.scopes.includes("ready")).sort(queueOrder)[0];
-  const holders = new Set(held.map(row => row.holder?.key));
-  const keys = new Set(held.map(row => row.originalHolder?.key));
-  const history = groupHistory(result.rows, data.supportsDisposition === true ? observer : undefined,
-    data.capturedAt, data.unreadableItemIds);
   const editor = (row: QueueRow) => <>
     {recovery?.(row)}
     {updateWait ? <WorkGraphWait key={JSON.stringify([observer, row.item.realm_id, row.item.namespace, row.id, row.item.revision])}
@@ -177,7 +234,7 @@ export function WorkGraphQueue({ data, scope, onScope, onReadActivity, dispositi
         <strong>{QUEUE_HINTS[scope]}</strong>{" "}
         {scope !== "history" ? "Higher priority and recent progress come first within each state. " : ""}
         Only observed runs count as executing. Evidence times cover the activity window.
-        {held.length ? <strong> {plural(holders.size, "holder")} across {plural(keys.size, "claim key")}.</strong> : null}
+        {holderCount ? <strong> {plural(holderCount, "holder")} across {plural(keyCount, "claim key")}.</strong> : null}
         {result.incomplete || data.truncated || data.liveComplete === false ? " Counts cover only loaded, identifiable items." : null}
         {data.activity?.state === "failed" ? " Activity unavailable." : data.activity?.cut ? " Activity incomplete." : null}
         {onReadActivity ? (
@@ -187,7 +244,7 @@ export function WorkGraphQueue({ data, scope, onScope, onReadActivity, dispositi
           </Button>
         ) : null}
       </div>
-      {scope === "history" ? <GroupHistory receipts={history.recent} /> : null}
+      {scope === "history" && history.recent.length ? <PagedHistory key={observer} receipts={history.recent} /> : null}
       {scope === "history" && missingHistory
         ? <p className="work-queue__note" role="status">Finished rows are not loaded yet.</p>
         : disposition && scope !== "history" ? (

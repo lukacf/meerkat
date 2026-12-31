@@ -30,10 +30,9 @@ name: Meta release
 #     candidate may therefore build before Core's tag exists, and a lockstep
 #     release from one commit always qualifies. Registry mode (building in
 #     the floor-check scratch workspace) is not wired in this draft;
-#   - the gateways build with the named profile `release-meta` (Meta's former
-#     [profile.release]: opt-level 1, opt-level 0 for the mega crates), which
-#     the root Cargo.toml defines; the old step that appended overrides to
-#     Cargo.toml is gone;
+#   - the gateways build with the release-meta profile in the root Cargo.toml.
+#     Its package overrides optimize session and memory operations while
+#     limiting compile cost for the largest dependencies.
 #   - crates publish through scripts/release-publish-rust-crates.sh with
 #     MEERKAT_RELEASE_CRATE_LIST=scripts/release-meta-crates.sh and
 #     MEERKAT_CRATE_PUBLISH_PATCH=false, bound to the checksums
@@ -1332,10 +1331,9 @@ jobs:
           echo "$!" >"${RUNNER_TEMP}/gateway-memory.pid"
           echo "${sampler} reads the memory every 60 seconds; the step after the build prints the readings"
 
-      # The named profile carries Meta's former [profile.release] (opt-level 1;
-      # opt-level 0 for meerkat-core, meerkat-runtime, meerkat-mob,
-      # meerkat-live and meerkat-machine-schema). Core's own release profile
-      # is untouched. Output: target/<target>/release-meta/.
+      # The release-meta profile sets level 3 for meerkat-core, meerkat-memory,
+      # hnsw_rs and anndists. Runtime, Mob, Live and the machine schema stay
+      # at level 0. Core's release profile is independent.
       - name: Build gateway binaries
         shell: bash
         env:

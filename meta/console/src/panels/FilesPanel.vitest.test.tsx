@@ -149,6 +149,66 @@ describe("Files", () => {
     expect(screen.queryByText(/report.bin|statement|private content|member\/0001/)).toBeNull();
   });
 
+  it("filters a full page locally without reformatting rows on input or unrelated console updates", async () => {
+    const files = Array.from({ length: 40 }, (_, i) => ({
+      ...item, filename: `Report-${i}.bin`, file: { ...item.file, artifact_id: `report-${i}` },
+    }));
+    routes.list = () => json({ files });
+    const panel = render(<FilesPanel {...args} />);
+    const search = await screen.findByRole("searchbox", { name: "Filter this page by name" });
+    const format = vi.spyOn(Date.prototype, "toLocaleString");
+    panel.rerender(<FilesPanel {...args} agents={[]} />);
+    fireEvent.change(search, { target: { value: "report" } });
+    fireEvent.change(search, { target: { value: " REPORT-3 " } });
+    expect(format).not.toHaveBeenCalled();
+    expect(screen.getByRole("status")).toHaveTextContent("11 of 40 files on this page");
+    expect(screen.queryByText("Report-2.bin")).toBeNull();
+    fireEvent.change(search, { target: { value: "absent" } });
+    expect(screen.getByRole("status")).toHaveTextContent("No matching files on this page.");
+    fireEvent.change(search, { target: { value: "" } });
+    expect(screen.getByText("Report-2.bin")).toBeTruthy();
+    expect(calls.map(call => call.route)).toEqual(["list", "usage"]);
+    routes.stat = () => json(files[3]);
+    fireEvent.click(screen.getByText("Report-3.bin"));
+    await screen.findByRole("heading", { name: "Report-3.bin" });
+    expect(calls.find(call => call.route === "stat")?.body).toEqual({ file: files[3].file });
+  });
+
+  it("returns to the same page from details and rechecks the previous page without replaying earlier pages", async () => {
+    const second = { ...item.file, revision: 2 };
+    routes.list = ({ after }) => json({ files: [item], next_cursor: !after ? item.file : after.revision === 3 ? second : null });
+    render(<FilesPanel {...args} />);
+    fireEvent.click(await screen.findByText("Next page"));
+    fireEvent.click(await screen.findByText("Next page"));
+    fireEvent.click(await screen.findByText("report.bin"));
+    await screen.findByRole("heading", { name: "report.bin" });
+    fireEvent.click(screen.getByText("All files"));
+    await screen.findByText("Previous page");
+    routes.list = () => json({ files: [{ ...item, filename: "updated.bin" }] });
+    fireEvent.click(screen.getByText("Previous page"));
+    await screen.findByText("updated.bin");
+    expect(screen.queryByText("report.bin")).toBeNull();
+    fireEvent.click(screen.getByText("First page"));
+    await screen.findByText("updated.bin");
+    expect(calls.filter(call => call.route === "list").map(call => (call.body as { after?: unknown }).after))
+      .toEqual([undefined, item.file, second, second, item.file, undefined]);
+  });
+
+  it("drops old rows and offers a fresh first page when the return cursor no longer works", async () => {
+    routes.list = () => json({ files: [item], next_cursor: item.file });
+    render(<FilesPanel {...args} />);
+    fireEvent.click(await screen.findByText("Next page"));
+    fireEvent.click(await screen.findByText("report.bin"));
+    await screen.findByRole("heading", { name: "report.bin" });
+    routes.list = ({ after }) => after ? json({ code: "denied" }, 403) : json({ files: [] });
+    fireEvent.click(screen.getByText("All files"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("File unavailable");
+    expect(screen.queryByText("report.bin")).toBeNull();
+    fireEvent.click(screen.getByText("First page"));
+    await screen.findByText("No files to show.");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("keeps a selection made before the first passive effect and clears a removed member", async () => {
     const onChange = vi.fn();
     const api = filesClient(scope);

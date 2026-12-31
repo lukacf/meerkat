@@ -33996,6 +33996,19 @@ button.workgraph-drawer__link-title:focus-visible {
   align-items: end;
   gap: 4px;
 }
+.decision-ledger__outcome {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: end;
+  gap: 6px;
+}
+.decision-ledger__outcome strong {
+  color: var(--_cc-foreground);
+}
+.decision-ledger__outcome [data-verdict=rejected] {
+  color: var(--_cc-negative-ink);
+}
 .decision-ledger__list .cc-time {
   font-variant-numeric: tabular-nums;
 }
@@ -34006,6 +34019,15 @@ button.workgraph-drawer__link-title:focus-visible {
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+.decision-ledger__related.cc-btn {
+  max-width: 100%;
+  height: auto;
+  padding-block: 5px;
+  line-height: 1.35;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
 }
 .decision-ledger__citation {
   display: flex;
@@ -34074,7 +34096,17 @@ button.workgraph-drawer__link-title:focus-visible {
 .decision-ledger__actions .cc-btn--danger {
   margin-inline-start: auto;
 }
-@container cc-panel (max-width: 880px) {
+@container cc-panel (min-width: 540px) and (max-width: 990px) {
+  .decision-ledger__filters .cc-filterbar__search {
+    max-width: none;
+    flex-basis: 160px;
+  }
+  .decision-ledger__filters .cc-filterbar__strip {
+    order: 1;
+    flex-basis: 100%;
+  }
+}
+@container cc-panel (max-width: 539px) {
   .decision-ledger__filters.cc-filterbar {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
@@ -34090,8 +34122,10 @@ button.workgraph-drawer__link-title:focus-visible {
     position: static;
     grid-area: 1 / 2;
   }
-  .decision-ledger__filters .cc-filterbar__strip {
+  .decision-ledger__filters :is(.cc-seg, .cc-filterbar__strip) {
     grid-column: 1 / -1;
+    justify-self: start;
+    max-width: 100%;
   }
   .decision-ledger__filters .cc-filterbar__chips {
     flex-wrap: nowrap;

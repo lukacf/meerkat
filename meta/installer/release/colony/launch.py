@@ -64,8 +64,13 @@ def verify_bundle(root: Path) -> dict:
             or not isinstance(manifest["commit"], str) or not re.fullmatch("[0-9a-f]{40}", manifest["commit"])
             or type(manifest["files"]) is not dict or not REQUIRED <= manifest["files"].keys()):
         raise ValueError("Invalid or incomplete colony manifest.")
-    target = {("linux", "x86_64"): "linux-x86_64", ("darwin", "arm64"): "macos-arm64"}.get(
-        (sys.platform, platform.machine()))
+    # Resolve the host before importing anything from the unverified bundle.
+    target = {
+        ("linux", "x86_64"): "linux-x86_64",
+        ("linux", "aarch64"): "linux-arm64",
+        ("darwin", "arm64"): "macos-arm64",
+        ("darwin", "x86_64"): "macos-x86_64",
+    }.get((sys.platform, platform.machine()))
     if not target or manifest["target"] != target:
         raise ValueError("Choose the colony download for this operating system and CPU.")
     files = manifest["files"]

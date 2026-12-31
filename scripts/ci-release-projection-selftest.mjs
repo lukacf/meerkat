@@ -1065,19 +1065,80 @@ process.stdout.write(JSON.stringify(fixture[path]));
     assert.match(budget.stdout, /^\| Unit tests \(xtask\) \| 2 \| 3 \| 297 \| 327 \| 300 \| 297 \| success \|$/m, "the re-run row was not held");
   }
 
+  // Archive partitions share a display prefix with ordinary unit waves.
+  // Only the exact planned names wait for the entire archive build matrix.
+  {
+    const plan = extractStepEnv(workflow, "Enforce lane execution budget");
+    assert.equal(plan.MAIN_ARCHIVE_BUILD_MATRIX, "${{ needs.changes.outputs.main_archive_build_matrix }}");
+    assert.equal(plan.MAIN_ARCHIVE_RUN_MATRIX, "${{ needs.changes.outputs.main_archive_run_matrix }}");
+    assert.equal(jobName("main-unit-archive-build"), "Main unit build (${{ matrix.name }})");
+    assert.equal(jobName("main-unit-archive-run"), "Main unit tests (${{ matrix.name }})");
+    const archiveEnv = {
+      ENFORCE_BUDGET: "false",
+      MAIN_ARCHIVE_BUILD_MATRIX: JSON.stringify({ include: [{ name: "mob" }, { name: "mob[openai-live]" }] }),
+      MAIN_ARCHIVE_RUN_MATRIX: JSON.stringify({ include: [{ name: "mob 1/2" }, { name: "mob 2/2" }] }),
+    };
+    // Model run 52844397392's 3244 s build queues and 193 s partition.
+    // Previously the partition reported 4283 s after queue adjustment.
+    const prerequisites = [
+      job(budgetEnv.CLASSIFICATION_JOB_NAME, 1, 3, 57),
+      job(budgetEnv.STAGGER_JOB_NAME, 57, 60, 95),
+      job("Main unit build (mob)", 57, 3301, 4069),
+      job("Main unit build (mob[openai-live])", 57, 3301, 4095),
+    ];
+    const partition = job("Main unit tests (mob 2/2)", 4095, 4097, 4290);
+    budget = runBudget([0], [
+      ...prerequisites, job("Main unit tests (mob)", 95, 98, 128), partition,
+    ], archiveEnv);
+    assert.equal(budget.status, 0, budget.stdout + budget.stderr);
+    assert.equal(budget.outputs.budget_verdict, "queue_delayed", budget.stdout);
+    assert.equal(budget.outputs.queue_seconds, "3248");
+    assert.equal(budget.outputs.terminal_excluding_queue_seconds, "1042");
+    assert.match(budget.stdout, /^\| Main unit tests \(mob 2\/2\) \| 1 \| 2 \| 193 \| 1041 \| 4290 \| 1042 \| success \|$/m);
+    assert.match(budget.stdout, /^\| Main unit tests \(mob\) \| 1 \| 3 \| 30 \| 119 \| 128 \| 120 \| success \|$/m);
+
+    // Genuine overruns still count and PR enforcement never uses these matrices.
+    budget = runBudget([0], [...prerequisites, job(partition.name, 4095, 4097, 4340)], archiveEnv);
+    assert.equal(budget.outputs.exec_path_seconds, "1091");
+    assert.equal(budget.outputs.budget_verdict, "exec_over_budget");
+    budget = runBudget([0], [...prerequisites, partition], { ...archiveEnv, ENFORCE_BUDGET: "true" });
+    assert.equal(budget.status, 1, budget.stdout + budget.stderr);
+    assert.equal(budget.outputs.terminal_excluding_queue_seconds, "4283");
+    assert.equal(budget.outputs.budget_verdict, "runaway");
+
+    // The longest compile and last completion can be different builds.
+    // Neither inherits the stagger, and parallel queues are never summed.
+    budget = runBudget([0], [
+      job(budgetEnv.CLASSIFICATION_JOB_NAME, 0, 5, 35),
+      job(budgetEnv.STAGGER_JOB_NAME, 35, 135, 165),
+      job("Main unit build (mob)", 35, 45, 645),
+      job("Main unit build (mob[openai-live])", 35, 3035, 3235),
+      job("Main unit tests (mob 1/2)", 3235, 3237, 3430),
+    ], archiveEnv);
+    assert.match(budget.stdout, /^\| Main unit tests \(mob 1\/2\) \| 1 \| 2 \| 193 \| 823 \| 3430 \| 423 \| success \|$/m);
+
+    // A partition re-run keeps the build time but starts a fresh terminal clock.
+    budget = runBudget([0, 5000], [
+      ...prerequisites, job(partition.name, 5000, 5002, 5195),
+    ], archiveEnv);
+    assert.match(budget.stdout, /^\| Main unit tests \(mob 2\/2\) \| 2 \| 2 \| 193 \| 1041 \| 195 \| 193 \| success \|$/m);
+    budget = runBudget([0], [...prerequisites.slice(0, 3), partition], archiveEnv);
+    assert.equal(budget.status, 0, budget.stdout + budget.stderr);
+    assert.match(budget.stdout, /::warning::.*missing completed main unit archive build/);
+  }
+
   // Meta CI's gate runs this same step (.github/workflows/meta-ci.yml), byte
   // for byte, with its own job names, and names the jobs its lanes wait for
   // besides the classification (LANE_UPSTREAMS): such a lane's execution
   // path is its own run time plus the longest path among them, and its path
-  // queue that path's queue. This workflow sets no LANE_UPSTREAMS, so its
-  // paths are the classification's and the stagger job's, as above.
+  // queue that path's queue. Core uses the exact plan above.
   const metaWorkflow = readFileSync(resolve(root, ".github/workflows/meta-ci.yml"), "utf8");
   assert.equal(
     extractStepRun(metaWorkflow, "Enforce lane execution budget").trimEnd(),
     budgetStep.trimEnd(),
     "meta-ci.yml's gate runs ci.yml's budget step unchanged",
   );
-  assert.equal(budgetEnv.LANE_UPSTREAMS, undefined, "ci.yml's lanes wait for no other lane");
+  assert.equal(budgetEnv.LANE_UPSTREAMS, undefined, "Core uses the planned archive rows");
   const metaEnv = Object.fromEntries(
     Object.entries(extractStepLiteralEnv(metaWorkflow, "Enforce lane execution budget"))
       .map(([key, value]) => [key, value.replace(/^"(.*)"$/, "$1")]),

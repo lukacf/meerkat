@@ -78,9 +78,9 @@ const overview: MemoryScopeOverview[] = [
 
 type PanelProps = Partial<React.ComponentProps<typeof MemoryPanel>>;
 
-function renderPanel(props: PanelProps = {}) {
+function panel(props: PanelProps) {
   const directory = createAgentDirectory([{ id: "billing", label: "Billing" }, { id: "shipping", label: "Shipping" }]);
-  return render(
+  return (
     <AgentDirectoryProvider directory={directory}>
       <MemoryPanel
         records={records}
@@ -96,8 +96,12 @@ function renderPanel(props: PanelProps = {}) {
         onClearDetail={() => undefined}
         {...props}
       />
-    </AgentDirectoryProvider>,
+    </AgentDirectoryProvider>
   );
+}
+
+function renderPanel(props: PanelProps = {}) {
+  return render(panel(props));
 }
 
 function text(view: ReturnType<typeof render>, testId: string): string {
@@ -114,6 +118,54 @@ describe("Memory panel v2", () => {
     expect(view.queryByTestId("memory-unavailable") === null).toBe(false);
     expect(view.queryByTestId("memory-tab:holdings")).toBeNull();
     expect(/no access/i.test(text(view, "memory-panel"))).toBe(false);
+  });
+
+  it("finishes a slow trust check across identical refreshes and cancels obsolete checks", async () => {
+    const cursors: unknown[] = [];
+    const pending: Array<(result: MemoryPanelRecordsResult | null) => void> = [];
+    const onQueryRecords = (params: Record<string, unknown>) => {
+      cursors.push(params.cursor);
+      return new Promise<MemoryPanelRecordsResult | null>(resolve => pending.push(resolve));
+    };
+    const refresh = (rows = records) => panel({ onQueryRecords, records: rows.map(row => ({ ...row })) });
+    const view = render(refresh());
+    const verdict = () => view.getByTestId("memory-verdict:lattice").getAttribute("data-status");
+    const finish = (rows: MemoryPanelRecord[], next_cursor: string | null = null) =>
+      act(async () => pending.shift()!({ records: rows, realms: ["ops"], next_cursor }));
+
+    await finish([tip], "older");
+    view.rerender(refresh());
+    view.rerender(refresh());
+    expect(cursors).toEqual([undefined, "older"]);
+    await finish([middle, oldest]);
+    expect(verdict()).toBe("holding");
+    view.rerender(refresh());
+    expect(cursors).toHaveLength(2);
+
+    view.rerender(refresh([middle]));
+    expect(view.getByTestId("memory-verdict-recheck:lattice")).toBeInTheDocument();
+    view.rerender(refresh([oldest]));
+    await finish([middle], "obsolete");
+    expect(cursors).toEqual([undefined, "older", undefined, undefined]);
+    await finish([oldest]);
+    expect(verdict()).toBe("holding");
+    expect(view.queryByTestId("memory-verdict-recheck:lattice")).toBeNull();
+  });
+
+  it("retries a denied trust check on refresh and stops reading after leaving Holdings", async () => {
+    const pending: Array<(result: MemoryPanelRecordsResult | null) => void> = [];
+    const onQueryRecords = () => new Promise<MemoryPanelRecordsResult | null>(resolve => pending.push(resolve));
+    const view = renderPanel({ onQueryRecords });
+    await act(async () => pending.shift()!(null));
+    view.rerender(panel({ onQueryRecords, records: [...records] }));
+    expect(pending).toHaveLength(1);
+    fireEvent.click(view.getByTestId("memory-tab:records"));
+    await act(async () => pending.shift()!({ records: [tip], realms: ["ops"], next_cursor: "older" }));
+    expect(pending).toHaveLength(0);
+    fireEvent.click(view.getByTestId("memory-tab:holdings"));
+    expect(pending).toHaveLength(1);
+    await act(async () => pending.shift()!({ records, realms: ["ops"], next_cursor: null }));
+    expect(view.getByTestId("memory-verdict:lattice").getAttribute("data-status")).toBe("holding");
   });
 
   it("shows dream runs withheld by access calmly, never as no dream yet", () => {

@@ -23,6 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - The standalone installer recognizes 0.9.41 Python wheels. The supported
   native host pairs are unchanged.
 
+### Fixed
+
+- Opening another tab to list saved Forge setups no longer interrupts a
+  write in progress. Forge can also recover an interrupted setup write
+  when listing saved setups.
+- Reopening Forge keeps the original launcher in control of its home
+  directory. Cleanup removes only the launcher's own temporary files.
+
 ## [0.9.40] - 2026-12-29
 
 ### Changed

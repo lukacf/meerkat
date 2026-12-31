@@ -248,58 +248,75 @@ function spawnedByOf(agent: ConsoleAgent, lineage?: Readonly<Record<string, stri
   return (lineage?.[agentKey(agent)] || agent.labels?.spawned_by || "").trim();
 }
 
-/** Everything one card, row and drawer show about an agent. */
-interface RosterEntry {
+/** Fields shared by the filters and the virtual window. */
+interface RosterMember {
+  index: number;
   agent: ConsoleAgent;
   key: string;
   name: string;
   bucket: Bucket;
-  activity: AgentActivity;
-  health: AgentHealth;
-  working: boolean;
   retired: boolean;
   /** Canonical parent key for helpers and side chats, empty on long-lived agents. */
   parent: string;
-  status: { word: string; tone: Tone };
-  now: AgentNowLine;
-  peers: string[];
   /** The agent that started this helper, when known. */
   spawnedBy: string;
 }
 
-function rosterEntry(
-  agent: ConsoleAgent,
-  section: Bucket,
-  ledger: ActivityLedgerReader,
-  nowMs: number,
-  spawnedBy: string,
-  byReference: ReadonlyMap<string, ConsoleAgent>,
-): RosterEntry {
-  const parent = agentParentReference(agent, spawnedBy);
-  const knownParent = parent && byReference.get(parent);
+interface RosterState {
+  health: AgentHealth;
+  working: boolean;
+}
+
+interface RosterDetails extends RosterMember, RosterState {
+  status: { word: string; tone: Tone };
+  activity: AgentActivity;
+  now: AgentNowLine;
+  peers: string[];
+}
+
+// Count the whole team, including offscreen members. Keep this separate
+// from the directory so live updates can reuse the virtual row layout.
+function rosterActivitySummary(directory: RosterMember[], ledger: ActivityLedgerReader) {
+  let members = 0, working = 0, problems = 0, critical = 0, idle = 0;
+  let helpers = 0, workingLongLived = 0, degradedCount = 0, repairCount = 0, brokenCount = 0;
+  const states = directory.map(({ agent, key, retired, parent }) => {
+    const run = { openRun: Boolean(key && ledger.hasOpenRun(key)) };
+    const health = agentHealthOf(agent, run);
+    const busy = agentWorking(agent, run);
+    if (!retired) {
+      members++;
+      if (parent) helpers++;
+      if (busy) {
+        working++;
+        if (!parent) workingLongLived++;
+      } else if (!health.problem) idle++;
+      if (health.problem) {
+        problems++;
+        if (health.tone === "crit") critical++;
+        if (health.kind === "degraded") degradedCount++;
+        if (health.kind === "needs_repair") repairCount++;
+        if (health.kind === "broken") brokenCount++;
+      }
+    }
+    return { health, working: busy };
+  });
+  return { states, members, working, problems, critical, idle, helpers, workingLongLived, degradedCount, repairCount, brokenCount };
+}
+
+function rosterDetails(entry: RosterMember, state: RosterState, ledger: ActivityLedgerReader, nowMs: number): RosterDetails {
+  const { agent } = entry;
   const activity = agentActivity(ledger, agent, nowMs);
-  const health = agentHealthOf(agent, activity);
-  const working = agentWorking(agent, activity);
   return {
-    agent,
-    key: agentKey(agent),
-    name: agentDisplayTitle(agent),
-    bucket: section,
+    ...entry,
+    ...state,
+    status: rosterStatus(state.health, agent, state.working),
     activity,
-    health,
-    working,
-    retired: isRetired(agent),
-    parent: knownParent ? agentKey(knownParent) : parent,
-    status: rosterStatus(health, agent, working),
     now: agentNowLine(agent, activity, nowMs),
     peers: [...new Set((agent.wired_to || []).map(peerKey).filter(Boolean))],
-    spawnedBy,
   };
 }
 
-function matchesState(entry: RosterEntry, filter: StateFilter | null): boolean {
-  if (!filter) return true;
-  if (entry.retired) return false;
+function matchesState(entry: RosterState, filter: StateFilter): boolean {
   if (filter === "working") return entry.working;
   if (filter === "attention") return entry.health.problem;
   return !entry.working && !entry.health.problem;
@@ -350,12 +367,12 @@ export function RosterPanel({
     if (selectedMemberId) setSel(selectedMemberId);
   }, [selectedMemberId]);
 
-  // The ledger's version and the clock re-derive the entries. Each agent's
+  // Keep the directory stable across ledger updates. Each agent's
   // section comes from the one section rule the sidebar and the topology use,
   // over its spawn chain (a helper is listed with the agent that started it).
   const sectionRule = agentSectionRuleFor(agentListConfig);
   const findPeer = React.useMemo(() => peerDirectory(agents), [agents]);
-  const entries = React.useMemo(() => {
+  const directory = React.useMemo<RosterMember[]>(() => {
     const byReference = new Map<string, ConsoleAgent>();
     for (const agent of agents) {
       for (const reference of [agentKey(agent), agent.member_id, agent.identity]) {
@@ -368,46 +385,55 @@ export function RosterPanel({
       const parent = agent ? byReference.get(spawnedByOf(agent, lineage)) : undefined;
       return parent && parent.member_id !== memberId ? parent : undefined;
     };
-    return agents.map((agent) =>
-      rosterEntry(agent, sectionRule.sectionOf(spawnChain(agent, parentOf)), ledger, nowMs, spawnedByOf(agent, lineage), byReference));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [agents, ledger.version, nowMs, lineage, sectionRule]);
+    return agents.map((agent, index) => {
+      const spawnedBy = spawnedByOf(agent, lineage);
+      const parent = agentParentReference(agent, spawnedBy);
+      const knownParent = parent && byReference.get(parent);
+      return {
+        index,
+        agent,
+        key: agentKey(agent),
+        name: agentDisplayTitle(agent),
+        bucket: sectionRule.sectionOf(spawnChain(agent, parentOf)),
+        retired: isRetired(agent),
+        parent: knownParent ? agentKey(knownParent) : parent,
+        spawnedBy,
+      };
+    });
+  }, [agents, lineage, sectionRule]);
 
   const buckets = React.useMemo(() => {
     const counts = new Map<Bucket, number>();
-    for (const entry of entries) counts.set(entry.bucket, (counts.get(entry.bucket) || 0) + 1);
+    for (const entry of directory) counts.set(entry.bucket, (counts.get(entry.bucket) || 0) + 1);
     return orderSections(counts.keys(), sectionRule.order).map((bucket) => ({ bucket, count: counts.get(bucket) || 0 }));
-  }, [entries, sectionRule]);
+  }, [directory, sectionRule]);
+
+  const {
+    states, members, working, problems, critical, idle, helpers, workingLongLived, degradedCount, repairCount, brokenCount,
+  } = React.useMemo(() => rosterActivitySummary(directory, ledger), [directory, ledger]);
+  const filterStates = stateFilter ? states : null;
+  const searching = Boolean(query.trim());
+  const searchIndex = React.useMemo(() => searching ? directory.map(({ agent, name, bucket }) =>
+    `${name} ${agent.label} ${agent.role || ""} ${agent.kind || ""} ${agent.group || ""} ${agent.presentation_group || ""} ${bucket} ${agent.labels?.console_group || ""} ${agent.labels?.group || ""} ${agent.member_id} ${agent.identity || ""}`.toLowerCase(),
+  ) : null, [directory, searching]);
 
   const rows = React.useMemo(() => {
+    if (!searchIndex && membership === "all" && !group && !stateFilter) return directory;
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    return entries.filter((entry) => {
+    return directory.filter((entry, index) => {
       if (membership === "retired" && !entry.retired) return false;
       if (membership === "long-lived" && (entry.retired || entry.parent)) return false;
       if (membership === "helpers" && (entry.retired || !entry.parent || (parent && parent !== entry.parent))) return false;
       if (group && entry.bucket !== group) return false;
-      if (!matchesState(entry, stateFilter)) return false;
-      if (!words.length) return true;
-      const agent = entry.agent;
-      const hay = `${entry.name} ${agent.label} ${agent.role || ""} ${agent.kind || ""} ${agent.group || ""} ${agent.presentation_group || ""} ${entry.bucket} ${agent.labels?.console_group || ""} ${agent.labels?.group || ""} ${agent.member_id} ${agent.identity || ""}`.toLowerCase();
-      return words.every(word => hay.includes(word));
+      if (stateFilter && filterStates && (entry.retired || !matchesState(filterStates[index], stateFilter))) return false;
+      return !searchIndex || words.every(word => searchIndex[index].includes(word));
     });
-  }, [entries, query, group, stateFilter, membership, parent]);
+  }, [directory, query, searchIndex, group, stateFilter, filterStates, membership, parent]);
 
-  const members = entries.filter((entry) => !entry.retired);
-  const working = members.filter((entry) => entry.working);
-  const problems = members.filter((entry) => entry.health.problem);
-  const critical = problems.filter((entry) => entry.health.tone === "crit").length;
-  const warning = problems.length - critical;
-  const degradedCount = problems.filter((entry) => entry.health.kind === "degraded").length;
-  const repairCount = problems.filter((entry) => entry.health.kind === "needs_repair").length;
-  const brokenCount = problems.filter((entry) => entry.health.kind === "broken").length;
+  const warning = problems - critical;
   const stalledCount = critical - brokenCount;
-  const idle = members.filter((entry) => !entry.working && !entry.health.problem).length;
-  const retiredCount = entries.length - members.length;
-  const helpers = members.filter((entry) => entry.parent).length;
-  const longLived = members.length - helpers;
-  const workingLongLived = working.filter((entry) => !entry.parent).length;
+  const retiredCount = directory.length - members;
+  const longLived = members - helpers;
   const teamEnd = hourCeiling(nowMs);
   const teamTurnsToday = React.useMemo(
     () => ledger.totals(null, { sinceMs: localDayStart(nowMs), untilMs: nowMs }).turnsStarted,
@@ -420,7 +446,8 @@ export function RosterPanel({
     [ledger.version, teamEnd],
   );
 
-  const active = entries.find((entry) => entry.agent.member_id === sel) ?? null;
+  const active = React.useMemo(() => directory.find(entry => entry.agent.member_id === sel), [directory, sel]);
+  const detailsFor = (member: RosterMember) => rosterDetails(member, states[member.index], ledger, nowMs);
 
   const select = (agent: ConsoleAgent) => {
     setSel(agent.member_id);
@@ -454,7 +481,7 @@ export function RosterPanel({
   // A live roster can lose its last helper or even an entire group while
   // filters are applied. Keep those controls available to lift the filter.
   const showTypes = helpers > 0 || retiredCount > 0 || membership !== "all";
-  const byType: Record<Membership, number> = { all: entries.length, "long-lived": longLived, helpers, retired: retiredCount };
+  const byType: Record<Membership, number> = { all: directory.length, "long-lived": longLived, helpers, retired: retiredCount };
   const types = (Object.keys(byType) as Membership[]).filter(id => byType[id] || membership === id).map(id => ({
     id, label: TYPE_NAMES[id], count: byType[id], testId: `roster-type:${id}`,
   }));
@@ -464,7 +491,7 @@ export function RosterPanel({
   }, [findPeer]);
   const parentChoices = React.useCallback(() => {
     const counts = new Map<string, number>();
-    for (const entry of entries) {
+    for (const entry of directory) {
       if (!entry.retired && entry.parent) counts.set(entry.parent, (counts.get(entry.parent) || 0) + 1);
     }
     return Array.from(counts, ([key, count]) => {
@@ -472,10 +499,10 @@ export function RosterPanel({
       const detail = label === key ? undefined : key;
       return { key, label, detail, count, search: `${label} ${key} ${findPeer(key)?.member_id || ""}`.toLowerCase() };
     }).sort((a, b) => compareDisplayNames(a.label, b.label));
-  }, [entries, findPeer, parentName]);
+  }, [directory, findPeer, parentName]);
 
   const groups: SegmentOption<Bucket>[] = [
-    { id: "", label: "All", ariaLabel: "All", count: entries.length, testId: "roster-group:all" },
+    { id: "", label: "All", ariaLabel: "All", count: directory.length, testId: "roster-group:all" },
     ...buckets.map(({ bucket, count }) => ({ id: bucket, label: bucket, ariaLabel: bucket, count, testId: `roster-group:${bucket.toLowerCase()}` })),
   ];
   const showGroups = buckets.length > 1 || group !== "";
@@ -500,10 +527,10 @@ export function RosterPanel({
 
   const summary: Array<SummaryFact | null> = [
     filtered ? { key: "matches", text: plural(rows.length, "match", "matches"), testId: "roster-summary:matches" } : null,
-    { key: "agents", text: plural(members.length, "agent") + (retiredCount ? " on team" : ""), testId: "roster-summary:agents" },
-    working.length ? { key: "working", text: `${working.length} working`, tone: "live", testId: "roster-summary:working" } : null,
-    problems.length
-      ? { key: "attention", text: `${problems.length} need${problems.length === 1 ? "s" : ""} attention`, tone: critical ? "crit" : "warn", testId: "roster-summary:attention" }
+    { key: "agents", text: plural(members, "agent") + (retiredCount ? " on team" : ""), testId: "roster-summary:agents" },
+    working ? { key: "working", text: `${working} working`, tone: "live", testId: "roster-summary:working" } : null,
+    problems
+      ? { key: "attention", text: `${problems} need${problems === 1 ? "s" : ""} attention`, tone: critical ? "crit" : "warn", testId: "roster-summary:attention" }
       : null,
     retiredCount ? { key: "retired", text: `${retiredCount} retired`, testId: "roster-summary:retired" } : null,
   ];
@@ -513,20 +540,26 @@ export function RosterPanel({
     onDensityChange: setDensity,
     showTechnicalIds: showIds,
     onShowTechnicalIdsChange: setShowIds,
-    getCopyData: () => entries.map((entry) => ({
-      identity: entry.agent.identity,
-      member_id: entry.agent.member_id,
-      name: entry.name,
-      status: entry.status.word,
-      health: entry.health.kind,
-      working: entry.working,
-      today: entry.activity.today,
-    })),
+    getCopyData: () => {
+      const window = { sinceMs: localDayStart(nowMs), untilMs: nowMs };
+      return directory.map(({ agent, name, key, index }) => {
+        const { health, working } = states[index];
+        return {
+          identity: agent.identity,
+          member_id: agent.member_id,
+          name,
+          status: rosterStatus(health, agent, working).word,
+          health: health.kind,
+          working,
+          today: key ? ledger.totals(key, window) : agentActivity(null, agent, nowMs).today,
+        };
+      });
+    },
     testIdPrefix: "roster",
   });
 
   const empty = rows.length === 0 ? (
-    entries.length === 0 ? (
+    directory.length === 0 ? (
       <EmptyState
         illustration="agents"
         title="No agents yet"
@@ -545,10 +578,10 @@ export function RosterPanel({
     )
   ) : null;
 
-  const cardFor = (entry: RosterEntry) => (
+  const cardFor = (entry: RosterMember) => (
     <RosterCard
       key={entry.agent.member_id}
-      entry={entry}
+      entry={detailsFor(entry)}
       findPeer={findPeer}
       selected={detailOpen && active?.agent.member_id === entry.agent.member_id}
       onSelect={() => select(entry.agent)}
@@ -560,8 +593,11 @@ export function RosterPanel({
     />
   );
 
-  const rowFor = (entry: RosterEntry) => {
-    const { agent, activity } = entry;
+  const rowFor = (entry: RosterMember) => {
+    const { agent } = entry;
+    const { health, working } = states[entry.index];
+    const status = rosterStatus(health, agent, working);
+    const activity = agentActivity(ledger, agent, nowMs);
     const identity = agent.identity || agent.member_id;
     return (
       <EntityRow
@@ -569,15 +605,15 @@ export function RosterPanel({
         kind="agent"
         testId={`roster-row:${agent.member_id}`}
         className={entry.retired ? "roster__row is-retired" : "roster__row"}
-        dataAttributes={{ "data-state": stateWord(agent) || "unknown", "data-health": agent.progress?.health || undefined, "data-status": entry.health.kind }}
-        mark={<AgentAvatar name={entry.name} size={22} live={entry.working} />}
+        dataAttributes={{ "data-state": stateWord(agent) || "unknown", "data-health": agent.progress?.health || undefined, "data-status": health.kind }}
+        mark={<AgentAvatar name={entry.name} size={22} live={working} />}
         title={<span title={identity}><NumberedName>{entry.name}</NumberedName></span>}
         activateLabel={entry.name}
         subtitle={joinMeta(roleWords(agent), rosterActivity(agent)) || undefined}
         trend={{
           values: activity.hourly,
           label: seriesWords(activity.hourly, activity.endMs, "event"),
-          live: entry.working,
+          live: working,
           kind: "bars",
         }}
         figures={showIds ? [
@@ -585,19 +621,19 @@ export function RosterPanel({
             tail={identity.includes("/") ? Math.min(14, identity.length - identity.lastIndexOf("/")) : undefined}
             copyLabel={`Copy identity of ${entry.name}`} />,
         ] : undefined}
-        status={<StatusPill tone={entry.status.tone} variant="quiet">{entry.status.word}</StatusPill>}
+        status={<StatusPill tone={status.tone} variant="quiet">{status.word}</StatusPill>}
         time={activity.lastActivityMs ? <RelativeTime value={activity.lastActivityMs} /> : undefined}
         selected={detailOpen && active?.agent.member_id === agent.member_id}
-        live={entry.working}
+        live={working}
         onActivate={() => select(agent)}
       />
     );
   };
 
-  const agentDrawer = active ? (
+  const agentDrawer = active && detailOpen ? (
     <RosterDrawer
       key={active.agent.member_id}
-      entry={active}
+      entry={detailsFor(active)}
       findPeer={findPeer}
       nowMs={nowMs}
       canResetLifecycle={canResetLifecycle}
@@ -727,12 +763,12 @@ export function RosterPanel({
         }}
         menu={{ label: "More actions for Roster", items: menuItems, triggerTestId: "roster-menu" }}
       />
-      {entries.length ? (
+      {directory.length ? (
         <GlanceStrip ariaLabel="Roster at a glance" testId="roster-glance">
           <FigureTile
             hero
             label="Agents"
-            value={members.length}
+            value={members}
             meter={({ width: room }) => {
               // The helpers are at the end of the bar. Draw the full
               // population in the space left by the actual figure.
@@ -742,21 +778,21 @@ export function RosterPanel({
                   filled={longLived}
                   outlined={helpers}
                   live={workingLongLived}
-                  liveOutlined={working.length - workingLongLived}
+                  liveOutlined={working - workingLongLived}
                   width={meterWidth}
                   segments={meterWidth / 4}
-                  label={`${plural(members.length, "agent")}: ${longLived} long-lived, ${plural(helpers, "helper")}, ${working.length} working now`}
+                  label={`${plural(members, "agent")}: ${longLived} long-lived, ${plural(helpers, "helper")}, ${working} working now`}
                 />
               );
             }}
-            foot={<BarcodeLegend filled={longLived} outlined={helpers} live={working.length} labels={{ live: "working" }} />}
+            foot={<BarcodeLegend filled={longLived} outlined={helpers} live={working} labels={{ live: "working" }} />}
             testId="roster-glance:agents"
           />
           <FigureTile
             label="Working"
-            value={working.length}
-            of={members.length}
-            live={working.length > 0}
+            value={working}
+            of={members}
+            live={working > 0}
             foot={`${countWords(teamTurnsToday, "turn")} today`}
             title={`Show only the agents working now. ${seriesWords(teamTurns, teamEnd, "turn")}.`}
             onActivate={() => toggleState("working")}
@@ -773,10 +809,10 @@ export function RosterPanel({
           />
           <FigureTile
             label="Need attention"
-            value={problems.length}
+            value={problems}
             tone={critical ? "crit" : warning ? "warn" : undefined}
             foot={
-              problems.length ? (
+              problems ? (
                 <span className="roster__attention-foot">
                   {degradedCount ? <span><StatusMark tone="warn" /> {degradedCount} degraded</span> : null}
                   {repairCount ? <span><StatusMark tone="warn" /> {repairCount} need{repairCount === 1 ? "s" : ""} repair</span> : null}
@@ -792,7 +828,7 @@ export function RosterPanel({
           />
         </GlanceStrip>
       ) : null}
-      {entries.length ? (
+      {directory.length ? (
         <FilterBar
           ariaLabel="Roster filters"
           className={cx("roster__filters", filtersOpen && "is-expanded")}
@@ -843,7 +879,7 @@ export function RosterPanel({
               noun="group"
               label="Filter agents by group"
               caption={group || "All groups"}
-              reset={{ key: "", label: "All groups", count: entries.length }}
+              reset={{ key: "", label: "All groups", count: directory.length }}
               choices={groupChoices}
               value={group}
               onChange={setGroup}
@@ -929,7 +965,7 @@ function RosterCard({
   detailsLabel,
   showIds,
 }: {
-  entry: RosterEntry;
+  entry: RosterDetails;
   findPeer: FindPeer;
   selected: boolean;
   onSelect: () => void;
@@ -1016,7 +1052,7 @@ function RosterDrawer({
   identityControls,
   onIdentityChange,
 }: {
-  entry: RosterEntry;
+  entry: RosterDetails;
   findPeer: FindPeer;
   nowMs: number;
   canResetLifecycle: boolean;

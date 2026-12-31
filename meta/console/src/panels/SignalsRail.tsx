@@ -54,6 +54,8 @@ interface SignalsRailProps {
   onPresetChange?: (presetId: string) => void;
   /** Opens a memory signal's record (offered only with memory access). */
   onOpenMemory?: (frame: ConsoleFrame) => void;
+  /** A generic openPanel callback may silently ignore a hidden destination. */
+  routingOffered?: boolean;
   /** Optional frame inspector in a host that handles arbitrary events. */
   onSelect?: (frame: ConsoleFrame) => void;
   /** Fallbacks while the console provides no navigation context. */
@@ -174,6 +176,7 @@ export const SignalsRail = React.memo(function SignalsRail({
   onPresetChange,
   onSelect,
   onOpenMemory,
+  routingOffered = true,
   onOpenAgent,
   onOpenApproval,
   onOpenPanel,
@@ -278,7 +281,7 @@ export const SignalsRail = React.memo(function SignalsRail({
       case "agent": return Boolean(navigation?.openAgent || onOpenAgent);
       case "approval": return Boolean(navigation?.openApproval || onOpenApproval);
       case "memory": return Boolean(openMemory);
-      case "routing": return Boolean((target.routeKey && navigation?.openRoute) || navigation?.openPanel || onOpenPanel);
+      case "routing": return routingOffered && Boolean((target.routeKey && navigation?.openRoute) || navigation?.openPanel || onOpenPanel);
     }
   };
   const open = (target: SignalTarget | undefined): void => {

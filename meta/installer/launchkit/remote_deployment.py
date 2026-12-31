@@ -6,7 +6,6 @@ import base64
 from contextlib import contextmanager
 from copy import deepcopy
 import errno
-import fcntl
 import gzip
 import hashlib
 import io
@@ -29,8 +28,7 @@ from .projects import DraftConflict
 from .ssh_transport import SshTransport, SshTransportError, validate_endpoint
 from .remote_browser_access import RemoteBrowserAccessService
 from .application_access import application_observation
-from .remote_destination import (ControllerError, PRODUCT_RUNTIME_UNSUPPORTED,
-                                 connection_prerequisites, private_settings_input)
+from .templates.storage_setup import lock_file
 
 LOG = logging.getLogger(__name__)
 PROTOCOL = 1
@@ -92,7 +90,21 @@ def package_digest(payload):
     return hashlib.sha256(payload).hexdigest()
 
 
+def _require_private_host():
+    if os.name != "posix" or not hasattr(os, "getuid") or not hasattr(os, "O_NOFOLLOW"):
+        raise DraftConflict("Remote installation requires private directory ownership checks on this host.")
+
+
+def _controller():
+    # The standalone Linux controller must retain its exact source binding.
+    # Load it only when an operation actually requires its local helpers.
+    _require_private_host()
+    from . import remote_destination
+    return remote_destination
+
+
 def private_file(path, maximum=MAX_PACKAGE_BYTES):
+    _require_private_host()
     path = Path(path)
     if any(item.is_symlink() for item in (path, *path.parents)):
         raise DraftConflict("The owned remote installation record contains a link. No remote action was taken.")
@@ -133,6 +145,7 @@ def write_private(path, value):
 
 @contextmanager
 def receipt_lock(directory):
+    _require_private_host()
     path = Path(directory) / "journal.lock"
     if any(item.is_symlink() for item in (path, *path.parents)):
         raise DraftConflict("The owned remote installation lock contains a link.")
@@ -142,7 +155,7 @@ def receipt_lock(directory):
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or info.st_nlink != 1 or info.st_mode & 0o077):
             raise DraftConflict("The remote installation lock is not private and owned.")
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        lock_file(descriptor)
         yield
     finally:
         os.close(descriptor)
@@ -166,12 +179,13 @@ def _sync_directory(path):
 
 def _staging_lock(path):
     """Claim one staging entry for this connect's whole life; None if it is held or gone."""
+    _require_private_host()
     descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise DraftConflict("The remote installation store is not an owned directory.")
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_file(descriptor, wait=False)
         # A sweep may have claimed and unlinked this name between the open and
         # the flock; a claim on a nameless inode protects nothing.
         current = os.stat(path, follow_symlinks=False)
@@ -606,7 +620,7 @@ class RemoteDeploymentService:
             if (type(selected) is not ProductControlSelection
                     or selected is not self._product_control_selection
                     or admission and product_owner is not selected):
-                raise DraftConflict(PRODUCT_RUNTIME_UNSUPPORTED)
+                raise DraftConflict(_controller().PRODUCT_RUNTIME_UNSUPPORTED)
             selected.require_current()
             await _joined(selected.read_dependencies, _owner_current=selected.require_current)
             original = await _joined(self.implementation.selected_runtime_target, guide_id,
@@ -701,6 +715,7 @@ class RemoteDeploymentService:
         return None
 
     async def _connect(self, guide_id, version, build_id, endpoint, destination, *, cloud=None, product_owner=None):
+        _require_private_host()
         destination = destination_input(destination)
         target = "gcp" if cloud is not None else "linux"
         async with self.lock:
@@ -908,7 +923,7 @@ class RemoteDeploymentService:
                 and receipt.get("product_control_manifest_sha256") is not None and isinstance(pending, dict)
                 and pending.get("action") != "install" else {})
             value, fingerprint = await self.rpc(directory, receipt, action,
-                **({"knowledge_mode": spec["knowledge"]["mode"], **connection_prerequisites(spec)}
+                **({"knowledge_mode": spec["knowledge"]["mode"], **_controller().connection_prerequisites(spec)}
                    if action == "preflight" else status_request))
             if action == "preflight":
                 if not await self.current(receipt):
@@ -1208,9 +1223,10 @@ class RemoteDeploymentService:
                     raise DraftConflict("The installed source changed. Reload its private settings before saving.")
                 submitted = settings if settings is not None else {}
                 removed = remove_fields if remove_fields is not None else ()
+                controller = _controller()
                 try:
-                    private_settings_input(selected["fields"], submitted, removed)
-                except ControllerError:
+                    controller.private_settings_input(selected["fields"], submitted, removed)
+                except controller.ControllerError:
                     raise ValueError("Choose declared private replacements and optional removals; automatic settings cannot be changed here.") from None
                 values = dict(submitted)
                 try:
@@ -1241,7 +1257,7 @@ class RemoteDeploymentService:
         selected = self.product_control_selection
         if (type(selected) is not ProductControlSelection or selected is not self._product_control_selection
                 or product_owner is not selected):
-            raise DraftConflict(PRODUCT_RUNTIME_UNSUPPORTED)
+            raise DraftConflict(_controller().PRODUCT_RUNTIME_UNSUPPORTED)
         selected.require_current()
         return selected
 
@@ -1336,9 +1352,10 @@ class RemoteDeploymentService:
                     version, product_owner=product_owner)
                 submitted = settings if settings is not None else {}
                 removed = remove_fields if remove_fields is not None else ()
+                controller = _controller()
                 try:
-                    private_settings_input(selected["fields"], submitted, removed)
-                except ControllerError:
+                    controller.private_settings_input(selected["fields"], submitted, removed)
+                except controller.ControllerError:
                     raise ValueError("Choose declared private replacements and optional removals; automatic settings cannot be changed here.") from None
                 await self.require_current_request(receipt["guide_id"], version, files=selected["files"])
                 values = dict(submitted)
@@ -1660,7 +1677,7 @@ class RemoteDeploymentService:
                 try:
                     checked, _ = await self.rpc(directory, receipt, "preflight",
                         knowledge_mode=selected["spec"]["knowledge"]["mode"],
-                        **connection_prerequisites(selected["spec"]))
+                        **_controller().connection_prerequisites(selected["spec"]))
                 except (SshTransportError, TimeoutError, OSError) as error:
                     self.unavailable(directory, error=error)
                     receipt = read_receipt(directory)

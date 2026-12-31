@@ -59,8 +59,8 @@ name: Meta CI
 #   rust-features-check      - the no-default-features check
 #   rust-extension-state     - the extension-state feature's integration
 #                              targets
-#   rust-extension-state-lib - pull requests: that feature's lib tests, a
-#                              part of the unit-test build per leg (x3)
+#   rust-extension-state-lib - pull requests: that feature's lib tests
+#                              in one verified part or all three unit parts
 #   rust-voice               - the openai-live feature's voice integration
 #                              cases (a pull request also runs the gateway
 #                              binaries' voice cases)
@@ -181,6 +181,9 @@ jobs:
       flow_editor: ${{ steps.classify.outputs.flow_editor }}
       meta: ${{ steps.classify.outputs.meta }}
       voice_eligible: ${{ steps.voice.outputs.eligible }}
+      voice_refresh: ${{ steps.voice.outputs.refresh }}
+      extension_eligible: ${{ steps.extension.outputs.eligible }}
+      extension_refresh: ${{ steps.extension.outputs.refresh }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -234,7 +237,7 @@ jobs:
             grep -Ex "(${lanes// /|})=(true|false)" "${result}" >> "${GITHUB_OUTPUT}"
           fi
       # The base classifier alone selects lanes. This check can only choose
-      # the layout of the PR voice lib job. Missing or inconclusive evidence
+      # the layout of each PR feature lib job. Missing or inconclusive evidence
       # keeps all three numbered parts.
       - id: voice
         working-directory: .
@@ -244,14 +247,41 @@ jobs:
         run: |
           set -o pipefail
           eligible=false
-          # A PR changing the selector or the inventory must run all
-          # numbered parts. Only execute the selector from the base here.
-          if [[ "${EVENT}" == pull_request && "${VOICE}" == true ]] &&
-             git show HEAD^1:scripts/unit-test-parts.py | cmp -s - scripts/unit-test-parts.py &&
-             git show HEAD^1:scripts/unit-voice-tests.json | cmp -s - scripts/unit-voice-tests.json &&
-             python3 -I scripts/unit-test-parts.py voice-eligible; then
-            eligible=true
+          # A changed selector, partition map or inventory needs fresh
+          # evidence from every numbered binary before it can be trusted.
+          refresh=false
+          if [[ "${EVENT}" == pull_request && "${VOICE}" == true ]]; then
+            if git show HEAD^1:scripts/unit-test-parts.py | cmp -s - scripts/unit-test-parts.py &&
+               git show HEAD^1:ci/meerkat-meta-unit-parts.json | cmp -s - ci/meerkat-meta-unit-parts.json &&
+               git show HEAD^1:scripts/unit-voice-tests.json | cmp -s - scripts/unit-voice-tests.json; then
+              if python3 -I scripts/unit-test-parts.py voice-eligible; then eligible=true; fi
+            else
+              refresh=true
+            fi
           fi
+          echo "refresh=${refresh}" >> "${GITHUB_OUTPUT}"
+          echo "eligible=${eligible}" >> "${GITHUB_OUTPUT}"
+      - id: extension
+        working-directory: .
+        env:
+          EVENT: ${{ github.event_name }}
+          EXTENSION: ${{ steps.classify.outputs.extension_state }}
+        run: |
+          set -o pipefail
+          eligible=false
+          # A changed selector, partition map or inventory needs fresh
+          # evidence from every numbered binary before it can be trusted.
+          refresh=false
+          if [[ "${EVENT}" == pull_request && "${EXTENSION}" == true ]]; then
+            if git show HEAD^1:scripts/unit-test-parts.py | cmp -s - scripts/unit-test-parts.py &&
+               git show HEAD^1:ci/meerkat-meta-unit-parts.json | cmp -s - ci/meerkat-meta-unit-parts.json &&
+               git show HEAD^1:scripts/unit-extension-tests.json | cmp -s - scripts/unit-extension-tests.json; then
+              if python3 -I scripts/unit-test-parts.py extension-eligible; then eligible=true; fi
+            else
+              refresh=true
+            fi
+          fi
+          echo "refresh=${refresh}" >> "${GITHUB_OUTPUT}"
           echo "eligible=${eligible}" >> "${GITHUB_OUTPUT}"
 
   # The checks that compile nothing: the repository contract tests, the
@@ -1412,20 +1442,19 @@ jobs:
 
   # The extension-state feature's lib tests, on a pull request that reaches
   # the extension_state lane (the root CI's feature suite runs them on the
-  # push). The feature's lib test harness is a compile of its own (521 s on
-  # 4 CPUs of the machine the budget was sized on), so it has a job of its
-  # own. It compiles in parts, as rust-unit-build's does and for the same
-  # reason: a leg per part builds that part with the feature and runs the
-  # job's cases that the part holds (a part after the first: those under its
-  # own modules), so each case runs in one leg.
+  # push). Use the dedicated harness only while the omitted modules match
+  # the numbered inventory. Otherwise compile all three numbered parts and
+  # run the matching cases under their usual ownership filters.
   rust-extension-state-lib:
-    name: rust-extension-state-lib (part ${{ matrix.part }}/3)
+    name: rust-extension-state-lib (part ${{ matrix.part == 'extension' && 'extension' || format('{0}/3', matrix.part) }})
     needs: changes
     if: needs.changes.outputs.extension_state == 'true' && github.event_name == 'pull_request'
+    # Only a positive eligibility result selects the dedicated harness.
+    # Keep the two possible matrices literal, independent of script output.
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3]
+        part: ${{ fromJSON(needs.changes.outputs.extension_eligible == 'true' && '["extension"]' || '[1,2,3]') }}
     runs-on: ubuntu-24.04
     # With no sccache objects for the current lock state or version, Meta's
     # Rust lanes ran 54 to over 60 minutes (rust-unit legs were cut at 60).
@@ -1444,6 +1473,7 @@ jobs:
       id-token: write
     env:
       RUSTC_WRAPPER: sccache
+      EXTENSION_FEATURE: ${{ matrix.part == 'extension' && 'unit-extension' || format('unit-part-{0}', matrix.part) }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -1504,7 +1534,7 @@ jobs:
         env:
           RUST_MIN_STACK: "16777216"
           PART: ${{ matrix.part }}
-        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo test -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,unit-part-${PART}" --lib --timings --no-run
+        run: ./scripts/ci-resource-readings.sh ./scripts/repo-cargo test -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,${EXTENSION_FEATURE}" --lib --timings --no-run
       # Measurement only: the difference of the compiler cache's counters
       # across the compile, and the timing report Cargo wrote. Every figure
       # is one the tool states; what cannot be read is printed as "unknown".
@@ -1516,7 +1546,7 @@ jobs:
         continue-on-error: true
         shell: bash
         env:
-          INSTR_SELECTION: "meerkat-meta lib test, features extension-state,announcement-test-faults,console-test-faults, filter extension_ document_mcp_child_supply, unit part ${{ matrix.part }} of 3"
+          INSTR_SELECTION: "meerkat-meta lib test, features extension-state,announcement-test-faults,console-test-faults, filter extension_ document_mcp_child_supply, unit part ${{ matrix.part == 'extension' && 'extension' || format('{0} of 3', matrix.part) }}"
           INSTR_PACKAGE: meerkat-meta
         run: |
           sccache --show-stats --stats-format json > "${RUNNER_TEMP}/instr-sccache-after.json" 2>/dev/null || true
@@ -1748,22 +1778,45 @@ jobs:
               except Exception as error:
                   say(f"unknown (a part of the report failed: {type(error).__name__})")
           PY
-      # The tests, on the build of the step above: the same package, features
-      # and stack, and the job's cases (a test whose name holds one of the
-      # two words), in nextest: its filter can also keep a part after the
-      # first to the tests under its own modules, which Cargo's name filters
-      # cannot, so a case in an ungated module runs in the first part only.
-      # Each numbered part owns matching tests. Fail if it runs none.
+      # Check the dedicated harness's actual nextest inventory before
+      # running the same filter. A discrepancy or an empty selection fails.
+      # Each numbered part must also run cases under its ownership filter.
+      # A refresh needs an exact fresh list. On ordinary fallback a
+      # missing report only warns and the tests still run.
       - name: Extension-state lib tests
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
+          REFRESH: ${{ needs.changes.outputs.extension_refresh }}
           PART: ${{ matrix.part }}
         run: |
           cases='test(extension_) | test(document_mcp_child_supply)'
-          own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
-          if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
-          ./scripts/repo-cargo nextest run -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,unit-part-${PART}" --lib -E "${cases}" --no-tests=fail --no-fail-fast
+          inventory="${RUNNER_TEMP}/extension-nextest-list.json"
+          inventory_ok=true
+          list_extension() {
+            ./scripts/repo-cargo nextest list -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,${EXTENSION_FEATURE}" --message-format json --lib -E "${cases}" > "${inventory}"
+          }
+          if [[ "${PART}" == extension ]]; then
+            list_extension
+            python3 -I scripts/unit-test-parts.py extension-verify "${inventory}"
+          else
+            own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
+            if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
+            report="${CARGO_TARGET_DIR}/cargo-timings/extension-${GITHUB_SHA}-part${PART}.json"
+            if list_extension && test -s "${inventory}"; then
+              if [[ "${REFRESH}" != false ]]; then
+                python3 -I scripts/unit-test-parts.py extension-verify "${inventory}" "${PART}" || inventory_ok=false
+              fi
+              mv "${inventory}" "${report}" || echo "::warning::Could not retain extension inventory for part ${PART}"
+            elif [[ "${REFRESH}" != false ]]; then
+              echo "::error::Missing fresh extension inventory for part ${PART}"
+              inventory_ok=false
+            else
+              echo "::warning::Could not list extension inventory for part ${PART}"
+            fi
+          fi
+          ./scripts/repo-cargo nextest run -p meerkat-meta --features "extension-state,announcement-test-faults,console-test-faults,unit-split,${EXTENSION_FEATURE}" --lib -E "${cases}" --no-tests=fail --no-fail-fast
+          test "${inventory_ok}" = true
       # The reports Cargo wrote for the compile (--timings), as evidence
       # beside the lines above. Never a reason to fail the job.
       - name: Retain the Cargo timing reports
@@ -2195,16 +2248,18 @@ jobs:
       # Check the dedicated harness's actual nextest inventory before
       # running the same filter. A discrepancy or an empty selection fails.
       # Each numbered part must also run cases under its ownership filter.
-      # Keep its list with the timing reports. A failed listing must neither
-      # publish a partial file nor skip the numbered tests.
+      # A refresh needs an exact fresh list. On ordinary fallback a
+      # missing report only warns and the tests still run.
       - name: Voice lib cases
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
+          REFRESH: ${{ needs.changes.outputs.voice_refresh }}
           PART: ${{ matrix.part }}
         run: |
           cases='test(console_voice) | test(gateway_openai_live_registration)'
           inventory="${RUNNER_TEMP}/voice-nextest-list.json"
+          inventory_ok=true
           list_voice() {
             ./scripts/repo-cargo nextest list -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --message-format json --lib -E "${cases}" > "${inventory}"
           }
@@ -2215,11 +2270,20 @@ jobs:
             own="$(python3 -I scripts/unit-test-parts.py filter "${PART}")"
             if [[ -n "${own}" ]]; then cases="(${cases}) & (${own})"; fi
             report="${CARGO_TARGET_DIR}/cargo-timings/voice-${GITHUB_SHA}-part${PART}.json"
-            if ! list_voice || ! test -s "${inventory}" || ! mv "${inventory}" "${report}"; then
-              echo "::warning::Could not retain voice inventory for part ${PART}"
+            if list_voice && test -s "${inventory}"; then
+              if [[ "${REFRESH}" != false ]]; then
+                python3 -I scripts/unit-test-parts.py voice-verify "${inventory}" "${PART}" || inventory_ok=false
+              fi
+              mv "${inventory}" "${report}" || echo "::warning::Could not retain voice inventory for part ${PART}"
+            elif [[ "${REFRESH}" != false ]]; then
+              echo "::error::Missing fresh voice inventory for part ${PART}"
+              inventory_ok=false
+            else
+              echo "::warning::Could not list voice inventory for part ${PART}"
             fi
           fi
           ./scripts/repo-cargo nextest run -p meerkat-meta --features "openai-live,unit-split,${VOICE_FEATURE}" --lib -E "${cases}" --no-tests=fail --no-fail-fast
+          test "${inventory_ok}" = true
       # The reports Cargo wrote for the compile (--timings), as evidence
       # beside the lines above. Never a reason to fail the job.
       - name: Retain the Cargo timing reports
@@ -3483,12 +3547,27 @@ jobs:
               return lanes
 
 
+          def archive_names(matrix, label):
+              # Core alone supplies these matrices, and archives run only
+              # on pushes and dispatches. Match complete planned row names.
+              raw = os.environ.get(matrix)
+              if enforce or not raw:
+                  return set()
+              return {label + " (" + row["name"] + ")" for row in json.loads(raw)["include"]}
+
+
           # Measurement needs the Actions API. A failure to measure fails a
           # pull request, whose budget is enforced, but only warns on a push
           # or a dispatch, where the budget is a report: a transient API error
           # must not turn main's CI gate red and block release readiness.
           try:
               lanes = collect_lanes()
+              build_names = archive_names("MAIN_ARCHIVE_BUILD_MATRIX", "Main unit build")
+              run_names = archive_names("MAIN_ARCHIVE_RUN_MATRIX", "Main unit tests")
+              builds = [lane for lane in lanes if lane["name"] in build_names]
+              if any(lane["name"] in run_names for lane in lanes):
+                  if not builds or {job["name"] for job in builds} != build_names:
+                      raise ValueError("missing completed main unit archive build")
           except (subprocess.CalledProcessError, KeyError, IndexError, TypeError, ValueError) as error:
               detail = (getattr(error, "stderr", None) or str(error)).strip()
               if enforce:
@@ -3506,10 +3585,10 @@ jobs:
           # and its queue includes the classification's queue. The rest wave
           # of a two-wave lane and the short lanes also wait for the stagger
           # job. The jobs API does not list a job's needs, but it creates a
-          # job when they complete: a lane created no earlier than the
-          # stagger job completed, in the same attempt, waited for it (the
-          # other lanes are created with the stagger job itself, when the
-          # classification completes).
+          # job when they complete. Except for the archive jobs, a lane
+          # created when or after the stagger job completed in the same
+          # attempt waited for it. Other lanes are created with the stagger
+          # job itself when the classification completes.
           classification = next((lane for lane in lanes if lane["name"] == classification_name), None)
           stagger = next((lane for lane in lanes if lane["name"] == stagger_name), None)
           if classification is None and enforce:
@@ -3520,6 +3599,8 @@ jobs:
               if (
                   stagger is not None
                   and lane is not stagger
+                  and lane["name"] not in build_names
+                  and lane["name"] not in run_names
                   and lane["attempt"] == stagger["attempt"]
                   and lane["created"] >= stagger["completed"]
               ):
@@ -3530,17 +3611,25 @@ jobs:
               lane["path_queued"] = lane["queued"] + sum(
                   job["queued"] for job in upstream if job["attempt"] == lane["attempt"]
               )
+              if lane["name"] in run_names:
+                  # Each partition needs every build. The longest compile
+                  # sets the execution path. The last build to finish freed
+                  # the partition to run, so only its queue lies on the
+                  # observed terminal path. Classification is already counted.
+                  lane["exec_path"] += max(job["duration"] for job in builds)
+                  last = max(builds, key=lambda job: (job["completed"], job["duration"]))
+                  if last["attempt"] == lane["attempt"]:
+                      lane["path_queued"] += last["queued"]
               # The runaway ceiling is measured without runner queue: the
               # 40-job account cap is shared, so queue is reported, never
               # budgeted. Neither is the attempt's held time, before its first
               # job existed.
               lane["exec_terminal"] = max(0, lane["terminal"] - lane["path_queued"] - lane["held"])
 
-          # Lanes that also wait for other lanes (LANE_UPSTREAMS; this
-          # workflow's lanes wait for none and leave it unset; Meta CI, which
-          # runs this same step, sets it): "lane=upstream|upstream;..." by job
-          # name, where a name ending in "*" also matches a matrix job's legs
-          # ("name (...)"). Such a lane's execution path is its own run time
+          # Meta CI supplies other dependencies as LANE_UPSTREAMS.
+          # Entries are by job name ("lane=upstream|upstream;...") where a
+          # name ending in "*" also matches a matrix job's legs ("name (...)").
+          # Such a lane's execution path is its own run time
           # plus the longest path among the lanes it waits for, whose own
           # paths hold the classification's, and its path queue is that
           # path's queue in the lane's attempt.

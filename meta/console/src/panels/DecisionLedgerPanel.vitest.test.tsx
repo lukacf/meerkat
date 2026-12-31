@@ -51,7 +51,30 @@ describe("Decision ledger", () => {
     rerender(<DecisionLedgerPanel {...data} state="expired" />);
     expect(screen.getByText("No matching decisions")).toBeInTheDocument();
     fireEvent.click(button("Clear filters"));
-    expect(data.onFilter).toHaveBeenCalledExactlyOnceWith("", "");
+    expect(data.onFilter).toHaveBeenCalledExactlyOnceWith("", "operative");
+  });
+
+  it("keeps history optional and offers the same search across all states when none are active", () => {
+    const data = props({ state: "operative", rows: [], query: "pilot" });
+    render(<DecisionLedgerPanel {...data} />);
+    expect(button("Active")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("No active decisions match")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Deleted" })).toBeNull();
+    fireEvent.click(button("Active"));
+    expect(data.onFilter).not.toHaveBeenCalled();
+    fireEvent.click(button("Search all states"));
+    expect(data.onFilter).toHaveBeenCalledExactlyOnceWith("pilot", "");
+  });
+
+  it("distinguishes an active rejection from a historical approval", () => {
+    const data = props({ state: "operative", rows: [{ ...ruling, verdict: "rejected" }] });
+    const { rerender } = render(<DecisionLedgerPanel {...data} />);
+    expect(screen.getByText("1 active decision")).toBeVisible();
+    expect(screen.getByTestId("decision-ledger-row:ruling_beta")).toHaveTextContent("Rejected");
+    rerender(<DecisionLedgerPanel {...data} state="" rows={[{ ...ruling, state: "revoked" }]} />);
+    const row = screen.getByTestId("decision-ledger-row:ruling_beta");
+    expect(row).toHaveTextContent("Approved");
+    expect(row).toHaveTextContent("Revoked");
   });
 
   it("searches the full ledger after typing stops, combines the search with a state and pages on demand", () => {
@@ -68,6 +91,9 @@ describe("Decision ledger", () => {
     act(() => vi.advanceTimersByTime(300));
     expect(data.onFilter).toHaveBeenCalledExactlyOnceWith("Linda work_release", "operative");
     rerender(<DecisionLedgerPanel {...data} query="Linda work_release" />);
+    fireEvent.click(button("All & history"));
+    expect(data.onFilter).toHaveBeenLastCalledWith("Linda work_release", "");
+    rerender(<DecisionLedgerPanel {...data} query="Linda work_release" state="" />);
     fireEvent.click(button("Deleted"));
     expect(data.onFilter).toHaveBeenLastCalledWith("Linda work_release", "deleted");
     rerender(<DecisionLedgerPanel {...data} query="Linda work_release" state="deleted" />);
@@ -76,7 +102,17 @@ describe("Decision ledger", () => {
     expect(data.onFilter).toHaveBeenLastCalledWith("Linda work_release", "");
     fireEvent.click(button("Clear"));
     expect(search).toHaveValue("");
-    expect(data.onFilter).toHaveBeenLastCalledWith("", "");
+    expect(data.onFilter).toHaveBeenLastCalledWith("", "operative");
+  });
+
+  it("searches across states for a replacement without assuming access to it", () => {
+    const data = props({ state: "operative" });
+    render(<DecisionLedgerPanel {...data} />);
+    open();
+    fireEvent.click(button("Search for decision ruling_trial"));
+    expect(data.onFilter).toHaveBeenCalledExactlyOnceWith("ruling_trial", "");
+    expect(screen.queryByRole("region", { name: "Decision details" })).toBeNull();
+    expect(screen.getByRole("searchbox")).toHaveValue("ruling_trial");
   });
 
   it("shows the subject and full issuer and discloses each exact lifecycle identity", () => {

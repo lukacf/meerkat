@@ -783,6 +783,77 @@ async fn records_are_read_oldest_first_and_keep_their_place(kind: StoreKind) {
     );
 }
 
+/// A delegated child can inherit an operative ruling without having
+/// a local decision to list. Multiple local rulings yield one candidate.
+async fn operative_candidates_follow_local_rulings(kind: StoreKind) {
+    let mut seated = Seated::on(kind).await;
+    let mut rulings = Vec::new();
+    for question in ["Cut?", "Publish?"] {
+        let affected = vec![seated.plan.id.clone(), seated.migration.id.clone()];
+        let proposal = seated
+            .liaison(|id, version| {
+                WorkRegisterInput::propose(id, version, scope(&["release.cut"]), question)
+                    .affecting(affected)
+            })
+            .await
+            .proposal_id
+            .unwrap();
+        let ruling = seated
+            .by("chair", 5, |id, version| {
+                WorkRegisterInput::rule(id, version, proposal, WorkVerdict::Approved, "Yes.")
+            })
+            .await
+            .ruling_id
+            .unwrap();
+        rulings.push(ruling);
+    }
+    let store = seated.rig.register.clone();
+    let space = namespace();
+    let id = &seated.responsibility;
+    assert_eq!(
+        store
+            .operative_candidate_page(REALM, &space, None, 2)
+            .await
+            .unwrap(),
+        std::slice::from_ref(id)
+    );
+    for (realm, ns, cursor) in [
+        (REALM, space.clone(), Some(id)),
+        (REALM, WorkNamespace::new("other").unwrap(), None),
+        ("other", space.clone(), None),
+    ] {
+        assert!(
+            store
+                .operative_candidate_page(realm, &ns, cursor, 1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    for ruling in rulings {
+        seated
+            .by("chair", 5, |id, version| {
+                WorkRegisterInput::revoke(id, version, ruling, "Withdrawn.")
+            })
+            .await;
+    }
+    assert!(
+        store
+            .operative_candidate_page(REALM, &space, None, 2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .responsibility_page(REALM, &space, None, 2)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
 /// A grant may lapse while a pending step waits to commit. Nothing from
 /// that step, including its deduplication key, survives the refusal.
 async fn decision_review_due_during_a_hold_writes_nothing(kind: StoreKind) {
@@ -935,6 +1006,12 @@ async fn register_pages_are_scoped_bounded_and_exclusive(kind: StoreKind) {
     assert_eq!(events(rig).await, all);
     for limit in [0, 257, usize::MAX] {
         assert!(matches!(
+            store
+                .operative_candidate_page(REALM, &space, None, limit)
+                .await,
+            Err(crate::WorkGraphError::InvalidInput(_))
+        ));
+        assert!(matches!(
             store.responsibility_page(REALM, &space, None, limit).await,
             Err(crate::WorkGraphError::InvalidInput(_))
         ));
@@ -1015,6 +1092,7 @@ register_store_rows!(
     a_lease_that_runs_out_while_the_step_waits_is_not_held,
     a_held_step_runs_inside_its_hold_and_only_there,
     records_are_read_oldest_first_and_keep_their_place,
+    operative_candidates_follow_local_rulings,
     a_read_is_scoped_to_its_realm_and_namespace,
     register_pages_are_scoped_bounded_and_exclusive,
     decision_review_due_during_a_hold_writes_nothing,
@@ -1331,13 +1409,6 @@ mod sqlite_domain {
             .ruling_id
             .unwrap();
         let db = rusqlite::Connection::open(&path).unwrap();
-        db.execute(
-            "UPDATE workgraph_register_rulings SET state = 'future_end',
-                    ruling_json = json_set(ruling_json, '$.state', 'future_end',
-                    '$.new_receipt', 'retained') WHERE ruling_id = ?1",
-            [ruling.as_str()],
-        )
-        .unwrap();
         let raw = || {
             db.query_row(
                 "SELECT ruling_json FROM workgraph_register_rulings WHERE ruling_id = ?1",
@@ -1346,6 +1417,51 @@ mod sqlite_domain {
             )
             .unwrap()
         };
+        let original = raw();
+        let store = seated.rig.register.clone();
+        let space = namespace();
+        let candidates = || store.operative_candidate_page(REALM, &space, None, 1);
+        // A stale state column cannot suppress a live local ruling.
+        db.execute(
+            "UPDATE workgraph_register_rulings SET state = 'revoked'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(candidates().await.unwrap(), [seated.responsibility.clone()]);
+        // A future field whose key contains an escaped NUL is not the
+        // state decoded by serde, even if it agrees with the stale column.
+        db.execute(
+            r#"UPDATE workgraph_register_rulings SET ruling_json =
+               '{"state\u0000extra":"revoked",' || substr(ruling_json, 2)"#,
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .ruling(REALM, &space, &ruling)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            crate::WorkRulingState::Operative
+        );
+        assert_eq!(candidates().await.unwrap(), [seated.responsibility.clone()]);
+        db.execute(
+            r#"UPDATE workgraph_register_rulings SET ruling_json =
+               '{"state":"revoked",' || substr(?1, 2)"#,
+            [&original],
+        )
+        .unwrap();
+        assert_eq!(candidates().await.unwrap(), [seated.responsibility.clone()]);
+        assert!(store.ruling(REALM, &space, &ruling).await.is_err());
+        db.execute(
+            "UPDATE workgraph_register_rulings SET state = 'future_end',
+                    ruling_json = json_set(?2, '$.state', 'future_end',
+                    '$.new_receipt', 'retained') WHERE ruling_id = ?1",
+            [ruling.as_str(), original.as_str()],
+        )
+        .unwrap();
+        assert_eq!(candidates().await.unwrap(), [seated.responsibility.clone()]);
         let before = raw();
         seated.rig.reopen();
         let service = seated.rig.as_actor("liaison", 3);
@@ -1364,6 +1480,13 @@ mod sqlite_domain {
         assert!(reader.readback(&opened.responsibility_id).await.is_ok());
         assert!(reader.readback(&seated.responsibility).await.is_err());
         assert_eq!(before, raw());
+        db.execute(
+            "UPDATE workgraph_register_rulings SET state = 'deleted', ruling_json = '{'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(candidates().await.unwrap(), [seated.responsibility.clone()]);
+        assert!(reader.readback(&seated.responsibility).await.is_err());
     }
 
     fn read_only(path: &Path) -> rusqlite::Connection {

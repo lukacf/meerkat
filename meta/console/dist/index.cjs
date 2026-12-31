@@ -103607,7 +103607,7 @@ var actions = {
 var workActions = { claim: CONSOLE_COMMAND_NAMES2.workgraphClaim, release: CONSOLE_COMMAND_NAMES2.workgraphRelease };
 var initial = {
   query: "",
-  state: "",
+  state: "operative",
   rows: [],
   canCreate: false,
   capturedAt: null,
@@ -104515,7 +104515,7 @@ function DecisionLedgerForm({
 
 // console/src/panels/DecisionLedgerPanel.tsx
 var import_jsx_runtime151 = require("react/jsx-runtime");
-var STATES = ["operative", "superseded", "revoked", "spent", "expired", "deleted"];
+var HISTORICAL_STATES = ["superseded", "revoked", "spent", "expired", "deleted"];
 function stateTone(state) {
   if (state === "operative") return "ok";
   if (state === "deleted") return "locked";
@@ -104772,8 +104772,9 @@ function ExportDecision({ row: row3, blocked, onExport }) {
     failed && !blocked && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Notice, { role: "alert", tone: "warn", children: "Couldn\u2019t export this decision. Refresh and try again." })
   ] });
 }
-function DecisionDetails({ row: row3, canManage, canCreate, spend, blocked, onReview, onExport, onClose }) {
+function DecisionDetails({ row: row3, canManage, canCreate, spend, blocked, onReview, onFind, onExport, onClose }) {
   const copy = canCreate && canCopy(row3);
+  const related = (id) => id && /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { size: "sm", className: "decision-ledger__related", disabled: blocked, onClick: () => onFind(id), "aria-label": "Search for decision ".concat(id), children: id });
   return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
     DetailDrawer,
     {
@@ -104807,8 +104808,8 @@ function DecisionDetails({ row: row3, canManage, canCreate, spend, blocked, onRe
           { label: "Duration", value: durationLabel(row3.duration) },
           { label: "Review date", value: formatAbsoluteTime(row3.review_at) },
           { label: row3.state === "expired" ? "Expired" : "Expires", value: formatAbsoluteTime(row3.expires_at) },
-          { label: "Replaces", value: row3.supersedes },
-          { label: "Replaced by", value: row3.superseded_by },
+          { label: "Replaces", value: related(row3.supersedes) },
+          { label: "Replaced by", value: related(row3.superseded_by) },
           { label: "Spent", value: formatAbsoluteTime(row3.spent_at) },
           { label: "Spent by", value: actorDetails(row3.spent_by) },
           { label: "Action ID", value: row3.spent_action_id },
@@ -104883,7 +104884,7 @@ function DecisionLedgerPanel({
     return ok3;
   };
   const searching = draft.trim() !== query;
-  const filtered = Boolean(query || state);
+  const active = state === "operative";
   const busy = loading || Boolean(saving) || searching;
   const detail = selected && rows2.find((row3) => citation(row3) === selected);
   function staleReview(action2) {
@@ -104914,11 +104915,16 @@ function DecisionLedgerPanel({
   import_react125.default.useLayoutEffect(() => {
     filter.current = onFilter;
   }, [onFilter]);
-  const clear = () => {
+  function show(nextState, text24 = draft.trim()) {
+    if (nextState === state && text24 === query) {
+      setDraft(text24);
+      return;
+    }
     close();
-    setDraft("");
-    onFilter("", "");
-  };
+    setDraft(text24);
+    onFilter(text24, nextState);
+  }
+  const clear = () => show("operative", "");
   import_react125.default.useEffect(() => {
     if (!searching || saving) return;
     const timer3 = window.setTimeout(() => filter.current(draft.trim(), state), 250);
@@ -104939,7 +104945,7 @@ function DecisionLedgerPanel({
     } else if (!canManage || (review.kind === "create" ? !canCreate : !detail)) setReview(null);
   }, [review, loading, saving, canManage, canCreate, canRelease, detail]);
   const retry = /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { size: "sm", disabled: busy, onClick: onRefresh, children: "Try again" });
-  const resultCount = hasMore ? "".concat(plural(rows2.length, "decision"), " loaded") : filtered ? plural(rows2.length, "match", "matches") : plural(rows2.length, "decision");
+  const resultCount = hasMore ? "".concat(plural(rows2.length, "decision"), " loaded") : query ? plural(rows2.length, "match", "matches") : active ? plural(rows2.length, "active decision") : plural(rows2.length, "decision");
   const body = searching || loading && !rows2.length ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(LoadingState, { label: "Loading decisions" }) : error48 && !rows2.length ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
     EmptyState,
     {
@@ -104950,7 +104956,17 @@ function DecisionLedgerPanel({
       body: error48,
       action: retry
     }
-  ) : !rows2.length && !hasMore ? filtered ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+  ) : !rows2.length && !hasMore ? active ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+    EmptyState,
+    {
+      kind: "filtered",
+      illustration: "search",
+      role: "status",
+      title: query ? "No active decisions match" : "No active decisions",
+      body: query ? "Check earlier decisions with the same search." : "You can still check previous decisions for this team.",
+      action: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { onClick: () => show(""), children: query ? "Search all states" : "View all decisions" })
+    }
+  ) : query || state ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
     EmptyState,
     {
       kind: "filtered",
@@ -104981,9 +104997,12 @@ function DecisionLedgerPanel({
           ListRow,
           {
             title: row3.statement,
-            subtitle: joinMeta(humanizeEnum(row3.verdict), actorLabel(row3.decider), row3.scope.join(", ")),
+            subtitle: joinMeta(row3.scope.join(", "), actorLabel(row3.decider)),
             meta: /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(import_jsx_runtime151.Fragment, { children: [
-              statePill(row3.state),
+              /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { className: "decision-ledger__outcome", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("strong", { "data-verdict": row3.verdict, children: humanizeEnum(row3.verdict) }),
+                (!active || row3.state !== "operative") && statePill(row3.state)
+              ] }),
               /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(RelativeTime, { value: row3.ruled_at })
             ] }),
             selected: detail === row3,
@@ -105004,6 +105023,7 @@ function DecisionLedgerPanel({
           spend: canSpend(detail, grants),
           blocked: busy || Boolean(error48),
           onReview: begin,
+          onFind: (id) => show("", id),
           onExport,
           onClose: close
         },
@@ -105053,16 +105073,23 @@ function DecisionLedgerPanel({
           },
           testId: "decision-ledger-search"
         },
-        chips: STATES.map((value) => ({
+        afterSearch: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+          SegmentedControl,
+          {
+            ariaLabel: "Decision view",
+            value: active ? "operative" : "",
+            options: [{ id: "operative", label: "Active" }, { id: "", label: "All & history" }],
+            onChange: (value) => show(value)
+          }
+        ),
+        chips: active ? void 0 : HISTORICAL_STATES.map((value) => ({
           key: value,
           label: humanizeEnum(value),
           tone: stateTone(value),
           pressed: state === value,
-          onToggle: (on) => {
-            close();
-            onFilter(draft.trim(), on ? value : "");
-          }
+          onToggle: (on) => show(on ? value : "")
         })),
+        modified: Boolean(draft || !active),
         onClear: clear
       }
     ) }),
@@ -105071,10 +105098,8 @@ function DecisionLedgerPanel({
       " Showing the last available results."
     ] }),
     lastCreated && !review ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(Notice, { flush: true, tone: "ok", role: "status", action: /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(Button, { size: "sm", disabled: busy, onClick: () => {
-      close();
       setSuccess("");
-      setDraft(lastCreated.id);
-      onFilter(lastCreated.id, "");
+      show("", lastCreated.id);
     }, children: "Find decision" }), children: [
       "Created decision ",
       lastCreated.id,
@@ -127008,7 +127033,7 @@ function useAlerts(input) {
 // console/src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "1ff185adbf92".trim() : "";
+  const named = true ? "16872f3a8499".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page3) {

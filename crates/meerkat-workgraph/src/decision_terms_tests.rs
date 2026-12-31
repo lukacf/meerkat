@@ -368,6 +368,15 @@ async fn a_provisional_convention_lapses_at_review_without_rewriting_history() {
     assert_eq!(active.operative.len(), 1);
     assert!(active.operative[0].ruling.expired_at(review));
     clock.advance_time(Duration::hours(2));
+    // Discovery sees the stored state. Only the actor-bound readback
+    // below applies the effective deadline at the register's clock.
+    assert_eq!(
+        rig.register
+            .operative_candidate_page(&plan.realm_id, &plan.namespace, None, 1)
+            .await
+            .unwrap(),
+        std::slice::from_ref(&owner)
+    );
     let read = liaison.readback(&owner).await.unwrap();
     assert!(read.operative.is_empty());
     assert_eq!(read.lapsed, active.operative);

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.42] - 2026-12-31
+
 ### Breaking
 
 - **Behavior:** A read-only member of the gateway's launch mob or another

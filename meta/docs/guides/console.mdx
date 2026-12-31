@@ -2226,6 +2226,10 @@ confirming.
 
 #### Find a ruling and follow its history
 
+In Meta 0.9.41, the ledger shows all states by default. Choose a state
+again to clear its filter. The following instructions describe newer
+builds with an **Active** view.
+
 The ledger opens on **Active**. It requests only operative decisions for
 the selected team. Both approvals and rejections can still apply.
 Choose **All & history** to include past decisions and see each state
@@ -2512,6 +2516,22 @@ partial-results notice before treating a row as the next item to take.
 the initial view depends on the item count, links and pane width.
 
 #### Read the queue
+
+Choose a scope first. For example, use **History** for completed work.
+In **Find work, holder or label**, enter an item ID or combine words.
+For example, `invoice review` can match `invoice` in the title and
+`review` in a label. Every word must match, regardless of case. The
+search also checks wait notes, but not the full item description.
+
+Narrow the results by **Holder** (when available) and **Priority**.
+Use the page controls to browse up to 30 matches at a time. Search
+covers all pages in the selected scope, but only within the loaded
+snapshot. If results are partial, a missing item may still exist.
+
+In Meta 0.9.41, choose a holder from the list. In newer builds with a
+searchable picker, open **All holders** when there are more than 12
+holders. Type part of a name, move through matches with Up or Down,
+and press Enter to select. Choose **All holders** to clear that filter.
 
 - **Queued** means a live flow task for the current attempt is pending.
   A queued message alone says nothing about that task.

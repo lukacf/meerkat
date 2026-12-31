@@ -53,6 +53,13 @@ them.
   named in a grant gate. The grant is still required. Forwarded order
   reads for members placed on another host remain denied under read-only.
 
+### Added
+
+- WorkGraph stores can use `WorkRegisterStore::operative_candidate_page`
+  to narrow the search for active decisions. The in-memory and SQLite
+  stores can skip responsibilities with only historical rulings. The
+  register still checks visibility and expiry for each candidate.
+
 ### Upgrade notes
 
 - If you relied on read-only policy to block ledger access, disable

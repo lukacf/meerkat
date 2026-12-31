@@ -38,7 +38,8 @@ use crate::ask_user::{
     ask_user_notice_key, ask_user_result_input, spawn_ask_user_driver,
 };
 use crate::console_schedules::{
-    ConsoleScheduleDoor, ConsoleScheduleDoorSlot, ConsoleScheduledSend,
+    ConsoleScheduleDoorSlot,
+    QuestionTestDoor::{AdmitsNobody, NoSends},
 };
 use crate::durable_decisions::RuntimeDecisions;
 use crate::identity_creation::IDENTITY_TOOLS;
@@ -52,57 +53,6 @@ const ISSUER: &str = "https://trusted.meta.localhost";
 const ASKER: &str = "agent-a";
 const OTHER: &str = "agent-b";
 const DECISIONS_FILE: &str = "approval_decisions.sqlite3";
-
-/// A Console send path that sends nothing: installed, it says the runtime
-/// serves a Console, and whether a person can decide on it.
-struct NoSends {
-    a_person_decides: bool,
-}
-
-#[async_trait::async_trait]
-impl ConsoleScheduleDoor for NoSends {
-    fn takes_a_persons_decision(&self) -> bool {
-        self.a_person_decides
-    }
-
-    fn refuses_every_caller(&self) -> bool {
-        false
-    }
-
-    async fn send(
-        &self,
-        _send: &ConsoleScheduledSend,
-        _delivery_key: &str,
-        _fire: Option<crate::schedule_wiring::ConsoleFireOf>,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-/// The send path of a Console that requires sign-in and trusts no signing
-/// key: it is one a person decides on, as the check that holds a set reads
-/// it, and it refuses every caller.
-struct AdmitsNobody;
-
-#[async_trait::async_trait]
-impl ConsoleScheduleDoor for AdmitsNobody {
-    fn takes_a_persons_decision(&self) -> bool {
-        true
-    }
-
-    fn refuses_every_caller(&self) -> bool {
-        true
-    }
-
-    async fn send(
-        &self,
-        _send: &ConsoleScheduledSend,
-        _delivery_key: &str,
-        _fire: Option<crate::schedule_wiring::ConsoleFireOf>,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-}
 
 /// A clock a row moves.
 struct RowClock(AtomicU64);

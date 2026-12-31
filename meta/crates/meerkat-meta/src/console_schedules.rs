@@ -605,6 +605,59 @@ pub(crate) trait ConsoleScheduleDoor: Send + Sync {
     fn refuses_every_caller(&self) -> bool;
 }
 
+#[cfg(test)]
+mod question_test_door {
+    use super::{BoxedSend, ConsoleScheduleDoor, ConsoleScheduledSend};
+
+    /// The Console facts used by question tests. A Console can require a
+    /// person and still refuse every caller if it trusts no signing key.
+    pub(crate) enum QuestionTestDoor {
+        NoSends { a_person_decides: bool },
+        AdmitsNobody,
+    }
+
+    impl ConsoleScheduleDoor for QuestionTestDoor {
+        fn takes_a_persons_decision(&self) -> bool {
+            match self {
+                Self::NoSends { a_person_decides } => *a_person_decides,
+                Self::AdmitsNobody => true,
+            }
+        }
+
+        fn refuses_every_caller(&self) -> bool {
+            matches!(self, Self::AdmitsNobody)
+        }
+
+        // As in ConsoleSendDoor, box outside the async-trait lifetime bounds
+        // so the compiler can reuse the Send proof for the fire.
+        fn send<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            _send: &'life1 ConsoleScheduledSend,
+            _delivery_key: &'life2 str,
+            fire: Option<crate::schedule_wiring::ConsoleFireOf>,
+        ) -> BoxedSend<'async_trait, Result<(), String>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            fn no_send(
+                fire: Option<crate::schedule_wiring::ConsoleFireOf>,
+            ) -> BoxedSend<'static, Result<(), String>> {
+                Box::pin(async move {
+                    drop(fire);
+                    Ok(())
+                })
+            }
+            no_send(fire)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) use question_test_door::QuestionTestDoor;
+
 type DoorSender = watch::Sender<Option<Arc<dyn ConsoleScheduleDoor>>>;
 
 /// The Console's send path for console schedule fires: installed by each

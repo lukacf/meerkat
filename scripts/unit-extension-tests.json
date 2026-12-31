@@ -1,5 +1,5 @@
 {
-  "excluded_sha256": "7585ba37b9cffac49567b0071f2a24a2f24eb39e824461f28507d2409c049760",
+  "excluded_sha256": "736ce814998fadbc22efede9428767f385b5f0c370ed300e95e322c0797415ba",
   "matches": [
     "document_mcp_marker::tests::extension_document_marker_is_known_in_both_spellings",
     "extension_state::mcp_binding::tests::a_predecessor_marked_descriptor_resolves_and_never_launches_unbound",

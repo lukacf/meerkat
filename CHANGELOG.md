@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.42] - 2026-12-31
+
 ### Breaking
 
 - **Behavior:** A session or local mob member with WorkGraph tools and a
@@ -64785,7 +64787,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.41...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.42...HEAD
+[0.9.42]: https://github.com/lukacf/meerkat/compare/v0.9.41...v0.9.42
 [0.9.41]: https://github.com/lukacf/meerkat/compare/v0.9.40...v0.9.41
 [0.9.40]: https://github.com/lukacf/meerkat/compare/v0.9.39...v0.9.40
 [0.9.39]: https://github.com/lukacf/meerkat/compare/v0.9.38...v0.9.39

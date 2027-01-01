@@ -2,7 +2,8 @@
 
 //! Pinning tests for the CI workflow contract.
 //!
-//! Pull-request CI (ci.yml) is Cargo-only on GitHub-hosted runners: the lanes
+//! Pull-request CI (ci.yml) uses Cargo. Only qualified Builder release PRs
+//! can move selected jobs onto the project pool. The lanes
 //! are selected from the changed paths by scripts/ci-cargo-lanes.mjs, which
 //! fails closed, and the aggregate "CI gate" enforces, on pull requests, a
 //! 1080-second lane execution budget and a 1200-second push-to-terminal
@@ -222,10 +223,58 @@ fn ci_runs_fail_closed_cargo_lanes_on_hosted_runners() {
     // The example browser installer probes the runner it already has, before
     // and after installing system dependencies. Neither probe selects a runner.
     let web = &doc["jobs"]["example-web"];
-    assert_eq!(
-        web["runs-on"],
-        r#"${{ github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04' }}"#,
-        "example-web must use the hosted runner for pull requests"
+    // Pin the complete selector, including each original fallback. All other
+    // jobs must stay outside the paired release route.
+    let pooled = [
+        "tlc-audits",
+        "clippy",
+        "clippy-rest",
+        "unit",
+        "integration",
+        "feature-check",
+        "feature-check-rest",
+        "wasm-check",
+        "example-web",
+    ];
+    let condition = r#"github.event_name == 'pull_request' && github.run_attempt == 1 && github.triggering_actor == 'meerkat-builder[bot]' && needs.changes.outputs.release_pr == 'true' && fromJSON('["self-hosted","meerkat-gcp"]')"#;
+    for (job, spec) in doc["jobs"].as_object().expect("jobs") {
+        let runner = spec["runs-on"].as_str().expect("runner expression");
+        if !pooled.contains(&job.as_str()) {
+            assert!(!runner.contains("release_pr"), "{job} has no pool route");
+            continue;
+        }
+        let fallback = match job.as_str() {
+            "unit" => {
+                r#"github.event_name != 'pull_request' && vars.MEERKAT_CI_PUSH_RUNNER != '' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || (contains(matrix.packages, '-p meerkat-meta') && fromJSON(vars.MEERKAT_CI_META_UNIT_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04')"#
+            }
+            "wasm-check" => "'ubuntu-24.04'",
+            _ => {
+                r#"github.event_name != 'pull_request' && fromJSON(vars.MEERKAT_CI_PUSH_RUNNER || '"ubuntu-24.04"') || 'ubuntu-24.04'"#
+            }
+        };
+        assert_eq!(
+            runner,
+            format!("${{{{ {condition} || {fallback} }}}}"),
+            "unexpected {job} route"
+        );
+    }
+    let eligibility = doc["jobs"]["changes"]["steps"]
+        .as_array()
+        .expect("changes steps")
+        .iter()
+        .find(|step| step["id"] == "release_pool")
+        .expect("paired release check");
+    let guard = "${{ github.event_name == 'pull_request' && github.run_attempt == 1 && github.actor_id == '364880095' && github.event.sender.id == 364880095 }}";
+    assert_eq!(eligibility["if"], guard);
+    assert!(
+        eligibility["run"]
+            .as_str()
+            .expect("check script")
+            .contains("git show HEAD^1:scripts/ci-release-pr-runner.py")
+    );
+    assert!(
+        !ci.replacen(guard, "", 1).contains("github.actor"),
+        "actor check outside release classifier"
     );
     let install = web["steps"]
         .as_array()
@@ -239,10 +288,16 @@ fn ci_runs_fail_closed_cargo_lanes_on_hosted_runners() {
         .filter(|line| line.trim() == r#"if [[ "${RUNNER_ENVIRONMENT:-}" == self-hosted ]]; then"#)
         .count();
     assert_eq!(probes, 2, "check Chromium before and after fallback");
+    let labels = r#"if "self-hosted" in labels:
+                      runner = "meerkat-gcp" if "meerkat-gcp" in labels else "self-hosted""#;
+    assert!(
+        ci.contains(labels),
+        "queue timing must classify actual runner labels"
+    );
     assert_eq!(
         ci.to_ascii_lowercase().matches("self-hosted").count(),
-        probes,
-        "only the example-web Chromium probes may mention self-hosted"
+        probes + pooled.len() + labels.matches("self-hosted").count(),
+        "unexpected self-hosted reference outside pool jobs, browser probes and timing"
     );
     for forbidden in [
         "uses: ./.github/workflows/buildbuddy.yml",
@@ -252,13 +307,9 @@ fn ci_runs_fail_closed_cargo_lanes_on_hosted_runners() {
     ] {
         assert!(
             !ci.to_lowercase().contains(forbidden),
-            "PR CI must stay Cargo-only on hosted runners; found `{forbidden}`"
+            "PR CI must stay Cargo-only; found `{forbidden}`"
         );
     }
-    assert!(
-        !ci.contains("github.actor"),
-        "CI must not route by actor: one lane for everyone"
-    );
     // The ripgrep tombstone scans run on every pull request, with ripgrep
     // installed first: each scan refuses to run without it.
     for gate in [

@@ -216,6 +216,22 @@ export function slackChannelIds(link) {
   return { channel: archive[2] };
 }
 
+// Inspect the destination's native spelling without rewriting it. The host
+// validates the file and the review below compares the original string.
+function localFileParts(path) {
+  if (typeof path !== "string" || /\p{Cc}/u.test(path)) return null;
+  let parts;
+  if (path.startsWith("/")) {
+    parts = path.slice(1).split("/");
+  } else if (/^[a-zA-Z]:\\/.test(path)) {
+    parts = path.slice(3).split("\\");
+    if (parts.some(part => /[/:]|[. ]$/.test(part))) return null;
+  } else {
+    return null;
+  }
+  return parts.some(part => !part || part === "." || part === "..") ? null : parts;
+}
+
 function slackRegistration({ app_id, client_id, callback_port, browser_prompt, secret_file }) {
   if (typeof app_id !== "string" || !/^A[A-Z0-9]{1,63}$/.test(app_id))
     throw new Error("Enter a Slack app ID starting with A.");
@@ -229,9 +245,7 @@ function slackRegistration({ app_id, client_id, callback_port, browser_prompt, s
       throw new Error("Choose exactly one way to supply the Slack client secret.");
     return { ...registration, browser_prompt: true };
   }
-  if (typeof secret_file !== "string" || !secret_file.startsWith("/") || /\p{Cc}/u.test(secret_file) ||
-      secret_file.slice(1).split("/").some(part => ["", ".", ".."].includes(part)) ||
-      new TextEncoder().encode(secret_file).length > 4096)
+  if (!localFileParts(secret_file) || new TextEncoder().encode(secret_file).length > 4096)
     throw new Error("Enter the absolute path to the private Slack client secret file on the host.");
   return { ...registration, secret_file };
 }
@@ -271,9 +285,8 @@ export function installedCall({ raw_operation, receipt_sha256 }) {
 }
 
 export function studioUsage(services, scope) {
-  const path = services.studio_report_path;
-  return services.allow_studio === true && typeof path === "string" && path.startsWith("/") &&
-    path.endsWith("/.studio/usage.json") && !path.split("/").includes("..") &&
+  const parts = localFileParts(services.studio_report_path);
+  return services.allow_studio === true && parts?.at(-2) === ".studio" && parts.at(-1) === "usage.json" &&
     scope.member === "producer:main" && scope.operation === "analytics.read" &&
     scope.resource === "arcade-usage" && scope.purpose === "game-improvement";
 }
@@ -293,7 +306,7 @@ function binding(draft, services, optional, scope) {
   }
   if (kind === "studio" && !optional && studioUsage(services, scope)) return { kind };
   if (kind === "report" && !optional && services.allow_report) {
-    if (!path?.startsWith("/") || !/^[1-9]\d*$/.test(age) || Number(age) > 604800)
+    if (!localFileParts(path) || !/^[1-9]\d*$/.test(age) || Number(age) > 604800)
       throw new Error("Enter an absolute report path and an age between 1 and 604800 seconds.");
     return { kind, path, max_age_seconds: Number(age) };
   }

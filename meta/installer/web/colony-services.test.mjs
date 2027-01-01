@@ -4175,3 +4175,40 @@ test("studio usage is a required native read with an exact host path and separat
   await render({ ...view, studio_report_path: "/other/.studio/usage.json" });
   assert.ok(!button("Approve service setup") && !document.body.textContent.includes(report.path));
 });
+
+test("the studio picker displays the Windows host's exact usage report without granting access", async t => {
+  const producer = { member: "producer:main", resource: "arcade-usage", purpose: "game-improvement",
+    operation: "analytics.read", tool: "usage" };
+  const path = "C:\\Users\\Mei Lin\\team\\.studio\\usage.json";
+  const view = { ...services, required: [producer], allow_studio: true, studio_report_path: path };
+  const offer = value => ({ ...preview, review: { project: "trails", startup_reports: [
+    { ...producer, path: value, max_age_seconds: 604800 },
+  ] } });
+  const bindings = [{ kind: "studio" }];
+  const { edit, click, document, button, calls, render } = await mount(t, view);
+  await edit("Source", "studio");
+  await click("Review service access", offer(path));
+  assert.deepEqual(calls, [{ action: "prepare", bindings }]);
+  assert.ok(document.body.textContent.includes(path));
+  assert.ok(button("Approve service setup").disabled);
+  for (const other of [path.toLowerCase(), path.replace("team", "other"), path.replaceAll("\\", "/")])
+    assert.throws(() => checkPreview(offer(other), view, bindings));
+  for (const other of [path.replace(".studio", "studio"), path.replace("usage.json", "other.json")])
+    assert.throws(() => prepareReads({ ...view, studio_report_path: other }, bindings));
+  await render({ ...view, studio_report_path: path.replace("team", "other") });
+  assert.ok(!button("Approve service setup") && !document.body.textContent.includes(path));
+});
+
+test("service inputs preserve native drive paths and reject ambiguous Windows file names", () => {
+  const report = path => prepareReads(services, [{ kind: "report", path, age: "60" }]).bindings[0];
+  const slackFile = path => prepareReads(services, [{ ...slackDraft, secret_file: path }]).bindings[0].slack;
+  const path = "d:\\Private files\\更新.json";
+  assert.equal(report(path).path, path);
+  assert.equal(slackFile(path).secret_file, path);
+  for (const bad of ["C:file", "\\root\\file", "\\\\host\\share\\file", "\\\\?\\C:\\team\\file",
+    "C:\\", "C:\\team\\\\file", "C:\\a\\..\\file", "C:\\.\\file", "C:\\a/b", "C:\\a:b",
+    "C:\\a.\\file", "C:\\a \\file", "C:\\a\nb", "C:\\a\\"]) {
+    assert.throws(() => report(bad));
+    assert.throws(() => slackFile(bad));
+  }
+});
